@@ -11,17 +11,34 @@ use tape_rs::client::Client;
 use tape_rs::daemon::discovery::{
     DiscoveryFilter, NodeDeviceDiscovery, NodeDiscoveryReport, SimTopology,
 };
-use tape_rs::daemon::http::discover::{ClusterDiscoveryResponse, DiscoverConfig, serve_discover};
+use tape_rs::daemon::http::discover::{ClusterDiscoveryResponse, DiscoverConfig, discover_router};
 use tape_rs::error::Result;
 use tape_rs::scsi::cdb::opcode;
 use tape_rs::scsi::onboarding_test_fixture::{Fault, FaultAction, SimLibrary};
 use tape_rs::scsi::reservation::{self, ReservationKey};
 
-fn alloc_addr() -> String {
+fn bind_peer() -> (TcpListener, String) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    drop(listener);
-    addr
+    (listener, addr)
+}
+
+// Hand the bound socket directly to the router. Rebinding a saved port races
+// other test servers and outbound connections in the same ephemeral range.
+fn serve_discover(listener: TcpListener, config: DiscoverConfig) -> std::io::Result<()> {
+    listener.set_nonblocking(true)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    std::thread::Builder::new().spawn(move || {
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            axum::serve(listener, discover_router(config))
+                .await
+                .unwrap();
+        });
+    })?;
+    Ok(())
 }
 
 struct SlowDiscovery {
@@ -67,8 +84,8 @@ fn multi_node_full_discovery_excludes_managed_library_and_stays_readonly() {
         topo.attach_drive(node_id, "/dev/sg4", &candidate_lib, 1, initiator, None);
     }
 
-    let addr1 = alloc_addr();
-    let addr2 = alloc_addr();
+    let (addr1_listener, addr1) = bind_peer();
+    let (addr2_listener, addr2) = bind_peer();
     let peers: HashMap<u64, String> = [(1, addr1.clone()), (2, addr2.clone())]
         .into_iter()
         .collect();
@@ -79,7 +96,7 @@ fn multi_node_full_discovery_excludes_managed_library_and_stays_readonly() {
     });
 
     serve_discover(
-        &addr1,
+        addr1_listener,
         DiscoverConfig::new(
             1,
             peers.clone(),
@@ -89,7 +106,7 @@ fn multi_node_full_discovery_excludes_managed_library_and_stays_readonly() {
     )
     .unwrap();
     serve_discover(
-        &addr2,
+        addr2_listener,
         DiscoverConfig::new(2, peers, Arc::new(topo.discovery_for(2)), managed),
     )
     .unwrap();
@@ -126,15 +143,15 @@ fn partial_visibility_across_nodes_aggregates_matrix_and_remains_eligible() {
     topo.attach_drive(1, "/dev/sg2", &lib, 0, 1, None);
     topo.attach_drive(2, "/dev/sg5", &lib, 1, 2, None);
 
-    let addr1 = alloc_addr();
-    let addr2 = alloc_addr();
+    let (addr1_listener, addr1) = bind_peer();
+    let (addr2_listener, addr2) = bind_peer();
     let peers: HashMap<u64, String> = [(1, addr1.clone()), (2, addr2.clone())]
         .into_iter()
         .collect();
     let empty_managed: Arc<dyn Fn() -> BTreeSet<String> + Send + Sync> = Arc::new(BTreeSet::new);
 
     serve_discover(
-        &addr1,
+        addr1_listener,
         DiscoverConfig::new(
             1,
             peers.clone(),
@@ -144,7 +161,7 @@ fn partial_visibility_across_nodes_aggregates_matrix_and_remains_eligible() {
     )
     .unwrap();
     serve_discover(
-        &addr2,
+        addr2_listener,
         DiscoverConfig::new(2, peers, Arc::new(topo.discovery_for(2)), empty_managed),
     )
     .unwrap();
@@ -170,10 +187,13 @@ fn degrades_to_200_with_node_errors_when_peers_are_down_busy_or_time_out() {
     topo.attach_changer(1, "/dev/sg1", &lib, 1, None);
     topo.attach_drive(1, "/dev/sg2", &lib, 0, 1, None);
 
-    let addr1 = alloc_addr();
-    let dead_addr = alloc_addr(); // 不启动监听 -> 连接拒绝
-    let slow_addr = alloc_addr();
-    let busy_addr = alloc_addr();
+    let (addr1_listener, addr1) = bind_peer();
+    // Reserve a port without listening so connections are refused.
+    let dead = tokio::net::TcpSocket::new_v4().unwrap();
+    dead.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let dead_addr = dead.local_addr().unwrap().to_string();
+    let (slow_addr_listener, slow_addr) = bind_peer();
+    let (busy_addr_listener, busy_addr) = bind_peer();
     let peers: HashMap<u64, String> = [
         (1, addr1.clone()),
         (2, dead_addr.clone()),
@@ -191,7 +211,7 @@ fn degrades_to_200_with_node_errors_when_peers_are_down_busy_or_time_out() {
         Arc::clone(&empty_managed),
     );
     cfg1.node_timeout = Duration::from_millis(200);
-    serve_discover(&addr1, cfg1).unwrap();
+    serve_discover(addr1_listener, cfg1).unwrap();
 
     let mut cfg3 = DiscoverConfig::new(
         3,
@@ -202,7 +222,7 @@ fn degrades_to_200_with_node_errors_when_peers_are_down_busy_or_time_out() {
         Arc::clone(&empty_managed),
     );
     cfg3.node_timeout = Duration::from_secs(5);
-    serve_discover(&slow_addr, cfg3).unwrap();
+    serve_discover(slow_addr_listener, cfg3).unwrap();
 
     let busy = DiscoverConfig::new(4, peers, Arc::new(topo.discovery_for(4)), empty_managed);
     let _occupied = busy
@@ -210,7 +230,7 @@ fn degrades_to_200_with_node_errors_when_peers_are_down_busy_or_time_out() {
         .clone()
         .try_acquire_many_owned(busy.local_scans.available_permits().try_into().unwrap())
         .unwrap();
-    serve_discover(&busy_addr, busy).unwrap();
+    serve_discover(busy_addr_listener, busy).unwrap();
 
     let res = fetch_discover(&addr1);
     assert_eq!(res.scanned_nodes, vec![1]);
@@ -269,10 +289,12 @@ fn discovery_requires_equivalent_fc_evidence_before_disregarding_peer_read_failu
             }
             Ok(Box::new(changer))
         });
-        let peers = HashMap::from([(1, alloc_addr()), (2, alloc_addr())]);
-        for (&node, addr) in &peers {
+        let (one, first) = bind_peer();
+        let (two, second) = bind_peer();
+        let peers = HashMap::from([(1, first), (2, second)]);
+        for (node, listener) in [(1, one), (2, two)] {
             serve_discover(
-                addr,
+                listener,
                 DiscoverConfig::new(
                     node,
                     peers.clone(),
@@ -338,12 +360,12 @@ fn detects_external_pr_occupancy_with_distinct_fc_ports_over_http() {
     topo.attach_changer(1, "/dev/sg2", &lib, 1, Some("0x500507630f00bbbb"));
     topo.attach_drive(1, "/dev/sg3", &lib, 0, 1, None);
 
-    let addr1 = alloc_addr();
+    let (addr1_listener, addr1) = bind_peer();
     let peers: HashMap<u64, String> = [(1, addr1.clone())].into_iter().collect();
     let empty_managed: Arc<dyn Fn() -> BTreeSet<String> + Send + Sync> = Arc::new(BTreeSet::new);
 
     serve_discover(
-        &addr1,
+        addr1_listener,
         DiscoverConfig::new(1, peers, Arc::new(topo.discovery_for(1)), empty_managed),
     )
     .unwrap();
@@ -373,5 +395,14 @@ fn detects_external_pr_occupancy_with_distinct_fc_ports_over_http() {
     assert!(
         !codes.contains(&"changer_multipath_ambiguous"),
         "codes: {codes:?}"
+    );
+}
+
+#[test]
+fn discovery_address_stays_reserved_until_server_start() {
+    let (_listener, addr) = bind_peer();
+    assert_eq!(
+        TcpListener::bind(&addr).unwrap_err().kind(),
+        std::io::ErrorKind::AddrInUse
     );
 }
