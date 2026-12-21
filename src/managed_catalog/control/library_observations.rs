@@ -1848,6 +1848,12 @@ impl ManagedCatalog {
                         if registry::pending_onboard_at(&tr,serial).await?.is_some() {
                             let raw=tr.get(&registry::library_key(serial),false).await?.ok_or(CatalogError::OwnerFenced)?;
                             let library=registry::decode_library(&raw)?;
+                            if !library.device_models.get(serial).is_some_and(|(vendor, product)| {
+                                value["scsi_vendor_id"].as_str() == Some(vendor.as_str())
+                                    && value["scsi_product_id"].as_str() == Some(product.as_str())
+                            }) {
+                                return Err(CatalogError::Invalid("首次库存机械手厂商或型号与登记不一致"));
+                            }
                             for row in rows.iter().filter(|row| row.element_type==crate::changer::element::ElementType::DataTransfer) {
                                 if !row.confirmed_empty() { return Err(CatalogError::Invalid("首次库存无法确认驱动器空载")); }
                                 let drive=row.drive_serial().ok_or(CatalogError::Invalid("首次库存缺少驱动器身份"))?;

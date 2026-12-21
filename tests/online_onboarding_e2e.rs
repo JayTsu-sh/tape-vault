@@ -7025,3 +7025,63 @@ async fn drive_inconsistent_rtpi_blocks() {
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟设备"]
+async fn inventory_rechecks_changer_after_status() {
+    use tape_rs::error::Result;
+    use tape_rs::scsi::{
+        cdb::opcode, device::ScsiResult, onboarding_test_fixture::SimTransport,
+        transport::ScsiTransport,
+    };
+    struct Changed(SimTransport, AtomicBool);
+    impl ScsiTransport for Changed {
+        fn identity(&self) -> &str {
+            self.0.identity()
+        }
+        fn execute_no_data(&self, c: &[u8], t: u32) -> Result<ScsiResult> {
+            self.0.execute_no_data(c, t)
+        }
+        fn execute_write(&self, c: &[u8], b: &[u8], t: u32) -> Result<ScsiResult> {
+            self.0.execute_write(c, b, t)
+        }
+        fn execute_read(&self, c: &[u8], b: &mut [u8], t: u32) -> Result<ScsiResult> {
+            let r = self.0.execute_read(c, b, t)?;
+            if c[0] == opcode::READ_ELEMENT_STATUS {
+                self.1.store(true, Ordering::Release);
+            }
+            if matches!(c, [opcode::INQUIRY, 0, ..]) && self.1.load(Ordering::Acquire) {
+                b[16..32].copy_from_slice(b"NEW-MODEL       ");
+            }
+            Ok(r)
+        }
+    }
+    boot_fdb();
+    let catalog =
+        Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
+    let serial = format!("I-{}", Uuid::new_v4());
+    let lib = SimLibrary::with_serials(&serial, vec![format!("D-{serial}")], 2, 1);
+    lib.enable_changer_pr();
+    let topology = SimTopology::new();
+    topology.attach_drive(1, "/dev/sg2", &lib, 0, 1, None);
+    topology.attach_custom(1, "/dev/sg1", Some(serial.clone()), None, move || {
+        Ok(Box::new(Changed(lib.changer_as(1), AtomicBool::new(false))))
+    });
+    let cluster = ClusterHarness::start_zero_library(catalog, topology).await;
+    let addr = cluster.follower_addr();
+    let (st, body) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/{serial}/onboarding"),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, 202, "{body}");
+    let blocked = wait_onboard_blocked(addr, &serial).await;
+    assert!(
+        blocked.to_string().contains("initial_inventory_failed"),
+        "{blocked}"
+    );
+    cluster.shutdown();
+}
