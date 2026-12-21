@@ -119,6 +119,9 @@ impl PrObservation {
 /// 单个设备在节点上的可见路径及对应 FC 目标端口、PR 与逐路径 DVCID 观测。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredDevicePath {
+    /// Initiator and RTPI verified against this path's WWPN.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub fc_nexus:Option<(u64,u16)>,
     #[serde(default)]
     pub unconfirmed_dte:bool,
     /// T10 vendor/product asserted by the changer, keyed by drive serial.
@@ -2660,7 +2663,7 @@ fn discover_with_scope(
                     unresolved_paths
                         .entry(serial)
                         .or_default()
-                        .push(DiscoveredDevicePath {
+                        .push(DiscoveredDevicePath {fc_nexus:None,
                             unconfirmed_dte:false, dvcid_models: Default::default(),
                             observed_drive_count: None,
                             dvcid_unavailable: offline,
@@ -2734,7 +2737,14 @@ fn discover_with_scope(
             || probe_pr(dev.as_ref()),
             |error| (PrObservation::probe_error(error.clone()), false),
         );
+        #[cfg(feature="fdb")]
+        let fc_nexus=fc_port.as_deref().filter(|_|inq.peripheral_type==PERIPHERAL_TYPE_CHANGER)
+            .and_then(|port|reservation::FcPrNexus::read(dev.as_ref()).filter(|n|port==format!("0x{:016x}",n.target)))
+            .map(|n|(n.initiator,n.relative_target));
+        #[cfg(not(feature="fdb"))]
+        let fc_nexus=None;
         let mut path_entry = DiscoveredDevicePath {
+            fc_nexus,
             unconfirmed_dte:false, dvcid_models: Default::default(),
             observed_drive_count: None,
             dvcid_unavailable: false,

@@ -75,6 +75,8 @@ pub(super) fn conflicting_drive_identity<'a>(
 /// 单节点单条换带器路径的详细观测（含 FC 目标端口、端口读取错误及逐路径 DVCID 结果）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateChangerPath {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub fc_nexus:Option<(u64,u16)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_drive_count: Option<u16>,
     #[serde(default)]
@@ -128,6 +130,9 @@ pub struct CandidateNodeVisibility {
 }
 
 impl CandidateNodeVisibility {
+    pub(super) fn has_nexus(&self,port:&str)->bool {
+        self.changer_path_details.iter().any(|p|p.fc_target_port.as_deref()==Some(port) && p.fc_nexus.is_some_and(|(i,r)|i!=0 && r!=0))
+    }
     pub(super) fn unresolved_path<'a>(
         &self,
         unresolved_devices: &'a BTreeMap<u64, Vec<UnresolvedDevicePath>>,
@@ -222,6 +227,7 @@ impl<'a> ChangerFcEvidence<'a> {
                             )
                             && node.changer_path_details.iter().any(|path| {
                                 path.fc_target_port.as_deref() == Some(port)
+                                    && path.fc_nexus.is_some_and(|(i,r)|i!=0 && r!=0)
                                     && path.fc_target_port_error.is_none()
                                     && path.dvcid_error.is_none()
                                     && path.dvcid_drive_serials.as_ref().is_some_and(|serials| {
@@ -1050,7 +1056,7 @@ pub fn aggregate_cluster_discovery(
                     let details = ch
                         .paths
                         .iter()
-                        .map(|p| CandidateChangerPath {
+                        .map(|p| CandidateChangerPath {fc_nexus:p.fc_nexus,
                             observed_drive_count: p.observed_drive_count,
                             dvcid_unavailable: p.dvcid_unavailable,
                             pr_unavailable: p.pr_unavailable,
@@ -1297,6 +1303,9 @@ pub fn aggregate_cluster_discovery(
         } else {
             changer_target_ports.first().map(String::as_str)
         };
+        if !changer_target_ports.is_empty() && !changer_target_ports.iter().any(|port|nodes.iter().any(|n|n.has_nexus(port))) {
+            blocking_reasons.push(BlockingReason{code:"changer_fc_nexus_missing".into(),message:format!("机械手 {changer_serial} 缺少可核验的 FC initiator、WWPN 或 RTPI"),device_serial:Some(changer_serial.clone())});
+        }
         if has_multipath && selected_port.is_none() {
             blocking_reasons.push(BlockingReason {
                 code: "changer_multipath_ambiguous".into(),
@@ -1513,7 +1522,7 @@ mod tests {
         let drive_vec: Vec<String> = drives.into_iter().map(str::to_owned).collect();
         let dev_paths: Vec<DiscoveredDevicePath> = paths
             .iter()
-            .map(|(p, port)| DiscoveredDevicePath {
+            .map(|(p, port)| DiscoveredDevicePath {fc_nexus:Some((1,1)),
                 unconfirmed_dte:false, dvcid_models: Default::default(),
                 observed_drive_count: None,
                 dvcid_unavailable: false,
@@ -1563,7 +1572,7 @@ mod tests {
             vendor: "IBM".to_owned(),
             product: "ULTRIUM-HH8".to_owned(),
             revision: "N9M0".to_owned(),
-            paths: vec![DiscoveredDevicePath {
+            paths: vec![DiscoveredDevicePath {fc_nexus:Some((1,1)),
                 unconfirmed_dte:false, dvcid_models: Default::default(),
                 observed_drive_count: None,
                 dvcid_unavailable: false,

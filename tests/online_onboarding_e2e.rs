@@ -6301,12 +6301,13 @@ async fn short_cooldown(fault: FcFailure) {
         lib.set_changer_pr_nexus(
             node as u32,
             0x5000000000000000 + node,
-            if fault == FcFailure::Rtpi { 0 } else { 1 },
+            1,
         );
         topology.attach_custom(node, "/dev/sg10", Some(serial.clone()), Some(original), {
             let lib = lib.clone();
             let failed = failed.clone();
             move || {
+                if fault==FcFailure::Rtpi && failed.load(Ordering::Acquire){lib.set_changer_pr_nexus(node as u32,0x5000000000000000+node,0);}
                 let changer = lib.changer_as(node as u32);
                 if fault != FcFailure::Rtpi && failed.load(Ordering::Acquire) {
                     changer.inject(Fault {
@@ -6572,4 +6573,28 @@ async fn check_unsafe_dte(other_port:bool) {
 #[ignore = "隔离 FDB 与模拟设备"]
 async fn alternate_unreadable_loaded_dte_blocks() {
     check_unsafe_dte(true).await;
+}
+
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟设备"]
+async fn auto_select_requires_valid_rtpi() {
+    boot_fdb();
+    let catalog=Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
+    let serial="AUTO-RTPI";
+    let lib=SimLibrary::with_serials(serial,vec!["RTPI-DRIVE".into()],2,1);
+    lib.enable_changer_pr();
+    let topology=SimTopology::new();
+    let a="0x5000a00000000001";
+    let b="0x5000a00000000002";
+    for node in 1..=2 {
+        lib.set_changer_pr_nexus(node as u32,0x5000000000000000+node,if node==1{0}else{2});
+        topology.attach_changer(node,"/dev/sg10",&lib,node as u32,Some(if node==1{a}else{b}));
+        topology.attach_drive(node,"/dev/sg11",&lib,0,node as u32,None);
+    }
+    let cluster=ClusterHarness::start_zero_library(catalog.clone(),topology).await;
+    let (bad,_)=http_request(cluster.follower_addr(),"PUT",&format!("/admin/libraries/{serial}/onboarding"),&[],Some(&json!({"changer_target_port":a}))).await;assert_eq!(bad,412);assert!(catalog.get_managed_library(serial).await.unwrap().is_none());
+    let (status,body)=http_request(cluster.follower_addr(),"PUT",&format!("/admin/libraries/{serial}/onboarding"),&[],Some(&json!({}))).await;
+    assert_eq!(status,202,"{body}");
+    assert_eq!(body["changer_target_port"],b);
+    cluster.shutdown();
 }

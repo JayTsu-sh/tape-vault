@@ -519,6 +519,7 @@ fn validate_preflight_scope(
                     Some(port),
                 ) {
                     ChangerPathBinding::Unique(_) => {
+                        if !n.has_nexus(port) {continue;}
                         any_unique = true;
                         break;
                     }
@@ -534,6 +535,10 @@ fn validate_preflight_scope(
             if !any_unique {
                 if let Some(path) = unresolved_path {
                     return Err(changer_identity_unresolved(changer_serial, path));
+                }
+                if candidate.nodes.iter().any(|n|n.changer_path_details.iter().any(|p|p.fc_target_port.as_deref()==Some(port))) && !candidate.nodes.iter().any(|n|n.has_nexus(port)) {
+                    let detail=format!("机械手 {changer_serial} 的端口 {port} 缺少可核验的 FC initiator 或 RTPI");
+                    return Err(PreflightFailure{status:StatusCode::PRECONDITION_FAILED,error:"preflight_failed",detail:detail.clone(),blocking_reasons:vec![BlockingReason{code:"changer_fc_nexus_missing".into(),message:detail,device_serial:Some(changer_serial.to_owned())}]});
                 }
                 if max_ambiguous_paths > 1 {
                     return Err(PreflightFailure {
@@ -653,6 +658,7 @@ fn validate_preflight_scope(
                     effective.as_deref(),
                 ) {
                     ChangerPathBinding::Unique(_) => {
+                        if effective.as_deref().is_some_and(|p|!n.has_nexus(p)) {continue;}
                         any_unique = true;
                         break;
                     }
@@ -3662,7 +3668,7 @@ mod tests {
                 changer_target_ports: Vec::new(),
                 fc_port_path_counts: std::collections::BTreeMap::new(),
                 fc_port_error_paths: 0,
-                changer_path_details: vec![CandidateChangerPath {
+                changer_path_details: vec![CandidateChangerPath {fc_nexus:Some((1,1)),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
@@ -5418,7 +5424,7 @@ mod tests {
                 product: "3573-TL".into(),
                 revision: "1.0".into(),
                 identity_conflict: false,
-                paths: vec![DiscoveredDevicePath {
+                paths: vec![DiscoveredDevicePath {fc_nexus:Some((1,1)),
                     unconfirmed_dte:false, dvcid_models: Default::default(),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
@@ -5445,7 +5451,7 @@ mod tests {
                 product: "ULT3580-TD8".into(),
                 revision: "1.0".into(),
                 paths: vec![
-                    DiscoveredDevicePath {
+                    DiscoveredDevicePath {fc_nexus:Some((1,1)),
                         unconfirmed_dte:false, dvcid_models: Default::default(),
                         observed_drive_count: None,
                         dvcid_unavailable: false,
@@ -5458,7 +5464,7 @@ mod tests {
                         loaded_drive_serials: Some(Vec::new()),
                         dvcid_error: None,
                     },
-                    DiscoveredDevicePath {
+                    DiscoveredDevicePath {fc_nexus:Some((1,1)),
                         unconfirmed_dte:false, dvcid_models: Default::default(),
                         observed_drive_count: None,
                         dvcid_unavailable: false,
@@ -5497,7 +5503,7 @@ mod tests {
                 product: "3573-TL".into(),
                 revision: "1.0".into(),
                 identity_conflict: false,
-                paths: vec![DiscoveredDevicePath {
+                paths: vec![DiscoveredDevicePath {fc_nexus:Some((1,1)),
                     unconfirmed_dte:false, dvcid_models: Default::default(),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
@@ -5523,7 +5529,7 @@ mod tests {
                 vendor: "IBM".into(),
                 product: "ULT3580-TD8".into(),
                 revision: "1.0".into(),
-                paths: vec![DiscoveredDevicePath {
+                paths: vec![DiscoveredDevicePath {fc_nexus:Some((1,1)),
                     unconfirmed_dte:false, dvcid_models: Default::default(),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
@@ -5587,7 +5593,7 @@ mod tests {
                 revision: "1.0".into(),
                 identity_conflict: false,
                 paths: vec![
-                    DiscoveredDevicePath {
+                    DiscoveredDevicePath {fc_nexus:Some((1,1)),
                         unconfirmed_dte:false, dvcid_models: Default::default(),
                         observed_drive_count: None,
                         dvcid_unavailable: false,
@@ -5600,7 +5606,7 @@ mod tests {
                         loaded_drive_serials: Some(Vec::new()),
                         dvcid_error: None,
                     },
-                    DiscoveredDevicePath {
+                    DiscoveredDevicePath {fc_nexus:Some((1,1)),
                         unconfirmed_dte:false, dvcid_models: Default::default(),
                         observed_drive_count: None,
                         dvcid_unavailable: false,
@@ -5630,7 +5636,7 @@ mod tests {
                 vendor: "IBM".into(),
                 product: "ULT3580-TD8".into(),
                 revision: "1.0".into(),
-                paths: vec![DiscoveredDevicePath {
+                paths: vec![DiscoveredDevicePath {fc_nexus:Some((1,1)),
                     unconfirmed_dte:false, dvcid_models: Default::default(),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
