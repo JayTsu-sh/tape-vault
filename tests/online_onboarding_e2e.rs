@@ -1092,8 +1092,8 @@ async fn post_admission_device_lock_fault_blocks_preserves_fdb_and_recovers_in_p
         Some(&req_body),
     )
     .await;
-    let ns = Uuid::parse_str(admit_body["namespace"].as_str().unwrap()).unwrap();
     assert_eq!(st, 202, "expected 202 Accepted: {admit_body}");
+    let ns = Uuid::parse_str(admit_body["namespace"].as_str().unwrap()).unwrap();
     assert_eq!(admit_body["phase"], "onboarding");
 
     // Post-admission device lock failure transitions to blocked with structured reason.
@@ -1289,7 +1289,6 @@ async fn exercise_resume_topology(
     if switch_port {
         // The replacement changer can serve before the drives' pre-switch
         // cooldown ends because this node never owned the original changer.
-        sim_lib.set_changer_pr_nexus(2, 0x5000000000000001, 2);
         if replay_follower {
             for node in 1..=3 {
                 let initiator = 100 + node as u32;
@@ -1297,6 +1296,8 @@ async fn exercise_resume_topology(
                 topology.attach_changer(node, "/dev/sg12", &sim_lib, initiator, Some(alternate));
             }
         } else {
+            // Issuer 2 is an original-port path in the replay topology.
+            sim_lib.set_changer_pr_nexus(2, 0x5000000000000001, 2);
             topology.attach_changer(2, "/dev/sg12", &sim_lib, 2, Some(alternate));
         }
     }
@@ -1390,8 +1391,8 @@ async fn exercise_resume_topology(
         Some(&req_body),
     )
     .await;
-    let ns = Uuid::parse_str(admit_body["namespace"].as_str().unwrap()).unwrap();
     assert_eq!(st, 202, "expected 202 Accepted: {admit_body}");
+    let ns = Uuid::parse_str(admit_body["namespace"].as_str().unwrap()).unwrap();
 
     // Changer PR fence fails -> onboarding transitions to blocked with structured reason.
     let blocked_body = wait_onboard_blocked(addr, &lib_serial).await;
@@ -2137,8 +2138,8 @@ async fn node_restart_auto_resumes_blocked_onboarding_to_online_without_manual_p
             "name": "Auto-Resumed Vault", "auto_resume": true})),
     )
     .await;
-    let ns = Uuid::parse_str(admit_body["namespace"].as_str().unwrap()).unwrap();
     assert_eq!(st, 202, "expected 202 Accepted: {admit_body}");
+    let ns = Uuid::parse_str(admit_body["namespace"].as_str().unwrap()).unwrap();
 
     // Wait until post-admission device lock fault puts the onboarding record into `blocked`.
     let blocked = wait_onboard_blocked(addr, &lib_serial).await;
@@ -2715,8 +2716,8 @@ async fn drive_pr_fence_failure_blocks_onboarding_until_all_drives_ready() {
         Some(&req_body),
     )
     .await;
-    let ns = Uuid::parse_str(admit_body["namespace"].as_str().unwrap()).unwrap();
     assert_eq!(st, 202, "expected 202 Accepted: {admit_body}");
+    let ns = Uuid::parse_str(admit_body["namespace"].as_str().unwrap()).unwrap();
 
     // Wait until changer has recorded inventory AND Drive B fence failure has blocked onboarding.
     let (_, route) = catalog
