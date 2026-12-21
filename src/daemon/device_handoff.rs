@@ -210,7 +210,12 @@ impl FenceTransport<'_> {
             ))
             .map_err(catalog)
         };
-        update(Some((mutation, evidence.as_ref())), Some(&before))?;
+        if let Err(error)=update(Some((mutation, evidence.as_ref())), Some(&before)){
+            // The marker may have committed before a transaction retry.
+            // This call has not reached the transport. Clear only our issue.
+            let _=update(None,None);
+            return Err(error);
+        }
         if self
             .initial_nexus
             .get()
@@ -2493,6 +2498,20 @@ async fn paused_fence_case(case:u8){
     let empty=reservation::read_handoff_status(&old).unwrap();
     let plan=catalog.begin_drive_read_fence(&serial,route,d,a,&empty).await.unwrap();
     let pause=||catalog.mark_library_onboard_blocked_by_serial(&serial,"paused");
+    if case>=2 {
+        let issue=Uuid::new_v4();
+        let nexus=FcPrNexus::read(&old).unwrap();
+        catalog.update_initial_registration(&serial,route,d,a,issue,InitialRegistrationUpdate::IssueFrom(nexus)).await.unwrap();
+        let mut params=[0;24];params[8..16].copy_from_slice(&a.reservation().0.to_be_bytes());
+        old.execute_write(&crate::scsi::cdb::persistent_reserve_out(0,0,24),&params,1000).unwrap();
+        catalog.update_initial_registration(&serial,route,d,a,issue,InitialRegistrationUpdate::Confirm).await.unwrap();
+        let observed=reservation::read_handoff_status(&old).unwrap();
+        let id=Uuid::new_v4();
+        let mark=||catalog.update_initial_pr_mutation(&serial,route,d,a,id,Some((InitialPrMutation::Reserve,None)),Some(&observed));
+        mark().await.unwrap();pause().await.unwrap();
+        assert!(matches!(mark().await,Err(crate::managed_catalog::CatalogError::OnboardPaused)));
+        return;
+    }
     fence_after_intent(&control,d,&old,a,plan,&empty).unwrap();
     catalog.begin_drive_read_recovery(&serial,route,d,a).await.unwrap();
     catalog.confirm_idle_read_drive(&serial,route,d,a,(0,0)).await.unwrap();
@@ -2526,3 +2545,6 @@ async fn pause_after_ordinary_ua(){paused_fence_case(0).await;}
 #[tokio::test]
 #[ignore="隔离 FDB"]
 async fn pause_after_ordinary_register(){paused_fence_case(1).await;}
+#[tokio::test]
+#[ignore="隔离 FDB"]
+async fn pause_before_reserve_replay(){paused_fence_case(2).await;}

@@ -1887,8 +1887,7 @@ impl ManagedCatalog {
                             .last_mut()
                             .filter(|attempt| attempt.claim == claim && attempt.registered)
                             .ok_or(CatalogError::OwnerFenced)?;
-                        match (mutation, attempt.mutation) {
-                            (Some((mutation, _)), None) => {
+                        if mutation.is_some(){
                                 if device == serial {
                                     library_registry::require_onboard_changer_round_at(
                                         &tr, serial, claim,
@@ -1899,6 +1898,9 @@ impl ManagedCatalog {
                                     &tr, serial, device,
                                 )
                                 .await?;
+                        }
+                        match (mutation, attempt.mutation) {
+                            (Some((mutation, _)), None) => {
                                 attempt.mutation = Some((issue, mutation));
                             }
                             (Some((mutation, _)), Some(saved)) if saved == (issue, mutation) => {
