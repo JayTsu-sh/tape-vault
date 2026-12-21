@@ -260,17 +260,18 @@ pub fn standard_inquiry(dev: &dyn ScsiTransport) -> Result<InquiryStandard> {
     let cdb_bytes = cdb::inquiry(96);
     let mut buf = [0u8; 96];
     let result = dev.execute_read(&cdb_bytes, &mut buf, 10_000)?;
-    if result.transferred < 36 || result.transferred > buf.len() {
+    let transferred = result.good_transfer(buf.len())?;
+    if transferred < 36 {
         return Err(crate::error::TapeError::InvalidResponse {
             expected: 36,
-            actual: result.transferred,
+            actual: transferred,
         });
     }
     let declared = 5 + usize::from(buf[4]);
-    if declared < 36 || result.transferred < declared.min(buf.len()) {
+    if declared < 36 || transferred < declared.min(buf.len()) {
         return Err(crate::error::TapeError::InvalidResponse {
             expected: declared.max(36).min(buf.len()),
-            actual: result.transferred,
+            actual: transferred,
         });
     }
     if buf[0] & 0xe0 != 0 || !buf[8..36].iter().all(|b| (0x20..=0x7e).contains(b)) {
@@ -339,7 +340,7 @@ pub(crate) fn read_unit_serial_checked(dev: &dyn ScsiTransport) -> Result<String
     let cdb_bytes = cdb::inquiry_vpd(0x80, 252);
     let mut buf = [0u8; 252];
     let result = dev.execute_read(&cdb_bytes, &mut buf, 10_000)?;
-    buf.get(..result.transferred)
+    buf.get(..result.good_transfer(buf.len())?)
         .and_then(parse_unit_serial)
         .ok_or_else(|| crate::error::TapeError::Refused {
             reason: "缺少有效 VPD 0x80 序列号".into(),
@@ -511,4 +512,48 @@ mod fc_port_tests {
         assert!(fc_target_port_in(&root, std::path::Path::new("../bad")).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_identity_response_cannot_identify_device() {
+    use crate::scsi::{device::ScsiResult, sense::SenseInfo};
+    struct InquiryPages(Vec<u8>, Vec<u8>);
+    impl ScsiTransport for InquiryPages {
+        fn identity(&self) -> &str {
+            "sim:FC INQUIRY"
+        }
+
+        fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+            unreachable!()
+        }
+
+        fn execute_read(&self, cdb: &[u8], buf: &mut [u8], _: u32) -> Result<ScsiResult> {
+            let page = match cdb {
+                [0x12, 1, 0x80, ..] => &self.0,
+                [0x12, 0, 0, ..] => &self.1,
+                _ => unreachable!(),
+            };
+            buf[..page.len()].copy_from_slice(page);
+            Ok(ScsiResult {
+                status: 2,
+                sense: SenseInfo::from_bytes(&[0x70, 0, 0]),
+                transferred: page.len(),
+                duration_ms: 0,
+            })
+        }
+
+        fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+            unreachable!()
+        }
+    }
+
+    let mut standard = vec![b' '; 36];
+    standard[0] = 8;
+    standard[4] = 31;
+    standard[8..11].copy_from_slice(b"IBM");
+    standard[16..20].copy_from_slice(b"TAPE");
+    let dev = InquiryPages(vec![8, 0x80, 0, 2, b'D', b'1'], standard);
+    assert!(read_unit_serial_checked(&dev).is_err());
+    assert!(standard_inquiry(&dev).is_err());
 }
