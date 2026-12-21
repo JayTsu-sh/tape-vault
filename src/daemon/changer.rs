@@ -1397,9 +1397,11 @@ impl Worker {
                                 self.control.serial,
                                 round
                             );
+                            let mut auto_fc_resume = false;
                             if !is_superseded_round_error(&error)
                                 && !matches!(error, crate::error::TapeError::OnboardPaused)
-                                && let Err(fdb_err) = runtime.block_on(
+                            {
+                                match runtime.block_on(
                                     self.control.catalog.mark_device_onboard_blocked(
                                         &self.control.serial,
                                         self.control.route,
@@ -1410,15 +1412,21 @@ impl Worker {
                                         },
                                         &format!("changer_fence_failed: {error}"),
                                     ),
-                                )
-                            {
-                                log::warn!(
-                                    "带库 {} 在阶段 changer_fence 写入 blocked 状态失败（原错误：{error}；FDB 错误：{fdb_err}）",
-                                    self.control.serial
-                                );
+                                ) {
+                                    Ok(Some(record)) => {
+                                        auto_fc_resume = record.auto_resume
+                                            && record.changer_target_port.is_some()
+                                    }
+                                    Ok(None) => {}
+                                    Err(fdb_err) => log::warn!(
+                                        "带库 {} 在阶段 changer_fence 写入 blocked 状态失败（原错误：{error}；FDB 错误：{fdb_err}）",
+                                        self.control.serial
+                                    ),
+                                }
                             }
                             permit.close(round);
                             self.event(ExecEvent::FenceFailed {
+                                auto_fc_resume,
                                 round,
                                 reason: error.to_string(),
                             });

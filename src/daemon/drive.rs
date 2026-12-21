@@ -1433,6 +1433,7 @@ impl Worker {
                                 permit.close(round);
                             }
                             self.event(ExecEvent::FenceFailed {
+                                auto_fc_resume: false,
                                 round,
                                 reason: error.to_string(),
                             });

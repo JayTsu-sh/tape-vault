@@ -1307,13 +1307,6 @@ fn poll_directories(running: &mut BTreeMap<String, Running>) -> Result<()> {
     Ok(())
 }
 
-fn is_dynamic_fc_changer(config: &LibrariesConfig, id: &str) -> bool {
-    config.dynamic
-        && config
-            .resolve_library(id)
-            .is_some_and(|lib| lib.changer_target_port.is_some())
-}
-
 /// 原子批量附加一组带库执行器：先在临时列表完成配置校验、实例号分配和协调器构建，
 /// 仅当全部成功时才一次性写入 `config`、`state.controls` 与 `running`，避免部分插入
 /// 导致失败时遗留无设备锁运行的执行器。
@@ -1360,9 +1353,6 @@ fn attach_runtimes_batch(
             cfg.cooldown,
             &runtime.exec,
         )?;
-        if is_dynamic_fc_changer(&next_config, &runtime.id) {
-            coordinator.enable_fc_fence_backoff();
-        }
         coordinator.set_scope(runtime.id.clone());
         let mut local_cfg = cfg.clone();
         local_cfg.coordination = Some(coordination);
@@ -1486,9 +1476,6 @@ pub fn run_with_library_hook(
             cfg.cooldown,
             &runtime.exec,
         )?;
-        if is_dynamic_fc_changer(&config, &runtime.id) {
-            coordinator.enable_fc_fence_backoff();
-        }
         coordinator.set_scope(runtime.id.clone());
         let mut directory = runtime
             .directory_file

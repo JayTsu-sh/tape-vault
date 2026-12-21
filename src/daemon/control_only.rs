@@ -596,7 +596,11 @@ fn reject(request: ExecRequest, events: &Sender<ExecEvent>) {
             let _ = reply.send(Err(ReadError::Busy("需要驱动器级写入执行器".into())));
         }
         ExecRequest::Takeover { round } => {
-            let _ = events.send(ExecEvent::FenceFailed { round, reason });
+            let _ = events.send(ExecEvent::FenceFailed {
+                round,
+                reason,
+                auto_fc_resume: false,
+            });
         }
         ExecRequest::Recover { round } => {
             let _ = events.send(ExecEvent::Lost { round, reason });

@@ -301,6 +301,8 @@ pub enum ExecEvent {
         round: u64,
     },
     FenceFailed {
+        /// The failed changer belongs to an automatically resumed FC admission.
+        auto_fc_resume: bool,
         round: u64,
         reason: String,
     },
