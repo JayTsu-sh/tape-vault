@@ -448,7 +448,14 @@ fn inventory_view(observation: &Observation) -> Value {
 fn monitor_view(record: &MonitorRecord) -> Value {
     json!({"error":record.error,"status":if record.error.is_some(){"error"}else{"ok"}})
 }
+#[cfg(test)]
+thread_local! {
+    pub(super) static INVENTORY_POINT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 async fn inventory_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<InventoryRecord>> {
+    #[cfg(test)]
+    INVENTORY_POINT_READS.set(INVENTORY_POINT_READS.get() + 1);
     let raw = tr.get(&inventory_key(ns, serial), false).await?;
     let record = if let Some(raw) = raw {
         if raw.len() > MAX_RECORD {
@@ -925,6 +932,17 @@ async fn current_changer_inventory_at(
     ns: Uuid,
     serial: &str,
 ) -> Result<Option<(DeviceClaim, InventoryRecord)>> {
+    let Some((claim, inventory)) = owned_changer_inventory_at(tr, ns, serial).await? else {
+        return Ok(None);
+    };
+    Ok(fresh_inventory(&inventory.observation.observed_at)?.then_some((claim, inventory)))
+}
+
+async fn owned_changer_inventory_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<(DeviceClaim, InventoryRecord)>> {
     let Some(claim) = inventory_changer_at(tr, ns, serial).await? else {
         return Ok(None);
     };
@@ -935,7 +953,7 @@ async fn current_changer_inventory_at(
     }) else {
         return Ok(None);
     };
-    Ok(fresh_inventory(&inventory.observation.observed_at)?.then_some((claim, inventory)))
+    Ok(Some((claim, inventory)))
 }
 
 fn fresh_inventory(observed_at: &str) -> Result<bool> {
@@ -1157,6 +1175,56 @@ pub(super) async fn current_ie_inventory_at(
     }))
 }
 
+/// One physical library in one read-only MOVE resolution transaction.
+/// Drop before any inventory or ownership mutation. Freshness is checked
+/// for each use, including when a previously future-dated sample becomes valid.
+pub(super) struct MoveInventory<'a> {
+    tr: &'a Transaction,
+    ns: Uuid,
+    serial: &'a str,
+    owned: tokio::sync::OnceCell<Option<(DeviceClaim, InventoryRecord)>>,
+}
+
+impl<'a> MoveInventory<'a> {
+    pub(super) fn new(tr: &'a Transaction, ns: Uuid, serial: &'a str) -> Self {
+        Self {
+            tr,
+            ns,
+            serial,
+            owned: Default::default(),
+        }
+    }
+
+    pub(super) fn scope(&self) -> (&'a Transaction, Uuid, &'a str) {
+        (self.tr, self.ns, self.serial)
+    }
+
+    async fn current(&self) -> Result<Option<(DeviceClaim, &Observation)>> {
+        let Some((claim, record)) = self
+            .owned
+            .get_or_try_init(|| owned_changer_inventory_at(self.tr, self.ns, self.serial))
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(fresh_inventory(&record.observation.observed_at)?
+            .then_some((*claim, &record.observation)))
+    }
+
+    pub(super) async fn barcode_location(
+        &self,
+        barcode: &str,
+    ) -> Result<Option<Option<(u8, u16)>>> {
+        Ok(self.current().await?.map(|(_, observed)| {
+            observed
+                .volumes
+                .iter()
+                .find(|volume| volume.barcode == barcode)
+                .map(|volume| (volume.element_type, volume.address))
+        }))
+    }
+}
+
 pub(super) async fn current_barcode_location_at(
     tr: &Transaction,
     ns: Uuid,
@@ -1278,28 +1346,27 @@ pub(super) struct DriveObservation<'a> {
     drive: Option<Drive>,
 }
 
-pub(super) async fn drive_observation_at<'a>(
-    tr: &'a Transaction,
-    ns: Uuid,
-    serial: &'a str,
-    barcode: &str,
-) -> Result<Option<DriveObservation<'a>>> {
-    let Some((changer_claim, inventory)) = current_changer_inventory_at(tr, ns, serial).await?
-    else {
-        return Ok(None);
-    };
-    let observed = inventory.observation;
-    Ok(Some(DriveObservation {
-        tr,
-        ns,
-        serial,
-        changer_claim,
-        observed_at: observed.observed_at,
-        drive: observed
-            .drives
-            .into_iter()
-            .find(|drive| drive.barcode.as_deref() == Some(barcode)),
-    }))
+impl<'a> MoveInventory<'a> {
+    pub(super) async fn drive_observation(
+        &self,
+        barcode: &str,
+    ) -> Result<Option<DriveObservation<'a>>> {
+        let Some((changer_claim, observed)) = self.current().await? else {
+            return Ok(None);
+        };
+        Ok(Some(DriveObservation {
+            tr: self.tr,
+            ns: self.ns,
+            serial: self.serial,
+            changer_claim,
+            observed_at: observed.observed_at.clone(),
+            drive: observed
+                .drives
+                .iter()
+                .find(|drive| drive.barcode.as_deref() == Some(barcode))
+                .cloned(),
+        }))
+    }
 }
 
 impl DriveObservation<'_> {
@@ -1372,7 +1439,10 @@ pub(super) async fn current_drive_mount_at(
     serial: &str,
     barcode: &str,
 ) -> Result<Option<(DriveMountProof, String)>> {
-    let Some(observation) = drive_observation_at(tr, ns, serial, barcode).await? else {
+    let Some(observation) = MoveInventory::new(tr, ns, serial)
+        .drive_observation(barcode)
+        .await?
+    else {
         return Ok(None);
     };
     observation.mount().await
@@ -1496,6 +1566,46 @@ pub(super) struct MoveSourceObservation {
     pub(super) storage_address: Option<u16>,
 }
 
+impl MoveInventory<'_> {
+    pub(super) async fn move_source(
+        &self,
+        barcode: &str,
+        robot_only: bool,
+        from_ie: bool,
+    ) -> Result<Option<MoveSourceObservation>> {
+        let Some((claim, observed)) = self.current().await? else {
+            return Ok(None);
+        };
+        let volume = observed
+            .volumes
+            .iter()
+            .find(|volume| volume.barcode == barcode);
+        let placement = move_source_proof(
+            self.tr,
+            self.ns,
+            self.serial,
+            robot_only,
+            from_ie,
+            (claim, observed),
+            volume,
+        )
+        .await?;
+        let storage_address =
+            if placement.is_none() && !from_ie && fresh_inventory(&observed.observed_at)? {
+                volume
+                    .filter(|volume| volume.element_type == 2)
+                    .map(|volume| volume.address)
+            } else {
+                None
+            };
+        Ok(Some(MoveSourceObservation {
+            placement,
+            storage_address,
+        }))
+    }
+}
+
+#[cfg(test)]
 pub(super) async fn current_move_source_at(
     tr: &Transaction,
     ns: Uuid,
@@ -1504,36 +1614,9 @@ pub(super) async fn current_move_source_at(
     robot_only: bool,
     from_ie: bool,
 ) -> Result<Option<MoveSourceObservation>> {
-    let Some((claim, inventory)) = current_changer_inventory_at(tr, ns, serial).await? else {
-        return Ok(None);
-    };
-    let observed = &inventory.observation;
-    let volume = observed
-        .volumes
-        .iter()
-        .find(|volume| volume.barcode == barcode);
-    let placement = move_source_proof(
-        tr,
-        ns,
-        serial,
-        robot_only,
-        from_ie,
-        (claim, observed),
-        volume,
-    )
-    .await?;
-    let storage_address =
-        if placement.is_none() && !from_ie && fresh_inventory(&observed.observed_at)? {
-            volume
-                .filter(|volume| volume.element_type == 2)
-                .map(|volume| volume.address)
-        } else {
-            None
-        };
-    Ok(Some(MoveSourceObservation {
-        placement,
-        storage_address,
-    }))
+    MoveInventory::new(tr, ns, serial)
+        .move_source(barcode, robot_only, from_ie)
+        .await
 }
 
 async fn move_source_proof(

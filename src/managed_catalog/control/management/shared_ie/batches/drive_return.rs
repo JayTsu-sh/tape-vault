@@ -2,7 +2,6 @@
 use super::*;
 use crate::managed_catalog::control::library_observations::{
     DriveMountProof, SourceEvidence, current_drive_mount_at, current_ie_inventory_at,
-    drive_observation_at,
 };
 use crate::managed_catalog::drive_ownership::recall::pending;
 use crate::scsi::transport::DriveMountGeneration;
@@ -543,15 +542,14 @@ pub(in super::super) async fn confirm_operation(
 }
 
 pub(super) async fn resolve(
-    tr: &Transaction,
-    ns: Uuid,
-    serial: &str,
+    inventory: &MoveInventory<'_>,
     barcode: &str,
     request: &PrepareMoveBatch,
     logical_filter: Option<Uuid>,
     prepared_home: Option<u16>,
 ) -> Result<Option<ResolvedSource>> {
-    let Some(observation) = drive_observation_at(tr, ns, serial, barcode).await? else {
+    let (tr, ns, serial) = inventory.scope();
+    let Some(observation) = inventory.drive_observation(barcode).await? else {
         return Ok(None);
     };
     let Some(drive) = observation.drive_serial() else {
@@ -715,9 +713,7 @@ pub(super) async fn check_binding(
         return Ok(BindingCheck::Rejected("source_proof_stale".into()));
     }
     let found = resolve(
-        tr,
-        ns,
-        serial,
+        &MoveInventory::new(tr, ns, serial),
         &path.plan.barcode,
         request,
         path.logical_library,
@@ -1059,9 +1055,7 @@ async fn drive_resolution_uses_current_mount_and_rechecks_each_attempt() {
     };
     let tr = catalog.db.create_trx().unwrap();
     let first = resolve(
-        &tr,
-        ns,
-        &serial,
+        &MoveInventory::new(&tr, ns, &serial),
         barcode,
         &request,
         None,
@@ -1076,9 +1070,7 @@ async fn drive_resolution_uses_current_mount_and_rechecks_each_attempt() {
     assert_eq!(mount.generation.0, [7; 24]);
     library_observations::invalidate_element_placements(&tr, ns, &serial);
     let retry = resolve(
-        &tr,
-        ns,
-        &serial,
+        &MoveInventory::new(&tr, ns, &serial),
         barcode,
         &request,
         None,
