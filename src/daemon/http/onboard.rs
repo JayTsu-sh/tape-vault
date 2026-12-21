@@ -2278,6 +2278,11 @@ async fn collect_fc_evidence(
     result.map(Some)
 }
 
+fn missing_drive_pr(drive: &crate::daemon::discovery::DiscoveredDrive) -> bool {
+    matches!(drive.paths.as_slice(),[path] if path.pr_unavailable && !drive.pr.pr_occupied && drive.pr.keys.is_empty()
+    && drive.pr.generation.is_none() && drive.pr.holder_key.is_none() && drive.pr.holder_type.is_none() && drive.pr.error.is_some())
+}
+
 impl FcNodeEvidence {
     fn read_pr(
         &mut self,
@@ -2296,19 +2301,11 @@ impl FcNodeEvidence {
                 .iter()
                 .any(|p| p.may_match(spec))
         };
-        // A host failure before READ KEYS supplied no PR observation.
-        // Never discard aliases, partial replies or positive registrations.
-        // A different locked node must still prove the drive in full.
-        self.report.drives.retain(|drive| {
-            !matches!(drive.paths.as_slice(),
-                [path] if path.pr_unavailable && !drive.pr.pr_occupied && drive.pr.keys.is_empty()
-                    && drive.pr.holder_key.is_none() && drive.pr.error.is_some()
-            )
-        });
         // A node with no changer can still prove a uniquely bound drive.
         for drive in &self.report.drives {
             let spec = DynamicDeviceSpec::drive(&drive.serial);
-            if !record.drive_serials.contains(&drive.serial)
+            if missing_drive_pr(drive)
+                || !record.drive_serials.contains(&drive.serial)
                 || drive.paths.len() != 1
                 || unresolved(&spec)
             {
@@ -2541,6 +2538,20 @@ async fn scan_fc_switch(
         nodes.push(evidence);
     }
     nodes.sort_by_key(|n| n.node);
+    // A failure before READ KEYS still leaves the INQUIRY evidence intact.
+    for drive in &record.drive_serials {
+        if discover::conflicting_drive_identity(
+            nodes
+                .iter()
+                .flat_map(|n| &n.report.drives)
+                .filter(|d| d.serial == *drive),
+        ) {
+            return Err(format!("驱动器 {drive} 的厂商或型号冲突"));
+        }
+    }
+    for node in &mut nodes {
+        node.report.drives.retain(|d| !missing_drive_pr(d));
+    }
     verify_fc_observations(&nodes, serial, original)?;
     let reports = nodes
         .iter_mut()
@@ -5309,6 +5320,7 @@ mod tests {
                 pr: ok_pr.clone(),
             }],
             drives: vec![DiscoveredDrive {
+                identity_conflict: false,
                 serial: "DRV-AMB-01".into(),
                 vendor: "IBM".into(),
                 product: "ULT3580-TD8".into(),
@@ -5384,6 +5396,7 @@ mod tests {
                 pr: ok_pr.clone(),
             }],
             drives: vec![DiscoveredDrive {
+                identity_conflict: false,
                 serial: "DRV-OK-01".into(),
                 vendor: "IBM".into(),
                 product: "ULT3580-TD8".into(),
@@ -5487,6 +5500,7 @@ mod tests {
                 pr: PrObservation::probe_error("SCSI INQUIRY on WWPN B failed"),
             }],
             drives: vec![DiscoveredDrive {
+                identity_conflict: false,
                 serial: "DRV-A01".into(),
                 vendor: "IBM".into(),
                 product: "ULT3580-TD8".into(),

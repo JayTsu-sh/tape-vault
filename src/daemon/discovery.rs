@@ -170,6 +170,8 @@ pub struct DiscoveredChanger {
 /// 节点上发现的未纳管磁带驱动器。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredDrive {
+    #[serde(default)]
+    pub identity_conflict: bool,
     pub serial: String,
     pub vendor: String,
     pub product: String,
@@ -2532,6 +2534,7 @@ fn discover_with_scope(
         paths: Vec<DiscoveredDevicePath>,
     }
     struct DriveAccum {
+        identity_conflict: bool,
         vendor: String,
         product: String,
         revision: String,
@@ -2749,11 +2752,22 @@ fn discover_with_scope(
             entry.paths.push(path_entry);
         } else {
             let entry = drives.entry(serial).or_insert_with(|| DriveAccum {
-                vendor: inq.vendor,
-                product: inq.product,
+                identity_conflict: false,
+                vendor: String::new(),
+                product: String::new(),
                 revision: inq.revision,
                 paths: Vec::new(),
             });
+            for (saved, next) in [
+                (&mut entry.vendor, inq.vendor),
+                (&mut entry.product, inq.product),
+            ] {
+                if saved.is_empty() {
+                    *saved = next;
+                } else if !next.is_empty() && *saved != next {
+                    entry.identity_conflict = true;
+                }
+            }
             entry.paths.push(path_entry);
         }
     }
@@ -2798,6 +2812,7 @@ fn discover_with_scope(
             let multipath_ambiguous = acc.paths.len() > 1;
             let pr = aggregate_pr_observations(&acc.paths);
             DiscoveredDrive {
+                identity_conflict: acc.identity_conflict,
                 serial,
                 vendor: acc.vendor,
                 product: acc.product,

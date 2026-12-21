@@ -43,6 +43,27 @@ pub(super) fn loaded_drive_blocker(serial: &str) -> BlockingReason {
     }
 }
 
+pub(super) fn conflicting_drive_identity<'a>(
+    copies: impl Iterator<Item = &'a DiscoveredDrive>,
+) -> bool {
+    let mut vendor = None;
+    let mut product = None;
+    for drive in copies {
+        if drive.identity_conflict {
+            return true;
+        }
+        for (saved, value) in [
+            (&mut vendor, drive.vendor.trim()),
+            (&mut product, drive.product.trim()),
+        ] {
+            if !value.is_empty() && *saved.get_or_insert(value) != value {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// 单节点单条换带器路径的详细观测（含 FC 目标端口、端口读取错误及逐路径 DVCID 结果）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateChangerPath {
@@ -1137,16 +1158,7 @@ pub fn aggregate_cluster_discovery(
             let Some(copies) = drives_by_serial.get(serial) else {
                 continue;
             };
-            let conflicts = |field: fn(&DiscoveredDrive) -> &str| {
-                let mut values = copies
-                    .values()
-                    .map(|d| field(d).trim())
-                    .filter(|v| !v.is_empty());
-                values
-                    .next()
-                    .is_some_and(|first| values.any(|v| v != first))
-            };
-            if conflicts(|d| &d.vendor) || conflicts(|d| &d.product) {
+            if conflicting_drive_identity(copies.values().copied()) {
                 blocking_reasons.push(BlockingReason {
                     code: "drive_identity_conflict".into(),
                     message: format!("序列号 {serial} 的驱动器路径报告了不同的厂商或型号"),
@@ -1518,6 +1530,7 @@ mod tests {
 
     fn drive(serial: &str, path: &str, pr: PrObservation) -> DiscoveredDrive {
         DiscoveredDrive {
+            identity_conflict: false,
             serial: serial.to_owned(),
             vendor: "IBM".to_owned(),
             product: "ULTRIUM-HH8".to_owned(),
