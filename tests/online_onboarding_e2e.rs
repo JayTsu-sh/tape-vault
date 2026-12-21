@@ -3258,7 +3258,7 @@ async fn partial_owner_scenario(committed: bool) {
         }
     });
     let (status, body) = http_request(
-        peer.addr,
+        if committed { partial.addr } else { peer.addr },
         "POST",
         &format!("{prefix}/pools"),
         &scoped,
@@ -6092,22 +6092,25 @@ async fn fc_onboard_switch_survives_short_fence_cooldown() {
     let failed = Arc::new(AtomicBool::new(false));
     let original = "0x5000a00000000001";
     let alternate = "0x5000a00000000002";
-    topology.attach_custom(1, "/dev/sg10", Some(serial.clone()), Some(original), {
-        let lib = lib.clone();
-        let failed = failed.clone();
-        move || {
-            let changer = lib.changer_as(1);
-            if failed.load(Ordering::Acquire) {
-                changer.inject(Fault {
-                    opcode: opcode::PERSISTENT_RESERVE_IN,
-                    action: FaultAction::HostError(3),
-                    after: 0,
-                    remaining: 0,
-                });
+    for node in [1u64, 3] {
+        lib.set_changer_pr_nexus(node as u32, 0x5000000000000000 + node, 1);
+        topology.attach_custom(node, "/dev/sg10", Some(serial.clone()), Some(original), {
+            let lib = lib.clone();
+            let failed = failed.clone();
+            move || {
+                let changer = lib.changer_as(node as u32);
+                if failed.load(Ordering::Acquire) {
+                    changer.inject(Fault {
+                        opcode: opcode::PERSISTENT_RESERVE_IN,
+                        action: FaultAction::HostError(3),
+                        after: 0,
+                        remaining: 0,
+                    });
+                }
+                Ok(Box::new(changer))
             }
-            Ok(Box::new(changer))
-        }
-    });
+        });
+    }
     lib.set_changer_pr_nexus(2, 0x5000000000000002, 2);
     topology.attach_changer(2, "/dev/sg12", &lib, 2, Some(alternate));
     topology.attach_drive(2, "/dev/sg11", &lib, 0, 2, None);
@@ -6136,5 +6139,69 @@ async fn fc_onboard_switch_survives_short_fence_cooldown() {
     let online = wait_onboard_phase_online(addr, &serial, true).await;
     assert_eq!(online["namespace"], admission["namespace"]);
     assert_eq!(online["changer_target_port"], alternate);
+    cluster.shutdown();
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn partial_pr_and_duplicate_drive_claims_reject_put_before_registration() {
+    use tape_rs::scsi::{
+        cdb::opcode,
+        onboarding_test_fixture::{Fault, FaultAction},
+    };
+    boot_fdb();
+    let catalog =
+        Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
+    let topology = SimTopology::new();
+    let a = "0x5000a00000000001";
+    let b = "0x5000a00000000002";
+    let serial = "CH-PARTIAL";
+    let good = SimLibrary::with_serials(serial, vec!["DR-P".into()], 2, 1);
+    good.enable_changer_pr();
+    topology.attach_changer(1, "/dev/sg10", &good, 1, Some(a));
+    topology.attach_drive(1, "/dev/sg11", &good, 0, 1, None);
+    let busy = SimLibrary::with_serials(serial, vec!["DR-P".into()], 2, 1);
+    busy.enable_changer_pr();
+    reservation::fence(&busy.changer_as(2), reservation::ReservationKey::new(2, 42)).unwrap();
+    topology.attach_custom(2, "/dev/sg12", Some(serial.into()), Some(b), move || {
+        let changer = busy.changer_as(2);
+        changer.inject(Fault {
+            opcode: opcode::PERSISTENT_RESERVE_IN,
+            action: FaultAction::HostError(3),
+            after: 1,
+            remaining: 1,
+        });
+        Ok(Box::new(changer))
+    });
+    for (node, other) in [(1, "CH-A"), (3, "CH-B")] {
+        let lib = SimLibrary::with_serials(other, vec!["DR-SHARED".into()], 2, 1);
+        lib.enable_changer_pr();
+        topology.attach_changer(node, "/dev/sg20", &lib, 1, Some(a));
+        if node == 3 {
+            topology.attach_drive(node, "/dev/sg21", &lib, 0, 1, None);
+        }
+    }
+    let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
+    for id in [serial, "CH-A", "CH-B"] {
+        for input in [json!({"changer_target_port":a}), json!({})] {
+            let (status, body) = http_request(
+                cluster.follower_addr(),
+                "PUT",
+                &format!("/admin/libraries/{id}/onboarding"),
+                &[],
+                Some(&input),
+            )
+            .await;
+            assert!(matches!(status, 409 | 412), "{id} {status} {body}");
+            assert!(
+                catalog
+                    .get_library_onboard_by_serial(id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(catalog.get_managed_library(id).await.unwrap().is_none());
+        }
+    }
     cluster.shutdown();
 }
