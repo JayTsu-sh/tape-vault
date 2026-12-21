@@ -1126,6 +1126,7 @@ fn remember_sg_serial(path: PathBuf, identity: SgPathIdentity, serial: Option<St
     }
 }
 
+fn same_sg_snapshot(next:&Arc<SgPathSnapshot>,old:&Arc<SgPathSnapshot>)->bool {Arc::ptr_eq(next,old) || (next.stamp==old.stamp && next.by_serial==old.by_serial && next.unresolved==old.unresolved)}
 fn current_sg_snapshot() -> Result<(Arc<SgPathSnapshot>, u64)> {
     let mut hints = sg_serial_hints().lock().unwrap_or_else(|e| e.into_inner());
     let previous = hints.snapshot.clone();
@@ -1142,7 +1143,7 @@ fn current_sg_snapshot() -> Result<(Arc<SgPathSnapshot>, u64)> {
         SgPathIdentity::capture,
     );
     if !changed.get()
-        && !matches!((&snapshot, previous), (Ok(next), Some(old)) if Arc::ptr_eq(next, &old))
+        && !matches!((&snapshot, previous), (Ok(next), Some(old)) if same_sg_snapshot(next,&old))
     {
         SG_SCOPE_REVISION.fetch_add(1, Ordering::Release);
     }
@@ -3720,6 +3721,17 @@ mod tests {
 
     #[test]
     fn discovery_preserves_cdb_timeout(){assert_eq!(remaining_discovery_timeout(Some(Instant::now()+Duration::from_millis(120)),60000).unwrap(),60000);}
+    #[test]
+    fn unchanged_sg_refresh_keeps_read_window() {
+        let mut hints=SgSerialHints::default();
+        let path=PathBuf::from("/dev/sg1");
+        hints.remember(path.clone(),test_tape_identity(&path),Some("D".into()));
+        let snapshot=|hints:&mut SgSerialHints, count:usize| hints.scoped_snapshot(||None,||Ok((1..=count).map(|i|PathBuf::from(format!("/dev/sg{i}"))).collect()),|p|Ok(test_tape_identity(p))).unwrap();
+        let first=snapshot(&mut hints,1);
+        let refresh=snapshot(&mut hints,1);
+        assert!(same_sg_snapshot(&first,&refresh));
+        assert!(!same_sg_snapshot(&first,&snapshot(&mut hints,2)));
+    }
     #[test]
     fn discovery_deadline_stops_later_targets_after_current_probe_returns() {
         let (entered, started) = std::sync::mpsc::channel();
