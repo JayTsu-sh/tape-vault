@@ -181,7 +181,7 @@ impl FenceTransport<'_> {
     fn path_unchanged(&self) -> bool {
         match self.dispatch_nexus {
             Some(path) => path.is_bound_to(self.io),
-            None => self.io.pr_target_port().is_none() && self.io.pr_initiator_port().is_none(),
+            None => !self.io.has_fc_path(),
         }
     }
 
@@ -398,10 +398,7 @@ impl ScsiTransport for FenceTransport<'_> {
             } else {
                 None
             };
-            if matches!(self.mode, FenceMode::Initial)
-                && nexus.is_none()
-                && (self.io.pr_target_port().is_some() || self.io.pr_initiator_port().is_some())
-            {
+            if matches!(self.mode, FenceMode::Initial) && nexus.is_none() && self.io.has_fc_path() {
                 return Err(TapeError::NotReady(
                     "首次 REGISTER 缺少完整 FC 发令路径".into(),
                 ));
@@ -508,9 +505,7 @@ pub(super) fn fence_after_intent(
         None
     };
     let dispatch_nexus = onboard_changer_nexus.or_else(|| FcPrNexus::read(device));
-    if dispatch_nexus.is_none()
-        && (device.pr_target_port().is_some() || device.pr_initiator_port().is_some())
-    {
+    if dispatch_nexus.is_none() && device.has_fc_path() {
         return Err(TapeError::NotReady("接管缺少完整 FC 发令路径".into()));
     }
     let registrations = match &plan {
@@ -947,8 +942,7 @@ pub(super) async fn fence_acquire(
         return Ok(None);
     };
     let path = FcPrNexus::read(device);
-    let incomplete = path.is_none()
-        && (device.pr_target_port().is_some() || device.pr_initiator_port().is_some());
+    let incomplete = path.is_none() && device.has_fc_path();
     if incomplete && matches!(work, DeviceAcquireWork::Waiting(_)) {
         return Err(TapeError::NotReady("加载缺少完整 FC 发令路径".into()));
     }
@@ -1083,6 +1077,9 @@ pub(super) async fn fence_acquire(
         .map_err(self::catalog)
     };
     let preflight = |cdb: &[u8]| {
+        if path.is_none() && device.has_fc_path() {
+            return Err(TapeError::NotReady("加载期间 FC 路径已变化".into()));
+        }
         if let Some(nexus) = path
             && cdb.first() == Some(&crate::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT)
         {
@@ -2466,6 +2463,13 @@ async fn initial_register_waits_for_fc_target() {
 }
 
 #[cfg(test)]
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟 FC"]
+async fn initial_register_blocks_after_fc_metadata_loss() {
+    check_initial_response(Some(2)).await;
+}
+
+#[cfg(test)]
 async fn check_initial_response(response: Option<u8>) {
     use crate::managed_catalog::{
         CatalogError, LibraryOnboardInput, LibraryOnboardOutcome, ManagedCatalog,
@@ -2484,12 +2488,18 @@ async fn check_initial_response(response: Option<u8>) {
     }
 
     impl<T: ScsiTransport> ScsiTransport for RetryGate<'_, T> {
+        fn opened_fc_target(&self) -> Option<u64> {
+            self.device.pr_target_port().map(|p| p.wwpn)
+        }
         fn pr_initiator_port(&self) -> Option<u64> {
+            if self.response == Some(2) {
+                return None;
+            }
             self.device.pr_initiator_port()
         }
 
         fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
-            if self.response == Some(1) {
+            if matches!(self.response, Some(1 | 2)) {
                 return None;
             }
             let mut port = self.device.pr_target_port()?;
@@ -2574,7 +2584,7 @@ async fn check_initial_response(response: Option<u8>) {
         };
         let sim = SimLibrary::new(1, 1, 1);
         let device = sim.drive_as(0, 1);
-        if !matches!(response, Some(0 | 1)) {
+        if !matches!(response, Some(0 | 1 | 2)) {
             device.inject(Fault {
                 opcode: opcode::PERSISTENT_RESERVE_OUT,
                 action: FaultAction::CheckCondition {
@@ -2600,7 +2610,7 @@ async fn check_initial_response(response: Option<u8>) {
             .await
             .unwrap();
         let result = fence_after_intent(&control, &drive, &io, a, plan, &empty);
-        if matches!(response, Some(0 | 1)) {
+        if matches!(response, Some(0 | 1 | 2)) {
             assert_eq!(io.writes.load(Ordering::Relaxed), 0);
             assert!(result.is_err());
             let restored = sim.drive_as(0, 1);
@@ -2752,7 +2762,7 @@ async fn paused_fence_case(case: PausePoint) {
                 issued: Cell::new(false),
                 retrying_register: Cell::new(false),
                 initial_nexus: Cell::new(None),
-                dispatch_nexus: None,
+                dispatch_nexus: Some(nexus),
                 registrations: Vec::new(),
                 local_registration: None,
                 required_scope: None,

@@ -90,6 +90,17 @@ pub trait ScsiTransport {
         Ok(false)
     }
 
+    /// WWPN verified at open. A later sysfs failure cannot convert this path to non-FC.
+    fn opened_fc_target(&self) -> Option<u64> {
+        None
+    }
+
+    fn has_fc_path(&self) -> bool {
+        self.opened_fc_target().is_some()
+            || self.pr_target_port().is_some()
+            || self.pr_initiator_port().is_some()
+    }
+
     /// FC initiator port of this specific device path, if known.
     fn pr_initiator_port(&self) -> Option<u64> {
         None
@@ -261,6 +272,9 @@ pub(crate) fn changes_session(cdb: &[u8]) -> bool {
 }
 
 impl ScsiTransport for ScsiDevice {
+    fn opened_fc_target(&self) -> Option<u64> {
+        self.opened_fc_target
+    }
     fn pr_initiator_port(&self) -> Option<u64> {
         // Read the SCSI host from the open fd, rather than trusting an sg number.
         let address = self.scsi_address().ok()?;

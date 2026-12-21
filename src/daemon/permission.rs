@@ -243,6 +243,9 @@ impl GuardedTransport {
 }
 
 impl ScsiTransport for GuardedTransport {
+    fn opened_fc_target(&self) -> Option<u64> {
+        self.inner.opened_fc_target()
+    }
     fn pr_initiator_port(&self) -> Option<u64> {
         self.inner.pr_initiator_port()
     }

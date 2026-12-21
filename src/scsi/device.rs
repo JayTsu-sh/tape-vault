@@ -85,6 +85,7 @@ pub struct DirectIoStats {
 
 /// SCSI 通用设备
 pub struct ScsiDevice {
+    pub(crate) opened_fc_target: Option<u64>,
     fd: OwnedFd,
     path: String,
     direct: [AtomicU64; 2],
@@ -244,6 +245,7 @@ impl ScsiDevice {
 
     fn with_fd(fd: OwnedFd, path: &str) -> Self {
         Self {
+            opened_fc_target: None,
             fd,
             path: path.to_string(),
             direct: std::array::from_fn(|_| AtomicU64::new(0)),

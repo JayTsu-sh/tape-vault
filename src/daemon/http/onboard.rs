@@ -2457,8 +2457,12 @@ impl FcNodeEvidence {
             if port == original {
                 match factory
                     .open_scoped_read_until(&spec, deadline)
-                    .and_then(|d| read_switch_pr(d.as_ref(), path.pr.as_ref()))
-                {
+                    .and_then(|d| {
+                        if path.fc_nexus.is_some() {
+                            verify_observed_nexus(d.as_ref(), path)?;
+                        }
+                        read_switch_pr(d.as_ref(), path.pr.as_ref())
+                    }) {
                     Ok(pr) => self.original_pr = Some(pr),
                     Err(e) if fc_read_unavailable(&e) => {}
                     Err(e) => return Err(e.to_string()),

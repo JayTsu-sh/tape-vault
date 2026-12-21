@@ -848,8 +848,14 @@ impl SgPathIdentity {
     }
 
     fn open_verified(&self, path: &Path, display: &str) -> Result<ScsiDevice> {
-        let dev = ScsiDevice::open(display)?;
+        let mut dev = ScsiDevice::open(display)?;
         self.verify(&Self::capture(path)?, &dev.scsi_address()?)?;
+        if let Ok(Some(port)) = &self.wwpn {
+            dev.opened_fc_target = Some(
+                u64::from_str_radix(port.trim_start_matches("0x"), 16)
+                    .map_err(|_| TapeError::NotReady("FC WWPN 无效".into()))?,
+            );
+        }
         Ok(dev)
     }
 }
@@ -1611,6 +1617,9 @@ struct ScopedSgTransport {
 }
 
 impl ScsiTransport for ScopedSgTransport {
+    fn opened_fc_target(&self) -> Option<u64> {
+        self.inner.opened_fc_target()
+    }
     fn pr_initiator_port(&self) -> Option<u64> {
         self.inner.pr_initiator_port()
     }
@@ -2114,6 +2123,9 @@ struct RecordingTransport {
 
 #[cfg(any(test, feature = "onboarding-test-fixtures"))]
 impl ScsiTransport for RecordingTransport {
+    fn opened_fc_target(&self) -> Option<u64> {
+        self.inner.opened_fc_target()
+    }
     fn pr_initiator_port(&self) -> Option<u64> {
         self.inner.pr_initiator_port()
     }
@@ -2552,6 +2564,9 @@ struct DiscoveryTransport {
 }
 
 impl ScsiTransport for DiscoveryTransport {
+    fn opened_fc_target(&self) -> Option<u64> {
+        self.inner.opened_fc_target()
+    }
     fn pr_initiator_port(&self) -> Option<u64> {
         self.inner.pr_initiator_port()
     }

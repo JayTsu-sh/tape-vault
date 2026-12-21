@@ -690,6 +690,12 @@ impl FcPrNexus {
     pub(crate) fn read(dev: &dyn ScsiTransport) -> Option<Self> {
         let initiator = dev.pr_initiator_port()?;
         let target = dev.pr_target_port()?;
+        if dev
+            .opened_fc_target()
+            .is_some_and(|wwpn| wwpn != target.wwpn)
+        {
+            return None;
+        }
         let relative_target = target
             .relative_id
             .or_else(|| super::inquiry::read_fc_relative_target_port(dev, target.wwpn))?;
