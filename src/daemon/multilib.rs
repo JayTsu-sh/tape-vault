@@ -1443,7 +1443,7 @@ fn attach_runtimes_batch(
     running: &mut BTreeMap<String, Running>,
     library: LibraryConfig,
     added: Vec<LibraryRuntime>,
-    mut next_instance: impl FnMut() -> Result<u64>,
+    reserve_instances: impl FnOnce(usize) -> Result<std::ops::RangeInclusive<u64>>,
 ) -> Result<()> {
     let mut next_config = config.clone();
     next_config.register_library(library)?;
@@ -1463,6 +1463,15 @@ fn attach_runtimes_batch(
         }
     }
 
+    let count = added
+        .iter()
+        .filter(|runtime| !running.contains_key(&runtime.id))
+        .count();
+    let mut instances = if count == 0 {
+        None
+    } else {
+        Some(reserve_instances(count)?)
+    };
     let mut staged: Vec<(String, Running)> = Vec::with_capacity(added.len());
     for runtime in added {
         if running.contains_key(&runtime.id) {
@@ -1474,7 +1483,10 @@ fn attach_runtimes_batch(
         };
         let mut coordinator = Coordinator::new(
             cfg.id,
-            next_instance()?,
+            instances
+                .as_mut()
+                .and_then(Iterator::next)
+                .ok_or_else(|| invalid("执行实例号批次不足"))?,
             coordination.clone(),
             cfg.cooldown,
             &runtime.exec,
@@ -1944,7 +1956,7 @@ pub fn run_with_library_hook(
                         &mut running,
                         library,
                         added,
-                        || store.next_instance(),
+                        |count| store.reserve_instances(count),
                     )
                 };
                 let _ = reply.send(result);
@@ -4375,6 +4387,68 @@ mod tests {
     }
 
     #[test]
+    fn hot_attach_reserves_instances_in_one_commit() {
+        let mut config = LibrariesConfig::empty();
+        let cfg = NodeConfig {
+            id: 1,
+            peers: vec![1],
+            tick: Duration::from_millis(50),
+            heartbeat_ticks: 2,
+            election_ticks: 10,
+            cooldown: Duration::from_millis(50),
+            snapshot: SnapshotPolicy::default(),
+            shutdown_grace: Duration::from_secs(5),
+            coordination: Some(CoordinationConfig {
+                group: "test-group".into(),
+                validity: Duration::from_secs(5),
+            }),
+            drives: 0,
+            directory_file: None,
+            status_file: None,
+        };
+        let mut state = ClusterState::new(&config);
+        let mut running = BTreeMap::new();
+
+        let drives: Vec<_> = (0..64).map(|n| format!("D{n}")).collect();
+        let library = LibraryConfig {
+            changer_serial: "LIB".into(),
+            changer_target_port: None,
+            drive_serials: drives.clone(),
+        };
+        let (sender, _receiver) = mpsc::channel();
+        let batch = std::iter::once("LIB".to_owned())
+            .chain(drives.iter().map(|d| format!("@drive/LIB/{d}")))
+            .map(|id| LibraryRuntime {
+                id: id.clone(),
+                group: id,
+                drives: 1,
+                directory_file: None,
+                exec: sender.clone(),
+                status: Arc::new(std::sync::Mutex::new(RaftNodeStatus::default())),
+            })
+            .collect();
+        let mut calls = 0;
+        let start = Instant::now();
+        attach_runtimes_batch(
+            &mut config,
+            &cfg,
+            &mut state,
+            &mut running,
+            library,
+            batch,
+            |count| {
+                assert_eq!(count, 65);
+                calls += 1;
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(1..=65)
+            },
+        )
+        .unwrap();
+        assert_eq!(running.len(), 65);
+        assert_eq!(calls, 1, "{:?}", start.elapsed());
+    }
+
+    #[test]
     fn attach_runtimes_batch_is_atomic_on_second_runtime_failure() {
         let mut config = LibrariesConfig::empty();
         let cfg = NodeConfig {
@@ -4402,7 +4476,7 @@ mod tests {
             drive_serials: vec!["DRV-A".into(), "DRV-B".into()],
         };
 
-        // Case 1: next_instance() fails on the 2nd runtime.
+        // Case 1: durable batch allocation fails before staging.
         let (tx1, _rx1) = mpsc::channel();
         let (tx2, _rx2) = mpsc::channel();
         let batch1 = vec![
@@ -4423,7 +4497,6 @@ mod tests {
                 status: Arc::new(std::sync::Mutex::new(RaftNodeStatus::default())),
             },
         ];
-        let mut calls = 0u64;
         let err = attach_runtimes_batch(
             &mut config,
             &cfg,
@@ -4431,13 +4504,9 @@ mod tests {
             &mut running,
             lib.clone(),
             batch1,
-            || {
-                calls += 1;
-                if calls == 2 {
-                    Err(invalid("injected next_instance failure on 2nd runtime"))
-                } else {
-                    Ok(calls)
-                }
+            |count| {
+                assert_eq!(count, 2);
+                Err(invalid("injected next_instance failure"))
             },
         )
         .unwrap_err();
@@ -4478,7 +4547,7 @@ mod tests {
                 status: Arc::new(std::sync::Mutex::new(RaftNodeStatus::default())),
             },
         ];
-        let mut next_id = 10u64;
+
         let err = attach_runtimes_batch(
             &mut config,
             &cfg,
@@ -4486,10 +4555,7 @@ mod tests {
             &mut running,
             lib.clone(),
             batch2,
-            || {
-                next_id += 1;
-                Ok(next_id)
-            },
+            |_| Ok(11..=12),
         )
         .unwrap_err();
         assert!(!err.to_string().is_empty());
@@ -4531,7 +4597,7 @@ mod tests {
                 &mut running,
                 lib,
                 batch_dup,
-                || Ok(99),
+                |_| panic!("重复作用域不应分配实例号"),
             )
             .is_err()
         );
