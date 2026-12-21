@@ -1939,6 +1939,7 @@ mod onboard_proof_tests {
         for fault in [
             ReadFault::ForeignInitiator,
             ReadFault::LostUa,
+            ReadFault::TrailingKeys,
             ReadFault::TruncatedKeys,
             ReadFault::ChangedGeneration,
             ReadFault::ExtraRegistration,

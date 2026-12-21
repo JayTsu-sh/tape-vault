@@ -153,10 +153,13 @@ fn pr_payload(raw: &[u8]) -> Result<(u32, &[u8])> {
     })?;
     let generation = u32::from_be_bytes(header[..4].try_into().expect("PR generation"));
     let length = u32::from_be_bytes(header[4..].try_into().expect("PR length")) as usize;
-    let payload = raw[8..].get(..length).ok_or(TapeError::InvalidResponse {
-        expected: length.saturating_add(8),
-        actual: raw.len(),
-    })?;
+    let payload =
+        (raw.len() - 8 == length)
+            .then_some(&raw[8..])
+            .ok_or(TapeError::InvalidResponse {
+                expected: length.saturating_add(8),
+                actual: raw.len(),
+            })?;
     Ok((generation, payload))
 }
 
@@ -555,6 +558,7 @@ pub(crate) mod onboard_pr_fixture {
     pub(crate) enum ReadFault {
         ForeignInitiator,
         LostUa,
+        TrailingKeys,
         TruncatedKeys,
         ChangedGeneration,
         ExtraRegistration,
@@ -600,6 +604,10 @@ pub(crate) mod onboard_pr_fixture {
                             0x72, 6, 0x2a, 3, 0, 0, 0, 0,
                         ]))),
                     });
+                }
+                (Some(ReadFault::TrailingKeys), SA_IN_READ_KEYS) => {
+                    data[16..24].copy_from_slice(&999u64.to_be_bytes());
+                    reply.transferred = 24;
                 }
                 (Some(ReadFault::TruncatedKeys), SA_IN_READ_KEYS) => {
                     data[4..8].copy_from_slice(&16u32.to_be_bytes());
