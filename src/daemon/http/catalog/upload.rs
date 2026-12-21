@@ -143,8 +143,9 @@ pub(super) async fn status(
             json!({"error":"method_not_allowed"}),
         );
     }
-    let Some(route) = ctx.route(&serial) else {
-        return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
+    let route = match queries::file_route(&ctx, &serial, "library_not_found").await {
+        Ok(route) => route,
+        Err(error) => return error,
     };
     let intent = match parse(&request, &serial, route) {
         Ok(intent) => intent,
@@ -183,8 +184,9 @@ pub(super) async fn receipt(
             json!({"error":"method_not_allowed"}),
         );
     }
-    let Some(route) = ctx.route(&serial) else {
-        return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
+    let route = match queries::file_route(&ctx, &serial, "library_not_found").await {
+        Ok(route) => route,
+        Err(error) => return error,
     };
     let intent = match parse(&request, &serial, route) {
         Ok(value) => value,

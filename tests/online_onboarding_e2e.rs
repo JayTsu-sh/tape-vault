@@ -3277,7 +3277,9 @@ async fn partial_owner_scenario(committed: bool) {
         let serial = serial_b.clone();
         let endpoints = [partial.addr.to_string(), peer.addr.to_string()];
         tokio::task::spawn_blocking(move || {
-            use tape_rs::client::fdb::FdbClient;
+            use tape_rs::client::fdb::{
+                FdbClient, ListObjectsOptions, UploadCondition, UploadStatus,
+            };
             let mounted = FdbClient::new([endpoints[1].clone()])
                 .unwrap()
                 .with_logical_library(ll_id)
@@ -3291,7 +3293,35 @@ async fn partial_owner_scenario(committed: bool) {
                 .unwrap()
                 .unwrap();
             let actual = reader.node_attributes(&serial, pool_id, "/").unwrap();
+            let stat = mounted.stat(&serial, pool_id, "/").unwrap().unwrap();
+            let state = std::env::temp_dir().join(format!("partial-upload-{}", Uuid::new_v4()));
+            std::fs::create_dir(&state).unwrap();
+            let body = state.join("source");
+            std::fs::write(&body, b"partial-owner").unwrap();
+            let journal = state.join("upload");
+            let prepared = mounted
+                .prepare_file(
+                    &serial,
+                    pool_id,
+                    "/file",
+                    &body,
+                    UploadCondition::Create {
+                        namespace: Uuid::parse_str(stat["namespace"].as_str().unwrap()).unwrap(),
+                        parent: Uuid::parse_str(stat["id"].as_str().unwrap()).unwrap(),
+                    },
+                    None,
+                    &journal,
+                )
+                .unwrap();
+            assert!(mounted.saved_receipt(&journal).unwrap().is_none());
+            let receipt = reader.saved_receipt(&journal);
+            let status = reader.status(&prepared);
+            let listing = reader.list_objects_v2(&serial, pool_id, &ListObjectsOptions::default());
+            std::fs::remove_dir_all(state).unwrap();
             assert_eq!(actual, Some(attributes));
+            assert!(receipt.unwrap().is_none());
+            assert!(matches!(status.unwrap(), UploadStatus::Unconfirmed));
+            assert_eq!(listing.unwrap()["key_count"], 0);
         })
         .await
         .unwrap();
@@ -3452,7 +3482,10 @@ async fn partial_owner_scenario(committed: bool) {
         tokio::task::spawn_blocking(move || {
             use tape_rs::client::{
                 FileVersion,
-                fdb::{FdbClient, NodeCondition, RenameCondition, RenameSpec},
+                fdb::{
+                    FdbClient, ListObjectsOptions, NodeCondition, RenameCondition, RenameSpec,
+                    UploadCondition, UploadStatus,
+                },
             };
             let mounted = FdbClient::new([endpoints[1].clone()])
                 .unwrap()
@@ -3508,17 +3541,55 @@ async fn partial_owner_scenario(committed: bool) {
             assert!(reader.rename_status(&prepared).unwrap().is_none());
             let renamed = mounted.run_rename_saved(&rename).unwrap();
             let actual_rename = reader.rename_status(&prepared).unwrap();
+            let FileVersion::Fdb {
+                namespace,
+                inode: parent,
+                ..
+            } = version("/")
+            else {
+                unreachable!()
+            };
+            let body = root.join("body");
+            std::fs::write(&body, b"original upload").unwrap();
+            let journal = root.join("upload");
+            let upload = mounted
+                .prepare_file(
+                    &serial,
+                    pool,
+                    "/file",
+                    &body,
+                    UploadCondition::Create { namespace, parent },
+                    None,
+                    &journal,
+                )
+                .unwrap();
+            let committed = mounted.upload_saved(&journal).unwrap();
+            // Lose only the local acknowledgement. The query must use the original FDB receipt.
+            std::fs::remove_file(journal.join("receipt.json")).unwrap();
+            let receipt = reader.saved_receipt(&journal);
+            let status = reader.status(&upload);
+            let list = reader.list_objects_v2(&serial, pool, &ListObjectsOptions::default());
+            let attr = reader.node_attributes(&serial, pool, "/file").unwrap();
             assert_eq!(actual.as_ref(), Some(&result));
             assert_eq!(actual_rename.as_ref(), Some(&renamed));
             assert_eq!(
-                reader
-                    .node_attributes(&serial, pool, "/new")
-                    .unwrap()
-                    .unwrap(),
+                attr.unwrap(),
                 mounted
-                    .node_attributes(&serial, pool, "/new")
+                    .node_attributes(&serial, pool, "/file")
                     .unwrap()
                     .unwrap()
+            );
+            let recovered = receipt.unwrap().unwrap();
+            assert_eq!(recovered.operation(), committed.operation());
+            assert_eq!(recovered.version(), committed.version());
+            assert_eq!(recovered.details(), committed.details());
+            assert!(matches!(status.unwrap(), UploadStatus::Committed(1)));
+            assert!(
+                list.unwrap()["contents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["key"] == "file")
             );
             std::fs::remove_dir_all(root).unwrap();
         })
