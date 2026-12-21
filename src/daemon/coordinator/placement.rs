@@ -39,7 +39,11 @@ fn provisional(
     let mut result = BTreeMap::new();
     let mut counts = BTreeMap::<(&str, u64), usize>::new();
     for (scope, row) in rows {
-        if let Some(node) = row.owner.filter(|n| row.candidates.contains(n)) {
+        if let Some(node) = row
+            .owner
+            .filter(|n| row.candidates.contains(n))
+            .or_else(|| (row.candidates.len() == 1).then(|| *row.candidates.first().unwrap()))
+        {
             *counts
                 .entry((drive_scope_parts(scope).map_or("", |v| v.0), node))
                 .or_default() += 1;
@@ -424,6 +428,11 @@ mod tests {
             input.get_mut("@drive/B/0").unwrap().owner = Some(i % 2 + 1);
             let targets = plan.resolve(input.clone(), vec![(a.into(), b.into())]);
             assert_eq!((targets[a], targets[b]), (2, 2));
+            input.get_mut("@drive/A/2").unwrap().owner = None;
+            input.get_mut("@drive/A/3").unwrap().owner = None;
+            if i == 0 {
+                continue;
+            }
             input.get_mut(a).unwrap().owner = Some(1);
             input.get_mut(b).unwrap().owner = Some(2);
         }
