@@ -15,6 +15,17 @@ fn upload_directory(scratch: &Path) -> PathBuf {
     scratch.with_file_name(name)
 }
 
+fn intake_directory(scratch: &Path) -> PathBuf {
+    upload_directory(scratch).join(".s3-intake")
+}
+
+pub(super) fn reset_intake(scratch: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(intake_directory(scratch)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 pub(super) struct DeferredUpload {
     pub request: ActiveFileRequest,
     pub volume: Uuid,
@@ -114,7 +125,9 @@ pub(super) struct DriveSpool {
 
 impl DriveSpool {
     pub(super) fn create(scratch: &Path, operation: Uuid) -> io::Result<Self> {
-        let root = upload_directory(scratch);
+        // Intake is reset on restart and lives on the same filesystem as
+        // the recovery spool, even if scratch is a separate mount.
+        let root = intake_directory(scratch);
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -125,6 +138,29 @@ impl DriveSpool {
             path,
             retained: false,
         })
+    }
+
+    pub(super) fn promote_received(
+        self,
+        scratch: &Path,
+        operation: Uuid,
+        body: &File,
+    ) -> io::Result<Self> {
+        body.sync_all()?;
+        let root = upload_directory(scratch);
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)?;
+        let path = root.join(operation.to_string());
+        DirBuilder::new().mode(0o700).create(&path)?;
+        let spool = Self {
+            path,
+            retained: false,
+        };
+        fs::rename(self.body(), spool.body())?;
+        spool.sync_directories()?;
+        Ok(spool)
     }
 
     pub(super) fn stage_member(scratch: &Path) -> io::Result<Self> {
@@ -144,7 +180,8 @@ impl DriveSpool {
         file: File,
         request: &ActiveFileRequest,
     ) -> io::Result<(File, Option<Self>)> {
-        self.seal(&file, request)?;
+        file.sync_all()?;
+        self.seal(request)?;
         self.retained = false;
         let root = upload_directory(scratch);
         DirBuilder::new()
@@ -193,8 +230,8 @@ impl DriveSpool {
         self.path.join("body")
     }
 
-    pub(super) fn seal(&mut self, body: &File, request: &ActiveFileRequest) -> io::Result<()> {
-        body.sync_all()?;
+    // The caller has already synced the body before sealing its manifest.
+    pub(super) fn seal(&mut self, request: &ActiveFileRequest) -> io::Result<()> {
         let mut intent = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -202,12 +239,16 @@ impl DriveSpool {
             .open(self.path.join("request.json"))?;
         intent.write_all(&serde_json::to_vec(request)?)?;
         intent.sync_all()?;
+        self.sync_directories()?;
+        self.retained = true;
+        Ok(())
+    }
+
+    fn sync_directories(&self) -> io::Result<()> {
         File::open(&self.path)?.sync_all()?;
         let root = self.path.parent().expect("spool root");
         File::open(root)?.sync_all()?;
-        File::open(root.parent().expect("spool root parent"))?.sync_all()?;
-        self.retained = true;
-        Ok(())
+        File::open(root.parent().expect("spool root parent"))?.sync_all()
     }
 
     pub(super) fn settled(&mut self) {
@@ -223,5 +264,107 @@ impl Drop for DriveSpool {
         {
             log::warn!("清理已结清写入暂存 {}：{error}", self.path.display());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::file_service::FileService;
+    use crate::local_read_storage::{ReadStorageBudget, retained_upload_file};
+    use crate::managed_catalog::ContentDigest;
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+
+    #[test]
+    fn ordinary_upload_restart_reclaims_partial_body_and_preserves_recovery() {
+        const CHILD_SCRATCH: &str = "TAPE_RS_TEST_ORDINARY_UPLOAD_KILL_SCRATCH";
+        const RESERVED: u64 = 1 << 20;
+        let partial = Uuid::from_u128(1);
+        let complete = Uuid::from_u128(2);
+        let sealed = Uuid::from_u128(3);
+        let legacy = Uuid::from_u128(4);
+        let original = ActiveFileRequest {
+            namespace: Uuid::from_u128(5),
+            parent: Uuid::from_u128(6),
+            parent_path: b"/".to_vec(),
+            name: b"object".to_vec(),
+            file_id: Uuid::from_u128(7),
+            expected_version: None,
+            operation_id: sealed,
+            request_epoch: 1,
+            library_serial: "SIM".into(),
+            pool_id: Some(Uuid::from_u128(8)),
+            barcode: Some("TEST01L8".into()),
+            expected_size: 3,
+            expected_digest: ContentDigest::Sha256([1; 32]),
+        };
+        if let Some(scratch) = std::env::var_os(CHILD_SCRATCH) {
+            let scratch = PathBuf::from(scratch);
+            let intake = DriveSpool::create(&scratch, partial).unwrap();
+            let budget = ReadStorageBudget {
+                download_bytes: RESERVED,
+                headroom_bytes: 0,
+                ..ReadStorageBudget::default()
+            };
+            let mut body = retained_upload_file(&intake.body(), RESERVED, budget).unwrap();
+            body.write_all(b"partial").unwrap();
+            assert_eq!(body.metadata().unwrap().len(), 7);
+            assert!(body.metadata().unwrap().blocks() * 512 >= RESERVED);
+
+            let promote = |operation| {
+                let intake = DriveSpool::create(&scratch, operation).unwrap();
+                let mut body = retained_upload_file(&intake.body(), 3, budget).unwrap();
+                body.write_all(b"abc").unwrap();
+                intake.promote_received(&scratch, operation, &body).unwrap()
+            };
+            let _complete = promote(complete);
+            let mut sealed_spool = promote(sealed);
+            sealed_spool.seal(&original).unwrap();
+
+            // Kill while all guards still exist, just as with an interrupted
+            // PUT and other concurrent uploads at their recovery boundaries.
+            nix::sys::signal::raise(nix::sys::signal::Signal::SIGKILL).unwrap();
+            unreachable!();
+        }
+
+        struct TestDirectory(PathBuf);
+        impl Drop for TestDirectory {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TestDirectory(std::env::temp_dir().join(format!("s3-spool-{}", Uuid::new_v4())));
+        let scratch = dir.0.join("scratch");
+        FileService::new(scratch.clone()).unwrap();
+        let root = upload_directory(&scratch);
+        let legacy = root.join(legacy.to_string());
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("body"), b"legacy").unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("daemon::drive_upload_spool::tests::ordinary_upload_restart_reclaims_partial_body_and_preserves_recovery")
+            .arg("--exact")
+            .env(CHILD_SCRATCH, &scratch)
+            .status()
+            .unwrap();
+        assert_eq!(status.signal(), Some(nix::libc::SIGKILL));
+
+        let abandoned = intake_directory(&scratch).join(partial.to_string());
+        assert_eq!(fs::read(abandoned.join("body")).unwrap(), b"partial");
+        assert!(!root.join(partial.to_string()).exists());
+        FileService::new(scratch.clone()).unwrap();
+        assert!(!abandoned.exists());
+        assert_eq!(fs::read(legacy.join("body")).unwrap(), b"legacy");
+        let pending = root.join(complete.to_string());
+        assert_eq!(fs::read(pending.join("body")).unwrap(), b"abc");
+        assert!(!pending.join("request.json").exists());
+
+        let mut recovered = DriveSpool::reopen(&scratch, &original).unwrap();
+        recovered.seek(SeekFrom::Start(0)).unwrap();
+        let mut bytes = Vec::new();
+        recovered.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"abc");
     }
 }
