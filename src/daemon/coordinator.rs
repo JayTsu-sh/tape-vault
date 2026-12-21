@@ -83,6 +83,7 @@ pub(super) struct Coordinator {
     cfg: CoordinationConfig,
     scope: Option<String>,
     cooldown: Duration,
+    fc_fence_intervals: Option<u32>,
     cooldown_until: Instant,
     permission: Arc<Permission>,
     capabilities: BTreeMap<u64, (u64, u64, Instant)>,
@@ -157,6 +158,7 @@ impl Coordinator {
             cfg,
             scope: None,
             cooldown,
+            fc_fence_intervals: None,
             cooldown_until: now,
             permission: Arc::new(Permission::default()),
             capabilities: BTreeMap::new(),
@@ -178,6 +180,22 @@ impl Coordinator {
             next_assign: now,
             placement: None,
         }
+    }
+
+    pub(super) fn enable_fc_fence_backoff(&mut self) {
+        self.fc_fence_intervals = Some(3);
+    }
+
+    // Leave two full permit intervals for absence confirmation plus
+    // delivery time. Staggered failures on other initiators may consume
+    // that margin, so extend it on consecutive failures, up to 12 intervals.
+    fn fence_cooldown(&mut self) -> Duration {
+        let Some(intervals) = self.fc_fence_intervals.as_mut() else {
+            return self.cooldown;
+        };
+        let window = self.cfg.validity.saturating_mul(*intervals);
+        *intervals = (*intervals * 2).min(12);
+        self.cooldown.max(window)
     }
 
     pub(super) fn set_scope(&mut self, scope: String) {
@@ -283,6 +301,7 @@ impl Coordinator {
         ctl: &ControlState,
         local: &mut String,
     ) {
+        let fence_failed = matches!(&event, ExecEvent::FenceFailed { .. });
         match event {
             #[cfg(feature = "fdb")]
             ExecEvent::ReclaimPlacement(_) => {}
@@ -354,6 +373,9 @@ impl Coordinator {
             ),
             ExecEvent::Serving { round, summary } => {
                 if self.round == Some(round) {
+                    if self.fc_fence_intervals.is_some() {
+                        self.enable_fc_fence_backoff();
+                    }
                     *local = format!("轮次 {round}：恢复完成，等待发布。{summary}");
                     self.report(
                         round,
@@ -434,7 +456,12 @@ impl Coordinator {
             ExecEvent::FenceFailed { round, reason } | ExecEvent::Lost { round, reason } => {
                 if self.round == Some(round) {
                     self.permission.close(round);
-                    self.cooldown_until = Instant::now() + self.cooldown;
+                    self.cooldown_until = Instant::now()
+                        + if fence_failed {
+                            self.fence_cooldown()
+                        } else {
+                            self.cooldown
+                        };
                     self.up = 0;
                     *local = format!("轮次 {round} 已停止：{reason}");
                     self.report(
@@ -1123,6 +1150,24 @@ mod placement_tests {
                 case.last_command(),
                 Command::AssignExecutor { node: 3, .. }
             ));
+        }
+    }
+
+    #[test]
+    fn fc_fence_backoff_covers_permit_windows_and_staggered_failures() {
+        for (permit, cooldown, windows) in [
+            (3, 4, [9, 18, 36, 36]),
+            (15, 20, [45, 90, 180, 180]),
+            (3, 12, [12, 18, 36, 36]),
+        ] {
+            let mut c = Case::new().coordinator;
+            c.cfg.validity = Duration::from_secs(permit);
+            c.cooldown = Duration::from_secs(cooldown);
+            assert_eq!(c.fence_cooldown(), c.cooldown);
+            c.enable_fc_fence_backoff();
+            for expected in windows {
+                assert_eq!(c.fence_cooldown(), Duration::from_secs(expected));
+            }
         }
     }
 

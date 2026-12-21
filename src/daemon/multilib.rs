@@ -1307,24 +1307,11 @@ fn poll_directories(running: &mut BTreeMap<String, Running>) -> Result<()> {
     Ok(())
 }
 
-// A failed FC changer must stay ineligible through the two-permit
-// observation window, including a further interval for notice delivery.
-// Leave drive cooldowns and static libraries unchanged.
-fn runtime_cooldown(
-    config: &LibrariesConfig,
-    id: &str,
-    cooldown: Duration,
-    validity: Duration,
-) -> Duration {
-    if config.dynamic
+fn is_dynamic_fc_changer(config: &LibrariesConfig, id: &str) -> bool {
+    config.dynamic
         && config
             .resolve_library(id)
             .is_some_and(|lib| lib.changer_target_port.is_some())
-    {
-        cooldown.max(validity.saturating_mul(3))
-    } else {
-        cooldown
-    }
 }
 
 /// 原子批量附加一组带库执行器：先在临时列表完成配置校验、实例号分配和协调器构建，
@@ -1370,9 +1357,12 @@ fn attach_runtimes_batch(
             cfg.id,
             next_instance()?,
             coordination.clone(),
-            runtime_cooldown(&next_config, &runtime.id, cfg.cooldown, validity),
+            cfg.cooldown,
             &runtime.exec,
         )?;
+        if is_dynamic_fc_changer(&next_config, &runtime.id) {
+            coordinator.enable_fc_fence_backoff();
+        }
         coordinator.set_scope(runtime.id.clone());
         let mut local_cfg = cfg.clone();
         local_cfg.coordination = Some(coordination);
@@ -1493,9 +1483,12 @@ pub fn run_with_library_hook(
             cfg.id,
             store.next_instance()?,
             coordination.clone(),
-            runtime_cooldown(&config, &runtime.id, cfg.cooldown, coordination.validity),
+            cfg.cooldown,
             &runtime.exec,
         )?;
+        if is_dynamic_fc_changer(&config, &runtime.id) {
+            coordinator.enable_fc_fence_backoff();
+        }
         coordinator.set_scope(runtime.id.clone());
         let mut directory = runtime
             .directory_file
