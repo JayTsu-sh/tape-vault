@@ -319,6 +319,14 @@ impl ScsiTransport for FenceTransport<'_> {
             } else {
                 None
             };
+            if matches!(self.mode, FenceMode::Initial)
+                && nexus.is_none()
+                && self.io.pr_target_port().is_some()
+            {
+                return Err(TapeError::NotReady(
+                    "首次 REGISTER 缺少完整 FC 发令路径".into(),
+                ));
+            }
             if self.required_scope.is_some_and(|required| {
                 !nexus.is_some_and(|observed| observed.same_target(required))
             }) {
@@ -2243,6 +2251,13 @@ async fn initial_register_deferred_ua_is_not_retried() {
 }
 
 #[cfg(test)]
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟 FC"]
+async fn initial_register_waits_for_drive_vpd() {
+    check_initial_response(Some(0)).await;
+}
+
+#[cfg(test)]
 async fn check_initial_response(response: Option<u8>) {
     use crate::managed_catalog::{
         CatalogError, LibraryOnboardInput, LibraryOnboardOutcome, ManagedCatalog,
@@ -2266,7 +2281,11 @@ async fn check_initial_response(response: Option<u8>) {
         }
 
         fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
-            self.device.pr_target_port()
+            let mut port = self.device.pr_target_port()?;
+            if self.response == Some(0) {
+                port.relative_id = None;
+            }
+            Some(port)
         }
         fn identity(&self) -> &str {
             self.device.identity()
@@ -2275,6 +2294,9 @@ async fn check_initial_response(response: Option<u8>) {
             self.device.execute_no_data(cdb, timeout)
         }
         fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+            if self.response == Some(0) && cdb[0] == opcode::INQUIRY {
+                return Err(TapeError::ScsiHost(3));
+            }
             self.device.execute_read(cdb, data, timeout)
         }
         fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
@@ -2341,16 +2363,18 @@ async fn check_initial_response(response: Option<u8>) {
         };
         let sim = SimLibrary::new(1, 1, 1);
         let device = sim.drive_as(0, 1);
-        device.inject(Fault {
-            opcode: opcode::PERSISTENT_RESERVE_OUT,
-            action: FaultAction::CheckCondition {
-                sense_key: 6,
-                asc: 0x29,
-                ascq: 0,
-            },
-            after: 0,
-            remaining: 1,
-        });
+        if response != Some(0) {
+            device.inject(Fault {
+                opcode: opcode::PERSISTENT_RESERVE_OUT,
+                action: FaultAction::CheckCondition {
+                    sense_key: 6,
+                    asc: 0x29,
+                    ascq: 0,
+                },
+                after: 0,
+                remaining: 1,
+            });
+        }
         let io = RetryGate {
             device,
             response,
@@ -2365,6 +2389,27 @@ async fn check_initial_response(response: Option<u8>) {
             .await
             .unwrap();
         let result = fence_after_intent(&control, &drive, &io, a, plan, &empty);
+        if response == Some(0) {
+            assert_eq!(io.writes.load(Ordering::Relaxed), 0);
+            assert!(result.is_err());
+            let restored = sim.drive_as(0, 1);
+            let plan = catalog
+                .begin_drive_read_fence_on_target(
+                    &serial,
+                    route,
+                    &drive,
+                    b,
+                    &empty,
+                    FcPrNexus::read(&restored),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                fence_after_intent(&control, &drive, &restored, b, plan, &empty).unwrap(),
+                reservation::FenceOutcome::Fenced { .. }
+            ));
+            break;
+        }
         if response.is_some() {
             assert_eq!(io.writes.load(Ordering::Relaxed), 1);
             assert_eq!(
