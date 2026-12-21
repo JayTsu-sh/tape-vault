@@ -245,6 +245,7 @@ struct ReadOnlyGroupTransport<'a> {
     guard: Box<dyn CheckedTransport + 'a>,
 }
 impl crate::scsi::transport::ScsiTransport for ReadOnlyGroupTransport<'_> {
+    crate::scsi::transport::forward_fc_path!(guard.transport());
     fn execute_no_data(
         &self,
         cdb: &[u8],

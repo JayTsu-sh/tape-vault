@@ -1951,6 +1951,14 @@ mod onboard_proof_tests {
         });
         assert!(verify_onboard_holder(&device, claim, &permit).is_err());
         device.fence_nexus = Some(nexus);
+        {
+            let tracked = crate::daemon::executor::monitor::Tracked::new(&device, "read");
+            *pending.lock().unwrap() = Some(ReadFault::ForeignInitiator);
+            assert!(
+                matches!(reservation::ReadHolderCheck::default().verify(&tracked,claim.reservation(),||Ok(())),Err(ref e) if reservation::ownership_lost(e)),
+                "监控包装不能丢失原发令端"
+            );
+        }
         *pending.lock().unwrap() = Some(ReadFault::ForeignInitiator);
         assert!(
             matches!(reservation::verify_holder(&device,claim.reservation()),Err(ref e) if reservation::ownership_lost(e)),

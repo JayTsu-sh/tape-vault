@@ -192,6 +192,7 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
 }
 
 impl<F: Fn() -> Result<()>> ScsiTransport for Guard<'_, F> {
+    crate::scsi::transport::forward_fc_path!(inner);
     fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
         self.invoke(cdb, || self.inner.execute_no_data(cdb, timeout))
     }

@@ -26,6 +26,7 @@ pub struct BorrowedReclaimDrive {
 }
 
 impl ScsiTransport for BorrowedReclaimDrive {
+    crate::scsi::transport::forward_fc_path!(device);
     fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<crate::scsi::device::ScsiResult> {
         self.device.execute_no_data(cdb, timeout)
     }

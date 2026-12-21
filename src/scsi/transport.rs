@@ -84,6 +84,20 @@ pub struct FcTargetPort {
     pub relative_id: Option<u16>,
 }
 
+// Wrappers must not downgrade a fenced handle to key-only verification.
+// Forward identity evidence only, never expose the underlying transport.
+#[cfg(feature = "fdb")]
+macro_rules! forward_fc_path {
+    ($($field:tt)+) => {
+        fn fenced_fc_path(&self)->Option<(u64,u64,u16)> {self.$($field)+.fenced_fc_path()}
+        fn opened_fc_target(&self)->Option<u64>{self.$($field)+.opened_fc_target()}
+        fn pr_initiator_port(&self)->Option<u64>{self.$($field)+.pr_initiator_port()}
+        fn pr_target_port(&self)->Option<$crate::scsi::transport::FcTargetPort>{self.$($field)+.pr_target_port()}
+    };
+}
+#[cfg(feature = "fdb")]
+pub(crate) use forward_fc_path;
+
 pub trait ScsiTransport {
     /// 等待已绑定设备的路径核验。返回 true 时，调用方须重新核验执行许可。
     fn wait_for_device_path(&self, _permit_deadline: std::time::Instant) -> Result<bool> {

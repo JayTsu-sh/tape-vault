@@ -106,6 +106,7 @@ impl<'a> Tracked<'a> {
     }
 }
 impl ScsiTransport for Tracked<'_> {
+    crate::scsi::transport::forward_fc_path!(device);
     fn wait_for_device_path(&self, deadline: Instant) -> Result<bool> {
         self.device.wait_for_device_path(deadline)
     }
