@@ -1163,7 +1163,8 @@ impl ManagedCatalog {
                         }
                         Ok(())
                     }
-                    .await,
+                    .await
+                    .map_err(control::notifications::atomic_error),
                 )
             })
             .await?
@@ -3669,6 +3670,14 @@ mod tests {
             assert!(matches!(
                 catalog
                     .commit_onboard_fc_switch(&record, token, alternate, &proof, None)
+                    .await
+                    .unwrap_err()
+                    .domain(),
+                CatalogError::OnboardFenceUnconfirmed
+            ));
+            assert!(matches!(
+                catalog
+                    .cancel_onboard_fc_switch(&record, token, &proof, None)
                     .await
                     .unwrap_err()
                     .domain(),
