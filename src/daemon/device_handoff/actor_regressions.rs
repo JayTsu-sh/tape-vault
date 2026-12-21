@@ -155,6 +155,14 @@ async fn first_drive_recovery_retries_on_same_node_after_pr_in_failure() {
     }
 
     impl ScsiTransport for PreRecoveryPrInFailure {
+        // Fail only the requested PR IN. Keep the simulated initiator and port
+        // visible so the next round can attribute the original registration.
+        fn pr_initiator_port(&self) -> Option<u64> {
+            self.inner.pr_initiator_port()
+        }
+        fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
+            self.inner.pr_target_port()
+        }
         fn identity(&self) -> &str {
             self.inner.identity()
         }
