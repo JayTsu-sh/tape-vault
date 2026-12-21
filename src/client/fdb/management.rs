@@ -1562,7 +1562,8 @@ fn management_task_query_checks_original_unload_rejection() {
         ("/result/unload_device_rejected", json!(Uuid::new_v4())),
     ] {
         let mut invalid_task = task.clone();
-        *invalid_task.pointer_mut(path).unwrap() = invalid;
+        let (parent, field) = path.rsplit_once('/').unwrap();
+        invalid_task.pointer_mut(parent).unwrap()[field] = invalid;
         assert!(
             matches!(query(&invalid_task), Err(ClientError::Verification(_))),
             "{path}"
