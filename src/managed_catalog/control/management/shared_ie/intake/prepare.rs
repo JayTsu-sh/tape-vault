@@ -205,7 +205,7 @@ async fn prepare_intake_reuses_inventory_during_admission() {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
-    let (serial, domain, _, route, claim) = new_physical_library(&catalog).await;
+    let (serial, domain, ns, route, claim) = new_physical_library(&catalog).await;
     let principal = Uuid::new_v4();
     let barcode = "IE001L8";
     let identity = Uuid::new_v4();
@@ -252,12 +252,11 @@ async fn prepare_intake_reuses_inventory_during_admission() {
     let scope = catalog.intake_scope(&routes, &input).await.unwrap();
     INVENTORY_POINT_READS.set(0);
     // Admission must still reject a deposit without a configured shared I/E layout.
-    assert!(
-        catalog
-            .prepare_intake(&routes, principal, &input, &scope)
-            .await
-            .is_err()
-    );
+    let error = catalog
+        .prepare_intake(&routes, principal, &input, &scope)
+        .await
+        .unwrap_err();
+    assert!(matches!(error.domain(), CatalogError::Incomplete));
     assert_eq!(INVENTORY_POINT_READS.get(), 1);
     assert!(
         read::<Value>(
@@ -269,6 +268,60 @@ async fn prepare_intake_reuses_inventory_during_admission() {
         .is_none()
     );
 
+    // Seed a verified historical departure and the controlled layout in the
+    // isolated catalog, then exercise successful preparation and replay.
+    let tr = catalog.db.create_trx().unwrap();
+    write(
+        &tr,
+        &physical_key(&serial, b'l', &[]),
+        &SharedIeLayout {
+            robot_only: false,
+            generation: deposit.layout,
+            slots: BTreeSet::from([101]),
+        },
+    )
+    .unwrap();
+    let map = serde_json::from_value(inventory["move_map"].clone()).unwrap();
+    history::record(
+        &tr,
+        &serial,
+        &SharedExport {
+            namespace: ns,
+            operation: Uuid::new_v4(),
+            principal,
+            logical_library: None,
+            layout: deposit.layout,
+            plan: MovePlan {
+                version: 1,
+                barcode: barcode.into(),
+                captured_at: inventory["observed_at"].as_str().unwrap().into(),
+                map,
+                source: MoveLocation {
+                    address: 1001,
+                    kind: MoveLocationKind::Storage,
+                    drive_serial: None,
+                },
+                destination: MoveLocation {
+                    address: 101,
+                    kind: MoveLocationKind::ImportExport,
+                    drive_serial: None,
+                },
+                home_address: Some(1001),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    tr.commit().await.unwrap();
+    INVENTORY_POINT_READS.set(0);
+    let receipt = catalog
+        .prepare_intake(&routes, principal, &input, &scope)
+        .await
+        .unwrap();
+    assert_eq!(receipt["source"], 101);
+    assert_eq!(receipt["deposit_generation"], json!(deposit.generation));
+    assert_eq!(INVENTORY_POINT_READS.get(), 1);
+
     inventory["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
     inventory["volumes"] = json!([]);
     catalog
@@ -276,11 +329,23 @@ async fn prepare_intake_reuses_inventory_during_admission() {
         .await
         .unwrap();
     INVENTORY_POINT_READS.set(0);
-    assert!(
+    assert_eq!(
         catalog
             .prepare_intake(&routes, principal, &input, &scope)
             .await
-            .is_err()
+            .unwrap(),
+        receipt
     );
+    assert_eq!(INVENTORY_POINT_READS.get(), 0);
+    let input = PrepareIntake {
+        request_id: Uuid::new_v4(),
+        ..input
+    };
+    INVENTORY_POINT_READS.set(0);
+    let error = catalog
+        .prepare_intake(&routes, principal, &input, &scope)
+        .await
+        .unwrap_err();
+    assert!(matches!(error.domain(), CatalogError::Incomplete));
     assert_eq!(INVENTORY_POINT_READS.get(), 1);
 }
