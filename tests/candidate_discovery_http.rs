@@ -261,7 +261,8 @@ fn discovery_requires_equivalent_fc_evidence_before_disregarding_peer_read_failu
         let topology = SimTopology::new();
         topology.attach_changer(1, "/dev/sg1", &library, 1, Some(port));
         topology.attach_drive(1, "/dev/sg2", &library, 0, 1, None);
-        topology.attach_changer(1, "/dev/sg4", &library, 1, Some("0x500507630f002222"));
+        library.set_changer_pr_nexus(101, 0x5000000000000001, 2);
+        topology.attach_changer(1, "/dev/sg4", &library, 101, Some("0x500507630f002222"));
         let peer_library = if extra_drive {
             let peer = SimLibrary::with_serials(
                 "CH-READ-FAIL",
@@ -274,6 +275,9 @@ fn discovery_requires_equivalent_fc_evidence_before_disregarding_peer_read_failu
         } else {
             library
         };
+        if other_port != port {
+            peer_library.set_changer_pr_nexus(2, 0x5000000000000002, 3);
+        }
         topology.attach_custom(2, "/dev/sg3", None, Some(other_port), move || {
             let changer = peer_library.changer_as(2);
             for (opcode, after) in [
@@ -357,7 +361,8 @@ fn detects_external_pr_occupancy_with_distinct_fc_ports_over_http() {
 
     let topo = SimTopology::new();
     topo.attach_changer(1, "/dev/sg1", &lib, 1, Some("0x500507630f00aaaa"));
-    topo.attach_changer(1, "/dev/sg2", &lib, 1, Some("0x500507630f00bbbb"));
+    lib.set_changer_pr_nexus(101, 0x5000000000000001, 2);
+    topo.attach_changer(1, "/dev/sg2", &lib, 101, Some("0x500507630f00bbbb"));
     topo.attach_drive(1, "/dev/sg3", &lib, 0, 1, None);
 
     let (addr1_listener, addr1) = bind_peer();
