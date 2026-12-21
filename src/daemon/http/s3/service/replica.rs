@@ -115,7 +115,7 @@ async fn put(
     } else {
         let current = s
             .catalog
-            .replica_file(pool, &path, &s.routes)
+            .replica_file(pool, &path, Some(&s.routes))
             .await
             .map_err(catalog_error)?;
         if current
@@ -472,7 +472,7 @@ async fn get(
     }
     let file = s
         .catalog
-        .replica_file(pool, path, &s.routes)
+        .replica_file(pool, path, Some(&s.routes))
         .await
         .map_err(catalog_error)?
         .filter(|file| file.info["kind"] == "file")

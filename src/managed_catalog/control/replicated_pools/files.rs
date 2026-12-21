@@ -490,11 +490,11 @@ impl ManagedCatalog {
         &self,
         parent: Uuid,
         path: &str,
-        routes: &BTreeMap<String, ActiveLibraryRoute>,
+        routes: Option<&BTreeMap<String, ActiveLibraryRoute>>,
     ) -> Result<Option<ReplicaFile>> {
         pool_catalog_path(parent, path.as_bytes())?;
         let tr = self.db.create_trx()?;
-        let creation = archive::require_published(&tr, parent, routes).await?;
+        let creation = archive::require_published_query(&tr, parent, routes).await?;
         if path == "/" {
             return Ok(Some(ReplicaFile {
                 info: json!({"path":"/","kind":"directory","file_version":1,"size":0}),
@@ -706,14 +706,14 @@ impl ManagedCatalog {
         pool: Uuid,
         path: &str,
         after: Option<&str>,
-        routes: &BTreeMap<String, ActiveLibraryRoute>,
+        routes: Option<&BTreeMap<String, ActiveLibraryRoute>>,
     ) -> Result<Option<Value>> {
         pool_catalog_path(pool, path.as_bytes())?;
         if let Some(name) = after {
             validate_name(name.as_bytes())?;
         }
         let tr = self.db.create_trx()?;
-        archive::require_published(&tr, pool, routes).await?;
+        archive::require_published_query(&tr, pool, routes).await?;
         if path != "/" {
             match head(&tr, pool, path).await? {
                 None => return Ok(None),

@@ -790,10 +790,18 @@ pub(super) async fn require_published(
     id: Uuid,
     routes: &BTreeMap<String, ActiveLibraryRoute>,
 ) -> Result<Creation> {
+    require_published_query(tr, id, Some(routes)).await
+}
+
+pub(super) async fn require_published_query(
+    tr: &Transaction,
+    id: Uuid,
+    configured: Option<&BTreeMap<String, ActiveLibraryRoute>>,
+) -> Result<Creation> {
     let pool = read_at(tr, id)
         .await?
         .ok_or(CatalogError::Invalid("多副本池或成员不存在"))?;
-    require_configured(&pool.input, routes)?;
+    super::require_query_members(tr, &pool.input, configured).await?;
     if !pool.published {
         return Err(CatalogError::PoolImporting);
     }

@@ -283,9 +283,10 @@ async fn stat(State(ctx): State<Arc<Context>>, Path(id): Path<Uuid>, request: Re
         Ok(path) => path,
         Err(reason) => return invalid(reason),
     };
+    let configured = ctx.owner.is_none().then(|| ctx.routes_snapshot());
     match ctx
         .catalog
-        .replica_file(id, &path, &ctx.routes_snapshot())
+        .replica_file(id, &path, configured.as_ref())
         .await
     {
         Ok(Some(mut file)) => {
@@ -326,9 +327,10 @@ async fn children(
         Ok(after) => after,
         Err(reason) => return invalid(reason),
     };
+    let configured = ctx.owner.is_none().then(|| ctx.routes_snapshot());
     match ctx
         .catalog
-        .replica_children(id, &path, after.as_deref(), &ctx.routes_snapshot())
+        .replica_children(id, &path, after.as_deref(), configured.as_ref())
         .await
     {
         Ok(Some(value)) => reply(StatusCode::OK, value),
@@ -376,7 +378,7 @@ async fn content(
     };
     let file = match ctx
         .catalog
-        .replica_file(id, &path, &ctx.routes_snapshot())
+        .replica_file(id, &path, Some(&ctx.routes_snapshot()))
         .await
     {
         Ok(Some(file)) => file,

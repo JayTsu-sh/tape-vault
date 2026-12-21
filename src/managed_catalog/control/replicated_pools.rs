@@ -787,6 +787,9 @@ mod query_tests {
             tokio::task::spawn_blocking(move || {
                 let client = FdbClient::new([address]).unwrap();
                 if let Some(mut request) = replay {
+                    let root = client.replicated_file_stat(id, "/").unwrap().unwrap();
+                    assert_eq!(root["kind"], "directory");
+                    client.replicated_children(id, "/", None).unwrap();
                     assert_eq!(
                         client.create_replicated_pool(&request).unwrap()["status"],
                         "succeeded"
