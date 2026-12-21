@@ -74,10 +74,12 @@ fn read_fc_port_vpd(
     let reply = match dev.execute_read(&cdb::inquiry_vpd(page, ALLOCATION), &mut data, 10_000) {
         Ok(reply) => reply,
         Err(crate::error::TapeError::ScsiCommand {
+            status: 2,
             sense_key: 5,
-            asc: 0x20 | 0x24,
-            ..
-        }) => return Ok(None),
+            asc: asc @ (0x20 | 0x24),
+            ascq: 0,
+            sense: Some(sense),
+        }) if sense.current_condition() == Some((5, asc, 0)) => return Ok(None),
         Err(_) => return Err(()),
     };
     data.truncate(reply.good_transfer(data.len()).map_err(|_| ())?);

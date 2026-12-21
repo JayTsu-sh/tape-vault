@@ -1037,6 +1037,17 @@ mod bracketed_read_tests {
             }
 
             fn execute_read(&self, cdb: &[u8], buf: &mut [u8], _: u32) -> Result<ScsiResult> {
+                if matches!(cdb, [0x12, 0, ..]) {
+                    buf[..36].fill(b' ');
+                    buf[0] = 8;
+                    buf[4] = 31;
+                    return Ok(ScsiResult {
+                        status: 0,
+                        sense: SenseInfo::from_bytes(&[]),
+                        transferred: 36,
+                        duration_ms: 0,
+                    });
+                }
                 assert!(matches!(cdb, [0x12, 1, 0x83, ..]));
                 let mut page = vec![0x08, 0x83, 0, 20, 0x01, 0x93, 0, 8];
                 page.extend(TARGET.to_be_bytes());

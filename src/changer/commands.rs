@@ -118,6 +118,14 @@ impl<'a> MediumChanger<'a> {
 
     /// 读取所有 element 状态
     pub fn read_all_status(&self) -> Result<Vec<ElementStatus>> {
+        self.read_all_status_observing(|_| {})
+    }
+
+    /// Observations can veto a claim, but only the validated result proves inventory.
+    pub(crate) fn read_all_status_observing(
+        &self,
+        observe: impl FnOnce(&[ElementStatus]),
+    ) -> Result<Vec<ElementStatus>> {
         let map = self.address_map.as_ref().ok_or_else(|| {
             TapeError::NotReady("address map not loaded, call load_address_map() first".into())
         })?;
@@ -150,6 +158,7 @@ impl<'a> MediumChanger<'a> {
 
         let transferred = result.good_transfer(buf.len())?;
         let elements = parse_element_status_data(&buf[..transferred])?;
+        observe(&elements);
         // This call requests the whole map. A protocol-valid partial reply is
         // still insufficient to infer absence or choose a mechanical target.
         if elements.len() != total_u32 as usize {

@@ -43,6 +43,23 @@ pub(super) fn loaded_drive_blocker(serial: &str) -> BlockingReason {
     }
 }
 
+pub(super) fn conflicting_rtpi<'a>(
+    ports: &mut BTreeMap<String, u16>,
+    paths: impl Iterator<Item = &'a crate::daemon::discovery::DiscoveredDevicePath>,
+) -> bool {
+    for path in paths {
+        if let (Some(port), Some((_, rtpi))) = (&path.fc_target_port, path.fc_nexus)
+            && rtpi != 0
+            && ports
+                .insert(port.clone(), rtpi)
+                .is_some_and(|old| old != rtpi)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn conflicting_drive_identity<'a>(
     copies: impl Iterator<Item = &'a DiscoveredDrive>,
     models: impl Iterator<Item = &'a (String, String)>,
@@ -56,7 +73,11 @@ pub(super) fn conflicting_drive_identity<'a>(
             return true;
         }
     }
+    let mut relative_ports = BTreeMap::new();
     for drive in copies {
+        if conflicting_rtpi(&mut relative_ports, drive.paths.iter()) {
+            return true;
+        }
         if drive.identity_conflict {
             return true;
         }

@@ -154,6 +154,7 @@ struct PrState {
 /// 已知设备偏差的模拟开关（用于回归：上层必须在这些偏差下仍然正确）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SimQuirks {
+    pub extra_declared_drive: bool,
     /// A changer places the cartridge in the drive without threading it.
     pub changer_leaves_drive_unthreaded: bool,
     /// Holo-VTL：读到文件标记时只置 FM 位，不报 residual（sg 看起来传满缓冲区），
@@ -1024,7 +1025,10 @@ fn changer_command(st: &mut LibState, cdb: &[u8], out: Option<&mut [u8]>) -> Res
                 (TRANSPORT_START, 1u16),
                 (STORAGE_START, st.storage.len() as u16),
                 (IE_START, st.ie.len() as u16),
-                (DT_START, st.drives.len() as u16),
+                (
+                    DT_START,
+                    st.drives.len() as u16 + u16::from(st.quirks.extra_declared_drive),
+                ),
             ] {
                 page.extend_from_slice(&start.to_be_bytes());
                 page.extend_from_slice(&count.to_be_bytes());

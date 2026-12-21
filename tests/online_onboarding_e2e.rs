@@ -6916,7 +6916,8 @@ async fn reject_changed_inventory(quirks: tape_rs::scsi::onboarding_test_fixture
     boot_fdb();
     let catalog =
         Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
-    let lib = SimLibrary::with_serials("FIRST", vec!["D1".into()], 2, 1);
+    let serial = format!("F{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let lib = SimLibrary::with_serials(&serial, vec![format!("D{serial}")], 2, 1);
     lib.enable_changer_pr();
     let topology = SimTopology::new();
     attach_sim_library(&topology, &lib, 10, &[None]);
@@ -6929,13 +6930,17 @@ async fn reject_changed_inventory(quirks: tape_rs::scsi::onboarding_test_fixture
     let (st, body) = http_request(
         addr,
         "PUT",
-        "/admin/libraries/FIRST/onboarding",
+        &format!("/admin/libraries/{serial}/onboarding"),
         &[],
         Some(&json!({})),
     )
     .await;
     assert_eq!(st, 202, "{body}");
-    let blocked = wait_onboard_blocked(addr, "FIRST").await;
+    let blocked = wait_onboard_blocked(addr, &serial).await;
+    assert!(
+        blocked.to_string().contains("initial_inventory_failed"),
+        "{blocked}"
+    );
     assert_eq!(blocked["phase"], "blocked", "{blocked}");
     cluster.shutdown();
 }
@@ -6992,6 +6997,30 @@ async fn same_wwpn_conflicting_rtpi_blocks() {
         lib.set_changer_pr_nexus(1, 111, 1);
         lib.set_changer_pr_nexus(2, 222, 2);
         topology.attach_changer(2, "/dev/sg1", lib, 2, Some("0x5000a00000000001"));
+    })
+    .await;
+}
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟设备"]
+async fn short_inventory_retains_foreign_claim() {
+    reject_unsafe_admission(|topology, _| {
+        let peer = SimLibrary::with_serials("B", vec!["D1".into()], 2, 1);
+        peer.enable_changer_pr();
+        peer.set_quirks(tape_rs::scsi::onboarding_test_fixture::SimQuirks {
+            extra_declared_drive: true,
+            ..Default::default()
+        });
+        topology.attach_changer(2, "/dev/sg3", &peer, 2, None);
+    })
+    .await;
+}
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟设备"]
+async fn drive_inconsistent_rtpi_blocks() {
+    reject_unsafe_admission(|topology, lib| {
+        lib.set_drive_pr_nexus(0, 1, 111, 1);
+        lib.set_drive_pr_nexus(0, 2, 222, 2);
+        topology.attach_drive(2, "/dev/sg4", lib, 0, 2, Some("0x5000a00000000003"));
     })
     .await;
 }

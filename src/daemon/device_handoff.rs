@@ -178,6 +178,13 @@ impl FenceTransport<'_> {
         .map_err(catalog)
     }
 
+    fn path_unchanged(&self) -> bool {
+        match self.dispatch_nexus {
+            Some(path) => path.is_bound_to(self.io),
+            None => self.io.pr_target_port().is_none() && self.io.pr_initiator_port().is_none(),
+        }
+    }
+
     fn verify_registration_paths(&self, registered: bool) -> Result<()> {
         if self.registrations.is_empty() && !registered && self.dispatch_nexus.is_none() {
             return Ok(());
@@ -275,11 +282,7 @@ impl FenceTransport<'_> {
             let _ = update(None, None);
             return Err(error);
         }
-        if self
-            .initial_nexus
-            .get()
-            .is_some_and(|nexus| !nexus.is_bound_to(self.io))
-        {
+        if !self.path_unchanged() {
             update(None, None)?;
             return Err(TapeError::NotReady("首次隔离的 FC 发令路径已变化".into()));
         }
@@ -341,11 +344,7 @@ impl ScsiTransport for FenceTransport<'_> {
         timeout: u32,
     ) -> Result<crate::scsi::device::ScsiResult> {
         let pr_out = cdb.first() == Some(&crate::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT);
-        if pr_out
-            && self
-                .dispatch_nexus
-                .is_some_and(|path| !path.is_bound_to(self.io))
-        {
+        if pr_out && !self.path_unchanged() {
             return Err(TapeError::NotReady(
                 "纳管机械手的原 FC 发令路径已变化".into(),
             ));
@@ -381,7 +380,7 @@ impl ScsiTransport for FenceTransport<'_> {
                     self.verify_registration_paths(true)?;
                 }
                 self.update(InitialRegistrationUpdate::Issue)?;
-                if self.dispatch_nexus.is_some_and(|n| !n.is_bound_to(self.io)) {
+                if !self.path_unchanged() {
                     return Err(TapeError::NotReady("接管期间 FC 发令路径已变化".into()));
                 }
             }
@@ -395,7 +394,7 @@ impl ScsiTransport for FenceTransport<'_> {
         if !self.issued.get() {
             // UNIT ATTENTION retries belong to this same logical dispatch.
             let nexus = if matches!(self.mode, FenceMode::Initial) {
-                self.dispatch_nexus.or_else(|| FcPrNexus::read(self.io))
+                self.dispatch_nexus
             } else {
                 None
             };
@@ -444,12 +443,7 @@ impl ScsiTransport for FenceTransport<'_> {
         // From here each exit settles its own rejection or preserves an
         // ambiguous dispatch. Never reject a new attempt based on an old UA.
         self.retrying_register.set(false);
-        if self
-            .initial_nexus
-            .get()
-            .or(self.dispatch_nexus)
-            .is_some_and(|nexus| !nexus.is_bound_to(self.io))
-        {
+        if !self.path_unchanged() {
             self.update(InitialRegistrationUpdate::Reject)?;
             return Err(TapeError::NotReady("REGISTER 的 FC 发令路径已变化".into()));
         }

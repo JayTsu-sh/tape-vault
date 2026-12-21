@@ -676,6 +676,18 @@ fn open_targets_with_explicit_paths(
                 changer_candidates.push((target.device_path, serial, target.fc_target_port, dev));
             }
             DeviceKind::Drive if spec.drive_serials.iter().any(|d| d == &serial) => {
+                #[cfg(feature = "fdb")]
+                if let Some(port) = target
+                    .fc_target_port
+                    .as_ref()
+                    .map_err(|e| TapeError::NotReady(e.to_string()))?
+                    && !reservation::FcPrNexus::read(dev.as_ref())
+                        .is_some_and(|n| *port == format!("0x{:016x}", n.target))
+                {
+                    return Err(TapeError::NotReady(format!(
+                        "驱动器 {serial} 缺少匹配的 FC 发令路径"
+                    )));
+                }
                 drive_candidates
                     .entry(serial)
                     .or_default()
@@ -2305,12 +2317,12 @@ pub(super) fn probe_changer_dvcid(
     let map = map.clone();
     #[cfg(feature = "fdb")]
     super::executor::management::require_inventory_resource_limit(&map)?;
-    let elements = changer.read_all_status()?;
     let mut serial_to_addr: BTreeMap<String, u16> = BTreeMap::new();
     let mut loaded = BTreeSet::new();
     let mut missing_dtes: Vec<String> = Vec::new();
     let mut duplicate_dtes: Vec<String> = Vec::new();
-    for elem in &elements {
+    let elements = changer.read_all_status_observing(|elements| {
+    for elem in elements {
         if elem.element_type == ElementType::DataTransfer {
             if !elem.full && !elem.confirmed_empty() {
                 *unconfirmed_dte = true;
@@ -2345,6 +2357,7 @@ pub(super) fn probe_changer_dvcid(
     if !loaded.is_empty() {
         *loaded_evidence = Some(loaded.iter().cloned().collect());
     }
+    })?;
     if !missing_dtes.is_empty() {
         return Err(TapeError::NotReady(format!(
             "机械手 {} 的 DTE 元素 [{}] 未返回有效 DVCID 驱动器序列号，拒绝返回不完整的驱动器清单",
@@ -4791,6 +4804,7 @@ mod tests {
                     &registration,
                     vec![],
                 )
+                .unwrap()
                 .spec;
                 let mut identity = test_tape_identity(Path::new("/dev/sg17"));
                 identity.peripheral_type = Some(PERIPHERAL_TYPE_CHANGER);

@@ -2396,6 +2396,7 @@ impl FcNodeEvidence {
                             reason: format!("驱动器 {} 的类型、厂商或型号已变化", drive.serial),
                         });
                     }
+                    verify_observed_nexus(d.as_ref(), &drive.paths[0])?;
                     read_switch_pr(d.as_ref(), Some(&drive.pr))
                 }) {
                 Ok(pr) => pr,
@@ -2436,7 +2437,7 @@ impl FcNodeEvidence {
                     factory,
                     &spec,
                     &record.drive_serials,
-                    &path.dvcid_models,
+                    path,
                     deadline,
                     path.pr.as_ref(),
                 ) {
@@ -2654,6 +2655,16 @@ async fn scan_fc_switch(
             }
         }
     }
+    if discover::conflicting_rtpi(
+        &mut BTreeMap::new(),
+        nodes
+            .iter()
+            .flat_map(|n| &n.report.changers)
+            .filter(|c| c.serial == *serial)
+            .flat_map(|c| &c.paths),
+    ) {
+        return Err(format!("机械手 {serial} 同一 WWPN 的 RTPI 冲突"));
+    }
     // A failure before READ KEYS still leaves the INQUIRY evidence intact.
     for drive in &record.drive_serials {
         if discover::conflicting_drive_identity(
@@ -2804,11 +2815,28 @@ fn read_switch_pr(
     })
 }
 
+fn verify_observed_nexus(
+    device: &dyn crate::scsi::transport::ScsiTransport,
+    path: &crate::daemon::discovery::DiscoveredDevicePath,
+) -> crate::error::Result<()> {
+    if let Some(port) = &path.fc_target_port {
+        if !crate::scsi::reservation::FcPrNexus::read(device).is_some_and(|n| {
+            *port == format!("0x{:016x}", n.target)
+                && path.fc_nexus == Some((n.initiator, n.relative_target))
+        }) {
+            return Err(TapeError::Refused {
+                reason: "FC 路径复开时 initiator、WWPN 或 RTPI 无法确认".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn read_fc_changer_proof(
     factory: &dyn DeviceProviderFactory,
     changer: &DynamicDeviceSpec,
     drives: &[String],
-    expected_models: &BTreeMap<String, (String, String)>,
+    observed_path: &crate::daemon::discovery::DiscoveredDevicePath,
     deadline: Instant,
     initial: Option<&crate::daemon::discovery::PrObservation>,
 ) -> Result<FcEvidence, FcSwitchProofError> {
@@ -2820,6 +2848,7 @@ fn read_fc_changer_proof(
                 TapeError::ScopedInquiryUnavailable { .. } => FcSwitchProofError::Path(error),
                 _ => FcSwitchProofError::Scope(error.to_string()),
             })?;
+    let expected_models = &observed_path.dvcid_models;
     let serial = changer
         .changer_serial
         .as_deref()
@@ -2878,6 +2907,8 @@ fn read_fc_changer_proof(
     {
         return Err(FcSwitchProofError::Unbindable);
     }
+    verify_observed_nexus(device.as_ref(), observed_path)
+        .map_err(|e| FcSwitchProofError::Scope(e.to_string()))?;
     Ok(proof)
 }
 
