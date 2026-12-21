@@ -86,7 +86,7 @@ struct FenceTransport<'a> {
     retrying_register: Cell<bool>,
     initial_nexus: Cell<Option<FcPrNexus>>,
     onboard_changer_nexus: Option<FcPrNexus>,
-    registrations: Vec<(u64,Option<FcPrNexus>,bool)>,
+    registrations: Vec<(u64, Option<FcPrNexus>, bool)>,
     local_registration: Option<(reservation::ReservationKey, FcPrNexus)>,
     required_scope: Option<FcPrNexus>,
     mode: FenceMode,
@@ -396,13 +396,22 @@ impl ScsiTransport for FenceTransport<'_> {
         // Even a known key can belong to a different initiator or RTPI.
         // Require the entire observed set before REGISTER, including UA retries.
         if registering && !self.registrations.is_empty() {
-            let proof=reservation::read_fc_registration_evidence(self.io);
-            if !proof.as_ref().is_ok_and(|p|p.status.keys.len()==self.registrations.len() && self.registrations.iter().all(|&(key,path,previous)|{
-                if previous {p.observes_registration(key,path)} else {p.confirms(key,path)}
-            })) {
+            let proof = reservation::read_fc_registration_evidence(self.io);
+            if !proof.as_ref().is_ok_and(|p| {
+                p.status.keys.len() == self.registrations.len()
+                    && self.registrations.iter().all(|&(key, path, previous)| {
+                        if previous {
+                            p.observes_registration(key, path)
+                        } else {
+                            p.confirms(key, path)
+                        }
+                    })
+            }) {
                 self.update(InitialRegistrationUpdate::Reject)?;
                 proof?;
-                return Err(TapeError::NotReady("首次 REGISTER 前无法确认全部原注册的 FC 路径".into()));
+                return Err(TapeError::NotReady(
+                    "首次 REGISTER 前无法确认全部原注册的 FC 路径".into(),
+                ));
             }
         }
         let result = match self.io.execute_write_with_dispatch(cdb, data, timeout) {
@@ -475,7 +484,10 @@ pub(super) fn fence_after_intent(
         retrying_register: Cell::new(false),
         initial_nexus: Cell::new(None),
         onboard_changer_nexus,
-        registrations:match &plan {DeviceFencePlan::Initial{registrations,..}=>registrations.clone(),_=>Vec::new()},
+        registrations: match &plan {
+            DeviceFencePlan::Initial { registrations, .. } => registrations.clone(),
+            _ => Vec::new(),
+        },
         local_registration: match &plan {
             DeviceFencePlan::Initial { local, .. } => *local,
             _ => None,
@@ -2586,7 +2598,7 @@ async fn paused_fence_case(case: PausePoint) {
                 retrying_register: Cell::new(false),
                 initial_nexus: Cell::new(None),
                 onboard_changer_nexus: None,
-                registrations:Vec::new(),
+                registrations: Vec::new(),
                 local_registration: None,
                 required_scope: None,
                 mode: FenceMode::Initial,

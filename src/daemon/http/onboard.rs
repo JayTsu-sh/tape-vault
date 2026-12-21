@@ -519,7 +519,9 @@ fn validate_preflight_scope(
                     Some(port),
                 ) {
                     ChangerPathBinding::Unique(_) => {
-                        if !n.has_nexus(port) {continue;}
+                        if !n.has_nexus(port) {
+                            continue;
+                        }
                         any_unique = true;
                         break;
                     }
@@ -536,9 +538,25 @@ fn validate_preflight_scope(
                 if let Some(path) = unresolved_path {
                     return Err(changer_identity_unresolved(changer_serial, path));
                 }
-                if candidate.nodes.iter().any(|n|n.changer_path_details.iter().any(|p|p.fc_target_port.as_deref()==Some(port))) && !candidate.nodes.iter().any(|n|n.has_nexus(port)) {
-                    let detail=format!("机械手 {changer_serial} 的端口 {port} 缺少可核验的 FC initiator 或 RTPI");
-                    return Err(PreflightFailure{status:StatusCode::PRECONDITION_FAILED,error:"preflight_failed",detail:detail.clone(),blocking_reasons:vec![BlockingReason{code:"changer_fc_nexus_missing".into(),message:detail,device_serial:Some(changer_serial.to_owned())}]});
+                if candidate.nodes.iter().any(|n| {
+                    n.changer_path_details
+                        .iter()
+                        .any(|p| p.fc_target_port.as_deref() == Some(port))
+                }) && !candidate.nodes.iter().any(|n| n.has_nexus(port))
+                {
+                    let detail = format!(
+                        "机械手 {changer_serial} 的端口 {port} 缺少可核验的 FC initiator 或 RTPI"
+                    );
+                    return Err(PreflightFailure {
+                        status: StatusCode::PRECONDITION_FAILED,
+                        error: "preflight_failed",
+                        detail: detail.clone(),
+                        blocking_reasons: vec![BlockingReason {
+                            code: "changer_fc_nexus_missing".into(),
+                            message: detail,
+                            device_serial: Some(changer_serial.to_owned()),
+                        }],
+                    });
                 }
                 if max_ambiguous_paths > 1 {
                     return Err(PreflightFailure {
@@ -658,7 +676,9 @@ fn validate_preflight_scope(
                     effective.as_deref(),
                 ) {
                     ChangerPathBinding::Unique(_) => {
-                        if effective.as_deref().is_some_and(|p|!n.has_nexus(p)) {continue;}
+                        if effective.as_deref().is_some_and(|p| !n.has_nexus(p)) {
+                            continue;
+                        }
                         any_unique = true;
                         break;
                     }
@@ -929,7 +949,7 @@ fn validate_preflight_scope(
         })?;
 
     Ok(ValidatedPreflight {
-        device_models:candidate.device_models.clone(),
+        device_models: candidate.device_models.clone(),
         changer_serial: candidate.changer_serial.clone(),
         changer_target_port: effective_port,
         drive_serials: effective_drive_serials,
@@ -1048,7 +1068,8 @@ async fn existing_onboard_response(
                         auto_resume: options.auto_resume,
                         drive_serials: existing.drive_serials,
                     },
-                    Some(&basis),Default::default(),
+                    Some(&basis),
+                    Default::default(),
                 )
                 .await;
             finish_admission(config, resumed).await
@@ -1168,7 +1189,8 @@ async fn handle_onboard_submit(
                 auto_resume: req.auto_resume,
                 drive_serials: preflight.drive_serials,
             },
-            None,preflight.device_models,
+            None,
+            preflight.device_models,
         )
         .await;
     finish_admission(&state.config, outcome).await
@@ -1628,7 +1650,7 @@ pub fn attach_startup_libraries(
             }
         };
 
-        match spawn_library_actors(config, &lib_cfg,&managed.device_models, *route, &lib_locks) {
+        match spawn_library_actors(config, &lib_cfg, &managed.device_models, *route, &lib_locks) {
             Ok(mut spawned) => {
                 if let Some(owner) = spawned.reclaim_owner.take()
                     && let Err(err) = drive::spawn_local_reclaim(
@@ -1864,7 +1886,7 @@ struct ProductionAttachBackend {
     rt: tokio::runtime::Runtime,
     config: Arc<LibraryAttachConfig>,
     absence_slot: Arc<tokio::sync::Semaphore>,
-    switch_slots:Arc<tokio::sync::Semaphore>,
+    switch_slots: Arc<tokio::sync::Semaphore>,
     local_lock_failures: std::sync::Mutex<BTreeSet<String>>,
 }
 
@@ -1874,8 +1896,10 @@ impl ProductionAttachBackend {
             rt,
             config: Arc::new(config),
             local_lock_failures: Default::default(),
-            absence_slot: Arc::new(tokio::sync::Semaphore::new(crate::daemon::multilib::MAX_ABSENCE_NOTICES)),
-            switch_slots:Arc::new(tokio::sync::Semaphore::new(2)),
+            absence_slot: Arc::new(tokio::sync::Semaphore::new(
+                crate::daemon::multilib::MAX_ABSENCE_NOTICES,
+            )),
+            switch_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         }
     }
 }
@@ -1930,7 +1954,7 @@ impl AttachBackend for ProductionAttachBackend {
     }
 
     fn inspect_device_absence(&self, notice: DeviceAbsenceNotice) {
-        let switch_slots=self.switch_slots.clone();
+        let switch_slots = self.switch_slots.clone();
         // Hold completion until this bounded task exits, including on failure.
         let Ok(slot) = self.absence_slot.clone().try_acquire_owned() else {
             return;
@@ -2112,7 +2136,13 @@ impl AttachBackend for ProductionAttachBackend {
         }
         let locks = locks.map_err(|e| format!("device_lock_failed: {e}"))?;
         let locks = Arc::new(std::sync::Mutex::new(locks));
-        let mut spawned = match spawn_library_actors(&self.config, &authoritative,&managed.device_models, route, &locks) {
+        let mut spawned = match spawn_library_actors(
+            &self.config,
+            &authoritative,
+            &managed.device_models,
+            route,
+            &locks,
+        ) {
             Ok(spawned) => spawned,
             Err(reason) => {
                 drop(locks);
@@ -2123,8 +2153,11 @@ impl AttachBackend for ProductionAttachBackend {
         let (reply_tx, reply_rx) = mpsc::channel();
         // A closed Raft input drops the reply sender. Use the same local
         // cleanup path as a shutdown during an outstanding attachment.
-        let _=self.config.node_tx.send(NodeInput::AttachRuntimes {
-            library: authoritative.clone(), fc_revision, runtimes: spawned.runtimes, reply:reply_tx,
+        let _ = self.config.node_tx.send(NodeInput::AttachRuntimes {
+            library: authoritative.clone(),
+            fc_revision,
+            runtimes: spawned.runtimes,
+            reply: reply_tx,
         });
 
         Ok(PendingAttachment {
@@ -2148,7 +2181,7 @@ async fn inspect_device_absence(
     observation: &DeviceAbsenceObservation,
     minimum_absence: Duration,
     lock_failed: bool,
-    switch_slots:&tokio::sync::Semaphore,
+    switch_slots: &tokio::sync::Semaphore,
 ) -> std::result::Result<(), String> {
     if !observation.active.load(Ordering::Acquire) {
         return Ok(());
@@ -2173,7 +2206,9 @@ async fn inspect_device_absence(
         && let Some(discover) = &config.discovery
     {
         // Reserve capacity for short absence checks even if FC peers stall.
-        let Ok(_scan)=switch_slots.try_acquire() else {return Ok(());};
+        let Ok(_scan) = switch_slots.try_acquire() else {
+            return Ok(());
+        };
         return try_switch_fc_binding(
             &config.catalog,
             discover,
@@ -2374,7 +2409,7 @@ impl FcNodeEvidence {
         };
         for port in &changer.fc_target_ports {
             let mut spec = DynamicDeviceSpec::changer(serial, Some(port.clone()));
-            spec.expected_model=Some((changer.vendor.clone(),changer.product.clone()));
+            spec.expected_model = Some((changer.vendor.clone(), changer.product.clone()));
             let mut paths = changer
                 .paths
                 .iter()
@@ -2389,7 +2424,8 @@ impl FcNodeEvidence {
             {
                 continue;
             }
-            if !path.unconfirmed_dte && path.dvcid_drive_serials.as_ref() == Some(&record.drive_serials)
+            if !path.unconfirmed_dte
+                && path.dvcid_drive_serials.as_ref() == Some(&record.drive_serials)
                 && path
                     .loaded_drive_serials
                     .as_ref()
@@ -2589,11 +2625,31 @@ async fn scan_fc_switch(
         nodes.push(evidence);
     }
     nodes.sort_by_key(|n| n.node);
-    let managed=catalog.get_managed_library(serial).await.map_err(|e|e.to_string())?.filter(|l|l.namespace==record.namespace).ok_or("换绑时带库登记已变化")?;
+    let managed = catalog
+        .get_managed_library(serial)
+        .await
+        .map_err(|e| e.to_string())?
+        .filter(|l| l.namespace == record.namespace)
+        .ok_or("换绑时带库登记已变化")?;
     for node in &nodes {
-        for (id,v,p) in node.report.changers.iter().filter(|c|c.serial==*serial).map(|c|(&c.serial,&c.vendor,&c.product))
-            .chain(node.report.drives.iter().map(|d|(&d.serial,&d.vendor,&d.product))) {
-            if managed.device_models.get(id).is_some_and(|(vendor,product)| vendor!=v || product!=p) {
+        for (id, v, p) in node
+            .report
+            .changers
+            .iter()
+            .filter(|c| c.serial == *serial)
+            .map(|c| (&c.serial, &c.vendor, &c.product))
+            .chain(
+                node.report
+                    .drives
+                    .iter()
+                    .map(|d| (&d.serial, &d.vendor, &d.product)),
+            )
+        {
+            if managed
+                .device_models
+                .get(id)
+                .is_some_and(|(vendor, product)| vendor != v || product != p)
+            {
                 return Err(format!("设备 {id} 与纳管时确认的厂商或型号不一致"));
             }
         }
@@ -2780,9 +2836,19 @@ fn read_fc_changer_proof(
     }
     let mut count = None;
     let mut models = BTreeMap::new();
-    let descriptor=inquiry::standard_inquiry(device.as_ref()).map_err(FcSwitchProofError::Path)?;
-    if descriptor.peripheral_type!=8 || changer.expected_model.as_ref().is_some_and(|(vendor,product)| vendor!=&descriptor.vendor || product!=&descriptor.product) {return Err(FcSwitchProofError::Scope("机械手厂商或型号已变化".into()));}
-    let mut unconfirmed=false;
+    let descriptor =
+        inquiry::standard_inquiry(device.as_ref()).map_err(FcSwitchProofError::Path)?;
+    if descriptor.peripheral_type != 8
+        || changer
+            .expected_model
+            .as_ref()
+            .is_some_and(|(vendor, product)| {
+                vendor != &descriptor.vendor || product != &descriptor.product
+            })
+    {
+        return Err(FcSwitchProofError::Scope("机械手厂商或型号已变化".into()));
+    }
+    let mut unconfirmed = false;
     let (observed, loaded) = crate::daemon::discovery::probe_changer_dvcid(
         device.as_ref(),
         serial,
@@ -2817,7 +2883,7 @@ fn read_fc_changer_proof(
 fn spawn_library_actors(
     config: &LibraryAttachConfig,
     authoritative: &LibraryConfig,
-    models:&BTreeMap<String,(String,String)>,
+    models: &BTreeMap<String, (String, String)>,
     route: ActiveLibraryRoute,
     locks: &DeviceLocks,
 ) -> std::result::Result<SpawnedLibraryActors, String> {
@@ -2840,7 +2906,7 @@ fn spawn_library_actors(
         let factory = Arc::clone(&config.provider_factory);
         let actor_locks = Arc::clone(locks);
         let mut spec = DynamicDeviceSpec::drive(drive_serial.clone());
-        spec.expected_model=models.get(drive_serial).cloned();
+        spec.expected_model = models.get(drive_serial).cloned();
         let files = match FileService::with_options(
             dir.join(format!("fdb-drive-{drive_serial}")),
             config.policy,
@@ -2887,7 +2953,7 @@ fn spawn_library_actors(
     let actor_locks = Arc::clone(locks);
     let changer_catalog = owner.catalog.clone();
     let changer_serial = serial.clone();
-    let changer_model=models.get(serial).cloned();
+    let changer_model = models.get(serial).cloned();
     let (changer_rt, changer_join) = match changer::spawn_changer_actor_with_placement(
         owner,
         authoritative.drive_serials.clone(),
@@ -2905,7 +2971,9 @@ fn spawn_library_actors(
             let port =
                 futures_executor::block_on(changer_catalog.onboard_changer_port(&changer_serial))
                     .map_err(crate::daemon::drive::catalog)?;
-            let mut spec=DynamicDeviceSpec::changer(changer_serial.clone(),port);spec.expected_model=changer_model.clone();factory.open_scoped(&spec)
+            let mut spec = DynamicDeviceSpec::changer(changer_serial.clone(), port);
+            spec.expected_model = changer_model.clone();
+            factory.open_scoped(&spec)
         },
     ) {
         Ok(spawned) => spawned,
@@ -3117,11 +3185,15 @@ fn poll_pending_attachments(
     applied: &BTreeMap<String, AppliedLibraryBinding>,
 ) {
     let mut settled = Vec::new();
-    let mut stopped=Vec::new();
+    let mut stopped = Vec::new();
     for (serial, att) in pending.iter() {
         match att.reply_rx.try_recv() {
             Ok(Ok(())) => settled.push((serial.clone(), Ok(()))),
-            Ok(Err(TapeError::Ltfs(detail))) if detail==crate::daemon::multilib::ATTACH_SHUTDOWN=> stopped.push(serial.clone()),
+            Ok(Err(TapeError::Ltfs(detail)))
+                if detail == crate::daemon::multilib::ATTACH_SHUTDOWN =>
+            {
+                stopped.push(serial.clone())
+            }
             Ok(Err(err)) => {
                 settled.push((serial.clone(), Err(format!("actor_attach_failed: {err}"))))
             }
@@ -3653,7 +3725,7 @@ mod tests {
 
     fn base_candidate() -> CandidateLibrary {
         CandidateLibrary {
-            device_models:Default::default(),
+            device_models: Default::default(),
             changer_serial: "CH-01".into(),
             vendor: "IBM".into(),
             product: "03584L32".into(),
@@ -3668,7 +3740,8 @@ mod tests {
                 changer_target_ports: Vec::new(),
                 fc_port_path_counts: std::collections::BTreeMap::new(),
                 fc_port_error_paths: 0,
-                changer_path_details: vec![CandidateChangerPath {fc_nexus:Some((1,1)),
+                changer_path_details: vec![CandidateChangerPath {
+                    fc_nexus: Some((1, 1)),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
@@ -4527,7 +4600,12 @@ mod tests {
                         if reopening && scenario == SwitchScenario::ReopenWrongIdentity {
                             return Ok(Box::new(replacement.changer_as(3)));
                         }
-                        if reopening && scenario == SwitchScenario::ReopenChangerModel {library.set_quirks(crate::scsi::onboarding_test_fixture::SimQuirks{wrong_changer_model:true,..Default::default()});}
+                        if reopening && scenario == SwitchScenario::ReopenChangerModel {
+                            library.set_quirks(crate::scsi::onboarding_test_fixture::SimQuirks {
+                                wrong_changer_model: true,
+                                ..Default::default()
+                            });
+                        }
                         if reopening && scenario == SwitchScenario::ReopenModel {
                             library.set_quirks(crate::scsi::onboarding_test_fixture::SimQuirks {
                                 dvcid_vendor_model: true,
@@ -4652,7 +4730,7 @@ mod tests {
                 1,
                 "到期后首台驱动器仍接到后续 PR IN"
             );
-            assert_eq!(timeout,30_000,"请求截止时间不能缩短 PR IN 硬件超时");
+            assert_eq!(timeout, 30_000, "请求截止时间不能缩短 PR IN 硬件超时");
             return;
         }
         let probe_b = FcSwitchProbe {
@@ -4673,7 +4751,10 @@ mod tests {
                 assert!(error.contains("PR 完整状态"), "{error}");
             } else if scenario == SwitchScenario::AlternateConflict {
                 assert!(error.contains("reservation conflict"), "{error}");
-            } else if matches!(scenario,SwitchScenario::ReopenModel|SwitchScenario::ReopenChangerModel) {
+            } else if matches!(
+                scenario,
+                SwitchScenario::ReopenModel | SwitchScenario::ReopenChangerModel
+            ) {
                 assert!(error.contains("型号"), "{error}");
             } else {
                 assert!(error.contains("与缓存"), "{error}");
@@ -4759,7 +4840,7 @@ mod tests {
         }
         let namespace = Uuid::new_v4();
         let library = ManagedPhysicalLibrary {
-            device_models:Default::default(),
+            device_models: Default::default(),
             changer_serial: "FC-REFRESH".into(),
             name: None,
             changer_target_port: Some("0x5000a00000000002".into()),
@@ -4893,7 +4974,7 @@ mod tests {
             }
         }));
         let (events, incoming) = mpsc::channel();
-        let check_catalog=catalog.clone();
+        let check_catalog = catalog.clone();
         let (node_tx, node_rx) = mpsc::channel();
         let data_dir = std::env::temp_dir().join(format!("attach-fc-stall-{}", Uuid::new_v4()));
         let config = LibraryAttachConfig {
@@ -4960,15 +5041,28 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         let confirmed_before_release = registry.contains_route(&second_serial);
-        let other=Arc::new(DeviceAbsenceObservation::new(false));
+        let other = Arc::new(DeviceAbsenceObservation::new(false));
         for _ in 0..2 {
-            let (completion,done)=mpsc::channel();
-            events.send(LibraryHookEvent::NoDeviceCandidate {
-                serial:second_serial.clone(),device:second_serial.clone(),observation:other.clone(),minimum_absence:Duration::ZERO,completion
-            }).unwrap();
-            assert!(matches!(done.recv_timeout(timeout),Err(RecvTimeoutError::Disconnected)));
+            let (completion, done) = mpsc::channel();
+            events
+                .send(LibraryHookEvent::NoDeviceCandidate {
+                    serial: second_serial.clone(),
+                    device: second_serial.clone(),
+                    observation: other.clone(),
+                    minimum_absence: Duration::ZERO,
+                    completion,
+                })
+                .unwrap();
+            assert!(matches!(
+                done.recv_timeout(timeout),
+                Err(RecvTimeoutError::Disconnected)
+            ));
         }
-        let second_phase=rt.block_on(check_catalog.get_library_onboard_by_serial(&second_serial)).unwrap().unwrap().phase;
+        let second_phase = rt
+            .block_on(check_catalog.get_library_onboard_by_serial(&second_serial))
+            .unwrap()
+            .unwrap()
+            .phase;
         let probe_was_pending = matches!(probe_done.try_recv(), Err(TryRecvError::Empty));
         release_probe.notify_one();
         assert!(matches!(
@@ -4988,7 +5082,7 @@ mod tests {
         if data_dir.exists() {
             std::fs::remove_dir_all(data_dir).unwrap();
         }
-        assert_eq!(second_phase,LibraryOnboardPhase::Blocked);
+        assert_eq!(second_phase, LibraryOnboardPhase::Blocked);
         assert!(probe_was_pending, "A 库的探测应该仍在等待");
         assert!(
             confirmed_before_release,
@@ -5432,8 +5526,10 @@ mod tests {
                 product: "3573-TL".into(),
                 revision: "1.0".into(),
                 identity_conflict: false,
-                paths: vec![DiscoveredDevicePath {fc_nexus:Some((1,1)),
-                    unconfirmed_dte:false, dvcid_models: Default::default(),
+                paths: vec![DiscoveredDevicePath {
+                    fc_nexus: Some((1, 1)),
+                    unconfirmed_dte: false,
+                    dvcid_models: Default::default(),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
@@ -5459,8 +5555,10 @@ mod tests {
                 product: "ULT3580-TD8".into(),
                 revision: "1.0".into(),
                 paths: vec![
-                    DiscoveredDevicePath {fc_nexus:Some((1,1)),
-                        unconfirmed_dte:false, dvcid_models: Default::default(),
+                    DiscoveredDevicePath {
+                        fc_nexus: Some((1, 1)),
+                        unconfirmed_dte: false,
+                        dvcid_models: Default::default(),
                         observed_drive_count: None,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
@@ -5472,8 +5570,10 @@ mod tests {
                         loaded_drive_serials: Some(Vec::new()),
                         dvcid_error: None,
                     },
-                    DiscoveredDevicePath {fc_nexus:Some((1,1)),
-                        unconfirmed_dte:false, dvcid_models: Default::default(),
+                    DiscoveredDevicePath {
+                        fc_nexus: Some((1, 1)),
+                        unconfirmed_dte: false,
+                        dvcid_models: Default::default(),
                         observed_drive_count: None,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
@@ -5511,8 +5611,10 @@ mod tests {
                 product: "3573-TL".into(),
                 revision: "1.0".into(),
                 identity_conflict: false,
-                paths: vec![DiscoveredDevicePath {fc_nexus:Some((1,1)),
-                    unconfirmed_dte:false, dvcid_models: Default::default(),
+                paths: vec![DiscoveredDevicePath {
+                    fc_nexus: Some((1, 1)),
+                    unconfirmed_dte: false,
+                    dvcid_models: Default::default(),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
@@ -5537,8 +5639,10 @@ mod tests {
                 vendor: "IBM".into(),
                 product: "ULT3580-TD8".into(),
                 revision: "1.0".into(),
-                paths: vec![DiscoveredDevicePath {fc_nexus:Some((1,1)),
-                    unconfirmed_dte:false, dvcid_models: Default::default(),
+                paths: vec![DiscoveredDevicePath {
+                    fc_nexus: Some((1, 1)),
+                    unconfirmed_dte: false,
+                    dvcid_models: Default::default(),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
@@ -5601,8 +5705,10 @@ mod tests {
                 revision: "1.0".into(),
                 identity_conflict: false,
                 paths: vec![
-                    DiscoveredDevicePath {fc_nexus:Some((1,1)),
-                        unconfirmed_dte:false, dvcid_models: Default::default(),
+                    DiscoveredDevicePath {
+                        fc_nexus: Some((1, 1)),
+                        unconfirmed_dte: false,
+                        dvcid_models: Default::default(),
                         observed_drive_count: None,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
@@ -5614,8 +5720,10 @@ mod tests {
                         loaded_drive_serials: Some(Vec::new()),
                         dvcid_error: None,
                     },
-                    DiscoveredDevicePath {fc_nexus:Some((1,1)),
-                        unconfirmed_dte:false, dvcid_models: Default::default(),
+                    DiscoveredDevicePath {
+                        fc_nexus: Some((1, 1)),
+                        unconfirmed_dte: false,
+                        dvcid_models: Default::default(),
                         observed_drive_count: None,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
@@ -5644,8 +5752,10 @@ mod tests {
                 vendor: "IBM".into(),
                 product: "ULT3580-TD8".into(),
                 revision: "1.0".into(),
-                paths: vec![DiscoveredDevicePath {fc_nexus:Some((1,1)),
-                    unconfirmed_dte:false, dvcid_models: Default::default(),
+                paths: vec![DiscoveredDevicePath {
+                    fc_nexus: Some((1, 1)),
+                    unconfirmed_dte: false,
+                    dvcid_models: Default::default(),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
@@ -5865,7 +5975,7 @@ mod tests {
         }
 
         let managed = ManagedPhysicalLibrary {
-            device_models:Default::default(),
+            device_models: Default::default(),
             changer_serial: "LIB-DELAY".into(),
             name: Some("delayed".into()),
             changer_target_port: None,
@@ -6050,7 +6160,7 @@ mod tests {
         }
 
         let template = ManagedPhysicalLibrary {
-            device_models:Default::default(),
+            device_models: Default::default(),
             changer_serial: "HEALTHY-A".into(),
             name: None,
             changer_target_port: None,
@@ -6243,7 +6353,7 @@ mod tests {
         }
 
         let managed = ManagedPhysicalLibrary {
-            device_models:Default::default(),
+            device_models: Default::default(),
             changer_serial: "LIB-FAIL".into(),
             name: None,
             changer_target_port: None,
@@ -6491,7 +6601,7 @@ mod tests {
         }
 
         let managed = ManagedPhysicalLibrary {
-            device_models:Default::default(),
+            device_models: Default::default(),
             changer_serial: "LIB-ONLINE-RETRY".into(),
             name: Some("already-online".into()),
             changer_target_port: None,

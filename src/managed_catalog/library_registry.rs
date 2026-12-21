@@ -21,7 +21,7 @@ const MAX_REASON_LEN: usize = 1024;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedPhysicalLibrary {
     /// 首次准入确认的标准 INQUIRY 厂商和型号，按完整设备序列号索引。
-    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub device_models: BTreeMap<String, (String, String)>,
     pub changer_serial: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1679,7 +1679,8 @@ impl ManagedCatalog {
         let basis = self
             .get_library_onboard_by_serial(&input.changer_serial)
             .await?;
-        self.admit_library_onboard_at(input, basis.as_ref(),Default::default()).await
+        self.admit_library_onboard_at(input, basis.as_ref(), Default::default())
+            .await
     }
 
     /// A retry may resume only the blocked revision read before this PUT
@@ -1695,7 +1696,7 @@ impl ManagedCatalog {
         let resumed_probe_token = Uuid::new_v4();
         self.db
             .run(|tr, _| {
-                let device_models=&device_models;
+                let device_models = &device_models;
                 let input = &input;
                 async move {
                     requests::retry_result(
@@ -1839,7 +1840,7 @@ impl ManagedCatalog {
                             tr.set(&routing::active_key(serial), &raw_active);
 
                             let library = ManagedPhysicalLibrary {
-                                device_models:device_models.clone(),
+                                device_models: device_models.clone(),
                                 changer_serial: serial.clone(),
                                 name: input.name.clone(),
                                 changer_target_port: input.changer_target_port.clone(),
@@ -3503,7 +3504,16 @@ mod tests {
             }
             if lost && !same_node {
                 let observed = reservation::read_handoff_status(&next).unwrap();
-                catalog.begin_recall_changer_on_target(&serial,route,DeviceClaim{node:3,round:16},&observed,Some(original_nexus)).await.unwrap();
+                catalog
+                    .begin_recall_changer_on_target(
+                        &serial,
+                        route,
+                        DeviceClaim { node: 3, round: 16 },
+                        &observed,
+                        Some(original_nexus),
+                    )
+                    .await
+                    .unwrap();
             }
         }
         let proof = |transport: &dyn crate::scsi::transport::ScsiTransport| {

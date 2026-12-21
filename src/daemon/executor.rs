@@ -161,7 +161,7 @@ impl OfflineSgProvider {
     pub fn new(provider: SgProvider, candidates: Vec<std::path::PathBuf>) -> Self {
         Self {
             spec: super::discovery::DynamicDeviceSpec {
-                expected_model:None,
+                expected_model: None,
                 changer_serial: provider.changer_serial,
                 changer_target_port: provider.changer_target_port,
                 drive_serials: provider.drive_serials,

@@ -120,10 +120,10 @@ impl PrObservation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredDevicePath {
     /// Initiator and RTPI verified against this path's WWPN.
-    #[serde(default,skip_serializing_if="Option::is_none")]
-    pub fc_nexus:Option<(u64,u16)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fc_nexus: Option<(u64, u16)>,
     #[serde(default)]
-    pub unconfirmed_dte:bool,
+    pub unconfirmed_dte: bool,
     /// T10 vendor/product asserted by the changer, keyed by drive serial.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dvcid_models: BTreeMap<String, (String, String)>,
@@ -285,8 +285,8 @@ pub trait NodeDeviceDiscovery: Send + Sync {
 /// 动态构造 `DeviceProvider` 所需的目标设备范围。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DynamicDeviceSpec {
-    #[serde(default,skip_serializing_if="Option::is_none")]
-    pub expected_model:Option<(String,String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_model: Option<(String, String)>,
     pub changer_serial: Option<String>,
     pub changer_target_port: Option<String>,
     pub drive_serials: Vec<String>,
@@ -299,7 +299,7 @@ impl DynamicDeviceSpec {
         drive_serials: Vec<String>,
     ) -> Self {
         Self {
-            expected_model:None,
+            expected_model: None,
             changer_serial: Some(changer_serial.into()),
             changer_target_port,
             drive_serials,
@@ -308,7 +308,7 @@ impl DynamicDeviceSpec {
 
     pub fn changer(changer_serial: impl Into<String>, changer_target_port: Option<String>) -> Self {
         Self {
-            expected_model:None,
+            expected_model: None,
             changer_serial: Some(changer_serial.into()),
             changer_target_port,
             drive_serials: Vec::new(),
@@ -317,7 +317,7 @@ impl DynamicDeviceSpec {
 
     pub fn drive(drive_serial: impl Into<String>) -> Self {
         Self {
-            expected_model:None,
+            expected_model: None,
             changer_serial: None,
             changer_target_port: None,
             drive_serials: vec![drive_serial.into()],
@@ -628,9 +628,15 @@ fn open_targets_with_explicit_paths(
             }
             continue;
         }
-        if (spec.changer_serial.as_ref()==Some(&serial)||spec.drive_serials.contains(&serial))
-            && spec.expected_model.as_ref().is_some_and(|(v,p)| v!=&inq.vendor || p!=&inq.product) {
-            return Err(TapeError::NotReady(format!("设备 {serial} 与纳管时确认的厂商或型号不一致")));
+        if (spec.changer_serial.as_ref() == Some(&serial) || spec.drive_serials.contains(&serial))
+            && spec
+                .expected_model
+                .as_ref()
+                .is_some_and(|(v, p)| v != &inq.vendor || p != &inq.product)
+        {
+            return Err(TapeError::NotReady(format!(
+                "设备 {serial} 与纳管时确认的厂商或型号不一致"
+            )));
         }
         match kind {
             DeviceKind::Changer if spec.changer_serial.as_deref() == Some(serial.as_str()) => {
@@ -1126,7 +1132,12 @@ fn remember_sg_serial(path: PathBuf, identity: SgPathIdentity, serial: Option<St
     }
 }
 
-fn same_sg_snapshot(next:&Arc<SgPathSnapshot>,old:&Arc<SgPathSnapshot>)->bool {Arc::ptr_eq(next,old) || (next.stamp==old.stamp && next.by_serial==old.by_serial && next.unresolved==old.unresolved)}
+fn same_sg_snapshot(next: &Arc<SgPathSnapshot>, old: &Arc<SgPathSnapshot>) -> bool {
+    Arc::ptr_eq(next, old)
+        || (next.stamp == old.stamp
+            && next.by_serial == old.by_serial
+            && next.unresolved == old.unresolved)
+}
 fn current_sg_snapshot() -> Result<(Arc<SgPathSnapshot>, u64)> {
     let mut hints = sg_serial_hints().lock().unwrap_or_else(|e| e.into_inner());
     let previous = hints.snapshot.clone();
@@ -1644,8 +1655,8 @@ impl SgDeviceProviderFactory {
             .transpose()?;
         Ok(DynamicSgProvider {
             spec: DynamicDeviceSpec {
-                expected_model:spec.expected_model.clone(),
-            changer_serial: spec.changer_serial.clone(),
+                expected_model: spec.expected_model.clone(),
+                changer_serial: spec.changer_serial.clone(),
                 changer_target_port: normalized_port,
                 drive_serials: spec.drive_serials.clone(),
             },
@@ -1950,8 +1961,8 @@ impl SimDeviceProviderFactory {
             topology: self.topology.clone(),
             node_id: self.node_id,
             spec: DynamicDeviceSpec {
-                expected_model:spec.expected_model.clone(),
-            changer_serial: spec.changer_serial.clone(),
+                expected_model: spec.expected_model.clone(),
+                changer_serial: spec.changer_serial.clone(),
                 changer_target_port: normalized_port,
                 drive_serials: spec.drive_serials.clone(),
             },
@@ -2259,8 +2270,8 @@ pub(super) fn probe_changer_dvcid(
     #[cfg(feature = "fdb")] changer_serial: &str,
     #[cfg(feature = "fdb")] descriptor: &InquiryStandard,
     observed_drive_count: &mut Option<u16>,
-    unconfirmed_dte:&mut bool,
-    loaded_evidence:&mut Option<Vec<String>>,
+    unconfirmed_dte: &mut bool,
+    loaded_evidence: &mut Option<Vec<String>>,
     models: &mut BTreeMap<String, (String, String)>,
 ) -> Result<(Vec<String>, Vec<String>)> {
     let mut changer = MediumChanger::new(dev);
@@ -2277,7 +2288,9 @@ pub(super) fn probe_changer_dvcid(
     let mut duplicate_dtes: Vec<String> = Vec::new();
     for elem in &elements {
         if elem.element_type == ElementType::DataTransfer {
-            if !elem.full && !elem.confirmed_empty() { *unconfirmed_dte=true; }
+            if !elem.full && !elem.confirmed_empty() {
+                *unconfirmed_dte = true;
+            }
             match elem.drive_serial() {
                 Some(serial) if crate::library::validate_physical_serial(serial).is_ok() => {
                     if elem.full {
@@ -2303,7 +2316,9 @@ pub(super) fn probe_changer_dvcid(
             }
         }
     }
-    if !loaded.is_empty() { *loaded_evidence=Some(loaded.iter().cloned().collect()); }
+    if !loaded.is_empty() {
+        *loaded_evidence = Some(loaded.iter().cloned().collect());
+    }
     if !missing_dtes.is_empty() {
         return Err(TapeError::NotReady(format!(
             "机械手 {} 的 DTE 元素 [{}] 未返回有效 DVCID 驱动器序列号，拒绝返回不完整的驱动器清单",
@@ -2512,9 +2527,9 @@ impl ScsiTransport for DiscoveryTransport {
 
     fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout_ms: u32) -> Result<ScsiResult> {
         // The request deadline gates dispatch, never the SG_IO device timeout.
-        let timeout=remaining_discovery_timeout(self.deadline, timeout_ms)?;
-        let result=self.inner.execute_read(cdb,data,timeout);
-        remaining_discovery_timeout(self.deadline,timeout_ms)?;
+        let timeout = remaining_discovery_timeout(self.deadline, timeout_ms)?;
+        let result = self.inner.execute_read(cdb, data, timeout);
+        remaining_discovery_timeout(self.deadline, timeout_ms)?;
         result
     }
 
@@ -2664,8 +2679,10 @@ fn discover_with_scope(
                     unresolved_paths
                         .entry(serial)
                         .or_default()
-                        .push(DiscoveredDevicePath {fc_nexus:None,
-                            unconfirmed_dte:false, dvcid_models: Default::default(),
+                        .push(DiscoveredDevicePath {
+                            fc_nexus: None,
+                            unconfirmed_dte: false,
+                            dvcid_models: Default::default(),
                             observed_drive_count: None,
                             dvcid_unavailable: offline,
                             pr_unavailable: offline,
@@ -2738,15 +2755,21 @@ fn discover_with_scope(
             || probe_pr(dev.as_ref()),
             |error| (PrObservation::probe_error(error.clone()), false),
         );
-        #[cfg(feature="fdb")]
-        let fc_nexus=fc_port.as_deref().filter(|_|inq.peripheral_type==PERIPHERAL_TYPE_CHANGER)
-            .and_then(|port|reservation::FcPrNexus::read(dev.as_ref()).filter(|n|port==format!("0x{:016x}",n.target)))
-            .map(|n|(n.initiator,n.relative_target));
-        #[cfg(not(feature="fdb"))]
-        let fc_nexus=None;
+        #[cfg(feature = "fdb")]
+        let fc_nexus = fc_port
+            .as_deref()
+            .filter(|_| inq.peripheral_type == PERIPHERAL_TYPE_CHANGER)
+            .and_then(|port| {
+                reservation::FcPrNexus::read(dev.as_ref())
+                    .filter(|n| port == format!("0x{:016x}", n.target))
+            })
+            .map(|n| (n.initiator, n.relative_target));
+        #[cfg(not(feature = "fdb"))]
+        let fc_nexus = None;
         let mut path_entry = DiscoveredDevicePath {
             fc_nexus,
-            unconfirmed_dte:false, dvcid_models: Default::default(),
+            unconfirmed_dte: false,
+            dvcid_models: Default::default(),
             observed_drive_count: None,
             dvcid_unavailable: false,
             pr_unavailable,
@@ -3720,17 +3743,35 @@ mod tests {
     }
 
     #[test]
-    fn discovery_preserves_cdb_timeout(){assert_eq!(remaining_discovery_timeout(Some(Instant::now()+Duration::from_millis(120)),60000).unwrap(),60000);}
+    fn discovery_preserves_cdb_timeout() {
+        assert_eq!(
+            remaining_discovery_timeout(Some(Instant::now() + Duration::from_millis(120)), 60000)
+                .unwrap(),
+            60000
+        );
+    }
     #[test]
     fn unchanged_sg_refresh_keeps_read_window() {
-        let mut hints=SgSerialHints::default();
-        let path=PathBuf::from("/dev/sg1");
-        hints.remember(path.clone(),test_tape_identity(&path),Some("D".into()));
-        let snapshot=|hints:&mut SgSerialHints, count:usize| hints.scoped_snapshot(||None,||Ok((1..=count).map(|i|PathBuf::from(format!("/dev/sg{i}"))).collect()),|p|Ok(test_tape_identity(p))).unwrap();
-        let first=snapshot(&mut hints,1);
-        let refresh=snapshot(&mut hints,1);
-        assert!(same_sg_snapshot(&first,&refresh));
-        assert!(!same_sg_snapshot(&first,&snapshot(&mut hints,2)));
+        let mut hints = SgSerialHints::default();
+        let path = PathBuf::from("/dev/sg1");
+        hints.remember(path.clone(), test_tape_identity(&path), Some("D".into()));
+        let snapshot = |hints: &mut SgSerialHints, count: usize| {
+            hints
+                .scoped_snapshot(
+                    || None,
+                    || {
+                        Ok((1..=count)
+                            .map(|i| PathBuf::from(format!("/dev/sg{i}")))
+                            .collect())
+                    },
+                    |p| Ok(test_tape_identity(p)),
+                )
+                .unwrap()
+        };
+        let first = snapshot(&mut hints, 1);
+        let refresh = snapshot(&mut hints, 1);
+        assert!(same_sg_snapshot(&first, &refresh));
+        assert!(!same_sg_snapshot(&first, &snapshot(&mut hints, 2)));
     }
     #[test]
     fn discovery_deadline_stops_later_targets_after_current_probe_returns() {
@@ -4677,7 +4718,7 @@ mod tests {
         mixed[1].fc_target_port = Ok(alternate.clone());
         mixed[1].sg_identity.as_mut().unwrap().wwpn = Ok(alternate);
         let spec = DynamicDeviceSpec {
-            expected_model:None,
+            expected_model: None,
             changer_serial: Some("CH-OFFLINE".into()),
             changer_target_port: Some("5000000000000001".into()),
             drive_serials: vec!["DRV-OFFLINE".into()],

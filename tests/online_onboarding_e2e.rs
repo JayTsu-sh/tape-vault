@@ -6298,16 +6298,14 @@ async fn short_cooldown(fault: FcFailure) {
     let original = "0x5000a00000000001";
     let alternate = "0x5000a00000000002";
     for node in [1u64, 3] {
-        lib.set_changer_pr_nexus(
-            node as u32,
-            0x5000000000000000 + node,
-            1,
-        );
+        lib.set_changer_pr_nexus(node as u32, 0x5000000000000000 + node, 1);
         topology.attach_custom(node, "/dev/sg10", Some(serial.clone()), Some(original), {
             let lib = lib.clone();
             let failed = failed.clone();
             move || {
-                if fault==FcFailure::Rtpi && failed.load(Ordering::Acquire){lib.set_changer_pr_nexus(node as u32,0x5000000000000000+node,0);}
+                if fault == FcFailure::Rtpi && failed.load(Ordering::Acquire) {
+                    lib.set_changer_pr_nexus(node as u32, 0x5000000000000000 + node, 0);
+                }
                 let changer = lib.changer_as(node as u32);
                 if fault != FcFailure::Rtpi && failed.load(Ordering::Acquire) {
                     changer.inject(Fault {
@@ -6516,26 +6514,61 @@ async fn reject_identity_conflict(vpd: Option<u8>) {
 async fn reopen_rejects_wrong_drive_model_before_pr() {
     use tape_rs::scsi::onboarding_test_fixture::SimQuirks;
     boot_fdb();
-    let catalog=Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
-    let serial="REOPEN-TEST";
-    let lib=SimLibrary::with_serials(serial,vec!["117018605B".into()],2,1);
+    let catalog =
+        Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
+    let serial = "REOPEN-TEST";
+    let lib = SimLibrary::with_serials(serial, vec!["117018605B".into()], 2, 1);
     lib.enable_changer_pr();
-    lib.set_quirks(SimQuirks{sim_drive_identity:true,..Default::default()});
-    let topology=SimTopology::new();
-    topology.attach_changer(1,"/dev/sg10",&lib,1,None);
-    topology.attach_drive(1,"/dev/sg11",&lib,0,1,None);
-    let hook:LockDevicesHook={let l=lib.clone(); Arc::new(move |_|{
-        l.set_quirks(SimQuirks{sim_drive_identity:true,wrong_drive_model:true,..Default::default()});
-        Ok(Vec::new())
-    })};
-    let cluster=ClusterHarness::start_zero_library_with_lock(catalog,topology.clone(),hook).await;
-    let addr=cluster.follower_addr();
-    let (status,body)=http_request(addr,"PUT",&format!("/admin/libraries/{serial}/onboarding"),&[],Some(&json!({}))).await;
-    assert_eq!(status,202,"{body}");
+    lib.set_quirks(SimQuirks {
+        sim_drive_identity: true,
+        ..Default::default()
+    });
+    let topology = SimTopology::new();
+    topology.attach_changer(1, "/dev/sg10", &lib, 1, None);
+    topology.attach_drive(1, "/dev/sg11", &lib, 0, 1, None);
+    let hook: LockDevicesHook = {
+        let l = lib.clone();
+        Arc::new(move |_| {
+            l.set_quirks(SimQuirks {
+                sim_drive_identity: true,
+                wrong_drive_model: true,
+                ..Default::default()
+            });
+            Ok(Vec::new())
+        })
+    };
+    let cluster =
+        ClusterHarness::start_zero_library_with_lock(catalog, topology.clone(), hook).await;
+    let addr = cluster.follower_addr();
+    let (status, body) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/{serial}/onboarding"),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, 202, "{body}");
     for _ in 0..100 {
-        let (_,b)=http_request(addr,"GET",&format!("/admin/libraries/{serial}/onboarding"),&[],None).await;
-        assert!(reservation::read_status(&lib.drive_as(0,1)).unwrap().keys.is_empty(),"{b}");
-        if b["phase"]=="blocked" {cluster.shutdown();return}
+        let (_, b) = http_request(
+            addr,
+            "GET",
+            &format!("/admin/libraries/{serial}/onboarding"),
+            &[],
+            None,
+        )
+        .await;
+        assert!(
+            reservation::read_status(&lib.drive_as(0, 1))
+                .unwrap()
+                .keys
+                .is_empty(),
+            "{b}"
+        );
+        if b["phase"] == "blocked" {
+            cluster.shutdown();
+            return;
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("未阻塞");
@@ -6546,25 +6579,56 @@ async fn reopen_rejects_wrong_drive_model_before_pr() {
 async fn abnormal_dte_is_not_empty() {
     check_unsafe_dte(false).await;
 }
-async fn check_unsafe_dte(other_port:bool) {
+async fn check_unsafe_dte(other_port: bool) {
     use tape_rs::scsi::onboarding_test_fixture::SimQuirks;
     boot_fdb();
-    let catalog=Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
-    let serial="BAD-DTE";
-    let topology=SimTopology::new();
-    let a="0x5000a00000000001";
-    let b="0x5000a00000000002";
-    for node in 1..=if other_port {2}else{1} {
-        let lib=SimLibrary::with_serials(serial,vec!["DRIVE-X".into()],2,1);
+    let catalog =
+        Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
+    let serial = "BAD-DTE";
+    let topology = SimTopology::new();
+    let a = "0x5000a00000000001";
+    let b = "0x5000a00000000002";
+    for node in 1..=if other_port { 2 } else { 1 } {
+        let lib = SimLibrary::with_serials(serial, vec!["DRIVE-X".into()], 2, 1);
         lib.enable_changer_pr();
-        lib.set_quirks(SimQuirks{dte_extra_flags:if !other_port {4}else if node==2{1}else{0},..Default::default()});
-        topology.attach_changer(node,"/dev/sg10",&lib,1,Some(if node==1{a}else{b}));
-        if node==1 {topology.attach_drive(node,"/dev/sg11",&lib,0,1,None);}
+        lib.set_quirks(SimQuirks {
+            dte_extra_flags: if !other_port {
+                4
+            } else if node == 2 {
+                1
+            } else {
+                0
+            },
+            ..Default::default()
+        });
+        topology.attach_changer(
+            node,
+            "/dev/sg10",
+            &lib,
+            1,
+            Some(if node == 1 { a } else { b }),
+        );
+        if node == 1 {
+            topology.attach_drive(node, "/dev/sg11", &lib, 0, 1, None);
+        }
     }
-    let cluster=ClusterHarness::start_zero_library(catalog.clone(),topology).await;
-    let (status,body)=http_request(cluster.follower_addr(),"PUT",&format!("/admin/libraries/{serial}/onboarding"),&[],Some(&json!({"changer_target_port":a}))).await;
-    assert!(matches!(status,409|412),"{status} {body}");
-    assert!(catalog.get_library_onboard_by_serial(serial).await.unwrap().is_none());
+    let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
+    let (status, body) = http_request(
+        cluster.follower_addr(),
+        "PUT",
+        &format!("/admin/libraries/{serial}/onboarding"),
+        &[],
+        Some(&json!({"changer_target_port":a})),
+    )
+    .await;
+    assert!(matches!(status, 409 | 412), "{status} {body}");
+    assert!(
+        catalog
+            .get_library_onboard_by_serial(serial)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(catalog.get_managed_library(serial).await.unwrap().is_none());
     cluster.shutdown();
 }
@@ -6579,23 +6643,50 @@ async fn alternate_unreadable_loaded_dte_blocks() {
 #[ignore = "隔离 FDB 与模拟设备"]
 async fn auto_select_requires_valid_rtpi() {
     boot_fdb();
-    let catalog=Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
-    let serial="AUTO-RTPI";
-    let lib=SimLibrary::with_serials(serial,vec!["RTPI-DRIVE".into()],2,1);
+    let catalog =
+        Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
+    let serial = "AUTO-RTPI";
+    let lib = SimLibrary::with_serials(serial, vec!["RTPI-DRIVE".into()], 2, 1);
     lib.enable_changer_pr();
-    let topology=SimTopology::new();
-    let a="0x5000a00000000001";
-    let b="0x5000a00000000002";
+    let topology = SimTopology::new();
+    let a = "0x5000a00000000001";
+    let b = "0x5000a00000000002";
     for node in 1..=2 {
-        lib.set_changer_pr_nexus(node as u32,0x5000000000000000+node,if node==1{0}else{2});
-        topology.attach_changer(node,"/dev/sg10",&lib,node as u32,Some(if node==1{a}else{b}));
-        topology.attach_drive(node,"/dev/sg11",&lib,0,node as u32,None);
+        lib.set_changer_pr_nexus(
+            node as u32,
+            0x5000000000000000 + node,
+            if node == 1 { 0 } else { 2 },
+        );
+        topology.attach_changer(
+            node,
+            "/dev/sg10",
+            &lib,
+            node as u32,
+            Some(if node == 1 { a } else { b }),
+        );
+        topology.attach_drive(node, "/dev/sg11", &lib, 0, node as u32, None);
     }
-    let cluster=ClusterHarness::start_zero_library(catalog.clone(),topology).await;
-    let (bad,_)=http_request(cluster.follower_addr(),"PUT",&format!("/admin/libraries/{serial}/onboarding"),&[],Some(&json!({"changer_target_port":a}))).await;assert_eq!(bad,412);assert!(catalog.get_managed_library(serial).await.unwrap().is_none());
-    let (status,body)=http_request(cluster.follower_addr(),"PUT",&format!("/admin/libraries/{serial}/onboarding"),&[],Some(&json!({}))).await;
-    assert_eq!(status,202,"{body}");
-    assert_eq!(body["changer_target_port"],b);
+    let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
+    let (bad, _) = http_request(
+        cluster.follower_addr(),
+        "PUT",
+        &format!("/admin/libraries/{serial}/onboarding"),
+        &[],
+        Some(&json!({"changer_target_port":a})),
+    )
+    .await;
+    assert_eq!(bad, 412);
+    assert!(catalog.get_managed_library(serial).await.unwrap().is_none());
+    let (status, body) = http_request(
+        cluster.follower_addr(),
+        "PUT",
+        &format!("/admin/libraries/{serial}/onboarding"),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["changer_target_port"], b);
     cluster.shutdown();
 }
 
@@ -6603,30 +6694,48 @@ async fn auto_select_requires_valid_rtpi() {
 #[ignore = "隔离 FDB 与模拟设备"]
 async fn follower_shutdown_during_attachment_does_not_pause_cluster() {
     boot_fdb();
-    let catalog=Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
-    let serial="FOLLOWER-EXIT";
-    let lib=SimLibrary::with_serials(serial,vec!["EXIT-DRIVE".into()],2,1);
+    let catalog =
+        Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
+    let serial = "FOLLOWER-EXIT";
+    let lib = SimLibrary::with_serials(serial, vec!["EXIT-DRIVE".into()], 2, 1);
     lib.enable_changer_pr();
-    let topology=SimTopology::new();
-    attach_sim_library(&topology,&lib,10,&[None]);
-    let target=Arc::new(Mutex::new(None::<(u64,mpsc::Sender<NodeInput>)>));
-    let hook:NodeLockDevicesHook={let target=target.clone();Arc::new(move |node,_|{
-        let mut guard=target.lock().unwrap();
-        if guard.as_ref().is_some_and(|(id,_)| *id==node){
-            guard.take().unwrap().1.send(NodeInput::Shutdown).unwrap();
-            drop(guard);thread::sleep(Duration::from_millis(100));
-        } else {drop(guard);thread::sleep(Duration::from_millis(700));
-        }
-        Ok(Vec::new())
-    })};
+    let topology = SimTopology::new();
+    attach_sim_library(&topology, &lib, 10, &[None]);
+    let target = Arc::new(Mutex::new(None::<(u64, mpsc::Sender<NodeInput>)>));
+    let hook: NodeLockDevicesHook = {
+        let target = target.clone();
+        Arc::new(move |node, _| {
+            let mut guard = target.lock().unwrap();
+            if guard.as_ref().is_some_and(|(id, _)| *id == node) {
+                guard.take().unwrap().1.send(NodeInput::Shutdown).unwrap();
+                drop(guard);
+                thread::sleep(Duration::from_millis(100));
+            } else {
+                drop(guard);
+                thread::sleep(Duration::from_millis(700));
+            }
+            Ok(Vec::new())
+        })
+    };
     let root = std::env::temp_dir().join(format!("onboard-e2e-{}", Uuid::new_v4()));
-    let cluster=ClusterHarness::start_with_node_locks(root,catalog,topology,hook,None).await;
-    let peer=cluster.nodes.iter().find(|n|n.addr==cluster.follower_addr()).unwrap();
-    *target.lock().unwrap()=Some((peer.id,peer.tx.clone()));
-    let addr=cluster.nodes.iter().find(|n|n.id!=peer.id).unwrap().addr;
-    let (status,body)=http_request(addr,"PUT",&format!("/admin/libraries/{serial}/onboarding"),&[],Some(&json!({}))).await;
-    assert_eq!(status,202,"{body}");
-    wait_onboard_phase_online(addr,serial,false).await;
+    let cluster = ClusterHarness::start_with_node_locks(root, catalog, topology, hook, None).await;
+    let peer = cluster
+        .nodes
+        .iter()
+        .find(|n| n.addr == cluster.follower_addr())
+        .unwrap();
+    *target.lock().unwrap() = Some((peer.id, peer.tx.clone()));
+    let addr = cluster.nodes.iter().find(|n| n.id != peer.id).unwrap().addr;
+    let (status, body) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/{serial}/onboarding"),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, 202, "{body}");
+    wait_onboard_phase_online(addr, serial, false).await;
     assert!(target.lock().unwrap().is_none());
     cluster.shutdown();
 }

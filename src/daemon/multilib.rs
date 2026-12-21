@@ -47,7 +47,7 @@ pub fn fdb_cluster_group(peer_ids: &[u64]) -> String {
     )
 }
 
-pub(super) const ATTACH_SHUTDOWN:&str="节点正在停机，拒绝动态注册带库";
+pub(super) const ATTACH_SHUTDOWN: &str = "节点正在停机，拒绝动态注册带库";
 
 fn invalid(s: impl Into<String>) -> TapeError {
     TapeError::Ltfs(s.into())
@@ -131,9 +131,9 @@ impl DeviceAbsenceObservation {
 }
 
 #[cfg(feature = "fdb")]
-pub(super) const MAX_ABSENCE_NOTICES:usize=4;
+pub(super) const MAX_ABSENCE_NOTICES: usize = 4;
 
-#[cfg(feature="fdb")]
+#[cfg(feature = "fdb")]
 struct DeviceAbsence {
     observation: Arc<DeviceAbsenceObservation>,
     next_notice: Instant,
@@ -1457,7 +1457,8 @@ pub fn run_with_library_hook(
     #[cfg(feature = "fdb")]
     let mut device_absences = BTreeMap::<String, DeviceAbsence>::new();
     #[cfg(feature = "fdb")]
-    let mut notices=BTreeMap::<String,(String,Arc<DeviceAbsenceObservation>,Receiver<()>)>::new();
+    let mut notices =
+        BTreeMap::<String, (String, Arc<DeviceAbsenceObservation>, Receiver<()>)>::new();
     let mut remote_schedulers = BTreeMap::<String, Coordinator>::new();
     let validity = cfg
         .coordination
@@ -1901,18 +1902,29 @@ pub fn run_with_library_hook(
                 }
                 // Deduplicate per library. Never queue behind another
                 // library's slow FC readback; retry the oldest eligible scope.
-                notices.retain(|_,(id,observation,done)|{
-                    if matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)){return true;}
-                    if let Some(missing)=device_absences.get_mut(id)
-                        && Arc::ptr_eq(&missing.observation,observation) && !missing.recheck {
-                        missing.next_notice=now+validity*2;
+                notices.retain(|_, (id, observation, done)| {
+                    if matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                        return true;
+                    }
+                    if let Some(missing) = device_absences.get_mut(id)
+                        && Arc::ptr_eq(&missing.observation, observation)
+                        && !missing.recheck
+                    {
+                        missing.next_notice = now + validity * 2;
                     }
                     false
                 });
-                if notices.len()<MAX_ABSENCE_NOTICES
-                    && let Some((id,missing))=device_absences.iter_mut()
-                        .filter(|(id,m)|now>=m.next_notice && !notices.contains_key(placement::drive_scope_parts(id).map_or(id.as_str(),|(lib,_)|lib)))
-                        .min_by_key(|(_,m)|m.next_notice)
+                if notices.len() < MAX_ABSENCE_NOTICES
+                    && let Some((id, missing)) = device_absences
+                        .iter_mut()
+                        .filter(|(id, m)| {
+                            now >= m.next_notice
+                                && !notices.contains_key(
+                                    placement::drive_scope_parts(id)
+                                        .map_or(id.as_str(), |(lib, _)| lib),
+                                )
+                        })
+                        .min_by_key(|(_, m)| m.next_notice)
                 {
                     missing.recheck = false;
                     let (serial, device) = placement::drive_scope_parts(id).unwrap_or((id, id));
@@ -1924,7 +1936,10 @@ pub fn run_with_library_hook(
                         minimum_absence: validity * 2,
                         completion,
                     });
-                    notices.insert(serial.to_owned(),(id.clone(), missing.observation.clone(), done));
+                    notices.insert(
+                        serial.to_owned(),
+                        (id.clone(), missing.observation.clone(), done),
+                    );
                 }
             } else {
                 device_absences.clear();
