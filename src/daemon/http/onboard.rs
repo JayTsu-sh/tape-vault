@@ -518,7 +518,7 @@ fn validate_preflight_scope(
                     Some(port),
                 ) {
                     ChangerPathBinding::Unique(_) => {
-                        if !n.has_nexus(port) {
+                        if !n.binds_changer(Some(port)) {
                             continue;
                         }
                         any_unique = true;
@@ -675,7 +675,7 @@ fn validate_preflight_scope(
                     effective.as_deref(),
                 ) {
                     ChangerPathBinding::Unique(_) => {
-                        if effective.as_deref().is_some_and(|p| !n.has_nexus(p)) {
+                        if !n.binds_changer(effective.as_deref()) {
                             continue;
                         }
                         any_unique = true;

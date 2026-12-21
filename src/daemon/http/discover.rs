@@ -158,6 +158,19 @@ impl CandidateNodeVisibility {
                 && p.fc_nexus.is_some_and(|(i, r)| i != 0 && r != 0)
         })
     }
+    pub(super) fn binds_changer(&self, port: Option<&str>) -> bool {
+        self.changer_visible
+            && port.is_none_or(|p| self.has_nexus(p))
+            && matches!(
+                evaluate_changer_port_counts_with_errors(
+                    self.changer_paths.len(),
+                    &self.fc_port_path_counts,
+                    self.fc_port_error_paths,
+                    port
+                ),
+                ChangerPathBinding::Unique(_)
+            )
+    }
     pub(super) fn unresolved_path<'a>(
         &self,
         unresolved_devices: &'a BTreeMap<u64, Vec<UnresolvedDevicePath>>,
@@ -241,15 +254,7 @@ impl<'a> ChangerFcEvidence<'a> {
                     .filter(|node| {
                         node.changer_visible
                             && node.unresolved_path(unresolved_devices, &scope).is_none()
-                            && matches!(
-                                evaluate_changer_port_counts_with_errors(
-                                    node.changer_paths.len(),
-                                    &node.fc_port_path_counts,
-                                    node.fc_port_error_paths,
-                                    Some(port),
-                                ),
-                                ChangerPathBinding::Unique(_)
-                            )
+                            && node.binds_changer(Some(port))
                             && node.changer_path_details.iter().any(|path| {
                                 path.fc_target_port.as_deref() == Some(port)
                                     && path.fc_nexus.is_some_and(|(i, r)| i != 0 && r != 0)
@@ -1438,15 +1443,7 @@ pub fn aggregate_cluster_discovery(
             .any(|n| n.changer_visible && n.fc_port_error_paths > 0);
         let any_node_uniquely_binds_changer = nodes.iter().filter(|n| n.changer_visible).any(|n| {
             n.unresolved_path(&unresolved_devices, &scope).is_none()
-                && matches!(
-                    evaluate_changer_port_counts_with_errors(
-                        n.changer_paths.len(),
-                        &n.fc_port_path_counts,
-                        n.fc_port_error_paths,
-                        selected_port,
-                    ),
-                    ChangerPathBinding::Unique(_)
-                )
+                && n.binds_changer(selected_port)
         });
         if changer_has_unresolved_path && !any_node_uniquely_binds_changer {
             blocking_reasons.push(BlockingReason {
@@ -1802,6 +1799,40 @@ mod tests {
                 "{c:?}"
             );
         }
+    }
+
+    #[test]
+    fn reject_split_changer_qualification() {
+        let port = "0x500507630f001111";
+        let mut report = NodeDiscoveryReport {
+            changers: vec![changer(
+                "MAIN",
+                vec![("a", Some(port))],
+                vec!["D1"],
+                clear_pr(),
+            )],
+            drives: vec![drive("D1", "d1", clear_pr())],
+            ..Default::default()
+        };
+        let mut invalid = report.clone();
+        invalid.changers[0].paths[0].fc_nexus = None;
+        report.unresolved_devices.push(UnresolvedDevicePath {
+            device_path: "alias".into(),
+            peripheral_type: Some(8),
+            fc_target_port: Ok(Some(port.into())),
+        });
+        let r = aggregate_cluster_discovery(
+            vec![(1, None, report), (2, None, invalid)],
+            vec![],
+            &BTreeSet::new(),
+        );
+        assert!(
+            r.candidates[0]
+                .blocking_reasons
+                .iter()
+                .any(|r| r.code == "changer_identity_unresolved"),
+            "{r:?}"
+        );
     }
 
     #[test]
