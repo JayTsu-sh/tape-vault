@@ -6119,6 +6119,7 @@ async fn fc_onboard_switch_delayed_fence_result() {
 }
 #[derive(Clone, Copy, PartialEq)]
 enum FcFailure {
+    Rtpi,
     Inventory,
     Pr,
     Delayed,
@@ -6127,6 +6128,11 @@ enum FcFailure {
 #[ignore = "隔离 FDB 与模拟机械手"]
 async fn fc_onboard_switch_inventory_io_failure() {
     short_cooldown(FcFailure::Inventory).await;
+}
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟机械手"]
+async fn fc_onboard_switch_missing_rtpi() {
+    short_cooldown(FcFailure::Rtpi).await;
 }
 async fn short_cooldown(fault: FcFailure) {
     use tape_rs::scsi::{
@@ -6149,13 +6155,17 @@ async fn short_cooldown(fault: FcFailure) {
     let original = "0x5000a00000000001";
     let alternate = "0x5000a00000000002";
     for node in [1u64, 3] {
-        lib.set_changer_pr_nexus(node as u32, 0x5000000000000000 + node, 1);
+        lib.set_changer_pr_nexus(
+            node as u32,
+            0x5000000000000000 + node,
+            if fault == FcFailure::Rtpi { 0 } else { 1 },
+        );
         topology.attach_custom(node, "/dev/sg10", Some(serial.clone()), Some(original), {
             let lib = lib.clone();
             let failed = failed.clone();
             move || {
                 let changer = lib.changer_as(node as u32);
-                if failed.load(Ordering::Acquire) {
+                if fault != FcFailure::Rtpi && failed.load(Ordering::Acquire) {
                     changer.inject(Fault {
                         opcode: if fault == FcFailure::Inventory {
                             opcode::READ_ELEMENT_STATUS

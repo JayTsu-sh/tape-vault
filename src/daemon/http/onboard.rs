@@ -2358,6 +2358,7 @@ impl FcNodeEvidence {
                         self.changers.insert(port.clone(), pr);
                         continue;
                     }
+                    Err(FcSwitchProofError::Unbindable) => continue,
                     Err(FcSwitchProofError::Path(error)) if fc_read_unavailable(&error) => {
                         continue;
                     }
@@ -2639,6 +2640,7 @@ fn consistent_original_pr(
 }
 
 enum FcSwitchProofError {
+    Unbindable,
     Path(TapeError),
     Scope(String),
 }
@@ -2723,7 +2725,15 @@ fn read_fc_changer_proof(
             "替代端口的驱动器登记范围或装载状态已变化".into(),
         ));
     }
-    read_switch_pr(device.as_ref(), initial).map_err(FcSwitchProofError::Path)
+    let proof = read_switch_pr(device.as_ref(), initial).map_err(FcSwitchProofError::Path)?;
+    // Nonempty tables already require a complete nexus during readback.
+    // An empty table alone cannot authorize selecting this path.
+    if proof.status.keys.is_empty()
+        && crate::scsi::reservation::FcPrNexus::read(device.as_ref()).is_none()
+    {
+        return Err(FcSwitchProofError::Unbindable);
+    }
+    Ok(proof)
 }
 
 fn spawn_library_actors(
