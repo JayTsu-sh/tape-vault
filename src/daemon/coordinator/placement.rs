@@ -190,13 +190,25 @@ impl Plan {
         self.stable.retain(|scope, _| {
             drive_scope_parts(scope)
                 .is_some_and(|(library, _)| waiting.contains(library) && !changed.contains(library))
+                && rows
+                    .get(scope)
+                    .is_some_and(|row| row.owner.is_some_and(|n| row.candidates.contains(&n)))
         });
     }
 
-    fn install(&mut self, mut targets: BTreeMap<String, u64>) {
-        // Global tie breakers can change while a healthy move is waiting for
-        // its stability interval. Preserve the whole feasible local solution.
-        targets.extend(self.stable.clone());
+    // Constrain the solver itself. Overwriting its output could split a
+    // reclaim pair or count a different node for a pending healthy move.
+    fn inputs(&self) -> BTreeMap<String, Library> {
+        let mut inputs = self.libraries.clone();
+        for (scope, node) in &self.stable {
+            if let Some(row) = inputs.get_mut(scope) {
+                row.candidates = BTreeSet::from([*node]);
+            }
+        }
+        inputs
+    }
+
+    fn install(&mut self, targets: BTreeMap<String, u64>) {
         self.stable = targets
             .iter()
             .filter(|(scope, _)| drive_scope_parts(scope).is_some())
@@ -221,14 +233,17 @@ impl Plan {
                     .map(|row| row.candidates.len())
                     .sum::<usize>()
                     > 192;
-            if self.pending {
-                self.targets = provisional(&libraries, &pairs);
-                self.targets.extend(self.stable.clone());
-            } else {
-                self.install(compute(libraries.clone(), pairs.clone()));
-            }
             self.libraries = libraries;
             self.pairs = pairs;
+            if self.pending {
+                self.targets = if self.stable.is_empty() {
+                    provisional(&self.libraries, &self.pairs)
+                } else {
+                    provisional(&self.inputs(), &self.pairs)
+                };
+            } else {
+                self.install(compute(self.inputs(), self.pairs.clone()));
+            }
         }
         if let Some(worker) = &self.worker {
             match worker.try_recv() {
@@ -245,7 +260,7 @@ impl Plan {
         if self.pending && self.worker.is_none() {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             let revision = self.revision;
-            let inputs = self.libraries.clone();
+            let inputs = self.inputs();
             let pairs = self.pairs.clone();
             if std::thread::Builder::new()
                 .name("drive-placement".into())
@@ -507,6 +522,39 @@ fn augment(graph: &mut [Vec<Edge>], sink: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn waiting_migration_does_not_pin_independent_cold_sibling() {
+        let a = "@drive/A/a";
+        let b = "@drive/A/b";
+        let c = "@drive/A/c";
+        let mut rows = libraries(&[
+            (a, &[1, 2], Some(1)),
+            (b, &[1, 2], Some(1)),
+            (c, &[3, 4], None),
+        ]);
+        let mut plan = Plan::default();
+        let prev = plan.resolve(rows.clone(), vec![]).clone();
+        assert_ne!(prev[a], prev[b]);
+        assert_eq!(prev[c], 3);
+        for i in 0..32 {
+            rows.insert(
+                format!("@drive/B/{i}"),
+                Library {
+                    owner: None,
+                    candidates: [3].into(),
+                },
+            );
+        }
+        let (_tx, rx) = std::sync::mpsc::channel();
+        plan.worker = Some(rx);
+        let next = plan.resolve(rows, vec![]);
+        assert_eq!((next[a], next[b], next[c]), (prev[a], prev[b], 4));
+        plan.install(compute(plan.inputs(), vec![]));
+        assert_eq!(
+            (plan.targets[a], plan.targets[b], plan.targets[c]),
+            (prev[a], prev[b], 4)
+        );
+    }
     #[test]
     fn cold_targets_follow_new_pins_before_owner_writeback() {
         let a = "@drive/A/a";
