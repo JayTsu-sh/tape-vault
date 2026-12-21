@@ -4201,6 +4201,32 @@ mod tests {
             &mut latest,
         );
         assert!(!fresh.permits_move(&source, &state.controls, next + Duration::from_secs(16)));
+        // Reject failed refreshes immediately and late successful replies.
+        for (delay, answer) in [(0, Err("FDB".to_owned())), (3, Ok(None))] {
+            let now = next + Duration::from_secs(20 + delay * 3);
+            fresh.invalidate(serial);
+            fresh.poll(now, Some(3), &state.controls, &cold_hook, &mut latest);
+            let LibraryHookEvent::ReadReclaimPlacement { reply, .. } =
+                _rx.try_iter().last().unwrap()
+            else {
+                panic!()
+            };
+            reply.send(Ok(None)).unwrap();
+            fresh.poll(now, Some(3), &state.controls, &cold_hook, &mut latest);
+            assert!(fresh.permits_move(&source, &state.controls, now));
+            fresh.refresh_first.insert(serial.into());
+            let due = now + Duration::from_secs(1);
+            fresh.poll(due, Some(3), &state.controls, &cold_hook, &mut latest);
+            let LibraryHookEvent::ReadReclaimPlacement { reply, .. } =
+                _rx.try_iter().last().unwrap()
+            else {
+                panic!()
+            };
+            reply.send(answer).unwrap();
+            let returned = due + Duration::from_secs(delay);
+            fresh.poll(returned, Some(3), &state.controls, &cold_hook, &mut latest);
+            assert!(!fresh.permits_move(&source, &state.controls, returned));
+        }
         fresh.invalidate(serial);
         fresh.preserve_unchecked_owners(&state.controls, &mut inputs);
         assert_eq!(inputs[&source].candidates.len(), 1);
@@ -4427,8 +4453,11 @@ mod tests {
                 status: Arc::new(std::sync::Mutex::new(RaftNodeStatus::default())),
             })
             .collect();
+        use crate::daemon::permission::{Permission, Phase};
+        let other = Permission::default();
         let mut calls = 0;
         let start = Instant::now();
+        assert!(other.renew(1, Phase::Serving, start + Duration::from_secs(1)));
         attach_runtimes_batch(
             &mut config,
             &cfg,
@@ -4444,6 +4473,9 @@ mod tests {
             },
         )
         .unwrap();
+        eprintln!("hot attach {:?}, {calls} durable batch", start.elapsed());
+        assert!(other.allows(1, Phase::Serving));
+        assert!(other.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(1)));
         assert_eq!(running.len(), 65);
         assert_eq!(calls, 1, "{:?}", start.elapsed());
     }
