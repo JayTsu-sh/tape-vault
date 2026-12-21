@@ -7085,3 +7085,52 @@ async fn inventory_rechecks_changer_after_status() {
     );
     cluster.shutdown();
 }
+
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟 FC"]
+async fn invalid_rtpi_cannot_win_before_healthy_changer() {
+    boot_fdb();
+    let catalog =
+        Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
+    let serial = format!("EL-{}", Uuid::new_v4());
+    let lib = SimLibrary::with_serials(&serial, vec![format!("D-{serial}")], 2, 1);
+    lib.enable_changer_pr();
+    let topology = SimTopology::new();
+    for node in [1, 2] {
+        lib.set_changer_pr_nexus(node as u32, 100 + node, (node - 1) as u16);
+        topology.attach_changer(
+            node,
+            "/dev/sg1",
+            &lib,
+            node as u32,
+            Some("0x5000a00000000001"),
+        );
+    }
+    topology.attach_drive(1, "/dev/sg2", &lib, 0, 1, None);
+    let locks: NodeLockDevicesHook = Arc::new(move |node, _| {
+        if node == 2 {
+            thread::sleep(Duration::from_millis(1200));
+        }
+        Ok(Vec::new())
+    });
+    let cluster = ClusterHarness::start_with_node_locks(
+        std::env::temp_dir().join(format!("onboard-{serial}")),
+        catalog,
+        topology,
+        locks,
+        None,
+    )
+    .await;
+    let addr = cluster.follower_addr();
+    let (st, body) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/{serial}/onboarding"),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, 202, "{body}");
+    wait_onboard_phase_online(addr, &serial, false).await;
+    cluster.shutdown();
+}
