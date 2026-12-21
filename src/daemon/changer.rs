@@ -2080,6 +2080,189 @@ mod onboard_tests {
             LibraryHandoffPhase::Released
         );
         assert_eq!(devices.move_commands(), 1);
+        use super::super::device_handoff::fence_acquire;
+        use crate::scsi::{
+            device::ScsiResult,
+            transport::{FcTargetPort, ScsiWriteDispatch},
+        };
+        enum Visibility {
+            Full,
+            Hidden,
+            InvalidRtpi,
+        }
+        struct Refuse<'a>(&'a dyn ScsiTransport, Option<&'a dyn Fn()>, Visibility);
+        impl ScsiTransport for Refuse<'_> {
+            fn identity(&self) -> &str {
+                self.0.identity()
+            }
+            fn pr_initiator_port(&self) -> Option<u64> {
+                if matches!(self.2, Visibility::Hidden) {
+                    None
+                } else {
+                    self.0.pr_initiator_port()
+                }
+            }
+            fn pr_target_port(&self) -> Option<FcTargetPort> {
+                match self.2 {
+                    Visibility::Hidden => None,
+                    Visibility::Full => self.0.pr_target_port(),
+                    Visibility::InvalidRtpi => Some(FcTargetPort {
+                        relative_id: Some(0),
+                        ..self.0.pr_target_port()?
+                    }),
+                }
+            }
+            fn execute_read(&self, c: &[u8], buf: &mut [u8], t: u32) -> Result<ScsiResult> {
+                self.0.execute_read(c, buf, t)
+            }
+            fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+                unreachable!()
+            }
+            fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+                Err(unavailable("模拟许可撤销"))
+            }
+            fn execute_write_with_dispatch(
+                &self,
+                c: &[u8],
+                buf: &[u8],
+                t: u32,
+            ) -> ScsiWriteDispatch {
+                if let Some(before_refusal) = self.1 {
+                    before_refusal();
+                    ScsiWriteDispatch::NotDispatched(unavailable("模拟许可撤销"))
+                } else {
+                    ScsiWriteDispatch::Dispatched(self.execute_write(c, buf, t))
+                }
+            }
+        }
+        let acquire = Uuid::new_v4();
+        catalog
+            .begin_library_acquire(&serial, route, acquire, release)
+            .await
+            .unwrap();
+        let device = devices.changer_as(2);
+        let next = DeviceClaim {
+            node: 2,
+            round: 100,
+        };
+        let another = DeviceClaim {
+            node: 3,
+            round: 101,
+        };
+        let attempted = std::cell::Cell::new(false);
+        let mark = || attempted.set(true);
+        assert!(
+            fence_acquire(
+                &worker.control,
+                &serial,
+                &Refuse(&device, Some(&mark), Visibility::Hidden),
+                next
+            )
+            .await
+            .is_err()
+        );
+        let competing = || {
+            assert!(
+                futures_executor::block_on(fence_acquire(
+                    &worker.control,
+                    &serial,
+                    &devices.changer_as(3),
+                    another
+                ))
+                .is_err()
+            );
+            assert_eq!(
+                futures_executor::block_on(catalog.library_handoff(&serial, route, Some(acquire)))
+                    .unwrap()
+                    .unwrap()
+                    .phase,
+                LibraryHandoffPhase::Blocked
+            );
+        };
+        {
+            assert!(
+                fence_acquire(
+                    &worker.control,
+                    &serial,
+                    &Refuse(&device, Some(&competing), Visibility::Full),
+                    next
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(
+                (
+                    attempted.get(),
+                    catalog
+                        .library_handoff(&serial, route, Some(acquire))
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .phase
+                ),
+                (false, LibraryHandoffPhase::Acquiring)
+            );
+        }
+        assert_eq!(
+            fence_acquire(&worker.control, &serial, &devices.changer_as(3), another)
+                .await
+                .unwrap(),
+            Some(acquire)
+        );
+        // The same error after dispatch must keep the original attempt.
+        assert!(
+            fence_acquire(
+                &worker.control,
+                &drive,
+                &Refuse(&data_lun, None, Visibility::Full),
+                next
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            catalog
+                .begin_library_acquire(&serial, route, acquire, release)
+                .await
+                .unwrap()
+                .phase,
+            LibraryHandoffPhase::Acquiring
+        );
+        let incomplete = devices.drive_as(0, 3);
+        assert!(
+            fence_acquire(
+                &worker.control,
+                &drive,
+                &Refuse(&incomplete, Some(&mark), Visibility::InvalidRtpi),
+                another
+            )
+            .await
+            .is_err()
+        );
+        assert!(!attempted.get());
+        assert_eq!(
+            catalog
+                .library_handoff(&serial, route, Some(acquire))
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            LibraryHandoffPhase::Blocked
+        );
+        assert!(
+            matches!(catalog.device_acquire_work(&serial,route,&drive).await.unwrap(),Some((crate::managed_catalog::DeviceAcquireWork::Issued(id, original),_)) if id==acquire && original==next)
+        );
+        assert!(
+            fence_acquire(&worker.control, &drive, &devices.drive_as(0, 3), another)
+                .await
+                .is_err()
+        );
+        assert!(
+            reservation::read_handoff_status(&data_lun)
+                .unwrap()
+                .keys
+                .is_empty()
+        );
     }
 
     #[tokio::test]

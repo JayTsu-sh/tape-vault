@@ -81,6 +81,7 @@ type Preflight<'a> = &'a dyn Fn(&[u8]) -> Result<()>;
 pub(in crate::daemon) struct Guard<'a, F> {
     inner: &'a dyn ScsiTransport,
     authority: F,
+    writes: Option<&'a std::sync::atomic::AtomicBool>,
     preflight: Option<Preflight<'a>>,
     lost: Mutex<Option<String>>,
     latch_unit_attention: bool,
@@ -91,10 +92,19 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
         Self {
             inner,
             authority,
+            writes: None,
             preflight: None,
             lost: Mutex::new(None),
             latch_unit_attention: false,
         }
+    }
+
+    pub(in crate::daemon) fn track_dispatch(
+        mut self,
+        writes: &'a std::sync::atomic::AtomicBool,
+    ) -> Self {
+        self.writes = Some(writes);
+        self
     }
 
     /// Verify command preconditions that the command itself can invalidate.
@@ -189,7 +199,19 @@ impl<F: Fn() -> Result<()>> ScsiTransport for Guard<'_, F> {
         self.invoke(cdb, || self.inner.execute_read(cdb, data, timeout))
     }
     fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
-        self.invoke(cdb, || self.inner.execute_write(cdb, data, timeout))
+        self.invoke(cdb, || {
+            let Some(writes) = self.writes else {
+                return self.inner.execute_write(cdb, data, timeout);
+            };
+            let dispatch = self.inner.execute_write_with_dispatch(cdb, data, timeout);
+            if matches!(
+                dispatch,
+                crate::scsi::transport::ScsiWriteDispatch::Dispatched(_)
+            ) {
+                writes.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            dispatch.into_result()
+        })
     }
     fn identity(&self) -> &str {
         self.inner.identity()

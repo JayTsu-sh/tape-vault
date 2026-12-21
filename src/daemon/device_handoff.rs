@@ -945,7 +945,7 @@ pub(super) async fn fence_acquire(
 ) -> Result<Option<uuid::Uuid>> {
     use crate::managed_catalog::DeviceAcquireWork;
     let catalog = &control.catalog;
-    let Some(work) = catalog
+    let Some((work, ticket)) = catalog
         .device_acquire_work(&control.serial, control.route, serial)
         .await
         .map_err(self::catalog)?
@@ -953,22 +953,43 @@ pub(super) async fn fence_acquire(
         return Ok(None);
     };
     let path = FcPrNexus::read(device);
-    if path.is_none() && (device.pr_target_port().is_some() || device.pr_initiator_port().is_some())
-    {
+    let incomplete = path.is_none()
+        && (device.pr_target_port().is_some() || device.pr_initiator_port().is_some());
+    if incomplete && matches!(work, DeviceAcquireWork::Waiting(_)) {
         return Err(TapeError::NotReady("加载缺少完整 FC 发令路径".into()));
     }
     let mut registrations = Vec::new();
-    if let DeviceAcquireWork::Issued(_, original) = &work {
+    if let DeviceAcquireWork::Issued(operation, original) = &work {
         let saved = catalog
             .predecessor_nexus(&control.serial, control.route, serial, *original)
             .await
             .map_err(self::catalog)?;
-        if saved.is_some() != path.is_some() || *original == claim && saved != path {
-            return Err(TapeError::NotReady("无法核验原加载发令路径".into()));
-        }
-        if let Some(nexus) = saved {
-            registrations.push((original.reservation().0, Some(nexus), true));
-            verify_fc_registrations(device, claim, path, &registrations, false, true)?;
+        let mut verify = || {
+            if incomplete
+                || saved.is_some() != path.is_some()
+                || *original == claim && saved != path
+            {
+                return Err(TapeError::NotReady("无法核验原加载发令路径".into()));
+            }
+            if let Some(nexus) = saved {
+                registrations.push((original.reservation().0, Some(nexus), true));
+                verify_fc_registrations(device, claim, path, &registrations, false, true)?;
+            }
+            Ok(())
+        };
+        if let Err(error) = verify() {
+            catalog
+                .block_device_acquire(
+                    &control.serial,
+                    control.route,
+                    serial,
+                    *operation,
+                    Some(*original),
+                    &error.to_string(),
+                )
+                .await
+                .map_err(self::catalog)?;
+            return Err(error);
         }
     }
     let key = claim.reservation();
@@ -1025,8 +1046,8 @@ pub(super) async fn fence_acquire(
             }
         }
     };
-    if fresh
-        && !catalog
+    if fresh {
+        let issued = catalog
             .issue_device_acquire(
                 &control.serial,
                 control.route,
@@ -1035,11 +1056,27 @@ pub(super) async fn fence_acquire(
                 claim,
                 prior,
                 path,
+                &ticket,
             )
             .await
-            .map_err(self::catalog)?
-    {
-        return Err(TapeError::NotReady("设备加载原发令已变化".into()));
+            .map_err(self::catalog);
+        match issued {
+            Ok(true) => {}
+            Ok(false) => return Err(TapeError::NotReady("设备加载原发令已变化".into())),
+            Err(error) => {
+                catalog
+                    .cancel_unissued_acquire(
+                        &control.serial,
+                        control.route,
+                        serial,
+                        operation,
+                        &ticket,
+                    )
+                    .await
+                    .map_err(self::catalog)?;
+                return Err(error);
+            }
+        }
     }
     let require = || {
         futures_executor::block_on(catalog.require_device_acquire_issue(
@@ -1070,8 +1107,10 @@ pub(super) async fn fence_acquire(
         }
         Ok(())
     };
-    let checked =
-        super::executor::operation_guard::Guard::new(device, require).with_preflight(&preflight);
+    let writes = std::sync::atomic::AtomicBool::new(false);
+    let checked = super::executor::operation_guard::Guard::new(device, require)
+        .with_preflight(&preflight)
+        .track_dispatch(&writes);
     let attempt = match (fresh, prior) {
         (true, None) => reservation::reserve_for_reload(&checked, key),
         (true, Some(holder)) => {
@@ -1084,6 +1123,15 @@ pub(super) async fn fence_acquire(
         }
         (false, _) => checked.verify_proof(),
     };
+    if fresh && !writes.load(std::sync::atomic::Ordering::Relaxed) {
+        catalog
+            .cancel_unissued_acquire(&control.serial, control.route, serial, operation, &ticket)
+            .await
+            .map_err(self::catalog)?;
+        return Err(attempt
+            .err()
+            .unwrap_or_else(|| TapeError::NotReady("加载未发令".into())));
+    }
     // The result of a completed PR command can be observed even if its
     // original authority guard latched the missing reply.
     require()?;
@@ -1561,7 +1609,7 @@ async fn rejected_register_and_lost_rekey_receipt_allow_takeover_recovery() {
                         rekey,
                         Uuid::new_v4(),
                         true,
-                        None,
+                        FcPrNexus::read(&a_nexus),
                     )
                     .await
                     .unwrap();
