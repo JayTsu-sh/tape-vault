@@ -260,7 +260,7 @@ async fn read_status(
     }
 }
 
-fn writer_unavailable(detail: &str) -> Response {
+pub(super) fn writer_unavailable(detail: &str) -> Response {
     reply(
         StatusCode::SERVICE_UNAVAILABLE,
         json!({"error":"writer_route_unavailable","dispatched":false,"detail":detail}),

@@ -423,7 +423,7 @@ pub(super) async fn create(
     }
     if !input.tapes.is_empty() {
         if ctx.route(&serial) != Some(expected) {
-            return unavailable("选带建池需要本地挂载当前带库");
+            return nodes::writer_unavailable("选带建池需要本地挂载当前带库");
         }
         let result = ctx
             .catalog
@@ -548,7 +548,7 @@ pub(super) async fn rescan(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let expected = match route(&ctx, &serial) {
+    let expected = match nodes::local_writer_route(&ctx,&serial).await.map_err(Box::new) {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -635,7 +635,7 @@ async fn tape_mechanical(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let expected = match route(&ctx, &serial) {
+    let expected = match nodes::local_writer_route(&ctx,&serial).await.map_err(Box::new) {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -739,7 +739,7 @@ async fn admit(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let expected = match route(&ctx, &serial) {
+    let expected = match nodes::local_writer_route(&ctx,&serial).await.map_err(Box::new) {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -876,7 +876,7 @@ pub(super) async fn cancel(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let expected = match route(&ctx, &serial) {
+    let expected = match nodes::local_writer_route(&ctx,&serial).await.map_err(Box::new) {
         Ok(v) => v,
         Err(r) => return *r,
     };

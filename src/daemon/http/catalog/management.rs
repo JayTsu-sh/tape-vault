@@ -7,11 +7,6 @@ use crate::managed_catalog::ManagementRequest;
 fn scope(serial: &str, route: ActiveLibraryRoute) -> Value {
     json!({"library_serial":serial,"namespace":route.route.namespace.to_string()})
 }
-pub(super) fn route(ctx: &Context, serial: &str) -> Result<ActiveLibraryRoute, Response> {
-    ctx.route(serial)
-        .ok_or_else(|| reply(StatusCode::NOT_FOUND, json!({"error":"带库未配置"})))
-}
-
 pub(super) fn header_scope(request: &Request, route: ActiveLibraryRoute) -> Result<(), Response> {
     if request
         .headers()
@@ -47,7 +42,7 @@ pub(super) async fn prepare(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let route = match route(&ctx, &serial) {
+    let route = match queries::file_route(&ctx,&serial,"library_not_found").await {
         Ok(route) => route,
         Err(r) => return r,
     };
@@ -80,7 +75,7 @@ pub(super) async fn admit(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let route = match route(&ctx, &serial) {
+    let route = match nodes::local_writer_route(&ctx,&serial).await {
         Ok(route) => route,
         Err(r) => return r,
     };

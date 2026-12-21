@@ -3129,6 +3129,24 @@ async fn partial_owner_scenario(committed: bool) {
         .await
         .unwrap();
     }
+    if !committed {
+        let endpoints=[partial.addr.to_string(),peer.addr.to_string()];
+        let library=serial_b.clone();
+        let ns=Uuid::parse_str(namespace).unwrap();
+        tokio::task::spawn_blocking(move ||{
+            use tape_rs::client::fdb::{FdbClient,management::ManagementIntent};
+            let peer=FdbClient::new([endpoints[1].clone()]).unwrap();
+            let reader=FdbClient::new(endpoints).unwrap();
+            let prepare=reader.prepare_control(&library,ns,json!({"kind":"library-rescan"}));
+            let file=std::env::temp_dir().join(format!("rescan-{}",Uuid::new_v4()));
+            peer.prepare_management(&library,ManagementIntent::LibraryRescan).unwrap().save_new(&file).unwrap();
+            let first=peer.submit_management(&file).unwrap();
+            let replay=reader.submit_management(&file);
+            std::fs::remove_file(file).unwrap();
+            assert!(prepare.is_ok() && replay.is_ok(),"prepare {:?}, replay {replay:?}",prepare.err());
+            assert_eq!(first["operation"],replay.unwrap()["operation"]);
+        }).await.unwrap();
+    }
     // Submit on the mounted peer and read back the same identities on the partial owner.
     let logical_path = format!("{prefix}/logical-libraries");
     let (status, list) = http_request(peer.addr, "GET", &logical_path, &correct, None).await;
