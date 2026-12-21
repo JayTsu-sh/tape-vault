@@ -55,6 +55,22 @@ pub(super) fn verify_pool(value: &Value, library: &str) -> Result<Uuid> {
 }
 
 impl FdbClient {
+    fn pool_headers<'a>(&'a self, namespace: &'a str) -> Vec<(&'static str, &'a str)> {
+        let mut headers = vec![("x-tapers-catalog-namespace", namespace)];
+        if let Some(id) = self.file_logical_scope() {
+            headers.push(("x-tapers-logical-library", id));
+        }
+        headers
+    }
+
+    fn verify_pool_scope(&self, value: &Value, library: &str) -> Result<()> {
+        reading::check_scope(value, library)?;
+        if value["logical_library"] != serde_json::json!(self.file_logical_scope()) {
+            return Err(ClientError::Verification("池应答逻辑带库范围不符".into()));
+        }
+        Ok(())
+    }
+
     /// Persist namespace, UUID and creation timestamp before the first call.
     /// Retrying the same complete specification is idempotent; a different one conflicts.
     pub fn create_pool(
@@ -78,21 +94,21 @@ impl FdbClient {
             ));
         }
         let body = serde_json::json!({"version":1,"id":id.to_string(),"name":name,"file_limit":file_limit,"created_at_millis":created_at_millis,"policy":management::defaults()}).to_string();
+        let namespace_text = namespace.to_string();
+        let mut headers = self.pool_headers(&namespace_text);
+        headers.push(("Content-Type", "application/json"));
         let response = self.catalog_write(
             "POST",
             &base,
             body.as_bytes(),
-            &[
-                ("Content-Type", "application/json"),
-                ("x-tapers-catalog-namespace", &namespace.to_string()),
-            ],
+            &headers,
             &format!("{base}/{id}"),
         )?;
         if !matches!(response.status, 200 | 201) {
             return Err(rejected(response));
         }
         let mut value = response.json();
-        reading::check_scope(&value, library)?;
+        self.verify_pool_scope(&value, library)?;
         let pool = &value["pool"];
         if value["namespace"] != namespace.to_string()
             || verify_pool(pool, library)? != id
@@ -122,7 +138,7 @@ impl FdbClient {
             "GET",
             &format!("{base}/{id}"),
             None,
-            &[("x-tapers-catalog-namespace", namespace)],
+            &self.pool_headers(namespace),
         )?;
         if response.status == 404 {
             return Ok(None);
@@ -131,7 +147,7 @@ impl FdbClient {
             return Err(rejected(response));
         }
         let value = response.json();
-        reading::check_scope(&value, library)?;
+        self.verify_pool_scope(&value, library)?;
         if value["namespace"] != namespace || verify_pool(&value["pool"], library)? != id {
             return Err(ClientError::Verification("池详情 UUID 不符".into()));
         }
@@ -153,17 +169,12 @@ impl FdbClient {
         }
         let context = self.management_context(library)?;
         let namespace = context["namespace"].as_str().expect("validated namespace");
-        let response = self.retry_request(
-            "GET",
-            &route,
-            None,
-            &[("x-tapers-catalog-namespace", namespace)],
-        )?;
+        let response = self.retry_request("GET", &route, None, &self.pool_headers(namespace))?;
         if response.status != 200 {
             return Err(rejected(response));
         }
         let value = response.json();
-        reading::check_scope(&value, library)?;
+        self.verify_pool_scope(&value, library)?;
         let bad = || ClientError::Verification("池分页应答无效".into());
         let rows = value["items"].as_array().ok_or_else(bad)?;
         if value["namespace"] != namespace || rows.len() > limit {

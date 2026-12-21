@@ -3491,6 +3491,7 @@ async fn partial_owner_scenario(committed: bool) {
         .await
         .unwrap();
         let serial = serial_b.clone();
+        let catalog_namespace = Uuid::parse_str(namespace).unwrap();
         let endpoints = [partial.addr.to_string(), peer.addr.to_string()];
         tokio::task::spawn_blocking(move || {
             use tape_rs::client::{
@@ -3509,6 +3510,19 @@ async fn partial_owner_scenario(committed: bool) {
                 .unwrap()
                 .with_logical_library(ll_id)
                 .unwrap();
+            let empty = Uuid::new_v4();
+            let created = reader
+                .create_pool(
+                    &serial,
+                    catalog_namespace,
+                    empty,
+                    "sdk-empty",
+                    100,
+                    1700000000000,
+                )
+                .unwrap();
+            let fetched = reader.pool_by_id(&serial, empty).unwrap().unwrap();
+            assert_eq!(created["pool"], fetched["pool"]);
             let pool = selection;
             let root = std::env::temp_dir().join(format!("partial-sdk-{}", Uuid::new_v4()));
             std::fs::create_dir(&root).unwrap();
