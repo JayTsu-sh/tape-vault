@@ -5171,6 +5171,14 @@ async fn concurrent_admit_without_wwpn_reuses_first_commit_scope_idempotently() 
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn concurrent_conflicting_options_win_while_preflight_is_running() {
+    concurrent_preflight(false).await;
+}
+#[tokio::test]
+#[ignore="隔离 FDB"]
+async fn concurrent_same_put_cannot_resume_new_pause(){
+    concurrent_preflight(true).await;
+}
+async fn concurrent_preflight(same:bool){
     struct HoldDiscovery {
         entered: tokio::sync::mpsc::UnboundedSender<()>,
         release: Mutex<mpsc::Receiver<()>>,
@@ -5216,7 +5224,7 @@ async fn concurrent_conflicting_options_win_while_preflight_is_running() {
         axum::serve(listener, router).await.unwrap();
     });
 
-    let body = json!({"name": "losing-choice"});
+    let body = if same {json!({})}else{json!({"name": "losing-choice"})};
     let request_serial = serial.clone();
     let losing_request = tokio::spawn(async move {
         http_request(
@@ -5246,8 +5254,14 @@ async fn concurrent_conflicting_options_win_while_preflight_is_running() {
         })
         .await
         .unwrap();
+    if same {catalog.mark_library_onboard_blocked_by_serial(&serial,"initial_inventory_failed").await.unwrap();}
     release.send(()).unwrap();
     let (status, body) = losing_request.await.unwrap();
+    if same {
+        assert!(_node_rx.try_recv().is_err(),"{status} {body}");
+        assert_eq!(catalog.get_library_onboard_by_serial(&serial).await.unwrap().unwrap().reason.as_deref(),Some("initial_inventory_failed"));
+        server.abort();return;
+    }
     assert_eq!(status, 409, "{body}");
     assert_eq!(body["error"], "onboard_conflict");
     assert!(

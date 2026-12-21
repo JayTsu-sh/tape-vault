@@ -1000,6 +1000,7 @@ async fn existing_onboard_response(
     serial: &str,
     options: &LibraryOnboardOptions,
     normalized_port: Option<&str>,
+    initial_read:bool,
 ) -> Option<Response> {
     let (existing, needs_registration) =
         match config.catalog.read_library_onboard_for_put(serial).await {
@@ -1017,15 +1018,17 @@ async fn existing_onboard_response(
             json!({"error": "onboard_conflict", "detail": "该机械手序列号的纳管参数与原请求不一致"}),
         ));
     }
+    if !initial_read {return Some(onboard_receipt(&existing));}
     Some(match existing.phase {
         LibraryOnboardPhase::Online => onboard_receipt(&existing),
         LibraryOnboardPhase::Onboarding => {
             replay_onboarding(config, existing, needs_registration).await
         }
         LibraryOnboardPhase::Blocked => {
+            let basis=existing.clone();
             let resumed = config
                 .catalog
-                .admit_library_onboard(LibraryOnboardInput {
+                .admit_library_onboard_at(LibraryOnboardInput {
                     changer_serial: existing.changer_serial,
                     namespace: existing.namespace,
                     name: options.name.clone(),
@@ -1033,7 +1036,7 @@ async fn existing_onboard_response(
                     requested_changer_target_port: normalized_port.map(str::to_owned),
                     auto_resume: options.auto_resume,
                     drive_serials: existing.drive_serials,
-                })
+                },Some(&basis))
                 .await;
             finish_admission(config, resumed).await
         }
@@ -1090,7 +1093,7 @@ async fn handle_onboard_submit(
 
     // Read the current record before initiating any physical discovery.
     if let Some(response) =
-        existing_onboard_response(&state.config, &serial, &req, normalized_port.as_deref()).await
+        existing_onboard_response(&state.config, &serial, &req, normalized_port.as_deref(),true).await
     {
         return response;
     }
@@ -1110,7 +1113,7 @@ async fn handle_onboard_submit(
         Err(failure) => {
             // 发现期间可能有并发操作登记了同一带库。
             if let Some(response) =
-                existing_onboard_response(&state.config, &serial, &req, normalized_port.as_deref())
+                existing_onboard_response(&state.config, &serial, &req, normalized_port.as_deref(),false)
                     .await
             {
                 return response;
@@ -1131,7 +1134,7 @@ async fn handle_onboard_submit(
     let outcome = state
         .config
         .catalog
-        .admit_library_onboard(LibraryOnboardInput {
+        .admit_library_onboard_at(LibraryOnboardInput {
             changer_serial: preflight.changer_serial,
             namespace: Uuid::new_v4(),
             name: req.name,
@@ -1139,7 +1142,7 @@ async fn handle_onboard_submit(
             requested_changer_target_port: normalized_port,
             auto_resume: req.auto_resume,
             drive_serials: preflight.drive_serials,
-        })
+        },None)
         .await;
     finish_admission(&state.config, outcome).await
 }
@@ -1162,22 +1165,6 @@ async fn finish_admission(
             },
         ) if record.phase == LibraryOnboardPhase::Onboarding => {
             replicate_onboard_record(config, &library.to_library_config(), record).await
-        }
-        Ok(LibraryOnboardOutcome::Existing { record, .. })
-            if record.phase == LibraryOnboardPhase::Onboarding =>
-        {
-            // The initial read can race the FDB admission of an identical PUT.
-            match config
-                .catalog
-                .read_library_onboard_for_put(&record.changer_serial)
-                .await
-            {
-                Ok(Some((current, needs_registration))) => {
-                    replay_onboarding(config, current, needs_registration).await
-                }
-                Ok(None) => catalog_error_response(CatalogError::Incomplete),
-                Err(error) => catalog_error_response(error),
-            }
         }
         Ok(
             LibraryOnboardOutcome::Existing { record, .. }

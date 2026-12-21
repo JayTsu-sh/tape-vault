@@ -1673,6 +1673,15 @@ impl ManagedCatalog {
         &self,
         input: LibraryOnboardInput,
     ) -> Result<LibraryOnboardOutcome> {
+        let basis=self.get_library_onboard_by_serial(&input.changer_serial).await?;
+        self.admit_library_onboard_at(input,basis.as_ref()).await
+    }
+
+    /// A retry may resume only the blocked revision read before this PUT
+    /// started scanning. Keep this snapshot across FDB transaction retries.
+    pub(crate) async fn admit_library_onboard_at(
+        &self,input:LibraryOnboardInput,basis:Option<&LibraryOnboardRecord>
+    )->Result<LibraryOnboardOutcome>{
         let input = validate_onboard_input(input)?;
         let ts = now_millis();
         let resumed_probe_token = Uuid::new_v4();
@@ -1699,7 +1708,7 @@ impl ManagedCatalog {
                                     .await?
                                     .ok_or(CatalogError::Incomplete)?;
                                 let route = routing::decode_active(&route_raw)?;
-                                if existing.phase == LibraryOnboardPhase::Blocked {
+                                if existing.phase == LibraryOnboardPhase::Blocked && basis==Some(&existing) {
                                     // Replace the old read-only scan's token while
                                     // keeping the original device dispatch frozen.
                                     if let Some(OnboardFcSwitch::Preparing {
@@ -1743,6 +1752,7 @@ impl ManagedCatalog {
                                 });
                             }
 
+                            if basis.is_some(){return Err(CatalogError::OwnerFenced);}
                             if tr.get(&library_key(serial), false).await?.is_some()
                                 || tr.get(&routing::active_key(serial), false).await?.is_some()
                                 || tr.get(&routing::route_key(serial), false).await?.is_some()
