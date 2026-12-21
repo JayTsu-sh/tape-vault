@@ -7134,3 +7134,14 @@ async fn invalid_rtpi_cannot_win_before_healthy_changer() {
     wait_onboard_phase_online(addr, &serial, false).await;
     cluster.shutdown();
 }
+
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟 FC"]
+async fn drive_rtpi_cannot_alias_two_wwpns() {
+    reject_unsafe_admission(|topology, lib| {
+        lib.set_drive_pr_nexus(0, 1, 111, 1);
+        lib.set_drive_pr_nexus(0, 2, 222, 1);
+        topology.attach_drive(2, "/dev/sg4", lib, 0, 2, Some("0x5000a00000000004"));
+    })
+    .await;
+}

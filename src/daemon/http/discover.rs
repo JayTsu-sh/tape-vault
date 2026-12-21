@@ -44,15 +44,15 @@ pub(super) fn loaded_drive_blocker(serial: &str) -> BlockingReason {
 }
 
 pub(super) fn conflicting_rtpi<'a>(
-    ports: &mut BTreeMap<String, u16>,
     paths: impl Iterator<Item = &'a crate::daemon::discovery::DiscoveredDevicePath>,
 ) -> bool {
+    let mut ports = BTreeMap::new();
+    let mut reverse = BTreeMap::new();
     for path in paths {
         if let (Some(port), Some((_, rtpi))) = (&path.fc_target_port, path.fc_nexus)
             && rtpi != 0
-            && ports
-                .insert(port.clone(), rtpi)
-                .is_some_and(|old| old != rtpi)
+            && (ports.insert(port, rtpi).is_some_and(|old| old != rtpi)
+                || reverse.insert(rtpi, port).is_some_and(|old| old != port))
         {
             return true;
         }
@@ -73,11 +73,7 @@ pub(super) fn conflicting_drive_identity<'a>(
             return true;
         }
     }
-    let mut relative_ports = BTreeMap::new();
     for drive in copies {
-        if conflicting_rtpi(&mut relative_ports, drive.paths.iter()) {
-            return true;
-        }
         if drive.identity_conflict {
             return true;
         }
@@ -1203,26 +1199,24 @@ pub fn aggregate_cluster_discovery(
         }
 
         let mut blocking_reasons = Vec::new();
-        let mut relative_ports = BTreeMap::new();
-        for path in observations.iter().flat_map(|(_, ch)| &ch.paths) {
-            if let (Some(port), Some((_, rtpi))) = (&path.fc_target_port, path.fc_nexus)
-                && rtpi != 0
-                && relative_ports
-                    .insert(port, rtpi)
-                    .is_some_and(|prior| prior != rtpi)
-            {
-                blocking_reasons.push(BlockingReason {
-                    code: "changer_rtpi_conflict".into(),
-                    message: format!("机械手 {changer_serial} 的同一 WWPN {port} 对应不同 RTPI"),
-                    device_serial: Some(changer_serial.clone()),
-                });
-                break;
-            }
+        if conflicting_rtpi(observations.iter().flat_map(|(_, ch)| &ch.paths)) {
+            blocking_reasons.push(BlockingReason {
+                code: "changer_rtpi_conflict".into(),
+                message: format!("机械手 {changer_serial} 的 WWPN 与 RTPI 映射冲突"),
+                device_serial: Some(changer_serial.clone()),
+            });
         }
         for serial in &drive_serials {
             let Some(copies) = drives_by_serial.get(serial) else {
                 continue;
             };
+            if conflicting_rtpi(copies.values().flat_map(|drive| &drive.paths)) {
+                blocking_reasons.push(BlockingReason {
+                    code: "drive_rtpi_conflict".into(),
+                    message: format!("驱动器 {serial} 的 WWPN 与 RTPI 映射冲突"),
+                    device_serial: Some(serial.clone()),
+                });
+            }
             if conflicting_drive_identity(
                 copies.values().copied(),
                 observations

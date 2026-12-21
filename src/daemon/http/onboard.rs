@@ -2660,17 +2660,25 @@ async fn scan_fc_switch(
         }
     }
     if discover::conflicting_rtpi(
-        &mut BTreeMap::new(),
         nodes
             .iter()
             .flat_map(|n| &n.report.changers)
             .filter(|c| c.serial == *serial)
             .flat_map(|c| &c.paths),
     ) {
-        return Err(format!("机械手 {serial} 同一 WWPN 的 RTPI 冲突"));
+        return Err(format!("机械手 {serial} 的 WWPN 与 RTPI 映射冲突"));
     }
     // A failure before READ KEYS still leaves the INQUIRY evidence intact.
     for drive in &record.drive_serials {
+        if discover::conflicting_rtpi(
+            nodes
+                .iter()
+                .flat_map(|n| &n.report.drives)
+                .filter(|d| d.serial == *drive)
+                .flat_map(|d| &d.paths),
+        ) {
+            return Err(format!("驱动器 {drive} 的 WWPN 与 RTPI 映射冲突"));
+        }
         if discover::conflicting_drive_identity(
             nodes
                 .iter()
@@ -3016,7 +3024,9 @@ fn spawn_library_actors(
                 && !crate::scsi::reservation::FcPrNexus::read(device.as_ref())
                     .is_some_and(|n| *port == format!("0x{:016x}", n.target))
             {
-                return Err(TapeError::NotReady("机械手执行路径缺少匹配的 FC initiator、WWPN 或 RTPI".into()));
+                return Err(TapeError::NotReady(
+                    "机械手执行路径缺少匹配的 FC initiator、WWPN 或 RTPI".into(),
+                ));
             }
             Ok(device)
         },
