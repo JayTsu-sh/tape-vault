@@ -601,7 +601,7 @@ mod tests {
             "observed_at":crate::ltfs::label::ltfs_time_now(),"volumes":[],
             "drives":[{"serial":drive,"address":1,"barcode":null}],"num_of_slots":3,"num_of_ieslots":1,
             "slot_layout":{"storage_start":1001,"ie_start":101},"scsi_vendor_id":"SIM",
-            "scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001"});
+            "scsi_product_id":"TAPE-RS CHANGER","scsi_firmware_revision":"0001"});
         catalog_db
             .record_changer_inventory(&serial, route, claim, &inventory)
             .await
