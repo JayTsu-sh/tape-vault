@@ -668,6 +668,22 @@ fn encode_library(library: &ManagedPhysicalLibrary) -> Vec<u8> {
     .expect("managed physical library encodes")
 }
 
+fn complete_models<'a>(
+    devices: impl Iterator<Item = &'a String>,
+    models: &BTreeMap<String, (String, String)>,
+) -> bool {
+    let mut count = 0;
+    for serial in devices {
+        if !models.get(serial).is_some_and(|(vendor, product)| {
+            !vendor.trim().is_empty() && !product.trim().is_empty()
+        }) {
+            return false;
+        }
+        count += 1;
+    }
+    models.len() == count
+}
+
 pub(super) fn decode_library(bytes: &[u8]) -> Result<ManagedPhysicalLibrary> {
     let stored: StoredLibrary =
         serde_json::from_slice(bytes).map_err(|_| CatalogError::Corrupt("受管物理带库记录损坏"))?;
@@ -684,6 +700,12 @@ pub(super) fn decode_library(bytes: &[u8]) -> Result<ManagedPhysicalLibrary> {
             .all(|pair| pair[0] < pair[1])
     {
         return Err(CatalogError::Corrupt("受管物理带库驱动器清单无效"));
+    }
+    if !complete_models(
+        std::iter::once(&stored.library.changer_serial).chain(&stored.library.drive_serials),
+        &stored.library.device_models,
+    ) {
+        return Err(CatalogError::Incomplete);
     }
     Ok(stored.library)
 }
@@ -1672,6 +1694,7 @@ impl ManagedCatalog {
     /// Atomically admit a new physical library onboarding intent, initialize its
     /// FDB drive-HA namespace/route with native logical-library support, and
     /// persist both the authoritative library record and onboarding receipt.
+    #[cfg(any(test, feature = "onboarding-test-fixtures"))]
     pub async fn admit_library_onboard(
         &self,
         input: LibraryOnboardInput,
@@ -1679,7 +1702,14 @@ impl ManagedCatalog {
         let basis = self
             .get_library_onboard_by_serial(&input.changer_serial)
             .await?;
-        self.admit_library_onboard_at(input, basis.as_ref(), Default::default())
+        let mut models = BTreeMap::from([(
+            input.changer_serial.clone(),
+            ("SIM".into(), "TAPE-RS CHANGER".into()),
+        )]);
+        for drive in &input.drive_serials {
+            models.insert(drive.clone(), ("SIM".into(), "TAPE-RS DRIVE".into()));
+        }
+        self.admit_library_onboard_at(input, basis.as_ref(), models)
             .await
     }
 
@@ -1764,6 +1794,9 @@ impl ManagedCatalog {
                                 });
                             }
 
+                            if !complete_models(input.devices.iter(), device_models) {
+                                return Err(CatalogError::Invalid("首次登记缺少完整设备型号证据"));
+                            }
                             if basis.is_some() {
                                 return Err(CatalogError::OwnerFenced);
                             }
@@ -3205,6 +3238,30 @@ mod tests {
     async fn non_fc_release_waits_for_online() {
         pending_non_fc(false).await;
     }
+    #[tokio::test]
+    #[ignore = "隔离 FDB"]
+    async fn admission_requires_model_evidence() {
+        let _net = unsafe { foundationdb::boot() };
+        let catalog =
+            ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap();
+        let input = LibraryOnboardInput {
+            namespace: Uuid::new_v4(),
+            changer_serial: "CH".into(),
+            drive_serials: vec!["D".into()],
+            name: None,
+            changer_target_port: None,
+            requested_changer_target_port: None,
+            auto_resume: None,
+        };
+        assert!(
+            catalog
+                .admit_library_onboard_at(input, None, Default::default())
+                .await
+                .is_err()
+        );
+        assert!(catalog.get_managed_library("CH").await.unwrap().is_none());
+    }
+
     async fn pending_non_fc(attachment: bool) {
         let _net = unsafe { foundationdb::boot() };
         let catalog =
