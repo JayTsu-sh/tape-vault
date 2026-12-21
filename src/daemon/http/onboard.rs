@@ -46,6 +46,7 @@ use crate::daemon::multilib::{
 use crate::daemon::net::{AdminReply, NodeInput};
 use crate::daemon::node::SharedStatus;
 use crate::daemon::state::Command;
+use crate::error::TapeError;
 use crate::managed_catalog::{
     ActiveLibraryRoute, CatalogError, LibraryOnboardInput, LibraryOnboardOutcome,
     LibraryOnboardPhase, LibraryOnboardRecord, ManagedCatalog, ManagedPhysicalLibrary,
@@ -2221,65 +2222,103 @@ async fn scan_fc_switch(
         .iter()
         .find(|library| library.changer_serial == serial)
         .ok_or("本节点缺少可核验的机械手替代控制路径")?;
-    let alternate = candidate
+    let alternates = candidate
         .changer_target_ports
         .iter()
         .filter(|port| port.as_str() != original)
-        .find(|port| {
+        .filter(|port| {
             validate_preflight_scope(&scan, serial, Some(port), true)
                 .is_ok_and(|proof| proof.drive_serials == record.drive_serials)
-        })
-        .ok_or("替代控制端口缺少完整的身份、DVCID、装载或 PR 证据")?
-        .clone();
-    let factory = probe.provider_factory.clone();
-    let changer = DynamicDeviceSpec::changer(serial, Some(alternate.clone()));
+        });
     let original = DynamicDeviceSpec::changer(serial, Some(original.to_owned()));
-    let drives = record.drive_serials.clone();
-    let permit = discover
-        .local_scans
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| "本节点设备发现并发已满".to_owned())?;
+    let permit = Arc::new(
+        discover
+            .local_scans
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "本节点设备发现并发已满".to_owned())?,
+    );
     let deadline = Instant::now() + discover.node_timeout;
-    let proof = tokio::time::timeout_at(
-        deadline.into(),
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let result = (|| {
-                let proof = read_fc_switch_proof(factory.as_ref(), &changer, &drives, deadline)?;
-                let original = factory
-                    .open_scoped_read_until(&original, deadline)
-                    .ok()
-                    .and_then(|device| {
-                        crate::scsi::reservation::read_fc_registration_evidence(device.as_ref())
-                            .ok()
-                    });
-                Ok((proof, original))
-            })();
-            if Instant::now() >= deadline {
-                return Err("替代端口 PR 回读超时".to_owned());
-            }
-            result
-        }),
-    )
-    .await
-    .map_err(|_| "替代端口 PR 回读超时".to_owned())?
-    .map_err(|error| error.to_string())??;
-    if Instant::now() >= deadline {
-        return Err("替代端口 PR 回读超时".to_owned());
-    }
-    catalog
-        .commit_onboard_fc_switch(
-            &record,
-            request.token,
-            &alternate,
-            &proof.0,
-            proof.1.as_ref(),
+    let timed_out = || "替代端口 PR 回读超时".to_owned();
+    let mut failure = "替代控制端口缺少完整的身份、DVCID、装载或 PR 证据".to_owned();
+    for alternate in alternates {
+        let current = tokio::time::timeout_at(
+            deadline.into(),
+            catalog.onboard_fc_switch_record(serial, request.token),
         )
         .await
+        .map_err(|_| timed_out())?
         .map_err(|error| error.to_string())?;
-    info!("带库 {serial} 的 FC 控制绑定已更新为 {alternate}，等待 Raft 应用");
-    Ok(())
+        if current.as_ref() != Some(&record) {
+            return Err("FC 切换探测令牌或登记范围已变化".to_owned());
+        }
+        let factory = probe.provider_factory.clone();
+        let permit = permit.clone();
+        let changer = DynamicDeviceSpec::changer(serial, Some(alternate.clone()));
+        let original = original.clone();
+        let drives = record.drive_serials.clone();
+        let proof = tokio::time::timeout_at(
+            deadline.into(),
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let proof = read_fc_switch_proof(factory.as_ref(), &changer, &drives, deadline)?;
+                let original = match factory
+                    .open_scoped_read_until(&original, deadline)
+                    .and_then(|device| {
+                        crate::scsi::reservation::read_fc_registration_evidence(device.as_ref())
+                    }) {
+                    Ok(evidence) => Some(evidence),
+                    Err(error) if fc_switch_ownership_error(&error) => {
+                        return Err(FcSwitchProofError::Scope(error.to_string()));
+                    }
+                    Err(_) => None,
+                };
+                Ok((proof, original))
+            }),
+        )
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(|error| error.to_string())?;
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        let (proof, original_pr) = match proof {
+            Ok(proof) => proof,
+            Err(FcSwitchProofError::Path(error)) if !fc_switch_ownership_error(&error) => {
+                failure = format!("替代端口 {alternate} 只读取证失败：{error}");
+                continue;
+            }
+            Err(FcSwitchProofError::Path(error)) => return Err(error.to_string()),
+            Err(FcSwitchProofError::Scope(error)) => return Err(error),
+        };
+        // The first complete proof is the only submission. A transaction
+        // error or uncertain result never triggers a different binding.
+        catalog
+            .commit_onboard_fc_switch(
+                &record,
+                request.token,
+                alternate,
+                &proof,
+                original_pr.as_ref(),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        info!("带库 {serial} 的 FC 控制绑定已更新为 {alternate}，等待 Raft 应用");
+        return Ok(());
+    }
+    Err(failure)
+}
+
+enum FcSwitchProofError {
+    Path(TapeError),
+    Scope(String),
+}
+
+fn fc_switch_ownership_error(error: &TapeError) -> bool {
+    matches!(
+        error,
+        TapeError::ReservationConflict { .. } | TapeError::OwnershipLost { .. }
+    )
 }
 
 fn read_fc_switch_proof(
@@ -2287,47 +2326,53 @@ fn read_fc_switch_proof(
     changer: &DynamicDeviceSpec,
     drives: &[String],
     deadline: Instant,
-) -> std::result::Result<BTreeMap<String, crate::scsi::reservation::PrRegistrationEvidence>, String>
-{
+) -> std::result::Result<
+    BTreeMap<String, crate::scsi::reservation::PrRegistrationEvidence>,
+    FcSwitchProofError,
+> {
     use crate::scsi::{inquiry, reservation};
     let device = factory
         .open_scoped_read_until(changer, deadline)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| FcSwitchProofError::Scope(error.to_string()))?;
     let serial = changer
         .changer_serial
         .as_deref()
-        .ok_or("替代路径缺少机械手序列号")?;
+        .ok_or_else(|| FcSwitchProofError::Scope("替代路径缺少机械手序列号".into()))?;
     let port = changer
         .changer_target_port
         .as_deref()
         .and_then(|port| port.strip_prefix("0x"))
         .and_then(|port| u64::from_str_radix(port, 16).ok());
     if device.pr_target_port().map(|actual| actual.wwpn) != port || port.is_none() {
-        return Err("替代路径的实际 FC 目标端口已变化".to_owned());
+        return Err(FcSwitchProofError::Scope(
+            "替代路径的实际 FC 目标端口已变化".into(),
+        ));
     }
     let mut count = None;
     let (observed, loaded) = crate::daemon::discovery::probe_changer_dvcid(
         device.as_ref(),
         serial,
-        &inquiry::standard_inquiry(device.as_ref()).map_err(|error| error.to_string())?,
+        &inquiry::standard_inquiry(device.as_ref()).map_err(FcSwitchProofError::Path)?,
         &mut count,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(FcSwitchProofError::Path)?;
     if observed != drives || !loaded.is_empty() {
-        return Err("替代端口的驱动器登记范围或装载状态已变化".to_owned());
+        return Err(FcSwitchProofError::Scope(
+            "替代端口的驱动器登记范围或装载状态已变化".into(),
+        ));
     }
     let mut pr = BTreeMap::new();
     pr.insert(
         serial.to_owned(),
         reservation::read_fc_registration_evidence(device.as_ref())
-            .map_err(|error| error.to_string())?,
+            .map_err(FcSwitchProofError::Path)?,
     );
     for drive in drives {
         let device = factory
             .open_scoped_read_until(&DynamicDeviceSpec::drive(drive), deadline)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| FcSwitchProofError::Scope(error.to_string()))?;
         let proof = reservation::read_fc_registration_evidence(device.as_ref())
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| FcSwitchProofError::Scope(error.to_string()))?;
         pr.insert(drive.clone(), proof);
     }
     Ok(pr)
@@ -3222,16 +3267,36 @@ mod tests {
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开设备"]
     async fn partial_original_port_cannot_cancel_an_alternate_with_full_drive_scope() {
-        exercise_fc_switch_scope(false).await;
+        exercise_fc_switch_scope(SwitchScenario::PartialOriginal).await;
     }
 
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开设备"]
     async fn fc_switch_readback_does_not_scan_devices_after_timeout() {
-        exercise_fc_switch_scope(true).await;
+        exercise_fc_switch_scope(SwitchScenario::DelayedReadback).await;
     }
 
-    async fn exercise_fc_switch_scope(stall_readback: bool) {
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开设备"]
+    async fn fc_switch_tries_next_port_after_full_status_fails() {
+        exercise_fc_switch_scope(SwitchScenario::AlternateIoError).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开设备"]
+    async fn fc_switch_does_not_fall_through_a_reservation_conflict() {
+        exercise_fc_switch_scope(SwitchScenario::AlternateConflict).await;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SwitchScenario {
+        PartialOriginal,
+        DelayedReadback,
+        AlternateIoError,
+        AlternateConflict,
+    }
+
+    async fn exercise_fc_switch_scope(scenario: SwitchScenario) {
         use crate::daemon::discovery::SimTopology;
         use crate::scsi::cdb::opcode;
         use crate::scsi::device::ScsiResult;
@@ -3278,6 +3343,57 @@ mod tests {
             }
         }
 
+        struct MissingFullStatus {
+            inner: Box<dyn ScsiTransport + Send>,
+            conflict: bool,
+        }
+        impl ScsiTransport for MissingFullStatus {
+            fn pr_initiator_port(&self) -> Option<u64> {
+                self.inner.pr_initiator_port()
+            }
+
+            fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
+                self.inner.pr_target_port()
+            }
+
+            fn identity(&self) -> &str {
+                self.inner.identity()
+            }
+
+            fn execute_read(
+                &self,
+                cdb: &[u8],
+                data: &mut [u8],
+                timeout: u32,
+            ) -> crate::error::Result<ScsiResult> {
+                if cdb[0] == opcode::PERSISTENT_RESERVE_IN
+                    && cdb[1] == crate::scsi::reservation::SA_IN_READ_FULL_STATUS
+                {
+                    return if self.conflict {
+                        Err(TapeError::ReservationConflict {
+                            device: self.identity().to_owned(),
+                        })
+                    } else {
+                        Err(TapeError::ScsiHost(3))
+                    };
+                }
+                self.inner.execute_read(cdb, data, timeout)
+            }
+
+            fn execute_no_data(&self, _: &[u8], _: u32) -> crate::error::Result<ScsiResult> {
+                panic!("PR 取证只读")
+            }
+
+            fn execute_write(
+                &self,
+                _: &[u8],
+                _: &[u8],
+                _: u32,
+            ) -> crate::error::Result<ScsiResult> {
+                panic!("PR 取证只读")
+            }
+        }
+
         let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
         let _network = unsafe { foundationdb::boot() };
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
@@ -3285,7 +3401,16 @@ mod tests {
         let serial = format!("FC-SCOPE-{namespace}");
         let drives = vec![format!("DRV-A-{namespace}"), format!("DRV-B-{namespace}")];
         let original = "0x5000a00000000001";
-        let alternate = "0x5000a00000000002";
+        let first_alternate = "0x5000a00000000002";
+        let reject_first_port = matches!(
+            scenario,
+            SwitchScenario::AlternateIoError | SwitchScenario::AlternateConflict
+        );
+        let alternate = if reject_first_port {
+            "0x5000a00000000003"
+        } else {
+            first_alternate
+        };
         let LibraryOnboardOutcome::Admitted {
             library,
             route,
@@ -3326,6 +3451,24 @@ mod tests {
         let topology = SimTopology::new();
         topology.attach_changer(1, "/dev/sg10", &partial, 1, Some(original));
         topology.attach_drive(1, "/dev/sg11", &partial, 0, 1, None);
+        if reject_first_port {
+            complete.set_changer_pr_nexus(3, 0x5000000000000003, 3);
+            topology.attach_custom(
+                2,
+                "/dev/sg15",
+                Some(serial.clone()),
+                Some(first_alternate),
+                {
+                    let library = complete.clone();
+                    move || {
+                        Ok(Box::new(MissingFullStatus {
+                            inner: Box::new(library.changer_as(3)),
+                            conflict: scenario == SwitchScenario::AlternateConflict,
+                        }))
+                    }
+                },
+            );
+        }
         topology.attach_changer(2, "/dev/sg12", &complete, 2, Some(alternate));
         topology.attach_drive(2, "/dev/sg13", &complete, 0, 2, None);
         topology.attach_drive(2, "/dev/sg14", &complete, 1, 2, None);
@@ -3358,7 +3501,7 @@ mod tests {
             Arc::new(topology.discovery_for(2)),
             Arc::new(BTreeSet::new),
         );
-        if stall_readback {
+        if scenario == SwitchScenario::DelayedReadback {
             let devices = SimTopology::new();
             devices.attach_changer(2, "/dev/sg12", &complete, 2, Some(alternate));
             let command_timeout = Arc::new(AtomicU32::new(0));
@@ -3429,9 +3572,19 @@ mod tests {
             registry,
             provider_factory: Arc::new(topology.provider_factory_for(2)),
         };
-        scan_fc_switch(&catalog, &path_b, &probe_b, &request)
-            .await
-            .unwrap();
+        let result = scan_fc_switch(&catalog, &path_b, &probe_b, &request).await;
+        if scenario == SwitchScenario::AlternateConflict {
+            assert!(result.unwrap_err().contains("reservation conflict"));
+            assert_eq!(
+                catalog
+                    .onboard_fc_switch_record(&serial, request.token)
+                    .await
+                    .unwrap(),
+                Some(record)
+            );
+            return;
+        }
+        result.unwrap();
         let rebound = catalog
             .get_library_onboard_by_serial(&serial)
             .await
