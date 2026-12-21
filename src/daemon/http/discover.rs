@@ -168,6 +168,7 @@ impl<'a> ChangerFcEvidence<'a> {
         ports: &'a [String],
         nodes: &[CandidateNodeVisibility],
         unresolved_devices: &BTreeMap<u64, Vec<UnresolvedDevicePath>>,
+        switching: bool,
     ) -> Self {
         let expected: BTreeSet<_> = drive_serials.iter().collect();
         let mut nodes_by_port = BTreeMap::new();
@@ -201,11 +202,16 @@ impl<'a> ChangerFcEvidence<'a> {
                                         .as_ref()
                                         .is_some_and(Vec::is_empty)
                                     && path.pr.as_ref().is_some_and(|pr| {
-                                        pr.is_clear()
-                                            && pr.generation.is_some()
-                                            && pr.keys.is_empty()
-                                            && pr.holder_key.is_none()
-                                            && pr.holder_type.is_none()
+                                        // Frozen switches verify the full registration
+                                        // and FDB receipt before committing a binding.
+                                        pr.generation.is_some()
+                                            && pr.error.is_none()
+                                            && !pr.pr_unsupported
+                                            && (switching
+                                                || (pr.is_clear()
+                                                    && pr.keys.is_empty()
+                                                    && pr.holder_key.is_none()
+                                                    && pr.holder_type.is_none()))
                                     })
                             })
                     })
@@ -1068,6 +1074,7 @@ pub fn aggregate_cluster_discovery(
             &changer_target_ports,
             &nodes,
             &unresolved_devices,
+            false,
         );
         let first_dvcid_error = nodes.iter().find_map(|node| {
             let faults: Vec<_> = node

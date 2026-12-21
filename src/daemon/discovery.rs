@@ -569,6 +569,7 @@ fn open_targets_with_explicit_paths(
             target.sg_identity.as_ref(),
             scoped_changer_read,
             || {},
+            || {},
         ) {
             Ok(Some(probed)) => probed,
             Ok(None) if !requested => continue,
@@ -2117,8 +2118,12 @@ fn probe_target_identity(
     sg_identity: Option<&SgPathIdentity>,
     scoped_changer_read: bool,
     on_cache_conflict: impl FnOnce(),
+    on_unavailable: impl Fn(),
 ) -> Result<Option<ProbedIdentity>> {
     let failed_inquiry = |command: &'static str, error: TapeError| {
+        if probe_unavailable(&error) {
+            on_unavailable();
+        }
         if matches!(
             error,
             TapeError::OwnershipLost { .. } | TapeError::ReservationConflict { .. }
@@ -2136,6 +2141,9 @@ fn probe_target_identity(
         }
     };
     let dev = open().map_err(|error| {
+        if probe_unavailable(&error) {
+            on_unavailable();
+        }
         if matches!(
             error,
             TapeError::OwnershipLost { .. } | TapeError::ReservationConflict { .. }
@@ -2564,6 +2572,7 @@ fn discover_with_scope(
         };
 
         let mut cache_conflict = false;
+        let unavailable = std::cell::Cell::new(false);
         let (dev, inq, serial) = match probe_target_identity(
             &target.device_path,
             Box::new(move || {
@@ -2577,6 +2586,7 @@ fn discover_with_scope(
             target.sg_identity.as_ref(),
             false,
             || cache_conflict = true,
+            || unavailable.set(true),
         ) {
             Ok(Some(probed)) => probed,
             Ok(None) => {
@@ -2596,13 +2606,20 @@ fn discover_with_scope(
                     unresolved_devices.push(unresolved_device());
                 }
                 if let Some(serial) = target.cached_serial {
+                    // Only a previously confirmed path in the locked scope can
+                    // be covered by a live peer on this WWPN. Preserve the
+                    // path for alias counting, including on transient failure.
+                    let offline = target.serial_confirmed
+                        && owns_lock(&serial)
+                        && unavailable.get()
+                        && target.fc_target_port.as_ref().is_ok_and(Option::is_some);
                     unresolved_paths
                         .entry(serial)
                         .or_default()
                         .push(DiscoveredDevicePath {
                             observed_drive_count: None,
-                            dvcid_unavailable: false,
-                            pr_unavailable: false,
+                            dvcid_unavailable: offline,
+                            pr_unavailable: offline,
                             device_path: target.device_path,
                             fc_target_port: target.fc_target_port.as_ref().ok().cloned().flatten(),
                             fc_target_port_error: target
@@ -2786,6 +2803,24 @@ fn discover_with_scope(
 
 #[cfg(any(test, feature = "onboarding-test-fixtures"))]
 impl NodeDeviceDiscovery for SimNodeDiscovery {
+    #[cfg(feature = "fdb")]
+    fn discover_attached_scope(
+        &self,
+        filter: &DiscoveryFilter,
+        serials: &[String],
+        deadline: Instant,
+    ) -> Result<NodeDiscoveryReport> {
+        let report = discover_with_scope(
+            sim_probe_targets(&self.topology, self.node_id, false),
+            filter,
+            self.lock_dir.as_deref(),
+            Some(deadline),
+            Some(serials),
+        );
+        remaining_discovery_timeout(Some(deadline), u32::MAX)?;
+        Ok(report)
+    }
+
     fn discover(&self, filter: &DiscoveryFilter) -> Result<NodeDiscoveryReport> {
         Ok(discover_targets(
             sim_probe_targets(&self.topology, self.node_id, false),

@@ -478,6 +478,7 @@ fn validate_preflight_scope(
             std::slice::from_ref(port),
             &candidate.nodes,
             &discovery.unresolved_devices,
+            switching,
         ))
     });
 
@@ -610,6 +611,7 @@ fn validate_preflight_scope(
                 &candidate.changer_target_ports,
                 &candidate.nodes,
                 &discovery.unresolved_devices,
+                false,
             );
             let effective = if has_multipath {
                 fc_evidence
