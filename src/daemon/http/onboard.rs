@@ -5424,6 +5424,8 @@ mod tests {
         let mut cand = base_candidate();
         cand.changer_target_ports = vec!["0x500507630f001111".into()];
         cand.nodes[0].changer_target_ports = cand.changer_target_ports.clone();
+        cand.nodes[0].changer_path_details[0].fc_target_port =
+            Some(cand.changer_target_ports[0].clone());
         cand.nodes[0]
             .fc_port_path_counts
             .insert("0x500507630f001111".into(), 1);

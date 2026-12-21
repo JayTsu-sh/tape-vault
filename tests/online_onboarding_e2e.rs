@@ -6577,9 +6577,14 @@ async fn reopen_rejects_wrong_drive_model_before_pr() {
 #[tokio::test]
 #[ignore = "隔离 FDB 与模拟设备"]
 async fn abnormal_dte_is_not_empty() {
-    check_unsafe_dte(false).await;
+    check_unsafe_dte(false, false).await;
 }
-async fn check_unsafe_dte(other_port: bool) {
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟设备"]
+async fn alternate_full_without_dvcid_blocks() {
+    check_unsafe_dte(true, true).await;
+}
+async fn check_unsafe_dte(other_port: bool, missing: bool) {
     use tape_rs::scsi::onboarding_test_fixture::SimQuirks;
     boot_fdb();
     let catalog =
@@ -6589,7 +6594,16 @@ async fn check_unsafe_dte(other_port: bool) {
     let a = "0x5000a00000000001";
     let b = "0x5000a00000000002";
     for node in 1..=if other_port { 2 } else { 1 } {
-        let lib = SimLibrary::with_serials(serial, vec!["DRIVE-X".into()], 2, 1);
+        let lib = SimLibrary::with_serials(
+            serial,
+            vec![if missing && node == 2 {
+                String::new()
+            } else {
+                "DRIVE-X".into()
+            }],
+            2,
+            1,
+        );
         lib.enable_changer_pr();
         lib.set_quirks(SimQuirks {
             dte_extra_flags: if !other_port {
@@ -6636,7 +6650,7 @@ async fn check_unsafe_dte(other_port: bool) {
 #[tokio::test]
 #[ignore = "隔离 FDB 与模拟设备"]
 async fn alternate_unreadable_loaded_dte_blocks() {
-    check_unsafe_dte(true).await;
+    check_unsafe_dte(true, false).await;
 }
 
 #[tokio::test]

@@ -2311,6 +2311,7 @@ pub(super) fn probe_changer_dvcid(
                     }
                 }
                 _ => {
+                    *unconfirmed_dte |= elem.full;
                     missing_dtes.push(format!("{:#06x}", elem.address));
                 }
             }

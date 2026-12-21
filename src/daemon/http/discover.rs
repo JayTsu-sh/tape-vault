@@ -1206,7 +1206,9 @@ pub fn aggregate_cluster_discovery(
         {
             blocking_reasons.push(BlockingReason {
                 code: "drive_occupancy_unknown".into(),
-                message: format!("机械手 {changer_serial} 的驱动器元素异常或已禁用，无法确认空载"),
+                message: format!(
+                    "机械手 {changer_serial} 的驱动器元素异常、已禁用或装载身份不明，无法确认空载"
+                ),
                 device_serial: Some(changer_serial.clone()),
             });
         }
@@ -1449,7 +1451,6 @@ pub fn aggregate_cluster_discovery(
                 device_serial: Some(changer_serial.clone()),
             });
         }
-        let eligible = blocking_reasons.is_empty();
         let mut device_models =
             BTreeMap::from([(changer_serial.clone(), (vendor.clone(), product.clone()))]);
         for ds in &drive_serials {
@@ -1469,6 +1470,20 @@ pub fn aggregate_cluster_discovery(
                 device_models.insert(ds.clone(), model);
             }
         }
+        for id in std::iter::once(&changer_serial).chain(&drive_serials) {
+            if device_models
+                .get(id)
+                .is_some_and(|(v, p)| v.trim().is_empty() || p.trim().is_empty())
+                || (!device_models.contains_key(id) && drives_by_serial.contains_key(id))
+            {
+                blocking_reasons.push(BlockingReason {
+                    code: "device_model_incomplete".into(),
+                    message: format!("设备 {id} 缺少完整厂商或型号"),
+                    device_serial: Some(id.clone()),
+                });
+            }
+        }
+        let eligible = blocking_reasons.is_empty();
         candidates.push(CandidateLibrary {
             device_models,
             changer_serial,
@@ -1625,6 +1640,24 @@ mod tests {
             multipath_ambiguous: false,
             pr,
         }
+    }
+
+    #[test]
+    fn incomplete_drive_model_cannot_drop_known_vendor() {
+        let mut d = drive("D", "/dev/sg2", clear_pr());
+        d.product.clear();
+        let report = NodeDiscoveryReport {
+            changers: vec![changer(
+                "C",
+                vec![("/dev/sg1", None)],
+                vec!["D"],
+                clear_pr(),
+            )],
+            drives: vec![d],
+            ..Default::default()
+        };
+        let result = aggregate_cluster_discovery(vec![(1, None, report)], vec![], &BTreeSet::new());
+        assert!(!result.candidates[0].eligible);
     }
 
     #[test]
