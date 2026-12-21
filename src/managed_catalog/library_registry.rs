@@ -2178,6 +2178,22 @@ impl ManagedCatalog {
         .await
     }
 
+    /// Reconcile a lost failure receipt only for the same active changer.
+    pub(crate) async fn changer_onboard_after_timeout(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+    ) -> Result<Option<LibraryOnboardRecord>> {
+        let tr = self.db.create_trx()?;
+        let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        require_onboard_changer_round_at(&tr, serial, claim).await?;
+        if drive_ownership::recall::inventory_changer_at(&tr, ns, serial).await? != Some(claim) {
+            return Ok(None);
+        }
+        onboard_by_serial_at(&tr, serial).await
+    }
+
     pub(crate) async fn mark_changer_onboard_blocked(
         &self,
         changer_serial: &str,
@@ -2185,14 +2201,23 @@ impl ManagedCatalog {
         claim: DeviceClaim,
         reason: &str,
     ) -> Result<Option<LibraryOnboardRecord>> {
-        self.update_library_onboard_blocked_by_serial(
-            changer_serial,
-            reason,
-            Some((route, changer_serial, claim, true)),
-            None,
-            false,
-        )
-        .await
+        let result = self
+            .update_library_onboard_blocked_by_serial(
+                changer_serial,
+                reason,
+                Some((route, changer_serial, claim, true)),
+                None,
+                false,
+            )
+            .await;
+        #[cfg(feature = "onboarding-test-fixtures")]
+        if crate::scsi::onboarding_test_fixture::DELAY_INVENTORY_RECEIPT
+            .get()
+            .is_some_and(|s| s == changer_serial)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        result
     }
 
     async fn update_library_onboard_blocked_by_serial(

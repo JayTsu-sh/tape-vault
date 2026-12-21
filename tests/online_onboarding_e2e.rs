@@ -6133,6 +6133,9 @@ async fn fc_onboard_switch_delayed_fence_result() {
 }
 #[derive(Clone, Copy, PartialEq)]
 enum FcFailure {
+    Busy,
+    SlowReceipt,
+    Exclusive,
     Rtpi,
     Inventory,
     Pr,
@@ -6148,6 +6151,21 @@ async fn fc_onboard_switch_inventory_io_failure() {
 async fn fc_onboard_switch_missing_rtpi() {
     short_cooldown(FcFailure::Rtpi).await;
 }
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟机械手"]
+async fn fc_onboard_inventory_busy() {
+    short_cooldown(FcFailure::Busy).await;
+}
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟机械手"]
+async fn fc_onboard_inventory_late_receipt() {
+    short_cooldown(FcFailure::SlowReceipt).await;
+}
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟机械手"]
+async fn fc_onboard_inventory_exclusive() {
+    short_cooldown(FcFailure::Exclusive).await;
+}
 async fn short_cooldown(fault: FcFailure) {
     use tape_rs::scsi::{
         cdb::opcode,
@@ -6157,6 +6175,15 @@ async fn short_cooldown(fault: FcFailure) {
     let file = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let catalog = Arc::new(ManagedCatalog::open(Some(&file)).unwrap());
     let serial = format!("SHORT-{}", Uuid::new_v4());
+    let inventory = matches!(
+        fault,
+        FcFailure::Inventory | FcFailure::Busy | FcFailure::SlowReceipt | FcFailure::Exclusive
+    );
+    if fault == FcFailure::SlowReceipt {
+        tape_rs::scsi::onboarding_test_fixture::DELAY_INVENTORY_RECEIPT
+            .set(serial.clone())
+            .unwrap();
+    }
     if fault == FcFailure::Delayed {
         tape_rs::scsi::onboarding_test_fixture::DELAY_FENCE_RESULT
             .set(serial.clone())
@@ -6181,12 +6208,16 @@ async fn short_cooldown(fault: FcFailure) {
                 let changer = lib.changer_as(node as u32);
                 if fault != FcFailure::Rtpi && failed.load(Ordering::Acquire) {
                     changer.inject(Fault {
-                        opcode: if fault == FcFailure::Inventory {
+                        opcode: if inventory {
                             opcode::READ_ELEMENT_STATUS
                         } else {
                             opcode::PERSISTENT_RESERVE_IN
                         },
-                        action: FaultAction::HostError(3),
+                        action: if fault == FcFailure::Busy {
+                            FaultAction::Busy
+                        } else {
+                            FaultAction::HostError(3)
+                        },
                         after: 0,
                         remaining: 0,
                     });
@@ -6195,7 +6226,7 @@ async fn short_cooldown(fault: FcFailure) {
             }
         });
     }
-    if fault == FcFailure::Inventory {
+    if inventory && fault != FcFailure::Exclusive {
         lib.allow_changer_inventory_reader(2);
     }
     lib.set_changer_pr_nexus(2, 0x5000000000000002, 2);
@@ -6204,7 +6235,7 @@ async fn short_cooldown(fault: FcFailure) {
     let cluster = ClusterHarness::start_with_cooldown(
         std::env::temp_dir().join(format!("onboard-e2e-{}", Uuid::new_v4())),
         catalog,
-        topology,
+        topology.clone(),
         Arc::new(move |_, _| {
             failed.store(true, Ordering::Release);
             Ok(Vec::new())
@@ -6223,6 +6254,20 @@ async fn short_cooldown(fault: FcFailure) {
     )
     .await;
     assert_eq!(status, 202, "{admission}");
+    if fault == FcFailure::Exclusive {
+        wait_onboard_blocked(addr, &serial).await;
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let blocked = wait_onboard_blocked(addr, &serial).await;
+        assert_eq!(blocked["changer_target_port"], original);
+        assert!(
+            !topology
+                .command_log()
+                .iter()
+                .any(|(_, path, op)| path == "/dev/sg12" && *op == opcode::PERSISTENT_RESERVE_OUT)
+        );
+        cluster.shutdown();
+        return;
+    }
     let online = wait_onboard_phase_online(addr, &serial, true).await;
     assert_eq!(online["namespace"], admission["namespace"]);
     assert_eq!(online["changer_target_port"], alternate);

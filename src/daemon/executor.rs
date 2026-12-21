@@ -279,6 +279,10 @@ impl std::fmt::Display for ReadError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecEvent {
     #[cfg(feature = "fdb")]
+    ChangerOnline {
+        round: u64,
+    },
+    #[cfg(feature = "fdb")]
     ReclaimPlacement(Option<(String, String)>),
     Management {
         round: u64,

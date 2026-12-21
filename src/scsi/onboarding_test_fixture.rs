@@ -2095,3 +2095,6 @@ mod tests {
 
 /// Delay failure classification only for the named simulated changer.
 pub static DELAY_FENCE_RESULT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Simulate a late reply after committing a blocked inventory.
+pub static DELAY_INVENTORY_RECEIPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();

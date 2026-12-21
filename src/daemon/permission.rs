@@ -439,6 +439,21 @@ mod tests {
     use crate::scsi::transport::ScsiWriteDispatch;
     use std::time::Duration;
 
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn closing_for_classification_never_keeps_execution_rights() {
+        let p = Permission::default();
+        let end = Instant::now() + Duration::from_secs(3);
+        assert!(p.renew(10, Phase::Fencing, end));
+        p.close_for_classification(10);
+        assert!(p.classifying_failure(10, Instant::now()));
+        assert!(!p.allows(10, Phase::Fencing));
+        assert!(!p.renew(10, Phase::Fencing, end));
+        assert!(!p.classifying_failure(10, end));
+        assert!(p.renew(11, Phase::Fencing, end));
+        assert!(!p.classifying_failure(11, Instant::now()));
+    }
+
     struct RecheckedPath(Option<Arc<Permission>>);
 
     impl ScsiTransport for RecheckedPath {

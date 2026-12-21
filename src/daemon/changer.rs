@@ -414,7 +414,25 @@ impl Worker {
         if let Ok(Err(error)) = &result {
             log::warn!("带库 {} 写入纳管阻塞状态失败：{error}", self.control.serial);
         }
-        let record = result.ok()?.ok()?;
+        let record = match result {
+            Ok(Ok(record)) => record,
+            _ => {
+                let deadline = self
+                    .operation_deadline(permit, claim.round, Duration::from_millis(250))
+                    .ok()?;
+                tokio::time::timeout_at(
+                    deadline,
+                    self.control.catalog.changer_onboard_after_timeout(
+                        &self.control.serial,
+                        self.control.route,
+                        claim,
+                    ),
+                )
+                .await
+                .ok()?
+                .ok()?
+            }
+        };
         Some(record.is_some_and(|r| {
             r.namespace == self.control.route.route.namespace
                 && r.phase == LibraryOnboardPhase::Blocked
@@ -674,7 +692,11 @@ impl Worker {
                         // Invalid inventory content still requires correction.
                         active.retry_fc_inventory = !active.onboarding_confirmed
                             && automatic_fc == Some(true)
-                            && matches!(error, crate::error::TapeError::ScsiHost(_));
+                            && matches!(
+                                error,
+                                crate::error::TapeError::ScsiHost(_)
+                                    | crate::error::TapeError::Busy { .. }
+                            );
                     }
                     return Err(error);
                 }
@@ -817,6 +839,9 @@ impl Worker {
             if !active.onboarding_confirmed {
                 return Ok(());
             }
+            self.event(ExecEvent::ChangerOnline {
+                round: active.claim.round,
+            });
         }
         if self.shared_ie.is_some() && Instant::now() >= active.expiry_due {
             active.expiry_due = Instant::now() + Duration::from_secs(1);

@@ -375,9 +375,16 @@ impl Coordinator {
                     round,
                 },
             ),
-            ExecEvent::Serving { round, summary } => {
+            // Serving only confirms PR. Retain backoff across staggered
+            // inventory failures until the library actually comes online.
+            #[cfg(feature = "fdb")]
+            ExecEvent::ChangerOnline { round } => {
                 if self.round == Some(round) {
                     self.fc_fence_intervals = 3;
+                }
+            }
+            ExecEvent::Serving { round, summary } => {
+                if self.round == Some(round) {
                     *local = format!("轮次 {round}：恢复完成，等待发布。{summary}");
                     self.report(
                         round,
@@ -1164,6 +1171,34 @@ mod placement_tests {
                 case.last_command(),
                 Command::AssignExecutor { node: 3, .. }
             ));
+        }
+    }
+
+    #[test]
+    fn serving_before_first_inventory_preserves_fc_backoff() {
+        let mut case = Case::new();
+        let c = &mut case.coordinator;
+        c.round = Some(42);
+        c.fence_cooldown(true);
+        c.event(
+            ExecEvent::Serving {
+                round: 42,
+                summary: String::new(),
+            },
+            &mut case.node,
+            &case.control,
+            &mut String::new(),
+        );
+        assert_eq!(c.fc_fence_intervals, 6);
+        #[cfg(feature = "fdb")]
+        for (round, expected) in [(41, 6), (42, 3)] {
+            c.event(
+                ExecEvent::ChangerOnline { round },
+                &mut case.node,
+                &case.control,
+                &mut String::new(),
+            );
+            assert_eq!(c.fc_fence_intervals, expected);
         }
     }
 
