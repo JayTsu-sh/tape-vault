@@ -2256,6 +2256,7 @@ pub(super) fn probe_changer_dvcid(
     #[cfg(feature = "fdb")] descriptor: &InquiryStandard,
     observed_drive_count: &mut Option<u16>,
     unconfirmed_dte:&mut bool,
+    loaded_evidence:&mut Option<Vec<String>>,
     models: &mut BTreeMap<String, (String, String)>,
 ) -> Result<(Vec<String>, Vec<String>)> {
     let mut changer = MediumChanger::new(dev);
@@ -2298,6 +2299,7 @@ pub(super) fn probe_changer_dvcid(
             }
         }
     }
+    if !loaded.is_empty() { *loaded_evidence=Some(loaded.iter().cloned().collect()); }
     if !missing_dtes.is_empty() {
         return Err(TapeError::NotReady(format!(
             "机械手 {} 的 DTE 元素 [{}] 未返回有效 DVCID 驱动器序列号，拒绝返回不完整的驱动器清单",
@@ -2757,6 +2759,7 @@ fn discover_with_scope(
                     &inq,
                     &mut path_entry.observed_drive_count,
                     &mut path_entry.unconfirmed_dte,
+                    &mut path_entry.loaded_drive_serials,
                     &mut path_entry.dvcid_models,
                 ) {
                     Ok((drive_serials, loaded)) => {

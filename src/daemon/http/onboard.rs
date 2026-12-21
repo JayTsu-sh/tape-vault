@@ -2785,6 +2785,7 @@ fn read_fc_changer_proof(
         &inquiry::standard_inquiry(device.as_ref()).map_err(FcSwitchProofError::Path)?,
         &mut count,
         &mut unconfirmed,
+        &mut None,
         &mut models,
     )
     .map_err(FcSwitchProofError::Path)?;

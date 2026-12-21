@@ -6567,3 +6567,9 @@ async fn check_unsafe_dte(other_port:bool) {
     assert!(catalog.get_managed_library(serial).await.unwrap().is_none());
     cluster.shutdown();
 }
+
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟设备"]
+async fn alternate_unreadable_loaded_dte_blocks() {
+    check_unsafe_dte(true).await;
+}
