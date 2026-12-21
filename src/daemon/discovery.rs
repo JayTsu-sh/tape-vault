@@ -2306,7 +2306,31 @@ fn probe_pr(dev: &dyn ScsiTransport, _fc: bool) -> (PrObservation, bool) {
             (observed, false)
         }
         Ok(status) => (PrObservation::from_status(&status), false),
-        Err(ref e) if is_pr_unsupported(e) => (PrObservation::unsupported(), false),
+        Err(ref e) if is_pr_unsupported(e) => {
+            let mut obs = PrObservation::unsupported();
+            if let TapeError::ScsiCommand {
+                status,
+                sense_key,
+                asc,
+                ascq,
+                sense,
+            } = e
+            {
+                let raw = sense
+                    .as_ref()
+                    .map(|s| {
+                        s.raw_bytes()
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>()
+                    })
+                    .unwrap_or_else(|| "unavailable".into());
+                obs.error = Some(format!(
+                    "READ KEYS status=0x{status:02x} {sense_key:02x}/{asc:02x}/{ascq:02x} sense={raw}"
+                ));
+            }
+            (obs, false)
+        }
         Err(e) => (
             PrObservation::probe_error(e.to_string()),
             failed_before_keys && probe_unavailable(&e),
@@ -2450,7 +2474,7 @@ fn aggregate_pr_observations(paths: &[DiscoveredDevicePath]) -> PrObservation {
     PrObservation {
         probe_skipped: false,
         pr_occupied,
-        pr_unsupported: any_unsupported && !pr_occupied && error.is_none(),
+        pr_unsupported: any_unsupported && !pr_occupied,
         generation,
         keys: keys.into_iter().collect(),
         holder_key,
@@ -3218,6 +3242,35 @@ mod tests {
         );
         assert_eq!(dual_hba.paths.len(), 2);
         assert!(dual_hba.multipath_ambiguous);
+    }
+
+    #[test]
+    fn pr_unsupported_keeps_status_and_sense_in_json() {
+        use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+        for asc in [0x20, 0x24] {
+            let lib = SimLibrary::new(1, 1, 1);
+            let d = lib.drive_as(0, 1);
+            d.inject(Fault {
+                opcode: crate::scsi::cdb::opcode::PERSISTENT_RESERVE_IN,
+                action: FaultAction::CheckCondition {
+                    sense_key: 5,
+                    asc,
+                    ascq: 0,
+                },
+                after: 0,
+                remaining: 1,
+            });
+            let (obs, _) = probe_pr(&d, false);
+            let json = serde_json::to_value(obs).unwrap();
+            assert_eq!(json["pr_unsupported"], true);
+            let error = json["error"].as_str().expect("missing PR diagnostics");
+            assert!(
+                error.contains("status=0x02")
+                    && error.contains(&format!("05/{asc:02x}/00"))
+                    && error.contains("sense=70"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

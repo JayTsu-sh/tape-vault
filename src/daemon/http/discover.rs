@@ -914,7 +914,7 @@ pub(super) fn merge_device_pr(
         kind: kind.to_owned(),
         visible: true,
         pr_occupied,
-        pr_unsupported: any_unsupported && !pr_occupied && error.is_none(),
+        pr_unsupported: any_unsupported && !pr_occupied,
         generation,
         keys: keys.into_iter().collect(),
         holder_key,
