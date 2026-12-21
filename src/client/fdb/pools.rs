@@ -91,7 +91,7 @@ impl FdbClient {
         if !matches!(response.status, 200 | 201) {
             return Err(rejected(response));
         }
-        let value = response.json();
+        let mut value = response.json();
         reading::check_scope(&value, library)?;
         let pool = &value["pool"];
         if value["namespace"] != namespace.to_string()
@@ -103,6 +103,10 @@ impl FdbClient {
                 != serde_json::json!({"media_restriction":"none","mount_limit":0,"low_space_warning_enabled":true,"low_space_warning_threshold":0,"no_space_warning_enabled":true})
         {
             return Err(ClientError::Verification("池创建应答与原请求不符".into()));
+        }
+        // A GET after an uncertain POST proves existence, not first creation.
+        if value.get("created").is_none() {
+            value["created"] = Value::Bool(false);
         }
         Ok(value)
     }

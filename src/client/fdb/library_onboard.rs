@@ -80,10 +80,6 @@ fn onboard_unavailable(response: &Response) -> bool {
         )
 }
 
-fn onboard_result_unknown(response: &Response) -> bool {
-    response.status == 503 && response.json()["error"] == "onboard_indeterminate"
-}
-
 impl FdbClient {
     /// 按机械手序列号首次提交或幂等接续。成功时返回当前纳管状态。
     pub fn onboard_library(
@@ -102,37 +98,41 @@ impl FdbClient {
                 "机械手 {changer_serial} 的纳管结果未定，可按原序列号查询或重试"
             ))
         };
-        let uncertain = std::cell::Cell::new(false);
-        let response = self
-            .retry_request_tracking(
-                "PUT",
-                &path,
-                Some(&body),
-                &[("Content-Type", "application/json")],
-                |response| response.status != 404,
-                |response| {
-                    if onboard_result_unknown(response) {
-                        uncertain.set(true);
-                    }
-                    onboard_unavailable(response)
-                },
-                || {
-                    uncertain.set(true);
-                    Ok(())
-                },
-            )
-            .map_err(|err| match err {
-                ClientError::NoLeader(_) | ClientError::Io(_) => indeterminate(),
-                other => other,
-            })?;
-        let authoritative_conflict =
-            response.status == 409 && response.json()["error"] == "onboard_conflict";
-        if response.status == 404
-            || onboard_result_unknown(&response)
-            || uncertain.get() && !matches!(response.status, 200 | 202) && !authoritative_conflict
-        {
-            return Err(indeterminate());
-        }
+        let submission = self.retry_request_tracking(
+            "PUT",
+            &path,
+            Some(&body),
+            &[("Content-Type", "application/json")],
+            |_| true,
+            |response| response.status == 503 && response.json()["error"] == "discovery_busy",
+            || Err(indeterminate()),
+        );
+        // A second PUT can resume a manually blocked onboarding. Once the
+        // first request may have reached admission, only query its serial.
+        let response = match submission {
+            Ok(response)
+                if response.status == 503 && response.json()["error"] == "discovery_busy" =>
+            {
+                return Err(rejected(response));
+            }
+            Ok(response) if response.status < 500 && !matches!(response.status, 404 | 408) => {
+                response
+            }
+            Err(ClientError::NoLeader(_)) => return Err(indeterminate()),
+            Err(error) if !matches!(error, ClientError::Indeterminate(_) | ClientError::Io(_)) => {
+                return Err(error);
+            }
+            _ => {
+                let value = self
+                    .onboard_library_status(changer_serial)
+                    .ok()
+                    .flatten()
+                    .ok_or_else(indeterminate)?;
+                verify_onboard_receipt(&value, changer_serial, &options)
+                    .map_err(|_| indeterminate())?;
+                return Ok(value);
+            }
+        };
         if !matches!(response.status, 200 | 202) {
             return Err(if (200..300).contains(&response.status) {
                 ClientError::Verification("纳管提交响应码与协议不符".into())
@@ -202,13 +202,13 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_timeout_keeps_serial_and_explicit_false_across_endpoints() {
+    fn timeout_queries_same_serial_and_verifies_explicit_false_across_endpoints() {
         let (first, first_task) = server(
             response(202, &receipt("IBM-01", "onboarding")),
             Duration::from_millis(300),
         );
         let (peer, peer_task) = server(
-            response(202, &receipt("IBM-01", "onboarding")),
+            response(200, &receipt("IBM-01", "onboarding")),
             Duration::ZERO,
         );
         let receipt = FdbClient::new([first, peer])
@@ -225,10 +225,9 @@ mod tests {
         assert_eq!(receipt["phase"], "onboarding");
         let first = String::from_utf8(first_task.join().unwrap()).unwrap();
         let peer = String::from_utf8(peer_task.join().unwrap()).unwrap();
-        for request in [first, peer] {
-            assert!(request.starts_with("PUT /admin/libraries/IBM-01/onboarding HTTP/1.1"));
-            assert!(request.ends_with(r#"{"auto_resume":false}"#));
-        }
+        assert!(first.starts_with("PUT /admin/libraries/IBM-01/onboarding HTTP/1.1"));
+        assert!(first.ends_with(r#"{"auto_resume":false}"#));
+        assert!(peer.starts_with("GET /admin/libraries/IBM-01/onboarding HTTP/1.1"));
     }
 
     #[test]
@@ -273,7 +272,12 @@ mod tests {
             Err(ClientError::Indeterminate(_))
         ));
         first_task.join().unwrap();
-        peer_task.join().unwrap();
+        assert!(
+            peer_task
+                .join()
+                .unwrap()
+                .starts_with(b"GET /admin/libraries/IBM-01/onboarding ")
+        );
     }
 
     #[test]
@@ -291,7 +295,12 @@ mod tests {
             Err(ClientError::Indeterminate(_))
         ));
         first_task.join().unwrap();
-        peer_task.join().unwrap();
+        assert!(
+            peer_task
+                .join()
+                .unwrap()
+                .starts_with(b"GET /admin/libraries/IBM-01/onboarding ")
+        );
     }
 
     #[test]
