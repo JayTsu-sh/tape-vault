@@ -107,6 +107,7 @@ pub(super) struct Coordinator {
     next_check: Instant,
     next_report: Instant,
     next_assign: Instant,
+    pub(super) reclaim_check_pending: bool,
     placement: Option<Preference>,
 }
 
@@ -184,6 +185,7 @@ impl Coordinator {
             next_check: now,
             next_report: now,
             next_assign: now,
+            reclaim_check_pending: false,
             placement: None,
         }
     }
@@ -791,7 +793,10 @@ impl Coordinator {
                     .map(|(id, _)| id);
                 let differs =
                     chosen.is_some_and(|id| ctl.executor.as_ref().is_none_or(|e| e.node != id));
-                (chosen, !healthy_owner || (differs && stable))
+                (
+                    chosen,
+                    !healthy_owner || (differs && stable && !self.reclaim_check_pending),
+                )
             } else {
                 // 单库与 gateway 保留 Leader 优先；设备库由多库主循环统一分散。
                 let leader_should_own = self.fresh(ctl, self.id, now)
@@ -1259,6 +1264,10 @@ mod placement_tests {
             "健康 owner 不得立即迁移"
         );
         case.stable();
+        case.coordinator.reclaim_check_pending = true;
+        case.tick();
+        assert_eq!(case.node.raft.raft_log.last_index(), before);
+        case.coordinator.reclaim_check_pending = false;
         case.tick();
         assert!(matches!(
             case.last_command(),
@@ -1286,6 +1295,7 @@ mod placement_tests {
     #[test]
     fn placement_failed_owner_moves_immediately_to_the_selected_healthy_candidate() {
         let mut case = Case::new();
+        case.coordinator.reclaim_check_pending = true;
         case.control.candidates.get_mut(&1).unwrap().eligible = false;
         case.coordinator.set_placement(Some((3, 1)));
         case.tick();

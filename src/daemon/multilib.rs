@@ -438,7 +438,8 @@ struct ReclaimPlacementPoll {
     next: Instant,
     after: Option<String>,
     refresh_first: BTreeSet<String>,
-    checked: BTreeSet<String>,
+    checked: BTreeMap<String, Instant>,
+    requested: Instant,
     pending: Option<(u64, String, Receiver<ReclaimPlacementReply>)>,
 }
 
@@ -450,7 +451,8 @@ impl ReclaimPlacementPoll {
             next: now,
             after: None,
             refresh_first: BTreeSet::new(),
-            checked: BTreeSet::new(),
+            checked: BTreeMap::new(),
+            requested: now,
             pending: None,
         }
     }
@@ -468,6 +470,30 @@ impl ReclaimPlacementPoll {
             == 2
     }
 
+    // Keep the stable placement timer running between polls. Only the
+    // actual voluntary migration needs a recent successful FDB observation.
+    fn permits_move(
+        &self,
+        scope: &str,
+        controls: &BTreeMap<String, ControlState>,
+        now: Instant,
+    ) -> bool {
+        let Some((serial, _)) = placement::drive_scope_parts(scope) else {
+            return true;
+        };
+        !Self::can_pair(controls, serial)
+            || self
+                .checked
+                .get(serial)
+                .is_some_and(|at| now.saturating_duration_since(*at) < Duration::from_secs(2))
+    }
+    fn invalidate(&mut self, serial: &str) {
+        self.checked.remove(serial);
+        if self.pending.as_ref().is_some_and(|(_, s, _)| s == serial) {
+            self.pending = None;
+        }
+        self.refresh_first.insert(serial.to_owned());
+    }
     fn preserve_unchecked_owners(
         &self,
         controls: &BTreeMap<String, ControlState>,
@@ -481,7 +507,7 @@ impl ReclaimPlacementPoll {
             if let Some(owner) = library.owner
                 && library.candidates.contains(&owner)
                 && let Some((serial, _)) = placement::drive_scope_parts(scope)
-                && !self.checked.contains(serial)
+                && !self.checked.contains_key(serial)
                 && Self::can_pair(controls, serial)
             {
                 library.candidates.retain(|node| *node == owner);
@@ -508,8 +534,20 @@ impl ReclaimPlacementPoll {
             self.next = now;
         }
         if let Some((term, serial, reply)) = &self.pending {
-            match reply.try_recv() {
-                Ok(result) if leader_term == Some(*term) && controls.contains_key(serial) => {
+            let result = reply.try_recv();
+            if matches!(result, Err(mpsc::TryRecvError::Empty))
+                && now.saturating_duration_since(self.requested) < Duration::from_secs(2)
+            {
+                return;
+            }
+            self.checked.remove(serial);
+            match result {
+                Ok(result)
+                    if leader_term == Some(*term)
+                        && controls.contains_key(serial)
+                        && now.saturating_duration_since(self.requested)
+                            < Duration::from_secs(2) =>
+                {
                     match result {
                         Ok(Some((source, destination))) => {
                             if let (Ok(source), Ok(destination)) = (
@@ -519,18 +557,17 @@ impl ReclaimPlacementPoll {
                                 && controls.contains_key(&source)
                                 && controls.contains_key(&destination)
                             {
-                                self.checked.insert(serial.clone());
+                                self.checked.insert(serial.clone(), self.requested);
                                 pairs.insert(serial.clone(), (source, destination));
                             }
                         }
                         Ok(None) => {
-                            self.checked.insert(serial.clone());
+                            self.checked.insert(serial.clone(), self.requested);
                             pairs.remove(serial);
                         }
                         Err(reason) => log::debug!("查询带库 {serial} 的回收布局失败：{reason}"),
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => return,
                 _ => {}
             }
             self.pending = None;
@@ -562,6 +599,7 @@ impl ReclaimPlacementPoll {
                 })
                 .is_ok()
             {
+                self.requested = now;
                 self.pending = Some((term, serial, result));
             }
         }
@@ -1749,6 +1787,12 @@ pub fn run_with_library_hook(
             }
             #[cfg(feature = "fdb")]
             Some(NodeInput::Exec(ExecEvent::ReclaimPlacement(pair))) => {
+                if config.dynamic
+                    && on_register_library.is_some()
+                    && ReclaimPlacementPoll::can_pair(&state.controls, &scope)
+                {
+                    reclaim_placement_poll.invalidate(&scope);
+                }
                 if (!config.dynamic || on_register_library.is_none())
                     && config
                         .libraries
@@ -2032,6 +2076,15 @@ pub fn run_with_library_hook(
         let plan = placement_plan.resolve(placement_input, pairs);
         for (id, r) in &mut running {
             if id != GATEWAY {
+                #[cfg(feature = "fdb")]
+                {
+                    r.coordinator.reclaim_check_pending = on_register_library.is_some()
+                        && !reclaim_placement_poll.permits_move(
+                            id,
+                            &state.controls,
+                            Instant::now(),
+                        );
+                }
                 r.coordinator.set_placement(
                     plan.get(id)
                         .map(|node| (*node, state.controls[id].candidates[node].instance)),
@@ -2055,6 +2108,11 @@ pub fn run_with_library_hook(
         }
         for (id, scheduler) in &mut remote_schedulers {
             let control = &state.controls[id];
+            #[cfg(feature = "fdb")]
+            {
+                scheduler.reclaim_check_pending = on_register_library.is_some()
+                    && !reclaim_placement_poll.permits_move(id, &state.controls, Instant::now());
+            }
             scheduler.set_placement(
                 plan.get(id)
                     .map(|node| (*node, control.candidates[node].instance)),
@@ -4110,6 +4168,30 @@ mod tests {
             &hook,
             &mut pairs,
         );
+        let mut fresh = ReclaimPlacementPoll::new(next);
+        let mut latest = BTreeMap::new();
+        fresh.refresh_first.insert(serial.to_owned());
+        fresh.poll(next, Some(3), &state.controls, &cold_hook, &mut latest);
+        let mut inputs = owners([1, 2].into());
+        let LibraryHookEvent::ReadReclaimPlacement { reply, .. } = _rx.try_iter().last().unwrap()
+        else {
+            panic!()
+        };
+        reply.send(Ok(None)).unwrap();
+        fresh.poll(next, Some(3), &state.controls, &cold_hook, &mut latest);
+        fresh.preserve_unchecked_owners(&state.controls, &mut inputs);
+        assert_eq!(inputs[&source].candidates.len(), 2);
+        fresh.poll(
+            next + Duration::from_secs(16),
+            Some(3),
+            &state.controls,
+            &cold_hook,
+            &mut latest,
+        );
+        assert!(!fresh.permits_move(&source, &state.controls, next + Duration::from_secs(16)));
+        fresh.invalidate(serial);
+        fresh.preserve_unchecked_owners(&state.controls, &mut inputs);
+        assert_eq!(inputs[&source].candidates.len(), 1);
         assert_eq!(
             plan(&pairs),
             BTreeMap::from([(source, 1), (destination, 3)])
