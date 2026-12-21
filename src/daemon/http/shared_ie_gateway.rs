@@ -1,9 +1,9 @@
 //! Dedicated Unix ingress for authenticated physical I/E administration.
 
 use crate::managed_catalog::{
-    CatalogError, DoorRequest, DoorScope, HistoryReview, IntakeRequest,
-    ManagedCatalog, MoveBatchScope, PrepareIntake, PrepareMoveBatch, RemovalReconciliation,
-    SharedIeHandoffRequest, SharedIeLayoutIntent,
+    CatalogError, DoorRequest, DoorScope, HistoryReview, IntakeRequest, ManagedCatalog,
+    MoveBatchScope, PrepareIntake, PrepareMoveBatch, RemovalReconciliation, SharedIeHandoffRequest,
+    SharedIeLayoutIntent,
 };
 use axum::body::Bytes;
 use axum::extract::{Path, Request, State};
@@ -544,6 +544,34 @@ async fn authorize_scopes<T: Serialize + Sync>(
     }
 }
 
+async fn shared_ie_read_route(
+    ctx: &Context,
+    serial: &str,
+) -> Result<crate::managed_catalog::ActiveLibraryRoute, Rejection> {
+    match ctx.catalog.get_active_managed_library(serial).await {
+        Ok(Some((library, route)))
+            if library.changer_serial == serial && library.namespace == route.route.namespace =>
+        {
+            Ok(route)
+        }
+        Ok(None) => ctx
+            .registry
+            .route(serial)
+            .ok_or((StatusCode::NOT_FOUND, "library_not_found")),
+        Ok(Some(_)) => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shared_ie_catalog_unavailable",
+        )),
+        Err(error) => {
+            log::warn!("查询带库 {serial} 的共享 I/E 目录失败: {error}");
+            Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shared_ie_catalog_unavailable",
+            ))
+        }
+    }
+}
+
 async fn inspect(
     State(ctx): State<Arc<Context>>,
     Path(serial): Path<String>,
@@ -561,8 +589,9 @@ async fn inspect(
     {
         return error(status, code);
     }
-    let Some(route) = ctx.registry.route(&serial) else {
-        return error(StatusCode::NOT_FOUND, "library_not_found");
+    let route = match shared_ie_read_route(&ctx, &serial).await {
+        Ok(route) => route,
+        Err((status, code)) => return error(status, code),
     };
     match ctx
         .catalog
@@ -1114,8 +1143,9 @@ async fn door_status(
     let Ok(_permit) = ctx.requests.try_acquire() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
     };
-    let Some(route) = ctx.registry.route(&serial) else {
-        return error(StatusCode::NOT_FOUND, "library_not_found");
+    let route = match shared_ie_read_route(&ctx, &serial).await {
+        Ok(route) => route,
+        Err((status, code)) => return error(status, code),
     };
     let task = match ctx
         .catalog
@@ -1306,8 +1336,17 @@ async fn intake_status(
     let Ok(_permit) = ctx.requests.try_acquire() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
     };
-    let Some(route) = ctx.registry.route(&serial) else {
-        return error(StatusCode::NOT_FOUND, "library_not_found");
+    let cancel = request.method() == axum::http::Method::POST;
+    let route = if cancel {
+        let Some(route) = ctx.registry.route(&serial) else {
+            return error(StatusCode::NOT_FOUND, "library_not_found");
+        };
+        route
+    } else {
+        match shared_ie_read_route(&ctx, &serial).await {
+            Ok(route) => route,
+            Err((status, code)) => return error(status, code),
+        }
     };
     let intake = match ctx
         .catalog
@@ -1334,7 +1373,7 @@ async fn intake_status(
     {
         return error(status, code);
     }
-    if request.method() == axum::http::Method::POST {
+    if cancel {
         if let Err((status, code)) = authorize_scopes(
             &ctx.config,
             principal,

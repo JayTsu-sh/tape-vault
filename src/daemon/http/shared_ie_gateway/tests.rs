@@ -125,7 +125,7 @@ async fn local_cluster_reuses_identity_and_rejects_impersonation() {
     );
     assert_eq!(
         query_gateway(&path, &serial, domain, &[]).await.0,
-        StatusCode::NOT_FOUND
+        StatusCode::OK
     );
     registry.upsert_metadata_route(
         LibraryConfig {
@@ -272,4 +272,106 @@ async fn inbound_conflicts_describe_original_request_retry_policy() {
             json!({"error":code,"retryable":retryable})
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER 和 root Unix 对端；无硬件操作"]
+async fn shared_ie_reads_committed_receipts_without_local_library_attachment() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+    let (domain, operator) = catalog.local_ie_identity(true).await.unwrap();
+    let a = format!("GW-A-{}", Uuid::new_v4());
+    let b = format!("GW-B-{}", Uuid::new_v4());
+    let ns = Uuid::new_v4();
+    let route_a = catalog
+        .onboard_test_library(&a, Uuid::new_v4())
+        .await
+        .unwrap();
+    let route_b = catalog.onboard_test_library(&b, ns).await.unwrap();
+    let (door, intake) = catalog
+        .seed_completed_shared_ie_receipts(&b, ns, domain, operator)
+        .await;
+    let directory = std::env::temp_dir().join(format!("ie-read-{}", Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let owner_socket = directory.join("owner.sock");
+    let partial_socket = directory.join("partial.sock");
+    let owner = SharedIeGatewayConfig::local(owner_socket.clone(), domain, operator).unwrap();
+    let partial = SharedIeGatewayConfig::local(partial_socket.clone(), domain, operator).unwrap();
+    let local_routes = DynamicLibraryRegistry::from_routes(BTreeMap::from([(a, route_a)]));
+    let full = DynamicLibraryRegistry::from_routes(BTreeMap::from([(b.clone(), route_b)]));
+    tokio::task::spawn_blocking(move || {
+        serve(owner, catalog.clone(), full)?;
+        serve(partial, catalog, local_routes)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    async fn request(
+        socket: &FilePath,
+        method: hyper::Method,
+        endpoint: &str,
+        domain: Uuid,
+    ) -> (StatusCode, Value) {
+        exchange(
+            UnixStream::connect(socket).await.unwrap(),
+            hyper::Request::builder()
+                .method(method)
+                .uri(format!("{endpoint}?management_domain={domain}"))
+                .header("host", "localhost")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+    }
+
+    let prefix = format!("/libraries/{b}/admin");
+    let queries = [
+        format!("{prefix}/shared-ie"),
+        format!("{prefix}/ie-door-operations/{door}"),
+        format!("{prefix}/ie-intakes/{intake}"),
+    ];
+    for endpoint in queries {
+        let (status, expected) =
+            request(&owner_socket, hyper::Method::GET, &endpoint, domain).await;
+        assert_eq!(status, StatusCode::OK, "{endpoint}: {expected}");
+        let (status, found) = request(&partial_socket, hyper::Method::GET, &endpoint, domain).await;
+        assert_eq!(status, StatusCode::OK, "{endpoint}: {found}");
+        assert_eq!(found, expected);
+    }
+    let missing = format!("{prefix}/ie-door-operations/{}", Uuid::new_v4());
+    let (status, json) = request(&partial_socket, hyper::Method::GET, &missing, domain).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json["error"], "door_operation_not_found");
+    let (status, json) = request(
+        &partial_socket,
+        hyper::Method::GET,
+        "/libraries/UNKNOWN/admin/shared-ie",
+        domain,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json["error"], "library_not_found");
+    let (status, json) = request(
+        &partial_socket,
+        hyper::Method::GET,
+        &format!("{prefix}/shared-ie"),
+        Uuid::new_v4(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json["error"], "management_domain_mismatch");
+    let (status, json) = request(
+        &partial_socket,
+        hyper::Method::POST,
+        &format!("{prefix}/ie-intakes/{intake}/cancel"),
+        domain,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json["error"], "library_not_found");
+    std::fs::remove_file(owner_socket).unwrap();
+    std::fs::remove_file(partial_socket).unwrap();
+    std::fs::remove_dir(directory).unwrap();
 }

@@ -439,3 +439,52 @@ fn robot_rejects_same_barcode_on_a_different_cartridge() {
     assert!(!before.same_move_evidence(&capture(Some(Uuid::new_v4()))));
     assert!(!before.same_move_evidence(&capture(None)));
 }
+
+impl ManagedCatalog {
+    pub(crate) async fn seed_completed_shared_ie_receipts(
+        &self,
+        serial: &str,
+        ns: Uuid,
+        domain: Uuid,
+        operator: Uuid,
+    ) -> (Uuid, Uuid) {
+        use crate::changer::element::ElementAddressMap;
+
+        let door_id = Uuid::new_v4();
+        let intake_id = Uuid::new_v4();
+        let layout = Uuid::new_v4();
+        let claim = DeviceClaim { node: 1, round: 10 };
+        let door: door::DoorTask = serde_json::from_value(json!({
+            "version":3, "request":{"request_id":door_id},
+            "domain":domain, "namespace":ns, "principal":operator,
+            "scope":{"library_serial":serial, "lock_domain":"test", "ie_slots":[101]},
+            "claim":claim, "target":101, "layout":layout, "phase":"closed", "result":"closed"
+        }))
+        .unwrap();
+        let map = ElementAddressMap {
+            transport_start: 0,
+            transport_count: 1,
+            storage_start: 1001,
+            storage_count: 4,
+            ie_start: 101,
+            ie_count: 1,
+            dt_start: 1,
+            dt_count: 1,
+        };
+        let intake: intake::IntakeTask = serde_json::from_value(json!({
+            "version":4, "request":{"request_id":intake_id},
+            "scope":{"library_serial":serial}, "principal":operator,
+            "plan":{"version":1,"barcode":"T001L8","captured_at":chrono::Utc::now().to_rfc3339(),
+                "map":map,"source":{"address":101,"kind":"import_export"},
+                "destination":{"address":1001,"kind":"storage"},"home_address":1001},
+            "placement":vec![0; 24], "phase":{"phase":"succeeded"}, "claim":claim,
+            "domain":domain, "namespace":ns, "layout":layout, "deposit":door_id, "first_intake":true
+        }))
+        .unwrap();
+        let tr = self.db.create_trx().unwrap();
+        write(&tr, &physical_key(serial, b'D', door_id.as_bytes()), &door).unwrap();
+        intake::save(&tr, &intake).unwrap();
+        tr.commit().await.unwrap();
+        (door_id, intake_id)
+    }
+}
