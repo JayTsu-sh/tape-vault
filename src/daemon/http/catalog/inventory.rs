@@ -340,12 +340,9 @@ pub(super) async fn pool_scope(
     serial: &str,
     pool: &str,
 ) -> Result<Uuid, Box<Response>> {
-    let Some(route) = ctx.route(serial) else {
-        return Err(Box::new(reply(
-            StatusCode::NOT_FOUND,
-            json!({"error":"带库未配置"}),
-        )));
-    };
+    let route = nodes::local_writer_route(ctx, serial)
+        .await
+        .map_err(Box::new)?;
     let id = Uuid::parse_str(pool)
         .ok()
         .filter(|id| !id.is_nil() && id.to_string() == pool)

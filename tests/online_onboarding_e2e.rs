@@ -3317,6 +3317,29 @@ async fn partial_owner_scenario(committed: bool) {
     )
     .await;
     assert_eq!(status, 201, "{body}");
+    for action in ["import", "online", "offline", "validate"] {
+        let suffix_path = format!("pools/{pool_id}/tapes/{barcode}/{action}");
+        let (status, detail) = http_request(
+            partial.addr,
+            "POST",
+            &format!("{prefix}/{suffix_path}"),
+            &scoped,
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(status, 503, "{action}: {detail}");
+        assert_eq!(detail["error"], "writer_route_unavailable");
+        assert_eq!(detail["dispatched"], false);
+        let (status, _) = http_request(
+            partial.addr,
+            "POST",
+            &format!("/libraries/ABSENT-{suffix}/admin/{suffix_path}"),
+            &scoped,
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(status, 404, "{action}");
+    }
     if !committed {
         let (status, replayed) = http_request(
             partial.addr,
