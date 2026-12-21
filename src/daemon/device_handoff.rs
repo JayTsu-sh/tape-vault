@@ -309,6 +309,12 @@ impl ScsiTransport for FenceTransport<'_> {
             FenceMode::Initial | FenceMode::Quiesced(_) => registering,
         };
         if !track {
+            // The preceding REGISTER may already have taken effect. Recheck
+            // its issue before every follow-up, without rejecting that issue
+            // if the next CDB is denied.
+            if pr_out && !matches!(self.mode,FenceMode::Initial) {
+                self.update(InitialRegistrationUpdate::Issue)?;
+            }
             return self.io.execute_write(cdb, data, timeout);
         }
         if !self.issued.get() {
@@ -350,7 +356,7 @@ impl ScsiTransport for FenceTransport<'_> {
             self.initial_nexus.set(nexus);
             self.update(update)?;
             self.issued.set(true);
-        } else if matches!(self.mode, FenceMode::Initial) {
+        } else {
             // A retry must still be admitted after a durable onboarding freeze.
             let update = self.initial_nexus.get().map_or(
                 InitialRegistrationUpdate::Issue,
@@ -2468,3 +2474,55 @@ async fn check_initial_response(response: Option<u8>) {
         ));
     }
 }
+
+#[cfg(test)]
+async fn paused_fence_case(case:u8){
+    use crate::managed_catalog::{ManagedCatalog,LibraryOnboardInput,LibraryOnboardOutcome};
+    use crate::scsi::{onboarding_test_fixture::{SimLibrary,Fault,FaultAction},cdb::opcode,device::ScsiResult};
+    use uuid::Uuid;
+    let _net=unsafe{foundationdb::boot()};
+    let catalog=std::sync::Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
+    let namespace=Uuid::new_v4();
+    let serial=format!("PAUSE-{namespace}");
+    let d="D1";
+    let LibraryOnboardOutcome::Admitted{route,..}=catalog.admit_library_onboard(LibraryOnboardInput{namespace,changer_serial:serial.clone(),drive_serials:vec![d.into()],name:None,changer_target_port:None,requested_changer_target_port:None,auto_resume:Some(false)}).await.unwrap() else{panic!()};
+    let control=DeviceCatalog{catalog:catalog.clone(),serial:serial.clone(),route,storage:Default::default()};
+    let sim=SimLibrary::with_serials(serial.clone(),vec![d.into()],1,1);
+    let a=DeviceClaim{node:2,round:10};
+    let old=sim.drive_as(0,2);
+    let empty=reservation::read_handoff_status(&old).unwrap();
+    let plan=catalog.begin_drive_read_fence(&serial,route,d,a,&empty).await.unwrap();
+    let pause=||catalog.mark_library_onboard_blocked_by_serial(&serial,"paused");
+    fence_after_intent(&control,d,&old,a,plan,&empty).unwrap();
+    catalog.begin_drive_read_recovery(&serial,route,d,a).await.unwrap();
+    catalog.confirm_idle_read_drive(&serial,route,d,a,(0,0)).await.unwrap();
+    let b=DeviceClaim{node:1,round:20};
+    let next=sim.drive_as(0,1);
+    let before=reservation::read_handoff_status(&next).unwrap();
+    let plan=catalog.begin_drive_read_fence(&serial,route,d,b,&before).await.unwrap();
+    if case==0 {next.inject(Fault{opcode:opcode::PERSISTENT_RESERVE_OUT,action:FaultAction::CheckCondition{sense_key:6,asc:0x29,ascq:0},after:0,remaining:1});}
+    struct Guard<'a>(&'a dyn ScsiTransport,&'a DeviceCatalog,std::sync::atomic::AtomicUsize);
+    impl ScsiTransport for Guard<'_>{
+        fn identity(&self)->&str{self.0.identity()}
+        fn execute_no_data(&self,c:&[u8],t:u32)->Result<ScsiResult>{self.0.execute_no_data(c,t)}
+        fn execute_read(&self,c:&[u8],buf:&mut[u8],t:u32)->Result<ScsiResult>{self.0.execute_read(c,buf,t)}
+        fn execute_write(&self,c:&[u8],buf:&[u8],t:u32)->Result<ScsiResult>{
+            let r=self.0.execute_write(c,buf,t);
+            if self.2.fetch_add(1,std::sync::atomic::Ordering::Relaxed)==0 {
+                futures_executor::block_on(self.1.catalog.mark_library_onboard_blocked_by_serial(&self.1.serial,"paused")).unwrap();
+            }
+            r
+        }
+    }
+    let io=Guard(&next,&control,Default::default());
+    let outcome=fence_after_intent(&control,d,&io,b,plan,&before);
+    assert_eq!(io.2.load(std::sync::atomic::Ordering::Relaxed),1,"{outcome:?}");
+    assert!(outcome.is_err());
+    assert_eq!(reservation::read_handoff_status(&old).unwrap().holder,before.holder);
+}
+#[tokio::test]
+#[ignore="隔离 FDB"]
+async fn pause_after_ordinary_ua(){paused_fence_case(0).await;}
+#[tokio::test]
+#[ignore="隔离 FDB"]
+async fn pause_after_ordinary_register(){paused_fence_case(1).await;}
