@@ -1619,17 +1619,17 @@ pub fn aggregate_cluster_discovery(
     // observations, deduplicated across paths and nodes of the same robot.
     let mut claims = BTreeMap::new();
     for candidate in &candidates {
-        for drive in &candidate.drive_serials {
+        for drive in std::iter::once(&candidate.changer_serial).chain(&candidate.drive_serials) {
             *claims.entry(drive.clone()).or_insert(0usize) += 1;
         }
     }
     for candidate in &mut candidates {
-        for drive in &candidate.drive_serials {
+        for drive in std::iter::once(&candidate.changer_serial).chain(&candidate.drive_serials) {
             if claims[drive] > 1 {
                 candidate.eligible = false;
                 candidate.blocking_reasons.push(BlockingReason {
                     code: "drive_claimed_by_multiple_changers".into(),
-                    message: format!("多个机械手的 DVCID 同时声明驱动器 {drive}"),
+                    message: format!("多个机械手或驱动器同时声明设备序列号 {drive}"),
                     device_serial: Some(drive.clone()),
                 });
             }
@@ -1780,6 +1780,28 @@ mod tests {
         };
         let result = aggregate_cluster_discovery(vec![(1, None, report)], vec![], &BTreeSet::new());
         assert!(!result.candidates[0].eligible);
+    }
+
+    #[test]
+    fn reject_cross_role_claims() {
+        let report = NodeDiscoveryReport {
+            changers: vec![
+                changer("MAIN", vec![("a", None)], vec!["D1"], clear_pr()),
+                changer("D1", vec![("b", None)], vec!["D2"], clear_pr()),
+            ],
+            drives: vec![drive("D1", "d1", clear_pr()), drive("D2", "d2", clear_pr())],
+            ..Default::default()
+        };
+        let result = aggregate_cluster_discovery(vec![(1, None, report)], vec![], &BTreeSet::new());
+        assert_eq!(result.candidates.len(), 2);
+        for c in result.candidates {
+            assert!(
+                c.blocking_reasons
+                    .iter()
+                    .any(|r| r.code == "drive_claimed_by_multiple_changers"),
+                "{c:?}"
+            );
+        }
     }
 
     #[test]
