@@ -673,3 +673,41 @@ async fn library_observations_are_scoped_deduplicated_fenced_and_atomic_with_eve
         inventory_events[1]["data"]["current"]["snapshot_sha256"]
     );
 }
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn drive_observation_rechecks_time_before_reading_mount_evidence() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let ns = Uuid::new_v4();
+    let serial = "OBSERVED-DRIVE";
+    let tr = catalog.db.create_trx().unwrap();
+    // A damaged sample makes it observable whether the mount lookup ran.
+    tr.set(&element_sample_key(ns, serial), b"bad sample");
+    let observed = |offset| DriveObservation {
+        tr: &tr,
+        ns,
+        serial,
+        changer_claim: DeviceClaim { node: 1, round: 1 },
+        observed_at: (chrono::Utc::now() + chrono::TimeDelta::seconds(offset)).to_rfc3339(),
+        drive: Some(Drive {
+            serial: "DRIVE-A".into(),
+            address: 256,
+            barcode: Some("T001L8".into()),
+        }),
+    };
+    for offset in [-120, 60] {
+        assert!(
+            observed(offset)
+                .mount_after_authorization()
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(matches!(
+        observed(0).mount_after_authorization().await,
+        Err(CatalogError::Corrupt(_))
+    ));
+}
