@@ -3848,6 +3848,10 @@ mod tests {
         let tr = catalog.db.create_trx().unwrap();
         for (i, drive) in drives.iter().enumerate() {
             let lun = sim.drive_as(i, 1);
+            tr.set(
+                &drive_ownership::predecessor_path_key(namespace, &serial, drive),
+                &serde_json::to_vec(&(claim, reservation::FcPrNexus::read(&lun).unwrap())).unwrap(),
+            );
             assert!(matches!(
                 reservation::fence_expected(&lun, claim.reservation(), None).unwrap(),
                 FenceOutcome::Fenced { .. }
