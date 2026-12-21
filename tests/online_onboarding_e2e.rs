@@ -6911,3 +6911,40 @@ async fn unreadable_slot_retains_port_scope() {
     })
     .await;
 }
+
+async fn reject_changed_inventory(quirks: tape_rs::scsi::onboarding_test_fixture::SimQuirks) {
+    boot_fdb();
+    let catalog =
+        Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
+    let lib = SimLibrary::with_serials("FIRST", vec!["D1".into()], 2, 1);
+    lib.enable_changer_pr();
+    let topology = SimTopology::new();
+    attach_sim_library(&topology, &lib, 10, &[None]);
+    let hook: LockDevicesHook = Arc::new(move |_| {
+        lib.set_quirks(quirks.clone());
+        Ok(Vec::new())
+    });
+    let cluster = ClusterHarness::start_zero_library_with_lock(catalog, topology, hook).await;
+    let addr = cluster.follower_addr();
+    let (st, body) = http_request(
+        addr,
+        "PUT",
+        "/admin/libraries/FIRST/onboarding",
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, 202, "{body}");
+    let blocked = wait_onboard_blocked(addr, "FIRST").await;
+    assert_eq!(blocked["phase"], "blocked", "{blocked}");
+    cluster.shutdown();
+}
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟设备"]
+async fn first_inventory_model_changed() {
+    reject_changed_inventory(tape_rs::scsi::onboarding_test_fixture::SimQuirks {
+        dvcid_vendor_model: true,
+        ..Default::default()
+    })
+    .await;
+}

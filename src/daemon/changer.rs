@@ -715,6 +715,7 @@ impl Worker {
                 control.route,
                 claim,
                 &sample.observation,
+                &sample.rows,
                 sample.element_placements.as_ref().map(|proof| &proof.slots),
                 self.shared_ie
                     .as_ref()

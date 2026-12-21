@@ -1815,7 +1815,7 @@ impl ManagedCatalog {
         value: &Value,
         placements: Option<&BTreeMap<u16, [u8; 24]>>,
     ) -> Result<()> {
-        self.publish_changer_inventory(serial, route, claim, value, placements, None)
+        self.publish_changer_inventory(serial, route, claim, value, &[], placements, None)
             .await
     }
 
@@ -1825,6 +1825,7 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         claim: DeviceClaim,
         value: &Value,
+        rows: &[crate::changer::element::ElementStatus],
         placements: Option<&BTreeMap<u16, [u8; 24]>>,
         gateway: Option<(Uuid, bool)>,
     ) -> Result<()> {
@@ -1843,6 +1844,19 @@ impl ManagedCatalog {
                             return Err(CatalogError::OwnerFenced);
                         }
                         crate::managed_catalog::library_registry::require_device_onboard_advance_at(&tr,serial,serial).await?;
+                        use crate::managed_catalog::library_registry as registry;
+                        if registry::pending_onboard_at(&tr,serial).await?.is_some() {
+                            let raw=tr.get(&registry::library_key(serial),false).await?.ok_or(CatalogError::OwnerFenced)?;
+                            let library=registry::decode_library(&raw)?;
+                            for row in rows.iter().filter(|row| row.element_type==crate::changer::element::ElementType::DataTransfer) {
+                                let drive=row.drive_serial().ok_or(CatalogError::Invalid("首次库存缺少驱动器身份"))?;
+                                if let Some((vendor,product))=row.drive_identifier.as_ref().and_then(|id|id.t10_model())
+                                    && !library.device_models.get(drive).is_some_and(|(v,p)|v==vendor && p==product)
+                                {
+                                    return Err(CatalogError::Invalid("首次库存 DVCID 型号与登记不一致"));
+                                }
+                            }
+                        }
                         // Ownership checks are read-only. Preserve their domain errors.
                         // Once discovery can stage index writes, any error must abort.
                         if let Some((domain, robot_only, generation)) = discovery {
