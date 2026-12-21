@@ -1160,7 +1160,8 @@ mod placement_tests {
             (15, 20, [45, 90, 180, 180]),
             (3, 12, [12, 18, 36, 36]),
         ] {
-            let mut c = Case::new().coordinator;
+            let mut case = Case::new();
+            let c = &mut case.coordinator;
             c.cfg.validity = Duration::from_secs(permit);
             c.cooldown = Duration::from_secs(cooldown);
             assert_eq!(c.fence_cooldown(), c.cooldown);
