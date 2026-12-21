@@ -1816,6 +1816,14 @@ mod onboard_tests {
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟机械手与驱动器"]
     async fn successor_settles_original_recall_while_library_release_drains() {
+        exercise_release_and_reload(false).await;
+    }
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟设备"]
+    async fn reload_lost_register_reply_fences_successor_even_without_a_holder() {
+        exercise_release_and_reload(true).await;
+    }
+    async fn exercise_release_and_reload(register_took_effect: bool) {
         use crate::logical_library::{CreateLogicalLibrary, LogicalLibraryResources};
         use crate::managed_catalog::{
             DriveReadOwner, LibraryHandoffPhase, LogicalLibraryCreation, PoolRecord,
@@ -2087,6 +2095,8 @@ mod onboard_tests {
             transport::{FcTargetPort, ScsiWriteDispatch},
         };
         enum Visibility {
+            Conflict,
+            LoseReserveReply,
             Full,
             Hidden,
             InvalidRtpi,
@@ -2106,7 +2116,9 @@ mod onboard_tests {
             fn pr_target_port(&self) -> Option<FcTargetPort> {
                 match self.2 {
                     Visibility::Hidden => None,
-                    Visibility::Full => self.0.pr_target_port(),
+                    Visibility::Conflict | Visibility::LoseReserveReply | Visibility::Full => {
+                        self.0.pr_target_port()
+                    }
                     Visibility::InvalidRtpi => Some(FcTargetPort {
                         relative_id: Some(0),
                         ..self.0.pr_target_port()?
@@ -2128,6 +2140,22 @@ mod onboard_tests {
                 buf: &[u8],
                 t: u32,
             ) -> ScsiWriteDispatch {
+                if matches!(self.2, Visibility::Conflict) {
+                    return ScsiWriteDispatch::Dispatched(Err(
+                        crate::error::TapeError::ReservationConflict {
+                            device: self.identity().into(),
+                        },
+                    ));
+                }
+                if matches!(self.2, Visibility::LoseReserveReply) {
+                    let reply = self.0.execute_write(c, buf, t).unwrap();
+                    if c[1] & 31 == 1 {
+                        return ScsiWriteDispatch::Dispatched(Err(unavailable(
+                            "模拟 RESERVE 成功后丢失回执",
+                        )));
+                    }
+                    return ScsiWriteDispatch::Dispatched(Ok(reply));
+                }
                 if let Some(before_refusal) = self.1 {
                     before_refusal();
                     ScsiWriteDispatch::NotDispatched(unavailable("模拟许可撤销"))
@@ -2177,6 +2205,30 @@ mod onboard_tests {
                 .unwrap(),
             Some((crate::managed_catalog::DeviceAcquireWork::Waiting(_), _))
         ));
+        assert!(
+            fence_acquire(
+                &worker.control,
+                &serial,
+                &Refuse(&device, None, Visibility::Conflict),
+                next
+            )
+            .await
+            .is_err()
+        );
+        catalog
+            .begin_library_acquire(&serial, route, acquire, release)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                catalog
+                    .device_acquire_work(&serial, route, &serial)
+                    .await
+                    .unwrap(),
+                Some((crate::managed_catalog::DeviceAcquireWork::Waiting(_), _))
+            ),
+            "REGISTER reservation conflict must not latch Issued"
+        );
         let attempted = std::cell::Cell::new(false);
         let mark = || attempted.set(true);
         assert!(
@@ -2232,22 +2284,61 @@ mod onboard_tests {
             );
         }
         assert_eq!(
-            fence_acquire(&worker.control, &serial, &devices.changer_as(3), another)
-                .await
-                .unwrap(),
-            Some(acquire)
-        );
-        // The same error after dispatch must keep the original attempt.
-        assert!(
             fence_acquire(
                 &worker.control,
-                &drive,
-                &Refuse(&data_lun, None, Visibility::Full),
-                next
+                &serial,
+                &Refuse(&devices.changer_as(3), None, Visibility::LoseReserveReply),
+                another
             )
             .await
-            .is_err()
+            .unwrap(),
+            Some(acquire)
         );
+        // Lose actual majority permission after REGISTER. No subsequent PR IN
+        // can run on the expired grant, even to settle this attempt.
+        if register_took_effect {
+            use super::super::device_handoff::permit_fixture::CutPermit;
+            use crate::daemon::permission::GuardedTransport;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let writes = Arc::new(AtomicUsize::new(0));
+            let permit = Arc::new(Permission::default());
+            assert!(permit.renew(
+                next.round,
+                Phase::Fencing,
+                Instant::now() + Duration::from_secs(15)
+            ));
+            let guarded = GuardedTransport::new(
+                Box::new(CutPermit {
+                    io: devices.drive_as(0, 2),
+                    permit: permit.clone(),
+                    round: next.round,
+                    before_dispatch: false,
+                    close_after_dispatch: true,
+                    after_unit_attention: false,
+                    writes: writes.clone(),
+                }),
+                permit.clone(),
+                next.round,
+            );
+            assert!(
+                fence_acquire(&worker.control, &drive, &guarded, next)
+                    .await
+                    .is_err()
+            );
+            assert!(!permit.allows(next.round, Phase::Fencing));
+            assert_eq!(writes.load(Ordering::Relaxed), 1);
+        } else {
+            assert!(
+                fence_acquire(
+                    &worker.control,
+                    &drive,
+                    &Refuse(&data_lun, None, Visibility::Full),
+                    next
+                )
+                .await
+                .is_err()
+            );
+        }
         assert_eq!(
             catalog
                 .begin_library_acquire(&serial, route, acquire, release)
@@ -2285,11 +2376,15 @@ mod onboard_tests {
                 .await
                 .is_err()
         );
-        assert!(
-            reservation::read_handoff_status(&data_lun)
-                .unwrap()
-                .keys
-                .is_empty()
+        let after = reservation::read_handoff_status(&data_lun).unwrap();
+        assert_eq!(after.holder, None);
+        assert_eq!(
+            after.keys,
+            if register_took_effect {
+                vec![next.reservation().0]
+            } else {
+                vec![]
+            }
         );
     }
 

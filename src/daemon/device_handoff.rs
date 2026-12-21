@@ -1163,25 +1163,23 @@ pub(super) async fn fence_acquire(
     Ok(Some(operation))
 }
 
-#[tokio::test]
-#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
-async fn initial_register_distinguishes_pre_dispatch_and_post_dispatch_permission_loss() {
-    use crate::daemon::permission::{GuardedTransport, Permission, Phase};
-    use crate::managed_catalog::ManagedCatalog;
-    use crate::scsi::{cdb::opcode, device::ScsiResult, onboarding_test_fixture::SimLibrary};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
-    use uuid::Uuid;
-
-    struct CutPermit<T> {
-        io: T,
-        permit: Arc<Permission>,
-        round: u64,
-        before_dispatch: bool,
-        close_after_dispatch: bool,
-        after_unit_attention: bool,
-        writes: Arc<AtomicUsize>,
+#[cfg(test)]
+pub(super) mod permit_fixture {
+    use super::*;
+    use crate::daemon::permission::Permission;
+    use crate::scsi::{cdb::opcode, device::ScsiResult};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    pub(crate) struct CutPermit<T> {
+        pub(crate) io: T,
+        pub(crate) permit: Arc<Permission>,
+        pub(crate) round: u64,
+        pub(crate) before_dispatch: bool,
+        pub(crate) close_after_dispatch: bool,
+        pub(crate) after_unit_attention: bool,
+        pub(crate) writes: Arc<AtomicUsize>,
     }
 
     impl<T: ScsiTransport> ScsiTransport for CutPermit<T> {
@@ -1228,6 +1226,18 @@ async fn initial_register_distinguishes_pre_dispatch_and_post_dispatch_permissio
             self.io.execute_write_with_dispatch(cdb, data, timeout)
         }
     }
+}
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
+async fn initial_register_distinguishes_pre_dispatch_and_post_dispatch_permission_loss() {
+    use crate::daemon::permission::{GuardedTransport, Permission, Phase};
+    use crate::managed_catalog::ManagedCatalog;
+    use crate::scsi::{cdb::opcode, onboarding_test_fixture::SimLibrary};
+    use permit_fixture::CutPermit;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use uuid::Uuid;
 
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
