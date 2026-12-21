@@ -1383,6 +1383,27 @@ pub fn aggregate_cluster_discovery(
         });
     }
 
+    // Each candidate already contains the union of its complete DVCID
+    // observations, deduplicated across paths and nodes of the same robot.
+    let mut claims = BTreeMap::new();
+    for candidate in &candidates {
+        for drive in &candidate.drive_serials {
+            *claims.entry(drive.clone()).or_insert(0usize) += 1;
+        }
+    }
+    for candidate in &mut candidates {
+        for drive in &candidate.drive_serials {
+            if claims[drive] > 1 {
+                candidate.eligible = false;
+                candidate.blocking_reasons.push(BlockingReason {
+                    code: "drive_claimed_by_multiple_changers".into(),
+                    message: format!("多个机械手的 DVCID 同时声明驱动器 {drive}"),
+                    device_serial: Some(drive.clone()),
+                });
+            }
+        }
+    }
+
     ClusterDiscoveryResponse {
         candidates,
         node_errors,

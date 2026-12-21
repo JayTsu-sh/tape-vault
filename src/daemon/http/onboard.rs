@@ -4998,6 +4998,44 @@ mod tests {
         }
     }
     #[test]
+    fn preflight_rejects_drives_claimed_by_multiple_libraries() {
+        use crate::daemon::discovery::{DiscoveryFilter, NodeDeviceDiscovery, SimTopology};
+        use crate::scsi::onboarding_test_fixture::SimLibrary;
+        let topology = SimTopology::new();
+        let port = "0x5000a00000000001";
+        for (node, serial) in [(1, "CH-A"), (2, "CH-B")] {
+            let lib = SimLibrary::with_serials(serial, vec!["DR-01".into()], 2, 1);
+            lib.enable_changer_pr();
+            topology.attach_changer(node, "/dev/sg10", &lib, 1, Some(port));
+            if node == 2 {
+                topology.attach_drive(node, "/dev/sg11", &lib, 0, 1, None);
+            }
+        }
+        let scan = discover::aggregate_cluster_discovery(
+            (1..=2)
+                .map(|id| {
+                    (
+                        id,
+                        None,
+                        topology
+                            .discovery_for(id)
+                            .discover(&DiscoveryFilter::default())
+                            .unwrap(),
+                    )
+                })
+                .collect(),
+            vec![],
+            &BTreeSet::new(),
+        );
+        assert_eq!(scan.candidates.len(), 2);
+        for candidate in &scan.candidates {
+            assert!(!candidate.eligible);
+            for choice in [Some(port), None] {
+                assert!(validate_preflight(&scan, &candidate.changer_serial, choice).is_err());
+            }
+        }
+    }
+    #[test]
     fn explicit_wwpn_uses_complete_peer_readback_on_the_same_port() {
         use crate::daemon::discovery::{DiscoveryFilter, NodeDeviceDiscovery, SimTopology};
         use crate::scsi::cdb::opcode;
