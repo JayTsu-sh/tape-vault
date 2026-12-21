@@ -226,12 +226,16 @@ impl FenceTransport<'_> {
             }
             ScsiWriteDispatch::Dispatched(result) => result,
         };
-        if result.is_ok() {
+        if result
+            .as_ref()
+            .is_ok_and(|r| r.status == crate::scsi::sg_io::SCSI_STATUS_GOOD)
+        {
             let after = reservation::read_handoff_status(self.io)?;
             update(None, Some(&after))?;
         } else if matches!(result, Err(TapeError::ReservationConflict { .. }))
-            || matches!(&result, Err(TapeError::ScsiCommand {sense: Some(sense), ..})
-                if sense.current_condition().is_some_and(|(key, _, _)| key == 6))
+            || result
+                .as_ref()
+                .is_err_and(reservation::current_unit_attention)
         {
             update(None, None)?;
         }
@@ -369,16 +373,16 @@ impl ScsiTransport for FenceTransport<'_> {
         };
         self.retrying_register.set(
             registering
-                && matches!(
-                    &result,
-                    Err(TapeError::ScsiCommand {
-                        sense_key: 0x06,
-                        ..
-                    }),
-                ),
+                && result
+                    .as_ref()
+                    .is_err_and(reservation::current_unit_attention),
         );
         match (&result, self.mode) {
-            (Ok(_), FenceMode::Initial) => self.update(InitialRegistrationUpdate::Confirm)?,
+            (Ok(reply), FenceMode::Initial)
+                if reply.status == crate::scsi::sg_io::SCSI_STATUS_GOOD =>
+            {
+                self.update(InitialRegistrationUpdate::Confirm)?
+            }
             (Err(TapeError::ReservationConflict { .. }), _) if registering => {
                 self.update(InitialRegistrationUpdate::Reject)?;
             }
@@ -2223,6 +2227,23 @@ async fn initial_preempt_preserves_a_registration_without_a_verified_initiator()
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
 async fn initial_register_ua_then_retry_pause_only_rejects_known_dispatches() {
+    check_initial_response(None).await;
+}
+
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟设备"]
+async fn initial_register_truncated_sense_keeps_dispatch_pending() {
+    check_initial_response(Some(0x70)).await;
+}
+
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟设备"]
+async fn initial_register_deferred_ua_is_not_retried() {
+    check_initial_response(Some(0x71)).await;
+}
+
+#[cfg(test)]
+async fn check_initial_response(response: Option<u8>) {
     use crate::managed_catalog::{
         CatalogError, LibraryOnboardInput, LibraryOnboardOutcome, ManagedCatalog,
     };
@@ -2234,6 +2255,7 @@ async fn initial_register_ua_then_retry_pause_only_rejects_known_dispatches() {
     use std::sync::{Arc, atomic::Ordering};
     struct RetryGate<'a, T> {
         device: T,
+        response: Option<u8>,
         pause: Option<&'a DeviceCatalog>,
         writes: std::sync::atomic::AtomicUsize,
     }
@@ -2259,6 +2281,18 @@ async fn initial_register_ua_then_retry_pause_only_rejects_known_dispatches() {
             assert_eq!(cdb[0], opcode::PERSISTENT_RESERVE_OUT);
             if self.writes.fetch_add(1, Ordering::Relaxed) > 0 {
                 return Err(TapeError::ScsiHost(3));
+            }
+            if let Some(code) = self.response {
+                let mut bytes = [0u8; 18];
+                bytes[0] = code;
+                bytes[7] = 10;
+                bytes[2] = if code == 0x71 { 6 } else { 0 };
+                let sense = crate::scsi::sense::SenseInfo::from_bytes(if code == 0x71 {
+                    &bytes[..]
+                } else {
+                    &bytes[..3]
+                });
+                return crate::scsi::device::finish_command(2, sense, 0, 0, self.identity());
             }
             let result = self.device.execute_write(cdb, data, timeout);
             assert!(matches!(
@@ -2319,6 +2353,7 @@ async fn initial_register_ua_then_retry_pause_only_rejects_known_dispatches() {
         });
         let io = RetryGate {
             device,
+            response,
             pause: pause.then_some(&control),
             writes: Default::default(),
         };
@@ -2329,7 +2364,26 @@ async fn initial_register_ua_then_retry_pause_only_rejects_known_dispatches() {
             .begin_drive_read_fence(&serial, route, &drive, a, &empty)
             .await
             .unwrap();
-        assert!(fence_after_intent(&control, &drive, &io, a, plan, &empty).is_err());
+        let result = fence_after_intent(&control, &drive, &io, a, plan, &empty);
+        if response.is_some() {
+            assert_eq!(io.writes.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                catalog
+                    .initial_pr_journal_state(&serial, route, &drive)
+                    .await
+                    .unwrap(),
+                Some(true)
+            );
+            assert!(result.is_err());
+            assert!(matches!(
+                catalog
+                    .begin_drive_read_fence(&serial, route, &drive, b, &empty)
+                    .await,
+                Err(CatalogError::OnboardFenceUnconfirmed)
+            ));
+            break;
+        }
+        assert!(result.is_err());
         assert_eq!(io.writes.load(Ordering::Relaxed), if pause { 1 } else { 2 });
         assert_eq!(
             catalog

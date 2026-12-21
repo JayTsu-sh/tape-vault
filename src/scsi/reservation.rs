@@ -33,9 +33,13 @@ const SA_OUT_REGISTER_IGNORE: u8 = 0x06;
 
 const PR_TIMEOUT_MS: u32 = 30_000;
 
-/// PR 命令自己的 UNIT ATTENTION 处理：全部越过，包括 2A/03—05。
-/// 这些信号在这里是历史（上一次被抢占时留下的），而本模块接下来读到的注册表才是现状；
-/// `verify_holder` 读到的现状不对就会报失去资格，所以越过它们不会掩盖问题。
+/// Only complete current UNIT ATTENTION identifies a rejected PR command.
+/// Deferred or short sense cannot settle a dispatched registration.
+pub(crate) fn current_unit_attention(error: &TapeError) -> bool {
+    matches!(error,TapeError::ScsiCommand{ status:super::sg_io::SCSI_STATUS_CHECK_CONDITION,sense_key:6,asc,ascq,sense:Some(sense) }
+        if sense.current_condition()==Some((6,*asc,*ascq)))
+}
+
 fn through_unit_attention<T>(
     what: &str,
     dev: &dyn ScsiTransport,
@@ -44,12 +48,9 @@ fn through_unit_attention<T>(
     let mut seen = 0;
     loop {
         match f() {
-            Err(TapeError::ScsiCommand {
-                sense_key: 0x06,
-                asc,
-                ascq,
-                ..
-            }) if seen < 8 => {
+            Err(ref error @ TapeError::ScsiCommand { asc, ascq, .. })
+                if seen < 8 && current_unit_attention(error) =>
+            {
                 seen += 1;
                 info!(
                     "{}: {} 前越过 UNIT ATTENTION {:02x}/{:02x}",
@@ -117,8 +118,8 @@ fn pr_out(dev: &dyn ScsiTransport, sa: u8, pr_type: u8, key: u64, sa_key: u64) -
     let c = cdb::persistent_reserve_out(sa, pr_type, param.len() as u32);
     through_unit_attention("PERSISTENT RESERVE OUT", dev, || {
         dev.execute_write(&c, &param, PR_TIMEOUT_MS)
-    })?;
-    Ok(())
+    })?
+    .require_good()
 }
 
 /// 读注册表与预留持有者。只读，任何发起方都可以执行。
