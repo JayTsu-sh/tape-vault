@@ -119,6 +119,8 @@ impl PrObservation {
 /// 单个设备在节点上的可见路径及对应 FC 目标端口、PR 与逐路径 DVCID 观测。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredDevicePath {
+    #[serde(default)]
+    pub unconfirmed_dte:bool,
     /// T10 vendor/product asserted by the changer, keyed by drive serial.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dvcid_models: BTreeMap<String, (String, String)>,
@@ -2253,6 +2255,7 @@ pub(super) fn probe_changer_dvcid(
     #[cfg(feature = "fdb")] changer_serial: &str,
     #[cfg(feature = "fdb")] descriptor: &InquiryStandard,
     observed_drive_count: &mut Option<u16>,
+    unconfirmed_dte:&mut bool,
     models: &mut BTreeMap<String, (String, String)>,
 ) -> Result<(Vec<String>, Vec<String>)> {
     let mut changer = MediumChanger::new(dev);
@@ -2269,6 +2272,7 @@ pub(super) fn probe_changer_dvcid(
     let mut duplicate_dtes: Vec<String> = Vec::new();
     for elem in &elements {
         if elem.element_type == ElementType::DataTransfer {
+            if !elem.full && !elem.confirmed_empty() { *unconfirmed_dte=true; }
             match elem.drive_serial() {
                 Some(serial) if crate::library::validate_physical_serial(serial).is_ok() => {
                     if elem.full {
@@ -2655,7 +2659,7 @@ fn discover_with_scope(
                         .entry(serial)
                         .or_default()
                         .push(DiscoveredDevicePath {
-                            dvcid_models: Default::default(),
+                            unconfirmed_dte:false, dvcid_models: Default::default(),
                             observed_drive_count: None,
                             dvcid_unavailable: offline,
                             pr_unavailable: offline,
@@ -2729,7 +2733,7 @@ fn discover_with_scope(
             |error| (PrObservation::probe_error(error.clone()), false),
         );
         let mut path_entry = DiscoveredDevicePath {
-            dvcid_models: Default::default(),
+            unconfirmed_dte:false, dvcid_models: Default::default(),
             observed_drive_count: None,
             dvcid_unavailable: false,
             pr_unavailable,
@@ -2752,6 +2756,7 @@ fn discover_with_scope(
                     #[cfg(feature = "fdb")]
                     &inq,
                     &mut path_entry.observed_drive_count,
+                    &mut path_entry.unconfirmed_dte,
                     &mut path_entry.dvcid_models,
                 ) {
                     Ok((drive_serials, loaded)) => {

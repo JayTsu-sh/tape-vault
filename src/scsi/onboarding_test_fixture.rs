@@ -170,6 +170,7 @@ pub struct SimQuirks {
     pub dvcid_vendor_model: bool,
     pub sim_drive_identity: bool,
     pub wrong_drive_model: bool,
+    pub dte_extra_flags:u8,
     pub drive_vpd_type: Option<u8>,
 }
 
@@ -1124,6 +1125,7 @@ fn read_element_status(st: &LibState, cdb: &[u8], out: Option<&mut [u8]>) -> Res
             let mut d = vec![0u8; desc_len as usize];
             d[0..2].copy_from_slice(&addr.to_be_bytes());
             d[2] = if bc.is_some() { 0x01 } else { 0x00 };
+            if *t==4 {d[2]|=st.quirks.dte_extra_flags;}
             // 已穿带的驱动不允许机械手访问；UNLOAD 后才可移出。
             if *t != 1 && (*t != 4 || !st.drives[(*addr - DT_START) as usize].loaded) {
                 d[2] |= 0x08;

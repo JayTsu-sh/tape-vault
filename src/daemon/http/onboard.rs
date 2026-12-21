@@ -2387,7 +2387,7 @@ impl FcNodeEvidence {
             {
                 continue;
             }
-            if path.dvcid_drive_serials.as_ref() == Some(&record.drive_serials)
+            if !path.unconfirmed_dte && path.dvcid_drive_serials.as_ref() == Some(&record.drive_serials)
                 && path
                     .loaded_drive_serials
                     .as_ref()
@@ -2778,11 +2778,13 @@ fn read_fc_changer_proof(
     }
     let mut count = None;
     let mut models = BTreeMap::new();
+    let mut unconfirmed=false;
     let (observed, loaded) = crate::daemon::discovery::probe_changer_dvcid(
         device.as_ref(),
         serial,
         &inquiry::standard_inquiry(device.as_ref()).map_err(FcSwitchProofError::Path)?,
         &mut count,
+        &mut unconfirmed,
         &mut models,
     )
     .map_err(FcSwitchProofError::Path)?;
@@ -2791,7 +2793,7 @@ fn read_fc_changer_proof(
             "替代端口的驱动器厂商或型号已变化".into(),
         ));
     }
-    if observed != drives || !loaded.is_empty() {
+    if unconfirmed || observed != drives || !loaded.is_empty() {
         return Err(FcSwitchProofError::Scope(
             "替代端口的驱动器登记范围或装载状态已变化".into(),
         ));
@@ -5404,7 +5406,7 @@ mod tests {
                 revision: "1.0".into(),
                 identity_conflict: false,
                 paths: vec![DiscoveredDevicePath {
-                    dvcid_models: Default::default(),
+                    unconfirmed_dte:false, dvcid_models: Default::default(),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
@@ -5431,7 +5433,7 @@ mod tests {
                 revision: "1.0".into(),
                 paths: vec![
                     DiscoveredDevicePath {
-                        dvcid_models: Default::default(),
+                        unconfirmed_dte:false, dvcid_models: Default::default(),
                         observed_drive_count: None,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
@@ -5444,7 +5446,7 @@ mod tests {
                         dvcid_error: None,
                     },
                     DiscoveredDevicePath {
-                        dvcid_models: Default::default(),
+                        unconfirmed_dte:false, dvcid_models: Default::default(),
                         observed_drive_count: None,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
@@ -5483,7 +5485,7 @@ mod tests {
                 revision: "1.0".into(),
                 identity_conflict: false,
                 paths: vec![DiscoveredDevicePath {
-                    dvcid_models: Default::default(),
+                    unconfirmed_dte:false, dvcid_models: Default::default(),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
@@ -5509,7 +5511,7 @@ mod tests {
                 product: "ULT3580-TD8".into(),
                 revision: "1.0".into(),
                 paths: vec![DiscoveredDevicePath {
-                    dvcid_models: Default::default(),
+                    unconfirmed_dte:false, dvcid_models: Default::default(),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
@@ -5573,7 +5575,7 @@ mod tests {
                 identity_conflict: false,
                 paths: vec![
                     DiscoveredDevicePath {
-                        dvcid_models: Default::default(),
+                        unconfirmed_dte:false, dvcid_models: Default::default(),
                         observed_drive_count: None,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
@@ -5586,7 +5588,7 @@ mod tests {
                         dvcid_error: None,
                     },
                     DiscoveredDevicePath {
-                        dvcid_models: Default::default(),
+                        unconfirmed_dte:false, dvcid_models: Default::default(),
                         observed_drive_count: None,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
@@ -5616,7 +5618,7 @@ mod tests {
                 product: "ULT3580-TD8".into(),
                 revision: "1.0".into(),
                 paths: vec![DiscoveredDevicePath {
-                    dvcid_models: Default::default(),
+                    unconfirmed_dte:false, dvcid_models: Default::default(),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,

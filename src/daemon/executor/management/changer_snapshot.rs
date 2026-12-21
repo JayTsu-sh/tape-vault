@@ -45,7 +45,7 @@ impl Snapshot {
         Ok(source)
     }
     pub(in crate::daemon) fn confirmed_empty(row: &ElementStatus) -> bool {
-        !row.full && !row.exception && !row.disabled
+        row.confirmed_empty()
     }
 
     pub(in crate::daemon) fn storage_unavailable(&self, address: u16) -> bool {

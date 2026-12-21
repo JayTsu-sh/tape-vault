@@ -6539,3 +6539,31 @@ async fn reopen_rejects_wrong_drive_model_before_pr() {
     }
     panic!("未阻塞");
 }
+
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟设备"]
+async fn abnormal_dte_is_not_empty() {
+    check_unsafe_dte(false).await;
+}
+async fn check_unsafe_dte(other_port:bool) {
+    use tape_rs::scsi::onboarding_test_fixture::SimQuirks;
+    boot_fdb();
+    let catalog=Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
+    let serial="BAD-DTE";
+    let topology=SimTopology::new();
+    let a="0x5000a00000000001";
+    let b="0x5000a00000000002";
+    for node in 1..=if other_port {2}else{1} {
+        let lib=SimLibrary::with_serials(serial,vec!["DRIVE-X".into()],2,1);
+        lib.enable_changer_pr();
+        lib.set_quirks(SimQuirks{dte_extra_flags:if !other_port {4}else if node==2{1}else{0},..Default::default()});
+        topology.attach_changer(node,"/dev/sg10",&lib,1,Some(if node==1{a}else{b}));
+        if node==1 {topology.attach_drive(node,"/dev/sg11",&lib,0,1,None);}
+    }
+    let cluster=ClusterHarness::start_zero_library(catalog.clone(),topology).await;
+    let (status,body)=http_request(cluster.follower_addr(),"PUT",&format!("/admin/libraries/{serial}/onboarding"),&[],Some(&json!({"changer_target_port":a}))).await;
+    assert!(matches!(status,409|412),"{status} {body}");
+    assert!(catalog.get_library_onboard_by_serial(serial).await.unwrap().is_none());
+    assert!(catalog.get_managed_library(serial).await.unwrap().is_none());
+    cluster.shutdown();
+}

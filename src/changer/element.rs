@@ -125,6 +125,7 @@ pub struct ElementStatus {
 }
 
 impl ElementStatus {
+    pub(crate) fn confirmed_empty(&self)->bool { !self.full && !self.exception && !self.disabled }
     /// 提取可核验的完整 VPD 0x80 序列号。
     pub fn drive_serial(&self) -> Option<&str> {
         (self.element_type == ElementType::DataTransfer)

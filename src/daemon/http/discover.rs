@@ -1189,6 +1189,9 @@ pub fn aggregate_cluster_discovery(
                 device_serial: Some(changer_serial.clone()),
             });
         }
+        if observations.iter().flat_map(|(_,c)| &c.paths).any(|p|p.unconfirmed_dte) {
+            blocking_reasons.push(BlockingReason{code:"drive_occupancy_unknown".into(),message:format!("机械手 {changer_serial} 的驱动器元素异常或已禁用，无法确认空载"),device_serial:Some(changer_serial.clone())});
+        }
         let loaded_drives: BTreeSet<_> = nodes
             .iter()
             .flat_map(|node| &node.changer_path_details)
@@ -1511,7 +1514,7 @@ mod tests {
         let dev_paths: Vec<DiscoveredDevicePath> = paths
             .iter()
             .map(|(p, port)| DiscoveredDevicePath {
-                dvcid_models: Default::default(),
+                unconfirmed_dte:false, dvcid_models: Default::default(),
                 observed_drive_count: None,
                 dvcid_unavailable: false,
                 pr_unavailable: false,
@@ -1561,7 +1564,7 @@ mod tests {
             product: "ULTRIUM-HH8".to_owned(),
             revision: "N9M0".to_owned(),
             paths: vec![DiscoveredDevicePath {
-                dvcid_models: Default::default(),
+                unconfirmed_dte:false, dvcid_models: Default::default(),
                 observed_drive_count: None,
                 dvcid_unavailable: false,
                 pr_unavailable: false,
