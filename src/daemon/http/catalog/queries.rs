@@ -44,7 +44,7 @@ pub(super) async fn scoped_metadata(
     Ok((permit, route))
 }
 
-fn validate_metadata_request(
+pub(super) fn validate_metadata_request(
     request: &Request,
     allowed: &[&str],
     (permit, route): (OwnedSemaphorePermit, ActiveLibraryRoute),

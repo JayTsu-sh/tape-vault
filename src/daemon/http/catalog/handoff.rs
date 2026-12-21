@@ -22,9 +22,9 @@ pub(super) async fn status(
     Path((serial, operation)): Path<(String, Uuid)>,
     request: Request,
 ) -> Response {
-    let route = match management::route(&ctx, &serial) {
-        Ok(route) => route,
-        Err(error) => return error,
+    let (_permit, route) = match queries::scoped_metadata(&ctx, &serial).await {
+        Ok(scope) => scope,
+        Err(error) => return *error,
     };
     if let Err(error) = management::header_scope(&request, route) {
         return error;

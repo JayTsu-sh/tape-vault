@@ -3141,6 +3141,92 @@ async fn partial_owner_reads_remote_library_inventory_from_fdb() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
+    let change = Uuid::new_v4();
+    let (status, receipt)=http_request(peer.addr,"PATCH",&format!("{logical_path}/{ll_id}"),&correct,Some(&json!({
+        "version":1,"operation":change,"revision":1,
+        "replacement":{"name":"tenant-b","resources":{"drives":[drive_b],"storage_slots":[resources["storage_slots"][1]],"ie_slots":resources["ie_slots"]}}
+    }))).await;
+    assert_eq!(status, 200, "{receipt}");
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let policy = format!(
+        "policy?kind=drive&target={}",
+        URL_SAFE_NO_PAD.encode(&drive_b)
+    );
+    for resource in [
+        "logical-libraries".to_owned(),
+        format!("logical-libraries/{ll_id}"),
+        format!("logical-libraries/{ll_id}/changes/{change}"),
+        policy.clone(),
+    ] {
+        let path = format!("{prefix}/{resource}");
+        let (status, body) = http_request(partial.addr, "GET", &path, &correct, None).await;
+        assert_eq!(status, 200, "{resource}: {body}");
+        if resource.ends_with(&change.to_string()) {
+            assert_eq!(body, receipt);
+        }
+        let (status, body) = http_request(partial.addr, "GET", &path, &wrong, None).await;
+        assert_eq!(status, 409, "{resource}: {body}");
+        let (status, body) = http_request(
+            partial.addr,
+            "GET",
+            &format!("/libraries/ABSENT-{suffix}/admin/{resource}"),
+            &correct,
+            None,
+        )
+        .await;
+        assert_eq!(status, 404, "{body}");
+        assert_eq!(body["error"], "library_not_found");
+    }
+    assert_eq!(
+        http_request(
+            partial.addr,
+            "GET",
+            &format!("{prefix}/{policy}"),
+            &[],
+            None
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        http_request(
+            partial.addr,
+            "GET",
+            &format!("{logical_path}?unknown=1"),
+            &correct,
+            None
+        )
+        .await
+        .0,
+        400
+    );
+    let absent = Uuid::new_v4();
+    for (resource, error) in [
+        (
+            format!("logical-libraries/activation/{absent}"),
+            "logical_library_activation_not_found",
+        ),
+        (
+            format!("logical-libraries/{ll_id}/changes/{absent}"),
+            "logical_library_change_not_found",
+        ),
+        (
+            format!("library/handoffs/{absent}"),
+            "带库交还或加载请求不存在",
+        ),
+    ] {
+        let path = format!("{prefix}/{resource}");
+        let (status, body) = http_request(partial.addr, "GET", &path, &correct, None).await;
+        assert_eq!(status, 404, "{body}");
+        assert_eq!(body["error"], error);
+        assert_eq!(
+            http_request(partial.addr, "GET", &path, &wrong, None)
+                .await
+                .0,
+            409
+        );
+    }
     let pool_id = Uuid::new_v4();
     let ll_id_str = ll_id.to_string();
     let scoped = [
@@ -3295,6 +3381,17 @@ async fn partial_owner_reads_remote_library_inventory_from_fdb() {
     .await;
     assert_eq!(status, 404, "{body}");
     assert_eq!(body["error"], "pool_creation_not_found");
+    let release = Uuid::new_v4();
+    let path = format!("{prefix}/library/handoffs/{release}");
+    let action = json!({"action":"release"});
+    let (status, body) = http_request(partial.addr, "PUT", &path, &correct, Some(&action)).await;
+    assert_eq!(status, 404, "{body}");
+    let (status, body) = http_request(peer.addr, "PUT", &path, &correct, Some(&action)).await;
+    assert!(matches!(status, 200 | 202), "{body}");
+    let (status, body) = http_request(partial.addr, "GET", &path, &correct, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["operation"], release.to_string());
+    assert_eq!(body["namespace"], namespace);
     cluster.shutdown();
 }
 
@@ -4066,6 +4163,11 @@ async fn metadata_only_router_refreshes_routes_after_online_onboarding() {
         "tapes",
         "tasks",
         "pools",
+        "logical-libraries",
+        "logical-libraries/activation/unknown",
+        "logical-libraries/unknown/changes/unknown",
+        "library/handoffs/00000000-0000-0000-0000-000000000001",
+        "policy",
         "pool-create/unknown",
         "tasks/1/unknown",
         "pools/example",

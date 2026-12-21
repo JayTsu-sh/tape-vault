@@ -58,7 +58,10 @@ async fn view(
     selector: Option<&str>,
     request: Request,
 ) -> Response {
-    let (_permit, route) = match queries::scoped(&ctx, &serial, &request, &[]) {
+    let (_permit, route) = match queries::scoped_metadata(&ctx, &serial)
+        .await
+        .and_then(|scope| queries::validate_metadata_request(&request, &[], scope))
+    {
         Ok(value) => value,
         Err(error) => return *error,
     };
@@ -97,7 +100,10 @@ pub(super) async fn activation_status(
     Path((serial, operation)): Path<(String, String)>,
     request: Request,
 ) -> Response {
-    let (_permit, route) = match queries::scoped(&ctx, &serial, &request, &[]) {
+    let (_permit, route) = match queries::scoped_metadata(&ctx, &serial)
+        .await
+        .and_then(|scope| queries::validate_metadata_request(&request, &[], scope))
+    {
         Ok(value) => value,
         Err(error) => return *error,
     };
@@ -181,7 +187,10 @@ pub(super) async fn change_status(
     Path((serial, target, operation)): Path<(String, String, String)>,
     request: Request,
 ) -> Response {
-    let (_permit, route) = match queries::scoped(&ctx, &serial, &request, &[]) {
+    let (_permit, route) = match queries::scoped_metadata(&ctx, &serial)
+        .await
+        .and_then(|scope| queries::validate_metadata_request(&request, &[], scope))
+    {
         Ok(value) => value,
         Err(error) => return *error,
     };

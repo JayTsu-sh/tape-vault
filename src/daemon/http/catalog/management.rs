@@ -174,10 +174,16 @@ pub(super) async fn policy(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let route = match route(&ctx, &serial) {
-        Ok(route) => route,
-        Err(r) => return r,
+    let (_permit, route) = match queries::scoped_metadata(&ctx, &serial).await {
+        Ok(scope) => scope,
+        Err(error) => return *error,
     };
+    // The SDK supports unpinned policy reads. Honor any explicit pin.
+    if request.headers().contains_key("x-tapers-catalog-namespace")
+        && let Err(error) = header_scope(&request, route)
+    {
+        return error;
+    }
     let kind = match query_value(&request, "kind") {
         Ok(Some(kind)) => kind,
         _ => return invalid("缺少策略 kind"),
