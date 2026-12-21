@@ -59,6 +59,13 @@ pub struct DriveIdentifier {
 }
 
 impl DriveIdentifier {
+    pub(crate) fn t10_model(&self)->Option<(&str,&str)>{
+        self.serial()?;
+        if self.identifier_type!=1{return None;}
+        let raw=std::str::from_utf8(&self.raw).ok()?;
+        Some((raw.get(..8)?.trim(),raw.get(8..24)?.trim()))
+    }
+
     fn serial(&self) -> Option<&str> {
         if !matches!(self.code_set, 2 | 3) {
             return None;

@@ -6337,3 +6337,31 @@ async fn partial_pr_and_duplicate_drive_claims_reject_put_before_registration() 
     }
     cluster.shutdown();
 }
+
+#[tokio::test]
+#[ignore="隔离 FDB 与模拟设备"]
+async fn conflicting_dte_identity_rejects_foreign_drive() {
+    reject_identity_conflict(None).await;
+}
+
+async fn reject_identity_conflict(vpd:Option<u8>){
+    use tape_rs::scsi::{cdb::opcode,onboarding_test_fixture::SimQuirks};
+    boot_fdb();
+    let catalog=Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
+    let serial="IDENTITY-A";
+    let a=SimLibrary::with_serials(serial,vec!["D1".into()],2,1);
+    let b=SimLibrary::with_serials("IDENTITY-B",vec!["D1".into()],2,1);
+    a.enable_changer_pr();
+    a.set_quirks(SimQuirks{dvcid_vendor_model:vpd.is_none(),..Default::default()});
+
+    let topology=SimTopology::new();
+    topology.attach_changer(1,"/dev/sg10",&a,1,None);
+    topology.attach_drive(2,"/dev/sg11",&b,0,2,None);
+    let cluster=ClusterHarness::start_zero_library(catalog.clone(),topology.clone()).await;
+    let (status,body)=http_request(cluster.follower_addr(),"PUT",&format!("/admin/libraries/{serial}/onboarding"),&[],Some(&json!({}))).await;
+    if status==202 {wait_onboard_phase_online(cluster.follower_addr(),serial,true).await;}
+    assert!(matches!(status,409|412),"{status} {body} {:?}",topology.command_log().iter().filter(|(_,_,op)|*op==opcode::PERSISTENT_RESERVE_OUT).collect::<Vec<_>>());
+    assert!(catalog.get_library_onboard_by_serial(serial).await.unwrap().is_none());
+    assert!(!topology.command_log().iter().any(|(_,_,op)|*op==opcode::PERSISTENT_RESERVE_OUT));
+    cluster.shutdown();
+}

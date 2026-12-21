@@ -2546,6 +2546,7 @@ async fn scan_fc_switch(
                 .iter()
                 .flat_map(|n| &n.report.drives)
                 .filter(|d| d.serial == *drive),
+            nodes.iter().flat_map(|n| &n.report.changers).filter(|c|c.serial==*serial).flat_map(|ch|&ch.paths).filter_map(|p|p.dvcid_models.get(drive)),
         ) {
             return Err(format!("驱动器 {drive} 的厂商或型号冲突"));
         }
@@ -2718,6 +2719,7 @@ fn read_fc_changer_proof(
         serial,
         &inquiry::standard_inquiry(device.as_ref()).map_err(FcSwitchProofError::Path)?,
         &mut count,
+        &mut BTreeMap::new(),
     )
     .map_err(FcSwitchProofError::Path)?;
     if observed != drives || !loaded.is_empty() {
@@ -5311,6 +5313,7 @@ mod tests {
                 revision: "1.0".into(),
                 identity_conflict: false,
                 paths: vec![DiscoveredDevicePath {
+                dvcid_models:Default::default(),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
@@ -5337,6 +5340,7 @@ mod tests {
                 revision: "1.0".into(),
                 paths: vec![
                     DiscoveredDevicePath {
+                dvcid_models:Default::default(),
                         observed_drive_count: None,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
@@ -5349,6 +5353,7 @@ mod tests {
                         dvcid_error: None,
                     },
                     DiscoveredDevicePath {
+                dvcid_models:Default::default(),
                         observed_drive_count: None,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
@@ -5387,6 +5392,7 @@ mod tests {
                 revision: "1.0".into(),
                 identity_conflict: false,
                 paths: vec![DiscoveredDevicePath {
+                dvcid_models:Default::default(),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
@@ -5412,6 +5418,7 @@ mod tests {
                 product: "ULT3580-TD8".into(),
                 revision: "1.0".into(),
                 paths: vec![DiscoveredDevicePath {
+                dvcid_models:Default::default(),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
@@ -5475,6 +5482,7 @@ mod tests {
                 identity_conflict: false,
                 paths: vec![
                     DiscoveredDevicePath {
+                dvcid_models:Default::default(),
                         observed_drive_count: None,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
@@ -5487,6 +5495,7 @@ mod tests {
                         dvcid_error: None,
                     },
                     DiscoveredDevicePath {
+                dvcid_models:Default::default(),
                         observed_drive_count: None,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
@@ -5516,6 +5525,7 @@ mod tests {
                 product: "ULT3580-TD8".into(),
                 revision: "1.0".into(),
                 paths: vec![DiscoveredDevicePath {
+                dvcid_models:Default::default(),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,

@@ -45,9 +45,13 @@ pub(super) fn loaded_drive_blocker(serial: &str) -> BlockingReason {
 
 pub(super) fn conflicting_drive_identity<'a>(
     copies: impl Iterator<Item = &'a DiscoveredDrive>,
+    models:impl Iterator<Item=&'a (String,String)>,
 ) -> bool {
     let mut vendor = None;
     let mut product = None;
+    for (v,p) in models {
+        if *vendor.get_or_insert(v.trim())!=v.trim() || *product.get_or_insert(p.trim())!=p.trim(){return true;}
+    }
     for drive in copies {
         if drive.identity_conflict {
             return true;
@@ -1158,7 +1162,7 @@ pub fn aggregate_cluster_discovery(
             let Some(copies) = drives_by_serial.get(serial) else {
                 continue;
             };
-            if conflicting_drive_identity(copies.values().copied()) {
+            if conflicting_drive_identity(copies.values().copied(),observations.iter().flat_map(|(_,ch)| &ch.paths).filter_map(|p|p.dvcid_models.get(serial))) {
                 blocking_reasons.push(BlockingReason {
                     code: "drive_identity_conflict".into(),
                     message: format!("序列号 {serial} 的驱动器路径报告了不同的厂商或型号"),
@@ -1487,6 +1491,7 @@ mod tests {
         let dev_paths: Vec<DiscoveredDevicePath> = paths
             .iter()
             .map(|(p, port)| DiscoveredDevicePath {
+                dvcid_models:Default::default(),
                 observed_drive_count: None,
                 dvcid_unavailable: false,
                 pr_unavailable: false,
@@ -1536,6 +1541,7 @@ mod tests {
             product: "ULTRIUM-HH8".to_owned(),
             revision: "N9M0".to_owned(),
             paths: vec![DiscoveredDevicePath {
+                dvcid_models:Default::default(),
                 observed_drive_count: None,
                 dvcid_unavailable: false,
                 pr_unavailable: false,
