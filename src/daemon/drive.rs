@@ -417,7 +417,6 @@ impl Worker {
             super::device_handoff::reconcile_onboarding_pr(control, &self.drive, &device, claim)
                 .await?;
         super::device_handoff::require_onboarding_progress(control, &self.drive).await?;
-        device.fence_nexus = scope.or_else(|| reservation::FcPrNexus::read(&device));
         let reload =
             super::device_handoff::fence_acquire(control, &self.drive, &device, claim).await?;
         if reload.is_none() {
@@ -436,7 +435,7 @@ impl Worker {
                 )
                 .await
                 .map_err(catalog)?;
-            let outcome = super::device_handoff::fence_after_intent(
+            let (outcome, nexus) = super::device_handoff::fence_with_dispatch_nexus(
                 control,
                 &self.drive,
                 &device,
@@ -445,7 +444,9 @@ impl Worker {
                 &observed,
             )?;
             match outcome {
-                FenceOutcome::Fenced { .. } => {}
+                FenceOutcome::Fenced { .. } => {
+                    device.fence_nexus = nexus;
+                }
                 FenceOutcome::Unconfirmed { reason, .. } => return Err(unavailable(reason)),
                 _ => return Err(unavailable("驱动器持久预留未确认")),
             }
@@ -1930,10 +1931,25 @@ mod onboard_proof_tests {
             Instant::now() + Duration::from_secs(5)
         ));
         let pending = Arc::new(Mutex::new(None));
-        let device = GuardedTransport::new(
+        let mut device = GuardedTransport::new(
             Box::new(PrRead(simulated, pending.clone())),
             permit.clone(),
             claim.round,
+        );
+        assert!(
+            verify_onboard_holder(&device, claim, &permit).is_err(),
+            "不能用当前路径替代缺失的发令路径"
+        );
+        let nexus = reservation::FcPrNexus::read(&device).unwrap();
+        device.fence_nexus = Some(reservation::FcPrNexus {
+            initiator: nexus.initiator + 1,
+            ..nexus
+        });
+        assert!(verify_onboard_holder(&device, claim, &permit).is_err());
+        device.fence_nexus = Some(nexus);
+        *pending.lock().unwrap() = Some(ReadFault::LostUa);
+        assert!(
+            matches!(reservation::verify_holder(&device,claim.reservation()),Err(ref e) if reservation::ownership_lost(e))
         );
         let mut accepted = Vec::new();
         for fault in [

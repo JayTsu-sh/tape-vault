@@ -511,7 +511,11 @@ fn fence_inner(
 
 /// 持有者自检：设备报告的持有者是不是 `key`。用于每次卷提交的屏障之前。
 pub fn verify_holder(dev: &dyn ScsiTransport, key: ReservationKey) -> Result<()> {
-    verify_reported_holder(dev, key, read_status(dev)?)
+    verify_reported_holder(
+        dev,
+        key,
+        read_status_with(|action| pr_in_once(dev, action))?,
+    )
 }
 
 /// 首次上线须核验一致 PR 快照中的唯一注册与对应独占预留。
@@ -528,7 +532,7 @@ pub(crate) fn verify_initial_online_holder(
         let nexus = FcPrNexus::read(dev)
             .ok_or_else(|| TapeError::NotReady("首次上线缺少 FC 路径".into()))?;
         let proof = fc_registration_snapshot(dev, observed.clone(), false)?;
-        if expected.is_some_and(|old| old != nexus)
+        if expected != Some(nexus)
             || proof.scope != Some(nexus)
             || !proof.confirms(key.0, Some(nexus))
         {
@@ -955,16 +959,7 @@ fn fc_registration_snapshot(
 /// For a bracketed read, Unit Attention invalidates the previous observation
 /// even if the current PR holder would still match after a retry.
 #[cfg(any(feature = "fdb", test))]
-pub(crate) fn verify_holder_without_ua_retry(
-    dev: &dyn ScsiTransport,
-    key: ReservationKey,
-) -> Result<()> {
-    verify_reported_holder(
-        dev,
-        key,
-        read_status_with(|action| pr_in_once(dev, action))?,
-    )
-}
+pub(crate) use verify_holder as verify_holder_without_ua_retry;
 
 fn verify_reported_holder(
     dev: &dyn ScsiTransport,

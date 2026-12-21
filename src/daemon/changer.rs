@@ -481,7 +481,6 @@ impl Worker {
         )
         .await?;
         super::device_handoff::require_onboarding_progress(control, &self.control.serial).await?;
-        device.fence_nexus = scope.or_else(|| reservation::FcPrNexus::read(&device));
         let reload =
             super::device_handoff::fence_acquire(control, &control.serial, &device, claim).await?;
         if reload.is_none() {
@@ -497,7 +496,7 @@ impl Worker {
                 )
                 .await
                 .map_err(catalog)?;
-            let outcome = super::device_handoff::fence_after_intent(
+            let (outcome, nexus) = super::device_handoff::fence_with_dispatch_nexus(
                 control,
                 &control.serial,
                 &device,
@@ -506,7 +505,9 @@ impl Worker {
                 &observed,
             )?;
             match outcome {
-                FenceOutcome::Fenced { .. } => {}
+                FenceOutcome::Fenced { .. } => {
+                    device.fence_nexus = nexus;
+                }
                 FenceOutcome::Unconfirmed { reason, .. } => return Err(unavailable(reason)),
                 _ => return Err(unavailable("机械手持久预留未确认")),
             }

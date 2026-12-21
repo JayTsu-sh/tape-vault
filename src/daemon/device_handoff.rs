@@ -472,6 +472,7 @@ impl ScsiTransport for FenceTransport<'_> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn fence_after_intent(
     control: &DeviceCatalog,
     serial: &str,
@@ -480,6 +481,17 @@ pub(super) fn fence_after_intent(
     plan: DeviceFencePlan,
     observed: &reservation::PrStatus,
 ) -> Result<reservation::FenceOutcome> {
+    fence_with_dispatch_nexus(control, serial, device, claim, plan, observed)
+        .map(|(outcome, _)| outcome)
+}
+pub(super) fn fence_with_dispatch_nexus(
+    control: &DeviceCatalog,
+    serial: &str,
+    device: &dyn ScsiTransport,
+    claim: DeviceClaim,
+    plan: DeviceFencePlan,
+    observed: &reservation::PrStatus,
+) -> Result<(reservation::FenceOutcome, Option<FcPrNexus>)> {
     let next = claim.reservation();
     let mode = match plan {
         DeviceFencePlan::Initial { .. } => FenceMode::Initial,
@@ -585,7 +597,7 @@ pub(super) fn fence_after_intent(
         ))
         .map_err(catalog)?;
     }
-    Ok(result)
+    Ok((result, dispatch_nexus))
 }
 
 #[tokio::test]
