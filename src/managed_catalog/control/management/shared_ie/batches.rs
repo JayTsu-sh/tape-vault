@@ -2577,8 +2577,26 @@ async fn unknown_inventory_is_authorized_before_reporting_rejection() {
             "source_address":null,"home_slot":1}],
         "drives":[{"serial":"SIMDRV0000","address":1,"barcode":null}]
     });
+    let tr = catalog.db.create_trx().unwrap();
+    write(
+        &tr,
+        &physical_key(&serial, b'l', &[]),
+        &SharedIeLayout {
+            robot_only: false,
+            generation: Uuid::new_v4(),
+            slots: BTreeSet::from([101]),
+        },
+    )
+    .unwrap();
+    tr.commit().await.unwrap();
     catalog
-        .record_changer_inventory(&serial, route, claim, &inventory)
+        .record_changer_inventory_sample(
+            &serial,
+            route,
+            claim,
+            &inventory,
+            Some(&BTreeMap::from([(1001, [1; 24])])),
+        )
         .await
         .unwrap();
     let routes = BTreeMap::from([(serial.clone(), route), (other.clone(), other_route)]);
@@ -2639,6 +2657,22 @@ async fn unknown_inventory_is_authorized_before_reporting_rejection() {
         assert_eq!(accepted["items"][0]["state"], "rejected");
         assert_eq!(accepted["items"][0]["reason"], reason);
     }
+    let explicit = PrepareMoveBatch {
+        library: Some(serial.clone()),
+        request_id: Uuid::new_v4(),
+        ..request.clone()
+    };
+    let explicit_preview = catalog
+        .preview_move_batch(&routes, principal, &explicit)
+        .await
+        .unwrap();
+    assert_eq!(explicit_preview.scopes(), BTreeSet::from([known.clone()]));
+    assert!(
+        explicit_preview.resolutions(&BTreeSet::new())[0]
+            .source
+            .is_some()
+    );
+
     // The authorized scope was uncertain during preview but changes before
     // preparation. The earlier decision must not be persisted on the new facts.
     let preview = catalog
@@ -2660,9 +2694,88 @@ async fn unknown_inventory_is_authorized_before_reporting_rejection() {
             principal,
             &request,
             &preview,
-            &BTreeSet::from([known]),
+            &BTreeSet::from([known.clone()]),
         )
         .await
         .unwrap_err();
     assert!(matches!(error.domain(), CatalogError::OwnerFenced));
+
+    // Create a logical child while the other library has a current empty
+    // observation, then simulate loss of inventory on a new changer round.
+    catalog
+        .enable_logical_business_fixture(&other)
+        .await
+        .unwrap();
+    let logical = Uuid::new_v4();
+    let created = catalog
+        .create_logical_library(
+            &other,
+            other_route,
+            None,
+            crate::logical_library::CreateLogicalLibrary {
+                version: 1,
+                id: logical,
+                name: "unknown-child".into(),
+                resources: crate::logical_library::LogicalLibraryResources {
+                    storage_slots: vec![1001],
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(created, logical_libraries::Creation::Created(_)),
+        "{created:?}"
+    );
+    let new_claim = DeviceClaim {
+        node: 2,
+        round: other_claim.round + 1,
+    };
+    catalog
+        .begin_recall_changer(
+            &other,
+            other_route,
+            new_claim,
+            &crate::scsi::reservation::PrStatus {
+                generation: 0,
+                keys: vec![],
+                holder: None,
+            },
+        )
+        .await
+        .unwrap();
+    catalog
+        .confirm_recall_changer(&other, other_route, new_claim)
+        .await
+        .unwrap();
+    let child = MoveBatchScope {
+        library_serial: other,
+        logical_library: Some(logical),
+    };
+    let request = PrepareMoveBatch {
+        request_id: Uuid::new_v4(),
+        ..request
+    };
+    let preview = catalog
+        .preview_move_batch(&routes, principal, &request)
+        .await
+        .unwrap();
+    assert_eq!(
+        preview.scopes(),
+        BTreeSet::from([known.clone(), unknown.clone(), child.clone()])
+    );
+    let prepared = catalog
+        .prepare_move_batch(
+            &routes,
+            principal,
+            &request,
+            &preview,
+            &BTreeSet::from([known, unknown]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prepared["items"][0]["reason"], "source_unverified");
+    assert_eq!(prepared["items"][0]["state"], "rejected");
+    assert!(prepared["items"][0].get("scope").is_none());
 }
