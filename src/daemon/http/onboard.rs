@@ -2659,6 +2659,68 @@ fn run_library_attacher(
     );
 }
 
+fn reconcile_applied_library(
+    lib: &LibraryConfig,
+    registry: &DynamicLibraryRegistry,
+    backend: &dyn AttachBackend,
+    pending: &mut BTreeMap<String, PendingAttachment>,
+    retry_queue: &mut RetryQueue,
+) {
+    let serial = lib.changer_serial.clone();
+    if registry.contains_route(&serial) {
+        retry_queue.entries.remove(&serial);
+        return;
+    }
+    if pending.contains_key(&serial) || retry_queue.waiting(&serial) {
+        return;
+    }
+    match backend.load_managed(&serial) {
+        Ok(Some((managed, route))) => {
+            if managed.to_library_config() != *lib {
+                // A follower may commit the original log entry after
+                // FDB has staged an alternate control port.
+                if managed.drive_serials == lib.drive_serials {
+                    return;
+                }
+                let reason = format!(
+                    "catalog_mismatch: Raft 复制的带库 {serial} 设备范围与 FDB 权威记录不一致"
+                );
+                warn!(
+                    "节点 {} 动态挂载物理带库 {serial} 失败：{reason}",
+                    backend.node_id()
+                );
+                backend.mark_blocked(&serial, &reason);
+                return;
+            }
+            match start_or_queue_attachment(registry, backend, pending, &managed, route) {
+                AttachAttemptOutcome::AlreadyPresent => {
+                    retry_queue.entries.remove(&serial);
+                }
+                AttachAttemptOutcome::Pending => {}
+                AttachAttemptOutcome::Failed => {
+                    retry_queue.schedule(serial);
+                }
+            }
+        }
+        Ok(None) => {
+            let reason = format!("catalog_mismatch: FDB 权威清单中不存在物理带库 {serial}");
+            warn!(
+                "节点 {} 动态挂载物理带库 {serial} 失败：{reason}",
+                backend.node_id()
+            );
+            backend.mark_blocked(&serial, &reason);
+        }
+        Err(reason) => {
+            warn!(
+                "节点 {} 动态挂载物理带库 {serial} 失败：{reason}",
+                backend.node_id()
+            );
+            backend.mark_blocked(&serial, &reason);
+            retry_queue.schedule(serial);
+        }
+    }
+}
+
 fn run_library_attacher_loop(
     registry: DynamicLibraryRegistry,
     rx: Receiver<LibraryHookEvent>,
@@ -2760,65 +2822,7 @@ fn run_library_attacher_loop(
                         backend.node_id()
                     );
                 }
-                if registry.contains_route(&serial) {
-                    retry_queue.entries.remove(&serial);
-                    continue;
-                }
-                if pending.contains_key(&serial) || retry_queue.waiting(&serial) {
-                    continue;
-                }
-                match backend.load_managed(&serial) {
-                    Ok(Some((managed, route))) => {
-                        if managed.to_library_config() != lib {
-                            // A follower may commit the original log entry after
-                            // FDB has staged an alternate control port.
-                            if managed.drive_serials == lib.drive_serials {
-                                continue;
-                            }
-                            let reason = format!(
-                                "catalog_mismatch: Raft 复制的带库 {serial} 设备范围与 FDB 权威记录不一致"
-                            );
-                            warn!(
-                                "节点 {} 动态挂载物理带库 {serial} 失败：{reason}",
-                                backend.node_id()
-                            );
-                            backend.mark_blocked(&serial, &reason);
-                            continue;
-                        }
-                        match start_or_queue_attachment(
-                            &registry,
-                            backend,
-                            &mut pending,
-                            &managed,
-                            route,
-                        ) {
-                            AttachAttemptOutcome::AlreadyPresent => {
-                                retry_queue.entries.remove(&serial);
-                            }
-                            AttachAttemptOutcome::Pending => {}
-                            AttachAttemptOutcome::Failed => {
-                                retry_queue.schedule(serial);
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        let reason =
-                            format!("catalog_mismatch: FDB 权威清单中不存在物理带库 {serial}");
-                        warn!(
-                            "节点 {} 动态挂载物理带库 {serial} 失败：{reason}",
-                            backend.node_id()
-                        );
-                        backend.mark_blocked(&serial, &reason);
-                    }
-                    Err(reason) => {
-                        warn!(
-                            "节点 {} 动态挂载物理带库 {serial} 失败：{reason}",
-                            backend.node_id()
-                        );
-                        backend.mark_blocked(&serial, &reason);
-                        retry_queue.schedule(serial);
-                    }
-                }
+                reconcile_applied_library(&lib, &registry, backend, &mut pending, &mut retry_queue);
             }
             LibraryHookEvent::FcBinding {
                 library,
@@ -2831,6 +2835,13 @@ fn run_library_attacher_loop(
                         library.changer_serial
                     );
                 }
+                reconcile_applied_library(
+                    &library,
+                    &registry,
+                    backend,
+                    &mut pending,
+                    &mut retry_queue,
+                );
             }
             LibraryHookEvent::NoDeviceCandidate {
                 serial,

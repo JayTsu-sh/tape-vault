@@ -4,7 +4,7 @@ use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,11 +36,22 @@ use tape_rs::managed_catalog::{LibraryOnboardInput, ManagedCatalog};
 use tape_rs::scsi::onboarding_test_fixture::SimLibrary;
 use tape_rs::scsi::reservation;
 
-struct MemNet(HashMap<u64, mpsc::Sender<NodeInput>>);
+struct MemNet {
+    peers: HashMap<u64, mpsc::Sender<NodeInput>>,
+    offline: Arc<AtomicU64>,
+    snapshots: Arc<AtomicU64>,
+}
 
 impl Network for MemNet {
     fn send(&self, msg: raft::eraftpb::Message) {
-        if let Some(tx) = self.0.get(&msg.to) {
+        let offline = self.offline.load(Ordering::Acquire);
+        if msg.from == offline || msg.to == offline {
+            return;
+        }
+        if msg.get_msg_type() == raft::eraftpb::MessageType::MsgSnapshot {
+            self.snapshots.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(tx) = self.peers.get(&msg.to) {
             let _ = tx.send(NodeInput::Raft(Box::new(msg)));
         }
     }
@@ -72,6 +83,8 @@ struct NodeHarness {
 struct ClusterHarness {
     root: PathBuf,
     nodes: Vec<NodeHarness>,
+    offline: Arc<AtomicU64>,
+    snapshots: Arc<AtomicU64>,
 }
 
 type LockDevicesHook = Arc<
@@ -177,6 +190,8 @@ impl ClusterHarness {
         }
 
         let mut nodes = Vec::new();
+        let offline = Arc::new(AtomicU64::new(0));
+        let snapshots = Arc::new(AtomicU64::new(0));
         for &id in &ids {
             let dir = root.join(format!("node-{id}"));
             std::fs::create_dir_all(&dir).unwrap();
@@ -320,7 +335,11 @@ impl ClusterHarness {
                     validity: Duration::from_secs(3),
                 }),
             };
-            let net = Box::new(MemNet(txs.clone()));
+            let net = Box::new(MemNet {
+                peers: txs.clone(),
+                offline: offline.clone(),
+                snapshots: snapshots.clone(),
+            });
             let tx_clone = tx.clone();
             let raft_thread = thread::spawn(move || {
                 multilib::run_with_library_hook(
@@ -362,7 +381,12 @@ impl ClusterHarness {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
 
-        Self { root, nodes }
+        Self {
+            root,
+            nodes,
+            offline,
+            snapshots,
+        }
     }
 
     fn follower_addr(&self) -> SocketAddr {
@@ -1154,16 +1178,22 @@ async fn post_admission_device_lock_fault_blocks_preserves_fdb_and_recovers_in_p
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn post_admission_changer_fence_fault_blocks_and_recovers_in_place() {
-    exercise_manual_resume_with_cooldown(false).await;
+    exercise_manual_resume_with_cooldown(false, false).await;
 }
 
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn post_admission_changer_fence_fault_switches_port_with_one_retry() {
-    exercise_manual_resume_with_cooldown(true).await;
+    exercise_manual_resume_with_cooldown(true, false).await;
 }
 
-async fn exercise_manual_resume_with_cooldown(switch_port: bool) {
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn follower_attaches_alternate_port_after_log_replay_without_snapshot() {
+    exercise_manual_resume_with_cooldown(true, true).await;
+}
+
+async fn exercise_manual_resume_with_cooldown(switch_port: bool, replay_follower: bool) {
     use tape_rs::scsi::cdb::opcode;
     use tape_rs::scsi::onboarding_test_fixture::{Fault, FaultAction};
 
@@ -1181,27 +1211,42 @@ async fn exercise_manual_resume_with_cooldown(switch_port: bool) {
     let original = "0x5000a00000000001";
     let alternate = "0x5000a00000000002";
     let original_inventory_failed = Arc::new(AtomicBool::new(false));
-    topology.attach_custom(1, "/dev/sg10", Some(lib_serial.clone()), Some(original), {
-        let sim_lib = sim_lib.clone();
-        let original_inventory_failed = original_inventory_failed.clone();
-        move || {
-            let changer = sim_lib.changer_as(1);
-            if original_inventory_failed.load(Ordering::Acquire) {
-                // Keep INQUIRY and PR IN available on the original nexus.
-                for opcode in [opcode::READ_ELEMENT_STATUS, opcode::PERSISTENT_RESERVE_OUT] {
-                    changer.inject(Fault {
-                        opcode,
-                        action: FaultAction::HostError(3),
-                        after: 0,
-                        remaining: 0,
-                    });
+    for node in if replay_follower { 1..=3 } else { 1..=1 } {
+        topology.attach_custom(
+            node,
+            "/dev/sg10",
+            Some(lib_serial.clone()),
+            Some(original),
+            {
+                let sim_lib = sim_lib.clone();
+                let original_inventory_failed = original_inventory_failed.clone();
+                move || {
+                    let changer = sim_lib.changer_as(node as u32);
+                    if original_inventory_failed.load(Ordering::Acquire) {
+                        // Keep INQUIRY and PR IN available on the original nexus.
+                        for opcode in [opcode::READ_ELEMENT_STATUS, opcode::PERSISTENT_RESERVE_OUT]
+                        {
+                            changer.inject(Fault {
+                                opcode,
+                                action: FaultAction::HostError(3),
+                                after: 0,
+                                remaining: 0,
+                            });
+                        }
+                    }
+                    Ok(Box::new(changer))
                 }
-            }
-            Ok(Box::new(changer))
-        }
-    });
+            },
+        );
+    }
     let drive_offline = Arc::new(AtomicBool::new(false));
-    let drive_nodes = if switch_port { &[1, 2][..] } else { &[1][..] };
+    let drive_nodes = if replay_follower {
+        &[1, 2, 3][..]
+    } else if switch_port {
+        &[1, 2][..]
+    } else {
+        &[1][..]
+    };
     for &node in drive_nodes {
         topology.attach_custom(node, "/dev/sg11", Some(drive.clone()), None, {
             let sim_lib = sim_lib.clone();
@@ -1218,7 +1263,15 @@ async fn exercise_manual_resume_with_cooldown(switch_port: bool) {
         // The replacement changer can serve before the drives' pre-switch
         // cooldown ends because this node never owned the original changer.
         sim_lib.set_changer_pr_nexus(2, 0x5000000000000001, 2);
-        topology.attach_changer(2, "/dev/sg12", &sim_lib, 2, Some(alternate));
+        if replay_follower {
+            for node in 1..=3 {
+                let initiator = 100 + node as u32;
+                sim_lib.set_changer_pr_nexus(initiator, 0x5000000000000000 + node, 2);
+                topology.attach_changer(node, "/dev/sg12", &sim_lib, initiator, Some(alternate));
+            }
+        } else {
+            topology.attach_changer(2, "/dev/sg12", &sim_lib, 2, Some(alternate));
+        }
     }
 
     // Install an external PR on the changer right after preflight & FDB admission,
@@ -1248,7 +1301,28 @@ async fn exercise_manual_resume_with_cooldown(switch_port: bool) {
         Duration::from_secs(if switch_port { 16 } else { 12 }),
     )
     .await;
-    let addr = cluster.follower_addr();
+    let mut addr = cluster.follower_addr();
+    let lagging = if replay_follower {
+        let leader = cluster
+            .nodes
+            .iter()
+            .find_map(|node| {
+                let leader = node.gateway_status.lock().unwrap().leader;
+                (leader != 0).then_some(leader)
+            })
+            .unwrap();
+        let lagging = cluster.nodes.iter().find(|node| node.id != leader).unwrap();
+        addr = cluster
+            .nodes
+            .iter()
+            .find(|node| node.id == leader)
+            .unwrap()
+            .addr;
+        cluster.offline.store(lagging.id, Ordering::Release);
+        Some(lagging)
+    } else {
+        None
+    };
 
     let req_body = json!({
         "name": "fence-recovery-lib",
@@ -1300,17 +1374,21 @@ async fn exercise_manual_resume_with_cooldown(switch_port: bool) {
     drive_offline.store(false, Ordering::Release);
     let drive_scope = format!("@drive/{lib_serial}/{drive}");
     let deadline = Instant::now() + Duration::from_secs(6);
-    while !drive_nodes.iter().all(|&node| {
-        cluster.nodes[(node - 1) as usize]
-            .attached_statuses
-            .lock()
-            .unwrap()
-            .get(&drive_scope)
-            .is_some_and(|status| {
-                let status = status.lock().unwrap();
-                status.executor.is_none() && status.local.contains("带库纳管正在等待续跑")
-            })
-    }) {
+    while !drive_nodes
+        .iter()
+        .filter(|&&node| lagging.is_none_or(|lagging| lagging.id != node))
+        .all(|&node| {
+            cluster.nodes[(node - 1) as usize]
+                .attached_statuses
+                .lock()
+                .unwrap()
+                .get(&drive_scope)
+                .is_some_and(|status| {
+                    let status = status.lock().unwrap();
+                    status.executor.is_none() && status.local.contains("带库纳管正在等待续跑")
+                })
+        })
+    {
         assert!(Instant::now() < deadline, "磁带机没有进入暂停后的冷却");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -1383,6 +1461,42 @@ async fn exercise_manual_resume_with_cooldown(switch_port: bool) {
         "library show after fence recovery failed: {show_body}"
     );
 
+    if let Some(lagging) = lagging {
+        assert!(
+            !lagging
+                .attached_statuses
+                .lock()
+                .unwrap()
+                .contains_key(&lib_serial)
+        );
+        let leader = cluster.nodes.iter().find(|node| node.addr == addr).unwrap();
+        let through = leader.gateway_status.lock().unwrap().applied_index;
+        cluster.offline.store(0, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let caught_up = lagging.gateway_status.lock().unwrap().applied_index >= through;
+            let attached = lagging
+                .attached_statuses
+                .lock()
+                .unwrap()
+                .contains_key(&lib_serial);
+            if caught_up && attached {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "从节点必须通过日志补挂 FC 备用端口，caught_up={caught_up} attached={attached}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(cluster.snapshots.load(Ordering::Acquire), 0);
+        assert!(
+            topology
+                .command_log()
+                .iter()
+                .any(|(node, path, _)| { *node == lagging.id && path == "/dev/sg12" })
+        );
+    }
     cluster.shutdown();
 }
 
