@@ -50,6 +50,19 @@ pub(crate) fn with_reclaim_pairs(
         else {
             continue;
         };
+        // Compare the best achievable placement of this physical library
+        // for each common node, before constraining the global plan.
+        let physical = drive_scope_parts(&source)
+            .map(|(lib, _)| lib)
+            .filter(|lib| drive_scope_parts(&destination).is_some_and(|(other, _)| other == *lib));
+        let local = physical.map(|serial| {
+            let prefix = format!("@drive/{serial}/");
+            libraries
+                .range(prefix.clone()..)
+                .take_while(|(k, _)| k.starts_with(&prefix))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<BTreeMap<_, _>>()
+        });
         let Some(node) = left
             .candidates
             .intersection(&right.candidates)
@@ -61,7 +74,28 @@ pub(crate) fn with_reclaim_pairs(
                     .values()
                     .filter(|library| library.owner == Some(*node))
                     .count();
-                (moves, load, *node)
+                let preserved = left.owner == Some(*node) && right.owner == Some(*node);
+                let (imbalance, migrations) = if let Some(mut trial) = local.clone() {
+                    for id in [&source, &destination] {
+                        trial.get_mut(id).unwrap().candidates = BTreeSet::from([*node]);
+                    }
+                    let mut counts = BTreeMap::<u64, usize>::new();
+                    let mut migrations = 0;
+                    for (id, target) in spread(&trial) {
+                        *counts.entry(target).or_default() += 1;
+                        let before = &libraries[&id];
+                        if before
+                            .owner
+                            .is_some_and(|n| before.candidates.contains(&n) && n != target)
+                        {
+                            migrations += 1;
+                        }
+                    }
+                    (counts.values().map(|v| v * v).sum::<usize>(), migrations)
+                } else {
+                    (0, moves)
+                };
+                (!preserved, imbalance, migrations, load, *node)
             })
         else {
             continue;
@@ -283,6 +317,23 @@ mod tests {
         );
         assert_eq!(plan["source"], 1);
         assert_eq!(plan["destination"], 3);
+    }
+
+    #[test]
+    fn reclaim_pair_avoids_unrelated_migration() {
+        let input = libraries(&[
+            ("A", &[2], Some(2)),
+            ("@drive/A/a", &[1, 2, 3], Some(1)),
+            ("@drive/A/b", &[1, 2, 3], Some(2)),
+            ("@drive/A/c", &[1, 2, 3], Some(1)),
+            ("@drive/A/d", &[1, 2, 3], Some(3)),
+        ]);
+        let mut plan = Plan::default();
+        let targets = plan.resolve(input, vec![("@drive/A/a".into(), "@drive/A/b".into())]);
+        assert_eq!(
+            ["a", "b", "c", "d"].map(|id| targets[&format!("@drive/A/{id}")]),
+            [2, 2, 1, 3]
+        );
     }
 
     #[test]
