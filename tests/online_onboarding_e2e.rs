@@ -6985,3 +6985,13 @@ async fn unsupported_full_status_blocks_before_registration() {
 async fn drive_missing_rtpi_blocks_before_registration() {
     reject_unsafe_admission(|_, lib| lib.set_drive_pr_nexus(0, 1, 123, 0)).await;
 }
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟设备"]
+async fn same_wwpn_conflicting_rtpi_blocks() {
+    reject_unsafe_admission(|topology, lib| {
+        lib.set_changer_pr_nexus(1, 111, 1);
+        lib.set_changer_pr_nexus(2, 222, 2);
+        topology.attach_changer(2, "/dev/sg1", lib, 2, Some("0x5000a00000000001"));
+    })
+    .await;
+}

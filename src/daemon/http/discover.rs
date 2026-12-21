@@ -1182,6 +1182,22 @@ pub fn aggregate_cluster_discovery(
         }
 
         let mut blocking_reasons = Vec::new();
+        let mut relative_ports = BTreeMap::new();
+        for path in observations.iter().flat_map(|(_, ch)| &ch.paths) {
+            if let (Some(port), Some((_, rtpi))) = (&path.fc_target_port, path.fc_nexus)
+                && rtpi != 0
+                && relative_ports
+                    .insert(port, rtpi)
+                    .is_some_and(|prior| prior != rtpi)
+            {
+                blocking_reasons.push(BlockingReason {
+                    code: "changer_rtpi_conflict".into(),
+                    message: format!("机械手 {changer_serial} 的同一 WWPN {port} 对应不同 RTPI"),
+                    device_serial: Some(changer_serial.clone()),
+                });
+                break;
+            }
+        }
         for serial in &drive_serials {
             let Some(copies) = drives_by_serial.get(serial) else {
                 continue;
