@@ -99,6 +99,38 @@ enum FenceMode {
     Quiesced(DeviceClaim),
 }
 
+fn verify_fc_registrations(
+    device: &dyn ScsiTransport,
+    claim: DeviceClaim,
+    path: Option<FcPrNexus>,
+    registrations: &[(u64, Option<FcPrNexus>, bool)],
+    registered: bool,
+    require_holder: bool,
+) -> Result<()> {
+    let proof = reservation::read_fc_registration_evidence(device)?;
+    let next = claim.reservation().0;
+    if proof.status.keys.len() != registrations.len() + usize::from(registered)
+        || !registrations.iter().all(|&(key, path, previous)| {
+            if previous {
+                proof.observes_registration(key, path)
+            } else {
+                proof.confirms(key, path)
+            }
+        })
+        || registered && !proof.confirms(next, path)
+        || require_holder
+            && proof.status.holder
+                != registrations
+                    .first()
+                    .map(|(key, _, _)| (*key, reservation::PR_TYPE_EXCLUSIVE_ACCESS))
+    {
+        return Err(TapeError::NotReady(
+            "发令前无法确认全部原注册的 FC 路径".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl FenceTransport<'_> {
     fn update(&self, update: InitialRegistrationUpdate) -> Result<()> {
         let dispatch = matches!(
@@ -150,29 +182,14 @@ impl FenceTransport<'_> {
         if self.registrations.is_empty() && !registered {
             return Ok(());
         }
-        let proof = reservation::read_fc_registration_evidence(self.io)?;
-        let next = self.claim.reservation().0;
-        if proof.status.keys.len() != self.registrations.len() + usize::from(registered)
-            || !self.registrations.iter().all(|&(key, path, previous)| {
-                if previous {
-                    proof.observes_registration(key, path)
-                } else {
-                    proof.confirms(key, path)
-                }
-            })
-            || registered && !proof.confirms(next, self.dispatch_nexus)
-            || !matches!(self.mode, FenceMode::Initial)
-                && proof.status.holder
-                    != self
-                        .registrations
-                        .first()
-                        .map(|(key, _, _)| (*key, reservation::PR_TYPE_EXCLUSIVE_ACCESS))
-        {
-            return Err(TapeError::NotReady(
-                "发令前无法确认全部原注册的 FC 路径".into(),
-            ));
-        }
-        Ok(())
+        verify_fc_registrations(
+            self.io,
+            self.claim,
+            self.dispatch_nexus,
+            &self.registrations,
+            registered,
+            !matches!(self.mode, FenceMode::Initial),
+        )
     }
 
     fn execute_initial_mutation(
@@ -935,6 +952,25 @@ pub(super) async fn fence_acquire(
     else {
         return Ok(None);
     };
+    let path = FcPrNexus::read(device);
+    if path.is_none() && (device.pr_target_port().is_some() || device.pr_initiator_port().is_some())
+    {
+        return Err(TapeError::NotReady("加载缺少完整 FC 发令路径".into()));
+    }
+    let mut registrations = Vec::new();
+    if let DeviceAcquireWork::Issued(_, original) = &work {
+        let saved = catalog
+            .predecessor_nexus(&control.serial, control.route, serial, *original)
+            .await
+            .map_err(self::catalog)?;
+        if saved.is_some() != path.is_some() || *original == claim && saved != path {
+            return Err(TapeError::NotReady("无法核验原加载发令路径".into()));
+        }
+        if let Some(nexus) = saved {
+            registrations.push((original.reservation().0, Some(nexus), true));
+            verify_fc_registrations(device, claim, path, &registrations, false, true)?;
+        }
+    }
     let key = claim.reservation();
     let own_key = |status: &reservation::PrStatus, holder: reservation::ReservationKey| {
         status.keys == [holder.0]
@@ -998,6 +1034,7 @@ pub(super) async fn fence_acquire(
                 operation,
                 claim,
                 prior,
+                path,
             )
             .await
             .map_err(self::catalog)?
@@ -1014,7 +1051,27 @@ pub(super) async fn fence_acquire(
         ))
         .map_err(self::catalog)
     };
-    let checked = super::executor::operation_guard::Guard::new(device, require);
+    let preflight = |cdb: &[u8]| {
+        if let Some(nexus) = path
+            && cdb.first() == Some(&crate::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT)
+        {
+            verify_fc_registrations(
+                device,
+                claim,
+                path,
+                &registrations,
+                cdb[1] & 0x1f != reservation::SA_OUT_REGISTER,
+                true,
+            )?;
+            require()?;
+            if !nexus.is_bound_to(device) {
+                return Err(TapeError::NotReady("加载期间 FC 路径已变化".into()));
+            }
+        }
+        Ok(())
+    };
+    let checked =
+        super::executor::operation_guard::Guard::new(device, require).with_preflight(&preflight);
     let attempt = match (fresh, prior) {
         (true, None) => reservation::reserve_for_reload(&checked, key),
         (true, Some(holder)) => {
@@ -1032,6 +1089,12 @@ pub(super) async fn fence_acquire(
     require()?;
     let verified = reservation::read_handoff_status(device).and_then(|status| {
         if own_key(&status, key) {
+            if let Some(nexus) = path
+                && !reservation::complete_fc_registration_evidence(device, status)?
+                    .confirms(key.0, Some(nexus))
+            {
+                return Err(TapeError::NotReady("加载注册与原发令路径不一致".into()));
+            }
             Ok(())
         } else {
             Err(TapeError::NotReady(
@@ -1055,6 +1118,9 @@ pub(super) async fn fence_acquire(
         return Err(reason);
     }
     require()?;
+    if path.is_some_and(|nexus| !nexus.is_bound_to(device)) {
+        return Err(TapeError::NotReady("加载回读后 FC 路径已变化".into()));
+    }
     Ok(Some(operation))
 }
 

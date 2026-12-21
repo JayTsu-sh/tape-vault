@@ -327,7 +327,7 @@ pub(super) fn onboard_changer_pr_receipt_key(ns: Uuid, serial: &str) -> Vec<u8> 
 
 // One predecessor per device. This is dispatch evidence, never a holder
 // receipt: only a positive FULL STATUS from the original port can settle it.
-fn predecessor_path_key(ns: Uuid, serial: &str, device: &str) -> Vec<u8> {
+pub(super) fn predecessor_path_key(ns: Uuid, serial: &str, device: &str) -> Vec<u8> {
     let mut key = onboard_changer_pr_receipt_key(ns, serial);
     key.extend_from_slice(b"/predecessor");
     append_component(&mut key, device.as_bytes());

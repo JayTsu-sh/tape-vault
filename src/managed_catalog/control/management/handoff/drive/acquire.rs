@@ -253,6 +253,7 @@ impl ManagedCatalog {
         operation: Uuid,
         claim: DeviceClaim,
         prior: Option<DeviceClaim>,
+        path: Option<crate::scsi::reservation::FcPrNexus>,
     ) -> Result<bool> {
         claim.validate()?;
         if prior
@@ -299,6 +300,14 @@ impl ManagedCatalog {
                         };
                         if !available {
                             return Ok(false);
+                        }
+                        // Keep the exact issuing path even if the PR OUT reply is lost.
+                        // The claim alone never proves ownership of a registration.
+                        let binding = drive_ownership::predecessor_path_key(ns, serial, device);
+                        if let Some(path) = path {
+                            tr.set(&binding, &serde_json::to_vec(&(claim, path)).unwrap());
+                        } else {
+                            tr.clear(&binding);
                         }
                         *state = proposed;
                         write(&tr, &key(ns, serial), &checkpoint)?;

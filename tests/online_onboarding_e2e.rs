@@ -6762,3 +6762,76 @@ async fn follower_shutdown_during_attachment_does_not_pause_cluster() {
     assert!(target.lock().unwrap().is_none());
     cluster.shutdown();
 }
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，使用模拟 FC 设备"]
+async fn fc_acquire_retains_path_for_next_takeover() {
+    use tape_rs::scsi::reservation;
+    let file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    boot_fdb();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&file)).unwrap());
+    let serial = format!("ACQ-{}", Uuid::new_v4().simple());
+    let lib = SimLibrary::with_serials(serial.clone(), vec![format!("D-{serial}")], 2, 1);
+    lib.enable_changer_pr();
+    let topology = SimTopology::new();
+    attach_sim_library(&topology, &lib, 10, &[Some("0x5000a00000000001")]);
+    let mut cluster = ClusterHarness::start_zero_library(catalog, topology).await;
+    let addr = cluster.follower_addr();
+    let (st, body) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/{serial}/onboarding"),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, 202, "{body}");
+    let online = wait_onboard_phase_online(addr, &serial, false).await;
+    let headers = [(
+        "x-tapers-catalog-namespace",
+        online["namespace"].as_str().unwrap(),
+    )];
+    let release = Uuid::new_v4();
+    for (operation, action, phase) in [
+        (release, json!({"action":"release"}), "released"),
+        (
+            Uuid::new_v4(),
+            json!({"action":"acquire","release":release}),
+            "online",
+        ),
+    ] {
+        let path = format!("/libraries/{serial}/admin/library/handoffs/{operation}");
+        let (st, body) = http_request(addr, "PUT", &path, &headers, Some(&action)).await;
+        assert!(matches!(st, 200 | 202), "{body}");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (st, body) = http_request(addr, "GET", &path, &headers, None).await;
+            assert_eq!(st, 200, "{body}");
+            if body["phase"] == phase {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{body}");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+    let changer = lib.changer_as(1);
+    let previous = reservation::read_status(&changer)
+        .unwrap()
+        .holder
+        .unwrap()
+        .0;
+    cluster.stop_node(u64::from(reservation::ReservationKey(previous).node()));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = reservation::read_status(&changer).unwrap();
+        if status
+            .holder
+            .is_some_and(|(key, _)| key != previous && status.keys == [key])
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{status:?}");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    cluster.shutdown();
+}
