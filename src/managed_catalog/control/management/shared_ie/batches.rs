@@ -2197,3 +2197,50 @@ impl ManagedCatalog {
             .await?
     }
 }
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn move_resolution_keeps_scope_without_motion_proof() {
+    use super::tests::new_physical_library;
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (serial, domain, ns, route, claim) = new_physical_library(&catalog).await;
+    let barcode = "T001L8";
+    let inventory = json!({
+        "library_serial":serial,"owner":claim.node,"round":claim.round,
+        "observed_at":chrono::Utc::now().to_rfc3339(),
+        "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
+        "num_of_slots":4,"num_of_ieslots":1,
+        "slot_layout":{"storage_start":1001,"ie_start":101},
+        "volumes":[{"barcode":barcode,"address":1001,"element_type":2,
+            "medium_type":1,"source_address":null,"home_slot":1}],
+        "drives":[{"serial":"SIMDRV0000","address":1,"barcode":null}]
+    });
+    catalog
+        .record_changer_inventory(&serial, route, claim, &inventory)
+        .await
+        .unwrap();
+    let request = PrepareMoveBatch {
+        management_domain: domain,
+        request_id: Uuid::new_v4(),
+        barcodes: vec![barcode.into()],
+        location: "ieslot".into(),
+        library: Some(serial.clone()),
+        pool: None,
+    };
+    let tr = catalog.db.create_trx().unwrap();
+    let rejected = resolve_move_source(&tr, ns, &serial, barcode, &request, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rejected.scope.unwrap().library_serial, serial);
+    assert_eq!(rejected.reason.as_deref(), Some("source_unverified"));
+    assert!(rejected.source.is_none());
+    assert!(
+        resolve_move_source(&tr, ns, &serial, barcode, &request, Some(Uuid::new_v4()))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
