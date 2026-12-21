@@ -4977,6 +4977,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "fdb")]
     fn offline_requested_path_with_stale_serial_cannot_hide_a_duplicate() {
         let library = SimLibrary::with_serials("CH-OFFLINE", vec!["DRV-OFFLINE".into()], 1, 1);
         let targets = |confirmed| {
