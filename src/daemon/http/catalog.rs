@@ -842,9 +842,6 @@ async fn content(
             json!({"error":"method_not_allowed"}),
         );
     }
-    if !ctx.contains_route(&serial) {
-        return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
-    }
     let (path, pool, range) = match content_scope(&request) {
         Ok(scope) => scope,
         Err(error) => return invalid(error),
@@ -857,9 +854,6 @@ async fn content(
         Err(e) => return invalid(&e.to_string()),
     };
     let drives = ctx.drives_for_library(&serial);
-    if drives.is_empty() {
-        return unavailable("带库驱动器当前不可达");
-    }
     drive_content::read(&ctx, &serial, path, pool, range, request, &drives).await
 }
 

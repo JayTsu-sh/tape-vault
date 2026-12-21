@@ -3570,6 +3570,18 @@ async fn partial_owner_scenario(committed: bool) {
             let status = reader.status(&upload);
             let list = reader.list_objects_v2(&serial, pool, &ListObjectsOptions::default());
             let attr = reader.node_attributes(&serial, pool, "/file").unwrap();
+            let output = root.join("download");
+            assert_eq!(
+                reader
+                    .download_new(&serial, pool, "/file", &output)
+                    .unwrap(),
+                15
+            );
+            assert_eq!(std::fs::read(&output).unwrap(), b"original upload");
+            assert!(matches!(
+                reader.download_new(&serial, pool, "/absent", &root.join("missing")),
+                Err(tape_rs::client::ClientError::NotFound)
+            ));
             assert_eq!(actual.as_ref(), Some(&result));
             assert_eq!(actual_rename.as_ref(), Some(&renamed));
             assert_eq!(

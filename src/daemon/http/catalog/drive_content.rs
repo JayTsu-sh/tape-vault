@@ -22,8 +22,13 @@ pub(super) async fn read(
 ) -> Response {
     const DESTINATION: &str = "x-tapers-native-drive-read";
     const FORWARDED: &str = "x-tapers-forwarded";
-    let Some(route) = ctx.route(serial) else {
-        return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
+    let local = ctx.route(serial);
+    let route = match local {
+        Some(route) => route,
+        None => match queries::file_route(ctx, serial, "library_not_found").await {
+            Ok(route) => route,
+            Err(response) => return response,
+        },
     };
     let pool_id = Uuid::parse_str(&pool).expect("validated pool");
     let Some(runtime) = &ctx.owner else {
@@ -67,6 +72,10 @@ pub(super) async fn read(
         }
         _ => return reply(StatusCode::NOT_FOUND, json!({"error":"not_found"})),
     };
+    // A catalog route can establish existence, never authorize device I/O.
+    if local.is_none() || drives.is_empty() {
+        return unavailable("本节点未挂载带库或驱动器当前不可达");
+    }
     let (version, size) = (head.version, head.size);
     let bounds = match range
         .as_deref()
