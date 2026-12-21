@@ -818,6 +818,25 @@ fn validate_preflight_scope(
         discover::merge_device_pr(changer_serial, "changer", &evidence)
     });
     let mut pr_blockers = Vec::new();
+    // Selecting an FC path cannot erase a partial PR response on another path.
+    if !switching
+        && candidate
+            .nodes
+            .iter()
+            .flat_map(|node| &node.changer_path_details)
+            .any(|path| {
+                path.pr.as_ref().is_some_and(|pr| {
+                    pr.error.is_some()
+                        && (!path.pr_unavailable || pr.generation.is_some() || pr.pr_occupied)
+                })
+            })
+    {
+        pr_blockers.push(BlockingReason {
+            code: "pr_probe_error".into(),
+            message: "机械手端口 PR 回读不完整".into(),
+            device_serial: Some(changer_serial.to_owned()),
+        });
+    }
     for aggregate in &candidate.pr_status {
         // Initial admission rejects occupancy on any port. During a frozen
         // switch the chosen port must be readable, and FDB verifies its
@@ -2625,7 +2644,7 @@ fn read_switch_pr(
     initial: Option<&crate::daemon::discovery::PrObservation>,
 ) -> crate::error::Result<FcEvidence> {
     use crate::scsi::reservation;
-    let (result, before_keys) = reservation::read_discovery_status(device);
+    let (result, before_keys, _) = reservation::read_discovery_status(device);
     let status = result.map_err(|error| {
         if !before_keys && fc_read_unavailable(&error) {
             TapeError::NotReady(format!("已读到 PR 注册表，持有者未核实：{error}"))
@@ -4929,6 +4948,55 @@ mod tests {
         assert_eq!(failure.error, "drive_already_managed");
     }
 
+    #[test]
+    fn preflight_rejects_partial_registration_on_other_port() {
+        use crate::daemon::discovery::{DiscoveryFilter, NodeDeviceDiscovery, SimTopology};
+        use crate::scsi::{
+            cdb::opcode,
+            onboarding_test_fixture::{Fault, FaultAction, SimLibrary},
+            reservation,
+        };
+        let serial = "CH-01";
+        let a = "0x5000a00000000001";
+        let b = "0x5000a00000000002";
+        let good = SimLibrary::with_serials(serial, vec!["DR-01".into()], 2, 1);
+        let busy = SimLibrary::with_serials(serial, vec!["DR-01".into()], 2, 1);
+        good.enable_changer_pr();
+        busy.enable_changer_pr();
+        reservation::fence(&busy.changer_as(2), reservation::ReservationKey::new(2, 42)).unwrap();
+        let topology = SimTopology::new();
+        topology.attach_changer(1, "/dev/sg10", &good, 1, Some(a));
+        topology.attach_drive(1, "/dev/sg11", &good, 0, 1, None);
+        topology.attach_custom(1, "/dev/sg12", Some(serial.into()), Some(b), move || {
+            let changer = busy.changer_as(2);
+            changer.inject(Fault {
+                opcode: opcode::PERSISTENT_RESERVE_IN,
+                action: FaultAction::HostError(3),
+                after: 1,
+                remaining: 1,
+            });
+            Ok(Box::new(changer))
+        });
+        let report = topology
+            .discovery_for(1)
+            .discover(&DiscoveryFilter::default())
+            .unwrap();
+        let scan = discover::aggregate_cluster_discovery(
+            vec![(1, None, report)],
+            vec![],
+            &BTreeSet::new(),
+        );
+        let pr = &scan.candidates[0].pr_status[0];
+        assert!(pr.pr_occupied && !pr.keys.is_empty() && pr.error.is_some());
+        for port in [Some(a), None] {
+            assert!(
+                validate_preflight(&scan, serial, port)
+                    .unwrap_err()
+                    .status
+                    .is_client_error()
+            );
+        }
+    }
     #[test]
     fn explicit_wwpn_uses_complete_peer_readback_on_the_same_port() {
         use crate::daemon::discovery::{DiscoveryFilter, NodeDeviceDiscovery, SimTopology};

@@ -128,14 +128,22 @@ pub fn read_status(dev: &dyn ScsiTransport) -> Result<PrStatus> {
 }
 
 /// 发现阶段区分首次读失败与已取得部分 PR 证据后的失败。
-pub(crate) fn read_discovery_status(dev: &dyn ScsiTransport) -> (Result<PrStatus>, bool) {
-    let mut failed_before_keys = false;
-    let result = read_status_with(|action| {
-        let result = pr_in(dev, action);
-        failed_before_keys |= action == SA_IN_READ_KEYS && result.is_err();
-        result
-    });
-    (result, failed_before_keys)
+pub(crate) fn read_discovery_status(
+    dev: &dyn ScsiTransport,
+) -> (Result<PrStatus>, bool, Option<PrStatus>) {
+    let raw = match pr_in(dev, SA_IN_READ_KEYS) {
+        Ok(raw) => raw,
+        Err(e) => return (Err(e), true, None),
+    };
+    let keys = match parse_keys(&raw) {
+        Ok(keys) => keys,
+        Err(e) => return (Err(e), false, None),
+    };
+    let result = pr_in(dev, SA_IN_READ_RESERVATION).and_then(|raw| parse_reservation(&keys, &raw));
+    match result {
+        Ok(holder) => (Ok(PrStatus { holder, ..keys }), false, None),
+        Err(e) => (Err(e), false, Some(keys)),
+    }
 }
 
 fn pr_payload(raw: &[u8]) -> Result<(u32, &[u8])> {
@@ -153,21 +161,34 @@ fn pr_payload(raw: &[u8]) -> Result<(u32, &[u8])> {
 }
 
 fn read_status_with(mut pr_in: impl FnMut(u8) -> Result<Vec<u8>>) -> Result<PrStatus> {
-    let k = pr_in(SA_IN_READ_KEYS)?;
-    let (generation, registrations) = pr_payload(&k)?;
+    let keys = parse_keys(&pr_in(SA_IN_READ_KEYS)?)?;
+    let holder = parse_reservation(&keys, &pr_in(SA_IN_READ_RESERVATION)?)?;
+    Ok(PrStatus { holder, ..keys })
+}
+
+fn parse_keys(raw: &[u8]) -> Result<PrStatus> {
+    let (generation, registrations) = pr_payload(raw)?;
     let (entries, tail) = registrations.as_chunks::<8>();
     if !tail.is_empty() {
         return Err(TapeError::NotReady("PR 注册键长度不正确".into()));
-    }
-    let r = pr_in(SA_IN_READ_RESERVATION)?;
-    let (observed, reservation) = pr_payload(&r)?;
-    if observed != generation {
-        return Err(TapeError::NotReady("PR 注册表在读取期间变化".into()));
     }
     let keys: Vec<_> = entries.iter().copied().map(u64::from_be_bytes).collect();
     if keys.contains(&0) {
         return Err(TapeError::NotReady("PR 注册表包含无效零键".into()));
     }
+    Ok(PrStatus {
+        generation,
+        keys,
+        holder: None,
+    })
+}
+
+fn parse_reservation(status: &PrStatus, raw: &[u8]) -> Result<Option<(u64, u8)>> {
+    let (observed, reservation) = pr_payload(raw)?;
+    if observed != status.generation {
+        return Err(TapeError::NotReady("PR 注册表在读取期间变化".into()));
+    }
+    let keys = &status.keys;
     let holder = match reservation.len() {
         0 => None,
         16 => {
@@ -187,11 +208,7 @@ fn read_status_with(mut pr_in: impl FnMut(u8) -> Result<Vec<u8>>) -> Result<PrSt
         }
         _ => return Err(TapeError::NotReady("PR 预留描述符长度不正确".into())),
     };
-    Ok(PrStatus {
-        generation,
-        keys,
-        holder,
-    })
+    Ok(holder)
 }
 
 /// 隔离一个设备的结论。

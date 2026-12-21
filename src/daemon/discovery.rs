@@ -2210,7 +2210,12 @@ fn probe_unavailable(error: &TapeError) -> bool {
 }
 
 fn probe_pr(dev: &dyn ScsiTransport) -> (PrObservation, bool) {
-    let (status, failed_before_keys) = reservation::read_discovery_status(dev);
+    let (status, failed_before_keys, partial) = reservation::read_discovery_status(dev);
+    if let (Err(error), Some(keys)) = (&status, partial) {
+        let mut observation = PrObservation::from_status(&keys);
+        observation.error = Some(error.to_string());
+        return (observation, false);
+    }
     match status {
         Ok(status) => (PrObservation::from_status(&status), false),
         Err(ref e) if is_pr_unsupported(e) => (PrObservation::unsupported(), false),
