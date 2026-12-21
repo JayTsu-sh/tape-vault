@@ -286,9 +286,7 @@ impl ManagedCatalog {
                         require_direct_id(&tr, serial, id).await?;
                         require_free(&tr, serial, wait.source).await?;
                         let Admission::Claim(fresh) = candidate(
-                            &tr,
-                            ns,
-                            serial,
+                            &library_observations::MoveInventory::new(&tr, ns, serial),
                             wait.domain,
                             wait.principal,
                             &wait.barcode,
@@ -386,9 +384,7 @@ impl ManagedCatalog {
                                 continue;
                             }
                             let task = match candidate(
-                                &tr,
-                                ns,
-                                serial,
+                                &library_observations::MoveInventory::new(&tr, ns, serial),
                                 wait.domain,
                                 wait.principal,
                                 &wait.barcode,

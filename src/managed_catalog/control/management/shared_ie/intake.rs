@@ -275,30 +275,35 @@ pub(super) async fn plan(
     barcode: &str,
     request: SourceRequest<'_>,
 ) -> Result<IntakeTask> {
-    match candidate(tr, ns, serial, domain, principal, barcode, request).await? {
+    match candidate(
+        &library_observations::MoveInventory::new(tr, ns, serial),
+        domain,
+        principal,
+        barcode,
+        request,
+    )
+    .await?
+    {
         Admission::Task(task) => Ok(*task),
         Admission::Claim(_) => Err(CatalogError::PoolBusy),
     }
 }
 
 async fn candidate(
-    tr: &Transaction,
-    ns: Uuid,
-    serial: &str,
+    view: &library_observations::MoveInventory<'_>,
     domain: Uuid,
     principal: Uuid,
     barcode: &str,
     source_request: SourceRequest<'_>,
 ) -> Result<Admission> {
+    let (tr, ns, serial) = view.scope();
     let (request, select_on_dispatch) = match source_request {
         SourceRequest::Direct(request) => (request, false),
         SourceRequest::Batch(request) => (request, true),
     };
     handoff::drive::require_admitting(tr, ns, serial).await?;
     logical_libraries::require_business_scope_at(tr, ns, serial, request.logical_library).await?;
-    let inventory = library_observations::current_ie_inventory_at(tr, ns, serial)
-        .await?
-        .ok_or(CatalogError::Incomplete)?;
+    let inventory = view.ie_inventory().await?.ok_or(CatalogError::Incomplete)?;
     let source = inventory
         .slots
         .iter()
@@ -678,9 +683,7 @@ impl ManagedCatalog {
             return Err(CatalogError::Invalid("旧入库请求未受理，须重新核对并准备"));
         }
         candidate(
-            &tr,
-            ns,
-            serial,
+            &library_observations::MoveInventory::new(&tr, ns, serial),
             domain,
             principal,
             barcode,
@@ -730,9 +733,7 @@ impl ManagedCatalog {
                         require_direct_id(&tr, serial, task.request.request_id).await?;
                         waiting::require_free(&tr, serial, task.plan.source.address).await?;
                         let current = match candidate(
-                            &tr,
-                            ns,
-                            serial,
+                            &library_observations::MoveInventory::new(&tr, ns, serial),
                             task.domain,
                             task.principal,
                             &task.plan.barcode,

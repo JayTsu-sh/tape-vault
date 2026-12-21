@@ -1130,8 +1130,22 @@ pub(super) async fn current_ie_inventory_at(
     let Some((claim, inventory)) = current_changer_inventory_at(tr, ns, serial).await? else {
         return Ok(None);
     };
-    let observation = inventory.observation;
-    let layout = observation.slot_layout.ok_or(CatalogError::Incomplete)?;
+    Ok(Some(
+        ie_inventory_from(tr, ns, serial, claim, &inventory.observation).await?,
+    ))
+}
+
+async fn ie_inventory_from(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    claim: DeviceClaim,
+    observation: &Observation,
+) -> Result<IeInventory> {
+    let layout = observation
+        .slot_layout
+        .as_ref()
+        .ok_or(CatalogError::Incomplete)?;
     let mut slots = BTreeMap::new();
     for offset in 0..observation.num_of_ieslots {
         let address = layout
@@ -1146,7 +1160,7 @@ pub(super) async fn current_ie_inventory_at(
         slots.insert(address, barcode);
     }
     let sample = element_sample_at(tr, ns, serial, &observation.observed_at).await?;
-    Ok(Some(IeInventory {
+    Ok(IeInventory {
         map: sample.as_ref().map(|v| v.map.clone()),
         deposit_slots: sample
             .as_ref()
@@ -1165,17 +1179,17 @@ pub(super) async fn current_ie_inventory_at(
             .collect(),
         claim,
         slots,
-        observed_at: observation.observed_at,
+        observed_at: observation.observed_at.clone(),
         occupied_storage: observation
             .volumes
             .iter()
             .filter(|volume| volume.element_type == 2)
             .map(|volume| volume.address)
             .collect(),
-    }))
+    })
 }
 
-/// One physical library in one read-only MOVE resolution transaction.
+/// One physical library during read-only MOVE or intake resolution.
 /// Drop before any inventory or ownership mutation. Freshness is checked
 /// for each use, including when a previously future-dated sample becomes valid.
 pub(super) struct MoveInventory<'a> {
@@ -1209,6 +1223,15 @@ impl<'a> MoveInventory<'a> {
         };
         Ok(fresh_inventory(&record.observation.observed_at)?
             .then_some((*claim, &record.observation)))
+    }
+
+    pub(super) async fn ie_inventory(&self) -> Result<Option<IeInventory>> {
+        let Some((claim, observation)) = self.current().await? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            ie_inventory_from(self.tr, self.ns, self.serial, claim, observation).await?,
+        ))
     }
 
     pub(super) async fn barcode_location(

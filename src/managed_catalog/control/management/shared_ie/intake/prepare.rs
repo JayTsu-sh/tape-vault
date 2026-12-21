@@ -159,9 +159,8 @@ impl PrepareIntake {
         {
             return Err(CatalogError::IdempotencyMismatch);
         }
-        let inventory = library_observations::current_ie_inventory_at(tr, ns, serial)
-            .await?
-            .ok_or(CatalogError::Incomplete)?;
+        let view = library_observations::MoveInventory::new(tr, ns, serial);
+        let inventory = view.ie_inventory().await?.ok_or(CatalogError::Incomplete)?;
         let source = inventory
             .slots
             .iter()
@@ -184,9 +183,7 @@ impl PrepareIntake {
             deposit_generation: Some(generation),
         };
         candidate(
-            tr,
-            ns,
-            serial,
+            &view,
             domain,
             principal,
             &input.barcode,
@@ -197,4 +194,93 @@ impl PrepareIntake {
         write(tr, &key, &receipt)?;
         Ok(receipt)
     }
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn prepare_intake_reuses_inventory_during_admission() {
+    use super::super::tests::new_physical_library;
+    use library_observations::INVENTORY_POINT_READS;
+
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (serial, domain, _, route, claim) = new_physical_library(&catalog).await;
+    let principal = Uuid::new_v4();
+    let barcode = "IE001L8";
+    let identity = Uuid::new_v4();
+    let deposit = door::Deposit {
+        generation: Uuid::new_v4(),
+        layout: Uuid::new_v4(),
+        barcode: barcode.into(),
+        placement: [7; 24],
+        quarantined: false,
+        media_identity: Some(identity),
+    };
+    let tr = catalog.db.create_trx().unwrap();
+    write(&tr, &door::deposit_key(&serial, 101), &deposit).unwrap();
+    tr.commit().await.unwrap();
+    let mut inventory = json!({
+        "library_serial":serial,"owner":claim.node,"round":claim.round,
+        "observed_at":chrono::Utc::now().to_rfc3339(),
+        "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
+        "num_of_slots":4,"num_of_ieslots":1,
+        "slot_layout":{"storage_start":1001,"ie_start":101},
+        "move_map":{"transport_start":0,"transport_count":1,"storage_start":1001,"storage_count":4,
+            "ie_start":101,"ie_count":1,"dt_start":1,"dt_count":1},
+        "volumes":[{"barcode":barcode,"address":101,"element_type":3,"medium_type":1,
+            "source_address":null,"home_slot":null,"media_identity":identity}],
+        "drives":[{"serial":"SIMDRV0000","address":1,"barcode":null}]
+    });
+    catalog
+        .record_changer_inventory_sample(
+            &serial,
+            route,
+            claim,
+            &inventory,
+            Some(&BTreeMap::from([(101, deposit.placement)])),
+        )
+        .await
+        .unwrap();
+    let routes = BTreeMap::from([(serial.clone(), route)]);
+    let input = PrepareIntake {
+        management_domain: domain,
+        request_id: Uuid::new_v4(),
+        library: serial.clone(),
+        barcode: barcode.into(),
+    };
+    let scope = catalog.intake_scope(&routes, &input).await.unwrap();
+    INVENTORY_POINT_READS.set(0);
+    // Admission must still reject a deposit without a configured shared I/E layout.
+    assert!(
+        catalog
+            .prepare_intake(&routes, principal, &input, &scope)
+            .await
+            .is_err()
+    );
+    assert_eq!(INVENTORY_POINT_READS.get(), 1);
+    assert!(
+        read::<Value>(
+            &catalog.db.create_trx().unwrap(),
+            &key(domain, principal, input.request_id)
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    inventory["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+    inventory["volumes"] = json!([]);
+    catalog
+        .record_changer_inventory(&serial, route, claim, &inventory)
+        .await
+        .unwrap();
+    INVENTORY_POINT_READS.set(0);
+    assert!(
+        catalog
+            .prepare_intake(&routes, principal, &input, &scope)
+            .await
+            .is_err()
+    );
+    assert_eq!(INVENTORY_POINT_READS.get(), 1);
 }
