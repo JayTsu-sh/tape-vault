@@ -331,7 +331,18 @@ pub(crate) fn with_reclaim_pairs(
         let physical = drive_scope_parts(&source)
             .map(|(lib, _)| lib)
             .filter(|lib| drive_scope_parts(&destination).is_some_and(|(other, _)| other == *lib));
+        // For small plans evaluate the final joint assignment. A flexible
+        // sibling can move off the chosen node at no migration cost. Keep
+        // large trials bounded by one library and project the other groups.
+        let joint = physical.is_some() && libraries.len() <= 64;
         let local = physical.map(|serial| {
+            if joint {
+                return libraries
+                    .iter()
+                    .filter(|(id, _)| drive_scope_parts(id).is_some())
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+            }
             let prefix = format!("@drive/{serial}/");
             libraries
                 .range(prefix.clone()..)
@@ -346,7 +357,7 @@ pub(crate) fn with_reclaim_pairs(
             .min_by_key(|node| {
                 let moves = usize::from(left.owner != Some(*node))
                     + usize::from(right.owner != Some(*node));
-                let load = projection
+                let mut load = projection
                     .iter()
                     .filter(|(scope, target)| {
                         *scope != &source
@@ -362,8 +373,12 @@ pub(crate) fn with_reclaim_pairs(
                     }
                     let mut counts = BTreeMap::<u64, usize>::new();
                     let mut migrations = 0;
+                    let mut total = BTreeMap::<u64, usize>::new();
                     for (id, target) in spread(&trial) {
-                        *counts.entry(target).or_default() += 1;
+                        *total.entry(target).or_default() += 1;
+                        if drive_scope_parts(&id).map(|p| p.0) == physical {
+                            *counts.entry(target).or_default() += 1;
+                        }
                         let before = &libraries[&id];
                         if before
                             .owner
@@ -371,6 +386,9 @@ pub(crate) fn with_reclaim_pairs(
                         {
                             migrations += 1;
                         }
+                    }
+                    if joint {
+                        load = total.values().map(|v| v * v).sum();
                     }
                     (counts.values().map(|v| v * v).sum::<usize>(), migrations)
                 } else {
@@ -673,6 +691,21 @@ mod tests {
             let next = plan.resolve(rows.clone(), vec![]);
             assert_eq!((next[a], next[b]), expected);
         }
+    }
+    #[test]
+    fn pair_tie_accounts_for_a_flexible_sibling() {
+        let a = "@drive/A/0";
+        let b = "@drive/A/1";
+        let rows = libraries(&[
+            (a, &[1, 2], Some(1)),
+            (b, &[1, 2], Some(2)),
+            ("@drive/C/0", &[1], None),
+            ("@drive/B/0", &[2, 3], None),
+        ]);
+        let pairs = vec![(a.to_owned(), b.to_owned())];
+        let mut plan = Plan::default();
+        let targets = plan.resolve(rows, pairs);
+        assert_eq!((targets[a], targets[b], targets["@drive/B/0"]), (2, 2, 3));
     }
     #[test]
     fn paired_placement_counts_constrained_spread() {
