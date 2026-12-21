@@ -73,6 +73,19 @@ pub(super) async fn read_library_route(
     Ok(ctx.route(serial))
 }
 
+/// File metadata reads need the active namespace, not a local writer.
+/// Keep the existing missing-library response of each wire endpoint.
+pub(super) async fn file_route(
+    ctx: &Context,
+    serial: &str,
+    missing: &'static str,
+) -> Result<ActiveLibraryRoute, Response> {
+    read_library_route(ctx, serial)
+        .await
+        .map_err(catalog_error)?
+        .ok_or_else(|| reply(StatusCode::NOT_FOUND, json!({"error":missing})))
+}
+
 pub(super) async fn library_view(
     ctx: &Context,
     serial: &str,

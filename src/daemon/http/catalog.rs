@@ -275,10 +275,9 @@ async fn stat(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let expected = match queries::read_library_route(&ctx, &serial).await {
-        Ok(Some(route)) => route,
-        Ok(None) => return reply(StatusCode::NOT_FOUND, json!({"error": "带库未配置"})),
-        Err(error) => return catalog_error(error),
+    let expected = match queries::file_route(&ctx, &serial, "带库未配置").await {
+        Ok(route) => route,
+        Err(error) => return error,
     };
     let (path, pool, _) = match content_scope(&request) {
         Ok(scope) => scope,
@@ -339,10 +338,9 @@ async fn children(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let expected = match queries::read_library_route(&ctx, &serial).await {
-        Ok(Some(route)) => route,
-        Ok(None) => return reply(StatusCode::NOT_FOUND, json!({"error": "带库未配置"})),
-        Err(error) => return catalog_error(error),
+    let expected = match queries::file_route(&ctx, &serial, "带库未配置").await {
+        Ok(route) => route,
+        Err(error) => return error,
     };
     let (path, pool, _) = match content_scope(&request) {
         Ok(scope) => scope,

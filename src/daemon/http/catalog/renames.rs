@@ -306,8 +306,8 @@ pub(super) async fn status(
     Path((serial, epoch, operation)): Path<(String, u64, String)>,
     request: Request,
 ) -> Response {
-    let route = match route(&ctx, &serial) {
-        Ok(value) => value,
+    let route = match queries::file_route(&ctx, &serial, "带库未配置").await {
+        Ok(route) => route,
         Err(error) => return error,
     };
     if let Err(error) = scope(&request, route) {

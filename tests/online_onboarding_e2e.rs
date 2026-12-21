@@ -2994,6 +2994,16 @@ async fn partial_owner_uses_shared_catalog_for_notify_scope_and_tape_listing() {
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn partial_owner_reads_remote_library_inventory_from_fdb() {
+    partial_owner_scenario(false).await;
+}
+
+#[tokio::test]
+#[ignore = "隔离 FDB 和模拟介质"]
+async fn partial_owner_committed_sdk_receipts() {
+    partial_owner_scenario(true).await;
+}
+
+async fn partial_owner_scenario(committed: bool) {
     use tape_rs::scsi::onboarding_test_fixture::SimCartridge;
 
     boot_fdb();
@@ -3263,9 +3273,32 @@ async fn partial_owner_reads_remote_library_inventory_from_fdb() {
         let actual = http_request(partial.addr, "GET", &path, &scoped, None).await;
         assert_eq!(actual, expected, "{resource}");
     }
+    if !committed {
+        let serial = serial_b.clone();
+        let endpoints = [partial.addr.to_string(), peer.addr.to_string()];
+        tokio::task::spawn_blocking(move || {
+            use tape_rs::client::fdb::FdbClient;
+            let mounted = FdbClient::new([endpoints[1].clone()])
+                .unwrap()
+                .with_logical_library(ll_id)
+                .unwrap();
+            let reader = FdbClient::new(endpoints)
+                .unwrap()
+                .with_logical_library(ll_id)
+                .unwrap();
+            let attributes = mounted
+                .node_attributes(&serial, pool_id, "/")
+                .unwrap()
+                .unwrap();
+            let actual = reader.node_attributes(&serial, pool_id, "/").unwrap();
+            assert_eq!(actual, Some(attributes));
+        })
+        .await
+        .unwrap();
+    }
     let selected_barcode = "RO0002L8";
     library_b
-        .insert_cartridge(SimCartridge::blank(selected_barcode, 1024), 1)
+        .insert_cartridge(SimCartridge::blank(selected_barcode, 1 << 30), 1)
         .unwrap();
     let operation = Uuid::new_v4();
     let epoch = context["window"]["accepting"].as_u64().unwrap();
@@ -3328,6 +3361,9 @@ async fn partial_owner_reads_remote_library_inventory_from_fdb() {
     let selection = Uuid::new_v4();
     pool["id"] = json!(selection);
     pool["name"] = json!("selected");
+    if committed {
+        pool["confirm_format"] = json!(true);
+    }
     pool["tapes"] = json!([selected_barcode]);
     let (status, body) = http_request(
         peer.addr,
@@ -3388,6 +3424,107 @@ async fn partial_owner_reads_remote_library_inventory_from_fdb() {
     .await;
     assert_eq!(status, 404, "{body}");
     assert_eq!(body["error"], "pool_creation_not_found");
+    if committed {
+        tokio::time::timeout(Duration::from_secs(40), async {
+            loop {
+                let (status, row) = http_request(
+                    peer.addr,
+                    "GET",
+                    &format!("{prefix}/{receipt}"),
+                    &scoped,
+                    None,
+                )
+                .await;
+                assert_eq!(status, 200, "{row}");
+                match row["status"].as_str() {
+                    Some("succeeded") => break,
+                    Some("queued" | "running") => {
+                        tokio::time::sleep(Duration::from_millis(100)).await
+                    }
+                    _ => panic!("模拟池创建失败 {row}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let serial = serial_b.clone();
+        let endpoints = [partial.addr.to_string(), peer.addr.to_string()];
+        tokio::task::spawn_blocking(move || {
+            use tape_rs::client::{
+                FileVersion,
+                fdb::{FdbClient, NodeCondition, RenameCondition, RenameSpec},
+            };
+            let mounted = FdbClient::new([endpoints[1].clone()])
+                .unwrap()
+                .with_logical_library(ll_id)
+                .unwrap()
+                .with_timeouts(Duration::from_secs(35), Duration::from_secs(20));
+            let reader = FdbClient::new(endpoints)
+                .unwrap()
+                .with_logical_library(ll_id)
+                .unwrap();
+            let pool = selection;
+            let root = std::env::temp_dir().join(format!("partial-sdk-{}", Uuid::new_v4()));
+            std::fs::create_dir(&root).unwrap();
+            let version = |path| {
+                let stat = mounted.stat(&serial, pool, path).unwrap().unwrap();
+                FileVersion::Fdb {
+                    namespace: Uuid::parse_str(stat["namespace"].as_str().unwrap()).unwrap(),
+                    inode: Uuid::parse_str(stat["id"].as_str().unwrap()).unwrap(),
+                    version: stat["version"].as_u64().unwrap(),
+                }
+            };
+            let request = root.join("mkdir");
+            let node = mounted
+                .prepare_node_mutation(
+                    &serial,
+                    pool,
+                    "/dir",
+                    NodeCondition {
+                        parent: version("/"),
+                        node: None,
+                    },
+                    json!({"kind":"create-directory"}),
+                    &request,
+                )
+                .unwrap();
+            assert!(reader.node_mutation_status(&node).unwrap().is_none());
+            let result = mounted.run_node_mutation_saved(&request).unwrap();
+            let actual = reader.node_mutation_status(&node).unwrap();
+            let rename = root.join("rename");
+            let spec = RenameSpec {
+                pool,
+                from: "/dir".into(),
+                to: "/new".into(),
+                condition: RenameCondition {
+                    source: version("/dir"),
+                    source_parent: version("/"),
+                    destination_parent: version("/"),
+                    target: None,
+                },
+                no_replace: true,
+            };
+            let prepared = mounted.prepare_rename(&serial, &spec, &rename).unwrap();
+            assert!(reader.rename_status(&prepared).unwrap().is_none());
+            let renamed = mounted.run_rename_saved(&rename).unwrap();
+            let actual_rename = reader.rename_status(&prepared).unwrap();
+            assert_eq!(actual.as_ref(), Some(&result));
+            assert_eq!(actual_rename.as_ref(), Some(&renamed));
+            assert_eq!(
+                reader
+                    .node_attributes(&serial, pool, "/new")
+                    .unwrap()
+                    .unwrap(),
+                mounted
+                    .node_attributes(&serial, pool, "/new")
+                    .unwrap()
+                    .unwrap()
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        })
+        .await
+        .unwrap();
+    }
     let release = Uuid::new_v4();
     let path = format!("{prefix}/library/handoffs/{release}");
     let action = json!({"action":"release"});
