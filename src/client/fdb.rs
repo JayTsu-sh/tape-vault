@@ -879,27 +879,38 @@ mod upload_tests {
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 };
-                let mut buf = [0; 4096];
-                let n = stream.read(&mut buf).unwrap();
-                requests.push(
-                    String::from_utf8_lossy(&buf[..n])
-                        .lines()
-                        .next()
-                        .unwrap()
-                        .to_owned(),
-                );
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = std::io::BufReader::new(&mut stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(std::io::BufRead::read_line(&mut reader, &mut headers).unwrap() > 0);
+                }
+                requests.push(headers);
                 if requests.len() == 2 {
                     write!(stream, "HTTP/1.1 404 Missing\r\nContent-Length: 0\r\n\r\n").unwrap();
                 }
             }
             requests
         });
+        let logical = Uuid::new_v4();
         let client = FdbClient::new([addr])
+            .unwrap()
+            .with_logical_library(logical)
             .unwrap()
             .with_timeouts(Duration::from_secs(1), Duration::from_secs(2));
         let result = client.create_pool("LIB", Uuid::new_v4(), id, "pool", 100, 12345);
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains(&format!("x-tapers-logical-library: {logical}\r\n")),
+                "{request}"
+            );
+        }
         assert!(requests[0].starts_with("POST "));
         assert!(
             requests[1].starts_with("GET ") && requests[1].contains(&id.to_string()),
