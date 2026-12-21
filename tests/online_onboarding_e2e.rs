@@ -6119,8 +6119,14 @@ async fn fc_onboard_switch_delayed_fence_result() {
 }
 #[derive(Clone, Copy, PartialEq)]
 enum FcFailure {
+    Inventory,
     Pr,
     Delayed,
+}
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟机械手"]
+async fn fc_onboard_switch_inventory_io_failure() {
+    short_cooldown(FcFailure::Inventory).await;
 }
 async fn short_cooldown(fault: FcFailure) {
     use tape_rs::scsi::{
@@ -6151,7 +6157,11 @@ async fn short_cooldown(fault: FcFailure) {
                 let changer = lib.changer_as(node as u32);
                 if failed.load(Ordering::Acquire) {
                     changer.inject(Fault {
-                        opcode: opcode::PERSISTENT_RESERVE_IN,
+                        opcode: if fault == FcFailure::Inventory {
+                            opcode::READ_ELEMENT_STATUS
+                        } else {
+                            opcode::PERSISTENT_RESERVE_IN
+                        },
                         action: FaultAction::HostError(3),
                         after: 0,
                         remaining: 0,

@@ -173,6 +173,7 @@ struct Active {
     onboarding_confirmed: bool,
     onboard_check: Option<(OnboardCheck, Instant)>,
     onboard_inventory_ready: bool,
+    retry_fc_inventory: bool,
     onboard_missed_checks: u8,
     rescan_due: Instant,
     pending_rescan: Option<(ManagementRequest, ChangerRescanSample)>,
@@ -219,6 +220,7 @@ impl Active {
             onboarding_confirmed: false,
             onboard_check: None,
             onboard_inventory_ready: false,
+            retry_fc_inventory: false,
             onboard_missed_checks: 0,
             rescan_due: Instant::now(),
             pending_rescan: None,
@@ -383,6 +385,7 @@ impl Worker {
             && self
                 .record_serving_onboard_failure(permit, active.claim, reason)
                 .await
+                .is_some()
         {
             active.onboard_missed_checks = 0;
         }
@@ -393,10 +396,10 @@ impl Worker {
         permit: &Permission,
         claim: DeviceClaim,
         reason: &str,
-    ) -> bool {
+    ) -> Option<bool> {
         let Ok(deadline) = self.operation_deadline(permit, claim.round, Duration::from_millis(250))
         else {
-            return false;
+            return None;
         };
         let result = tokio::time::timeout_at(
             deadline,
@@ -411,7 +414,13 @@ impl Worker {
         if let Ok(Err(error)) = &result {
             log::warn!("带库 {} 写入纳管阻塞状态失败：{error}", self.control.serial);
         }
-        matches!(result, Ok(Ok(_)))
+        let record = result.ok()?.ok()?;
+        Some(record.is_some_and(|r| {
+            r.namespace == self.control.route.route.namespace
+                && r.phase == LibraryOnboardPhase::Blocked
+                && r.auto_resume
+                && r.changer_target_port.is_some()
+        }))
     }
 
     async fn clear_onboard_proof(&self, active: &Active) {
@@ -649,12 +658,18 @@ impl Worker {
                 Ok(sample) => active.pending_inventory = Some(sample),
                 Err(error) => {
                     if !is_superseded_round_error(&error) {
-                        self.record_serving_onboard_failure(
-                            permit,
-                            claim,
-                            &format!("initial_inventory_failed: {error}"),
-                        )
-                        .await;
+                        let automatic_fc = self
+                            .record_serving_onboard_failure(
+                                permit,
+                                claim,
+                                &format!("initial_inventory_failed: {error}"),
+                            )
+                            .await;
+                        // Only initial transport loss can retire a serving path.
+                        // Invalid inventory content still requires correction.
+                        active.retry_fc_inventory = !active.onboarding_confirmed
+                            && automatic_fc == Some(true)
+                            && matches!(error, crate::error::TapeError::ScsiHost(_));
                     }
                     return Err(error);
                 }
@@ -1525,7 +1540,17 @@ impl Worker {
                         && permit.allows(a.claim.round, Phase::Serving)
                         && let Err(error) = runtime.block_on(self.tick(a, permit))
                     {
-                        if reservation::ownership_lost(&error) {
+                        if a.retry_fc_inventory {
+                            let round = a.claim.round;
+                            permit.close(round);
+                            self.event(ExecEvent::FenceFailed {
+                                round,
+                                auto_fc_resume: true,
+                                reason: error.to_string(),
+                            });
+                            runtime.block_on(self.clear_onboard_proof(a));
+                            active = None;
+                        } else if reservation::ownership_lost(&error) {
                             let round = a.claim.round;
                             permit.close(round);
                             runtime.block_on(self.clear_onboard_proof(a));
