@@ -384,9 +384,8 @@ impl ReclaimPlacementPoll {
         controls: &BTreeMap<String, ControlState>,
         input: &mut BTreeMap<String, placement::Library>,
     ) {
-        if self.term.is_none() {
-            return;
-        }
+        // A draining leader stops polling before relinquishing leadership.
+        // Treat every scope as unchecked while polling is suspended.
         // Only constrain voluntary placement. An expired owner is absent
         // from placement_input, so takeover keeps all eligible candidates.
         for (scope, library) in input {
@@ -4021,6 +4020,13 @@ mod tests {
             BTreeMap::from([(source.clone(), 1), (destination.clone(), 1)])
         );
         assert_eq!(resolve(owners([2].into()), &mut planner)[&destination], 2);
+        cold.poll(next,None,&state.controls,&cold_hook,&mut empty);
+        let mut draining=owners([1,2].into());
+        cold.preserve_unchecked_owners(&state.controls,&mut draining);
+        assert_eq!(draining[&destination].candidates,BTreeSet::from([1]));
+        let mut expired=owners([2].into());
+        cold.preserve_unchecked_owners(&state.controls,&mut expired);
+        assert_eq!(expired[&destination].candidates,BTreeSet::from([2]));
         poll.poll(next, Some(2), &state.controls, &hook, &mut pairs);
         assert!(
             old_reply
