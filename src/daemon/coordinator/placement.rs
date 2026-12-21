@@ -84,7 +84,11 @@ fn provisional(
                     held != 2,
                     load - held,
                     2 - held,
-                    global.get(&id).copied().unwrap_or_default(),
+                    if held == 0 {
+                        global.get(&id).copied().unwrap_or_default()
+                    } else {
+                        0
+                    },
                     id,
                 )
             });
@@ -141,7 +145,10 @@ impl Plan {
         let mut changed = BTreeSet::new();
         for scope in rows.keys().chain(self.libraries.keys()) {
             if let Some((library, _)) = drive_scope_parts(scope)
-                && rows.get(scope) != self.libraries.get(scope)
+                && (rows.get(scope) != self.libraries.get(scope)
+                    || rows
+                        .get(scope)
+                        .is_some_and(|r| !r.owner.is_some_and(|id| r.candidates.contains(&id))))
             {
                 changed.insert(library);
             }
@@ -279,7 +286,14 @@ pub(crate) fn with_reclaim_pairs(
                     .iter()
                     .filter(|(id, library)| {
                         (physical.is_none() || drive_scope_parts(id).is_some())
-                            && library.owner == Some(*node)
+                            && library
+                                .owner
+                                .filter(|id| library.candidates.contains(id))
+                                .or_else(|| {
+                                    (library.candidates.len() == 1)
+                                        .then(|| *library.candidates.first().unwrap())
+                                })
+                                == Some(*node)
                     })
                     .count();
                 let preserved = left.owner == Some(*node) && right.owner == Some(*node);
@@ -479,6 +493,33 @@ fn augment(graph: &mut [Vec<Edge>], sink: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cold_targets_follow_new_pins_before_owner_writeback() {
+        let a = "@drive/A/a";
+        let b = "@drive/A/b";
+        let mut rows = libraries(&[(a, &[1, 2], None)]);
+        let mut plan = Plan::default();
+        assert_eq!(plan.resolve(rows.clone(), vec![])[a], 1);
+        for i in 0..32 {
+            rows.insert(
+                format!("@drive/B/{i}"),
+                Library {
+                    owner: None,
+                    candidates: [1].into(),
+                },
+            );
+        }
+        let (_tx, rx) = std::sync::mpsc::channel();
+        plan.worker = Some(rx);
+        assert_eq!(plan.resolve(rows.clone(), vec![])[a], 2);
+        plan.install(compute(rows.clone(), vec![]));
+        assert_eq!(plan.targets[a], 2);
+        rows.insert(b.to_owned(), rows[a].clone());
+        let pairs = vec![(a.to_owned(), b.to_owned())];
+        assert_eq!(plan.resolve(rows.clone(), pairs.clone())[a], 2);
+        plan.install(compute(rows, pairs));
+        assert_eq!((plan.targets[a], plan.targets[b]), (2, 2));
+    }
     #[test]
     fn first_assignment_accounts_for_pinned_global_load() {
         let a = "@drive/A/a";
