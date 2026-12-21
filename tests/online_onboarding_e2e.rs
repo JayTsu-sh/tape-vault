@@ -4581,6 +4581,19 @@ async fn leader_without_local_device_lock_still_assigns_follower() {
     wait_onboard_phase_online(addr, &serial, true).await;
     assert_eq!(follower.gateway_status.lock().unwrap().leader, leader);
     assert_ne!(lock_failures.load(Ordering::Acquire), 0);
+    let scopes=[serial.clone(),format!("@drive/{serial}/DRVL-{suffix}")];
+    let owners=|| scopes.each_ref().map(|scope|{
+        let statuses=follower.attached_statuses.lock().unwrap();
+        let s=statuses.get(scope)?.lock().unwrap();
+        s.executor.as_ref().map(|o|(o.node,o.round))
+    });
+    let original=owners();
+    assert!(original.iter().all(Option::is_some));
+    failed_node.store(0,Ordering::Release);
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(owners(),original);
+    }
     cluster.shutdown();
 }
 

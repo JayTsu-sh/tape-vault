@@ -1827,8 +1827,12 @@ pub fn run_with_library_hook(
         if node.raft.state != StateRole::Leader {
             waiters.clear();
         }
-        remote_schedulers
-            .retain(|id, _| state.controls.contains_key(id) && !running.contains_key(id));
+        for (id,worker) in &mut running {
+            if let Some(previous)=remote_schedulers.remove(id){
+                worker.coordinator.inherit_scheduler(previous);
+            }
+        }
+        remote_schedulers.retain(|id, _| state.controls.contains_key(id));
         if config.dynamic
             && let Some(validity) = validity
         {
