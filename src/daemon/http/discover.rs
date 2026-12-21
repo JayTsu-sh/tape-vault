@@ -1015,9 +1015,11 @@ pub fn aggregate_cluster_discovery(
                     visible_drives.push(ds.clone());
                     match evaluate_drive_path_binding(dr.paths.len()) {
                         DrivePathBinding::Unique(_)
-                            if !report.unresolved_devices.iter().any(|path| {
-                                path.may_match(&DynamicDeviceSpec::drive(ds.clone()))
-                            }) =>
+                            if !dr.vendor.trim().is_empty()
+                                && !dr.product.trim().is_empty()
+                                && !report.unresolved_devices.iter().any(|path| {
+                                    path.may_match(&DynamicDeviceSpec::drive(ds.clone()))
+                                }) =>
                         {
                             bindable_drives.push(ds.clone())
                         }
@@ -1403,6 +1405,17 @@ pub fn aggregate_cluster_discovery(
                     device_serial: Some(ds.clone()),
                 });
             } else if !nodes.iter().any(|n| n.bindable_drives.contains(ds)) {
+                if drives_by_serial[ds].values().any(|drive| {
+                    drive.paths.len() == 1
+                        && (drive.vendor.trim().is_empty() || drive.product.trim().is_empty())
+                }) {
+                    blocking_reasons.push(BlockingReason {
+                        code: "device_model_incomplete".into(),
+                        message: format!("驱动器 {ds} 缺少可直接核验的厂商或型号"),
+                        device_serial: Some(ds.clone()),
+                    });
+                    continue;
+                }
                 let scope = DynamicDeviceSpec::drive(ds.clone());
                 if let Some(path) = nodes
                     .iter()

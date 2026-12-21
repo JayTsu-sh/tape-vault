@@ -6957,3 +6957,15 @@ async fn first_inventory_dte_changed() {
     })
     .await;
 }
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟设备"]
+async fn blank_inquiry_not_masked_by_dvcid() {
+    reject_unsafe_admission(|_, lib| {
+        lib.set_quirks(tape_rs::scsi::onboarding_test_fixture::SimQuirks {
+            dvcid_vendor_model: true,
+            blank_drive_product: true,
+            ..Default::default()
+        })
+    })
+    .await;
+}

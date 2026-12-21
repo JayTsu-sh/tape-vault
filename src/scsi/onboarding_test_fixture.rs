@@ -170,6 +170,7 @@ pub struct SimQuirks {
     pub dvcid_vendor_model: bool,
     pub sim_drive_identity: bool,
     pub wrong_drive_model: bool,
+    pub blank_drive_product: bool,
     pub dte_extra_flags: u8,
     pub wrong_changer_model: bool,
     pub drive_vpd_type: Option<u8>,
@@ -912,7 +913,7 @@ fn inquiry_response(
     v[2] = 0x06;
     v[3] = 0x02;
     v[4] = 91;
-    v[8..16].copy_from_slice(if product == "ULT3580-TD8" {
+    v[8..16].copy_from_slice(if product == "ULT3580-TD8" || product.is_empty() {
         b"IBM     "
     } else {
         b"SIM     "
@@ -1396,7 +1397,9 @@ fn drive_command(
                 } else {
                     1
                 },
-                if st.quirks.sim_drive_identity && !st.quirks.wrong_drive_model {
+                if st.quirks.blank_drive_product {
+                    ""
+                } else if st.quirks.sim_drive_identity && !st.quirks.wrong_drive_model {
                     "ULT3580-TD8"
                 } else {
                     "TAPE-RS DRIVE"
