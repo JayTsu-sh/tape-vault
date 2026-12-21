@@ -43,6 +43,11 @@ pub(super) fn loaded_drive_blocker(serial: &str) -> BlockingReason {
     }
 }
 
+fn drive_transport_ready(path: &crate::daemon::discovery::DiscoveredDevicePath) -> bool {
+    path.fc_target_port_error.is_none()
+        && (path.fc_target_port.is_none() || path.fc_nexus.is_some_and(|(i, r)| i != 0 && r != 0))
+}
+
 pub(super) fn conflicting_rtpi<'a>(
     paths: impl Iterator<Item = &'a crate::daemon::discovery::DiscoveredDevicePath>,
 ) -> bool {
@@ -1058,11 +1063,7 @@ pub fn aggregate_cluster_discovery(
                         DrivePathBinding::Unique(_)
                             if !dr.vendor.trim().is_empty()
                                 && !dr.product.trim().is_empty()
-                                && dr.paths[0].fc_target_port_error.is_none()
-                                && (dr.paths[0].fc_target_port.is_none()
-                                    || dr.paths[0]
-                                        .fc_nexus
-                                        .is_some_and(|(i, r)| i != 0 && r != 0))
+                                && drive_transport_ready(&dr.paths[0])
                                 && !report.unresolved_devices.iter().any(|path| {
                                     path.may_match(&DynamicDeviceSpec::drive(ds.clone()))
                                 }) =>
@@ -1487,11 +1488,10 @@ pub fn aggregate_cluster_discovery(
                     });
                     continue;
                 }
-                if drives_by_serial[ds].values().any(|drive| {
-                    drive.paths.len() == 1
-                        && (drive.paths[0].fc_target_port.is_some()
-                            || drive.paths[0].fc_target_port_error.is_some())
-                }) {
+                if drives_by_serial[ds]
+                    .values()
+                    .any(|drive| drive.paths.len() == 1 && !drive_transport_ready(&drive.paths[0]))
+                {
                     blocking_reasons.push(BlockingReason {
                         code: "drive_fc_nexus_missing".into(),
                         message: format!("驱动器 {ds} 缺少可唯一绑定的完整 FC 发令路径"),
