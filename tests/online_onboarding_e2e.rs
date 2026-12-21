@@ -3668,7 +3668,21 @@ async fn partial_owner_scenario(committed: bool) {
     let path = format!("{prefix}/library/handoffs/{release}");
     let action = json!({"action":"release"});
     let (status, body) = http_request(partial.addr, "PUT", &path, &correct, Some(&action)).await;
-    assert_eq!(status, 404, "{body}");
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"], "writer_route_unavailable");
+    assert_eq!(body["dispatched"], false);
+    let lib = serial_b.clone();
+    let ns = Uuid::parse_str(namespace).unwrap();
+    let endpoints = [partial.addr.to_string(), peer.addr.to_string()];
+    let receipt = tokio::task::spawn_blocking(move || {
+        tape_rs::client::fdb::FdbClient::new(endpoints)
+            .unwrap()
+            .release_library(&lib, ns, release)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(receipt["operation"], release.to_string());
     let (status, body) = http_request(peer.addr, "PUT", &path, &correct, Some(&action)).await;
     assert!(matches!(status, 200 | 202), "{body}");
     let (status, body) = http_request(partial.addr, "GET", &path, &correct, None).await;
@@ -4611,31 +4625,31 @@ async fn leader_without_local_device_lock_still_assigns_follower() {
     assert_eq!(follower.gateway_status.lock().unwrap().leader, leader);
     assert_ne!(lock_failures.load(Ordering::Acquire), 0);
     let scopes = [serial.clone(), format!("@drive/{serial}/DRVL-{suffix}")];
-    let owners = || {
+    let owners = |node: &NodeHarness| {
         scopes.each_ref().map(|scope| {
-            let statuses = follower.attached_statuses.lock().unwrap();
+            let statuses = node.attached_statuses.lock().unwrap();
             let s = statuses.get(scope)?.lock().unwrap();
-            s.executor.as_ref().map(|o| (o.node, o.round))
+            let owner = s.executor.as_ref()?;
+            (s.executor_ready && owner.fenced).then_some((owner.node, owner.round))
         })
     };
-    let original = owners();
+    let original = owners(follower);
     assert!(original.iter().all(Option::is_some));
     failed_node.store(0, Ordering::Release);
     let local = cluster.nodes.iter().find(|n| n.id == leader).unwrap();
     let until = Instant::now() + Duration::from_secs(12);
     loop {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(owners(), original);
-        if scopes
-            .iter()
-            .all(|s| local.attached_statuses.lock().unwrap().contains_key(s))
-        {
+        assert_eq!(owners(follower), original);
+        if owners(local) == original {
             break;
         }
-        assert!(Instant::now() < until, "Leader 未补挂");
+        assert!(Instant::now() < until, "Leader 补挂后未发布原执行者和轮次");
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(owners(), original);
+    assert_eq!(owners(follower), original);
+    assert_eq!(owners(local), original);
+    assert_eq!(local.gateway_status.lock().unwrap().leader, leader);
     cluster.shutdown();
 }
 
@@ -6443,9 +6457,10 @@ async fn reject_identity_conflict(vpd: Option<u8>) {
     boot_fdb();
     let catalog =
         Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
-    let serial = "IDENTITY-A";
-    let a = SimLibrary::with_serials(serial, vec!["D1".into()], 2, 1);
-    let b = SimLibrary::with_serials("IDENTITY-B", vec!["D1".into()], 2, 1);
+    let serial = &format!("IDENTITY-{}", Uuid::new_v4());
+    let drive = format!("D-{serial}");
+    let a = SimLibrary::with_serials(serial.clone(), vec![drive.clone()], 2, 1);
+    let b = SimLibrary::with_serials("IDENTITY-B", vec![drive], 2, 1);
     a.enable_changer_pr();
     a.set_quirks(SimQuirks {
         dvcid_vendor_model: vpd.is_none(),

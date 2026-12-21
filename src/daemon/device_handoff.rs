@@ -2493,7 +2493,16 @@ async fn check_initial_response(response: Option<u8>) {
 }
 
 #[cfg(test)]
-async fn paused_fence_case(case: u8) {
+#[derive(Clone, Copy, PartialEq)]
+enum PausePoint {
+    OrdinaryUa,
+    OrdinaryRegister,
+    ReserveReplay,
+    RegisterReplay,
+}
+
+#[cfg(test)]
+async fn paused_fence_case(case: PausePoint) {
     use crate::managed_catalog::{LibraryOnboardInput, LibraryOnboardOutcome, ManagedCatalog};
     use crate::scsi::{
         cdb::opcode,
@@ -2507,7 +2516,8 @@ async fn paused_fence_case(case: u8) {
     );
     let namespace = Uuid::new_v4();
     let serial = format!("PAUSE-{namespace}");
-    let d = "D1";
+    let drive = format!("D-{namespace}");
+    let d = drive.as_str();
     let LibraryOnboardOutcome::Admitted { route, .. } = catalog
         .admit_library_onboard(LibraryOnboardInput {
             namespace,
@@ -2538,7 +2548,7 @@ async fn paused_fence_case(case: u8) {
         .await
         .unwrap();
     let pause = || catalog.mark_library_onboard_blocked_by_serial(&serial, "paused");
-    if case >= 2 {
+    if matches!(case, PausePoint::ReserveReplay | PausePoint::RegisterReplay) {
         let issue = Uuid::new_v4();
         let nexus = FcPrNexus::read(&old).unwrap();
         catalog
@@ -2552,7 +2562,7 @@ async fn paused_fence_case(case: u8) {
             )
             .await
             .unwrap();
-        if case == 3 {
+        if case == PausePoint::RegisterReplay {
             pause().await.unwrap();
             let transport = FenceTransport {
                 io: &old,
@@ -2636,7 +2646,7 @@ async fn paused_fence_case(case: u8) {
         .begin_drive_read_fence(&serial, route, d, b, &before)
         .await
         .unwrap();
-    if case == 0 {
+    if case == PausePoint::OrdinaryUa {
         next.inject(Fault {
             opcode: opcode::PERSISTENT_RESERVE_OUT,
             action: FaultAction::CheckCondition {
@@ -2692,20 +2702,20 @@ async fn paused_fence_case(case: u8) {
 #[tokio::test]
 #[ignore = "隔离 FDB"]
 async fn pause_after_ordinary_ua() {
-    paused_fence_case(0).await;
+    paused_fence_case(PausePoint::OrdinaryUa).await;
 }
 #[tokio::test]
 #[ignore = "隔离 FDB"]
 async fn pause_after_ordinary_register() {
-    paused_fence_case(1).await;
+    paused_fence_case(PausePoint::OrdinaryRegister).await;
 }
 #[tokio::test]
 #[ignore = "隔离 FDB"]
 async fn pause_before_reserve_replay() {
-    paused_fence_case(2).await;
+    paused_fence_case(PausePoint::ReserveReplay).await;
 }
 #[tokio::test]
 #[ignore = "隔离 FDB"]
 async fn pause_before_register_replay() {
-    paused_fence_case(3).await;
+    paused_fence_case(PausePoint::RegisterReplay).await;
 }
