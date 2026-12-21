@@ -419,6 +419,7 @@ async fn exchange(
         .await
         .map_err(connection_error)?;
     let status = response.status().as_u16();
+    let discovery_unavailable = status == 503 && path == "/admin/libraries/discover";
     let transient_onboard = status == 503
         && (path == "/admin/libraries/discover"
             || path.starts_with("/admin/libraries/") && path.ends_with("/onboarding"));
@@ -449,6 +450,12 @@ async fn exchange(
         .and_then(|v| v.parse::<u64>().ok())
         .is_some_and(|v| v > limit as u64)
     {
+        if discovery_unavailable {
+            return Ok(Response {
+                status,
+                body: Vec::new(),
+            });
+        }
         return Err(ClientError::Verification("FDB 响应超过对应接口上限".into()));
     }
     let mut incoming = response.into_body();
@@ -456,6 +463,12 @@ async fn exchange(
     while let Some(frame) = incoming.frame().await {
         if let Ok(data) = frame.map_err(connection_error)?.into_data() {
             if data.len() > limit - bytes.len() {
+                if discovery_unavailable {
+                    return Ok(Response {
+                        status,
+                        body: Vec::new(),
+                    });
+                }
                 return Err(ClientError::Verification("FDB 响应超过对应接口上限".into()));
             }
             bytes.extend_from_slice(&data);

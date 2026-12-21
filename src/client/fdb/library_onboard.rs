@@ -338,6 +338,38 @@ mod tests {
     }
 
     #[test]
+    fn discover_skips_oversize_transient() {
+        for healthy in [true, false] {
+            let (large, a) = server(response(503, &"X".repeat(17000)), Duration::ZERO);
+            let (other, b) = server(
+                if healthy {
+                    response(200, r#"{"candidates":[],"node_errors":[]}"#)
+                } else {
+                    response(503, r#"{"error":"discovery_busy"}"#)
+                },
+                Duration::ZERO,
+            );
+            let endpoints = if healthy {
+                [large, other]
+            } else {
+                [other, large]
+            };
+            let result = FdbClient::new(endpoints)
+                .unwrap()
+                .with_timeouts(Duration::ZERO, Duration::from_secs(1))
+                .discover_libraries();
+            if healthy {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result,Err(ClientError::Rejected{status:503,body}) if body.contains("discovery_busy"))
+                );
+            }
+            a.join().unwrap();
+            b.join().unwrap();
+        }
+    }
+    #[test]
     fn discover_busy_survives_missing_endpoint() {
         let (missing, a) = server(response(404, "{}"), Duration::ZERO);
         let (busy, b) = server(
