@@ -226,7 +226,7 @@ impl ManagedCatalog {
                                 Err(CatalogError::Invalid("操作 ID 已用于加载"))
                             };
                         }
-                        if library_registry::pending_onboard_at(&tr, serial).await?.is_some_and(|record| record.changer_target_port.is_some()) {
+                        if library_registry::pending_onboard_at(&tr, serial).await?.is_some() {
                             return Err(CatalogError::OnboardPaused);
                         }
                         require_admitting(&tr, ns, serial).await?;

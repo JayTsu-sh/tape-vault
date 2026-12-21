@@ -3142,6 +3142,9 @@ mod tests {
     #[tokio::test]
     #[ignore="隔离 FDB"]
     async fn attachment_failure_keeps_cluster_progress(){pending_non_fc(true).await;}
+    #[tokio::test]
+    #[ignore="隔离 FDB"]
+    async fn non_fc_release_waits_for_online(){pending_non_fc(false).await;}
     async fn pending_non_fc(attachment:bool){
         let _net=unsafe{foundationdb::boot()};
         let catalog=ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap();
