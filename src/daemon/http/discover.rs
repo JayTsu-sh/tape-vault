@@ -883,7 +883,7 @@ pub(super) fn merge_device_pr(
     let mut holder_key = None;
     let mut holder_type = None;
     let mut generation = None;
-    let mut error = None;
+    let mut errors = BTreeSet::new();
     let mut pr_occupied = false;
     let mut any_unsupported = false;
 
@@ -904,8 +904,8 @@ pub(super) fn merge_device_pr(
             holder_key = obs.holder_key.clone();
             holder_type = obs.holder_type;
         }
-        if error.is_none() && obs.error.is_some() {
-            error = obs.error.clone();
+        if let Some(error) = &obs.error {
+            errors.insert(error.as_str());
         }
     }
 
@@ -919,7 +919,7 @@ pub(super) fn merge_device_pr(
         keys: keys.into_iter().collect(),
         holder_key,
         holder_type,
-        error,
+        error: (!errors.is_empty()).then(|| errors.into_iter().collect::<Vec<_>>().join("；")),
     }
 }
 
@@ -1535,8 +1535,12 @@ pub fn aggregate_cluster_discovery(
                 blocking_reasons.push(BlockingReason {
                     code: "pr_unsupported".into(),
                     message: format!(
-                        "设备 {} 不支持 PERSISTENT RESERVE IN，无法确认其 PR 状态",
-                        pr.serial
+                        "设备 {} 不支持 PERSISTENT RESERVE IN，无法确认其 PR 状态{}",
+                        pr.serial,
+                        pr.error
+                            .as_ref()
+                            .map(|e| format!("（{e}）"))
+                            .unwrap_or_default()
                     ),
                     device_serial: Some(pr.serial.clone()),
                 });
@@ -2017,6 +2021,7 @@ mod tests {
         let discover = |report| {
             aggregate_cluster_discovery(vec![(1, None, report)], Vec::new(), &BTreeSet::new())
         };
+        report.changers[0].paths[1].fc_nexus = Some((1, 2));
         let healthy = discover(report.clone());
         let candidate = &healthy.candidates[0];
         assert!(candidate.eligible, "{:?}", candidate.blocking_reasons);
@@ -2178,6 +2183,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn merge_pr_retains_every_distinct_error() {
+        let mut first = clear_pr();
+        first.error = Some("host timeout".into());
+        let mut second = clear_pr();
+        second.error = Some("status=0x02 05/24/00".into());
+        second.pr_unsupported = true;
+        for obs in [[&first, &second], [&second, &first]] {
+            let merged = merge_device_pr("D", "drive", &obs);
+            let message = merged.error.unwrap();
+            assert!(
+                merged.pr_unsupported
+                    && message.contains("host timeout")
+                    && message.contains("05/24/00"),
+                "{message}"
+            );
+        }
+    }
     #[test]
     fn marks_pr_unsupported_as_ineligible_with_structured_reason() {
         let n1 = NodeDiscoveryReport {

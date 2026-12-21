@@ -4463,7 +4463,7 @@ mod tests {
             .unwrap();
         let mut inventory = serde_json::json!({
             "num_of_slots": 8, "num_of_ieslots": 1,
-            "scsi_vendor_id": "SIM", "scsi_product_id": "SIM-CHANGER",
+            "scsi_vendor_id": "SIM", "scsi_product_id": "TAPE-RS CHANGER",
             "scsi_firmware_revision": "0001", "library_serial": serial,
             "owner": 1, "round": 1, "observed_at": (chrono::Utc::now() - chrono::TimeDelta::seconds(91)).to_rfc3339(),
             "slot_layout": {"storage_start": 1001, "ie_start": 501},

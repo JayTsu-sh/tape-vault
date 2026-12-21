@@ -513,8 +513,12 @@ fn attach_sim_library(
 ) {
     for node_id in 1..=3u64 {
         let mut sg = base_sg;
-        for port in fc_ports {
-            topology.attach_changer(node_id, format!("/dev/sg{sg}"), lib, node_id as u32, *port);
+        for (index, port) in fc_ports.iter().enumerate() {
+            let issuer = node_id as u32 + 100 * index as u32;
+            if index > 0 {
+                lib.set_changer_pr_nexus(issuer, 0x5000_0000_0000_0000 | node_id, 1 + index as u16);
+            }
+            topology.attach_changer(node_id, format!("/dev/sg{sg}"), lib, issuer, *port);
             sg += 1;
         }
         for drive_idx in 0..lib.drive_serials().len() {
@@ -3317,7 +3321,9 @@ async fn partial_owner_scenario(committed: bool) {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    for action in ["import", "online", "offline", "validate"] {
+    for action in [
+        "import", "assign", "unassign", "online", "offline", "set", "validate", "reclaim", "move",
+    ] {
         let suffix_path = format!("pools/{pool_id}/tapes/{barcode}/{action}");
         let (status, detail) = http_request(
             partial.addr,

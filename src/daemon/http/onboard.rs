@@ -899,8 +899,12 @@ fn validate_preflight_scope(
             pr_blockers.push(BlockingReason {
                 code: "pr_unsupported".into(),
                 message: format!(
-                    "设备 {} 不支持 PERSISTENT RESERVE IN，无法确认其 PR 状态",
-                    pr.serial
+                    "设备 {} 不支持 PERSISTENT RESERVE IN，无法确认其 PR 状态{}",
+                    pr.serial,
+                    pr.error
+                        .as_ref()
+                        .map(|e| format!("（{e}）"))
+                        .unwrap_or_default()
                 ),
                 device_serial: Some(pr.serial.clone()),
             });
@@ -2335,6 +2339,7 @@ async fn collect_fc_evidence(
     }
     let deadline = Instant::now() + discover.node_timeout;
     let factory = probe.provider_factory.clone();
+    let shared_ie = discover.shared_ie;
     let mut evidence = FcNodeEvidence {
         token: request.token,
         namespace: record.namespace,
@@ -2348,7 +2353,7 @@ async fn collect_fc_evidence(
         deadline.into(),
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            evidence.read_pr(factory.as_ref(), &record, deadline)?;
+            evidence.read_pr(factory.as_ref(), &record, deadline, shared_ie)?;
             Ok::<_, String>(evidence)
         }),
     )
@@ -2372,6 +2377,7 @@ impl FcNodeEvidence {
         factory: &dyn DeviceProviderFactory,
         record: &LibraryOnboardRecord,
         deadline: Instant,
+        shared_ie: bool,
     ) -> Result<(), String> {
         let serial = &record.changer_serial;
         let original = record
@@ -2450,6 +2456,7 @@ impl FcNodeEvidence {
                     path,
                     deadline,
                     path.pr.as_ref(),
+                    shared_ie,
                 ) {
                     Ok(pr) => {
                         self.changers.insert(port.clone(), pr);
@@ -2861,6 +2868,7 @@ fn read_fc_changer_proof(
     observed_path: &crate::daemon::discovery::DiscoveredDevicePath,
     deadline: Instant,
     initial: Option<&crate::daemon::discovery::PrObservation>,
+    shared_ie: bool,
 ) -> Result<FcEvidence, FcSwitchProofError> {
     use crate::scsi::inquiry;
     let device =
@@ -2900,18 +2908,24 @@ fn read_fc_changer_proof(
         return Err(FcSwitchProofError::Scope("机械手厂商或型号已变化".into()));
     }
     let mut unconfirmed = false;
-    let (observed, loaded) = crate::daemon::discovery::probe_changer_dvcid(
+    let mut invalid_ie = false;
+    let inventory = crate::daemon::discovery::probe_changer_dvcid(
         device.as_ref(),
         serial,
         &descriptor,
         &mut count,
-        &mut false,
+        &mut invalid_ie,
         &mut BTreeSet::new(),
         &mut unconfirmed,
         &mut None,
         &mut models,
-    )
-    .map_err(FcSwitchProofError::Path)?;
+    );
+    if shared_ie && invalid_ie {
+        return Err(FcSwitchProofError::Scope(
+            "共享 I/E 地址范围无效，最多支持 256 个槽位".into(),
+        ));
+    }
+    let (observed, loaded) = inventory.map_err(FcSwitchProofError::Path)?;
     if &models != expected_models {
         return Err(FcSwitchProofError::Scope(
             "替代端口的驱动器厂商或型号已变化".into(),
@@ -2987,12 +3001,10 @@ fn spawn_library_actors(
             move || {
                 let _device_locks = &actor_locks;
                 let device = factory.open_scoped(&spec)?;
-                if requires_fc
+                if (requires_fc || device.has_fc_path())
                     && crate::scsi::reservation::FcPrNexus::read(device.as_ref()).is_none()
                 {
-                    return Err(TapeError::NotReady(
-                        "FC 机械手要求驱动器具有可核验的 FC 注册路径".into(),
-                    ));
+                    return Err(TapeError::NotReady("驱动器缺少可核验的 FC 注册路径".into()));
                 }
                 Ok(device)
             },
@@ -4463,6 +4475,11 @@ mod tests {
     }
     #[tokio::test]
     #[ignore = "隔离 FDB 与模拟设备"]
+    async fn fc_switch_stops_when_shared_ie_grows_on_reopen() {
+        exercise_fc_switch_scope(SwitchScenario::ReopenSharedIe).await;
+    }
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟设备"]
     async fn fc_switch_stops_when_reopen_changer_changes() {
         exercise_fc_switch_scope(SwitchScenario::ReopenChangerModel).await;
     }
@@ -4489,6 +4506,7 @@ mod tests {
         ReopenIoError,
         ReopenWrongIdentity,
         ReopenModel,
+        ReopenSharedIe,
         ReopenChangerModel,
     }
 
@@ -4610,6 +4628,7 @@ mod tests {
                 | SwitchScenario::Inconsistent
                 | SwitchScenario::ReopenIoError
                 | SwitchScenario::ReopenModel
+                | SwitchScenario::ReopenSharedIe
                 | SwitchScenario::ReopenChangerModel
                 | SwitchScenario::ReopenWrongIdentity
         );
@@ -4667,11 +4686,17 @@ mod tests {
                 Some(first_alternate),
                 {
                     let library = complete.clone();
+                    let expanded = SimLibrary::with_serials(serial.clone(), drives.clone(), 2, 257);
+                    expanded.enable_changer_pr();
+                    expanded.set_changer_pr_nexus(3, 0x5000000000000003, 3);
                     let replacement =
                         SimLibrary::with_serials("WRONG-CHANGER", drives.clone(), 2, 1);
                     let opens = AtomicUsize::new(0);
                     move || {
                         let reopening = opens.fetch_add(1, Ordering::AcqRel) > 0;
+                        if reopening && scenario == SwitchScenario::ReopenSharedIe {
+                            return Ok(Box::new(expanded.changer_as(3)));
+                        }
                         if reopening && scenario == SwitchScenario::ReopenWrongIdentity {
                             return Ok(Box::new(replacement.changer_as(3)));
                         }
@@ -4744,6 +4769,7 @@ mod tests {
             Arc::new(topology.discovery_for(2)),
             Arc::new(BTreeSet::new),
         );
+        path_b.shared_ie = scenario == SwitchScenario::ReopenSharedIe;
         if scenario == SwitchScenario::DelayedReadback {
             let devices = SimTopology::new();
             devices.attach_changer(2, "/dev/sg12", &complete, 2, Some(alternate));
@@ -4817,12 +4843,15 @@ mod tests {
             scenario,
             SwitchScenario::AlternateConflict
                 | SwitchScenario::ReopenModel
+                | SwitchScenario::ReopenSharedIe
                 | SwitchScenario::ReopenChangerModel
                 | SwitchScenario::ReopenWrongIdentity
                 | SwitchScenario::Inconsistent
         ) {
             let error = result.unwrap_err();
-            if scenario == SwitchScenario::Inconsistent {
+            if scenario == SwitchScenario::ReopenSharedIe {
+                assert!(error.contains("共享 I/E"), "{error}");
+            } else if scenario == SwitchScenario::Inconsistent {
                 assert!(error.contains("PR 完整状态"), "{error}");
             } else if scenario == SwitchScenario::AlternateConflict {
                 assert!(error.contains("reservation conflict"), "{error}");
@@ -5810,7 +5839,7 @@ mod tests {
                         dvcid_error: None,
                     },
                     DiscoveredDevicePath {
-                        fc_nexus: Some((1, 1)),
+                        fc_nexus: Some((1, 2)),
                         unconfirmed_dte: false,
                         dvcid_models: Default::default(),
                         observed_dvcid: Default::default(),

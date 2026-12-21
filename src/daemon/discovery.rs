@@ -2445,7 +2445,7 @@ fn aggregate_pr_observations(paths: &[DiscoveredDevicePath]) -> PrObservation {
     let mut holder_key = None;
     let mut holder_type = None;
     let mut generation = None;
-    let mut error = None;
+    let mut errors = BTreeSet::new();
     let mut pr_occupied = false;
     let mut any_unsupported = false;
 
@@ -2466,8 +2466,8 @@ fn aggregate_pr_observations(paths: &[DiscoveredDevicePath]) -> PrObservation {
             holder_key = item.holder_key.clone();
             holder_type = item.holder_type;
         }
-        if error.is_none() && item.error.is_some() {
-            error = item.error.clone();
+        if let Some(error) = &item.error {
+            errors.insert(error.as_str());
         }
     }
 
@@ -2479,7 +2479,7 @@ fn aggregate_pr_observations(paths: &[DiscoveredDevicePath]) -> PrObservation {
         keys: keys.into_iter().collect(),
         holder_key,
         holder_type,
-        error,
+        error: (!errors.is_empty()).then(|| errors.into_iter().collect::<Vec<_>>().join("；")),
     }
 }
 
@@ -2828,6 +2828,20 @@ fn discover_with_scope(
             }
         };
 
+        // A transport may supply FC evidence absent from enumeration. Never
+        // use it to replace an explicit error or a conflicting sysfs WWPN.
+        let fc_port = if inq.peripheral_type == 1 && fc_port.is_none() && fc_port_error.is_none() {
+            dev.pr_target_port()
+                .filter(|p| p.wwpn != 0)
+                .map(|p| format!("0x{:016x}", p.wwpn))
+        } else {
+            fc_port
+        };
+        let fc_port_error = if inq.peripheral_type == 1 && fc_port.is_none() && dev.has_fc_path() {
+            fc_port_error.or_else(|| Some("无法确认 FC 驱动器目标 WWPN".into()))
+        } else {
+            fc_port_error
+        };
         let inventory_error = if inq.peripheral_type == PERIPHERAL_TYPE_CHANGER {
             inq.require_changer_inventory()
                 .err()
@@ -2840,7 +2854,13 @@ fn discover_with_scope(
             // table. The attached FC switch scan instead compares this KEYS /
             // RESERVATION snapshot in read_switch_pr before its mandatory FULL
             // STATUS read under the validated switch token and the same permit.
-            || probe_pr(dev.as_ref(), attached.is_none() && fc_port.is_some()),
+            || {
+                probe_pr(
+                    dev.as_ref(),
+                    attached.is_none()
+                        && (fc_port.is_some() || inq.peripheral_type == 1 && dev.has_fc_path()),
+                )
+            },
             |error| (PrObservation::probe_error(error.clone()), false),
         );
         #[cfg(feature = "fdb")]
@@ -3021,6 +3041,47 @@ impl NodeDeviceDiscovery for SimNodeDiscovery {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn implicit_fc_drive_still_probes_full_status() {
+        use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+        let lib = SimLibrary::new(1, 1, 1);
+        let topo = SimTopology::new();
+        topo.attach_custom(
+            1,
+            "/dev/sg10",
+            Some(lib.drive_serials()[0].clone()),
+            None,
+            move || {
+                let device = lib.drive_as(0, 1);
+                device.inject(Fault {
+                    opcode: crate::scsi::cdb::opcode::PERSISTENT_RESERVE_IN,
+                    action: FaultAction::CheckCondition {
+                        sense_key: 5,
+                        asc: 0x24,
+                        ascq: 0,
+                    },
+                    after: 2,
+                    remaining: 1,
+                });
+                Ok(Box::new(device))
+            },
+        );
+        let report = topo
+            .discovery_for(1)
+            .discover(&DiscoveryFilter::default())
+            .unwrap();
+        let drive = &report.drives[0];
+        assert!(
+            drive
+                .pr
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("FULL STATUS"))
+                && drive.paths[0].fc_target_port.is_some(),
+            "{drive:?}"
+        );
+    }
     use super::*;
     use crate::scsi::cdb::opcode;
     use crate::scsi::onboarding_test_fixture::SimQuirks;
