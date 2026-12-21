@@ -2204,7 +2204,7 @@ async fn collect_fc_evidence(
     let scope: Vec<_> = std::iter::once(serial.clone())
         .chain(record.drive_serials.iter().cloned())
         .collect();
-    let report = match discover::collect_local_onboard_scope(discover, &scope).await {
+    let (report, permit) = match discover::collect_local_onboard_scope(discover, &scope).await {
         Ok(report) => report,
         Err(error) => {
             log::warn!(
@@ -2223,9 +2223,6 @@ async fn collect_fc_evidence(
     {
         return Err("FC 切换探测令牌或登记范围已变化".into());
     }
-    let Ok(permit) = discover.local_scans.clone().try_acquire_owned() else {
-        return Ok(None);
-    };
     let deadline = Instant::now() + discover.node_timeout;
     let factory = probe.provider_factory.clone();
     let mut evidence = FcNodeEvidence {
@@ -3602,7 +3599,7 @@ mod tests {
     async fn fc_switch_combines_locked_asymmetric_nodes() {
         let _network = unsafe { foundationdb::boot() };
         for original in [true, false] {
-            exercise_split_probe(original, None, false).await;
+            exercise_split_probe(original, None, SplitFault::None).await;
         }
     }
 
@@ -3611,7 +3608,7 @@ mod tests {
     async fn fc_switch_isolates_failed_port_pr_in() {
         let _network = unsafe { foundationdb::boot() };
         for known in [false, true] {
-            exercise_split_probe(false, Some(known), false).await;
+            exercise_split_probe(false, Some(known), SplitFault::None).await;
         }
     }
 
@@ -3619,13 +3616,27 @@ mod tests {
     #[ignore = "隔离 FDB 和模拟 FC"]
     async fn fc_switch_keeps_positive_drive_observation_after_full_status_failure() {
         let _network = unsafe { foundationdb::boot() };
-        exercise_split_probe(false, None, true).await;
+        exercise_split_probe(false, None, SplitFault::Initial).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "隔离 FDB 和模拟 FC"]
+    async fn fc_switch_scan_contention_keeps_original_registration() {
+        let _network = unsafe { foundationdb::boot() };
+        exercise_split_probe(false, None, SplitFault::Contention).await;
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum SplitFault {
+        None,
+        Initial,
+        Contention,
     }
 
     async fn exercise_split_probe(
         recover_original: bool,
         holder_known: Option<bool>,
-        conflicting_drive: bool,
+        fault: SplitFault,
     ) {
         use crate::daemon::discovery::SimTopology;
         use crate::managed_catalog::{DeviceClaim, InitialRegistrationUpdate};
@@ -3669,6 +3680,40 @@ mod tests {
         lib.enable_changer_pr();
         lib.set_changer_pr_nexus(2, 0x5000000000000002, 2);
         let topology = SimTopology::new();
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let conflicting_drive = fault == SplitFault::Initial;
+        if fault == SplitFault::Contention {
+            let other = SimLibrary::with_serials(serial.clone(), vec![drives[0].clone()], 2, 1);
+            other.enable_changer_pr();
+            reservation::fence(
+                &other.changer_as(3),
+                DeviceClaim { node: 3, round: 42 }.reservation(),
+            )
+            .unwrap();
+            let queue = permits.clone();
+            let pending = std::sync::Mutex::new(None);
+            topology.attach_custom(
+                3,
+                "/dev/sg32",
+                Some(serial.clone()),
+                Some(original),
+                move || {
+                    // Queue another scan behind discovery before its blocking task returns.
+                    let mut waiter = pending.lock().unwrap();
+                    if waiter.is_none() {
+                        let mut future = Box::pin(queue.clone().acquire_owned());
+                        assert!(
+                            future
+                                .as_mut()
+                                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                                .is_pending()
+                        );
+                        *waiter = Some(future);
+                    }
+                    Ok(Box::new(other.changer_as(3)))
+                },
+            );
+        }
         if let Some(known) = holder_known {
             let a = lib.changer_as(1);
             let claim = DeviceClaim { node: 1, round: 10 };
@@ -3825,12 +3870,15 @@ mod tests {
                 Vec::new(),
                 false,
             );
-            let discover = DiscoverConfig::new(
+            let mut discover = DiscoverConfig::new(
                 id,
                 Default::default(),
                 Arc::new(topology.discovery_for(id)),
                 Arc::new(BTreeSet::new),
             );
+            if id == 3 {
+                discover.local_scans = permits.clone();
+            }
             OnboardConfig::new(catalog.clone(), discover, mpsc::channel().0)
                 .with_fc_switch_probe(registry, Arc::new(topology.provider_factory_for(id)))
         };
@@ -3852,7 +3900,7 @@ mod tests {
         if holder_known.is_some() {
             let mut scope = drives.clone();
             scope.push(serial.clone());
-            let report = discover::collect_local_onboard_scope(&local.discover, &scope)
+            let (report, _) = discover::collect_local_onboard_scope(&local.discover, &scope)
                 .await
                 .unwrap();
             let scan = discover::aggregate_cluster_discovery(
@@ -3894,9 +3942,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        if conflicting_drive || holder_known == Some(false) {
-            assert_eq!(current.phase, LibraryOnboardPhase::Blocked);
+        if fault != SplitFault::None || holder_known == Some(false) {
             assert_eq!(current.changer_target_port.as_deref(), Some(original));
+            assert_eq!(current.phase, LibraryOnboardPhase::Blocked);
             return;
         }
         assert_eq!(

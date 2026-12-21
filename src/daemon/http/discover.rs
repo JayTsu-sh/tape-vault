@@ -655,7 +655,7 @@ pub(super) async fn try_collect_cluster_discovery(
 pub(super) async fn collect_local_onboard_scope(
     config: &DiscoverConfig,
     scope: &[String],
-) -> std::result::Result<NodeDiscoveryReport, String> {
+) -> std::result::Result<(NodeDiscoveryReport, tokio::sync::OwnedSemaphorePermit), String> {
     let permit = config
         .local_scans
         .clone()
@@ -674,8 +674,10 @@ pub(super) async fn collect_local_onboard_scope(
     let report = tokio::time::timeout_at(
         deadline.into(),
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            discovery.discover_attached_scope(&filter, &scope, deadline)
+            // Keep the slot across token validation and the subsequent full PR read.
+            // A timed-out blocking worker still owns it until the device call exits.
+            let report = discovery.discover_attached_scope(&filter, &scope, deadline)?;
+            Ok::<_, crate::error::TapeError>((report, permit))
         }),
     )
     .await
