@@ -213,7 +213,7 @@ fn receipt(ns: Uuid, pool: &PoolRecord, selection: &Selection) -> Result<Value> 
         tapes[index]["volume_uuid"] = json!(volume);
         tapes[index]["status"] = json!("succeeded");
     }
-    let descriptor=pool.to_json()?;
+    let descriptor = pool.to_json()?;
     Ok(json!({
         "created_at_millis":pool.created_at_millis,"policy":descriptor["policy"],
         "version":1,"library_serial":selection.serial,"namespace":ns,"logical_library":selection.logical,

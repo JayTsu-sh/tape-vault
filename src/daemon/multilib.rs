@@ -1826,13 +1826,13 @@ pub fn run_with_library_hook(
         if node.raft.state != StateRole::Leader {
             waiters.clear();
         }
-        for (id,worker) in &mut running {
-            if let Some(previous)=remote_schedulers.remove(id){
+        for (id, worker) in &mut running {
+            if let Some(previous) = remote_schedulers.remove(id) {
                 worker.coordinator.inherit_scheduler(previous);
                 // Raft may have applied another sequence after the remote
                 // scheduler observed candidates during the previous tick.
-                let idle=directory_idle(worker);
-                worker.coordinator.observe(&state.controls[id],idle);
+                let idle = directory_idle(worker);
+                worker.coordinator.observe(&state.controls[id], idle);
             }
         }
         remote_schedulers.retain(|id, _| state.controls.contains_key(id));
@@ -4024,13 +4024,13 @@ mod tests {
             BTreeMap::from([(source.clone(), 1), (destination.clone(), 1)])
         );
         assert_eq!(resolve(owners([2].into()), &mut planner)[&destination], 2);
-        cold.poll(next,None,&state.controls,&cold_hook,&mut empty);
-        let mut draining=owners([1,2].into());
-        cold.preserve_unchecked_owners(&state.controls,&mut draining);
-        assert_eq!(draining[&destination].candidates,BTreeSet::from([1]));
-        let mut expired=owners([2].into());
-        cold.preserve_unchecked_owners(&state.controls,&mut expired);
-        assert_eq!(expired[&destination].candidates,BTreeSet::from([2]));
+        cold.poll(next, None, &state.controls, &cold_hook, &mut empty);
+        let mut draining = owners([1, 2].into());
+        cold.preserve_unchecked_owners(&state.controls, &mut draining);
+        assert_eq!(draining[&destination].candidates, BTreeSet::from([1]));
+        let mut expired = owners([2].into());
+        cold.preserve_unchecked_owners(&state.controls, &mut expired);
+        assert_eq!(expired[&destination].candidates, BTreeSet::from([2]));
         poll.poll(next, Some(2), &state.controls, &hook, &mut pairs);
         assert!(
             old_reply

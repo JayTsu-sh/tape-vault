@@ -333,16 +333,19 @@ fn parse_unit_serial(bytes: &[u8]) -> Option<String> {
 
 /// 读 VPD page 0x80 (Unit Serial Number)，返回 trim 后的非空字符串；失败或为空返回 None。
 pub fn read_unit_serial(dev: &dyn ScsiTransport) -> Option<String> {
-    let standard=standard_inquiry(dev).ok()?;
-    read_unit_serial_checked(dev,standard.peripheral_type).ok()
+    let standard = standard_inquiry(dev).ok()?;
+    read_unit_serial_checked(dev, standard.peripheral_type).ok()
 }
 
-pub(crate) fn read_unit_serial_checked(dev: &dyn ScsiTransport, expected_type:u8) -> Result<String> {
+pub(crate) fn read_unit_serial_checked(
+    dev: &dyn ScsiTransport,
+    expected_type: u8,
+) -> Result<String> {
     let cdb_bytes = cdb::inquiry_vpd(0x80, 252);
     let mut buf = [0u8; 252];
     let result = dev.execute_read(&cdb_bytes, &mut buf, 10_000)?;
     buf.get(..result.good_transfer(buf.len())?)
-        .filter(|page|page.first()==Some(&expected_type))
+        .filter(|page| page.first() == Some(&expected_type))
         .and_then(parse_unit_serial)
         .ok_or_else(|| crate::error::TapeError::Refused {
             reason: "缺少有效 VPD 0x80 序列号".into(),
@@ -556,6 +559,6 @@ fn failed_identity_response_cannot_identify_device() {
     standard[8..11].copy_from_slice(b"IBM");
     standard[16..20].copy_from_slice(b"TAPE");
     let dev = InquiryPages(vec![8, 0x80, 0, 2, b'D', b'1'], standard);
-    assert!(read_unit_serial_checked(&dev,8).is_err());
+    assert!(read_unit_serial_checked(&dev, 8).is_err());
     assert!(standard_inquiry(&dev).is_err());
 }

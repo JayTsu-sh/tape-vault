@@ -116,7 +116,10 @@ pub(super) async fn submit(
 
 fn catalog_error_domain(error: CatalogError) -> Response {
     match error.domain() {
-        CatalogError::OnboardPaused=>reply(StatusCode::CONFLICT,json!({"error":"onboarding_pending","detail":"首次上线完成前不能交还带库"})),
+        CatalogError::OnboardPaused => reply(
+            StatusCode::CONFLICT,
+            json!({"error":"onboarding_pending","detail":"首次上线完成前不能交还带库"}),
+        ),
         CatalogError::Invalid(detail) => invalid(detail),
         _ => catalog_error(error),
     }
@@ -126,8 +129,11 @@ fn catalog_error_domain(error: CatalogError) -> Response {
 mod tests {
     use super::*;
     #[test]
-    fn pending_handoff_is_a_conflict(){
-        assert_eq!(catalog_error_domain(CatalogError::OnboardPaused).status(),StatusCode::CONFLICT);
+    fn pending_handoff_is_a_conflict() {
+        assert_eq!(
+            catalog_error_domain(CatalogError::OnboardPaused).status(),
+            StatusCode::CONFLICT
+        );
     }
 
     #[test]

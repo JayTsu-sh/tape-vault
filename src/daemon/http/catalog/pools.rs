@@ -548,7 +548,10 @@ pub(super) async fn rescan(
         Ok(p) => p,
         Err(_) => return nodes::writer_unavailable("管理并发已达上限"),
     };
-    let expected = match nodes::local_writer_route(&ctx,&serial).await.map_err(Box::new) {
+    let expected = match nodes::local_writer_route(&ctx, &serial)
+        .await
+        .map_err(Box::new)
+    {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -635,7 +638,10 @@ async fn tape_mechanical(
         Ok(p) => p,
         Err(_) => return nodes::writer_unavailable("管理并发已达上限"),
     };
-    let expected = match nodes::local_writer_route(&ctx,&serial).await.map_err(Box::new) {
+    let expected = match nodes::local_writer_route(&ctx, &serial)
+        .await
+        .map_err(Box::new)
+    {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -739,7 +745,10 @@ async fn admit(
         Ok(p) => p,
         Err(_) => return nodes::writer_unavailable("管理并发已达上限"),
     };
-    let expected = match nodes::local_writer_route(&ctx,&serial).await.map_err(Box::new) {
+    let expected = match nodes::local_writer_route(&ctx, &serial)
+        .await
+        .map_err(Box::new)
+    {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -876,7 +885,10 @@ pub(super) async fn cancel(
         Ok(p) => p,
         Err(_) => return nodes::writer_unavailable("管理并发已达上限"),
     };
-    let expected = match nodes::local_writer_route(&ctx,&serial).await.map_err(Box::new) {
+    let expected = match nodes::local_writer_route(&ctx, &serial)
+        .await
+        .map_err(Box::new)
+    {
         Ok(v) => v,
         Err(r) => return *r,
     };

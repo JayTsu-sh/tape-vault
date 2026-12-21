@@ -419,7 +419,8 @@ async fn exchange(
         status == 503 && path.starts_with("/admin/libraries/") && path.ends_with("/onboarding");
     let writer_unavailable = status == 503
         && matches!(method, "POST" | "DELETE" | "PUT" | "PATCH")
-        && (path.starts_with("/v1/fdb/nodes/") || path.starts_with("/v1/fdb/renames/")
+        && (path.starts_with("/v1/fdb/nodes/")
+            || path.starts_with("/v1/fdb/renames/")
             || path.starts_with("/libraries/") && path.contains("/admin/"));
     if matches!(status, 429 | 503 | 504) && !transient_onboard && !writer_unavailable {
         return Ok(Response {

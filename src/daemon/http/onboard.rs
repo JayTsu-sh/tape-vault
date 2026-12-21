@@ -1000,7 +1000,7 @@ async fn existing_onboard_response(
     serial: &str,
     options: &LibraryOnboardOptions,
     normalized_port: Option<&str>,
-    initial_read:bool,
+    initial_read: bool,
 ) -> Option<Response> {
     let (existing, needs_registration) =
         match config.catalog.read_library_onboard_for_put(serial).await {
@@ -1018,25 +1018,30 @@ async fn existing_onboard_response(
             json!({"error": "onboard_conflict", "detail": "该机械手序列号的纳管参数与原请求不一致"}),
         ));
     }
-    if !initial_read {return Some(onboard_receipt(&existing));}
+    if !initial_read {
+        return Some(onboard_receipt(&existing));
+    }
     Some(match existing.phase {
         LibraryOnboardPhase::Online => onboard_receipt(&existing),
         LibraryOnboardPhase::Onboarding => {
             replay_onboarding(config, existing, needs_registration).await
         }
         LibraryOnboardPhase::Blocked => {
-            let basis=existing.clone();
+            let basis = existing.clone();
             let resumed = config
                 .catalog
-                .admit_library_onboard_at(LibraryOnboardInput {
-                    changer_serial: existing.changer_serial,
-                    namespace: existing.namespace,
-                    name: options.name.clone(),
-                    changer_target_port: existing.changer_target_port,
-                    requested_changer_target_port: normalized_port.map(str::to_owned),
-                    auto_resume: options.auto_resume,
-                    drive_serials: existing.drive_serials,
-                },Some(&basis))
+                .admit_library_onboard_at(
+                    LibraryOnboardInput {
+                        changer_serial: existing.changer_serial,
+                        namespace: existing.namespace,
+                        name: options.name.clone(),
+                        changer_target_port: existing.changer_target_port,
+                        requested_changer_target_port: normalized_port.map(str::to_owned),
+                        auto_resume: options.auto_resume,
+                        drive_serials: existing.drive_serials,
+                    },
+                    Some(&basis),
+                )
                 .await;
             finish_admission(config, resumed).await
         }
@@ -1092,8 +1097,14 @@ async fn handle_onboard_submit(
     };
 
     // Read the current record before initiating any physical discovery.
-    if let Some(response) =
-        existing_onboard_response(&state.config, &serial, &req, normalized_port.as_deref(),true).await
+    if let Some(response) = existing_onboard_response(
+        &state.config,
+        &serial,
+        &req,
+        normalized_port.as_deref(),
+        true,
+    )
+    .await
     {
         return response;
     }
@@ -1112,9 +1123,14 @@ async fn handle_onboard_submit(
         Ok(valid) => valid,
         Err(failure) => {
             // 发现期间可能有并发操作登记了同一带库。
-            if let Some(response) =
-                existing_onboard_response(&state.config, &serial, &req, normalized_port.as_deref(),false)
-                    .await
+            if let Some(response) = existing_onboard_response(
+                &state.config,
+                &serial,
+                &req,
+                normalized_port.as_deref(),
+                false,
+            )
+            .await
             {
                 return response;
             }
@@ -1134,15 +1150,18 @@ async fn handle_onboard_submit(
     let outcome = state
         .config
         .catalog
-        .admit_library_onboard_at(LibraryOnboardInput {
-            changer_serial: preflight.changer_serial,
-            namespace: Uuid::new_v4(),
-            name: req.name,
-            changer_target_port: preflight.changer_target_port,
-            requested_changer_target_port: normalized_port,
-            auto_resume: req.auto_resume,
-            drive_serials: preflight.drive_serials,
-        },None)
+        .admit_library_onboard_at(
+            LibraryOnboardInput {
+                changer_serial: preflight.changer_serial,
+                namespace: Uuid::new_v4(),
+                name: req.name,
+                changer_target_port: preflight.changer_target_port,
+                requested_changer_target_port: normalized_port,
+                auto_resume: req.auto_resume,
+                drive_serials: preflight.drive_serials,
+            },
+            None,
+        )
         .await;
     finish_admission(&state.config, outcome).await
 }
@@ -1837,7 +1856,7 @@ struct ProductionAttachBackend {
     rt: tokio::runtime::Runtime,
     config: Arc<LibraryAttachConfig>,
     absence_slot: Arc<tokio::sync::Semaphore>,
-    local_lock_failures:std::sync::Mutex<BTreeSet<String>>,
+    local_lock_failures: std::sync::Mutex<BTreeSet<String>>,
 }
 
 impl ProductionAttachBackend {
@@ -1845,7 +1864,7 @@ impl ProductionAttachBackend {
         Self {
             rt,
             config: Arc::new(config),
-            local_lock_failures:Default::default(),
+            local_lock_failures: Default::default(),
             absence_slot: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
@@ -1907,7 +1926,11 @@ impl AttachBackend for ProductionAttachBackend {
             return;
         };
         let config = self.config.clone();
-        let lock_failed=self.local_lock_failures.lock().unwrap_or_else(|e|e.into_inner()).contains(&notice.serial);
+        let lock_failed = self
+            .local_lock_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&notice.serial);
         self.rt.spawn(async move {
             let DeviceAbsenceNotice {
                 serial,
@@ -1916,9 +1939,15 @@ impl AttachBackend for ProductionAttachBackend {
                 minimum_absence,
                 completion,
             } = notice;
-            if let Err(reason) =
-                inspect_device_absence(&config, &serial, &device, &observation, minimum_absence,lock_failed)
-                    .await
+            if let Err(reason) = inspect_device_absence(
+                &config,
+                &serial,
+                &device,
+                &observation,
+                minimum_absence,
+                lock_failed,
+            )
+            .await
             {
                 warn!("复核带库 {serial} 设备 {device} 的探测状态失败：{reason}");
             }
@@ -2060,11 +2089,17 @@ impl AttachBackend for ProductionAttachBackend {
             .map_err(|error| format!("fc_binding_unavailable: {error}"))?;
         let locks = (self.config.lock_devices)(&authoritative);
         {
-            let mut failed=self.local_lock_failures.lock().unwrap_or_else(|e|e.into_inner());
-            if locks.is_err(){failed.insert(authoritative.changer_serial.clone());}
-            else {failed.remove(&authoritative.changer_serial);}
+            let mut failed = self
+                .local_lock_failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if locks.is_err() {
+                failed.insert(authoritative.changer_serial.clone());
+            } else {
+                failed.remove(&authoritative.changer_serial);
+            }
         }
-        let locks=locks.map_err(|e| format!("device_lock_failed: {e}"))?;
+        let locks = locks.map_err(|e| format!("device_lock_failed: {e}"))?;
         let locks = Arc::new(std::sync::Mutex::new(locks));
         let mut spawned = match spawn_library_actors(&self.config, &authoritative, route, &locks) {
             Ok(spawned) => spawned,
@@ -2112,7 +2147,7 @@ async fn inspect_device_absence(
     device: &str,
     observation: &DeviceAbsenceObservation,
     minimum_absence: Duration,
-    lock_failed:bool,
+    lock_failed: bool,
 ) -> std::result::Result<(), String> {
     if !observation.active.load(Ordering::Acquire) {
         return Ok(());
@@ -2153,7 +2188,9 @@ async fn inspect_device_absence(
     }
     let reason = if lock_failed {
         format!("device_lock_failed: 本机锁冲突且集群暂无设备 {device} 的候选节点")
-    }else{format!("device_not_visible({device}): 暂无可唯一绑定设备的在线执行节点")};
+    } else {
+        format!("device_not_visible({device}): 暂无可唯一绑定设备的在线执行节点")
+    };
     config
         .catalog
         .mark_onboard_device_absent(&record, &observation.active, &reason)
@@ -2312,13 +2349,17 @@ impl FcNodeEvidence {
             let proof = match factory
                 .open_scoped_read_until(&spec, deadline)
                 .and_then(|d| {
-                    let identity=crate::scsi::inquiry::standard_inquiry(d.as_ref())?;
-                    if identity.peripheral_type!=1 || identity.vendor!=drive.vendor || identity.product!=drive.product {
-                        return Err(TapeError::Refused{reason:format!("驱动器 {} 的类型、厂商或型号已变化",drive.serial)});
+                    let identity = crate::scsi::inquiry::standard_inquiry(d.as_ref())?;
+                    if identity.peripheral_type != 1
+                        || identity.vendor != drive.vendor
+                        || identity.product != drive.product
+                    {
+                        return Err(TapeError::Refused {
+                            reason: format!("驱动器 {} 的类型、厂商或型号已变化", drive.serial),
+                        });
                     }
                     read_switch_pr(d.as_ref(), Some(&drive.pr))
-                })
-            {
+                }) {
                 Ok(pr) => pr,
                 Err(error) if fc_read_unavailable(&error) => continue,
                 Err(error) => return Err(error.to_string()),
@@ -2551,7 +2592,12 @@ async fn scan_fc_switch(
                 .iter()
                 .flat_map(|n| &n.report.drives)
                 .filter(|d| d.serial == *drive),
-            nodes.iter().flat_map(|n| &n.report.changers).filter(|c|c.serial==*serial).flat_map(|ch|&ch.paths).filter_map(|p|p.dvcid_models.get(drive)),
+            nodes
+                .iter()
+                .flat_map(|n| &n.report.changers)
+                .filter(|c| c.serial == *serial)
+                .flat_map(|ch| &ch.paths)
+                .filter_map(|p| p.dvcid_models.get(drive)),
         ) {
             return Err(format!("驱动器 {drive} 的厂商或型号冲突"));
         }
@@ -2693,7 +2739,7 @@ fn read_fc_changer_proof(
     factory: &dyn DeviceProviderFactory,
     changer: &DynamicDeviceSpec,
     drives: &[String],
-    expected_models:&BTreeMap<String,(String,String)>,
+    expected_models: &BTreeMap<String, (String, String)>,
     deadline: Instant,
     initial: Option<&crate::daemon::discovery::PrObservation>,
 ) -> Result<FcEvidence, FcSwitchProofError> {
@@ -2720,7 +2766,7 @@ fn read_fc_changer_proof(
         ));
     }
     let mut count = None;
-    let mut models=BTreeMap::new();
+    let mut models = BTreeMap::new();
     let (observed, loaded) = crate::daemon::discovery::probe_changer_dvcid(
         device.as_ref(),
         serial,
@@ -2729,7 +2775,11 @@ fn read_fc_changer_proof(
         &mut models,
     )
     .map_err(FcSwitchProofError::Path)?;
-    if &models!=expected_models{return Err(FcSwitchProofError::Scope("替代端口的驱动器厂商或型号已变化".into()));}
+    if &models != expected_models {
+        return Err(FcSwitchProofError::Scope(
+            "替代端口的驱动器厂商或型号已变化".into(),
+        ));
+    }
     if observed != drives || !loaded.is_empty() {
         return Err(FcSwitchProofError::Scope(
             "替代端口的驱动器登记范围或装载状态已变化".into(),
@@ -4233,12 +4283,12 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开设备"]
-    async fn fc_switch_stops_when_reopen_model_changes(){
+    async fn fc_switch_stops_when_reopen_model_changes() {
         exercise_fc_switch_scope(SwitchScenario::ReopenModel).await;
     }
 
     #[tokio::test]
-    #[ignore="隔离 FDB"]
+    #[ignore = "隔离 FDB"]
     async fn fc_switch_stops_when_reopen_identity_has_changed() {
         exercise_fc_switch_scope(SwitchScenario::ReopenWrongIdentity).await;
     }
@@ -4443,8 +4493,11 @@ mod tests {
                         if reopening && scenario == SwitchScenario::ReopenWrongIdentity {
                             return Ok(Box::new(replacement.changer_as(3)));
                         }
-                        if reopening && scenario==SwitchScenario::ReopenModel {
-                            library.set_quirks(crate::scsi::onboarding_test_fixture::SimQuirks{dvcid_vendor_model:true,..Default::default()});
+                        if reopening && scenario == SwitchScenario::ReopenModel {
+                            library.set_quirks(crate::scsi::onboarding_test_fixture::SimQuirks {
+                                dvcid_vendor_model: true,
+                                ..Default::default()
+                            });
                         }
                         let changer = library.changer_as(3);
                         if reopening && scenario == SwitchScenario::ReopenIoError {
@@ -4587,8 +4640,8 @@ mod tests {
                 assert!(error.contains("PR 完整状态"), "{error}");
             } else if scenario == SwitchScenario::AlternateConflict {
                 assert!(error.contains("reservation conflict"), "{error}");
-            } else if scenario==SwitchScenario::ReopenModel {
-                assert!(error.contains("型号"),"{error}");
+            } else if scenario == SwitchScenario::ReopenModel {
+                assert!(error.contains("型号"), "{error}");
             } else {
                 assert!(error.contains("与缓存"), "{error}");
             }
@@ -5335,7 +5388,7 @@ mod tests {
                 revision: "1.0".into(),
                 identity_conflict: false,
                 paths: vec![DiscoveredDevicePath {
-                dvcid_models:Default::default(),
+                    dvcid_models: Default::default(),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
@@ -5362,7 +5415,7 @@ mod tests {
                 revision: "1.0".into(),
                 paths: vec![
                     DiscoveredDevicePath {
-                dvcid_models:Default::default(),
+                        dvcid_models: Default::default(),
                         observed_drive_count: None,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
@@ -5375,7 +5428,7 @@ mod tests {
                         dvcid_error: None,
                     },
                     DiscoveredDevicePath {
-                dvcid_models:Default::default(),
+                        dvcid_models: Default::default(),
                         observed_drive_count: None,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
@@ -5414,7 +5467,7 @@ mod tests {
                 revision: "1.0".into(),
                 identity_conflict: false,
                 paths: vec![DiscoveredDevicePath {
-                dvcid_models:Default::default(),
+                    dvcid_models: Default::default(),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
@@ -5440,7 +5493,7 @@ mod tests {
                 product: "ULT3580-TD8".into(),
                 revision: "1.0".into(),
                 paths: vec![DiscoveredDevicePath {
-                dvcid_models:Default::default(),
+                    dvcid_models: Default::default(),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
@@ -5504,7 +5557,7 @@ mod tests {
                 identity_conflict: false,
                 paths: vec![
                     DiscoveredDevicePath {
-                dvcid_models:Default::default(),
+                        dvcid_models: Default::default(),
                         observed_drive_count: None,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
@@ -5517,7 +5570,7 @@ mod tests {
                         dvcid_error: None,
                     },
                     DiscoveredDevicePath {
-                dvcid_models:Default::default(),
+                        dvcid_models: Default::default(),
                         observed_drive_count: None,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
@@ -5547,7 +5600,7 @@ mod tests {
                 product: "ULT3580-TD8".into(),
                 revision: "1.0".into(),
                 paths: vec![DiscoveredDevicePath {
-                dvcid_models:Default::default(),
+                    dvcid_models: Default::default(),
                     observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,

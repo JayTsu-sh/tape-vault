@@ -189,9 +189,16 @@ fn check_selected_receipt(value: &Value, saved: &ManagementRequestFile) -> Resul
             status,
             "queued" | "running" | "blocked" | "succeeded" | "failed" | "cancelled"
         )
-        || ["id", "name", "file_limit", "confirm_format","created_at_millis","policy"]
-            .iter()
-            .any(|key| value[*key] != saved.request[*key])
+        || [
+            "id",
+            "name",
+            "file_limit",
+            "confirm_format",
+            "created_at_millis",
+            "policy",
+        ]
+        .iter()
+        .any(|key| value[*key] != saved.request[*key])
         || rows.len() != requested.len()
         || rows.iter().zip(requested).any(|(row, barcode)| {
             row["barcode"] != *barcode
@@ -897,20 +904,25 @@ impl FdbClient {
         let mut headers = pool_headers(&p.namespace, p.logical_library)?;
         headers.push(("content-type", "application/json".into()));
         let headers = header_refs(&headers);
-        let response = match self.writer_request(method,&route,Some(&bytes),&headers){
-            Ok(r)=>r,
-            Err(e @ ClientError::Indeterminate(_))=>{
-                let value=self.saved_management_status(&p,checkpoint,false).map_err(|_|unknown(checkpoint,e))?;
-                if matches!(p.input,ManagementIntent::Create{..}) {
-                    for field in ["id","name","file_limit","created_at_millis","policy"]{
-                        if value["pool"][field]!=p.request[field]{
-                            return Err(unknown(checkpoint,ClientError::Verification(format!("池回执{field}与原请求不符"))));
+        let response = match self.writer_request(method, &route, Some(&bytes), &headers) {
+            Ok(r) => r,
+            Err(e @ ClientError::Indeterminate(_)) => {
+                let value = self
+                    .saved_management_status(&p, checkpoint, false)
+                    .map_err(|_| unknown(checkpoint, e))?;
+                if matches!(p.input, ManagementIntent::Create { .. }) {
+                    for field in ["id", "name", "file_limit", "created_at_millis", "policy"] {
+                        if value["pool"][field] != p.request[field] {
+                            return Err(unknown(
+                                checkpoint,
+                                ClientError::Verification(format!("池回执{field}与原请求不符")),
+                            ));
                         }
                     }
                 }
-                return Ok(value)
+                return Ok(value);
             }
-            Err(e)=>return Err(unknown(checkpoint,e)),
+            Err(e) => return Err(unknown(checkpoint, e)),
         };
         if !statuses.contains(&response.status) {
             return Err(if (200..300).contains(&response.status) {
@@ -979,10 +991,15 @@ impl FdbClient {
 
     pub fn management_request_status(&self, checkpoint: &Path, cancel: bool) -> Result<Value> {
         let p = ManagementRequestFile::load(checkpoint)?;
-        self.saved_management_status(&p,checkpoint,cancel)
+        self.saved_management_status(&p, checkpoint, cancel)
     }
 
-    fn saved_management_status(&self,p:&ManagementRequestFile,checkpoint:&Path,cancel:bool)->Result<Value>{
+    fn saved_management_status(
+        &self,
+        p: &ManagementRequestFile,
+        checkpoint: &Path,
+        cancel: bool,
+    ) -> Result<Value> {
         if matches!(p.input, ManagementIntent::Create { .. }) {
             if cancel {
                 return Err(invalid("池创建是原子事务，没有可取消的异步任务"));
@@ -1018,7 +1035,7 @@ impl FdbClient {
         );
         let result = (|| {
             let value = parsed(
-                self.task_status_request(&route,&p.namespace,cancel,None)?,
+                self.task_status_request(&route, &p.namespace, cancel, None)?,
                 &[200],
             )?;
             check_task(&value, &p)?;
@@ -1055,18 +1072,26 @@ impl FdbClient {
     ) -> Result<Option<Value>> {
         self.management_task_id_request(id, true)
     }
-    fn task_status_request(&self,route:&str,namespace:&str,cancel:bool,body:Option<&[u8]>)->Result<Response>{
-        let headers=[(NS,namespace)];
-        if !cancel{return self.retry_request("GET",route,None,&headers);}
-        match self.writer_request("POST",route,body,&headers){
-            Err(e @ ClientError::Indeterminate(_))=>{
-                let task=route.strip_suffix("/cancel").expect("cancel route");
-                match self.retry_request("GET",task,None,&headers){
-                    Ok(r) if r.status==200 && r.json()["status"]=="cancelled"=>Ok(r),
-                    _=>Err(e)
+    fn task_status_request(
+        &self,
+        route: &str,
+        namespace: &str,
+        cancel: bool,
+        body: Option<&[u8]>,
+    ) -> Result<Response> {
+        let headers = [(NS, namespace)];
+        if !cancel {
+            return self.retry_request("GET", route, None, &headers);
+        }
+        match self.writer_request("POST", route, body, &headers) {
+            Err(e @ ClientError::Indeterminate(_)) => {
+                let task = route.strip_suffix("/cancel").expect("cancel route");
+                match self.retry_request("GET", task, None, &headers) {
+                    Ok(r) if r.status == 200 && r.json()["status"] == "cancelled" => Ok(r),
+                    _ => Err(e),
                 }
             }
-            other=>other,
+            other => other,
         }
     }
     fn management_task_id_request(
@@ -1081,7 +1106,8 @@ impl FdbClient {
             id.operation,
             if cancel { "/cancel" } else { "" }
         );
-        let response=self.task_status_request(&route,&id.namespace.to_string(),cancel,Some(b"{}"));
+        let response =
+            self.task_status_request(&route, &id.namespace.to_string(), cancel, Some(b"{}"));
         let response = response.map_err(|error| {
             if cancel {
                 ClientError::Indeterminate(error.to_string())
@@ -1212,14 +1238,20 @@ mod tests {
                 .starts_with("POST /libraries/LIB%20%E4%B8%AD%E6%96%87/admin/library/rescan ")
         );
         // Losing a POST response must lead to a GET of the same operation.
-        for failure in [Vec::new(),response(503,"{}")]{
-        let (a,first)=server(failure,Duration::ZERO);
-        let (b,second)=server(response(200,&receipt.to_string()),Duration::ZERO);
-        let recovered=FdbClient::new([a,b]).unwrap().with_timeouts(Duration::from_secs(1),Duration::from_secs(2)).submit_management(&path).unwrap();
-        assert_eq!(recovered,receipt);
-        assert!(first.join().unwrap().starts_with(b"POST "));
-        let get=String::from_utf8(second.join().unwrap()).unwrap();
-        assert!(get.starts_with("GET ") && get.contains(p.request["operation"].as_str().unwrap()));
+        for failure in [Vec::new(), response(503, "{}")] {
+            let (a, first) = server(failure, Duration::ZERO);
+            let (b, second) = server(response(200, &receipt.to_string()), Duration::ZERO);
+            let recovered = FdbClient::new([a, b])
+                .unwrap()
+                .with_timeouts(Duration::from_secs(1), Duration::from_secs(2))
+                .submit_management(&path)
+                .unwrap();
+            assert_eq!(recovered, receipt);
+            assert!(first.join().unwrap().starts_with(b"POST "));
+            let get = String::from_utf8(second.join().unwrap()).unwrap();
+            assert!(
+                get.starts_with("GET ") && get.contains(p.request["operation"].as_str().unwrap())
+            );
         }
         let mut malformed = vec!["null".to_owned(), json!({"status":"succeeded"}).to_string()];
         for (field, bad) in [
@@ -1419,7 +1451,13 @@ mod tests {
         let body =
             json!({"library_serial":p.library,"namespace":p.namespace,"created":true,"pool":pool})
                 .to_string();
-        let (a, ta) = server(response(503, r#"{"error":"writer_route_unavailable","dispatched":false}"#), Duration::ZERO);
+        let (a, ta) = server(
+            response(
+                503,
+                r#"{"error":"writer_route_unavailable","dispatched":false}"#,
+            ),
+            Duration::ZERO,
+        );
         let (b, tb) = server(response(201, &body), Duration::ZERO);
         let result = FdbClient::new([a, b])
             .unwrap()

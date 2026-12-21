@@ -1673,15 +1673,19 @@ impl ManagedCatalog {
         &self,
         input: LibraryOnboardInput,
     ) -> Result<LibraryOnboardOutcome> {
-        let basis=self.get_library_onboard_by_serial(&input.changer_serial).await?;
-        self.admit_library_onboard_at(input,basis.as_ref()).await
+        let basis = self
+            .get_library_onboard_by_serial(&input.changer_serial)
+            .await?;
+        self.admit_library_onboard_at(input, basis.as_ref()).await
     }
 
     /// A retry may resume only the blocked revision read before this PUT
     /// started scanning. Keep this snapshot across FDB transaction retries.
     pub(crate) async fn admit_library_onboard_at(
-        &self,input:LibraryOnboardInput,basis:Option<&LibraryOnboardRecord>
-    )->Result<LibraryOnboardOutcome>{
+        &self,
+        input: LibraryOnboardInput,
+        basis: Option<&LibraryOnboardRecord>,
+    ) -> Result<LibraryOnboardOutcome> {
         let input = validate_onboard_input(input)?;
         let ts = now_millis();
         let resumed_probe_token = Uuid::new_v4();
@@ -1708,7 +1712,9 @@ impl ManagedCatalog {
                                     .await?
                                     .ok_or(CatalogError::Incomplete)?;
                                 let route = routing::decode_active(&route_raw)?;
-                                if existing.phase == LibraryOnboardPhase::Blocked && basis==Some(&existing) {
+                                if existing.phase == LibraryOnboardPhase::Blocked
+                                    && basis == Some(&existing)
+                                {
                                     // Replace the old read-only scan's token while
                                     // keeping the original device dispatch frozen.
                                     if let Some(OnboardFcSwitch::Preparing {
@@ -1752,7 +1758,9 @@ impl ManagedCatalog {
                                 });
                             }
 
-                            if basis.is_some(){return Err(CatalogError::OwnerFenced);}
+                            if basis.is_some() {
+                                return Err(CatalogError::OwnerFenced);
+                            }
                             if tr.get(&library_key(serial), false).await?.is_some()
                                 || tr.get(&routing::active_key(serial), false).await?.is_some()
                                 || tr.get(&routing::route_key(serial), false).await?.is_some()
@@ -2136,7 +2144,9 @@ impl ManagedCatalog {
     ) -> Result<Option<LibraryOnboardRecord>> {
         // A local flock failure carries no cluster authority. Only the
         // leader's sustained no-candidate observation may pause this library.
-        if reason.split(':').next()==Some("device_lock_failed"){return Ok(None);}
+        if reason.split(':').next() == Some("device_lock_failed") {
+            return Ok(None);
+        }
         self.update_library_onboard_blocked_by_serial(serial, reason, None, None, true)
             .await
     }
@@ -2944,7 +2954,9 @@ mod tests {
                         a,
                         rekey,
                         Uuid::new_v4(),
-                        true, None)
+                        true,
+                        None,
+                    )
                     .await
                     .unwrap();
             }
@@ -2998,7 +3010,9 @@ mod tests {
                             &drive,
                             b,
                             Uuid::new_v4(),
-                            true, None)
+                            true,
+                            None
+                        )
                         .await
                         .is_err()
                 );
@@ -3020,7 +3034,9 @@ mod tests {
                         &drive,
                         successor,
                         Uuid::new_v4(),
-                        true, None)
+                        true,
+                        None,
+                    )
                     .await
                     .unwrap();
                 assert!(matches!(
@@ -3130,32 +3146,71 @@ mod tests {
         check_changer_rebind(&catalog, None, true, false, false).await;
     }
 
-
     #[tokio::test]
-    #[ignore="隔离 FDB"]
-    async fn fc_rebind_before_takeover_receipt(){
-        let _net=unsafe{foundationdb::boot()};
-        let catalog=ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap();
-        for same in [false,true]{check_changer_rebind(&catalog,Some(true),same,true,true).await;}
+    #[ignore = "隔离 FDB"]
+    async fn fc_rebind_before_takeover_receipt() {
+        let _net = unsafe { foundationdb::boot() };
+        let catalog =
+            ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap();
+        for same in [false, true] {
+            check_changer_rebind(&catalog, Some(true), same, true, true).await;
+        }
     }
 
     #[tokio::test]
-    #[ignore="隔离 FDB"]
-    async fn attachment_failure_keeps_cluster_progress(){pending_non_fc(true).await;}
+    #[ignore = "隔离 FDB"]
+    async fn attachment_failure_keeps_cluster_progress() {
+        pending_non_fc(true).await;
+    }
     #[tokio::test]
-    #[ignore="隔离 FDB"]
-    async fn non_fc_release_waits_for_online(){pending_non_fc(false).await;}
-    async fn pending_non_fc(attachment:bool){
-        let _net=unsafe{foundationdb::boot()};
-        let catalog=ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap();
-        let serial=&format!("NFC-{}",Uuid::new_v4());
-        let LibraryOnboardOutcome::Admitted{route,record,library}=catalog.admit_library_onboard(LibraryOnboardInput{namespace:Uuid::new_v4(),changer_serial:serial.clone(),drive_serials:vec![format!("D-{serial}")],name:None,changer_target_port:None,requested_changer_target_port:None,auto_resume:Some(true)}).await.unwrap() else{panic!()};
-        catalog.confirm_onboard_raft_registration(&library.to_library_config()).await.unwrap();
-        if attachment{
-            catalog.mark_initial_attachment_blocked(serial,"device_lock_failed").await.unwrap();
-            assert_eq!(catalog.get_library_onboard_by_serial(serial).await.unwrap(),Some(record));
-        }else{
-            assert!(matches!(catalog.begin_drive_ha_release(serial,route,Uuid::new_v4()).await,Err(CatalogError::OnboardPaused)));
+    #[ignore = "隔离 FDB"]
+    async fn non_fc_release_waits_for_online() {
+        pending_non_fc(false).await;
+    }
+    async fn pending_non_fc(attachment: bool) {
+        let _net = unsafe { foundationdb::boot() };
+        let catalog =
+            ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap();
+        let serial = &format!("NFC-{}", Uuid::new_v4());
+        let LibraryOnboardOutcome::Admitted {
+            route,
+            record,
+            library,
+        } = catalog
+            .admit_library_onboard(LibraryOnboardInput {
+                namespace: Uuid::new_v4(),
+                changer_serial: serial.clone(),
+                drive_serials: vec![format!("D-{serial}")],
+                name: None,
+                changer_target_port: None,
+                requested_changer_target_port: None,
+                auto_resume: Some(true),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        catalog
+            .confirm_onboard_raft_registration(&library.to_library_config())
+            .await
+            .unwrap();
+        if attachment {
+            catalog
+                .mark_initial_attachment_blocked(serial, "device_lock_failed")
+                .await
+                .unwrap();
+            assert_eq!(
+                catalog.get_library_onboard_by_serial(serial).await.unwrap(),
+                Some(record)
+            );
+        } else {
+            assert!(matches!(
+                catalog
+                    .begin_drive_ha_release(serial, route, Uuid::new_v4())
+                    .await,
+                Err(CatalogError::OnboardPaused)
+            ));
         }
     }
     async fn check_changer_rebind(
@@ -3163,7 +3218,7 @@ mod tests {
         takeover_issued: Option<bool>,
         same_node: bool,
         after_receipt: bool,
-        lost:bool,
+        lost: bool,
     ) {
         use crate::scsi::{onboarding_test_fixture::SimLibrary, reservation};
         let namespace = Uuid::new_v4();
@@ -3362,12 +3417,15 @@ mod tests {
                     original_claim,
                     pending,
                     Uuid::new_v4(),
-                    true, None)
+                    true,
+                    None,
+                )
                 .await
                 .unwrap();
         }
         device.set_changer_pr_nexus(3, 0x5000000000000003, 1);
-        let next_path=reservation::FcPrNexus::read(&device.changer_as(if same_node {1}else{3}));
+        let next_path =
+            reservation::FcPrNexus::read(&device.changer_as(if same_node { 1 } else { 3 }));
         let dispatch = async || {
             if same_node {
                 catalog
@@ -3378,7 +3436,9 @@ mod tests {
                         original_claim,
                         candidate,
                         dispatch_id,
-                        true, next_path)
+                        true,
+                        next_path,
+                    )
                     .await
             } else {
                 catalog
@@ -3388,7 +3448,9 @@ mod tests {
                         &serial,
                         candidate,
                         dispatch_id,
-                        true, next_path)
+                        true,
+                        next_path,
+                    )
                     .await
             }
         };
@@ -3422,15 +3484,17 @@ mod tests {
                 .unwrap(),
                 reservation::FenceOutcome::Fenced { .. }
             ));
-            if !lost {catalog
-                .remember_onboard_changer_pr(
-                    &serial,
-                    route,
-                    candidate,
-                    reservation::FcPrNexus::read(&next).unwrap(),
-                )
-                .await
-                .unwrap();}
+            if !lost {
+                catalog
+                    .remember_onboard_changer_pr(
+                        &serial,
+                        route,
+                        candidate,
+                        reservation::FcPrNexus::read(&next).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            }
         }
         let proof = |transport: &dyn crate::scsi::transport::ScsiTransport| {
             BTreeMap::from([
@@ -3495,12 +3559,23 @@ mod tests {
                 CatalogError::OnboardFenceUnconfirmed
             ));
         }
-        let original_read=reservation::read_fc_registration_evidence(&a).unwrap();
+        let original_read = reservation::read_fc_registration_evidence(&a).unwrap();
         if lost {
-            assert!(catalog.commit_onboard_fc_switch(&record,token,alternate,&proof(&b),None).await.is_err());
+            assert!(
+                catalog
+                    .commit_onboard_fc_switch(&record, token, alternate, &proof(&b), None)
+                    .await
+                    .is_err()
+            );
         }
         let result = catalog
-            .commit_onboard_fc_switch(&record, token, alternate, &proof(&b), lost.then_some(&original_read))
+            .commit_onboard_fc_switch(
+                &record,
+                token,
+                alternate,
+                &proof(&b),
+                lost.then_some(&original_read),
+            )
             .await;
         if takeover_issued == Some(true) && !after_receipt {
             assert!(matches!(

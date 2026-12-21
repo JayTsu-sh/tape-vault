@@ -53,17 +53,24 @@ impl FdbClient {
             None => json!({"action": "release"}).to_string(),
             Some(release) => json!({"action": "acquire", "release": release}).to_string(),
         });
-        let ns=namespace.to_string();
-        let headers=[("x-tapers-catalog-namespace",ns.as_str()),("Content-Type","application/json")];
-        let response=if let Some(body)=body{
-            match self.writer_request("PUT",&path,Some(body.as_bytes()),&headers){
-                Err(e @ ClientError::Indeterminate(_))=>match self.retry_request("GET",&path,None,&headers){
-                    Ok(r) if matches!(r.status,200|202)=>r,
-                    _=>return Err(e),
-                },
-                other=>other?,
+        let ns = namespace.to_string();
+        let headers = [
+            ("x-tapers-catalog-namespace", ns.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+        let response = if let Some(body) = body {
+            match self.writer_request("PUT", &path, Some(body.as_bytes()), &headers) {
+                Err(e @ ClientError::Indeterminate(_)) => {
+                    match self.retry_request("GET", &path, None, &headers) {
+                        Ok(r) if matches!(r.status, 200 | 202) => r,
+                        _ => return Err(e),
+                    }
+                }
+                other => other?,
             }
-        }else{self.retry_request("GET",&path,None,&headers)?};
+        } else {
+            self.retry_request("GET", &path, None, &headers)?
+        };
         if response.status == 404 && change.is_none() {
             return Ok(None);
         }

@@ -3130,23 +3130,32 @@ async fn partial_owner_scenario(committed: bool) {
         .unwrap();
     }
     if !committed {
-        let endpoints=[partial.addr.to_string(),peer.addr.to_string()];
-        let library=serial_b.clone();
-        let ns=Uuid::parse_str(namespace).unwrap();
-        tokio::task::spawn_blocking(move ||{
-            use tape_rs::client::fdb::{FdbClient,management::ManagementIntent};
-            let peer=FdbClient::new([endpoints[1].clone()]).unwrap();
-            let reader=FdbClient::new(endpoints).unwrap();
-            let prepare=reader.prepare_control(&library,ns,json!({"kind":"library-rescan"}));
-            let file=std::env::temp_dir().join(format!("rescan-{}",Uuid::new_v4()));
-            peer.prepare_management(&library,ManagementIntent::LibraryRescan).unwrap().save_new(&file).unwrap();
-            let first=reader.submit_management(&file).unwrap();
-            let replay=reader.submit_management(&file);
+        let endpoints = [partial.addr.to_string(), peer.addr.to_string()];
+        let library = serial_b.clone();
+        let ns = Uuid::parse_str(namespace).unwrap();
+        tokio::task::spawn_blocking(move || {
+            use tape_rs::client::fdb::{FdbClient, management::ManagementIntent};
+            let peer = FdbClient::new([endpoints[1].clone()]).unwrap();
+            let reader = FdbClient::new(endpoints).unwrap();
+            let prepare = reader.prepare_control(&library, ns, json!({"kind":"library-rescan"}));
+            let file = std::env::temp_dir().join(format!("rescan-{}", Uuid::new_v4()));
+            peer.prepare_management(&library, ManagementIntent::LibraryRescan)
+                .unwrap()
+                .save_new(&file)
+                .unwrap();
+            let first = reader.submit_management(&file).unwrap();
+            let replay = reader.submit_management(&file);
             std::fs::remove_file(file).unwrap();
-            assert!(prepare.is_ok() && replay.is_ok(),"prepare {:?}, replay {replay:?}",prepare.err());
-            assert!(first["operation"].is_string(),"{first}");
-            assert_eq!(first["operation"],replay.unwrap()["operation"]);
-        }).await.unwrap();
+            assert!(
+                prepare.is_ok() && replay.is_ok(),
+                "prepare {:?}, replay {replay:?}",
+                prepare.err()
+            );
+            assert!(first["operation"].is_string(), "{first}");
+            assert_eq!(first["operation"], replay.unwrap()["operation"]);
+        })
+        .await
+        .unwrap();
     }
     // Submit on the mounted peer and read back the same identities on the partial owner.
     let logical_path = format!("{prefix}/logical-libraries");
@@ -3420,7 +3429,7 @@ async fn partial_owner_scenario(committed: bool) {
     .await;
     assert_eq!(status, 503, "{body}");
     assert_eq!(body["error"], "writer_route_unavailable");
-    assert_eq!(body["dispatched"],false);
+    assert_eq!(body["dispatched"], false);
     let selection = Uuid::new_v4();
     pool["id"] = json!(selection);
     pool["name"] = json!("selected");
@@ -4601,25 +4610,32 @@ async fn leader_without_local_device_lock_still_assigns_follower() {
     wait_onboard_phase_online(addr, &serial, true).await;
     assert_eq!(follower.gateway_status.lock().unwrap().leader, leader);
     assert_ne!(lock_failures.load(Ordering::Acquire), 0);
-    let scopes=[serial.clone(),format!("@drive/{serial}/DRVL-{suffix}")];
-    let owners=|| scopes.each_ref().map(|scope|{
-        let statuses=follower.attached_statuses.lock().unwrap();
-        let s=statuses.get(scope)?.lock().unwrap();
-        s.executor.as_ref().map(|o|(o.node,o.round))
-    });
-    let original=owners();
+    let scopes = [serial.clone(), format!("@drive/{serial}/DRVL-{suffix}")];
+    let owners = || {
+        scopes.each_ref().map(|scope| {
+            let statuses = follower.attached_statuses.lock().unwrap();
+            let s = statuses.get(scope)?.lock().unwrap();
+            s.executor.as_ref().map(|o| (o.node, o.round))
+        })
+    };
+    let original = owners();
     assert!(original.iter().all(Option::is_some));
-    failed_node.store(0,Ordering::Release);
-    let local=cluster.nodes.iter().find(|n|n.id==leader).unwrap();
-    let until=Instant::now()+Duration::from_secs(12);
+    failed_node.store(0, Ordering::Release);
+    let local = cluster.nodes.iter().find(|n| n.id == leader).unwrap();
+    let until = Instant::now() + Duration::from_secs(12);
     loop {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(owners(),original);
-        if scopes.iter().all(|s|local.attached_statuses.lock().unwrap().contains_key(s)){break;}
-        assert!(Instant::now()<until,"Leader 未补挂");
+        assert_eq!(owners(), original);
+        if scopes
+            .iter()
+            .all(|s| local.attached_statuses.lock().unwrap().contains_key(s))
+        {
+            break;
+        }
+        assert!(Instant::now() < until, "Leader 未补挂");
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(owners(),original);
+    assert_eq!(owners(), original);
     cluster.shutdown();
 }
 
@@ -5200,11 +5216,11 @@ async fn concurrent_conflicting_options_win_while_preflight_is_running() {
     concurrent_preflight(false).await;
 }
 #[tokio::test]
-#[ignore="隔离 FDB"]
-async fn concurrent_same_put_cannot_resume_new_pause(){
+#[ignore = "隔离 FDB"]
+async fn concurrent_same_put_cannot_resume_new_pause() {
     concurrent_preflight(true).await;
 }
-async fn concurrent_preflight(same:bool){
+async fn concurrent_preflight(same: bool) {
     struct HoldDiscovery {
         entered: tokio::sync::mpsc::UnboundedSender<()>,
         release: Mutex<mpsc::Receiver<()>>,
@@ -5250,7 +5266,11 @@ async fn concurrent_preflight(same:bool){
         axum::serve(listener, router).await.unwrap();
     });
 
-    let body = if same {json!({})}else{json!({"name": "losing-choice"})};
+    let body = if same {
+        json!({})
+    } else {
+        json!({"name": "losing-choice"})
+    };
     let request_serial = serial.clone();
     let losing_request = tokio::spawn(async move {
         http_request(
@@ -5280,13 +5300,28 @@ async fn concurrent_preflight(same:bool){
         })
         .await
         .unwrap();
-    if same {catalog.mark_library_onboard_blocked_by_serial(&serial,"initial_inventory_failed").await.unwrap();}
+    if same {
+        catalog
+            .mark_library_onboard_blocked_by_serial(&serial, "initial_inventory_failed")
+            .await
+            .unwrap();
+    }
     release.send(()).unwrap();
     let (status, body) = losing_request.await.unwrap();
     if same {
-        assert!(_node_rx.try_recv().is_err(),"{status} {body}");
-        assert_eq!(catalog.get_library_onboard_by_serial(&serial).await.unwrap().unwrap().reason.as_deref(),Some("initial_inventory_failed"));
-        server.abort();return;
+        assert!(_node_rx.try_recv().is_err(), "{status} {body}");
+        assert_eq!(
+            catalog
+                .get_library_onboard_by_serial(&serial)
+                .await
+                .unwrap()
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("initial_inventory_failed")
+        );
+        server.abort();
+        return;
     }
     assert_eq!(status, 409, "{body}");
     assert_eq!(body["error"], "onboard_conflict");
@@ -6392,35 +6427,70 @@ async fn partial_pr_and_duplicate_drive_claims_reject_put_before_registration() 
 }
 
 #[tokio::test]
-#[ignore="隔离 FDB 与模拟设备"]
+#[ignore = "隔离 FDB 与模拟设备"]
 async fn conflicting_dte_identity_rejects_foreign_drive() {
     reject_identity_conflict(None).await;
 }
 
 #[tokio::test]
-#[ignore="隔离 FDB 与模拟设备"]
+#[ignore = "隔离 FDB 与模拟设备"]
 async fn conflicting_vpd_type_rejects_drive() {
     reject_identity_conflict(Some(8)).await;
 }
 
-async fn reject_identity_conflict(vpd:Option<u8>){
-    use tape_rs::scsi::{cdb::opcode,onboarding_test_fixture::SimQuirks};
+async fn reject_identity_conflict(vpd: Option<u8>) {
+    use tape_rs::scsi::{cdb::opcode, onboarding_test_fixture::SimQuirks};
     boot_fdb();
-    let catalog=Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
-    let serial="IDENTITY-A";
-    let a=SimLibrary::with_serials(serial,vec!["D1".into()],2,1);
-    let b=SimLibrary::with_serials("IDENTITY-B",vec!["D1".into()],2,1);
+    let catalog =
+        Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
+    let serial = "IDENTITY-A";
+    let a = SimLibrary::with_serials(serial, vec!["D1".into()], 2, 1);
+    let b = SimLibrary::with_serials("IDENTITY-B", vec!["D1".into()], 2, 1);
     a.enable_changer_pr();
-    a.set_quirks(SimQuirks{dvcid_vendor_model:vpd.is_none(),..Default::default()});
-    b.set_quirks(SimQuirks{drive_vpd_type:vpd,..Default::default()});
-    let topology=SimTopology::new();
-    topology.attach_changer(1,"/dev/sg10",&a,1,None);
-    topology.attach_drive(2,"/dev/sg11",&b,0,2,None);
-    let cluster=ClusterHarness::start_zero_library(catalog.clone(),topology.clone()).await;
-    let (status,body)=http_request(cluster.follower_addr(),"PUT",&format!("/admin/libraries/{serial}/onboarding"),&[],Some(&json!({}))).await;
-    if status==202 {wait_onboard_phase_online(cluster.follower_addr(),serial,true).await;}
-    assert!(matches!(status,409|412),"{status} {body} {:?}",topology.command_log().iter().filter(|(_,_,op)|*op==opcode::PERSISTENT_RESERVE_OUT).collect::<Vec<_>>());
-    assert!(catalog.get_library_onboard_by_serial(serial).await.unwrap().is_none());
-    assert!(!topology.command_log().iter().any(|(_,_,op)|*op==opcode::PERSISTENT_RESERVE_OUT));
+    a.set_quirks(SimQuirks {
+        dvcid_vendor_model: vpd.is_none(),
+        ..Default::default()
+    });
+    b.set_quirks(SimQuirks {
+        drive_vpd_type: vpd,
+        ..Default::default()
+    });
+    let topology = SimTopology::new();
+    topology.attach_changer(1, "/dev/sg10", &a, 1, None);
+    topology.attach_drive(2, "/dev/sg11", &b, 0, 2, None);
+    let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology.clone()).await;
+    let (status, body) = http_request(
+        cluster.follower_addr(),
+        "PUT",
+        &format!("/admin/libraries/{serial}/onboarding"),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    if status == 202 {
+        wait_onboard_phase_online(cluster.follower_addr(), serial, true).await;
+    }
+    assert!(
+        matches!(status, 409 | 412),
+        "{status} {body} {:?}",
+        topology
+            .command_log()
+            .iter()
+            .filter(|(_, _, op)| *op == opcode::PERSISTENT_RESERVE_OUT)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        catalog
+            .get_library_onboard_by_serial(serial)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !topology
+            .command_log()
+            .iter()
+            .any(|(_, _, op)| *op == opcode::PERSISTENT_RESERVE_OUT)
+    );
     cluster.shutdown();
 }

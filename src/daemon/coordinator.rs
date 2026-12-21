@@ -197,10 +197,10 @@ impl Coordinator {
     }
 
     /// Attach local workers without renewing or losing remote capability leases.
-    pub(super) fn inherit_scheduler(&mut self, mut previous:Self) {
-        self.capabilities=std::mem::take(&mut previous.capabilities);
-        self.placement=previous.placement.take();
-        self.next_assign=previous.next_assign;
+    pub(super) fn inherit_scheduler(&mut self, mut previous: Self) {
+        self.capabilities = std::mem::take(&mut previous.capabilities);
+        self.placement = previous.placement.take();
+        self.next_assign = previous.next_assign;
     }
 
     pub(super) fn set_scope(&mut self, scope: String) {

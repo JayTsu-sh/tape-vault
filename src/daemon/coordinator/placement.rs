@@ -72,7 +72,10 @@ pub(crate) fn with_reclaim_pairs(
                     + usize::from(right.owner != Some(*node));
                 let load = libraries
                     .iter()
-                    .filter(|(id,library)| (physical.is_none() || drive_scope_parts(id).is_some()) && library.owner == Some(*node))
+                    .filter(|(id, library)| {
+                        (physical.is_none() || drive_scope_parts(id).is_some())
+                            && library.owner == Some(*node)
+                    })
                     .count();
                 let preserved = left.owner == Some(*node) && right.owner == Some(*node);
                 let (imbalance, migrations) = if let Some(mut trial) = local.clone() {
@@ -320,11 +323,17 @@ mod tests {
     }
 
     #[test]
-    fn reclaim_pair_ignores_changer_load(){
-        let input=libraries(&[("A",&[2],Some(2)),("B",&[2],Some(2)),("@drive/A/a",&[1,2],Some(1)),("@drive/A/b",&[1,2],Some(2)),("@drive/B/a",&[1],Some(1))]);
-        let mut plan=Plan::default();
-        let targets=plan.resolve(input,vec![("@drive/A/a".into(),"@drive/A/b".into())]);
-        assert_eq!(targets["@drive/A/a"],2);
+    fn reclaim_pair_ignores_changer_load() {
+        let input = libraries(&[
+            ("A", &[2], Some(2)),
+            ("B", &[2], Some(2)),
+            ("@drive/A/a", &[1, 2], Some(1)),
+            ("@drive/A/b", &[1, 2], Some(2)),
+            ("@drive/B/a", &[1], Some(1)),
+        ]);
+        let mut plan = Plan::default();
+        let targets = plan.resolve(input, vec![("@drive/A/a".into(), "@drive/A/b".into())]);
+        assert_eq!(targets["@drive/A/a"], 2);
     }
     #[test]
     fn reclaim_pair_avoids_unrelated_migration() {

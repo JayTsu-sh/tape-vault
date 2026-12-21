@@ -16,7 +16,7 @@ use crate::error::{Result, TapeError};
 use crate::ltfs::index_projection::VolumePathRecord;
 use crate::ltfs::volume::LtfsVolume;
 use crate::scsi::device::ScsiDevice;
-use crate::scsi::inquiry::{enumerate_sg_nodes, read_unit_serial_checked,standard_inquiry};
+use crate::scsi::inquiry::{enumerate_sg_nodes, read_unit_serial_checked, standard_inquiry};
 use crate::scsi::reservation::{self, ReservationKey, ownership_lost};
 use crate::scsi::transport::ScsiTransport;
 use crate::tape::commands::TapeDrive;
@@ -93,8 +93,10 @@ impl SgProvider {
             let Ok(dev) = ScsiDevice::open(p) else {
                 continue;
             };
-            let Ok(inquiry)=standard_inquiry(&dev) else { continue; };
-            let Ok(serial) = read_unit_serial_checked(&dev,inquiry.peripheral_type) else {
+            let Ok(inquiry) = standard_inquiry(&dev) else {
+                continue;
+            };
+            let Ok(serial) = read_unit_serial_checked(&dev, inquiry.peripheral_type) else {
                 continue;
             };
             if self.changer_serial.as_deref() == Some(serial.as_str()) && changer_port.is_none() {
@@ -113,7 +115,14 @@ impl SgProvider {
                 }
             }
             if let Some(i) = wanted.iter().position(|(s, _)| *s == serial) {
-                if inquiry.peripheral_type != match wanted[i].1 {DeviceKind::Changer=>8, DeviceKind::Drive=>1} {continue;}
+                if inquiry.peripheral_type
+                    != match wanted[i].1 {
+                        DeviceKind::Changer => 8,
+                        DeviceKind::Drive => 1,
+                    }
+                {
+                    continue;
+                }
                 if wanted[i].1 == DeviceKind::Changer
                     && crate::scsi::inquiry::fc_target_port(&path)?.as_ref()
                         != changer_port.as_ref()

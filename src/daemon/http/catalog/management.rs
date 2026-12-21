@@ -42,7 +42,7 @@ pub(super) async fn prepare(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let route = match queries::file_route(&ctx,&serial,"library_not_found").await {
+    let route = match queries::file_route(&ctx, &serial, "library_not_found").await {
         Ok(route) => route,
         Err(r) => return r,
     };
@@ -75,7 +75,7 @@ pub(super) async fn admit(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let route = match nodes::local_writer_route(&ctx,&serial).await {
+    let route = match nodes::local_writer_route(&ctx, &serial).await {
         Ok(route) => route,
         Err(r) => return r,
     };
