@@ -614,7 +614,12 @@ impl Worker {
         .map_err(catalog)?;
         if !authorized {
             active.pending_inventory = None;
-            active.inventory_due = Instant::now() + INVENTORY_INTERVAL;
+            active.inventory_due = Instant::now()
+                + if active.onboarding_confirmed {
+                    INVENTORY_INTERVAL
+                } else {
+                    Duration::from_secs(1)
+                };
             return Ok(());
         }
         if let Some(sample) = &active.pending_inventory
