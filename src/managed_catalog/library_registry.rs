@@ -2636,7 +2636,7 @@ mod tests {
         let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
         let _network = unsafe { foundationdb::boot() };
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
-        for register_issued in [false, true] {
+        for ordinary_issued in [None, Some(false), Some(true)] {
             let namespace = Uuid::new_v4();
             let serial = format!("FC-DRAIN-{namespace}");
             let drive = format!("D-{namespace}");
@@ -2726,10 +2726,128 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            let read_proof = || {
+                BTreeMap::from([
+                    (
+                        serial.clone(),
+                        reservation::read_fc_registration_evidence(&alternate_path).unwrap(),
+                    ),
+                    (
+                        drive.clone(),
+                        reservation::read_fc_registration_evidence(&drive_b).unwrap(),
+                    ),
+                ])
+            };
+            let Some(register_issued) = ordinary_issued else {
+                // Worker A passed its outer admission, then the switch froze progress.
+                assert!(
+                    catalog
+                        .may_advance_onboard_device(&serial, &drive)
+                        .await
+                        .unwrap()
+                );
+                let token = catalog
+                    .start_onboard_fc_switch(&record, None)
+                    .await
+                    .unwrap();
+                assert!(
+                    !catalog
+                        .may_advance_onboard_device(&serial, &drive)
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    matches!(
+                        catalog
+                            .begin_drive_read_recovery(&serial, route, &drive, a)
+                            .await,
+                        Err(CatalogError::OnboardPaused)
+                    ),
+                    "冻结后旧恢复仍能清除首次围栏日志"
+                );
+                catalog
+                    .commit_onboard_fc_switch(&record, token, alternate, &read_proof(), None)
+                    .await
+                    .unwrap();
+                let authority = catalog
+                    .get_active_managed_library(&serial)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .0;
+                catalog
+                    .confirm_onboard_raft_registration_at(&authority.to_library_config(), 1, 15)
+                    .await
+                    .unwrap();
+                let observed = reservation::read_handoff_status(&drive_b).unwrap();
+                assert!(matches!(
+                    catalog
+                        .begin_drive_read_fence_on_target(
+                            &serial,
+                            route,
+                            &drive,
+                            b,
+                            &observed,
+                            reservation::FcPrNexus::read(&drive_b)
+                        )
+                        .await
+                        .unwrap(),
+                    DeviceFencePlan::Initial { .. }
+                ));
+                let issue = Uuid::new_v4();
+                catalog
+                    .update_initial_registration(
+                        &serial,
+                        route,
+                        &drive,
+                        b,
+                        issue,
+                        InitialRegistrationUpdate::IssueFrom(
+                            reservation::FcPrNexus::read(&drive_b).unwrap(),
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    reservation::fence_initial_registrations(
+                        &drive_b,
+                        &observed.keys,
+                        None,
+                        b.reservation()
+                    )
+                    .unwrap(),
+                    FenceOutcome::Fenced { .. }
+                ));
+                catalog
+                    .update_initial_registration(
+                        &serial,
+                        route,
+                        &drive,
+                        b,
+                        issue,
+                        InitialRegistrationUpdate::Confirm,
+                    )
+                    .await
+                    .unwrap();
+                catalog
+                    .begin_drive_read_recovery(&serial, route, &drive, b)
+                    .await
+                    .unwrap();
+                catalog
+                    .confirm_idle_read_drive(&serial, route, &drive, b, (0, 0))
+                    .await
+                    .unwrap();
+                continue;
+            };
             catalog
                 .begin_drive_read_recovery(&serial, route, &drive, a)
                 .await
                 .unwrap();
+            // In the opposite order the journal is gone, so wait for Idle.
+            assert!(matches!(
+                catalog.start_onboard_fc_switch(&record, None).await,
+                Err(CatalogError::OnboardPaused)
+            ));
             catalog
                 .confirm_idle_read_drive(&serial, route, &drive, a, (0, 0))
                 .await
@@ -2757,18 +2875,6 @@ mod tests {
             }
 
             let start = catalog.start_onboard_fc_switch(&record, None).await;
-            let read_proof = || {
-                BTreeMap::from([
-                    (
-                        serial.clone(),
-                        reservation::read_fc_registration_evidence(&alternate_path).unwrap(),
-                    ),
-                    (
-                        drive.clone(),
-                        reservation::read_fc_registration_evidence(&drive_b).unwrap(),
-                    ),
-                ])
-            };
             if let Ok(token) = start {
                 let issue = catalog
                     .update_ordinary_device_fence(&serial, route, &drive, b, issue, true)

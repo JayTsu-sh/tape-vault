@@ -1838,6 +1838,9 @@ impl ManagedCatalog {
                 requests::retry_result(
                     async {
                         let ns = fencing_namespace(&tr, serial, route, drive).await?;
+                        // Conflict with Preparing before retiring the initial PR evidence.
+                        library_registry::require_device_onboard_advance_at(&tr, serial, drive)
+                            .await?;
                         require_read_role(&tr, ns, drive).await?;
                         let record = current(&tr, &owner_key(ns, serial, drive))
                             .await?
