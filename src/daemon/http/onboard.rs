@@ -1837,6 +1837,7 @@ struct ProductionAttachBackend {
     rt: tokio::runtime::Runtime,
     config: Arc<LibraryAttachConfig>,
     absence_slot: Arc<tokio::sync::Semaphore>,
+    local_lock_failures:std::sync::Mutex<BTreeSet<String>>,
 }
 
 impl ProductionAttachBackend {
@@ -1844,6 +1845,7 @@ impl ProductionAttachBackend {
         Self {
             rt,
             config: Arc::new(config),
+            local_lock_failures:Default::default(),
             absence_slot: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
@@ -1905,6 +1907,7 @@ impl AttachBackend for ProductionAttachBackend {
             return;
         };
         let config = self.config.clone();
+        let lock_failed=self.local_lock_failures.lock().unwrap_or_else(|e|e.into_inner()).contains(&notice.serial);
         self.rt.spawn(async move {
             let DeviceAbsenceNotice {
                 serial,
@@ -1914,7 +1917,7 @@ impl AttachBackend for ProductionAttachBackend {
                 completion,
             } = notice;
             if let Err(reason) =
-                inspect_device_absence(&config, &serial, &device, &observation, minimum_absence)
+                inspect_device_absence(&config, &serial, &device, &observation, minimum_absence,lock_failed)
                     .await
             {
                 warn!("复核带库 {serial} 设备 {device} 的探测状态失败：{reason}");
@@ -2055,8 +2058,13 @@ impl AttachBackend for ProductionAttachBackend {
                     .onboard_attachment_fc_revision(&authoritative),
             )
             .map_err(|error| format!("fc_binding_unavailable: {error}"))?;
-        let locks = (self.config.lock_devices)(&authoritative)
-            .map_err(|e| format!("device_lock_failed: {e}"))?;
+        let locks = (self.config.lock_devices)(&authoritative);
+        {
+            let mut failed=self.local_lock_failures.lock().unwrap_or_else(|e|e.into_inner());
+            if locks.is_err(){failed.insert(authoritative.changer_serial.clone());}
+            else {failed.remove(&authoritative.changer_serial);}
+        }
+        let locks=locks.map_err(|e| format!("device_lock_failed: {e}"))?;
         let locks = Arc::new(std::sync::Mutex::new(locks));
         let mut spawned = match spawn_library_actors(&self.config, &authoritative, route, &locks) {
             Ok(spawned) => spawned,
@@ -2104,6 +2112,7 @@ async fn inspect_device_absence(
     device: &str,
     observation: &DeviceAbsenceObservation,
     minimum_absence: Duration,
+    lock_failed:bool,
 ) -> std::result::Result<(), String> {
     if !observation.active.load(Ordering::Acquire) {
         return Ok(());
@@ -2142,7 +2151,9 @@ async fn inspect_device_absence(
     if observation.visible {
         return Ok(());
     }
-    let reason = format!("device_not_visible({device}): 暂无可唯一绑定设备的在线执行节点");
+    let reason = if lock_failed {
+        format!("device_lock_failed: 本机锁冲突且集群暂无设备 {device} 的候选节点")
+    }else{format!("device_not_visible({device}): 暂无可唯一绑定设备的在线执行节点")};
     config
         .catalog
         .mark_onboard_device_absent(&record, &observation.active, &reason)

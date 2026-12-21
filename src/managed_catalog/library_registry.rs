@@ -2134,6 +2134,9 @@ impl ManagedCatalog {
         serial: &str,
         reason: &str,
     ) -> Result<Option<LibraryOnboardRecord>> {
+        // A local flock failure carries no cluster authority. Only the
+        // leader's sustained no-candidate observation may pause this library.
+        if reason.split(':').next()==Some("device_lock_failed"){return Ok(None);}
         self.update_library_onboard_blocked_by_serial(serial, reason, None, None, true)
             .await
     }
@@ -3136,6 +3139,22 @@ mod tests {
         for same in [false,true]{check_changer_rebind(&catalog,Some(true),same,true,true).await;}
     }
 
+    #[tokio::test]
+    #[ignore="隔离 FDB"]
+    async fn attachment_failure_keeps_cluster_progress(){pending_non_fc(true).await;}
+    async fn pending_non_fc(attachment:bool){
+        let _net=unsafe{foundationdb::boot()};
+        let catalog=ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap();
+        let serial="NFC";
+        let LibraryOnboardOutcome::Admitted{route,record,library}=catalog.admit_library_onboard(LibraryOnboardInput{namespace:Uuid::new_v4(),changer_serial:serial.into(),drive_serials:vec!["D1".into()],name:None,changer_target_port:None,requested_changer_target_port:None,auto_resume:Some(true)}).await.unwrap() else{panic!()};
+        catalog.confirm_onboard_raft_registration(&library.to_library_config()).await.unwrap();
+        if attachment{
+            catalog.mark_initial_attachment_blocked(serial,"device_lock_failed").await.unwrap();
+            assert_eq!(catalog.get_library_onboard_by_serial(serial).await.unwrap(),Some(record));
+        }else{
+            assert!(matches!(catalog.begin_drive_ha_release(serial,route,Uuid::new_v4()).await,Err(CatalogError::OnboardPaused)));
+        }
+    }
     async fn check_changer_rebind(
         catalog: &ManagedCatalog,
         takeover_issued: Option<bool>,
