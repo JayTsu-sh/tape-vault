@@ -3091,16 +3091,195 @@ async fn partial_owner_reads_remote_library_inventory_from_fdb() {
     .await;
     assert_eq!(status, 400, "{body}");
     let addr = partial.addr;
-    let namespace = namespace.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let sdk = tape_rs::client::fdb::FdbClient::new([addr.to_string()]).unwrap();
-        let page = sdk.tape_page(&serial_b, &namespace, None, None).unwrap();
-        assert_eq!(page["items"][0]["barcode"], barcode);
-        let tape = sdk.tape(&serial_b, &namespace, None, barcode).unwrap();
-        assert_eq!(tape["tape"]["barcode"], barcode);
+    {
+        let namespace = namespace.to_owned();
+        let serial_b = serial_b.clone();
+        tokio::task::spawn_blocking(move || {
+            let sdk = tape_rs::client::fdb::FdbClient::new([addr.to_string()]).unwrap();
+            let page = sdk.tape_page(&serial_b, &namespace, None, None).unwrap();
+            assert_eq!(page["items"][0]["barcode"], barcode);
+            let tape = sdk.tape(&serial_b, &namespace, None, barcode).unwrap();
+            assert_eq!(tape["tape"]["barcode"], barcode);
+        })
+        .await
+        .unwrap();
+    }
+    // Submit on the mounted peer and read back the same identities on the partial owner.
+    let logical_path = format!("{prefix}/logical-libraries");
+    let (status, list) = http_request(peer.addr, "GET", &logical_path, &correct, None).await;
+    assert_eq!(status, 200, "{list}");
+    let resources = &list["unallocated_resources"];
+    let ll_id = Uuid::new_v4();
+    let (status, body) = http_request(
+        peer.addr,
+        "POST",
+        &logical_path,
+        &correct,
+        Some(&json!({
+            "version": 1, "id": ll_id, "name": "tenant-a",
+            "resources": {
+                "drives": [drive_b],
+                "storage_slots": [resources["storage_slots"][1]],
+                "ie_slots": resources["ie_slots"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let pool_id = Uuid::new_v4();
+    let ll_id_str = ll_id.to_string();
+    let scoped = [
+        ("x-tapers-catalog-namespace", namespace),
+        ("x-tapers-logical-library", ll_id_str.as_str()),
+    ];
+    let mut pool = json!({
+        "version": 1,
+        "id": pool_id,
+        "name": "archive-pool",
+        "file_limit": 1000,
+        "created_at_millis": 1_700_000_000_000u64,
+        "policy": {
+            "media_restriction": "none",
+            "mount_limit": 0,
+            "low_space_warning_enabled": false,
+            "low_space_warning_threshold": 0,
+            "no_space_warning_enabled": false
+        }
+    });
+    let (status, body) = http_request(
+        peer.addr,
+        "POST",
+        &format!("{prefix}/pools"),
+        &scoped,
+        Some(&pool),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let selected_barcode = "RO0002L8";
+    library_b
+        .insert_cartridge(SimCartridge::blank(selected_barcode, 1024), 1)
+        .unwrap();
+    let operation = Uuid::new_v4();
+    let epoch = context["window"]["accepting"].as_u64().unwrap();
+    let rescan = json!({
+        "version": 1, "library": serial_b, "namespace": namespace,
+        "epoch": epoch, "operation": operation, "change": {"kind": "library-rescan"}
+    });
+    let (status, body) = http_request(
+        peer.addr,
+        "POST",
+        &format!("{prefix}/library/rescan"),
+        &correct,
+        Some(&rescan),
+    )
+    .await;
+    assert_eq!(status, 202, "{body}");
+    let task = format!("tasks/{epoch}/{operation}");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let (status, body) = http_request(
+                peer.addr,
+                "GET",
+                &format!("{prefix}/{task}"),
+                &correct,
+                None,
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            match body["status"].as_str() {
+                Some("succeeded") => break,
+                Some("queued" | "running") => tokio::time::sleep(Duration::from_millis(50)).await,
+                _ => panic!("rescan failed: {body}"),
+            }
+        }
     })
     .await
     .unwrap();
+    let preview =
+        json!({"version":1,"name":"selected","file_limit":1000,"tapes":[selected_barcode]});
+    let (status, body) = http_request(
+        partial.addr,
+        "POST",
+        &format!("{prefix}/pool-create/preview"),
+        &scoped,
+        Some(&preview),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "eligible");
+    let (status, body) = http_request(
+        partial.addr,
+        "POST",
+        &format!("{prefix}/library/rescan"),
+        &correct,
+        Some(&rescan),
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"], "library_not_found");
+    let selection = Uuid::new_v4();
+    pool["id"] = json!(selection);
+    pool["name"] = json!("selected");
+    pool["tapes"] = json!([selected_barcode]);
+    let (status, body) = http_request(
+        peer.addr,
+        "POST",
+        &format!("{prefix}/pools"),
+        &scoped,
+        Some(&pool),
+    )
+    .await;
+    assert_eq!(status, 202, "{body}");
+    let receipt = format!("pool-create/{selection}");
+    let show = format!("pools/{pool_id}");
+    for resource in [
+        receipt.as_str(),
+        task.as_str(),
+        "tasks",
+        "pools",
+        show.as_str(),
+    ] {
+        let headers = if resource.starts_with("pool") {
+            &scoped[..]
+        } else {
+            &correct[..]
+        };
+        let path = format!("{prefix}/{resource}");
+        let (status, body) = http_request(partial.addr, "GET", &path, headers, None).await;
+        assert_eq!(status, 200, "{resource}: {body}");
+        if resource == receipt {
+            assert_eq!(body["id"], selection.to_string());
+        } else if resource == task {
+            assert_eq!(body["operation"], operation.to_string());
+        } else if resource == show {
+            assert_eq!(body["pool"]["id"], pool_id.to_string());
+        } else {
+            assert!(!body["items"].as_array().unwrap().is_empty());
+        }
+        let (status, body) = http_request(partial.addr, "GET", &path, &wrong, None).await;
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"], "namespace_changed");
+        let (status, body) = http_request(
+            partial.addr,
+            "GET",
+            &format!("/libraries/ABSENT-{suffix}/admin/{resource}"),
+            headers,
+            None,
+        )
+        .await;
+        assert_eq!(status, 404, "{body}");
+        assert_eq!(body["error"], "library_not_found");
+    }
+    let (status, body) = http_request(
+        partial.addr,
+        "GET",
+        &format!("{prefix}/{receipt}"),
+        &correct,
+        None,
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"], "pool_creation_not_found");
     cluster.shutdown();
 }
 
@@ -3866,7 +4045,16 @@ async fn metadata_only_router_refreshes_routes_after_online_onboarding() {
     )
     .await;
     assert_eq!(status, 404);
-    for resource in ["drives", "nodes", "tapes"] {
+    for resource in [
+        "drives",
+        "nodes",
+        "tapes",
+        "tasks",
+        "pools",
+        "pool-create/unknown",
+        "tasks/1/unknown",
+        "pools/example",
+    ] {
         let (status, body) = http_request(
             scoped_addr,
             "GET",
@@ -3878,6 +4066,16 @@ async fn metadata_only_router_refreshes_routes_after_online_onboarding() {
         assert_eq!(status, 404, "{resource}: {body}");
         assert_eq!(body["error"], "library_not_found");
     }
+    let (status, body) = http_request(
+        scoped_addr,
+        "POST",
+        &format!("/libraries/{lib_serial}/admin/pool-create/preview"),
+        &[("x-tapers-catalog-namespace", ns_header.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"], "library_not_found");
     scoped_task.abort();
     task.abort();
 }

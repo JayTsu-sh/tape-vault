@@ -150,13 +150,9 @@ pub(super) async fn list(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let _permit = match budget(&ctx) {
-        Ok(p) => p,
-        Err(r) => return *r,
-    };
-    let expected = match route(&ctx, &serial) {
-        Ok(v) => v,
-        Err(r) => return *r,
+    let (_permit, expected) = match super::queries::scoped_metadata(&ctx, &serial).await {
+        Ok(scope) => scope,
+        Err(response) => return *response,
     };
     if let Err(r) = namespace(request.headers(), expected) {
         return *r;
@@ -233,13 +229,9 @@ pub(super) async fn show(
     Path((serial, selector)): Path<(String, String)>,
     request: Request,
 ) -> Response {
-    let _permit = match budget(&ctx) {
-        Ok(p) => p,
-        Err(r) => return *r,
-    };
-    let expected = match route(&ctx, &serial) {
-        Ok(v) => v,
-        Err(r) => return *r,
+    let (_permit, expected) = match super::queries::scoped_metadata(&ctx, &serial).await {
+        Ok(scope) => scope,
+        Err(response) => return *response,
     };
     if let Err(r) = namespace(request.headers(), expected) {
         return *r;
@@ -337,12 +329,8 @@ pub(super) async fn preview_create(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let _permit = match budget(&ctx) {
-        Ok(permit) => permit,
-        Err(response) => return *response,
-    };
-    let expected = match route(&ctx, &serial) {
-        Ok(route) => route,
+    let (_permit, expected) = match super::queries::scoped_metadata(&ctx, &serial).await {
+        Ok(scope) => scope,
         Err(response) => return *response,
     };
     if let Err(response) = namespace(request.headers(), expected) {
@@ -499,12 +487,8 @@ pub(super) async fn create_status(
     Path((serial, id)): Path<(String, String)>,
     request: Request,
 ) -> Response {
-    let _permit = match budget(&ctx) {
-        Ok(permit) => permit,
-        Err(response) => return *response,
-    };
-    let expected = match route(&ctx, &serial) {
-        Ok(route) => route,
+    let (_permit, expected) = match super::queries::scoped_metadata(&ctx, &serial).await {
+        Ok(scope) => scope,
         Err(response) => return *response,
     };
     if let Err(response) = namespace(request.headers(), expected) {
@@ -818,13 +802,9 @@ pub(super) async fn task(
     Path((serial, epoch, id)): Path<(String, String, String)>,
     request: Request,
 ) -> Response {
-    let _permit = match budget(&ctx) {
-        Ok(p) => p,
-        Err(r) => return *r,
-    };
-    let expected = match route(&ctx, &serial) {
-        Ok(v) => v,
-        Err(r) => return *r,
+    let (_permit, expected) = match super::queries::scoped_metadata(&ctx, &serial).await {
+        Ok(scope) => scope,
+        Err(response) => return *response,
     };
     if let Err(r) = namespace(request.headers(), expected) {
         return *r;
@@ -848,13 +828,9 @@ pub(super) async fn tasks(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let _permit = match budget(&ctx) {
-        Ok(p) => p,
-        Err(r) => return *r,
-    };
-    let expected = match route(&ctx, &serial) {
-        Ok(v) => v,
-        Err(r) => return *r,
+    let (_permit, expected) = match super::queries::scoped_metadata(&ctx, &serial).await {
+        Ok(scope) => scope,
+        Err(response) => return *response,
     };
     if let Err(r) = namespace(request.headers(), expected) {
         return *r;

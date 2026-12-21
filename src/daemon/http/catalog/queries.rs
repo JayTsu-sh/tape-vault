@@ -32,7 +32,7 @@ pub(super) fn scoped(
     known_query(request, allowed)?;
     Ok((permit, route))
 }
-async fn scoped_metadata(
+pub(super) async fn scoped_metadata(
     ctx: &Context,
     serial: &str,
 ) -> Result<(OwnedSemaphorePermit, ActiveLibraryRoute), Box<Response>> {
