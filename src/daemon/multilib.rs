@@ -349,6 +349,7 @@ struct ReclaimPlacementPoll {
     next: Instant,
     after: Option<String>,
     refresh_first: BTreeSet<String>,
+    checked: BTreeSet<String>,
     pending: Option<(u64, String, Receiver<ReclaimPlacementReply>)>,
 }
 
@@ -360,7 +361,43 @@ impl ReclaimPlacementPoll {
             next: now,
             after: None,
             refresh_first: BTreeSet::new(),
+            checked: BTreeSet::new(),
             pending: None,
+        }
+    }
+
+    fn can_pair(controls: &BTreeMap<String, ControlState>, serial: &str) -> bool {
+        if serial.starts_with('@') {
+            return false;
+        }
+        let prefix = format!("@drive/{serial}/");
+        controls
+            .range(prefix.clone()..)
+            .take(2)
+            .filter(|(scope, _)| scope.starts_with(&prefix))
+            .count()
+            == 2
+    }
+
+    fn preserve_unchecked_owners(
+        &self,
+        controls: &BTreeMap<String, ControlState>,
+        input: &mut BTreeMap<String, placement::Library>,
+    ) {
+        if self.term.is_none() {
+            return;
+        }
+        // Only constrain voluntary placement. An expired owner is absent
+        // from placement_input, so takeover keeps all eligible candidates.
+        for (scope, library) in input {
+            if let Some(owner) = library.owner
+                && library.candidates.contains(&owner)
+                && let Some((serial, _)) = placement::drive_scope_parts(scope)
+                && !self.checked.contains(serial)
+                && Self::can_pair(controls, serial)
+            {
+                library.candidates.retain(|node| *node == owner);
+            }
         }
     }
 
@@ -374,6 +411,7 @@ impl ReclaimPlacementPoll {
     ) {
         if self.term != leader_term {
             self.term = leader_term;
+            self.checked.clear();
             self.refresh_first.extend(std::mem::take(pairs).into_keys());
             if let Some((_, serial, _)) = self.pending.take() {
                 self.refresh_first.insert(serial);
@@ -393,10 +431,12 @@ impl ReclaimPlacementPoll {
                                 && controls.contains_key(&source)
                                 && controls.contains_key(&destination)
                             {
+                                self.checked.insert(serial.clone());
                                 pairs.insert(serial.clone(), (source, destination));
                             }
                         }
                         Ok(None) => {
+                            self.checked.insert(serial.clone());
                             pairs.remove(serial);
                         }
                         Err(reason) => log::debug!("查询带库 {serial} 的回收布局失败：{reason}"),
@@ -412,18 +452,7 @@ impl ReclaimPlacementPoll {
             return;
         }
         self.next = now + Duration::from_secs(1);
-        let eligible = |serial: &&String| {
-            if serial.starts_with('@') {
-                return false;
-            }
-            let prefix = format!("@drive/{serial}/");
-            controls
-                .range(prefix.clone()..)
-                .take(2)
-                .filter(|(scope, _)| scope.starts_with(&prefix))
-                .count()
-                == 2
-        };
+        let eligible = |serial: &&String| Self::can_pair(controls, serial);
         let priority = std::iter::from_fn(|| self.refresh_first.pop_first())
             .find(|serial| controls.contains_key(serial) && eligible(&serial));
         let serial = priority.or_else(|| {
@@ -1848,7 +1877,8 @@ pub fn run_with_library_hook(
             .filter(|(id, _)| id.as_str() != GATEWAY)
             .map(|(id, r)| (id, &r.coordinator))
             .chain(remote_schedulers.iter());
-        let placement_input: BTreeMap<_, _> = coordinators
+        #[allow(unused_mut)]
+        let mut placement_input: BTreeMap<_, _> = coordinators
             .clone()
             .map(|(id, coordinator)| (id.clone(), coordinator.placement_input(&state.controls[id])))
             .collect();
@@ -1945,6 +1975,7 @@ pub fn run_with_library_hook(
                 hook,
                 &mut reclaim_placements,
             );
+            reclaim_placement_poll.preserve_unchecked_owners(&state.controls, &mut placement_input);
         }
         #[cfg(feature = "fdb")]
         let pairs = reclaim_placements.values().cloned().collect();
@@ -3971,6 +4002,41 @@ mod tests {
             )
             .unwrap();
         }
+        // A first-time leader has no old pairs to prioritize. The last
+        // library must not move healthy owners before its first FDB read.
+        let mut cold = ReclaimPlacementPoll::new(next);
+        let (cold_hook, _rx) = mpsc::channel();
+        let mut empty = BTreeMap::new();
+        cold.poll(next, Some(3), &state.controls, &cold_hook, &mut empty);
+        let owners = |candidates: BTreeSet<u64>| {
+            BTreeMap::from([
+                (
+                    source.clone(),
+                    placement::Library {
+                        owner: Some(1),
+                        candidates: [1, 2].into(),
+                    },
+                ),
+                (
+                    destination.clone(),
+                    placement::Library {
+                        owner: Some(1),
+                        candidates,
+                    },
+                ),
+            ])
+        };
+        let mut planner = placement::Plan::default();
+        let resolve = |mut input: BTreeMap<String, placement::Library>,
+                       planner: &mut placement::Plan| {
+            cold.preserve_unchecked_owners(&state.controls, &mut input);
+            planner.resolve(input, vec![]).clone()
+        };
+        assert_eq!(
+            resolve(owners([1, 2].into()), &mut planner),
+            BTreeMap::from([(source.clone(), 1), (destination.clone(), 1)])
+        );
+        assert_eq!(resolve(owners([2].into()), &mut planner)[&destination], 2);
         poll.poll(next, Some(2), &state.controls, &hook, &mut pairs);
         assert!(
             old_reply
