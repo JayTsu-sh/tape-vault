@@ -1453,6 +1453,16 @@ fn source_evidence(
     }
 }
 
+// Both the authorization location and the stronger motion proof are derived
+// from the same conflict-protected inventory in one read-only decision.
+pub(super) struct MoveSourceObservation {
+    pub(super) placement: Option<(
+        StoragePlacementProof,
+        Option<crate::changer::element::ElementAddressMap>,
+    )>,
+    pub(super) storage_address: Option<u16>,
+}
+
 pub(super) async fn current_move_source_at(
     tr: &Transaction,
     ns: Uuid,
@@ -1460,19 +1470,55 @@ pub(super) async fn current_move_source_at(
     barcode: &str,
     robot_only: bool,
     from_ie: bool,
+) -> Result<Option<MoveSourceObservation>> {
+    let Some((claim, inventory)) = current_changer_inventory_at(tr, ns, serial).await? else {
+        return Ok(None);
+    };
+    let observed = &inventory.observation;
+    let volume = observed
+        .volumes
+        .iter()
+        .find(|volume| volume.barcode == barcode);
+    let placement = move_source_proof(
+        tr,
+        ns,
+        serial,
+        robot_only,
+        from_ie,
+        (claim, observed),
+        volume,
+    )
+    .await?;
+    let storage_address =
+        if placement.is_none() && !from_ie && fresh_inventory(&observed.observed_at)? {
+            volume
+                .filter(|volume| volume.element_type == 2)
+                .map(|volume| volume.address)
+        } else {
+            None
+        };
+    Ok(Some(MoveSourceObservation {
+        placement,
+        storage_address,
+    }))
+}
+
+async fn move_source_proof(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    robot_only: bool,
+    from_ie: bool,
+    (claim, observed): (DeviceClaim, &Observation),
+    volume: Option<&Volume>,
 ) -> Result<
     Option<(
         StoragePlacementProof,
         Option<crate::changer::element::ElementAddressMap>,
     )>,
 > {
-    let Some((claim, inventory)) = current_changer_inventory_at(tr, ns, serial).await? else {
-        return Ok(None);
-    };
-    let observed = &inventory.observation;
-    let Some(volume) = observed.volumes.iter().find(|volume| {
-        volume.barcode == barcode
-            && volume.element_type == if from_ie { 3 } else { 2 }
+    let Some(volume) = volume.filter(|volume| {
+        volume.element_type == if from_ie { 3 } else { 2 }
             && matches!(volume.medium_type, Some(1 | 4))
     }) else {
         return Ok(None);
@@ -1604,7 +1650,9 @@ impl ManagedCatalog {
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
         current_move_source_at(&tr, ns, serial, barcode, false, false)
             .await
-            .map(|entry| entry.map(|(proof, _)| proof))
+            .map(|entry| {
+                entry.and_then(|observation| observation.placement.map(|(proof, _)| proof))
+            })
     }
 
     /// Persist one complete observation from a current, externally guarded owner.

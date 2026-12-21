@@ -340,8 +340,12 @@ async fn resolve_move_source(
     } else {
         None
     };
-    let placement =
+    let observation =
         current_move_source_at(tr, ns, serial, barcode, robot_only, original.is_some()).await?;
+    let (placement, location) = match observation {
+        Some(observed) => (observed.placement, Some(observed.storage_address)),
+        None => (None, None),
+    };
     let returning = original
         .as_ref()
         .map(|r| (r.binding.operation, r.binding.plan.source.address));
@@ -351,12 +355,19 @@ async fn resolve_move_source(
         home
     } else if let Some((proof, _)) = &placement {
         proof.address
-    } else if let Some(Some((2, address))) =
-        current_barcode_location_at(tr, ns, serial, barcode).await?
-    {
-        address
     } else {
-        return Ok(None);
+        let location = match location {
+            Some(address) => address,
+            // Preserve the original fallback when the first sample was unavailable.
+            None => match current_barcode_location_at(tr, ns, serial, barcode).await? {
+                Some(Some((2, address))) => Some(address),
+                _ => None,
+            },
+        };
+        let Some(address) = location else {
+            return Ok(None);
+        };
+        address
     };
     let owner = if let Some(record) = &original {
         if let Some(logical) = record.binding.logical_library {
