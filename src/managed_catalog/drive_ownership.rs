@@ -43,12 +43,14 @@ struct QuiescedDevice {
 }
 
 async fn load_quiesced_device(tr: &Transaction, key: &[u8]) -> Result<Option<QuiescedDevice>> {
-    tr.get(key, false)
-        .await?
-        .map(|raw| {
-            serde_json::from_slice(&raw).map_err(|_| CatalogError::Corrupt("设备停机证明损坏"))
-        })
-        .transpose()
+    decode_quiesced_device(tr.get(key, false).await?.as_deref())
+}
+
+fn decode_quiesced_device(raw: Option<&[u8]>) -> Result<Option<QuiescedDevice>> {
+    raw.map(|bytes| {
+        serde_json::from_slice(bytes).map_err(|_| CatalogError::Corrupt("设备停机证明损坏"))
+    })
+    .transpose()
 }
 
 impl QuiescedDevice {
@@ -147,12 +149,14 @@ struct OrdinaryFence {
 }
 
 async fn ordinary_fence_at(tr: &Transaction, key: &[u8]) -> Result<Option<OrdinaryFence>> {
-    tr.get(key, false)
-        .await?
-        .map(|raw| {
-            serde_json::from_slice(&raw).map_err(|_| CatalogError::Corrupt("普通设备隔离意图损坏"))
-        })
-        .transpose()
+    decode_ordinary_fence(tr.get(key, false).await?.as_deref())
+}
+
+fn decode_ordinary_fence(raw: Option<&[u8]>) -> Result<Option<OrdinaryFence>> {
+    raw.map(|bytes| {
+        serde_json::from_slice(bytes).map_err(|_| CatalogError::Corrupt("普通设备隔离意图损坏"))
+    })
+    .transpose()
 }
 
 fn track_ordinary_fence(
@@ -423,6 +427,29 @@ pub(super) async fn require_drive_fences_settled_for_onboard_switch(
     Ok(())
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static FC_SWITCH_POINT_READ_DELAY: std::time::Duration;
+}
+
+fn read_fc_switch_point(
+    tr: &Transaction,
+    key: &[u8],
+) -> impl std::future::Future<Output = Result<Option<foundationdb::future::FdbSlice>>> + use<> {
+    let read = tr.get(key, false);
+    #[cfg(test)]
+    let available = FC_SWITCH_POINT_READ_DELAY
+        .try_with(|delay| tokio::time::Instant::now() + *delay)
+        .ok();
+    async move {
+        #[cfg(test)]
+        if let Some(available) = available {
+            tokio::time::sleep_until(available).await;
+        }
+        Ok(read.await?)
+    }
+}
+
 /// The frozen dispatch gate and the conflict-tracked reads below exclude new
 /// writes racing this transaction. A missing key never settles a possibly
 /// dispatched command. Every accepted key has a corresponding original owner.
@@ -430,126 +457,162 @@ pub(super) async fn settle_onboard_fc_switch_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
-    device: &str,
-    observed: &PrRegistrationEvidence,
+    observations: &std::collections::BTreeMap<String, PrRegistrationEvidence>,
     original_pr: Option<&PrRegistrationEvidence>,
     alternate_target: u64,
 ) -> Result<()> {
-    let ordinary = ordinary_fence_key(ns, serial, device);
-    if ordinary_fence_at(tr, &ordinary).await?.is_some() {
-        return Err(CatalogError::OnboardFenceUnconfirmed);
+    // Construct every device future before waiting on any result. Transaction
+    // get() starts the non-snapshot reads immediately, on this transaction.
+    let checks: Vec<_> = observations
+        .iter()
+        .map(|(device, observed)| {
+            settle_onboard_fc_switch_device_at(
+                tr,
+                ns,
+                serial,
+                device,
+                observed,
+                original_pr,
+                alternate_target,
+            )
+        })
+        .collect();
+    for check in checks {
+        check.await?;
     }
-    let quiesced = quiesced_device_key(ns, serial, device);
-    if load_quiesced_device(tr, &quiesced)
-        .await?
-        .is_some_and(|saved| !saved.targets.is_empty())
-    {
-        return Err(CatalogError::OnboardFenceUnconfirmed);
-    }
+    Ok(())
+}
 
+fn settle_onboard_fc_switch_device_at<'a>(
+    tr: &'a Transaction,
+    ns: Uuid,
+    serial: &'a str,
+    device: &'a str,
+    observed: &'a PrRegistrationEvidence,
+    original_pr: Option<&'a PrRegistrationEvidence>,
+    alternate_target: u64,
+) -> impl std::future::Future<Output = Result<()>> + use<'a> {
+    let ordinary = read_fc_switch_point(tr, &ordinary_fence_key(ns, serial, device));
+    let quiesced = quiesced_device_key(ns, serial, device);
+    let quiesced_read = read_fc_switch_point(tr, &quiesced);
     let key = initial_fence_key(ns, serial, device);
-    if let Some(raw) = tr.get(&key, false).await? {
-        let mut attempts = decode_initial_attempts(&raw)?;
-        let mut settled_mutation = None;
-        for attempt in &mut attempts {
-            let own = attempt.claim.reservation().0;
-            if attempt.unresolved() {
-                // A different port can expose another PR domain for the
-                // same serial and LU. Settle an unknown changer dispatch
-                // only with positive read-back from the original binding.
-                if device != serial
-                    || !original_pr.is_some_and(|original| {
-                        original.status == observed.status && original.confirms(own, attempt.nexus)
-                    })
-                    || !observed.observes_registration(own, attempt.nexus)
+    let initial = read_fc_switch_point(tr, &key);
+    let owner =
+        (device != serial).then(|| read_fc_switch_point(tr, &owner_key(ns, serial, device)));
+    async move {
+        if decode_ordinary_fence(ordinary.await?.as_deref())?.is_some() {
+            return Err(CatalogError::OnboardFenceUnconfirmed);
+        }
+        if decode_quiesced_device(quiesced_read.await?.as_deref())?
+            .is_some_and(|saved| !saved.targets.is_empty())
+        {
+            return Err(CatalogError::OnboardFenceUnconfirmed);
+        }
+
+        if let Some(raw) = initial.await? {
+            let mut attempts = decode_initial_attempts(&raw)?;
+            let mut settled_mutation = None;
+            for attempt in &mut attempts {
+                let own = attempt.claim.reservation().0;
+                if attempt.unresolved() {
+                    // A different port can expose another PR domain for the
+                    // same serial and LU. Settle an unknown changer dispatch
+                    // only with positive read-back from the original binding.
+                    if device != serial
+                        || !original_pr.is_some_and(|original| {
+                            original.status == observed.status
+                                && original.confirms(own, attempt.nexus)
+                        })
+                        || !observed.observes_registration(own, attempt.nexus)
+                    {
+                        return Err(CatalogError::OnboardFenceUnconfirmed);
+                    }
+                    if let Some((_, mutation)) = attempt.mutation {
+                        if !mutation.confirmed(own, &observed.status) {
+                            return Err(CatalogError::OnboardFenceUnconfirmed);
+                        }
+                        attempt.mutation = None;
+                        settled_mutation = Some(mutation);
+                    } else if attempt.issue.is_some() {
+                        attempt.registered = true;
+                    } else {
+                        return Err(CatalogError::OnboardFenceUnconfirmed);
+                    }
+                }
+                if device == serial {
+                    attempt.previous_target = attempt
+                        .nexus
+                        .is_none_or(|nexus| nexus.target != alternate_target);
+                }
+            }
+            if let Some(mutation) = settled_mutation {
+                retire_preempted_registration(&mut attempts, mutation);
+            }
+            let mut confirmed = false;
+            for attempt in &attempts {
+                let own = attempt.claim.reservation().0;
+                if observed.status.keys.contains(&own) {
+                    if !attempt.registered || !observed.observes_registration(own, attempt.nexus) {
+                        return Err(CatalogError::OnboardFenceUnconfirmed);
+                    }
+                    confirmed = true;
+                }
+            }
+            if !confirmed && attempts.iter().any(|attempt| attempt.registered) {
+                return Err(CatalogError::OnboardFenceUnconfirmed);
+            }
+            initial_fence_predecessor(&attempts, &observed.status)?;
+            tr.set(&key, &encode_initial_attempts(attempts));
+            return Ok(());
+        }
+
+        let claim = if let Some(owner) = owner {
+            match decode_owner(owner.await?.as_deref())? {
+                None => None,
+                Some(record) if matches!(record.phase, Phase::Idle) => Some(record.claim),
+                Some(_) => return Err(CatalogError::OnboardFenceUnconfirmed),
+            }
+        } else {
+            recall::settled_release_claim(tr, ns, serial).await?
+        };
+        match claim {
+            None if observed.status.keys.is_empty() && observed.status.holder.is_none() => Ok(()),
+            Some(claim) => {
+                let own = claim.reservation().0;
+                if observed.status.keys != [own]
+                    || observed.status.holder != Some((own, PR_TYPE_EXCLUSIVE_ACCESS))
                 {
                     return Err(CatalogError::OnboardFenceUnconfirmed);
                 }
-                if let Some((_, mutation)) = attempt.mutation {
-                    if !mutation.confirmed(own, &observed.status) {
+                if device == serial {
+                    let receipt = onboard_changer_pr_receipt_key(ns, serial);
+                    let raw = tr
+                        .get(&receipt, false)
+                        .await?
+                        .ok_or(CatalogError::OnboardFenceUnconfirmed)?;
+                    let (prior, nexus): (DeviceClaim, FcPrNexus) = serde_json::from_slice(&raw)
+                        .map_err(|_| CatalogError::Corrupt("机械手原 FC 预留回执损坏"))?;
+                    if prior != claim || !observed.observes_registration(own, Some(nexus)) {
                         return Err(CatalogError::OnboardFenceUnconfirmed);
                     }
-                    attempt.mutation = None;
-                    settled_mutation = Some(mutation);
-                } else if attempt.issue.is_some() {
-                    attempt.registered = true;
-                } else {
-                    return Err(CatalogError::OnboardFenceUnconfirmed);
+                    recall::fence_changer_for_fc_switch_at(tr, ns, serial, claim).await?;
+                    tr.clear(&receipt);
+                    tr.set(
+                        &key,
+                        &encode_initial_attempts(vec![InitialFenceAttempt {
+                            registered: true,
+                            not_issued: false,
+                            nexus: Some(nexus),
+                            previous_target: nexus.target != alternate_target,
+                            ..InitialFenceAttempt::new(claim)
+                        }]),
+                    );
+                    tr.clear(&quiesced);
                 }
+                Ok(())
             }
-            if device == serial {
-                attempt.previous_target = attempt
-                    .nexus
-                    .is_none_or(|nexus| nexus.target != alternate_target);
-            }
+            _ => Err(CatalogError::OnboardFenceUnconfirmed),
         }
-        if let Some(mutation) = settled_mutation {
-            retire_preempted_registration(&mut attempts, mutation);
-        }
-        let mut confirmed = false;
-        for attempt in &attempts {
-            let own = attempt.claim.reservation().0;
-            if observed.status.keys.contains(&own) {
-                if !attempt.registered || !observed.observes_registration(own, attempt.nexus) {
-                    return Err(CatalogError::OnboardFenceUnconfirmed);
-                }
-                confirmed = true;
-            }
-        }
-        if !confirmed && attempts.iter().any(|attempt| attempt.registered) {
-            return Err(CatalogError::OnboardFenceUnconfirmed);
-        }
-        initial_fence_predecessor(&attempts, &observed.status)?;
-        tr.set(&key, &encode_initial_attempts(attempts));
-        return Ok(());
-    }
-
-    let claim = if device == serial {
-        recall::settled_release_claim(tr, ns, serial).await?
-    } else {
-        match current(tr, &owner_key(ns, serial, device)).await? {
-            None => None,
-            Some(record) if matches!(record.phase, Phase::Idle) => Some(record.claim),
-            Some(_) => return Err(CatalogError::OnboardFenceUnconfirmed),
-        }
-    };
-    match claim {
-        None if observed.status.keys.is_empty() && observed.status.holder.is_none() => Ok(()),
-        Some(claim) => {
-            let own = claim.reservation().0;
-            if observed.status.keys != [own]
-                || observed.status.holder != Some((own, PR_TYPE_EXCLUSIVE_ACCESS))
-            {
-                return Err(CatalogError::OnboardFenceUnconfirmed);
-            }
-            if device == serial {
-                let receipt = onboard_changer_pr_receipt_key(ns, serial);
-                let raw = tr
-                    .get(&receipt, false)
-                    .await?
-                    .ok_or(CatalogError::OnboardFenceUnconfirmed)?;
-                let (prior, nexus): (DeviceClaim, FcPrNexus) = serde_json::from_slice(&raw)
-                    .map_err(|_| CatalogError::Corrupt("机械手原 FC 预留回执损坏"))?;
-                if prior != claim || !observed.observes_registration(own, Some(nexus)) {
-                    return Err(CatalogError::OnboardFenceUnconfirmed);
-                }
-                recall::fence_changer_for_fc_switch_at(tr, ns, serial, claim).await?;
-                tr.clear(&receipt);
-                tr.set(
-                    &key,
-                    &encode_initial_attempts(vec![InitialFenceAttempt {
-                        registered: true,
-                        not_issued: false,
-                        nexus: Some(nexus),
-                        previous_target: nexus.target != alternate_target,
-                        ..InitialFenceAttempt::new(claim)
-                    }]),
-                );
-                tr.clear(&quiesced);
-            }
-            Ok(())
-        }
-        _ => Err(CatalogError::OnboardFenceUnconfirmed),
     }
 }
 

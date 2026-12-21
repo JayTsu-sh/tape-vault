@@ -1205,18 +1205,15 @@ impl ManagedCatalog {
                         if pr.keys().ne(devices.iter()) {
                             return Err(CatalogError::Incomplete);
                         }
-                        for (device, observed) in pr {
-                            drive_ownership::settle_onboard_fc_switch_at(
-                                &tr,
-                                current.namespace,
-                                serial,
-                                device,
-                                observed,
-                                original_pr,
-                                alternate_target,
-                            )
-                            .await?;
-                        }
+                        drive_ownership::settle_onboard_fc_switch_at(
+                            &tr,
+                            current.namespace,
+                            serial,
+                            pr,
+                            original_pr,
+                            alternate_target,
+                        )
+                        .await?;
                         library.changer_target_port = Some(port.to_owned());
                         current.changer_target_port = Some(port.to_owned());
                         current.phase = LibraryOnboardPhase::Onboarding;
@@ -1239,7 +1236,9 @@ impl ManagedCatalog {
                         }
                         Ok(current)
                     }
-                    .await,
+                    .await
+                    // An earlier device may already have staged its settlement.
+                    .map_err(control::notifications::atomic_error),
                 )
             })
             .await?
@@ -2976,6 +2975,225 @@ mod tests {
         assert!(matches!(
             catalog.begin_recall_changer_on_target(&serial, route, claim, &observed, Some(original_nexus)).await.unwrap(),
             DeviceFencePlan::Initial { local: Some((key, _)), .. } if key == original_claim.reservation()
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；模拟 64 驱动器和固定 FDB 点查延迟"]
+    async fn fc_rebind_full_library_fits_transaction_budget() {
+        check_full_library_fc_switch(false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；模拟 64 驱动器"]
+    async fn fc_rebind_full_library_rolls_back_bad_evidence() {
+        check_full_library_fc_switch(true).await;
+    }
+
+    async fn check_full_library_fc_switch(verify_rollback: bool) {
+        use crate::scsi::{
+            onboarding_test_fixture::SimLibrary,
+            reservation::{self, FenceOutcome, PrRegistrationEvidence},
+        };
+        use drive_ownership::{FC_SWITCH_POINT_READ_DELAY, Phase, Record};
+        use std::time::Duration;
+
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        boot_fdb();
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let namespace = Uuid::new_v4();
+        // Sort the changer before the drives so its journal has been staged
+        // before the commit encounters the last drive's mismatched evidence.
+        let serial = format!("C-FC-BUDGET-{namespace}");
+        let drives: Vec<_> = (0..64).map(|i| format!("D-{namespace}-{i:02}")).collect();
+        let original = "0x5000a00000000001";
+        let alternate = "0x5000a00000000002";
+        let LibraryOnboardOutcome::Admitted {
+            library,
+            route,
+            record,
+        } = catalog
+            .admit_library_onboard(LibraryOnboardInput {
+                namespace,
+                changer_serial: serial.clone(),
+                drive_serials: drives.clone(),
+                name: None,
+                changer_target_port: Some(original.into()),
+                requested_changer_target_port: Some(original.into()),
+                auto_resume: Some(false),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("首次纳管未受理");
+        };
+        catalog
+            .confirm_onboard_raft_registration(&library.to_library_config())
+            .await
+            .unwrap();
+        let sim = SimLibrary::with_serials(&serial, drives.clone(), 2, 1);
+        sim.enable_changer_pr();
+        sim.set_changer_pr_nexus(2, 0x5000000000000002, 2);
+        let original_path = sim.changer_as(1);
+        let alternate_path = sim.changer_as(2);
+        let claim = DeviceClaim { node: 1, round: 10 };
+        let empty = reservation::read_handoff_status(&original_path).unwrap();
+        let nexus = reservation::FcPrNexus::read(&original_path).unwrap();
+        catalog
+            .begin_recall_changer_on_target(&serial, route, claim, &empty, Some(nexus))
+            .await
+            .unwrap();
+        let issue = Uuid::new_v4();
+        catalog
+            .update_initial_registration(
+                &serial,
+                route,
+                &serial,
+                claim,
+                issue,
+                InitialRegistrationUpdate::IssueFrom(nexus),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            reservation::fence_expected(&original_path, claim.reservation(), None).unwrap(),
+            FenceOutcome::Fenced { .. }
+        ));
+        catalog
+            .update_initial_registration(
+                &serial,
+                route,
+                &serial,
+                claim,
+                issue,
+                InitialRegistrationUpdate::Confirm,
+            )
+            .await
+            .unwrap();
+        catalog
+            .confirm_recall_changer(&serial, route, claim)
+            .await
+            .unwrap();
+
+        let mut proof = BTreeMap::from([(
+            serial.clone(),
+            reservation::read_fc_registration_evidence(&alternate_path).unwrap(),
+        )]);
+        let idle = Record {
+            claim,
+            phase: Phase::Idle,
+            densities: 0,
+            write_densities: 0,
+            write_after_unix_ms: None,
+            recall_mount: None,
+            identity_wait: false,
+        };
+        let tr = catalog.db.create_trx().unwrap();
+        for (i, drive) in drives.iter().enumerate() {
+            let lun = sim.drive_as(i, 1);
+            assert!(matches!(
+                reservation::fence_expected(&lun, claim.reservation(), None).unwrap(),
+                FenceOutcome::Fenced { .. }
+            ));
+            proof.insert(
+                drive.clone(),
+                reservation::read_fc_registration_evidence(&lun).unwrap(),
+            );
+            drive_ownership::store(
+                &tr,
+                &drive_ownership::owner_key(namespace, &serial, drive),
+                idle,
+            )
+            .unwrap();
+        }
+        tr.commit().await.unwrap();
+
+        let token = catalog
+            .start_onboard_fc_switch(&record, None)
+            .await
+            .unwrap();
+        if verify_rollback {
+            let last = drives.last().unwrap();
+            let valid = proof
+                .insert(last.clone(), PrRegistrationEvidence::empty_for_test())
+                .unwrap();
+            assert!(matches!(
+                catalog
+                    .commit_onboard_fc_switch(&record, token, alternate, &proof, None)
+                    .await
+                    .unwrap_err()
+                    .domain(),
+                CatalogError::OnboardFenceUnconfirmed
+            ));
+            proof.insert(last.clone(), valid);
+            let tr = catalog.db.create_trx().unwrap();
+            assert_eq!(
+                onboard_by_serial_at(&tr, &serial).await.unwrap(),
+                Some(record.clone())
+            );
+            assert!(matches!(
+                onboard_fc_switch_at(&tr, &serial).await.unwrap(),
+                Some(OnboardFcSwitch::Preparing { token: saved, .. }) if saved == token
+            ));
+            assert_eq!(
+                drive_ownership::recall::ready_changer_at(&tr, namespace, &serial)
+                    .await
+                    .unwrap(),
+                Some(claim)
+            );
+            assert_eq!(
+                catalog
+                    .initial_pr_journal_state(&serial, route, &serial)
+                    .await
+                    .unwrap(),
+                None
+            );
+
+            // The last drive's sampled owner must still participate in the commit.
+            let validation = catalog.db.create_trx().unwrap();
+            drive_ownership::settle_onboard_fc_switch_at(
+                &validation,
+                namespace,
+                &serial,
+                &proof,
+                None,
+                0x5000_a000_0000_0002,
+            )
+            .await
+            .unwrap();
+            let concurrent = catalog.db.create_trx().unwrap();
+            drive_ownership::store(
+                &concurrent,
+                &drive_ownership::owner_key(namespace, &serial, last),
+                Record {
+                    write_densities: 1,
+                    ..idle
+                },
+            )
+            .unwrap();
+            concurrent.commit().await.unwrap();
+            assert_eq!(validation.commit().await.unwrap_err().code(), 1020);
+        }
+
+        let started = std::time::Instant::now();
+        let rebound = tokio::time::timeout(
+            Duration::from_secs(7),
+            FC_SWITCH_POINT_READ_DELAY.scope(
+                Duration::from_millis(20),
+                catalog.commit_onboard_fc_switch(&record, token, alternate, &proof, None),
+            ),
+        )
+        .await
+        .expect("满配 FC 换绑未在测试截止前返回")
+        .expect("满配 FC 换绑应在 FDB 事务预算内提交");
+        let elapsed = started.elapsed();
+        eprintln!("64 驱动器 FC 换绑提交耗时 {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert_eq!(rebound.changer_target_port.as_deref(), Some(alternate));
+        let tr = catalog.db.create_trx().unwrap();
+        assert!(matches!(
+            onboard_fc_switch_at(&tr, &serial).await.unwrap(),
+            Some(OnboardFcSwitch::AwaitingRaft(1))
         ));
     }
 
