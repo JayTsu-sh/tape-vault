@@ -75,22 +75,6 @@ pub(super) async fn establish_layout(
     Ok(())
 }
 
-async fn definitions_at(
-    tr: &Transaction,
-    ns: Uuid,
-    serial: &str,
-) -> Result<Vec<CreateLogicalLibrary>> {
-    let prefix = at(ns, serial, b'l');
-    let page = read_page(tr, &prefix, None, MAX_RESOURCES, false).await?;
-    if page.next.is_some() {
-        return Err(CatalogError::Corrupt("逻辑带库数量超过库存容量上限"));
-    }
-    page.items
-        .into_iter()
-        .map(|(key, value)| decode(uuid_from(&key[prefix.len()..])?, &value))
-        .collect()
-}
-
 pub(super) async fn conflict_at(
     tr: &Transaction,
     ns: Uuid,
