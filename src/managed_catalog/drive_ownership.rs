@@ -618,6 +618,7 @@ fn settle_onboard_fc_switch_device_at<'a>(
     original_pr: Option<&'a PrRegistrationEvidence>,
     alternate_target: u64,
 ) -> impl std::future::Future<Output = Result<()>> + use<'a> {
+    let predecessor = read_fc_switch_point(tr, &predecessor_path_key(ns, serial, device));
     let ordinary = read_fc_switch_point(tr, &ordinary_fence_key(ns, serial, device));
     let quiesced = quiesced_device_key(ns, serial, device);
     let quiesced_read = read_fc_switch_point(tr, &quiesced);
@@ -751,6 +752,20 @@ fn settle_onboard_fc_switch_device_at<'a>(
                 {
                     return Err(CatalogError::OnboardFenceUnconfirmed);
                 }
+                let retained = predecessor
+                    .await?
+                    .map(|raw| {
+                        serde_json::from_slice::<(DeviceClaim, FcPrNexus)>(&raw)
+                            .map_err(|_| CatalogError::Corrupt("设备前一轮发令路径损坏"))
+                    })
+                    .transpose()?;
+                if changer.is_none()
+                    && !retained.is_some_and(|(owner, path)| {
+                        owner == claim && observed.observes_registration(own, Some(path))
+                    })
+                {
+                    return Err(CatalogError::OnboardFenceUnconfirmed);
+                }
                 if let Some(saved) = changer {
                     let receipt = onboard_changer_pr_receipt_key(ns, serial);
                     let raw = tr
@@ -765,14 +780,6 @@ fn settle_onboard_fc_switch_device_at<'a>(
                     let nexus = if prior == claim {
                         nexus
                     } else {
-                        let retained = tr
-                            .get(&predecessor_path_key(ns, serial, device), false)
-                            .await?
-                            .map(|raw| {
-                                serde_json::from_slice::<(DeviceClaim, FcPrNexus)>(&raw)
-                                    .map_err(|_| CatalogError::Corrupt("机械手前一轮发令路径损坏"))
-                            })
-                            .transpose()?;
                         let issued = ordinary
                             .as_ref()
                             .filter(|o| o.claim == claim && o.issue.is_some())

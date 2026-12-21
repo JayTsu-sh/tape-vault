@@ -2962,7 +2962,7 @@ mod tests {
                         rekey,
                         Uuid::new_v4(),
                         true,
-                        None,
+                        Some(nexus),
                     )
                     .await
                     .unwrap();
@@ -2975,7 +2975,15 @@ mod tests {
             let issue = Uuid::new_v4();
             let dispatch = async || {
                 catalog
-                    .update_ordinary_device_fence(&serial, route, &drive, b, issue, true, None)
+                    .update_ordinary_device_fence(
+                        &serial,
+                        route,
+                        &drive,
+                        b,
+                        issue,
+                        true,
+                        reservation::FcPrNexus::read(&drive_b),
+                    )
                     .await?;
                 assert!(matches!(
                     reservation::fence_expected(&drive_b, b.reservation(), Some(a.reservation()))
@@ -2991,7 +2999,15 @@ mod tests {
             let start = catalog.start_onboard_fc_switch(&record, None).await;
             if let Ok(token) = start {
                 let issue = catalog
-                    .update_ordinary_device_fence(&serial, route, &drive, b, issue, true, None)
+                    .update_ordinary_device_fence(
+                        &serial,
+                        route,
+                        &drive,
+                        b,
+                        issue,
+                        true,
+                        reservation::FcPrNexus::read(&drive_b),
+                    )
                     .await;
                 let switch = catalog
                     .commit_onboard_fc_switch(&record, token, alternate, &read_proof(), None)
@@ -3042,7 +3058,7 @@ mod tests {
                         successor,
                         Uuid::new_v4(),
                         true,
-                        None,
+                        reservation::FcPrNexus::read(&next),
                     )
                     .await
                     .unwrap();
@@ -3084,6 +3100,21 @@ mod tests {
                     .await,
                 Err(CatalogError::OnboardPaused)
             ));
+            let foreign = SimLibrary::new(1, 1, 1);
+            let impostor = foreign.drive_as(0, 99);
+            reservation::fence(&impostor, b.reservation()).unwrap();
+            let mut wrong = read_proof();
+            wrong.insert(
+                drive.clone(),
+                reservation::read_fc_registration_evidence(&impostor).unwrap(),
+            );
+            let result = catalog
+                .commit_onboard_fc_switch(&record, token, alternate, &wrong, None)
+                .await;
+            assert!(
+                matches!(&result,Err(e) if matches!(e.domain(),CatalogError::OnboardFenceUnconfirmed)),
+                "{result:?}"
+            );
             let rebound = catalog
                 .commit_onboard_fc_switch(&record, token, alternate, &read_proof(), None)
                 .await
