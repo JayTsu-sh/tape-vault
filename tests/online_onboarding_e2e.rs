@@ -6344,6 +6344,12 @@ async fn conflicting_dte_identity_rejects_foreign_drive() {
     reject_identity_conflict(None).await;
 }
 
+#[tokio::test]
+#[ignore="隔离 FDB 与模拟设备"]
+async fn conflicting_vpd_type_rejects_drive() {
+    reject_identity_conflict(Some(8)).await;
+}
+
 async fn reject_identity_conflict(vpd:Option<u8>){
     use tape_rs::scsi::{cdb::opcode,onboarding_test_fixture::SimQuirks};
     boot_fdb();
@@ -6353,7 +6359,7 @@ async fn reject_identity_conflict(vpd:Option<u8>){
     let b=SimLibrary::with_serials("IDENTITY-B",vec!["D1".into()],2,1);
     a.enable_changer_pr();
     a.set_quirks(SimQuirks{dvcid_vendor_model:vpd.is_none(),..Default::default()});
-
+    b.set_quirks(SimQuirks{drive_vpd_type:vpd,..Default::default()});
     let topology=SimTopology::new();
     topology.attach_changer(1,"/dev/sg10",&a,1,None);
     topology.attach_drive(2,"/dev/sg11",&b,0,2,None);

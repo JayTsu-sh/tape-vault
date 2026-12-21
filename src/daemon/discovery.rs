@@ -2189,7 +2189,7 @@ fn probe_target_identity(
             Ok(None)
         };
     }
-    let serial = read_unit_serial_checked(dev.as_ref())
+    let serial = read_unit_serial_checked(dev.as_ref(),inquiry.peripheral_type)
         .map_err(|error| failed_inquiry("VPD 0x80 INQUIRY", error))?;
     if let Some(cached) = cached
         && cached != serial

@@ -168,6 +168,7 @@ pub struct SimQuirks {
     pub vcr_never_changes: bool,
     /// IBM DVCID：在序列号前返回厂商和型号字段。
     pub dvcid_vendor_model: bool,
+    pub drive_vpd_type: Option<u8>,
 }
 
 impl SimQuirks {
@@ -1368,7 +1369,7 @@ fn drive_command(
     match op {
         opcode::INQUIRY => {
             let serial = st.drives[idx].serial.clone();
-            return inquiry_response(0x01, "TAPE-RS DRIVE", &serial, cdb, out);
+            return inquiry_response(if cdb[1] & 1 != 0 && cdb[2]==0x80 {st.quirks.drive_vpd_type.unwrap_or(1)}else{1}, "TAPE-RS DRIVE", &serial, cdb, out);
         }
         opcode::PREVENT_ALLOW_MEDIUM_REMOVAL | opcode::SEND_DIAGNOSTIC => return good(0),
         opcode::REPORT_DENSITY_SUPPORT => {
