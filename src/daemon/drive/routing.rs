@@ -19,6 +19,33 @@ pub(in crate::daemon) struct DriveRouting<'a, 'b> {
     pub(in crate::daemon) route: ActiveLibraryRoute,
 }
 
+struct ReadRecallWaiter<'a, 'b, 'c> {
+    routing: &'c DriveRouting<'a, 'b>,
+    waiter: Uuid,
+    recall: Option<Uuid>,
+}
+
+impl Drop for ReadRecallWaiter<'_, '_, '_> {
+    fn drop(&mut self) {
+        let (Some(recall), Ok(runtime)) = (self.recall, tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        let catalog = self.routing.catalog.clone();
+        let serial = self.routing.serial.to_owned();
+        let route = self.routing.route;
+        let waiter = self.waiter;
+        runtime.spawn(async move {
+            if let Err(error) = catalog
+                .release_read_recall_waiter(&serial, route, recall, waiter)
+                .await
+            {
+                log::debug!("冷读 {recall} 等待退出确认失败，由等待记录到期收尾：{error}");
+            }
+        });
+    }
+}
+
 impl<'a> DriveRouting<'a, '_> {
     pub(in crate::daemon) async fn loaded_target(
         &self,
@@ -140,6 +167,11 @@ impl<'a> DriveRouting<'a, '_> {
             write,
         };
         let mut pending = None;
+        let mut read_waiter = ReadRecallWaiter {
+            routing: self,
+            waiter: id,
+            recall: None,
+        };
         let result = tokio::time::timeout(timeout, async {
             loop {
                 if let Some(target) = self.loaded_target(volume).await? {
@@ -150,6 +182,13 @@ impl<'a> DriveRouting<'a, '_> {
                     .request_drive_recall(self.serial, self.route, &recall, &drives)
                     .await
                     .map_err(DriveAccessError::Catalog)?;
+                if recall.write.is_none()
+                    && let Some(shared) = pending.as_ref().filter(|shared| {
+                        shared.write.is_none() && shared.pool == pool && shared.volume == volume
+                    })
+                {
+                    read_waiter.recall = Some(shared.id);
+                }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         })
@@ -205,5 +244,83 @@ impl DriveHandle {
             ));
         }
         Ok(status.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, http::StatusCode, routing::get};
+    use tokio::{
+        io::AsyncWriteExt,
+        net::{TcpListener, TcpStream},
+    };
+
+    #[tokio::test]
+    #[ignore = "需要独立 FDB_TEST_CLUSTER，不访问设备"]
+    async fn read_recall_http_disconnect_releases_waiter_before_timeout() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let (serial, route, recall) = catalog.seed_waiting_read_recall_for_test().await;
+        let pool = recall.pool;
+        let volume = recall.volume;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = {
+            let catalog = catalog.clone();
+            let serial = serial.clone();
+            Router::new().route(
+                "/",
+                get(move || {
+                    let catalog = catalog.clone();
+                    let serial = serial.clone();
+                    async move {
+                        let routing = DriveRouting {
+                            catalog: &catalog,
+                            serial: &serial,
+                            drives: &[],
+                            route,
+                        };
+                        let _ = routing
+                            .wait_for_recall(pool, volume, None, Duration::from_secs(600), false)
+                            .await;
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }),
+            )
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while catalog
+                .has_read_recall_waiters_for_test(&serial, route, recall.id)
+                .await
+                != Some(true)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while catalog
+                .pending_drive_recall(&serial, route)
+                .await
+                .unwrap()
+                .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("TCP 断开应在服务端超时与 FDB 租期之前释放召回");
+        server.abort();
     }
 }
