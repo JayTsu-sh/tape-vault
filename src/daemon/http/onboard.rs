@@ -2429,18 +2429,25 @@ fn verify_fc_observations(
         }
         for changer in node.report.changers.iter().filter(|c| c.serial == serial) {
             for path in &changer.paths {
-                let (Some(port), Some(pr)) = (&path.fc_target_port, &path.pr) else {
+                let Some(pr) = &path.pr else { continue };
+                if pr.error.is_some() || pr.pr_unsupported {
+                    if path.pr_unavailable && !pr.pr_occupied {
+                        continue;
+                    }
+                    return Err("机械手 PR 初读不完整".into());
+                }
+                let Some(port) = &path.fc_target_port else {
+                    if pr.pr_occupied {
+                        return Err("机械手注册缺少 FC 端口身份".into());
+                    }
                     continue;
                 };
-                if pr.error.is_some() || pr.pr_unsupported {
-                    continue;
-                }
                 match ports.get(port.as_str()) {
                     Some(full) if full != pr => {
                         return Err(format!("机械手端口 {port} 跨节点 PR 初读与完整证据不一致"));
                     }
-                    None if port == original && pr.pr_occupied => {
-                        return Err(format!("原机械手端口 {port} 有注册但缺少完整 PR 证据"));
+                    None if pr.pr_occupied => {
+                        return Err(format!("机械手端口 {port} 有注册但缺少完整 PR 证据"));
                     }
                     _ => {}
                 }
@@ -2529,6 +2536,16 @@ async fn scan_fc_switch(
         proof.insert(drive.clone(), evidence);
     }
     let original_pr = consistent_original_pr(&nodes, original)?;
+    // All positive domains must agree with each other and with the chosen
+    // path. Do not transplant their nexus mappings into the selected proof:
+    // FDB must verify that proof against the durable attempts independently.
+    let occupied = FcEvidence::combine(
+        nodes
+            .iter()
+            .flat_map(|node| node.changers.values().chain(node.original_pr.iter()))
+            .filter(|pr| !pr.status.keys.is_empty() || pr.status.holder.is_some())
+            .cloned(),
+    )?;
     // Validate complete paths only. Never combine DVCID fragments from
     // different changers, or combine proofs across attempts.
     for port in std::iter::once(original).chain(
@@ -2547,6 +2564,9 @@ async fn scan_fc_switch(
         let Some(changer) = FcEvidence::combine(paths)? else {
             continue;
         };
+        if let Some(registered) = occupied {
+            FcEvidence::combine([registered, changer.clone()].into_iter())?;
+        }
         if port == original {
             return catalog
                 .cancel_onboard_fc_switch(&record, request.token)
@@ -3660,11 +3680,21 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[ignore = "隔离 FDB 和模拟 FC"]
+    async fn fc_switch_checks_both_alternates_in_either_order() {
+        let _network = unsafe { foundationdb::boot() };
+        for occupied_first in [false, true] {
+            exercise_split_probe(false, None, SplitFault::Third(occupied_first)).await;
+        }
+    }
+
     #[derive(Clone, Copy, PartialEq)]
     enum SplitFault {
         None,
         Initial,
         Contention,
+        Third(bool),
         Late(u32),
     }
 
@@ -3686,7 +3716,12 @@ mod tests {
         let serial = format!("SPLIT-{namespace}");
         let drives = vec![format!("D1-{namespace}"), format!("D2-{namespace}")];
         let original = "0x5000a00000000001";
-        let alternate = "0x5000a00000000002";
+        let third = "0x5000a00000000003";
+        let alternate = if fault == SplitFault::Third(true) {
+            third
+        } else {
+            "0x5000a00000000002"
+        };
         let LibraryOnboardOutcome::Admitted {
             library,
             route,
@@ -3717,6 +3752,18 @@ mod tests {
         let topology = SimTopology::new();
         let permits = Arc::new(tokio::sync::Semaphore::new(1));
         let conflicting_drive = fault == SplitFault::Initial;
+        if let SplitFault::Third(first) = fault {
+            let other = SimLibrary::with_serials(serial.clone(), drives.clone(), 2, 1);
+            other.enable_changer_pr();
+            other.set_changer_pr_nexus(3, 0x5000000000000003, 3);
+            reservation::fence(
+                &other.changer_as(3),
+                DeviceClaim { node: 3, round: 42 }.reservation(),
+            )
+            .unwrap();
+            let port = if first { "0x5000a00000000002" } else { third };
+            topology.attach_changer(3, "/dev/sg32", &other, 3, Some(port));
+        }
         if fault == SplitFault::Contention {
             let other = SimLibrary::with_serials(serial.clone(), vec![drives[0].clone()], 2, 1);
             other.enable_changer_pr();
