@@ -393,6 +393,36 @@ pub(super) async fn library_has_unresolved_initial_pr_at(
     Ok(false)
 }
 
+/// Freeze and drive takeover conflict on the same non-snapshot reads. Initial
+/// fencing keeps its own journal and can be reconciled by the FC switch.
+pub(super) async fn require_drive_fences_settled_for_onboard_switch(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    drives: &[String],
+) -> Result<()> {
+    let reads: Vec<_> = drives
+        .iter()
+        .map(|drive| {
+            (
+                tr.get(&ordinary_fence_key(ns, serial, drive), false),
+                tr.get(&owner_key(ns, serial, drive), false),
+                tr.get(&initial_fence_key(ns, serial, drive), false),
+            )
+        })
+        .collect();
+    for (ordinary, owner, initial) in reads {
+        if ordinary.await?.is_some()
+            || (decode_owner(owner.await?.as_deref())?
+                .is_some_and(|record| matches!(record.phase, Phase::Fencing { .. }))
+                && initial.await?.is_none())
+        {
+            return Err(CatalogError::OnboardPaused);
+        }
+    }
+    Ok(())
+}
+
 /// The frozen dispatch gate and the conflict-tracked reads below exclude new
 /// writes racing this transaction. A missing key never settles a possibly
 /// dispatched command. Every accepted key has a corresponding original owner.

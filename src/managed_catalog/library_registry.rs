@@ -1042,6 +1042,17 @@ impl ManagedCatalog {
                             ),
                             None => (1, None),
                         };
+                        drive_ownership::require_drive_fences_settled_for_onboard_switch(
+                            &tr,
+                            current.namespace,
+                            serial,
+                            &current.drive_serials,
+                        )
+                        .await?;
+                        if observation_active.is_some_and(|active| !active.load(Ordering::Acquire))
+                        {
+                            return Err(CatalogError::OnboardPaused);
+                        }
                         tr.set(
                             &key,
                             &serde_json::to_vec(&OnboardFcSwitch::Preparing {
@@ -2612,6 +2623,228 @@ mod tests {
         assert_eq!(waiting.len(), 1);
         assert_eq!(waiting[0].0.changer_serial, *last);
         assert_eq!(waiting[0].1, 2);
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟机械手和驱动器"]
+    async fn fc_rebind_waits_for_inflight_ordinary_drive_fence() {
+        use crate::scsi::{
+            cdb::opcode,
+            onboarding_test_fixture::{Fault, FaultAction, SimLibrary},
+            reservation::{self, FenceOutcome},
+        };
+
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        for register_issued in [false, true] {
+            let namespace = Uuid::new_v4();
+            let serial = format!("FC-DRAIN-{namespace}");
+            let drive = format!("D-{namespace}");
+            let original = "0x5000a00000000001";
+            let alternate = "0x5000a00000000002";
+            let LibraryOnboardOutcome::Admitted {
+                library,
+                route,
+                record,
+            } = catalog
+                .admit_library_onboard(LibraryOnboardInput {
+                    namespace,
+                    changer_serial: serial.clone(),
+                    drive_serials: vec![drive.clone()],
+                    name: None,
+                    changer_target_port: Some(original.into()),
+                    requested_changer_target_port: Some(original.into()),
+                    auto_resume: Some(false),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("首次纳管未受理");
+            };
+            catalog
+                .confirm_onboard_raft_registration(&library.to_library_config())
+                .await
+                .unwrap();
+
+            let sim = SimLibrary::with_serials(&serial, vec![drive.clone()], 2, 1);
+            sim.enable_changer_pr();
+            sim.set_changer_pr_nexus(2, 0x5000000000000002, 2);
+            let original_path = sim.changer_as(1);
+            original_path.inject(Fault {
+                opcode: opcode::PERSISTENT_RESERVE_IN,
+                action: FaultAction::HostError(1),
+                after: 0,
+                remaining: 0,
+            });
+            assert!(reservation::read_handoff_status(&original_path).is_err());
+            let alternate_path = sim.changer_as(2);
+
+            let a = DeviceClaim { node: 1, round: 10 };
+            let b = DeviceClaim { node: 2, round: 20 };
+            let drive_a = sim.drive_as(0, 1);
+            let drive_b = sim.drive_as(0, 2);
+            let initial = reservation::read_handoff_status(&drive_a).unwrap();
+            let nexus = reservation::FcPrNexus::read(&drive_a).unwrap();
+            assert!(matches!(
+                catalog
+                    .begin_drive_read_fence_on_target(
+                        &serial,
+                        route,
+                        &drive,
+                        a,
+                        &initial,
+                        Some(nexus)
+                    )
+                    .await
+                    .unwrap(),
+                DeviceFencePlan::Initial { .. }
+            ));
+            let issue = Uuid::new_v4();
+            catalog
+                .update_initial_registration(
+                    &serial,
+                    route,
+                    &drive,
+                    a,
+                    issue,
+                    InitialRegistrationUpdate::IssueFrom(nexus),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                reservation::fence_expected(&drive_a, a.reservation(), None).unwrap(),
+                FenceOutcome::Fenced { .. }
+            ));
+            catalog
+                .update_initial_registration(
+                    &serial,
+                    route,
+                    &drive,
+                    a,
+                    issue,
+                    InitialRegistrationUpdate::Confirm,
+                )
+                .await
+                .unwrap();
+            catalog
+                .begin_drive_read_recovery(&serial, route, &drive, a)
+                .await
+                .unwrap();
+            catalog
+                .confirm_idle_read_drive(&serial, route, &drive, a, (0, 0))
+                .await
+                .unwrap();
+
+            let observed = reservation::read_handoff_status(&drive_b).unwrap();
+            assert!(matches!(
+                catalog.begin_drive_read_fence_on_target(&serial, route, &drive, b, &observed, None).await.unwrap(),
+                DeviceFencePlan::Existing(Some(prior)) if prior == a
+            ));
+            let issue = Uuid::new_v4();
+            let dispatch = async || {
+                catalog
+                    .update_ordinary_device_fence(&serial, route, &drive, b, issue, true)
+                    .await?;
+                assert!(matches!(
+                    reservation::fence_expected(&drive_b, b.reservation(), Some(a.reservation()))
+                        .unwrap(),
+                    FenceOutcome::Fenced { .. }
+                ));
+                Ok::<_, CatalogError>(())
+            };
+            if register_issued {
+                dispatch().await.unwrap();
+            }
+
+            let start = catalog.start_onboard_fc_switch(&record, None).await;
+            let read_proof = || {
+                BTreeMap::from([
+                    (
+                        serial.clone(),
+                        reservation::read_fc_registration_evidence(&alternate_path).unwrap(),
+                    ),
+                    (
+                        drive.clone(),
+                        reservation::read_fc_registration_evidence(&drive_b).unwrap(),
+                    ),
+                ])
+            };
+            if let Ok(token) = start {
+                let issue = catalog
+                    .update_ordinary_device_fence(&serial, route, &drive, b, issue, true)
+                    .await;
+                let switch = catalog
+                    .commit_onboard_fc_switch(&record, token, alternate, &read_proof(), None)
+                    .await;
+                panic!("未完成接管被提前冻结，发令结果 {issue:?}，换绑结果 {switch:?}");
+            }
+            assert!(
+                matches!(start, Err(CatalogError::OnboardPaused)),
+                "{start:?}"
+            );
+            assert!(
+                onboard_fc_switch_at(&catalog.db.create_trx().unwrap(), &serial)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            if register_issued {
+                assert!(
+                    catalog
+                        .update_ordinary_device_fence(
+                            &serial,
+                            route,
+                            &drive,
+                            b,
+                            Uuid::new_v4(),
+                            true,
+                        )
+                        .await
+                        .is_err()
+                );
+            } else {
+                dispatch().await.unwrap();
+            }
+            catalog
+                .begin_drive_read_recovery(&serial, route, &drive, b)
+                .await
+                .unwrap();
+            assert!(matches!(
+                catalog.start_onboard_fc_switch(&record, None).await,
+                Err(CatalogError::OnboardPaused)
+            ));
+            catalog
+                .confirm_idle_read_drive(&serial, route, &drive, b, (0, 0))
+                .await
+                .unwrap();
+
+            let token = catalog
+                .start_onboard_fc_switch(&record, None)
+                .await
+                .unwrap();
+            let c = DeviceClaim { node: 3, round: 30 };
+            let observed = reservation::read_handoff_status(&drive_b).unwrap();
+            assert!(matches!(
+                catalog
+                    .begin_drive_read_fence_on_target(&serial, route, &drive, c, &observed, None)
+                    .await,
+                Err(CatalogError::OnboardPaused)
+            ));
+            let rebound = catalog
+                .commit_onboard_fc_switch(&record, token, alternate, &read_proof(), None)
+                .await
+                .unwrap();
+            assert_eq!(rebound.namespace, namespace);
+            assert_eq!(rebound.changer_target_port.as_deref(), Some(alternate));
+            assert!(matches!(
+                onboard_fc_switch_at(&catalog.db.create_trx().unwrap(), &serial)
+                    .await
+                    .unwrap(),
+                Some(OnboardFcSwitch::AwaitingRaft(1))
+            ));
+            assert!(reservation::read_handoff_status(&original_path).is_err());
+        }
     }
 
     #[tokio::test]
