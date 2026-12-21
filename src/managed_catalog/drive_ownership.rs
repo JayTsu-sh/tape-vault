@@ -54,6 +54,24 @@ fn decode_quiesced_device(raw: Option<&[u8]>) -> Result<Option<QuiescedDevice>> 
 }
 
 impl QuiescedDevice {
+    fn pending(&self) -> bool {
+        !self.targets.is_empty() || !self.target_issues.is_empty()
+    }
+
+    fn superseded_by(&self, prior: DeviceClaim, claim: DeviceClaim) -> bool {
+        self.prior == prior
+            && prior.round < claim.round
+            && self.targets.iter().all(|target| {
+                target.node == prior.node
+                    && target.round > prior.round
+                    && target.round < claim.round
+            })
+            && self
+                .target_issues
+                .iter()
+                .all(|(target, _)| self.targets.contains(target))
+    }
+
     fn confirmed_holder(&self, observed: &PrStatus) -> Result<DeviceClaim> {
         let (holder, PR_TYPE_EXCLUSIVE_ACCESS) =
             observed.holder.ok_or(CatalogError::OwnerFenced)?
@@ -304,19 +322,7 @@ async fn can_retire_rekey(
         prior.node == claim.node
             || load_quiesced_device(tr, stopped_key)
                 .await?
-                .is_some_and(|saved| {
-                    saved.prior == prior
-                        && prior.round < claim.round
-                        && saved.targets.iter().all(|target| {
-                            target.node == prior.node
-                                && target.round > prior.round
-                                && target.round < claim.round
-                        })
-                        && saved
-                            .target_issues
-                            .iter()
-                            .all(|(target, _)| saved.targets.contains(target))
-                })
+                .is_some_and(|saved| saved.superseded_by(prior, claim))
     } else {
         false
     };
@@ -554,15 +560,13 @@ fn settle_onboard_fc_switch_device_at<'a>(
             return Err(CatalogError::OnboardFenceUnconfirmed);
         }
         let stopped = decode_quiesced_device(quiesced_read.await?.as_deref())?;
-        if stopped
-            .as_ref()
-            .is_some_and(|saved| !saved.targets.is_empty() || !saved.target_issues.is_empty())
-        {
+        let pending_rekey = stopped.as_ref().is_some_and(QuiescedDevice::pending);
+        if device != serial && pending_rekey {
             return Err(CatalogError::OnboardFenceUnconfirmed);
         }
 
         if let Some(raw) = initial.await? {
-            if ordinary.is_some() {
+            if ordinary.is_some() || pending_rekey {
                 return Err(CatalogError::OnboardFenceUnconfirmed);
             }
             let mut attempts = decode_initial_attempts(&raw)?;
@@ -622,14 +626,8 @@ fn settle_onboard_fc_switch_device_at<'a>(
         }
 
         let changer = if device == serial {
-            recall::fc_switch_changer_at(
-                tr,
-                ns,
-                serial,
-                ordinary.as_ref(),
-                stopped.map(|saved| saved.prior),
-            )
-            .await?
+            recall::fc_switch_changer_at(tr, ns, serial, ordinary.as_ref(), stopped.as_ref())
+                .await?
         } else {
             None
         };

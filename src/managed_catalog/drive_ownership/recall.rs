@@ -422,13 +422,13 @@ fn invalid() -> CatalogError {
 }
 
 /// Resolve a frozen changer to the physical holder, never to an unissued
-/// successor. The caller verifies its final receipt and excludes pending rekeys.
+/// successor. The caller verifies the final receipt before retiring any rekeys.
 pub(super) async fn fc_switch_changer_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     ordinary: Option<&super::OrdinaryFence>,
-    quiesced: Option<DeviceClaim>,
+    quiesced: Option<&super::QuiescedDevice>,
 ) -> Result<Option<Changer>> {
     let Some(saved) = changer_at(tr, ns, serial).await? else {
         return if ordinary.is_none() && quiesced.is_none() {
@@ -437,20 +437,27 @@ pub(super) async fn fc_switch_changer_at(
             Err(CatalogError::OnboardFenceUnconfirmed)
         };
     };
-    if saved.ready && ordinary.is_none() {
+    let pending = quiesced.is_some_and(super::QuiescedDevice::pending);
+    if saved.ready && ordinary.is_none() && !pending {
         return Ok(Some(saved));
     }
     let prior = saved
         .previous
         .filter(|prior| !saved.ready && prior.round < saved.claim.round)
         .ok_or(CatalogError::OnboardFenceUnconfirmed)?;
-    if let Some(intent) = ordinary
-        && intent.issue.is_some()
-    {
-        // Never fall back to the previous holder after dispatch. The caller
-        // must verify this exact claim's final receipt, nexus and sole PR
-        // before it can retire the ordinary fence in the same transaction.
-        if prior.node == saved.claim.node || intent.claim != saved.claim {
+    if pending || ordinary.is_some_and(|intent| intent.issue.is_some()) {
+        // After dispatch only the new holder can continue. The caller must
+        // verify its final receipt, nexus and sole PR in this transaction.
+        let issued = if prior.node == saved.claim.node {
+            ordinary.is_none() && quiesced.is_some_and(|stop| {
+                stop.prior == prior && stop.targets == [saved.claim]
+                    && matches!(stop.target_issues.as_slice(), [(target, _)] if *target == saved.claim)
+            })
+        } else {
+            ordinary.is_some_and(|intent| intent.claim == saved.claim && intent.issue.is_some())
+                && quiesced.is_none_or(|stop| stop.superseded_by(prior, saved.claim))
+        };
+        if !issued {
             return Err(CatalogError::OnboardFenceUnconfirmed);
         }
         return Ok(Some(Changer {
@@ -459,7 +466,7 @@ pub(super) async fn fc_switch_changer_at(
         }));
     }
     let unissued = if prior.node == saved.claim.node {
-        ordinary.is_none() && quiesced == Some(prior)
+        ordinary.is_none() && quiesced.is_some_and(|stop| stop.prior == prior)
     } else {
         ordinary.is_some_and(|intent| intent.claim == saved.claim)
     };

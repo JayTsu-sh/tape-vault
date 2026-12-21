@@ -3056,6 +3056,7 @@ mod tests {
         let _network = unsafe { foundationdb::boot() };
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
         check_changer_rebind(&catalog, Some(true), false, true).await;
+        check_changer_rebind(&catalog, Some(true), true, true).await;
     }
 
     async fn check_changer_rebind(
@@ -3150,6 +3151,39 @@ mod tests {
                 .await
                 .unwrap();
         }
+        if after_receipt && !same_node {
+            let pending = DeviceClaim {
+                node: original_claim.node,
+                round: 12,
+            };
+            catalog
+                .record_quiesced_device(&serial, route, &serial, original_claim)
+                .await
+                .unwrap();
+            let observed = reservation::read_handoff_status(&a).unwrap();
+            catalog
+                .begin_recall_changer_on_target(
+                    &serial,
+                    route,
+                    pending,
+                    &observed,
+                    Some(original_nexus),
+                )
+                .await
+                .unwrap();
+            catalog
+                .update_quiesced_rekey_target(
+                    &serial,
+                    route,
+                    &serial,
+                    original_claim,
+                    pending,
+                    Uuid::new_v4(),
+                    true,
+                )
+                .await
+                .unwrap();
+        }
         let dispatch = async || {
             if same_node {
                 catalog
@@ -3188,13 +3222,21 @@ mod tests {
         let stale = reservation::read_fc_registration_evidence(&b).unwrap();
         if after_receipt {
             device.set_changer_pr_nexus(3, 0x5000000000000003, 1);
-            let next = device.changer_as(3);
+            let next = device.changer_as(if same_node { 1 } else { 3 });
             assert!(matches!(
-                reservation::fence_expected(
-                    &next,
-                    candidate.reservation(),
-                    Some(original_claim.reservation())
-                )
+                if same_node {
+                    reservation::rekey_quiesced(
+                        &next,
+                        original_claim.reservation(),
+                        candidate.reservation(),
+                    )
+                } else {
+                    reservation::fence_expected(
+                        &next,
+                        candidate.reservation(),
+                        Some(original_claim.reservation()),
+                    )
+                }
                 .unwrap(),
                 reservation::FenceOutcome::Fenced { .. }
             ));
