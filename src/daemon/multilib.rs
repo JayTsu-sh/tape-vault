@@ -1278,6 +1278,26 @@ fn poll_directories(running: &mut BTreeMap<String, Running>) -> Result<()> {
     Ok(())
 }
 
+// A failed FC changer must stay ineligible through the two-permit
+// observation window, including a further interval for notice delivery.
+// Leave drive cooldowns and static libraries unchanged.
+fn runtime_cooldown(
+    config: &LibrariesConfig,
+    id: &str,
+    cooldown: Duration,
+    validity: Duration,
+) -> Duration {
+    if config.dynamic
+        && config
+            .resolve_library(id)
+            .is_some_and(|lib| lib.changer_target_port.is_some())
+    {
+        cooldown.max(validity.saturating_mul(3))
+    } else {
+        cooldown
+    }
+}
+
 /// 原子批量附加一组带库执行器：先在临时列表完成配置校验、实例号分配和协调器构建，
 /// 仅当全部成功时才一次性写入 `config`、`state.controls` 与 `running`，避免部分插入
 /// 导致失败时遗留无设备锁运行的执行器。
@@ -1321,7 +1341,7 @@ fn attach_runtimes_batch(
             cfg.id,
             next_instance()?,
             coordination.clone(),
-            cfg.cooldown,
+            runtime_cooldown(&next_config, &runtime.id, cfg.cooldown, validity),
             &runtime.exec,
         )?;
         coordinator.set_scope(runtime.id.clone());
@@ -1444,7 +1464,7 @@ pub fn run_with_library_hook(
             cfg.id,
             store.next_instance()?,
             coordination.clone(),
-            cfg.cooldown,
+            runtime_cooldown(&config, &runtime.id, cfg.cooldown, coordination.validity),
             &runtime.exec,
         )?;
         coordinator.set_scope(runtime.id.clone());

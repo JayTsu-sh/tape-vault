@@ -6061,3 +6061,67 @@ async fn fc_onboard_switch_preserves_requested_port_and_reconciles_lost_register
     assert_eq!(cli["namespace"], admitted["namespace"]);
     cluster.shutdown();
 }
+
+#[tokio::test]
+#[ignore = "三节点模拟 FC 和隔离 FDB"]
+async fn fc_onboard_switch_survives_short_fence_cooldown() {
+    use tape_rs::scsi::{
+        cdb::opcode,
+        onboarding_test_fixture::{Fault, FaultAction},
+    };
+    boot_fdb();
+    let file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&file)).unwrap());
+    let serial = format!("SHORT-{}", Uuid::new_v4());
+    let lib = SimLibrary::with_serials(serial.clone(), vec![format!("D-{serial}")], 2, 1);
+    lib.enable_changer_pr();
+    let topology = SimTopology::new();
+    let failed = Arc::new(AtomicBool::new(false));
+    let original = "0x5000a00000000001";
+    let alternate = "0x5000a00000000002";
+    topology.attach_custom(1, "/dev/sg10", Some(serial.clone()), Some(original), {
+        let lib = lib.clone();
+        let failed = failed.clone();
+        move || {
+            let changer = lib.changer_as(1);
+            if failed.load(Ordering::Acquire) {
+                changer.inject(Fault {
+                    opcode: opcode::PERSISTENT_RESERVE_IN,
+                    action: FaultAction::HostError(3),
+                    after: 0,
+                    remaining: 0,
+                });
+            }
+            Ok(Box::new(changer))
+        }
+    });
+    lib.set_changer_pr_nexus(2, 0x5000000000000002, 2);
+    topology.attach_changer(2, "/dev/sg12", &lib, 2, Some(alternate));
+    topology.attach_drive(2, "/dev/sg11", &lib, 0, 2, None);
+    let cluster = ClusterHarness::start_with_cooldown(
+        std::env::temp_dir().join(format!("onboard-e2e-{}", Uuid::new_v4())),
+        catalog,
+        topology,
+        Arc::new(move |_, _| {
+            failed.store(true, Ordering::Release);
+            Ok(Vec::new())
+        }),
+        None,
+        Duration::from_secs(4),
+    )
+    .await;
+    let addr = cluster.follower_addr();
+    let (status, admission) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/{serial}/onboarding"),
+        &[],
+        Some(&json!({"changer_target_port":original,"auto_resume":true})),
+    )
+    .await;
+    assert_eq!(status, 202, "{admission}");
+    let online = wait_onboard_phase_online(addr, &serial, true).await;
+    assert_eq!(online["namespace"], admission["namespace"]);
+    assert_eq!(online["changer_target_port"], alternate);
+    cluster.shutdown();
+}
