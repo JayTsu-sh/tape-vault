@@ -5414,7 +5414,10 @@ mod tests {
                         device_path: "/dev/sg2".into(),
                         fc_target_port: Some(wwpn_b.into()),
                         fc_target_port_error: None,
-                        pr: Some(PrObservation::probe_error("SCSI INQUIRY on WWPN B failed")),
+                        pr: Some(PrObservation {
+                            probe_skipped: true,
+                            ..PrObservation::probe_error("SCSI INQUIRY on WWPN B failed")
+                        }),
                         dvcid_drive_serials: None,
                         loaded_drive_serials: Some(Vec::new()),
                         dvcid_error: Some("SCSI NOT READY on WWPN B".into()),
@@ -5469,6 +5472,18 @@ mod tests {
             .expect("WWPN A DVCID 正常时显式指定 WWPN A 应通过前置校验");
         assert_eq!(valid.changer_target_port.as_deref(), Some(wwpn_a));
         assert_eq!(valid.drive_serials, vec!["DRV-A01"]);
+
+        // An error after READ KEYS, even with an empty key table, must
+        // not be treated like an INQUIRY failure on the alternate.
+        let mut partial = report.clone();
+        let probe = partial.changers[0].paths[1].pr.as_mut().unwrap();
+        probe.probe_skipped = false;
+        probe.generation = Some(1);
+        probe.error = Some("READ RESERVATION failed".into());
+        let scan =
+            aggregate_cluster_discovery(vec![(1, None, partial)], Vec::new(), &BTreeSet::new());
+        let error = validate_preflight(&scan, "CH-DUAL-WWPN", Some(wwpn_a)).unwrap_err();
+        assert_eq!(error.blocking_reasons[0].code, "pr_probe_error");
 
         // A verified alternate path with a different drive range is a
         // scope conflict even when the selected path is independently valid.
