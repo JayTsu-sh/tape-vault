@@ -4181,6 +4181,15 @@ async fn explicit_wwpn_dvcid_failure_returns_412_with_zero_fdb_writes() {
         serial: String,
     }
     impl ScsiTransport for FailingDvcidChanger {
+        fn pr_initiator_port(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn pr_target_port(&self) -> Option<tape_rs::scsi::transport::FcTargetPort> {
+            Some(tape_rs::scsi::transport::FcTargetPort {
+                wwpn: 0x5000e1117018600b,
+                relative_id: Some(2),
+            })
+        }
         fn identity(&self) -> &str {
             &self.serial
         }
