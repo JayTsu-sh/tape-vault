@@ -2736,6 +2736,12 @@ async fn paused_fence_case(case: PausePoint) {
         std::sync::atomic::AtomicUsize,
     );
     impl ScsiTransport for Guard<'_> {
+        fn pr_initiator_port(&self) -> Option<u64> {
+            self.0.pr_initiator_port()
+        }
+        fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
+            self.0.pr_target_port()
+        }
         fn identity(&self) -> &str {
             self.0.identity()
         }

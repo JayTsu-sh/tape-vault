@@ -3771,6 +3771,57 @@ mod tests {
         };
         let first = snapshot(&mut hints, 1);
         let refresh = snapshot(&mut hints, 1);
+        use crate::daemon::permission::{GuardedTransport, Permission, Phase};
+        use crate::scsi::{
+            cdb,
+            onboarding_test_fixture::{SimCartridge, SimLibrary, SimTransport},
+        };
+        struct Refreshed(SimTransport, Arc<SgPathSnapshot>, Arc<SgPathSnapshot>);
+        impl ScsiTransport for Refreshed {
+            fn identity(&self) -> &str {
+                self.0.identity()
+            }
+            fn wait_for_device_path(&self, _: Instant) -> Result<bool> {
+                Ok(!same_sg_snapshot(&self.1, &self.2))
+            }
+            fn execute_read(&self, c: &[u8], data: &mut [u8], t: u32) -> Result<ScsiResult> {
+                self.0.execute_read(c, data, t)
+            }
+            fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+                unreachable!()
+            }
+            fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+                unreachable!()
+            }
+        }
+        let library = SimLibrary::new(1, 2, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("T00001L8", 8 << 20), 0)
+            .unwrap();
+        library.load_into_drive("T00001L8", 0).unwrap();
+        let drive = library.drive(0);
+        drive
+            .execute_write(&cdb::write_6(false, 3), b"abc", 0)
+            .unwrap();
+        drive.execute_no_data(&cdb::rewind(), 0).unwrap();
+        let permission = Arc::new(Permission::default());
+        assert!(permission.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(5)));
+        let read = |next| {
+            let guarded = GuardedTransport::new(
+                Box::new(Refreshed(library.drive(0), first.clone(), next)),
+                permission.clone(),
+                1,
+            );
+            let mut data = [0; 3];
+            guarded
+                .execute_read(&cdb::read_6(false, 3), &mut data, 1000)
+                .map(|_| data)
+        };
+        assert!(matches!(
+            read(snapshot(&mut hints, 2)),
+            Err(TapeError::OwnershipLost { .. })
+        ));
+        assert_eq!(read(refresh.clone()).unwrap(), *b"abc");
         assert!(same_sg_snapshot(&first, &refresh));
         assert!(!same_sg_snapshot(&first, &snapshot(&mut hints, 2)));
     }

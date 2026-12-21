@@ -134,6 +134,90 @@ impl DeviceAbsenceObservation {
 pub(super) const MAX_ABSENCE_NOTICES: usize = 4;
 
 #[cfg(feature = "fdb")]
+type AbsenceNotices = BTreeMap<String, (String, Arc<DeviceAbsenceObservation>, Receiver<()>)>;
+
+#[cfg(feature = "fdb")]
+fn publish_absence_notice(
+    notices: &mut AbsenceNotices,
+    device_absences: &mut BTreeMap<String, DeviceAbsence>,
+    hook: &Sender<LibraryHookEvent>,
+    now: Instant,
+    validity: Duration,
+) {
+    // Deduplicate per library. Never queue behind another
+    // library's slow FC readback; retry the oldest eligible scope.
+    notices.retain(|_, (id, observation, done)| {
+        if matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            return true;
+        }
+        if let Some(missing) = device_absences.get_mut(id)
+            && Arc::ptr_eq(&missing.observation, observation)
+            && !missing.recheck
+        {
+            missing.next_notice = now + validity * 2;
+        }
+        false
+    });
+    if notices.len() < MAX_ABSENCE_NOTICES
+        && let Some((id, missing)) = device_absences
+            .iter_mut()
+            .filter(|(id, m)| {
+                now >= m.next_notice
+                    && !notices.contains_key(
+                        placement::drive_scope_parts(id).map_or(id.as_str(), |(lib, _)| lib),
+                    )
+            })
+            .min_by_key(|(_, m)| m.next_notice)
+    {
+        missing.recheck = false;
+        let (serial, device) = placement::drive_scope_parts(id).unwrap_or((id, id));
+        let (completion, done) = mpsc::channel();
+        let _ = hook.send(LibraryHookEvent::NoDeviceCandidate {
+            serial: serial.to_owned(),
+            device: device.to_owned(),
+            observation: missing.observation.clone(),
+            minimum_absence: validity * 2,
+            completion,
+        });
+        notices.insert(
+            serial.to_owned(),
+            (id.clone(), missing.observation.clone(), done),
+        );
+    }
+}
+#[cfg(all(feature = "fdb", test))]
+#[test]
+fn pending_probe_deduplicates_one_library_without_starving_another() {
+    let now = Instant::now();
+    let mut notices = AbsenceNotices::new();
+    let (hook, rx) = mpsc::channel();
+    let mut missing = BTreeMap::from([("A".into(), DeviceAbsence::new(false, now))]);
+    let tick = |notices: &mut AbsenceNotices, missing: &mut BTreeMap<String, DeviceAbsence>| {
+        publish_absence_notice(notices, missing, &hook, now, Duration::from_secs(3))
+    };
+    tick(&mut notices, &mut missing);
+    let LibraryHookEvent::NoDeviceCandidate {
+        serial, completion, ..
+    } = rx.try_recv().unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(serial, "A");
+    missing.insert("@drive/A/D".into(), DeviceAbsence::new(false, now));
+    missing.insert("B".into(), DeviceAbsence::new(false, now));
+    tick(&mut notices, &mut missing);
+    assert!(
+        matches!(rx.try_recv(),Ok(LibraryHookEvent::NoDeviceCandidate{serial,..}) if serial=="B")
+    );
+    tick(&mut notices, &mut missing);
+    assert!(rx.try_recv().is_err());
+    drop(completion);
+    tick(&mut notices, &mut missing);
+    assert!(
+        matches!(rx.try_recv(),Ok(LibraryHookEvent::NoDeviceCandidate{device,..}) if device=="D")
+    );
+}
+#[cfg(feature = "fdb")]
 struct DeviceAbsence {
     observation: Arc<DeviceAbsenceObservation>,
     next_notice: Instant,
@@ -1457,8 +1541,7 @@ pub fn run_with_library_hook(
     #[cfg(feature = "fdb")]
     let mut device_absences = BTreeMap::<String, DeviceAbsence>::new();
     #[cfg(feature = "fdb")]
-    let mut notices =
-        BTreeMap::<String, (String, Arc<DeviceAbsenceObservation>, Receiver<()>)>::new();
+    let mut notices = AbsenceNotices::new();
     let mut remote_schedulers = BTreeMap::<String, Coordinator>::new();
     let validity = cfg
         .coordination
@@ -1900,47 +1983,7 @@ pub fn run_with_library_hook(
                         *missing = DeviceAbsence::new(visible, now);
                     }
                 }
-                // Deduplicate per library. Never queue behind another
-                // library's slow FC readback; retry the oldest eligible scope.
-                notices.retain(|_, (id, observation, done)| {
-                    if matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-                        return true;
-                    }
-                    if let Some(missing) = device_absences.get_mut(id)
-                        && Arc::ptr_eq(&missing.observation, observation)
-                        && !missing.recheck
-                    {
-                        missing.next_notice = now + validity * 2;
-                    }
-                    false
-                });
-                if notices.len() < MAX_ABSENCE_NOTICES
-                    && let Some((id, missing)) = device_absences
-                        .iter_mut()
-                        .filter(|(id, m)| {
-                            now >= m.next_notice
-                                && !notices.contains_key(
-                                    placement::drive_scope_parts(id)
-                                        .map_or(id.as_str(), |(lib, _)| lib),
-                                )
-                        })
-                        .min_by_key(|(_, m)| m.next_notice)
-                {
-                    missing.recheck = false;
-                    let (serial, device) = placement::drive_scope_parts(id).unwrap_or((id, id));
-                    let (completion, done) = mpsc::channel();
-                    let _ = hook.send(LibraryHookEvent::NoDeviceCandidate {
-                        serial: serial.to_owned(),
-                        device: device.to_owned(),
-                        observation: missing.observation.clone(),
-                        minimum_absence: validity * 2,
-                        completion,
-                    });
-                    notices.insert(
-                        serial.to_owned(),
-                        (id.clone(), missing.observation.clone(), done),
-                    );
-                }
+                publish_absence_notice(&mut notices, &mut device_absences, hook, now, validity);
             } else {
                 device_absences.clear();
             }
