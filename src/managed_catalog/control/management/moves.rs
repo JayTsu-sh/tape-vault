@@ -105,21 +105,13 @@ pub(in crate::managed_catalog::control) async fn pending_at(
     ns: Uuid,
     serial: &str,
 ) -> Result<Option<Value>> {
-    if let Some(task) = shared_ie::shared_export_gate_at(tr, ns, serial).await? {
-        return Ok(Some(task));
-    }
-    if let Some(task) = shared_ie::door_gate_at(tr, ns, serial).await? {
-        return Ok(Some(task));
-    }
-    if let Some(task) = shared_ie::intake_gate_at(tr, ns, serial).await? {
-        return Ok(Some(task));
-    }
-    let Some(raw) = tr
-        .get(&native_device::library_gate(ns, serial), false)
-        .await?
-    else {
+    let Some(gate) = shared_ie::mechanical_gate_at(tr, ns, serial).await? else {
         return Ok(None);
     };
+    if gate.version != 1 {
+        return shared_ie::shared_gate_from(tr, ns, serial, gate).await;
+    }
+    let raw = gate.raw;
     if raw.len() > 1024 {
         return Err(CatalogError::Corrupt("机械任务gate过大"));
     }

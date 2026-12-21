@@ -2,7 +2,6 @@
 use super::*;
 use crate::managed_catalog::control::library_observations::{
     DriveMountProof, SourceEvidence, current_drive_mount_at, current_ie_inventory_at,
-    observed_barcode_drive_at,
 };
 use crate::managed_catalog::drive_ownership::recall::pending;
 use crate::scsi::transport::DriveMountGeneration;
@@ -543,19 +542,21 @@ pub(in super::super) async fn confirm_operation(
 }
 
 pub(super) async fn resolve(
-    tr: &Transaction,
-    ns: Uuid,
-    serial: &str,
+    inventory: &MoveInventory<'_>,
     barcode: &str,
     request: &PrepareMoveBatch,
     logical_filter: Option<Uuid>,
     prepared_home: Option<u16>,
 ) -> Result<Option<ResolvedSource>> {
-    let Some(drive) = observed_barcode_drive_at(tr, ns, serial, barcode).await? else {
+    let (tr, ns, serial) = inventory.scope();
+    let Some(observation) = inventory.drive_observation(barcode).await? else {
+        return Ok(None);
+    };
+    let Some(drive) = observation.drive_serial() else {
         return Ok(None);
     };
     let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
-    let owner = logical_libraries::drive_library_at(tr, ns, serial, &drive).await?;
+    let owner = logical_libraries::drive_library_at(tr, ns, serial, drive).await?;
     let (logical, revision) = owner.unzip();
     if owner.is_none() && logical_libraries::logical_business_enabled_at(tr, serial).await? {
         return Ok(None);
@@ -592,7 +593,7 @@ pub(super) async fn resolve(
     if assignment.as_ref().is_some_and(|a| a.blacklisted) {
         return Ok(Some(reject("tape_blacklisted")));
     }
-    let Some((mount, observed_at)) = current_drive_mount_at(tr, ns, serial, barcode).await? else {
+    let Some((mount, observed_at)) = observation.mount_after_authorization().await? else {
         return Ok(Some(reject("source_unverified")));
     };
     let history_revision =
@@ -712,9 +713,7 @@ pub(super) async fn check_binding(
         return Ok(BindingCheck::Rejected("source_proof_stale".into()));
     }
     let found = resolve(
-        tr,
-        ns,
-        serial,
+        &MoveInventory::new(tr, ns, serial),
         &path.plan.barcode,
         request,
         path.logical_library,
@@ -1015,4 +1014,71 @@ impl ManagedCatalog {
             })
             .await?
     }
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn drive_resolution_uses_current_mount_and_rechecks_each_attempt() {
+    use super::super::tests::new_physical_library;
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (serial, domain, ns, route, claim) = new_physical_library(&catalog).await;
+    let barcode = "T001L8";
+    let drive = format!("DRV-{serial}");
+    let identity = Uuid::new_v4();
+    let map = catalog
+        .mounted_home_fixture(ns, &serial, &drive, barcode, Uuid::new_v4(), true)
+        .await;
+    let inventory = json!({
+        "library_serial":serial, "owner":claim.node, "round":claim.round,
+        "observed_at":chrono::Utc::now().to_rfc3339(),
+        "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
+        "num_of_slots":map.storage_count,"num_of_ieslots":map.ie_count,
+        "slot_layout":{"storage_start":map.storage_start,"ie_start":map.ie_start},
+        "move_map":map,
+        "volumes":[{"barcode":barcode,"address":map.dt_start,"element_type":4,
+            "medium_type":1,"source_address":null,"home_slot":null,"media_identity":identity}],
+        "drives":[{"serial":drive,"address":map.dt_start,"barcode":barcode}]
+    });
+    let placements = std::collections::BTreeMap::from([(map.dt_start, [7; 24])]);
+    catalog
+        .record_changer_inventory_sample(&serial, route, claim, &inventory, Some(&placements))
+        .await
+        .unwrap();
+    let request = PrepareMoveBatch {
+        management_domain: domain,
+        request_id: Uuid::new_v4(),
+        barcodes: vec![barcode.into()],
+        location: "homeslot".into(),
+        library: Some(serial.clone()),
+        pool: None,
+    };
+    let tr = catalog.db.create_trx().unwrap();
+    let first = resolve(
+        &MoveInventory::new(&tr, ns, &serial),
+        barcode,
+        &request,
+        None,
+        Some(map.storage_start),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(first.reason, None);
+    let mount = first.drive.unwrap().mount;
+    assert_eq!(mount.media_identity, identity);
+    assert_eq!(mount.generation.0, [7; 24]);
+    library_observations::invalidate_element_placements(&tr, ns, &serial);
+    let retry = resolve(
+        &MoveInventory::new(&tr, ns, &serial),
+        barcode,
+        &request,
+        None,
+        Some(map.storage_start),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(retry.reason.as_deref(), Some("source_unverified"));
 }

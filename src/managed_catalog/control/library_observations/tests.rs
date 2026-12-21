@@ -671,3 +671,207 @@ async fn library_observations_are_scoped_deduplicated_fenced_and_atomic_with_eve
         inventory_events[1]["data"]["current"]["snapshot_sha256"]
     );
 }
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn drive_observation_rechecks_time_before_reading_mount_evidence() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let ns = Uuid::new_v4();
+    let serial = "OBSERVED-DRIVE";
+    let tr = catalog.db.create_trx().unwrap();
+    // A damaged sample makes it observable whether the mount lookup ran.
+    tr.set(&element_sample_key(ns, serial), b"bad sample");
+    let observed = |offset| DriveObservation {
+        tr: &tr,
+        ns,
+        serial,
+        changer_claim: DeviceClaim { node: 1, round: 1 },
+        observed_at: (chrono::Utc::now() + chrono::TimeDelta::seconds(offset)).to_rfc3339(),
+        drive: Some(Drive {
+            serial: "DRIVE-A".into(),
+            address: 256,
+            barcode: Some("T001L8".into()),
+        }),
+    };
+    for offset in [-120, 60] {
+        assert!(
+            observed(offset)
+                .mount_after_authorization()
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(matches!(
+        observed(0).mount_after_authorization().await,
+        Err(CatalogError::Corrupt(_))
+    ));
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn move_source_location_does_not_substitute_for_placement_proof() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (ns, serial, route) = setup(&catalog).await;
+    let tr = catalog.db.create_trx().unwrap();
+    let mut active = routing::encode_active(route);
+    active[0] = routing::DRIVE_ROUTE_VERSION;
+    tr.set(&routing::active_key(&serial), &active);
+    tr.commit().await.unwrap();
+    let claim = DeviceClaim {
+        node: 1,
+        round: 100,
+    };
+    catalog
+        .begin_recall_changer(
+            &serial,
+            route,
+            claim,
+            &crate::scsi::reservation::PrStatus {
+                generation: 0,
+                keys: Vec::new(),
+                holder: None,
+            },
+        )
+        .await
+        .unwrap();
+    catalog
+        .confirm_recall_changer(&serial, route, claim)
+        .await
+        .unwrap();
+    let empty = catalog.db.create_trx().unwrap();
+    assert!(
+        current_move_source_at(&empty, ns, &serial, "A001L8", false, false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut sample = observation(&serial, claim.round);
+    sample["slot_layout"] = json!({"storage_start":1001,"ie_start":501});
+    sample["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+    catalog
+        .record_changer_inventory(&serial, route, claim, &sample)
+        .await
+        .unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    for barcode in ["A001L8", "B001L8", "MISSINGL8"] {
+        let result = current_move_source_at(&tr, ns, &serial, barcode, false, false)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = match barcode {
+            "A001L8" => Some(1001),
+            "B001L8" => Some(1002),
+            _ => None,
+        };
+        assert_eq!(result.storage_address, expected);
+        assert!(result.placement.is_none());
+    }
+    tr.clear(&inventory_key(ns, &serial));
+    // A missing inventory with an existing projection is corruption.
+    assert!(matches!(
+        current_move_source_at(&tr, ns, &serial, "A001L8", false, false).await,
+        Err(CatalogError::Corrupt(_))
+    ));
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn ie_placement_identity_and_generation_must_match_same_inventory() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (ns, serial, route) = setup(&catalog).await;
+    let tr = catalog.db.create_trx().unwrap();
+    let mut active = routing::encode_active(route);
+    active[0] = routing::DRIVE_ROUTE_VERSION;
+    tr.set(&routing::active_key(&serial), &active);
+    tr.commit().await.unwrap();
+    let claim = DeviceClaim {
+        node: 1,
+        round: 100,
+    };
+    catalog
+        .begin_recall_changer(
+            &serial,
+            route,
+            claim,
+            &crate::scsi::reservation::PrStatus {
+                generation: 0,
+                keys: Vec::new(),
+                holder: None,
+            },
+        )
+        .await
+        .unwrap();
+    catalog
+        .confirm_recall_changer(&serial, route, claim)
+        .await
+        .unwrap();
+    let identity = Uuid::new_v4();
+    let generation = [7; 24];
+    let mut sample = observation(&serial, claim.round);
+    sample["slot_layout"] = json!({"storage_start":1001,"ie_start":501});
+    sample["move_map"] = json!({"transport_start":0,"transport_count":1,
+        "storage_start":1001,"storage_count":8,"ie_start":501,"ie_count":1,
+        "dt_start":256,"dt_count":2});
+    sample["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+    sample["volumes"].as_array_mut().unwrap().push(json!({
+        "barcode":"IE001L8","address":501,"element_type":3,"medium_type":1,
+        "source_address":null,"home_slot":null,"media_identity":identity
+    }));
+    catalog
+        .record_changer_inventory_sample(
+            &serial,
+            route,
+            claim,
+            &sample,
+            Some(&BTreeMap::from([(501, generation)])),
+        )
+        .await
+        .unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    for (barcode, expected_generation, expected_identity, expected) in [
+        ("IE001L8", generation, identity, true),
+        ("IE001L8", [8; 24], identity, false),
+        ("IE001L8", generation, Uuid::new_v4(), false),
+        ("OTHERL8", generation, identity, false),
+    ] {
+        assert_eq!(
+            current_ie_placement_matches(
+                &tr,
+                ns,
+                &serial,
+                501,
+                barcode,
+                expected_generation,
+                expected_identity
+            )
+            .await
+            .unwrap(),
+            expected
+        );
+    }
+    invalidate_element_placements(&tr, ns, &serial);
+    assert!(
+        !current_ie_placement_matches(&tr, ns, &serial, 501, "IE001L8", generation, identity)
+            .await
+            .unwrap()
+    );
+    tr.set(
+        &placement_stamp(ns, &serial),
+        sample["observed_at"].as_str().unwrap().as_bytes(),
+    );
+    tr.set(
+        &placement_key(&placement_prefix(ns, &serial), 501),
+        b"bad generation",
+    );
+    assert!(matches!(
+        current_ie_placement_matches(&tr, ns, &serial, 501, "IE001L8", generation, identity).await,
+        Err(CatalogError::Corrupt(_))
+    ));
+}

@@ -589,3 +589,36 @@ async fn legacy_drive_export_closes_only_without_a_command_intent() {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，检查读写准入的机械任务证据，无设备访问"]
+async fn mechanical_gate_rechecks_transaction_writes_and_rejects_invalid_evidence() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let ns = Uuid::new_v4();
+    let serial = "GATE-IO";
+    let tr = catalog.db.create_trx().unwrap();
+    let key = native_device::library_gate(ns, serial);
+    assert!(pending_at(&tr, ns, serial).await.unwrap().is_none());
+    for raw in [
+        r#"{"version":1}"#,
+        r#"{"version":2}"#,
+        r#"{"version":3}"#,
+        r#"{"version":4}"#,
+        r#"{"version":5}"#,
+        r#"{"version":2,"version":1}"#,
+        "maintenance",
+    ] {
+        tr.set(&key, raw.as_bytes());
+        assert!(
+            matches!(
+                pending_at(&tr, ns, serial).await,
+                Err(CatalogError::Corrupt(_))
+            ),
+            "{raw}"
+        );
+        tr.clear(&key);
+        assert!(pending_at(&tr, ns, serial).await.unwrap().is_none());
+    }
+}
