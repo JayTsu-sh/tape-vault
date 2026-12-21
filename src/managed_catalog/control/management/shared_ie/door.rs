@@ -157,21 +157,17 @@ async fn original(
 }
 
 async fn pending_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<DoorTask>> {
-    let key = native_device::library_gate(ns, serial);
-    let Some(raw) = tr.get(&key, false).await? else {
+    let Some(gate) = mechanical_gate_at(tr, ns, serial).await? else {
         return Ok(None);
     };
-    if raw.len() > MAX_RECORD_BYTES {
-        return Err(CatalogError::Corrupt("站门工作记录过大"));
-    }
-    let gate: Value =
-        serde_json::from_slice(&raw).map_err(|_| CatalogError::Corrupt("机械 gate 编码无效"))?;
-    if gate["version"] != 3 {
+    if gate.version != 3 {
         return Ok(None);
     }
-    let saved = read::<DoorTask>(tr, &key)
-        .await?
-        .ok_or(CatalogError::Incomplete)?;
+    pending_from(tr, ns, serial, &gate.raw).await.map(Some)
+}
+
+async fn pending_from(tr: &Transaction, ns: Uuid, serial: &str, raw: &[u8]) -> Result<DoorTask> {
+    let saved: DoorTask = decode_record(raw)?;
     if saved.scope.library_serial != serial
         || saved.namespace != ns
         || !matches!(saved.phase, DoorPhase::Pending | DoorPhase::Issued)
@@ -182,18 +178,20 @@ async fn pending_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<D
     {
         return Err(CatalogError::Corrupt("站门 gate 与原操作不符"));
     }
-    Ok(Some(saved))
+    Ok(saved)
 }
 
-pub(in crate::managed_catalog::control) async fn door_gate_at(
+pub(super) async fn door_gate_from(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
+    raw: &[u8],
 ) -> Result<Option<Value>> {
-    Ok(pending_at(tr, ns, serial).await?.map(|task| {
+    let task = pending_from(tr, ns, serial, raw).await?;
+    Ok(Some(
         json!({"operation":task.request.request_id,"status":"running",
-            "request":{"change":{"kind":"shared-ie-door"}}})
-    }))
+            "request":{"change":{"kind":"shared-ie-door"}}}),
+    ))
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

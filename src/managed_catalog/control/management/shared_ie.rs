@@ -22,11 +22,11 @@ pub(in crate::managed_catalog::control) use batches::drive_return::binding_at as
 pub(in crate::managed_catalog::control) use batches::drive_return::is_drive_return;
 pub(super) use batches::drive_return::{leave_drive_queue, queued_child_at};
 pub(crate) use batches::{MoveBatchScope, PrepareMoveBatch};
+pub(in crate::managed_catalog::control) use door::blocking_deposits_at;
 pub(crate) use door::{
     DoorDecision, DoorPhase, DoorRequest, DoorScope, RemovalReconciliation,
     RestorePickupReconciliation,
 };
-pub(in crate::managed_catalog::control) use door::{blocking_deposits_at, door_gate_at};
 pub(in crate::managed_catalog) mod history;
 pub(crate) use history::HistoryReview;
 mod shared_handoff;
@@ -35,7 +35,6 @@ pub(in crate::managed_catalog::control) use shared_handoff::{
     reconcile_handoff_manifest_at, require_handoff_manifest_at,
 };
 mod intake;
-pub(in crate::managed_catalog::control) use intake::intake_gate_at;
 pub(crate) use intake::{
     InboundPreview, InboundReconciliation, IntakePhase, IntakeProof, IntakeRequest, PrepareIntake,
 };
@@ -395,11 +394,62 @@ pub(super) async fn read<T: DeserializeOwned + Serialize>(
     } else {
         raw.as_ref()
     };
+    decode_record(raw).map(Some)
+}
+
+fn decode_record<T: DeserializeOwned + Serialize>(raw: &[u8]) -> Result<T> {
+    let corrupt = || CatalogError::Corrupt("共享 I/E 记录编码无效");
     let value = serde_json::from_slice(raw).map_err(|_| corrupt())?;
     if serde_json::to_vec(&value).map_err(|_| corrupt())? != raw {
         return Err(corrupt());
     }
-    Ok(Some(value))
+    Ok(value)
+}
+
+// All four protocols occupy the same key. Never reuse a result across calls:
+// a transaction can change its own gate between two admission checks.
+pub(super) struct MechanicalGate {
+    pub(super) version: u64,
+    pub(super) raw: foundationdb::future::FdbSlice,
+}
+
+pub(super) async fn mechanical_gate_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<MechanicalGate>> {
+    let key = native_device::library_gate(ns, serial);
+    let Some(raw) = tr.get(&key, false).await? else {
+        return Ok(None);
+    };
+    if raw.len() > MAX_RECORD_BYTES {
+        return Err(CatalogError::Corrupt("机械任务 gate 过大"));
+    }
+    #[derive(Deserialize)]
+    struct Header {
+        version: u64,
+    }
+    let header: Header =
+        serde_json::from_slice(&raw).map_err(|_| CatalogError::Corrupt("机械任务gate JSON损坏"))?;
+    Ok(Some(MechanicalGate {
+        version: header.version,
+        raw,
+    }))
+}
+
+pub(super) async fn shared_gate_from(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    gate: MechanicalGate,
+) -> Result<Option<Value>> {
+    match gate.version {
+        1 => Ok(None),
+        2 => batches::dispatch::shared_export_gate_from(tr, ns, serial, &gate.raw).await,
+        3 => door::door_gate_from(tr, ns, serial, &gate.raw).await,
+        4 => intake::intake_gate_from(tr, ns, serial, &gate.raw).await,
+        _ => Err(CatalogError::Corrupt("未知机械任务 gate 版本")),
+    }
 }
 
 pub(super) fn write<T: Serialize>(tr: &Transaction, key: &[u8], value: &T) -> Result<()> {
