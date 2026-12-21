@@ -1016,3 +1016,73 @@ impl ManagedCatalog {
             .await?
     }
 }
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn drive_resolution_uses_current_mount_and_rechecks_each_attempt() {
+    use super::super::tests::new_physical_library;
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (serial, domain, ns, route, claim) = new_physical_library(&catalog).await;
+    let barcode = "T001L8";
+    let identity = Uuid::new_v4();
+    let map = catalog
+        .mounted_home_fixture(ns, &serial, barcode, Uuid::new_v4(), true)
+        .await;
+    let inventory = json!({
+        "library_serial":serial, "owner":claim.node, "round":claim.round,
+        "observed_at":chrono::Utc::now().to_rfc3339(),
+        "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
+        "num_of_slots":map.storage_count,"num_of_ieslots":map.ie_count,
+        "slot_layout":{"storage_start":map.storage_start,"ie_start":map.ie_start},
+        "move_map":map,
+        "volumes":[{"barcode":barcode,"address":map.dt_start,"element_type":4,
+            "medium_type":1,"source_address":null,"home_slot":null,"media_identity":identity}],
+        "drives":[{"serial":"SIMDRV0000","address":map.dt_start,"barcode":barcode}]
+    });
+    let placements = std::collections::BTreeMap::from([(map.dt_start, [7; 24])]);
+    catalog
+        .record_changer_inventory_sample(&serial, route, claim, &inventory, Some(&placements))
+        .await
+        .unwrap();
+    let request = PrepareMoveBatch {
+        management_domain: domain,
+        request_id: Uuid::new_v4(),
+        barcodes: vec![barcode.into()],
+        location: "homeslot".into(),
+        library: Some(serial.clone()),
+        pool: None,
+    };
+    let tr = catalog.db.create_trx().unwrap();
+    let first = resolve(
+        &tr,
+        ns,
+        &serial,
+        barcode,
+        &request,
+        None,
+        Some(map.storage_start),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(first.reason, None);
+    let mount = first.drive.unwrap().mount;
+    assert_eq!(mount.media_identity, identity);
+    assert_eq!(mount.generation.0, [7; 24]);
+    library_observations::invalidate_element_placements(&tr, ns, &serial);
+    let retry = resolve(
+        &tr,
+        ns,
+        &serial,
+        barcode,
+        &request,
+        None,
+        Some(map.storage_start),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(retry.reason.as_deref(), Some("source_unverified"));
+}
