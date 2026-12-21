@@ -370,6 +370,9 @@ fn parse_unit_serial(bytes: &[u8]) -> Option<String> {
         return None;
     };
     let len = usize::from(u16::from_be_bytes([*hi, *lo]));
+    if bytes.len() != 4 + len {
+        return None;
+    }
     let value = std::str::from_utf8(bytes.get(4..4 + len)?)
         .ok()?
         .trim_matches(['\0', ' ']);
@@ -404,6 +407,7 @@ mod fc_port_tests {
 
     #[test]
     fn cached_vpd_requires_the_complete_serial_page() {
+        assert_eq!(parse_unit_serial(b"\x08\x80\0\x04MAINXYZ"), None);
         assert_eq!(
             parse_unit_serial(b"\x01\x80\0\x06DRIVE ").as_deref(),
             Some("DRIVE")
