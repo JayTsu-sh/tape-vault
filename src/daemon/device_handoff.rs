@@ -317,6 +317,9 @@ impl ScsiTransport for FenceTransport<'_> {
             // if the next CDB is denied.
             if pr_out && !matches!(self.mode,FenceMode::Initial) {
                 self.update(InitialRegistrationUpdate::Issue)?;
+                if self.onboard_changer_nexus.is_some_and(|n| !n.is_bound_to(self.io)){
+                    return Err(TapeError::NotReady("接管期间 FC 发令路径已变化".into()));
+                }
             }
             return self.io.execute_write(cdb, data, timeout);
         }
@@ -375,15 +378,11 @@ impl ScsiTransport for FenceTransport<'_> {
         // From here each exit settles its own rejection or preserves an
         // ambiguous dispatch. Never reject a new attempt based on an old UA.
         self.retrying_register.set(false);
-        if matches!(self.mode, FenceMode::Initial)
-            && self
-                .initial_nexus
-                .get()
-                .is_some_and(|nexus| !nexus.is_bound_to(self.io))
+        if self.initial_nexus.get().or(self.onboard_changer_nexus).is_some_and(|nexus| !nexus.is_bound_to(self.io))
         {
             self.update(InitialRegistrationUpdate::Reject)?;
             return Err(TapeError::NotReady(
-                "首次 REGISTER 的 FC 发令路径已变化".into(),
+                "REGISTER 的 FC 发令路径已变化".into(),
             ));
         }
         let result = match self.io.execute_write_with_dispatch(cdb, data, timeout) {

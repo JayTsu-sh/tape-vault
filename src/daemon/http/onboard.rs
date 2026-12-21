@@ -2311,7 +2311,13 @@ impl FcNodeEvidence {
             }
             let proof = match factory
                 .open_scoped_read_until(&spec, deadline)
-                .and_then(|d| read_switch_pr(d.as_ref(), Some(&drive.pr)))
+                .and_then(|d| {
+                    let identity=crate::scsi::inquiry::standard_inquiry(d.as_ref())?;
+                    if identity.peripheral_type!=1 || identity.vendor!=drive.vendor || identity.product!=drive.product {
+                        return Err(TapeError::Refused{reason:format!("驱动器 {} 的类型、厂商或型号已变化",drive.serial)});
+                    }
+                    read_switch_pr(d.as_ref(), Some(&drive.pr))
+                })
             {
                 Ok(pr) => pr,
                 Err(error) if fc_read_unavailable(&error) => continue,
@@ -2349,6 +2355,7 @@ impl FcNodeEvidence {
                     factory,
                     &spec,
                     &record.drive_serials,
+                    &path.dvcid_models,
                     deadline,
                     path.pr.as_ref(),
                 ) {
@@ -2686,6 +2693,7 @@ fn read_fc_changer_proof(
     factory: &dyn DeviceProviderFactory,
     changer: &DynamicDeviceSpec,
     drives: &[String],
+    expected_models:&BTreeMap<String,(String,String)>,
     deadline: Instant,
     initial: Option<&crate::daemon::discovery::PrObservation>,
 ) -> Result<FcEvidence, FcSwitchProofError> {
@@ -2712,14 +2720,16 @@ fn read_fc_changer_proof(
         ));
     }
     let mut count = None;
+    let mut models=BTreeMap::new();
     let (observed, loaded) = crate::daemon::discovery::probe_changer_dvcid(
         device.as_ref(),
         serial,
         &inquiry::standard_inquiry(device.as_ref()).map_err(FcSwitchProofError::Path)?,
         &mut count,
-        &mut BTreeMap::new(),
+        &mut models,
     )
     .map_err(FcSwitchProofError::Path)?;
+    if &models!=expected_models{return Err(FcSwitchProofError::Scope("替代端口的驱动器厂商或型号已变化".into()));}
     if observed != drives || !loaded.is_empty() {
         return Err(FcSwitchProofError::Scope(
             "替代端口的驱动器登记范围或装载状态已变化".into(),
@@ -4223,6 +4233,12 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开设备"]
+    async fn fc_switch_stops_when_reopen_model_changes(){
+        exercise_fc_switch_scope(SwitchScenario::ReopenModel).await;
+    }
+
+    #[tokio::test]
+    #[ignore="隔离 FDB"]
     async fn fc_switch_stops_when_reopen_identity_has_changed() {
         exercise_fc_switch_scope(SwitchScenario::ReopenWrongIdentity).await;
     }
@@ -4242,6 +4258,7 @@ mod tests {
         Inconsistent,
         ReopenIoError,
         ReopenWrongIdentity,
+        ReopenModel,
     }
 
     async fn exercise_fc_switch_scope(scenario: SwitchScenario) {
@@ -4361,6 +4378,7 @@ mod tests {
                 | SwitchScenario::AlternateConflict
                 | SwitchScenario::Inconsistent
                 | SwitchScenario::ReopenIoError
+                | SwitchScenario::ReopenModel
                 | SwitchScenario::ReopenWrongIdentity
         );
         let alternate = if reject_first_port {
@@ -4424,6 +4442,9 @@ mod tests {
                         let reopening = opens.fetch_add(1, Ordering::AcqRel) > 0;
                         if reopening && scenario == SwitchScenario::ReopenWrongIdentity {
                             return Ok(Box::new(replacement.changer_as(3)));
+                        }
+                        if reopening && scenario==SwitchScenario::ReopenModel {
+                            library.set_quirks(crate::scsi::onboarding_test_fixture::SimQuirks{dvcid_vendor_model:true,..Default::default()});
                         }
                         let changer = library.changer_as(3);
                         if reopening && scenario == SwitchScenario::ReopenIoError {
@@ -4557,6 +4578,7 @@ mod tests {
         if matches!(
             scenario,
             SwitchScenario::AlternateConflict
+                | SwitchScenario::ReopenModel
                 | SwitchScenario::ReopenWrongIdentity
                 | SwitchScenario::Inconsistent
         ) {
@@ -4565,6 +4587,8 @@ mod tests {
                 assert!(error.contains("PR 完整状态"), "{error}");
             } else if scenario == SwitchScenario::AlternateConflict {
                 assert!(error.contains("reservation conflict"), "{error}");
+            } else if scenario==SwitchScenario::ReopenModel {
+                assert!(error.contains("型号"),"{error}");
             } else {
                 assert!(error.contains("与缓存"), "{error}");
             }

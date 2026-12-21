@@ -556,6 +556,6 @@ fn failed_identity_response_cannot_identify_device() {
     standard[8..11].copy_from_slice(b"IBM");
     standard[16..20].copy_from_slice(b"TAPE");
     let dev = InquiryPages(vec![8, 0x80, 0, 2, b'D', b'1'], standard);
-    assert!(read_unit_serial_checked(&dev,1).is_err());
+    assert!(read_unit_serial_checked(&dev,8).is_err());
     assert!(standard_inquiry(&dev).is_err());
 }
