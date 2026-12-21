@@ -130,6 +130,127 @@ impl PreparedManagementRequest {
     }
 }
 
+// A rejected UNLOAD refers to the original command, even if a successor
+// now owns recovery. Validate the receipt according to the current execution
+// checkpoint format; older receipts may omit this optional evidence.
+fn valid_unload_rejection(request: &Value, value: &Value) -> bool {
+    if request["change"]["kind"] != "media-move" {
+        return true;
+    }
+    let execution = &value["execution"];
+    let result = &value["result"];
+    let Some(proof) = execution.get("unload_rejection") else {
+        return result.get("unload_device_rejected").is_none()
+            && result["effects"] != "device_rejected";
+    };
+    let unload = &execution["unload"];
+    let Ok(command) = reading::uuid_field(proof, "command", false) else {
+        return false;
+    };
+    let Ok(sense) = <Vec<u8> as serde::Deserialize>::deserialize(&proof["sense"]) else {
+        return false;
+    };
+    execution.as_object().is_some_and(|fields| fields.len() == 6)
+        && execution["version"] == 1
+        && execution["phase"] == "unloading"
+        && execution.get("error").is_some_and(|error| {
+            error.is_null() || error.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 2048)
+        })
+        && valid_rejected_home_plan(request, &execution["plan"])
+        && proof.as_object().is_some_and(|fields| fields.len() == 4)
+        && proof["command"] == json!(command)
+        // A rejected UNLOAD has no successful generation, pending MOVE or preflight
+        // nomination. Optional false/None fields are omitted in the current wire form.
+        && unload.as_object().is_some_and(|fields| fields.len() == 5)
+        && unload["command"] == proof["command"]
+        && unload["settled"] == false
+        && unload.get("volume") == request["change"].get("volume")
+        && unload.get("volume").is_some()
+        // The current server encodes drive writer epochs with the high bit set.
+        && unload.get("writer_epoch").is_some_and(|epoch| {
+            epoch.is_null() || (!unload["volume"].is_null()
+                && epoch.as_u64().is_some_and(|n| n >> 63 == 1))
+        })
+        && valid_receipt_claim(&proof["issuer"])
+        && valid_receipt_claim(&unload["claim"])
+        && proof["status"] == 2
+        && crate::scsi::sense::SenseInfo::from_bytes(&sense)
+            .current_condition()
+            .is_some_and(|(key, _, _)| key == 5)
+        && match value["status"].as_str() {
+            Some("running") => true,
+            Some("failed") => {
+                result["effects"] == "device_rejected"
+                    && result["unload_device_rejected"] == proof["command"]
+            }
+            _ => false,
+        }
+}
+
+fn valid_rejected_home_plan(request: &Value, plan: &Value) -> bool {
+    let Ok(map) = <crate::changer::element::ElementAddressMap as serde::Deserialize>::deserialize(
+        &plan["map"],
+    ) else {
+        return false;
+    };
+    let ranges = [
+        (map.transport_start, map.transport_count),
+        (map.storage_start, map.storage_count),
+        (map.ie_start, map.ie_count),
+        (map.dt_start, map.dt_count),
+    ]
+    .map(|(start, count)| (u32::from(start), u32::from(count)));
+    if map.transport_count == 0
+        || map.storage_count == 0
+        || ranges.iter().enumerate().any(|(i, &(start, count))| {
+            start + count > 65536
+                || count > 0
+                    && ranges[..i]
+                        .iter()
+                        .any(|&(s, c)| c > 0 && start < s + c && s < start + count)
+        })
+    {
+        return false;
+    }
+    let contains = |location: &Value, (start, count): (u32, u32)| {
+        location["address"]
+            .as_u64()
+            .is_some_and(|n| (u64::from(start)..u64::from(start + count)).contains(&n))
+    };
+    let source = &plan["source"];
+    let destination = &plan["destination"];
+    request["change"]["destination"] == "homeslot"
+        && plan.as_object().is_some_and(|fields| fields.len() == 7)
+        && plan["version"] == 1
+        && plan["barcode"] == request["change"]["barcode"]
+        && plan["captured_at"]
+            .as_str()
+            .is_some_and(|s| s.len() <= 64 && chrono::DateTime::parse_from_rfc3339(s).is_ok())
+        && source.as_object().is_some_and(|fields| fields.len() == 3)
+        && source["kind"] == "drive"
+        && contains(source, ranges[3])
+        && source["drive_serial"].as_str().is_some_and(|serial| {
+            !serial.is_empty()
+                && serial.len() <= 64
+                && serial
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+        && destination
+            .as_object()
+            .is_some_and(|fields| fields.len() == 3)
+        && destination["kind"] == "storage"
+        && contains(destination, ranges[1])
+        && destination.get("drive_serial").is_some_and(Value::is_null)
+        && plan["home_address"] == destination["address"]
+}
+
+fn valid_receipt_claim(claim: &Value) -> bool {
+    claim.as_object().is_some_and(|fields| fields.len() == 2)
+        && matches!(claim["node"].as_u64(), Some(1..=255))
+        && matches!(claim["round"].as_u64(), Some(1..=0xffff_ffff_ffff))
+}
+
 pub(super) fn verify_task_for_request(request: &Value, value: &Value) -> Result<()> {
     use sha2::{Digest, Sha256};
     let fingerprint = format!("{:x}", Sha256::digest(request.to_string().as_bytes()));
@@ -220,6 +341,9 @@ pub(super) fn verify_task_for_request(request: &Value, value: &Value) -> Result<
     };
     if !valid {
         return Err(ClientError::Verification("管理回执状态无效".into()));
+    }
+    if !valid_unload_rejection(request, value) {
+        return Err(ClientError::Verification("卸载拒绝回执与原命令不符".into()));
     }
     Ok(())
 }

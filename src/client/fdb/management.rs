@@ -1499,3 +1499,99 @@ mod tests {
 
 mod requests;
 pub use requests::PreparedManagementRequest;
+
+#[cfg(test)]
+#[test]
+fn management_task_query_checks_original_unload_rejection() {
+    use super::tests::{response, server};
+    use sha2::{Digest, Sha256};
+    let request = json!({"version":1,"library":"SIMLIB0001","namespace":Uuid::new_v4(),
+        "epoch":1,"operation":Uuid::new_v4(),"change":{"kind":"media-move",
+        "pool":null,"barcode":"T001L8","volume":null,"revision":null,"destination":"homeslot"}});
+    let command = Uuid::new_v4();
+    let mut task = json!({"version":1,"library_serial":request["library"],
+        "namespace":request["namespace"],"epoch":request["epoch"],"operation":request["operation"],
+        "request":request,"fingerprint":format!("{:x}", Sha256::digest(request.to_string().as_bytes())),
+        "status":"running","owner_epoch":2,"created_at_millis":1,"completed_at_millis":null,
+        "result":null,"execution":{"version":1,"phase":"unloading","error":"device_rejected",
+            "plan":{"version":1,"barcode":"T001L8","captured_at":"2026-12-18T00:00:00Z",
+                "map":{"transport_start":0,"transport_count":1,"storage_start":1001,"storage_count":4,
+                    "ie_start":101,"ie_count":1,"dt_start":1,"dt_count":1},
+                "source":{"address":1,"kind":"drive","drive_serial":"SIMDRV0000"},
+                "destination":{"address":1001,"kind":"storage","drive_serial":null},"home_address":1001},
+            "unload":{"claim":{"node":1,"round":2},"command":command,"volume":null,
+                "writer_epoch":null,"settled":false},
+            "unload_rejection":{"issuer":{"node":1,"round":2},"command":command,"status":2,
+                "sense":[0x72,5,0x24,0,0,0,0,0]}}});
+    let id = crate::management_task_id::ManagementTaskId::from_receipt(&task).unwrap();
+    let query = |receipt: &Value| {
+        let (endpoint, sent) = server(response(200, &receipt.to_string()), Duration::ZERO);
+        let result = FdbClient::new([endpoint])
+            .unwrap()
+            .management_task_by_id(&id);
+        assert!(sent.join().unwrap().starts_with(b"GET "));
+        result
+    };
+    assert_eq!(query(&task).unwrap().as_ref(), Some(&task));
+    // A successor can conclude the original command without rewriting its issuer.
+    task["execution"]["unload"]["claim"] = json!({"node":2,"round":3});
+    task["status"] = json!("failed");
+    task["completed_at_millis"] = json!(2);
+    task["owner_epoch"] = json!(3);
+    task["result"] = json!({"effects":"device_rejected","unload_device_rejected":command});
+    assert_eq!(query(&task).unwrap().as_ref(), Some(&task));
+    for (path, invalid) in [
+        ("/execution/unload_rejection/command", json!(Uuid::new_v4())),
+        ("/execution/unload_rejection/issuer/round", json!(0)),
+        ("/execution/unload_rejection/status", json!(0)),
+        (
+            "/execution/unload_rejection/sense",
+            json!([0x73, 5, 0x24, 0, 0, 0, 0, 0]),
+        ),
+        ("/execution/unload/settled", json!(true)),
+        ("/execution/unload/volume", json!(Uuid::new_v4())),
+        ("/execution/unload/writer_epoch", json!(1u64 << 63)),
+        ("/execution/unload/generation", json!(vec![7; 24])),
+        ("/execution/plan/home_address", json!(1002)),
+        ("/execution/plan/destination/address", json!(6000)),
+        ("/execution/command", json!(Uuid::new_v4())),
+        ("/execution/plan/source/kind", json!("storage")),
+        ("/execution/plan/map/dt_count", json!(1001)),
+        ("/execution/plan/captured_at", json!("invalid")),
+        ("/execution/plan/source/drive_serial", json!("bad serial")),
+        ("/result/unload_device_rejected", json!(Uuid::new_v4())),
+    ] {
+        let mut invalid_task = task.clone();
+        let (parent, field) = path.rsplit_once('/').unwrap();
+        invalid_task.pointer_mut(parent).unwrap()[field] = invalid;
+        assert!(
+            matches!(query(&invalid_task), Err(ClientError::Verification(_))),
+            "{path}"
+        );
+    }
+    let mut missing_proof = task.clone();
+    missing_proof["execution"]
+        .as_object_mut()
+        .unwrap()
+        .remove("unload_rejection");
+    assert!(matches!(
+        query(&missing_proof),
+        Err(ClientError::Verification(_))
+    ));
+    missing_proof["result"]
+        .as_object_mut()
+        .unwrap()
+        .remove("unload_device_rejected");
+    assert!(matches!(
+        query(&missing_proof),
+        Err(ClientError::Verification(_))
+    ));
+    // Original queued receipts without a rejection remain valid.
+    let mut queued = task;
+    queued["status"] = json!("queued");
+    queued["owner_epoch"] = json!(0);
+    queued["completed_at_millis"] = Value::Null;
+    queued["result"] = Value::Null;
+    queued["execution"] = Value::Null;
+    assert_eq!(query(&queued).unwrap().as_ref(), Some(&queued));
+}
