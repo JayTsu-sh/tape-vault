@@ -2909,18 +2909,32 @@ fn read_fc_changer_proof(
     let mut unconfirmed = false;
     let mut invalid_ie = false;
     let mut duplicates = BTreeSet::new();
+    let mut claims = BTreeSet::new();
     let inventory = crate::daemon::discovery::probe_changer_dvcid(
         device.as_ref(),
         serial,
         &descriptor,
         &mut count,
         &mut invalid_ie,
-        &mut BTreeSet::new(),
+        &mut claims,
         &mut duplicates,
         &mut unconfirmed,
         &mut None,
         &mut models,
     );
+    if count.is_some_and(|n| usize::from(n) != drives.len()) {
+        return Err(FcSwitchProofError::Scope("驱动器数量已变化".into()));
+    }
+    if unconfirmed
+        || claims.iter().any(|s| !drives.contains(s))
+        || models
+            .iter()
+            .any(|(s, m)| expected_models.get(s).is_some_and(|v| v != m))
+    {
+        return Err(FcSwitchProofError::Scope(
+            "驱动器范围、型号或装载状态已变化".into(),
+        ));
+    }
     if !duplicates.is_empty() {
         return Err(FcSwitchProofError::Scope(format!(
             "重复的 DVCID 驱动器序列号 {duplicates:?}"
@@ -4481,6 +4495,11 @@ mod tests {
     }
     #[tokio::test]
     #[ignore = "隔离 FDB 与模拟设备"]
+    async fn fc_switch_stops_on_count_before_io_error() {
+        exercise_fc_switch_scope(SwitchScenario::ChangedCount).await;
+    }
+    #[tokio::test]
+    #[ignore = "隔离 FDB 与模拟设备"]
     async fn fc_switch_stops_when_shared_ie_grows_on_reopen() {
         exercise_fc_switch_scope(SwitchScenario::ReopenSharedIe).await;
     }
@@ -4512,6 +4531,7 @@ mod tests {
         ReopenIoError,
         ReopenWrongIdentity,
         ReopenModel,
+        ChangedCount,
         ReopenSharedIe,
         ReopenChangerModel,
     }
@@ -4642,6 +4662,7 @@ mod tests {
                 | SwitchScenario::Inconsistent
                 | SwitchScenario::ReopenIoError
                 | SwitchScenario::ReopenModel
+                | SwitchScenario::ChangedCount
                 | SwitchScenario::ReopenSharedIe
                 | SwitchScenario::ReopenChangerModel
                 | SwitchScenario::ReopenWrongIdentity
@@ -4700,7 +4721,12 @@ mod tests {
                 Some(first_alternate),
                 {
                     let library = complete.clone();
-                    let expanded = SimLibrary::with_serials(serial.clone(), drives.clone(), 2, 257);
+                    let mut expanded_drives = drives.clone();
+                    if scenario == SwitchScenario::ChangedCount {
+                        expanded_drives.push("NEW".into());
+                    }
+                    let expanded =
+                        SimLibrary::with_serials(serial.clone(), expanded_drives, 2, 257);
                     expanded.enable_changer_pr();
                     expanded.set_changer_pr_nexus(3, 0x5000000000000003, 3);
                     let replacement =
@@ -4708,6 +4734,16 @@ mod tests {
                     let opens = AtomicUsize::new(0);
                     move || {
                         let reopening = opens.fetch_add(1, Ordering::AcqRel) > 0;
+                        if reopening && scenario == SwitchScenario::ChangedCount {
+                            let d = expanded.changer_as(3);
+                            d.inject(Fault {
+                                opcode: opcode::READ_ELEMENT_STATUS,
+                                action: FaultAction::HostError(3),
+                                after: 0,
+                                remaining: 1,
+                            });
+                            return Ok(Box::new(d));
+                        }
                         if reopening && scenario == SwitchScenario::ReopenSharedIe {
                             return Ok(Box::new(expanded.changer_as(3)));
                         }
@@ -4857,13 +4893,16 @@ mod tests {
             scenario,
             SwitchScenario::AlternateConflict
                 | SwitchScenario::ReopenModel
+                | SwitchScenario::ChangedCount
                 | SwitchScenario::ReopenSharedIe
                 | SwitchScenario::ReopenChangerModel
                 | SwitchScenario::ReopenWrongIdentity
                 | SwitchScenario::Inconsistent
         ) {
             let error = result.unwrap_err();
-            if scenario == SwitchScenario::ReopenSharedIe {
+            if scenario == SwitchScenario::ChangedCount {
+                assert!(error.contains("数量"), "{error}");
+            } else if scenario == SwitchScenario::ReopenSharedIe {
                 assert!(error.contains("共享 I/E"), "{error}");
             } else if scenario == SwitchScenario::Inconsistent {
                 assert!(error.contains("PR 完整状态"), "{error}");
