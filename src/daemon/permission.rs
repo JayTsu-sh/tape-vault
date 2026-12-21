@@ -160,6 +160,8 @@ pub struct GuardedTransport {
     inner: Box<dyn ScsiTransport + Send>,
     permission: Arc<Permission>,
     round: u64,
+    #[cfg(feature = "fdb")]
+    pub(super) fence_nexus: Option<crate::scsi::reservation::FcPrNexus>,
     command_unconfirmed: Arc<AtomicBool>,
 }
 
@@ -173,6 +175,8 @@ impl GuardedTransport {
             inner,
             permission,
             round,
+            #[cfg(feature = "fdb")]
+            fence_nexus: None,
             command_unconfirmed: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -184,6 +188,7 @@ impl GuardedTransport {
             inner,
             permission: Arc::clone(&self.permission),
             round: self.round,
+            fence_nexus: self.fence_nexus,
             command_unconfirmed: Arc::clone(&self.command_unconfirmed),
         }
     }

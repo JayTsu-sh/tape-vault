@@ -277,6 +277,7 @@ impl Worker {
             if let Err(error) = reservation::verify_initial_online_holder(
                 &active.device,
                 active.claim.reservation(),
+                active.device.fence_nexus,
             ) {
                 self.clear_onboard_proof(active).await;
                 active.onboard_check = None;
@@ -470,7 +471,7 @@ impl Worker {
         }
         super::device_handoff::require_onboarding_probe(&self.control, &self.control.serial)
             .await?;
-        let device = GuardedTransport::new(open()?, permit.clone(), round);
+        let mut device = GuardedTransport::new(open()?, permit.clone(), round);
         let control = &self.control;
         let scope = super::device_handoff::reconcile_onboarding_pr(
             control,
@@ -480,6 +481,7 @@ impl Worker {
         )
         .await?;
         super::device_handoff::require_onboarding_progress(control, &self.control.serial).await?;
+        device.fence_nexus = scope.or_else(|| reservation::FcPrNexus::read(&device));
         let reload =
             super::device_handoff::fence_acquire(control, &control.serial, &device, claim).await?;
         if reload.is_none() {

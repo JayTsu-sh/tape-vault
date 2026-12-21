@@ -516,9 +516,24 @@ pub fn verify_holder(dev: &dyn ScsiTransport, key: ReservationKey) -> Result<()>
 pub(crate) fn verify_initial_online_holder(
     dev: &dyn ScsiTransport,
     key: ReservationKey,
+    expected: Option<FcPrNexus>,
 ) -> Result<()> {
     let observed = read_strict_status(dev)?;
     let sole_registration = observed.keys.as_slice() == [key.0];
+    if sole_registration && (expected.is_some() || dev.has_fc_path()) {
+        let nexus = FcPrNexus::read(dev)
+            .ok_or_else(|| TapeError::NotReady("首次上线缺少 FC 路径".into()))?;
+        let proof = complete_fc_registration_evidence(dev, observed.clone())?;
+        if expected.is_some_and(|old| old != nexus)
+            || proof.scope != Some(nexus)
+            || !proof.confirms(key.0, Some(nexus))
+        {
+            return Err(TapeError::OwnershipLost {
+                device: dev.identity().into(),
+                detail: "独占预留不属于本轮 FC 发起端或目标端口".into(),
+            });
+        }
+    }
     verify_reported_holder(dev, key, observed)?;
     if !sole_registration {
         return Err(TapeError::NotReady(format!(
@@ -537,6 +552,7 @@ pub(crate) mod onboard_pr_fixture {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum ReadFault {
+        ForeignInitiator,
         TruncatedKeys,
         ChangedGeneration,
         ExtraRegistration,
@@ -568,6 +584,9 @@ pub(crate) mod onboard_pr_fixture {
             }
             let mut pending = self.1.lock().unwrap();
             match (*pending, cdb[1] & 0x1f) {
+                (Some(ReadFault::ForeignInitiator), SA_IN_READ_FULL_STATUS) => {
+                    data[40..48].copy_from_slice(&109u64.to_be_bytes());
+                }
                 (Some(ReadFault::TruncatedKeys), SA_IN_READ_KEYS) => {
                     data[4..8].copy_from_slice(&16u32.to_be_bytes());
                     reply.transferred = 16;

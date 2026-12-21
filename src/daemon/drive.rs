@@ -286,7 +286,7 @@ fn is_superseded_round_error(error: &TapeError) -> bool {
 }
 
 fn verify_onboard_holder(
-    device: &dyn ScsiTransport,
+    device: &GuardedTransport,
     claim: DeviceClaim,
     permit: &Permission,
 ) -> Result<bool> {
@@ -300,7 +300,7 @@ fn verify_onboard_holder(
     if !permit.allows(claim.round, Phase::Serving) {
         return Ok(false);
     }
-    reservation::verify_initial_online_holder(device, claim.reservation())?;
+    reservation::verify_initial_online_holder(device, claim.reservation(), device.fence_nexus)?;
     // PR verification may span a renewal of this same continuously valid round.
     Ok(has_window())
 }
@@ -411,12 +411,13 @@ impl Worker {
             return Err(unavailable("驱动器缺少本轮隔离许可"));
         }
         super::device_handoff::require_onboarding_probe(&self.control, &self.drive).await?;
-        let device = GuardedTransport::new(open()?, permission.clone(), round);
+        let mut device = GuardedTransport::new(open()?, permission.clone(), round);
         let control = &self.control;
         let scope =
             super::device_handoff::reconcile_onboarding_pr(control, &self.drive, &device, claim)
                 .await?;
         super::device_handoff::require_onboarding_progress(control, &self.drive).await?;
+        device.fence_nexus = scope.or_else(|| reservation::FcPrNexus::read(&device));
         let reload =
             super::device_handoff::fence_acquire(control, &self.drive, &device, claim).await?;
         if reload.is_none() {
@@ -1934,18 +1935,20 @@ mod onboard_proof_tests {
             permit.clone(),
             claim.round,
         );
+        let mut accepted = Vec::new();
         for fault in [
+            ReadFault::ForeignInitiator,
             ReadFault::TruncatedKeys,
             ReadFault::ChangedGeneration,
             ReadFault::ExtraRegistration,
             ReadFault::NonLuScope,
         ] {
             *pending.lock().unwrap() = Some(fault);
-            assert!(
-                verify_onboard_holder(&device, claim, &permit).is_err(),
-                "{fault:?}"
-            );
+            if verify_onboard_holder(&device, claim, &permit).is_ok() {
+                accepted.push(fault);
+            }
         }
+        assert!(accepted.is_empty(), "{accepted:?}");
         assert!(verify_onboard_holder(&device, claim, &permit).unwrap());
     }
 
