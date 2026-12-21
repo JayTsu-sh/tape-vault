@@ -938,12 +938,23 @@ pub(super) async fn poll_release(
 
 /// Acquire only this device and only from an empty PR domain. A durable issue
 /// can be observed with its original key after a lost reply.
+#[cfg(test)]
 pub(super) async fn fence_acquire(
     control: &DeviceCatalog,
     serial: &str,
     device: &dyn ScsiTransport,
     claim: DeviceClaim,
 ) -> Result<Option<uuid::Uuid>> {
+    Ok(acquire_with_nexus(control, serial, device, claim)
+        .await?
+        .map(|(operation, _)| operation))
+}
+pub(super) async fn acquire_with_nexus(
+    control: &DeviceCatalog,
+    serial: &str,
+    device: &dyn ScsiTransport,
+    claim: DeviceClaim,
+) -> Result<Option<(uuid::Uuid, Option<FcPrNexus>)>> {
     use crate::managed_catalog::DeviceAcquireWork;
     let catalog = &control.catalog;
     let Some((work, ticket)) = catalog
@@ -1172,7 +1183,7 @@ pub(super) async fn fence_acquire(
     if path.is_some_and(|nexus| !nexus.is_bound_to(device)) {
         return Err(TapeError::NotReady("加载回读后 FC 路径已变化".into()));
     }
-    Ok(Some(operation))
+    Ok(Some((operation, path)))
 }
 
 #[cfg(test)]

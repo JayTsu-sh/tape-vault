@@ -511,11 +511,21 @@ fn fence_inner(
 
 /// 持有者自检：设备报告的持有者是不是 `key`。用于每次卷提交的屏障之前。
 pub fn verify_holder(dev: &dyn ScsiTransport, key: ReservationKey) -> Result<()> {
-    verify_reported_holder(
-        dev,
-        key,
-        read_status_with(|action| pr_in_once(dev, action))?,
-    )
+    // A completed load or FORMAT can leave a current media/mode change.
+    // Restart the whole read-only snapshot for those two notices only.
+    for attempt in 0..=8 {
+        match verify_holder_without_ua_retry(dev, key) {
+            Err(ref error @ TapeError::ScsiCommand { asc, ascq, .. })
+                if attempt < 8
+                    && current_unit_attention(error)
+                    && matches!((asc, ascq), (0x28, 0) | (0x2a, 1)) =>
+            {
+                continue;
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
 }
 
 /// 首次上线须核验一致 PR 快照中的唯一注册与对应独占预留。
@@ -562,6 +572,8 @@ pub(crate) mod onboard_pr_fixture {
     pub(crate) enum ReadFault {
         ForeignInitiator,
         LostUa,
+        MediaChanged,
+        ModeChanged,
         TrailingKeys,
         TruncatedKeys,
         ChangedGeneration,
@@ -597,15 +609,27 @@ pub(crate) mod onboard_pr_fixture {
                 (Some(ReadFault::ForeignInitiator), SA_IN_READ_FULL_STATUS) => {
                     data[40..48].copy_from_slice(&109u64.to_be_bytes());
                 }
-                (Some(ReadFault::LostUa), SA_IN_READ_KEYS) => {
+                (
+                    Some(
+                        fault @ (ReadFault::LostUa
+                        | ReadFault::MediaChanged
+                        | ReadFault::ModeChanged),
+                    ),
+                    SA_IN_READ_KEYS | SA_IN_READ_FULL_STATUS,
+                ) => {
+                    let (asc, ascq) = match fault {
+                        ReadFault::MediaChanged => (0x28, 0),
+                        ReadFault::ModeChanged => (0x2a, 1),
+                        _ => (0x2a, 3),
+                    };
                     *pending = None;
                     return Err(TapeError::ScsiCommand {
                         status: 2,
                         sense_key: 6,
-                        asc: 0x2a,
-                        ascq: 3,
+                        asc,
+                        ascq,
                         sense: Some(Box::new(crate::scsi::sense::SenseInfo::from_bytes(&[
-                            0x72, 6, 0x2a, 3, 0, 0, 0, 0,
+                            0x72, 6, asc, ascq, 0, 0, 0, 0,
                         ]))),
                     });
                 }
@@ -665,6 +689,9 @@ impl ReadHolderCheck {
             authorize()?;
             pr_in_once(dev, action)
         };
+        if let Some(binding) = dev.fenced_fc_path() {
+            return verify_fc_holder(dev, key, binding, &observe(SA_IN_READ_FULL_STATUS)?);
+        }
         if !self.legacy.get() {
             match observe(SA_IN_READ_FULL_STATUS) {
                 Ok(raw) => return verify_reported_holder(dev, key, parse_full_status(&raw)?),
@@ -958,9 +985,55 @@ fn fc_registration_snapshot(
 
 /// For a bracketed read, Unit Attention invalidates the previous observation
 /// even if the current PR holder would still match after a retry.
-#[cfg(any(feature = "fdb", test))]
-pub(crate) use verify_holder as verify_holder_without_ua_retry;
+pub(crate) fn verify_holder_without_ua_retry(
+    dev: &dyn ScsiTransport,
+    key: ReservationKey,
+) -> Result<()> {
+    #[cfg(feature = "fdb")]
+    if let Some(binding) = dev.fenced_fc_path() {
+        return verify_fc_holder(dev, key, binding, &pr_in_once(dev, SA_IN_READ_FULL_STATUS)?);
+    }
+    verify_reported_holder(
+        dev,
+        key,
+        read_status_with(|action| pr_in_once(dev, action))?,
+    )
+}
 
+// A single FULL STATUS snapshot preserves the one-CDB read barrier. Check
+// the FCP TransportID and local path against the actual fence, not a key alone.
+#[cfg(feature = "fdb")]
+fn verify_fc_holder(
+    dev: &dyn ScsiTransport,
+    key: ReservationKey,
+    (initiator, target, relative_target): (u64, u64, u16),
+    raw: &[u8],
+) -> Result<()> {
+    let expected = FcPrNexus {
+        initiator,
+        target,
+        relative_target,
+    };
+    let status = parse_full_status(raw)?;
+    verify_reported_holder(dev, key, status)?;
+    let (_, row) = pr_payload(raw)?;
+    if row.len() != 48
+        || row[12] != 1
+        || row[18..20] != relative_target.to_be_bytes()
+        || row[20..24] != 24u32.to_be_bytes()
+        || row[24..32] != [0; 8]
+        || row[32..40] != initiator.to_be_bytes()
+        || row[40..] != [0; 8]
+        || !expected.matches_path_metadata(dev)
+        || dev.opened_fc_target().is_some_and(|port| port != target)
+    {
+        return Err(TapeError::OwnershipLost {
+            device: dev.identity().into(),
+            detail: "独占预留与原 FC 发令路径不符".into(),
+        });
+    }
+    Ok(())
+}
 fn verify_reported_holder(
     dev: &dyn ScsiTransport,
     key: ReservationKey,

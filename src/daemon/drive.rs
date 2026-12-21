@@ -418,7 +418,11 @@ impl Worker {
                 .await?;
         super::device_handoff::require_onboarding_progress(control, &self.drive).await?;
         let reload =
-            super::device_handoff::fence_acquire(control, &self.drive, &device, claim).await?;
+            super::device_handoff::acquire_with_nexus(control, &self.drive, &device, claim).await?;
+        let reload = reload.map(|(operation, nexus)| {
+            device.fence_nexus = nexus;
+            operation
+        });
         if reload.is_none() {
             // A predecessor may have fenced the LUN and lost its FDB receipt.
             // Verify the exact holder before accepting a successor intent.
@@ -1947,10 +1951,23 @@ mod onboard_proof_tests {
         });
         assert!(verify_onboard_holder(&device, claim, &permit).is_err());
         device.fence_nexus = Some(nexus);
+        *pending.lock().unwrap() = Some(ReadFault::ForeignInitiator);
+        assert!(
+            matches!(reservation::verify_holder(&device,claim.reservation()),Err(ref e) if reservation::ownership_lost(e)),
+            "接管恢复必须核验原发令端"
+        );
         *pending.lock().unwrap() = Some(ReadFault::LostUa);
         assert!(
             matches!(reservation::verify_holder(&device,claim.reservation()),Err(ref e) if reservation::ownership_lost(e))
         );
+        for notice in [ReadFault::MediaChanged, ReadFault::ModeChanged] {
+            *pending.lock().unwrap() = Some(notice);
+            assert!(
+                reservation::verify_holder_without_ua_retry(&device, claim.reservation()).is_err()
+            );
+            *pending.lock().unwrap() = Some(notice);
+            reservation::verify_holder(&device, claim.reservation()).unwrap();
+        }
         let mut accepted = Vec::new();
         for fault in [
             ReadFault::ForeignInitiator,

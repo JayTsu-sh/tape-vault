@@ -248,6 +248,11 @@ impl GuardedTransport {
 }
 
 impl ScsiTransport for GuardedTransport {
+    #[cfg(feature = "fdb")]
+    fn fenced_fc_path(&self) -> Option<(u64, u64, u16)> {
+        self.fence_nexus
+            .map(|n| (n.initiator, n.target, n.relative_target))
+    }
     fn opened_fc_target(&self) -> Option<u64> {
         self.inner.opened_fc_target()
     }

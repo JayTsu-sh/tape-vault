@@ -482,7 +482,12 @@ impl Worker {
         .await?;
         super::device_handoff::require_onboarding_progress(control, &self.control.serial).await?;
         let reload =
-            super::device_handoff::fence_acquire(control, &control.serial, &device, claim).await?;
+            super::device_handoff::acquire_with_nexus(control, &control.serial, &device, claim)
+                .await?;
+        let reload = reload.map(|(operation, nexus)| {
+            device.fence_nexus = nexus;
+            operation
+        });
         if reload.is_none() {
             let observed = reservation::read_handoff_status(&device)?;
             let plan = control

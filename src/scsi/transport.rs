@@ -101,6 +101,13 @@ pub trait ScsiTransport {
             || self.pr_initiator_port().is_some()
     }
 
+    /// Initiator WWPN, target WWPN and RTPI pinned by a successful FC fence.
+    /// Unfenced probes cannot supply a binding.
+    #[cfg(feature = "fdb")]
+    fn fenced_fc_path(&self) -> Option<(u64, u64, u16)> {
+        None
+    }
+
     /// FC initiator port of this specific device path, if known.
     fn pr_initiator_port(&self) -> Option<u64> {
         None
