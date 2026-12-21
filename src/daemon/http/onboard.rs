@@ -2314,6 +2314,16 @@ async fn collect_fc_evidence(
         .chain(record.drive_serials.iter().cloned())
         .collect();
     let (report, permit) = discover::collect_local_onboard_scope(discover, &scope).await?;
+    if discover.shared_ie
+        && report
+            .changers
+            .iter()
+            .filter(|ch| ch.serial == *serial)
+            .flat_map(|ch| &ch.paths)
+            .any(|p| p.shared_ie_out_of_range)
+    {
+        return Err("共享 I/E 地址范围无效，最多支持 256 个槽位".into());
+    }
     if catalog
         .onboard_fc_switch_record(serial, request.token)
         .await
@@ -2895,6 +2905,7 @@ fn read_fc_changer_proof(
         serial,
         &descriptor,
         &mut count,
+        &mut false,
         &mut BTreeSet::new(),
         &mut unconfirmed,
         &mut None,
@@ -5598,6 +5609,7 @@ mod tests {
                     dvcid_models: Default::default(),
                     observed_dvcid: Default::default(),
                     observed_drive_count: None,
+                    shared_ie_out_of_range: false,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
                     device_path: "/dev/sg1".into(),
@@ -5628,6 +5640,7 @@ mod tests {
                         dvcid_models: Default::default(),
                         observed_dvcid: Default::default(),
                         observed_drive_count: None,
+                        shared_ie_out_of_range: false,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
                         device_path: "/dev/sg2".into(),
@@ -5644,6 +5657,7 @@ mod tests {
                         dvcid_models: Default::default(),
                         observed_dvcid: Default::default(),
                         observed_drive_count: None,
+                        shared_ie_out_of_range: false,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
                         device_path: "/dev/sg3".into(),
@@ -5686,6 +5700,7 @@ mod tests {
                     dvcid_models: Default::default(),
                     observed_dvcid: Default::default(),
                     observed_drive_count: None,
+                    shared_ie_out_of_range: false,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
                     device_path: "/dev/sg1".into(),
@@ -5715,6 +5730,7 @@ mod tests {
                     dvcid_models: Default::default(),
                     observed_dvcid: Default::default(),
                     observed_drive_count: None,
+                    shared_ie_out_of_range: false,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
                     device_path: "/dev/sg2".into(),
@@ -5782,6 +5798,7 @@ mod tests {
                         dvcid_models: Default::default(),
                         observed_dvcid: Default::default(),
                         observed_drive_count: None,
+                        shared_ie_out_of_range: false,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
                         device_path: "/dev/sg1".into(),
@@ -5798,6 +5815,7 @@ mod tests {
                         dvcid_models: Default::default(),
                         observed_dvcid: Default::default(),
                         observed_drive_count: None,
+                        shared_ie_out_of_range: false,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
                         device_path: "/dev/sg2".into(),
@@ -5831,6 +5849,7 @@ mod tests {
                     dvcid_models: Default::default(),
                     observed_dvcid: Default::default(),
                     observed_drive_count: None,
+                    shared_ie_out_of_range: false,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
                     device_path: "/dev/sg3".into(),

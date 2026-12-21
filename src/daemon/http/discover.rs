@@ -387,6 +387,7 @@ pub type AuthoritativeManagedSerialsFn = Arc<
 #[derive(Clone)]
 pub struct DiscoverConfig {
     pub local_node_id: u64,
+    pub shared_ie: bool,
     pub peers: HashMap<u64, String>,
     pub discovery: Arc<dyn NodeDeviceDiscovery>,
     pub managed_serials: Arc<dyn Fn() -> BTreeSet<String> + Send + Sync>,
@@ -398,6 +399,11 @@ pub struct DiscoverConfig {
 }
 
 impl DiscoverConfig {
+    pub fn with_shared_ie(mut self, enabled: bool) -> Self {
+        self.shared_ie = enabled;
+        self
+    }
+
     pub fn new(
         local_node_id: u64,
         peers: HashMap<u64, String>,
@@ -406,6 +412,7 @@ impl DiscoverConfig {
     ) -> Self {
         Self {
             local_node_id,
+            shared_ie: false,
             peers,
             discovery,
             managed_serials,
@@ -817,7 +824,24 @@ async fn collect_bounded(
     reports.sort_by_key(|(node, _, _)| *node);
     errors.sort_by_key(|error| error.node_id);
     let managed = managed_res.unwrap_or_else(|_| (config.managed_serials)());
-    Ok(aggregate_cluster_discovery(reports, errors, &managed))
+    let invalid_ie: BTreeSet<_> = reports
+        .iter()
+        .flat_map(|(_, _, report)| &report.changers)
+        .filter(|ch| config.shared_ie && ch.paths.iter().any(|path| path.shared_ie_out_of_range))
+        .map(|ch| ch.serial.clone())
+        .collect();
+    let mut result = aggregate_cluster_discovery(reports, errors, &managed);
+    for candidate in &mut result.candidates {
+        if invalid_ie.contains(&candidate.changer_serial) {
+            candidate.eligible = false;
+            candidate.blocking_reasons.push(BlockingReason {
+                code: "shared_ie_range_invalid".into(),
+                message: "共享 I/E 地址范围无效，最多支持 256 个槽位".into(),
+                device_serial: Some(candidate.changer_serial.clone()),
+            });
+        }
+    }
+    Ok(result)
 }
 
 async fn handle_cluster_discover(State(state): State<Arc<DiscoverState>>) -> Response {
@@ -1659,6 +1683,7 @@ mod tests {
                 dvcid_models: Default::default(),
                 observed_dvcid: Default::default(),
                 observed_drive_count: None,
+                shared_ie_out_of_range: false,
                 dvcid_unavailable: false,
                 pr_unavailable: false,
                 device_path: (*p).to_owned(),
@@ -1712,6 +1737,7 @@ mod tests {
                 dvcid_models: Default::default(),
                 observed_dvcid: Default::default(),
                 observed_drive_count: None,
+                shared_ie_out_of_range: false,
                 dvcid_unavailable: false,
                 pr_unavailable: false,
                 device_path: path.to_owned(),

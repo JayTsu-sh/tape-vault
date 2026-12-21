@@ -128,6 +128,7 @@ pub(super) fn run_libraries(
             }),
         )
         .with_catalog(mode.catalog.clone())
+        .with_shared_ie(shared_ie.is_some())
     });
     let (config, group, attach_tx, attach_handle) = if let Some(mode) = control {
         let value =

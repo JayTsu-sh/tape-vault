@@ -129,6 +129,8 @@ pub struct DiscoveredDevicePath {
     pub dvcid_models: BTreeMap<String, (String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_drive_count: Option<u16>,
+    #[serde(default)]
+    pub shared_ie_out_of_range: bool,
     /// Positive drive claims survive incomplete DTE and inventory validation.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub observed_dvcid: BTreeSet<String>,
@@ -2317,6 +2319,7 @@ pub(super) fn probe_changer_dvcid(
     #[cfg(feature = "fdb")] changer_serial: &str,
     #[cfg(feature = "fdb")] descriptor: &InquiryStandard,
     observed_drive_count: &mut Option<u16>,
+    shared_ie_out_of_range: &mut bool,
     claims: &mut BTreeSet<String>,
     unconfirmed_dte: &mut bool,
     loaded_evidence: &mut Option<Vec<String>>,
@@ -2325,6 +2328,7 @@ pub(super) fn probe_changer_dvcid(
     let mut changer = MediumChanger::new(dev);
     let map = changer.load_address_map()?;
     *observed_drive_count = Some(map.dt_count);
+    *shared_ie_out_of_range = map.shared_ie_addresses().is_none();
     #[cfg(feature = "fdb")]
     let map = map.clone();
     #[cfg(feature = "fdb")]
@@ -2739,6 +2743,7 @@ fn discover_with_scope(
                             dvcid_models: Default::default(),
                             observed_dvcid: Default::default(),
                             observed_drive_count: None,
+                            shared_ie_out_of_range: false,
                             dvcid_unavailable: offline,
                             pr_unavailable: offline,
                             device_path: target.device_path,
@@ -2830,6 +2835,7 @@ fn discover_with_scope(
             dvcid_models: Default::default(),
             observed_dvcid: Default::default(),
             observed_drive_count: None,
+            shared_ie_out_of_range: false,
             dvcid_unavailable: false,
             pr_unavailable,
             device_path: target.device_path,
@@ -2851,6 +2857,7 @@ fn discover_with_scope(
                     #[cfg(feature = "fdb")]
                     &inq,
                     &mut path_entry.observed_drive_count,
+                    &mut path_entry.shared_ie_out_of_range,
                     &mut path_entry.observed_dvcid,
                     &mut path_entry.unconfirmed_dte,
                     &mut path_entry.loaded_drive_serials,

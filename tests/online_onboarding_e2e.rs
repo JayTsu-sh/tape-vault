@@ -158,6 +158,27 @@ impl ClusterHarness {
         load_suffix_from_fdb: Option<&str>,
         cooldown: Duration,
     ) -> Self {
+        Self::start_configured(
+            root,
+            catalog,
+            topology,
+            lock_devices,
+            load_suffix_from_fdb,
+            cooldown,
+            false,
+        )
+        .await
+    }
+
+    async fn start_configured(
+        root: PathBuf,
+        catalog: Arc<ManagedCatalog>,
+        topology: SimTopology,
+        lock_devices: NodeLockDevicesHook,
+        load_suffix_from_fdb: Option<&str>,
+        cooldown: Duration,
+        shared: bool,
+    ) -> Self {
         let ids = vec![1u64, 2, 3];
         let group = fdb_cluster_group(&ids);
         let loaded_entries = if let Some(suffix) = load_suffix_from_fdb {
@@ -256,10 +277,11 @@ impl ClusterHarness {
                         .collect()
                 }),
             )
-            .with_catalog(catalog.clone());
+            .with_catalog(catalog.clone())
+            .with_shared_ie(shared);
             let attach_cfg = LibraryAttachConfig {
                 discovery: Some(discover_cfg.clone()),
-                shared_ie: None,
+                shared_ie: shared.then(||serde_json::from_value(json!({"listen":"/tmp/test.sock","gateway_uid":0,"authorizer":"/tmp/test.auth","authorizer_uid":0,"management_domain":"0b701a01-1a9b-4dcb-8f38-b46cf60f239a"})).unwrap()),
                 node_id: id as u8,
                 data_dir: dir.clone(),
                 policy: BatchPolicy::default(),
@@ -7212,4 +7234,71 @@ async fn mixed_changer_requires_provable_drive_registration() {
         0
     );
     cluster.shutdown();
+}
+
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟 I/E"]
+async fn shared_ie_limit_before_registration() {
+    boot_fdb();
+    let catalog =
+        Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
+    let directory = std::env::temp_dir().join(Uuid::new_v4().to_string());
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("gateway.json");
+    std::fs::write(&path,json!({"listen":directory.join("ie"),"gateway_uid":0,"authorizer":directory.join("auth"),"authorizer_uid":0,"management_domain":"0b701a01-1a9b-4dcb-8f38-b46cf60f239a"}).to_string()).unwrap();
+    let db = catalog.clone();
+    let gateway = tokio::task::spawn_blocking(move || {
+        tape_rs::daemon::http::shared_ie_gateway::Gateway::prepare(&path, &db).unwrap()
+    })
+    .await
+    .unwrap();
+    for (shared, count) in [(true, 256), (true, 257), (false, 257)] {
+        let serial = format!("IE-{}", Uuid::new_v4());
+        let lib = SimLibrary::with_serials(&serial, vec![format!("D-{serial}")], 1, count);
+        lib.enable_changer_pr();
+        let topology = SimTopology::new();
+        attach_sim_library(&topology, &lib, 10, &[None]);
+        let cluster = ClusterHarness::start_configured(
+            std::env::temp_dir().join(format!("onboard-{serial}")),
+            catalog.clone(),
+            topology,
+            Arc::new(|_, _| Ok(Vec::new())),
+            None,
+            Duration::from_millis(50),
+            shared,
+        )
+        .await;
+        let addr = cluster.follower_addr();
+        let (st, body) = http_request(
+            addr,
+            "PUT",
+            &format!("/admin/libraries/{serial}/onboarding"),
+            &[],
+            Some(&json!({})),
+        )
+        .await;
+        if shared && count > 256 {
+            assert_eq!(st, 412, "{body}");
+            assert!(body.to_string().contains("256"), "{body}");
+            assert!(
+                catalog
+                    .get_managed_library(&serial)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                reservation::read_status(&lib.changer_as(1))
+                    .unwrap()
+                    .generation,
+                0
+            );
+        } else {
+            assert_eq!(st, 202, "{body}");
+            wait_onboard_phase_online(addr, &serial, false).await;
+        }
+        cluster.shutdown();
+    }
+    drop(gateway);
+    std::fs::remove_dir_all(directory).unwrap();
 }
