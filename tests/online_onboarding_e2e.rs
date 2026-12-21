@@ -3136,7 +3136,7 @@ async fn partial_owner_scenario(committed: bool) {
     let resources = &list["unallocated_resources"];
     let ll_id = Uuid::new_v4();
     let (status, body) = http_request(
-        peer.addr,
+        partial.addr,
         "POST",
         &logical_path,
         &correct,
@@ -3152,7 +3152,7 @@ async fn partial_owner_scenario(committed: bool) {
     .await;
     assert_eq!(status, 201, "{body}");
     let change = Uuid::new_v4();
-    let (status, receipt)=http_request(peer.addr,"PATCH",&format!("{logical_path}/{ll_id}"),&correct,Some(&json!({
+    let (status, receipt)=http_request(partial.addr,"PATCH",&format!("{logical_path}/{ll_id}"),&correct,Some(&json!({
         "version":1,"operation":change,"revision":1,
         "replacement":{"name":"tenant-b","resources":{"drives":[drive_b],"storage_slots":[resources["storage_slots"][1]],"ie_slots":resources["ie_slots"]}}
     }))).await;
@@ -3266,6 +3266,19 @@ async fn partial_owner_scenario(committed: bool) {
     )
     .await;
     assert_eq!(status, 201, "{body}");
+    if !committed {
+        let (status, replayed) = http_request(
+            partial.addr,
+            "POST",
+            &format!("{prefix}/pools"),
+            &scoped,
+            Some(&pool),
+        )
+        .await;
+        assert_eq!(status, 200, "{replayed}");
+        assert_eq!(replayed["created"], false);
+        assert_eq!(replayed["pool"], body["pool"]);
+    }
     for resource in ["stat", "children"] {
         let path = format!("/v1/fdb/{resource}/{serial_b}?pool={pool_id}&path=Lw");
         let expected = http_request(peer.addr, "GET", &path, &scoped, None).await;

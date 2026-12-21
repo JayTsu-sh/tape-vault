@@ -374,9 +374,10 @@ pub(super) async fn create(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let expected = match route(&ctx, &serial) {
-        Ok(v) => v,
-        Err(r) => return *r,
+    let expected = match super::queries::read_library_route(&ctx, &serial).await {
+        Ok(Some(route)) => route,
+        Ok(None) => return *library_not_found(),
+        Err(error) => return failure(error),
     };
     if let Err(r) = namespace(request.headers(), expected) {
         return *r;
@@ -421,6 +422,9 @@ pub(super) async fn create(
         );
     }
     if !input.tapes.is_empty() {
+        if ctx.route(&serial) != Some(expected) {
+            return unavailable("选带建池需要本地挂载当前带库");
+        }
         let result = ctx
             .catalog
             .admit_drive_selected_pool(expected, logical, &pool, &input.tapes, input.confirm_format)

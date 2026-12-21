@@ -16,7 +16,10 @@ pub(super) async fn create(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let (_permit, route) = match queries::scoped(&ctx, &serial, &request, &[]) {
+    let (_permit, route) = match queries::scoped_metadata(&ctx, &serial)
+        .await
+        .and_then(|scope| queries::validate_metadata_request(&request, &[], scope))
+    {
         Ok(value) => value,
         Err(error) => return *error,
     };
@@ -148,7 +151,10 @@ async fn change(
     request: Request,
     deleting: bool,
 ) -> Response {
-    let (_permit, route) = match queries::scoped(&ctx, &serial, &request, &[]) {
+    let (_permit, route) = match queries::scoped_metadata(&ctx, &serial)
+        .await
+        .and_then(|scope| queries::validate_metadata_request(&request, &[], scope))
+    {
         Ok(value) => value,
         Err(error) => return *error,
     };
