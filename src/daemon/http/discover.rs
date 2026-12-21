@@ -1266,6 +1266,17 @@ pub fn aggregate_cluster_discovery(
                     }
                 }
             }
+            // A failed slot/barcode check cannot erase a positive DTE
+            // identification. Incomplete paths may omit drives but cannot
+            // introduce devices outside a complete control path's scope.
+            for (node, changer) in &observations {
+                for path in &changer.paths {
+                    for serial in path.observed_dvcid.difference(first_set) {
+                        conflict_nodes.extend([*first_node, *node]);
+                        diff_serials.insert(serial.clone());
+                    }
+                }
+            }
             let conflicting_counts: Vec<_> = nodes
                 .iter()
                 .flat_map(|node| {

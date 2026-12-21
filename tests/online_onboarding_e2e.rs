@@ -6896,3 +6896,18 @@ async fn partial_dvcid_retains_foreign_claim() {
     })
     .await;
 }
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟设备"]
+async fn unreadable_slot_retains_port_scope() {
+    reject_unsafe_admission(|topology, _| {
+        let peer = SimLibrary::with_serials("IDENTITY-A", vec!["FOREIGN".into()], 2, 1);
+        peer.enable_changer_pr();
+        peer.insert_cartridge(
+            tape_rs::scsi::onboarding_test_fixture::SimCartridge::blank("", 1024),
+            0,
+        )
+        .unwrap();
+        topology.attach_changer(2, "/dev/sg3", &peer, 2, Some("0x5000a00000000002"));
+    })
+    .await;
+}
