@@ -40,6 +40,7 @@ fn provisional(
     pairs: &[(String, String)],
 ) -> BTreeMap<String, u64> {
     let mut result = BTreeMap::new();
+    let mut global = BTreeMap::<u64, usize>::new();
     let mut counts = BTreeMap::<(&str, u64), usize>::new();
     for (scope, row) in rows {
         if let Some(node) = row
@@ -50,6 +51,9 @@ fn provisional(
             *counts
                 .entry((drive_scope_parts(scope).map_or("", |v| v.0), node))
                 .or_default() += 1;
+            if drive_scope_parts(scope).is_some() {
+                *global.entry(node).or_default() += 1;
+            }
             result.insert(scope.clone(), node);
         }
     }
@@ -76,15 +80,27 @@ fn provisional(
                     } else {
                         counts.get(&(right, id)).copied().unwrap_or_default()
                     };
-                (held != 2, load - held, 2 - held, id)
+                (
+                    held != 2,
+                    load - held,
+                    2 - held,
+                    global.get(&id).copied().unwrap_or_default(),
+                    id,
+                )
             });
         if let Some(node) = common {
             for (scope, library) in [(source, left), (dest, right)] {
                 paired.insert(scope);
                 if let Some(old) = result.insert(scope.clone(), node) {
                     *counts.get_mut(&(library, old)).unwrap() -= 1;
+                    if !library.is_empty() {
+                        *global.get_mut(&old).unwrap() -= 1;
+                    }
                 }
                 *counts.entry((library, node)).or_default() += 1;
+                if !library.is_empty() {
+                    *global.entry(node).or_default() += 1;
+                }
             }
         }
     }
@@ -93,14 +109,21 @@ fn provisional(
             continue;
         }
         let library = drive_scope_parts(scope).map_or("", |v| v.0);
-        if let Some(node) = row
-            .candidates
-            .iter()
-            .copied()
-            .min_by_key(|n| counts.get(&(library, *n)).copied().unwrap_or_default())
-        {
+        if let Some(node) = row.candidates.iter().copied().min_by_key(|n| {
+            (
+                counts.get(&(library, *n)).copied().unwrap_or_default(),
+                if library.is_empty() {
+                    0
+                } else {
+                    global.get(n).copied().unwrap_or_default()
+                },
+            )
+        }) {
             result.insert(scope.clone(), node);
             *counts.entry((library, node)).or_default() += 1;
+            if !library.is_empty() {
+                *global.entry(node).or_default() += 1;
+            }
         }
     }
     result
@@ -456,6 +479,27 @@ fn augment(graph: &mut [Vec<Edge>], sink: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn first_assignment_accounts_for_pinned_global_load() {
+        let a = "@drive/A/a";
+        let mut rows = libraries(&[(a, &[1, 2], None)]);
+        for i in 0..32 {
+            rows.insert(
+                format!("@drive/B/{i}"),
+                Library {
+                    owner: Some(1),
+                    candidates: [1].into(),
+                },
+            );
+        }
+        let mut plan = Plan::default();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        plan.worker = Some(rx);
+        let target = plan.resolve(rows.clone(), vec![])[a];
+        rows.get_mut(a).unwrap().owner = Some(target);
+        assert_eq!(target, 2);
+        assert_eq!(spread(&rows)[a], 2);
+    }
     #[test]
     fn healthy_spread_survives_other_library_changes() {
         let mut plan = Plan::default();
