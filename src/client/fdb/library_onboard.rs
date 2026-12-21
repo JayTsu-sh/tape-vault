@@ -53,6 +53,14 @@ fn verify_onboard_receipt(
         .map_err(|_| ClientError::Verification("纳管回执驱动器范围无效".into()))?;
     crate::library::validate_onboard_scope(serial, &drives)
         .map_err(|reason| ClientError::Verification(reason.into()))?;
+    for field in ["requested_changer_target_port","changer_target_port"] {
+        if let Some(raw)=value.get(field) && raw.as_str().is_none_or(|port|crate::scsi::inquiry::normalize_fc_target_port(port).is_err()){
+            return Err(ClientError::Verification(format!("纳管回执 {field} 不是有效的 FC WWPN")));
+        }
+    }
+    if value.get("requested_changer_target_port").is_some() && value.get("changer_target_port").is_none(){
+        return Err(ClientError::Verification("纳管回执缺少生效 FC 目标端口".into()));
+    }
     if options
         .name
         .as_deref()
@@ -201,6 +209,16 @@ mod tests {
         .to_string()
     }
 
+    #[test]
+    fn status_rejects_invalid_effective_port() {
+        let mut body:Value=serde_json::from_str(&receipt("IBM-01","online")).unwrap();
+        body["requested_changer_target_port"]=serde_json::json!("0x5000a00000000001");
+        body["changer_target_port"]=serde_json::json!(false);
+        let (endpoint, task) = server(response(200,&body.to_string()), Duration::ZERO);
+        let client = FdbClient::new([endpoint]).unwrap();
+        assert!(matches!(client.onboard_library_status("IBM-01"),Err(ClientError::Verification(_))));
+        task.join().unwrap();
+    }
     #[test]
     fn missing_router_sends_put_to_next_owner() {
         let (a, first) = server(response(404, ""), Duration::ZERO);

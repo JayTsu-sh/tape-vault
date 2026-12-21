@@ -259,3 +259,19 @@ fn cli_rejects_removed_fdb_init_and_native_barrier_subcommands() {
         );
     }
 }
+
+#[test]
+fn cli_validates_requested_and_effective_ports_after_rebind() {
+    let original="0x5000a00000000001";
+    let mut body:serde_json::Value=serde_json::from_str(&receipt(Uuid::new_v4(),"online",false)).unwrap();
+    body["requested_changer_target_port"]=json!(original);
+    for (port,success) in [(json!(false),false),(json!("0x0000000000000000"),false),(json!("0x5000a00000000002"),true)] {
+        body["changer_target_port"]=port;
+        let (address,_,task)=serve_sequence(vec![(200,body.to_string()),(200,body.to_string())]);
+        for args in [&["onboard","IBM-01","--changer-target-port",original][..],&["onboard-status","IBM-01"][..]] {
+            let out=cli(&address,args);
+            assert_eq!(out.status.success(),success,"{}",String::from_utf8_lossy(&out.stderr));
+        }
+        task.join().unwrap();
+    }
+}
