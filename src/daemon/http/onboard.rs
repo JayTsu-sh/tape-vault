@@ -1326,9 +1326,10 @@ async fn forward_internal_onboard(
     path: &'static str,
     body: Vec<u8>,
     timeout: Duration,
-) -> std::result::Result<axum::body::Bytes, LocalProposeError> {
+) -> std::result::Result<Option<axum::body::Bytes>, LocalProposeError> {
     let endpoint_owned = endpoint.to_owned();
-    let fut = async move {
+    let mut dispatched = false;
+    let fut = async {
         let stream = tokio::net::TcpStream::connect(&endpoint_owned)
             .await
             .map_err(|e| {
@@ -1349,6 +1350,7 @@ async fn forward_internal_onboard(
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(body))
             .map_err(|e| LocalProposeError::Failed(format!("构造转发请求失败：{e}")))?;
+        dispatched = true;
         let resp = sender.send_request(req).await.map_err(|e| {
             LocalProposeError::Failed(format!("向 {endpoint_owned} 转发复制请求失败：{e}"))
         })?;
@@ -1372,7 +1374,14 @@ async fn forward_internal_onboard(
         })?
         .to_bytes();
         if status.is_success() {
-            return Ok(bytes);
+            return Ok(Some(bytes));
+        }
+        if path == INTERNAL_FC_SWITCH_PATH
+            && status == StatusCode::PRECONDITION_FAILED
+            && serde_json::from_slice::<serde_json::Value>(&bytes)
+                .is_ok_and(|v| v["error"] == "not_attached")
+        {
+            return Ok(None);
         }
         if status == StatusCode::CONFLICT
             && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -1388,6 +1397,9 @@ async fn forward_internal_onboard(
     };
 
     match tokio::time::timeout(timeout, fut).await {
+        // A peer that never received a probe cannot have observed a conflict.
+        // Once sent, a lost reply must invalidate this scan.
+        _ if path == INTERNAL_FC_SWITCH_PATH && !dispatched => Ok(None),
         Ok(res) => res,
         Err(_) => Err(LocalProposeError::Failed(format!(
             "向节点 {endpoint} 转发带库复制请求超时"
@@ -2204,16 +2216,7 @@ async fn collect_fc_evidence(
     let scope: Vec<_> = std::iter::once(serial.clone())
         .chain(record.drive_serials.iter().cloned())
         .collect();
-    let (report, permit) = match discover::collect_local_onboard_scope(discover, &scope).await {
-        Ok(report) => report,
-        Err(error) => {
-            log::warn!(
-                "节点 {} 无法提供带库 {serial} 的 FC 观测：{error}",
-                discover.local_node_id
-            );
-            return Ok(None);
-        }
-    };
+    let (report, permit) = discover::collect_local_onboard_scope(discover, &scope).await?;
     if catalog
         .onboard_fc_switch_record(serial, request.token)
         .await
@@ -2493,7 +2496,12 @@ async fn scan_fc_switch(
         let (node, response) = result.map_err(|e| e.to_string())?;
         // An unreachable or unattached peer contributes no evidence. A peer
         // reporting contradictory identity or ownership must stop this round.
-        let Ok(bytes) = response else { continue };
+        let bytes = match response {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(LocalProposeError::Failed(reason)) => return Err(reason),
+            Err(LocalProposeError::NotLeader(_)) => return Err("FC 取证响应异常".into()),
+        };
         let Some(evidence) =
             serde_json::from_slice::<Result<Option<FcNodeEvidence>, String>>(&bytes)
                 .map_err(|_| "无法解析 FC 取证响应")??
@@ -3689,11 +3697,27 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[ignore = "隔离 FDB 和模拟 FC"]
+    async fn fc_switch_rejects_interrupted_scan() {
+        let _network = unsafe { foundationdb::boot() };
+        exercise_split_probe(false, None, SplitFault::Interrupted).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "隔离 FDB 和模拟 FC"]
+    async fn fc_switch_rejects_lost_evidence_response() {
+        let _network = unsafe { foundationdb::boot() };
+        exercise_split_probe(false, None, SplitFault::Lost).await;
+    }
+
     #[derive(Clone, Copy, PartialEq)]
     enum SplitFault {
         None,
         Initial,
         Contention,
+        Interrupted,
+        Lost,
         Third(bool),
         Late(u32),
     }
@@ -3764,7 +3788,10 @@ mod tests {
             let port = if first { "0x5000a00000000002" } else { third };
             topology.attach_changer(3, "/dev/sg32", &other, 3, Some(port));
         }
-        if fault == SplitFault::Contention {
+        if matches!(
+            fault,
+            SplitFault::Contention | SplitFault::Interrupted | SplitFault::Lost
+        ) {
             let other = SimLibrary::with_serials(serial.clone(), vec![drives[0].clone()], 2, 1);
             other.enable_changer_pr();
             reservation::fence(
@@ -3782,7 +3809,7 @@ mod tests {
                 move || {
                     // Queue another scan behind discovery before its blocking task returns.
                     let mut waiter = pending.lock().unwrap();
-                    if waiter.is_none() {
+                    if fault == SplitFault::Contention && waiter.is_none() {
                         let mut future = Box::pin(queue.clone().acquire_owned());
                         assert!(
                             future
@@ -3921,6 +3948,9 @@ mod tests {
                     lib.clone()
                 };
                 move || {
+                    if fault == SplitFault::Interrupted {
+                        std::thread::sleep(Duration::from_millis(350));
+                    }
                     // Initial scan sees the same empty table as node 1. Only the
                     // second open sees the registration, then loses a PR IN reply.
                     if matches!(fault, SplitFault::Late(_))
@@ -3973,6 +4003,9 @@ mod tests {
             );
             if id == 3 {
                 discover.local_scans = permits.clone();
+                if fault == SplitFault::Interrupted {
+                    discover.node_timeout = Duration::from_millis(150);
+                }
             }
             OnboardConfig::new(catalog.clone(), discover, mpsc::channel().0)
                 .with_fc_switch_probe(registry, Arc::new(topology.provider_factory_for(id)))
@@ -3986,7 +4019,12 @@ mod tests {
                     .discover
                     .peers
                     .insert(id, listener.local_addr().unwrap().to_string());
-                let app = onboard_router(node_config(id));
+                let mut app = onboard_router(node_config(id));
+                if id == 3 && fault == SplitFault::Lost {
+                    app = app.layer(axum::middleware::map_response(|_: Response| async {
+                        StatusCode::BAD_GATEWAY
+                    }));
+                }
                 servers.push(tokio::spawn(async move {
                     axum::serve(listener, app).await.unwrap()
                 }));
@@ -4040,6 +4078,14 @@ mod tests {
         if fault != SplitFault::None || holder_known == Some(false) {
             assert_eq!(current.changer_target_port.as_deref(), Some(original));
             assert_eq!(current.phase, LibraryOnboardPhase::Blocked);
+            assert!(
+                catalog
+                    .pending_raft_registrations_page(None, 64)
+                    .await
+                    .unwrap()
+                    .1
+                    .is_empty()
+            );
             return;
         }
         assert_eq!(
