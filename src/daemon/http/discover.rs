@@ -1614,14 +1614,25 @@ pub fn aggregate_cluster_discovery(
 
     // Each candidate already contains the union of its positive DVCID
     // observations, deduplicated across paths and nodes of the same robot.
+    // A robot claiming its own serial is invalid_device_scope, not a second library.
     let mut claims = BTreeMap::new();
     for candidate in &candidates {
-        for drive in std::iter::once(&candidate.changer_serial).chain(&candidate.drive_serials) {
+        for drive in std::iter::once(&candidate.changer_serial).chain(
+            candidate
+                .drive_serials
+                .iter()
+                .filter(|s| *s != &candidate.changer_serial),
+        ) {
             *claims.entry(drive.clone()).or_insert(0usize) += 1;
         }
     }
     for candidate in &mut candidates {
-        for drive in std::iter::once(&candidate.changer_serial).chain(&candidate.drive_serials) {
+        for drive in std::iter::once(&candidate.changer_serial).chain(
+            candidate
+                .drive_serials
+                .iter()
+                .filter(|s| *s != &candidate.changer_serial),
+        ) {
             if claims[drive] > 1 {
                 candidate.eligible = false;
                 candidate.blocking_reasons.push(BlockingReason {

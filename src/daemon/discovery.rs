@@ -4753,6 +4753,7 @@ mod tests {
             dup.dvcid_drive_serials.is_empty(),
             "重复 DTE 序列号时不得静默去重"
         );
+        assert!(dup.paths[0].duplicate_dvcid.contains("DRV-SAME"));
         let dup_err = dup.dvcid_error.as_deref().expect("应记录重复 DVCID 错误");
         assert!(dup_err.contains("DRV-SAME"), "{dup_err}");
     }
