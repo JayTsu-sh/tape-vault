@@ -6,7 +6,7 @@
 
 读取目标工作树的 [AGENTS.md](../../AGENTS.md) 和[最新交接](../../.scratch/ltfs-ha/handoff-to-codex.md)，核实实现、测试及部署状态。分支与记录不符时，对照各工作树的提交和交接记录，不能单凭日期或当前目录决定接续分支。迁移时同步更新新旧入口和交接记录。
 
-保留已有改动，不用 `checkout` 或 `reset` 覆盖用户工作。
+保留已有改动，不用 `checkout` 或 `reset` 覆盖用户工作。提交前再次核对当前分支和远端仓库。
 
 工作树已有 .codegraph/ 时先 `codegraph status .`，过期 sync，优先 explore。修改代码后 sync，并用 affected/explore 检查影响路径。不可用时用 rg/源码/测试替代。是否建索引由用户决定。
 
