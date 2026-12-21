@@ -145,10 +145,7 @@ impl Plan {
         let mut changed = BTreeSet::new();
         for scope in rows.keys().chain(self.libraries.keys()) {
             if let Some((library, _)) = drive_scope_parts(scope)
-                && (rows.get(scope) != self.libraries.get(scope)
-                    || rows
-                        .get(scope)
-                        .is_some_and(|r| !r.owner.is_some_and(|id| r.candidates.contains(&id))))
+                && rows.get(scope) != self.libraries.get(scope)
             {
                 changed.insert(library);
             }
@@ -174,8 +171,25 @@ impl Plan {
                 }
             }
         }
+        // Only an actual healthy migration needs a stable timer. A sibling
+        // without candidates must not invalidate that move, and cold-only
+        // libraries must consider any new global pins before first writeback.
+        let waiting: BTreeSet<_> = rows
+            .iter()
+            .filter_map(|(scope, row)| {
+                let (library, _) = drive_scope_parts(scope)?;
+                let owner = row.owner?;
+                (row.candidates.contains(&owner)
+                    && self
+                        .stable
+                        .get(scope)
+                        .is_some_and(|target| *target != owner))
+                .then_some(library)
+            })
+            .collect();
         self.stable.retain(|scope, _| {
-            drive_scope_parts(scope).is_some_and(|(library, _)| !changed.contains(library))
+            drive_scope_parts(scope)
+                .is_some_and(|(library, _)| waiting.contains(library) && !changed.contains(library))
         });
     }
 
@@ -546,7 +560,11 @@ mod tests {
         let mut plan = Plan::default();
         let a = "@drive/A/a";
         let b = "@drive/A/b";
-        let mut rows = libraries(&[(a, &[1, 2, 3], Some(1)), (b, &[1, 2, 3], Some(1))]);
+        let mut rows = libraries(&[
+            (a, &[1, 2, 3], Some(1)),
+            (b, &[1, 2, 3], Some(1)),
+            ("@drive/A/offline", &[], None),
+        ]);
         for i in 0..32 {
             rows.insert(
                 format!("@drive/B/{i}"),
