@@ -2258,7 +2258,6 @@ impl FcNodeEvidence {
         record: &LibraryOnboardRecord,
         deadline: Instant,
     ) -> Result<(), String> {
-        use crate::scsi::reservation::read_fc_registration_evidence;
         let serial = &record.changer_serial;
         let original = record
             .changer_target_port
@@ -2290,15 +2289,12 @@ impl FcNodeEvidence {
             }
             let proof = match factory
                 .open_scoped_read_until(&spec, deadline)
-                .and_then(|d| read_fc_registration_evidence(d.as_ref()))
+                .and_then(|d| read_switch_pr(d.as_ref(), Some(&drive.pr)))
             {
                 Ok(pr) => pr,
                 Err(error) if fc_read_unavailable(&error) => continue,
                 Err(error) => return Err(error.to_string()),
             };
-            if crate::daemon::discovery::PrObservation::from_status(&proof.status) != drive.pr {
-                return Err(format!("驱动器 {} 的 PR 观测已变化", drive.serial));
-            }
             self.drives.insert(drive.serial.clone(), proof);
         }
         let Some(changer) = self.report.changers.iter().find(|c| c.serial == *serial) else {
@@ -2327,15 +2323,14 @@ impl FcNodeEvidence {
                     .is_some_and(Vec::is_empty)
                 && path.dvcid_error.is_none()
             {
-                match read_fc_changer_proof(factory, &spec, &record.drive_serials, deadline) {
+                match read_fc_changer_proof(
+                    factory,
+                    &spec,
+                    &record.drive_serials,
+                    deadline,
+                    path.pr.as_ref(),
+                ) {
                     Ok(pr) => {
-                        if path.pr.as_ref()
-                            != Some(&crate::daemon::discovery::PrObservation::from_status(
-                                &pr.status,
-                            ))
-                        {
-                            return Err(format!("机械手端口 {port} 的 PR 观测已变化"));
-                        }
                         self.changers.insert(port.clone(), pr);
                         continue;
                     }
@@ -2350,7 +2345,7 @@ impl FcNodeEvidence {
             if port == original {
                 match factory
                     .open_scoped_read_until(&spec, deadline)
-                    .and_then(|d| read_fc_registration_evidence(d.as_ref()))
+                    .and_then(|d| read_switch_pr(d.as_ref(), path.pr.as_ref()))
                 {
                     Ok(pr) => self.original_pr = Some(pr),
                     Err(e) if fc_read_unavailable(&e) => {}
@@ -2594,13 +2589,43 @@ fn fc_read_unavailable(error: &TapeError) -> bool {
     )
 }
 
+// An I/O failure can disqualify a path only before it yields keys or
+// after an unchanged, empty status. Never hide a new observation behind
+// a later PR IN failure on this path.
+fn read_switch_pr(
+    device: &dyn crate::scsi::transport::ScsiTransport,
+    initial: Option<&crate::daemon::discovery::PrObservation>,
+) -> crate::error::Result<FcEvidence> {
+    use crate::scsi::reservation;
+    let (result, before_keys) = reservation::read_discovery_status(device);
+    let status = result.map_err(|error| {
+        if !before_keys && fc_read_unavailable(&error) {
+            TapeError::NotReady(format!("已读到 PR 注册表，持有者未核实：{error}"))
+        } else {
+            error
+        }
+    })?;
+    let observed = crate::daemon::discovery::PrObservation::from_status(&status);
+    if initial != Some(&observed) {
+        return Err(TapeError::NotReady("FC 切换期间 PR 观测已变化".into()));
+    }
+    reservation::complete_fc_registration_evidence(device, status).map_err(|error| {
+        if observed.pr_occupied && fc_read_unavailable(&error) {
+            TapeError::NotReady(format!("已观测到 PR 占用，完整注册未核实：{error}"))
+        } else {
+            error
+        }
+    })
+}
+
 fn read_fc_changer_proof(
     factory: &dyn DeviceProviderFactory,
     changer: &DynamicDeviceSpec,
     drives: &[String],
     deadline: Instant,
+    initial: Option<&crate::daemon::discovery::PrObservation>,
 ) -> Result<FcEvidence, FcSwitchProofError> {
-    use crate::scsi::{inquiry, reservation};
+    use crate::scsi::inquiry;
     let device =
         factory
             .open_scoped_read_until(changer, deadline)
@@ -2635,7 +2660,7 @@ fn read_fc_changer_proof(
             "替代端口的驱动器登记范围或装载状态已变化".into(),
         ));
     }
-    reservation::read_fc_registration_evidence(device.as_ref()).map_err(FcSwitchProofError::Path)
+    read_switch_pr(device.as_ref(), initial).map_err(FcSwitchProofError::Path)
 }
 
 fn spawn_library_actors(
@@ -3626,11 +3651,21 @@ mod tests {
         exercise_split_probe(false, None, SplitFault::Contention).await;
     }
 
+    #[tokio::test]
+    #[ignore = "隔离 FDB 和模拟 FC"]
+    async fn fc_switch_blocks_late_registration_before_partial_pr_failure() {
+        let _network = unsafe { foundationdb::boot() };
+        for after in [2, 1] {
+            exercise_split_probe(false, None, SplitFault::Late(after)).await;
+        }
+    }
+
     #[derive(Clone, Copy, PartialEq)]
     enum SplitFault {
         None,
         Initial,
         Contention,
+        Late(u32),
     }
 
     async fn exercise_split_probe(
@@ -3825,7 +3860,9 @@ mod tests {
             topology.attach_drive(1, "/dev/sg11", &lib, 0, 1, None);
             topology.attach_drive(2, "/dev/sg21", &lib, 1, 2, None);
             topology.attach_custom(3, "/dev/sg30", Some(drives[0].clone()), None, {
-                let lib = if conflicting_drive {
+                let initial = lib.clone();
+                let opened = AtomicBool::new(false);
+                let lib = if conflicting_drive || matches!(fault, SplitFault::Late(_)) {
                     let isolated = SimLibrary::with_serials(serial.clone(), drives.clone(), 2, 1);
                     reservation::fence(
                         &isolated.drive_as(0, 3),
@@ -3837,11 +3874,22 @@ mod tests {
                     lib.clone()
                 };
                 move || {
+                    // Initial scan sees the same empty table as node 1. Only the
+                    // second open sees the registration, then loses a PR IN reply.
+                    if matches!(fault, SplitFault::Late(_))
+                        && !opened.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Ok(Box::new(initial.drive_as(0, 3)));
+                    }
                     let drive = lib.drive_as(0, 3);
                     drive.inject(Fault {
                         opcode: opcode::PERSISTENT_RESERVE_IN,
                         action: FaultAction::HostError(3),
-                        after: if conflicting_drive { 2 } else { 0 },
+                        after: match fault {
+                            SplitFault::Initial => 2,
+                            SplitFault::Late(after) => after,
+                            _ => 0,
+                        },
                         remaining: 0,
                     });
                     Ok(Box::new(drive))

@@ -791,7 +791,14 @@ impl PrRegistrationEvidence {
 pub(crate) fn read_fc_registration_evidence(
     dev: &dyn ScsiTransport,
 ) -> Result<PrRegistrationEvidence> {
-    let mut status = read_status(dev)?;
+    complete_fc_registration_evidence(dev, read_status(dev)?)
+}
+
+#[cfg(feature = "fdb")]
+pub(crate) fn complete_fc_registration_evidence(
+    dev: &dyn ScsiTransport,
+    mut status: PrStatus,
+) -> Result<PrRegistrationEvidence> {
     let raw = through_unit_attention("READ FULL STATUS", dev, || {
         let mut raw = vec![0u8; 4096];
         let cdb = cdb::persistent_reserve_in(SA_IN_READ_FULL_STATUS, raw.len() as u16);
