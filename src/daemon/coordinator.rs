@@ -368,6 +368,37 @@ impl Coordinator {
                         local,
                     );
                 }
+                let now = Instant::now();
+                let eligible = self.up >= 2 && now >= self.cooldown_until;
+                // Probing stays at device cadence. Coalesce only an identical,
+                // already applied healthy report. Never refresh freshness here:
+                // only observing a new Raft sequence can do that.
+                if eligible
+                    && self
+                        .scope
+                        .as_deref()
+                        .and_then(placement::drive_scope_parts)
+                        .is_some()
+                    && self.capability_refreshed(ctl, now)
+                    && ctl.candidates.get(&self.id).is_some_and(|c| {
+                        c.eligible
+                            && c.instance == self.instance
+                            && c.group == self.cfg.group
+                            && c.drives == drives
+                            && c.sequence == self.capability_sequence
+                    })
+                    && self
+                        .capabilities
+                        .get(&self.id)
+                        .is_some_and(|&(instance, sequence, at)| {
+                            instance == self.instance
+                                && sequence == self.capability_sequence
+                                && now.duration_since(at)
+                                    < (self.cfg.validity / 4).min(Duration::from_millis(500))
+                        })
+                {
+                    return;
+                }
                 self.capability_sequence += 1;
                 self.propose(
                     node,
@@ -377,7 +408,7 @@ impl Coordinator {
                         sequence: self.capability_sequence,
                         group: self.cfg.group.clone(),
                         drives,
-                        eligible: self.up >= 2 && Instant::now() >= self.cooldown_until,
+                        eligible,
                     },
                 );
             }
@@ -878,6 +909,52 @@ impl Coordinator {
 
 #[cfg(test)]
 mod placement_tests {
+    #[test]
+    fn duplicate_healthy_device_probes_yield_to_raft_permission_traffic() {
+        let mut case = Case::new();
+        case.coordinator.set_scope("@drive/ACQ/D".into());
+        let probe = |case: &mut Case, eligible| {
+            case.coordinator.event(
+                ExecEvent::Capability {
+                    drives: usize::from(eligible),
+                    eligible,
+                },
+                &mut case.node,
+                &case.control,
+                &mut String::new(),
+            )
+        };
+        probe(&mut case, true);
+        probe(&mut case, true);
+        let first = case.coordinator.capability_sequence;
+        assert_eq!(first, 2);
+        case.control.candidates.get_mut(&2).unwrap().sequence = first;
+        case.coordinator.observe(&case.control, true);
+        let index = case.node.raft.raft_log.last_index();
+        for _ in 0..8 {
+            probe(&mut case, true);
+        }
+        assert_eq!(
+            case.node.raft.raft_log.last_index(),
+            index,
+            "unchanged path flooded Raft"
+        );
+        let previous = case.coordinator.capabilities[&2].2;
+        case.coordinator.capabilities.get_mut(&2).unwrap().2 =
+            previous - Duration::from_millis(500);
+        probe(&mut case, true);
+        assert_eq!(case.coordinator.capability_sequence, first + 1);
+        assert_eq!(
+            case.coordinator.capabilities[&2].2,
+            previous - Duration::from_millis(500)
+        );
+        let first = case.coordinator.capability_sequence;
+        probe(&mut case, false);
+        assert_eq!(case.coordinator.capability_sequence, first + 1);
+        probe(&mut case, true);
+        probe(&mut case, true);
+        assert_eq!(case.coordinator.capability_sequence, first + 3);
+    }
     #[test]
     fn path_loss_before_local_assignment_invalidates_old_eligibility() {
         let mut case = Case::new();
