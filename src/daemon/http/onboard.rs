@@ -4526,6 +4526,14 @@ mod tests {
             first_drive_reads: Arc<AtomicUsize>,
         }
         impl ScsiTransport for DelayedRead {
+            fn pr_initiator_port(&self) -> Option<u64> {
+                self.inner.pr_initiator_port()
+            }
+
+            fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
+                self.inner.pr_target_port()
+            }
+
             fn identity(&self) -> &str {
                 self.inner.identity()
             }
