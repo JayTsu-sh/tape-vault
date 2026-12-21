@@ -289,3 +289,14 @@ fn cli_validates_requested_and_effective_ports_after_rebind() {
         task.join().unwrap();
     }
 }
+
+#[test]
+fn cli_rejects_blocked_without_reason() {
+    let mut response: serde_json::Value =
+        serde_json::from_str(&receipt(Uuid::new_v4(), "blocked", false)).unwrap();
+    response.as_object_mut().unwrap().remove("reason");
+    let (endpoint, _, task) = serve_sequence(vec![(200, response.to_string())]);
+    let result = cli(&endpoint, &["onboard-status", "IBM-01"]);
+    task.join().unwrap();
+    assert!(!result.status.success());
+}

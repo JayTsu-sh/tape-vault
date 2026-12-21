@@ -49,6 +49,9 @@ fn verify_onboard_receipt(
             "纳管回执状态、续跑选项或驱动器范围无效".into(),
         ));
     }
+    if value["phase"] == "blocked" && value["reason"].as_str().is_none_or(|r| r.trim().is_empty()) {
+        return Err(ClientError::Verification("纳管阻塞回执缺少有效原因".into()));
+    }
     let drives = serde_json::from_value::<Vec<String>>(value["drive_serials"].clone())
         .map_err(|_| ClientError::Verification("纳管回执驱动器范围无效".into()))?;
     crate::library::validate_onboard_scope(serial, &drives)
@@ -219,6 +222,49 @@ mod tests {
         .to_string()
     }
 
+    #[test]
+    fn blocked_requires_reason_on_all_receipts() {
+        for mode in 0..3 {
+            for reason in [
+                Value::Null,
+                serde_json::json!("  "),
+                serde_json::json!(false),
+            ] {
+                let mut body: Value = serde_json::from_str(&receipt("IBM-01", "blocked")).unwrap();
+                if !reason.is_null() {
+                    body["reason"] = reason;
+                }
+                let (peer, task) = server(
+                    response(if mode == 1 { 202 } else { 200 }, &body.to_string()),
+                    Duration::ZERO,
+                );
+                let mut endpoints = vec![peer];
+                let first = (mode == 2).then(|| {
+                    let (addr, t) = server(
+                        response(202, &receipt("IBM-01", "onboarding")),
+                        Duration::from_millis(300),
+                    );
+                    endpoints.insert(0, addr);
+                    t
+                });
+                let client = FdbClient::new(endpoints)
+                    .unwrap()
+                    .with_timeouts(Duration::from_secs(2), Duration::from_millis(150));
+                let result = if mode == 0 {
+                    client.onboard_library_status("IBM-01")
+                } else {
+                    client
+                        .onboard_library("IBM-01", Default::default())
+                        .map(Some)
+                };
+                assert!(result.is_err(), "{mode} {result:?}");
+                task.join().unwrap();
+                if let Some(t) = first {
+                    t.join().unwrap();
+                }
+            }
+        }
+    }
     #[test]
     fn status_rejects_invalid_effective_port() {
         let mut body: Value = serde_json::from_str(&receipt("IBM-01", "online")).unwrap();
