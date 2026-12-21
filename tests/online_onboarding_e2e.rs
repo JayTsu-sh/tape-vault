@@ -6980,3 +6980,8 @@ async fn unsupported_full_status_blocks_before_registration() {
     })
     .await;
 }
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟设备"]
+async fn drive_missing_rtpi_blocks_before_registration() {
+    reject_unsafe_admission(|_, lib| lib.set_drive_pr_nexus(0, 1, 123, 0)).await;
+}

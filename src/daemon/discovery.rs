@@ -2785,7 +2785,6 @@ fn discover_with_scope(
         #[cfg(feature = "fdb")]
         let fc_nexus = fc_port
             .as_deref()
-            .filter(|_| inq.peripheral_type == PERIPHERAL_TYPE_CHANGER)
             .and_then(|port| {
                 reservation::FcPrNexus::read(dev.as_ref())
                     .filter(|n| port == format!("0x{:016x}", n.target))
