@@ -140,7 +140,8 @@ fn valid_unload_rejection(request: &Value, value: &Value) -> bool {
     let execution = &value["execution"];
     let result = &value["result"];
     let Some(proof) = execution.get("unload_rejection") else {
-        return result.get("unload_device_rejected").is_none();
+        return result.get("unload_device_rejected").is_none()
+            && result["effects"] != "device_rejected";
     };
     let unload = &execution["unload"];
     let Ok(command) = reading::uuid_field(proof, "command", false) else {
@@ -149,8 +150,21 @@ fn valid_unload_rejection(request: &Value, value: &Value) -> bool {
     let Ok(sense) = <Vec<u8> as serde::Deserialize>::deserialize(&proof["sense"]) else {
         return false;
     };
+    let plan = &execution["plan"];
     request["change"]["destination"] == "homeslot"
+        && execution["version"] == 1
         && execution["phase"] == "unloading"
+        && execution.get("command").is_none()
+        && execution.get("unissued_move").is_none()
+        && execution.get("unload_check").is_none()
+        && execution.get("preflight_rejection").is_none()
+        && execution.get("cancel_requested").is_none_or(|value| value == false)
+        && plan["version"] == 1
+        && plan["home_address"] == plan["destination"]["address"]
+        && valid_receipt_address(plan, "source", "dt_start", "dt_count")
+        && valid_receipt_address(plan, "destination", "storage_start", "storage_count")
+        && plan["source"]["drive_serial"].as_str().is_some_and(|serial| !serial.is_empty())
+        && plan["destination"]["drive_serial"].is_null()
         && execution["plan"]["barcode"] == request["change"]["barcode"]
         && execution["plan"]["source"]["kind"] == "drive"
         && execution["plan"]["destination"]["kind"] == "storage"
@@ -159,6 +173,14 @@ fn valid_unload_rejection(request: &Value, value: &Value) -> bool {
         && unload["command"] == proof["command"]
         && unload["settled"] == false
         && unload.get("unissued").is_none_or(|value| value == false)
+        && unload.get("recheck_required").is_none_or(|value| value == false)
+        && unload.get("generation").is_none()
+        && unload.get("volume") == request["change"].get("volume")
+        // The current server encodes drive writer epochs with the high bit set.
+        && unload.get("writer_epoch").is_some_and(|epoch| {
+            epoch.is_null() || (!unload["volume"].is_null()
+                && epoch.as_u64().is_some_and(|n| n >> 63 == 1))
+        })
         && valid_receipt_claim(&proof["issuer"])
         && valid_receipt_claim(&unload["claim"])
         && proof["status"] == 2
@@ -173,6 +195,18 @@ fn valid_unload_rejection(request: &Value, value: &Value) -> bool {
             }
             _ => false,
         }
+}
+
+fn valid_receipt_address(plan: &Value, location: &str, start: &str, count: &str) -> bool {
+    let bounded = |value: &Value| value.as_u64().filter(|n| *n <= u16::MAX.into());
+    let (Some(address), Some(start), Some(count)) = (
+        bounded(&plan[location]["address"]),
+        bounded(&plan["map"][start]),
+        bounded(&plan["map"][count]),
+    ) else {
+        return false;
+    };
+    start + count <= 65536 && (start..start + count).contains(&address)
 }
 
 fn valid_receipt_claim(claim: &Value) -> bool {

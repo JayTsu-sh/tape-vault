@@ -1549,6 +1549,12 @@ fn management_task_query_checks_original_unload_rejection() {
             json!([0x73, 5, 0x24, 0, 0, 0, 0, 0]),
         ),
         ("/execution/unload/settled", json!(true)),
+        ("/execution/unload/volume", json!(Uuid::new_v4())),
+        ("/execution/unload/writer_epoch", json!(1u64 << 63)),
+        ("/execution/unload/generation", json!(vec![7; 24])),
+        ("/execution/plan/home_address", json!(1002)),
+        ("/execution/plan/destination/address", json!(6000)),
+        ("/execution/command", json!(Uuid::new_v4())),
         ("/execution/plan/source/kind", json!("storage")),
         ("/result/unload_device_rejected", json!(Uuid::new_v4())),
     ] {
@@ -1564,6 +1570,14 @@ fn management_task_query_checks_original_unload_rejection() {
         .as_object_mut()
         .unwrap()
         .remove("unload_rejection");
+    assert!(matches!(
+        query(&missing_proof),
+        Err(ClientError::Verification(_))
+    ));
+    missing_proof["result"]
+        .as_object_mut()
+        .unwrap()
+        .remove("unload_device_rejected");
     assert!(matches!(
         query(&missing_proof),
         Err(ClientError::Verification(_))
