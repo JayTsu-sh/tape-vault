@@ -817,8 +817,10 @@ fn validate_preflight_scope(
     });
     let mut pr_blockers = Vec::new();
     for aggregate in &candidate.pr_status {
-        // A positive reservation remains a conflict on any observed path.
-        let pr = if aggregate.serial == changer_serial && !aggregate.pr_occupied {
+        // Initial admission rejects occupancy on any port. During a frozen
+        // switch the chosen port must be readable, and FDB verifies its
+        // full registration evidence against the original holder.
+        let pr = if aggregate.serial == changer_serial && (switching || !aggregate.pr_occupied) {
             scoped_changer_pr.as_ref().unwrap_or(aggregate)
         } else {
             aggregate
@@ -3511,15 +3513,26 @@ mod tests {
     async fn fc_switch_combines_locked_asymmetric_nodes() {
         let _network = unsafe { foundationdb::boot() };
         for original in [true, false] {
-            exercise_split_probe(original).await;
+            exercise_split_probe(original, None).await;
         }
     }
 
-    async fn exercise_split_probe(recover_original: bool) {
+    #[tokio::test]
+    #[ignore = "隔离 FDB 和模拟 FC"]
+    async fn fc_switch_isolates_failed_port_pr_in() {
+        let _network = unsafe { foundationdb::boot() };
+        for known in [false, true] {
+            exercise_split_probe(false, Some(known)).await;
+        }
+    }
+
+    async fn exercise_split_probe(recover_original: bool, holder_known: Option<bool>) {
         use crate::daemon::discovery::SimTopology;
+        use crate::managed_catalog::{DeviceClaim, InitialRegistrationUpdate};
         use crate::scsi::{
             cdb::opcode,
             onboarding_test_fixture::{Fault, FaultAction, SimLibrary},
+            reservation,
         };
         let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
         let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
@@ -3556,7 +3569,113 @@ mod tests {
         lib.enable_changer_pr();
         lib.set_changer_pr_nexus(2, 0x5000000000000002, 2);
         let topology = SimTopology::new();
-        {
+        if let Some(known) = holder_known {
+            let a = lib.changer_as(1);
+            let claim = DeviceClaim { node: 1, round: 10 };
+            let nexus = reservation::FcPrNexus::read(&a).unwrap();
+            let issue = Uuid::new_v4();
+            if known {
+                catalog
+                    .begin_recall_changer_on_target(
+                        &serial,
+                        route,
+                        claim,
+                        &reservation::read_handoff_status(&a).unwrap(),
+                        Some(nexus),
+                    )
+                    .await
+                    .unwrap();
+                catalog
+                    .update_initial_registration(
+                        &serial,
+                        route,
+                        &serial,
+                        claim,
+                        issue,
+                        InitialRegistrationUpdate::IssueFrom(nexus),
+                    )
+                    .await
+                    .unwrap();
+            }
+            reservation::fence(&a, claim.reservation()).unwrap();
+            if known {
+                catalog
+                    .update_initial_registration(
+                        &serial,
+                        route,
+                        &serial,
+                        claim,
+                        issue,
+                        InitialRegistrationUpdate::Confirm,
+                    )
+                    .await
+                    .unwrap();
+                catalog
+                    .confirm_recall_changer(&serial, route, claim)
+                    .await
+                    .unwrap();
+            }
+            topology.attach_custom(1, "/dev/sg10", Some(serial.clone()), Some(original), {
+                let lib = lib.clone();
+                move || {
+                    let a = lib.changer_as(1);
+                    a.inject(Fault {
+                        opcode: opcode::PERSISTENT_RESERVE_IN,
+                        action: FaultAction::HostError(3),
+                        after: 0,
+                        remaining: 0,
+                    });
+                    Ok(Box::new(a))
+                }
+            });
+            // Model a controller that supports inventory on the second
+            // target under the original reservation. PR IN still uses B.
+            use crate::scsi::{
+                device::ScsiResult, onboarding_test_fixture::SimTransport, transport::ScsiTransport,
+            };
+            struct Alternate(SimTransport, SimTransport);
+            impl ScsiTransport for Alternate {
+                fn identity(&self) -> &str {
+                    self.0.identity()
+                }
+                fn pr_initiator_port(&self) -> Option<u64> {
+                    self.0.pr_initiator_port()
+                }
+                fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
+                    self.0.pr_target_port()
+                }
+                fn execute_no_data(&self, _: &[u8], _: u32) -> crate::error::Result<ScsiResult> {
+                    panic!("仅取证")
+                }
+                fn execute_write(
+                    &self,
+                    _: &[u8],
+                    _: &[u8],
+                    _: u32,
+                ) -> crate::error::Result<ScsiResult> {
+                    panic!("禁止 PR OUT")
+                }
+                fn execute_read(
+                    &self,
+                    cdb: &[u8],
+                    buf: &mut [u8],
+                    timeout: u32,
+                ) -> crate::error::Result<ScsiResult> {
+                    if matches!(cdb[0], opcode::INQUIRY | opcode::PERSISTENT_RESERVE_IN) {
+                        self.0.execute_read(cdb, buf, timeout)
+                    } else {
+                        self.1.execute_read(cdb, buf, timeout)
+                    }
+                }
+            }
+            topology.attach_custom(1, "/dev/sg12", Some(serial.clone()), Some(alternate), {
+                let lib = lib.clone();
+                move || Ok(Box::new(Alternate(lib.changer_as(2), lib.changer_as(1))))
+            });
+
+            topology.attach_drive(1, "/dev/sg11", &lib, 0, 1, None);
+            topology.attach_drive(1, "/dev/sg13", &lib, 1, 1, None);
+        } else {
             // The old path disappeared before the freeze. No single node has the whole scope.
             topology.attach_drive(1, "/dev/sg11", &lib, 0, 1, None);
             topology.attach_drive(2, "/dev/sg21", &lib, 1, 2, None);
@@ -3579,7 +3698,7 @@ mod tests {
             .start_onboard_fc_switch(&record, None)
             .await
             .unwrap();
-        {
+        if holder_known.is_none() {
             if recover_original {
                 topology.attach_changer(1, "/dev/sg10", &lib, 1, Some(original));
                 topology.attach_changer(2, "/dev/sg20", &lib, 3, Some(original));
@@ -3607,7 +3726,7 @@ mod tests {
         };
         let mut local = node_config(1);
         let mut servers = Vec::new();
-        {
+        if holder_known.is_none() {
             for id in [2, 3] {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 local
@@ -3619,6 +3738,34 @@ mod tests {
                     axum::serve(listener, app).await.unwrap()
                 }));
             }
+        }
+        if holder_known.is_some() {
+            let mut scope = drives.clone();
+            scope.push(serial.clone());
+            let report = discover::collect_local_onboard_scope(&local.discover, &scope)
+                .await
+                .unwrap();
+            let scan = discover::aggregate_cluster_discovery(
+                vec![(1, None, report)],
+                vec![],
+                &BTreeSet::new(),
+            );
+            let paths = &scan.candidates[0].nodes[0].changer_path_details;
+            let alt = paths
+                .iter()
+                .find(|p| p.fc_target_port.as_deref() == Some(alternate))
+                .unwrap();
+            assert_eq!(alt.dvcid_drive_serials.as_ref(), Some(&drives));
+            assert!(
+                alt.pr
+                    .as_ref()
+                    .is_some_and(|pr| pr.pr_occupied && pr.error.is_none())
+            );
+            assert!(validate_preflight(&scan, &serial, Some(alternate)).is_err());
+            assert!(
+                validate_preflight_scope(&scan, &serial, Some(alternate), true).is_ok(),
+                "健康端口被原端口的 PR IN 失败屏蔽"
+            );
         }
         try_switch_fc_binding(
             &catalog,
@@ -3637,6 +3784,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        if holder_known == Some(false) {
+            assert_eq!(current.phase, LibraryOnboardPhase::Blocked);
+            assert_eq!(current.changer_target_port.as_deref(), Some(original));
+            return;
+        }
         assert_eq!(
             current.phase,
             LibraryOnboardPhase::Onboarding,
