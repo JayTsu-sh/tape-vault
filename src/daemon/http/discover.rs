@@ -1210,6 +1210,17 @@ pub fn aggregate_cluster_discovery(
             let Some(copies) = drives_by_serial.get(serial) else {
                 continue;
             };
+            // FC rebinding needs attribution for every already registered drive.
+            // A non-FC path cannot provide that proof via FCP TransportID.
+            if !changer_target_ports.is_empty() && copies.values().any(|drive|
+                matches!(drive.paths.as_slice(),[path] if path.fc_target_port.is_none()
+                    && path.fc_target_port_error.is_none() && path.fc_nexus.is_none() && !path.pr_unavailable)) {
+                blocking_reasons.push(BlockingReason{
+                    code:"drive_fc_nexus_missing".into(),
+                    message:format!("FC 机械手换绑需要驱动器 {serial} 的 FC 注册归属证据，不支持混合传输"),
+                    device_serial:Some(serial.clone()),
+                });
+            }
             if conflicting_rtpi(copies.values().flat_map(|drive| &drive.paths)) {
                 blocking_reasons.push(BlockingReason {
                     code: "drive_rtpi_conflict".into(),

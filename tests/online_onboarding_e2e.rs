@@ -7145,3 +7145,71 @@ async fn drive_rtpi_cannot_alias_two_wwpns() {
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "隔离 FDB 与混合传输"]
+async fn mixed_changer_requires_provable_drive_registration() {
+    use tape_rs::error::Result;
+    use tape_rs::scsi::{
+        device::ScsiResult, onboarding_test_fixture::SimTransport, transport::ScsiTransport,
+    };
+    struct NonFc(SimTransport);
+    impl ScsiTransport for NonFc {
+        fn identity(&self) -> &str {
+            self.0.identity()
+        }
+        fn execute_read(&self, c: &[u8], b: &mut [u8], t: u32) -> Result<ScsiResult> {
+            self.0.execute_read(c, b, t)
+        }
+        fn execute_no_data(&self, c: &[u8], t: u32) -> Result<ScsiResult> {
+            self.0.execute_no_data(c, t)
+        }
+        fn execute_write(&self, c: &[u8], b: &[u8], t: u32) -> Result<ScsiResult> {
+            self.0.execute_write(c, b, t)
+        }
+    }
+    boot_fdb();
+    let catalog =
+        Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
+    let serial = format!("M-{}", Uuid::new_v4());
+    let drive = format!("D-{serial}");
+    let lib = SimLibrary::with_serials(&serial, vec![drive.clone()], 2, 1);
+    lib.enable_changer_pr();
+    let topology = SimTopology::new();
+    topology.attach_changer(1, "/dev/sg1", &lib, 1, Some("0x5000a00000000001"));
+    lib.set_changer_pr_nexus(2, 222, 2);
+    topology.attach_changer(2, "/dev/sg1", &lib, 2, Some("0x5000a00000000002"));
+    let data = lib.clone();
+    topology.attach_custom(2, "/dev/sg2", Some(drive), None, move || {
+        Ok(Box::new(NonFc(data.drive_as(0, 2))))
+    });
+    let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
+    let addr = cluster.follower_addr();
+    let (st, body) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/{serial}/onboarding"),
+        &[],
+        Some(&json!({"auto_resume":true})),
+    )
+    .await;
+    assert_eq!(st, 412, "{body}");
+    assert!(
+        body.to_string().contains("drive_fc_nexus_missing"),
+        "{body}"
+    );
+    assert!(
+        catalog
+            .get_managed_library(&serial)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        reservation::read_status(&lib.drive_as(0, 2))
+            .unwrap()
+            .generation,
+        0
+    );
+    cluster.shutdown();
+}

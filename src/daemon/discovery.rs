@@ -2815,11 +2815,11 @@ fn discover_with_scope(
             |error| (PrObservation::probe_error(error.clone()), false),
         );
         #[cfg(feature = "fdb")]
-        let fc_nexus = fc_port
-            .as_deref()
-            .and_then(|port| {
-                reservation::FcPrNexus::read(dev.as_ref())
-                    .filter(|n| port == format!("0x{:016x}", n.target))
+        let fc_nexus = reservation::FcPrNexus::read(dev.as_ref())
+            .filter(|n| {
+                fc_port
+                    .as_ref()
+                    .is_none_or(|port| *port == format!("0x{:016x}", n.target))
             })
             .map(|n| (n.initiator, n.relative_target));
         #[cfg(not(feature = "fdb"))]

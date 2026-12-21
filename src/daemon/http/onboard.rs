@@ -2962,6 +2962,7 @@ fn spawn_library_actors(
                 return Err(format!("actor_attach_failed: {e}"));
             }
         };
+        let requires_fc = authoritative.changer_target_port.is_some();
         let (runtime, handle, join_handle) = match drive::spawn_drive_actor_with_handle(
             owner.clone(),
             drive_serial.clone(),
@@ -2974,7 +2975,15 @@ fn spawn_library_actors(
             },
             move || {
                 let _device_locks = &actor_locks;
-                factory.open_scoped(&spec)
+                let device = factory.open_scoped(&spec)?;
+                if requires_fc
+                    && crate::scsi::reservation::FcPrNexus::read(device.as_ref()).is_none()
+                {
+                    return Err(TapeError::NotReady(
+                        "FC 机械手要求驱动器具有可核验的 FC 注册路径".into(),
+                    ));
+                }
+                Ok(device)
             },
         ) {
             Ok(spawned) => spawned,
