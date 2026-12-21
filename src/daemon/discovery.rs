@@ -2488,7 +2488,7 @@ fn remaining_discovery_timeout(deadline: Option<Instant>, timeout_ms: u32) -> Re
     if remaining == 0 {
         return Err(TapeError::NotReady("节点设备发现已到截止时间".into()));
     }
-    Ok(remaining.min(u128::from(timeout_ms)) as u32)
+    Ok(timeout_ms)
 }
 
 struct DiscoveryTransport {
@@ -2510,11 +2510,11 @@ impl ScsiTransport for DiscoveryTransport {
     }
 
     fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout_ms: u32) -> Result<ScsiResult> {
-        self.inner.execute_read(
-            cdb,
-            data,
-            remaining_discovery_timeout(self.deadline, timeout_ms)?,
-        )
+        // The request deadline gates dispatch, never the SG_IO device timeout.
+        let timeout=remaining_discovery_timeout(self.deadline, timeout_ms)?;
+        let result=self.inner.execute_read(cdb,data,timeout);
+        remaining_discovery_timeout(self.deadline,timeout_ms)?;
+        result
     }
 
     fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
@@ -3718,6 +3718,8 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn discovery_preserves_cdb_timeout(){assert_eq!(remaining_discovery_timeout(Some(Instant::now()+Duration::from_millis(120)),60000).unwrap(),60000);}
     #[test]
     fn discovery_deadline_stops_later_targets_after_current_probe_returns() {
         let (entered, started) = std::sync::mpsc::channel();

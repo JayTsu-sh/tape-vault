@@ -4652,10 +4652,7 @@ mod tests {
                 1,
                 "到期后首台驱动器仍接到后续 PR IN"
             );
-            assert!(
-                timeout <= 350,
-                "首条 PR IN 的超时未受剩余预算约束：{timeout}"
-            );
+            assert_eq!(timeout,30_000,"请求截止时间不能缩短 PR IN 硬件超时");
             return;
         }
         let probe_b = FcSwitchProbe {
