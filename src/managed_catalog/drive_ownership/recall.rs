@@ -221,6 +221,16 @@ pub(crate) struct RecallEviction {
     other_writer: Option<String>,
 }
 
+// An absent replacement writer is valid for a cold read only when the
+// physical map and the active library configuration agree on one drive.
+fn sole_drive(devices: &[String], serial: &str, drive: &str, drive_count: u16) -> bool {
+    drive_count == 1
+        && devices.len() == 2
+        && serial != drive
+        && devices.iter().any(|device| device == serial)
+        && devices.iter().any(|device| device == drive)
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WriteRecall {
@@ -521,8 +531,11 @@ pub(in crate::managed_catalog) async fn pending(
             if let Some(drive) = &eviction.other_writer {
                 control::validate_physical_serial(drive)?;
             }
-            if (!recall.rotates_for_write()
-                && eviction.writer_epoch.is_some() != eviction.other_writer.is_some())
+            if (eviction.other_writer.is_some() && eviction.writer_epoch.is_none())
+                || (!recall.rotates_for_write()
+                    && eviction.writer_epoch.is_some()
+                    && eviction.other_writer.is_none()
+                    && (recall.write.is_some() || plan.eviction_only || eviction.map.dt_count != 1))
                 || eviction.other_writer.as_ref() == Some(&plan.drive)
                 || eviction.media_identity.is_some_and(|id| id.is_nil())
                 || eviction.volume.is_nil()
@@ -981,6 +994,21 @@ async fn require_plan(
         {
             return Err(CatalogError::OwnerFenced);
         }
+        if matches!(expected, Phase::Reading { .. })
+            && recall.write.is_none()
+            && old.writer_epoch.is_some()
+            && old.other_writer.is_none()
+        {
+            let devices = control::management::handoff::drive::devices_at(tr, ns, serial).await?;
+            if plan.eviction_only || !sole_drive(&devices, serial, &plan.drive, old.map.dt_count) {
+                return Err(CatalogError::OwnerFenced);
+            }
+            if matches!(recall.phase, RecallPhase::Waiting) {
+                let (_, index) = active_volume::observed_at(tr, serial, old.volume).await?;
+                volume_write_binding::require_settled_eviction(tr, serial, old.volume, index)
+                    .await?;
+            }
+        }
         let placement = control::verified_placement(tr, old.volume)
             .await?
             .ok_or(CatalogError::Incomplete)?;
@@ -1334,7 +1362,12 @@ impl ManagedCatalog {
                             break;
                         }
                     }
-                    if other_writer.is_none() {
+                    if other_writer.is_none()
+                        && (recall.write.is_some()
+                            || candidate.kind != RecallCandidateKind::Load
+                            || candidate.map.dt_count != 1
+                            || candidate.other_drives != [candidate.drive])
+                    {
                         return Ok(None);
                     }
                 }
@@ -2166,6 +2199,91 @@ impl ManagedCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_writer_yield_requires_one_physical_and_registered_drive() {
+        let mut devices = vec!["D1".to_owned(), "LIB".to_owned()];
+        assert!(sole_drive(&devices, "LIB", "D1", 1));
+        assert!(!sole_drive(&devices, "LIB", "D1", 2));
+        assert!(!sole_drive(&devices, "LIB", "D2", 1));
+        devices.insert(1, "D2".into());
+        assert!(!sole_drive(&devices, "LIB", "D1", 1));
+    }
+
+    #[tokio::test]
+    #[ignore = "需要独立 FDB_TEST_CLUSTER"]
+    async fn single_writer_recall_checkpoint_keeps_original_eviction_identity() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        let ns = Uuid::new_v4();
+        let serial = "LIB";
+        let mut plan = RecallPlan {
+            drive: "D1".into(),
+            claim: DeviceClaim {
+                node: 1,
+                round: 100,
+            },
+            density: 1,
+            source: 12,
+            destination: 1,
+            eviction: Some(RecallEviction {
+                map: ElementAddressMap {
+                    transport_start: 0,
+                    transport_count: 1,
+                    storage_start: 11,
+                    storage_count: 2,
+                    ie_start: 20,
+                    ie_count: 0,
+                    dt_start: 1,
+                    dt_count: 1,
+                },
+                media_identity: None,
+                volume: Uuid::new_v4(),
+                pool: Uuid::new_v4(),
+                barcode: "TEST01L8".into(),
+                home: 11,
+                writer_epoch: Some((1 << 63) + 1),
+                other_writer: None,
+            }),
+            eviction_only: false,
+        };
+        let mut recall = DriveRecall {
+            id: Uuid::new_v4(),
+            volume: Uuid::new_v4(),
+            pool: Uuid::new_v4(),
+            barcode: "TEST02L8".into(),
+            expires_unix_ms: None,
+            phase: RecallPhase::Offered { plan: plan.clone() },
+            yield_after_unix_ms: None,
+            timing: Some(RecallTiming {
+                timeout_ms: 30_000,
+                yield_after_ms: Some(5_000),
+                writer_yield_ready: true,
+            }),
+            write: None,
+            admitted_step: Some(Uuid::new_v4()),
+            unload_rejection: None,
+        };
+        let key = recall_key(ns, serial);
+        write(&tr, &key, &recall).unwrap();
+        assert_eq!(
+            pending(&tr, ns, serial).await.unwrap(),
+            Some(recall.clone())
+        );
+
+        let old = plan.eviction.as_mut().unwrap();
+        old.map.dt_count = 2;
+        recall.phase = RecallPhase::Offered { plan: plan.clone() };
+        write(&tr, &key, &recall).unwrap();
+        assert!(pending(&tr, ns, serial).await.is_err());
+
+        plan.eviction.as_mut().unwrap().other_writer = Some("D2".into());
+        recall.phase = RecallPhase::Offered { plan };
+        write(&tr, &key, &recall).unwrap();
+        assert_eq!(pending(&tr, ns, serial).await.unwrap(), Some(recall));
+    }
 
     #[tokio::test]
     #[ignore = "需要独立 FDB_TEST_CLUSTER，模拟隔离、缺少占用记录和空驱"]
