@@ -43,7 +43,7 @@ pub(super) fn writer(
         .admin_requests
         .clone()
         .try_acquire_owned()
-        .map_err(|_| unavailable("http_busy"))?;
+        .map_err(|_| writer_unavailable("http_busy"))?;
     Ok(NodeWriter {
         request,
         round: route.initial_owner_epoch,
@@ -260,6 +260,13 @@ async fn read_status(
     }
 }
 
+fn writer_unavailable(detail: &str) -> Response {
+    reply(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"error":"writer_route_unavailable","dispatched":false,"detail":detail}),
+    )
+}
+
 pub(super) async fn local_writer_route(
     ctx: &Context,
     serial: &str,
@@ -268,10 +275,7 @@ pub(super) async fn local_writer_route(
         return Ok(route);
     }
     queries::file_route(ctx, serial, "带库未配置").await?;
-    Err(reply(
-        StatusCode::SERVICE_UNAVAILABLE,
-        json!({"error":"writer_route_unavailable","dispatched":false}),
-    ))
+    Err(writer_unavailable("带库未在本节点挂载"))
 }
 
 pub(super) async fn prepare(

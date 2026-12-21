@@ -476,7 +476,7 @@ impl FdbClient {
                     status = Some(request.verify(response.json())?)
                 }
                 Ok(response) => return Err(rejected(response)),
-                Err(_) => {}
+                Err(_) => status = self.node_mutation_status(request).map_err(uncertain)?,
             }
         }
         loop {
