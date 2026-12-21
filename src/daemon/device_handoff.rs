@@ -239,18 +239,9 @@ impl FenceTransport<'_> {
     }
 
     fn finish<T>(&self, result: Result<T>) -> Result<T> {
-        // The retry loop returned directly from REGISTER and every dispatched
-        // attempt was rejected with UNIT ATTENTION. A successful REGISTER or
-        // any other ambiguous dispatch already cleared this local flag.
-        if self.retrying_register.get()
-            && matches!(
-                &result,
-                Err(TapeError::ScsiCommand {
-                    sense_key: 0x06,
-                    ..
-                })
-            )
-        {
+        // Retry admission may fail before another CDB reaches the transport.
+        // The flag only survives while every dispatched REGISTER returned UA.
+        if self.retrying_register.get() {
             self.update(InitialRegistrationUpdate::Reject)?;
         }
         result
@@ -355,6 +346,9 @@ impl ScsiTransport for FenceTransport<'_> {
             );
             self.update(update)?;
         }
+        // From here each exit settles its own rejection or preserves an
+        // ambiguous dispatch. Never reject a new attempt based on an old UA.
+        self.retrying_register.set(false);
         if matches!(self.mode, FenceMode::Initial)
             && self
                 .initial_nexus
@@ -366,7 +360,6 @@ impl ScsiTransport for FenceTransport<'_> {
                 "首次 REGISTER 的 FC 发令路径已变化".into(),
             ));
         }
-        self.retrying_register.set(false);
         let result = match self.io.execute_write_with_dispatch(cdb, data, timeout) {
             ScsiWriteDispatch::NotDispatched(error) => {
                 self.update(InitialRegistrationUpdate::Reject)?;
@@ -2225,4 +2218,145 @@ async fn initial_preempt_preserves_a_registration_without_a_verified_initiator()
     let after = reservation::read_handoff_status(&foreign).unwrap();
     assert_eq!(after.holder, observed.holder);
     assert!(after.keys.contains(&previous.reservation().0));
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
+async fn initial_register_ua_then_retry_pause_only_rejects_known_dispatches() {
+    use crate::managed_catalog::{
+        CatalogError, LibraryOnboardInput, LibraryOnboardOutcome, ManagedCatalog,
+    };
+    use crate::scsi::{
+        cdb::opcode,
+        device::ScsiResult,
+        onboarding_test_fixture::{Fault, FaultAction, SimLibrary},
+    };
+    use std::sync::{Arc, atomic::Ordering};
+    struct RetryGate<'a, T> {
+        device: T,
+        pause: Option<&'a DeviceCatalog>,
+        writes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl<T: ScsiTransport> ScsiTransport for RetryGate<'_, T> {
+        fn pr_initiator_port(&self) -> Option<u64> {
+            self.device.pr_initiator_port()
+        }
+
+        fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
+            self.device.pr_target_port()
+        }
+        fn identity(&self) -> &str {
+            self.device.identity()
+        }
+        fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
+            self.device.execute_no_data(cdb, timeout)
+        }
+        fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+            self.device.execute_read(cdb, data, timeout)
+        }
+        fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
+            assert_eq!(cdb[0], opcode::PERSISTENT_RESERVE_OUT);
+            if self.writes.fetch_add(1, Ordering::Relaxed) > 0 {
+                return Err(TapeError::ScsiHost(3));
+            }
+            let result = self.device.execute_write(cdb, data, timeout);
+            assert!(matches!(
+                result,
+                Err(TapeError::ScsiCommand { sense_key: 6, .. })
+            ));
+            if let Some(control) = self.pause {
+                futures_executor::block_on(
+                    control.catalog.mark_library_onboard_blocked_by_serial(
+                        &control.serial,
+                        "drive_unavailable",
+                    ),
+                )
+                .unwrap()
+                .unwrap();
+            }
+            result
+        }
+    }
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+    for pause in [false, true] {
+        let namespace = uuid::Uuid::new_v4();
+        let serial = format!("UA-{namespace}");
+        let drive = format!("D-{namespace}");
+        let input = LibraryOnboardInput {
+            namespace,
+            changer_serial: serial.clone(),
+            drive_serials: vec![drive.clone()],
+            name: None,
+            changer_target_port: None,
+            requested_changer_target_port: None,
+            auto_resume: Some(false),
+        };
+        let LibraryOnboardOutcome::Admitted { route, .. } =
+            catalog.admit_library_onboard(input.clone()).await.unwrap()
+        else {
+            panic!()
+        };
+        let control = DeviceCatalog {
+            catalog: catalog.clone(),
+            serial: serial.clone(),
+            route,
+            storage: Default::default(),
+        };
+        let sim = SimLibrary::new(1, 1, 1);
+        let device = sim.drive_as(0, 1);
+        device.inject(Fault {
+            opcode: opcode::PERSISTENT_RESERVE_OUT,
+            action: FaultAction::CheckCondition {
+                sense_key: 6,
+                asc: 0x29,
+                ascq: 0,
+            },
+            after: 0,
+            remaining: 1,
+        });
+        let io = RetryGate {
+            device,
+            pause: pause.then_some(&control),
+            writes: Default::default(),
+        };
+        let a = DeviceClaim { node: 1, round: 10 };
+        let b = DeviceClaim { node: 2, round: 20 };
+        let empty = reservation::read_handoff_status(&io).unwrap();
+        let plan = catalog
+            .begin_drive_read_fence(&serial, route, &drive, a, &empty)
+            .await
+            .unwrap();
+        assert!(fence_after_intent(&control, &drive, &io, a, plan, &empty).is_err());
+        assert_eq!(io.writes.load(Ordering::Relaxed), if pause { 1 } else { 2 });
+        assert_eq!(
+            catalog
+                .initial_pr_journal_state(&serial, route, &drive)
+                .await
+                .unwrap(),
+            Some(!pause)
+        );
+        if pause {
+            assert!(matches!(
+                catalog.admit_library_onboard(input).await.unwrap(),
+                LibraryOnboardOutcome::Resumed { .. }
+            ));
+        }
+        let next = sim.drive_as(0, 2);
+        let observed = reservation::read_handoff_status(&next).unwrap();
+        assert!(observed.keys.is_empty());
+        let plan = catalog
+            .begin_drive_read_fence(&serial, route, &drive, b, &observed)
+            .await;
+        if !pause {
+            assert!(matches!(plan, Err(CatalogError::OnboardFenceUnconfirmed)));
+            continue;
+        }
+        assert!(matches!(
+            fence_after_intent(&control, &drive, &next, b, plan.unwrap(), &observed).unwrap(),
+            reservation::FenceOutcome::Fenced { .. }
+        ));
+    }
 }
