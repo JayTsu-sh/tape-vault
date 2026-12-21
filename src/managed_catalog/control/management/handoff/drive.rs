@@ -218,14 +218,9 @@ impl ManagedCatalog {
                             };
                         }
                         require_admitting(&tr, ns, serial).await?;
-                        let gate = if let Some(task) = shared_ie::shared_export_gate_at(&tr, ns, serial).await? {
-                            Some(task)
-                        } else if let Some(task) = shared_ie::door_gate_at(&tr, ns, serial).await? {
-                            Some(task)
-                        } else {
-                            shared_ie::intake_gate_at(&tr, ns, serial).await?
-                        };
-                        if let Some(task) = gate {
+                        if let Some(gate) = shared_ie::mechanical_gate_at(&tr, ns, serial).await?
+                            && let Some(task) = shared_ie::shared_gate_from(&tr, ns, serial, gate).await?
+                        {
                             let operation = task["operation"].as_str()
                                 .and_then(|id| Uuid::parse_str(id).ok())
                                 .ok_or(CatalogError::Corrupt("共享 I/E 原操作身份无效"))?;

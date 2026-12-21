@@ -196,21 +196,17 @@ pub(super) async fn pending_at(
     ns: Uuid,
     serial: &str,
 ) -> Result<Option<IntakeTask>> {
-    let key = native_device::library_gate(ns, serial);
-    let Some(raw) = tr.get(&key, false).await? else {
+    let Some(gate) = mechanical_gate_at(tr, ns, serial).await? else {
         return Ok(None);
     };
-    if raw.len() > MAX_RECORD_BYTES {
-        return Err(CatalogError::Corrupt("intake 机械 gate 过大"));
-    }
-    let raw: Value =
-        serde_json::from_slice(&raw).map_err(|_| CatalogError::Corrupt("机械 gate 编码无效"))?;
-    if raw["version"] != 4 {
+    if gate.version != 4 {
         return Ok(None);
     }
-    let task = read::<IntakeTask>(tr, &key)
-        .await?
-        .ok_or(CatalogError::Incomplete)?;
+    pending_from(tr, ns, serial, &gate.raw).await.map(Some)
+}
+
+async fn pending_from(tr: &Transaction, ns: Uuid, serial: &str, raw: &[u8]) -> Result<IntakeTask> {
+    let task: IntakeTask = decode_record(raw)?;
     if !matches!(
         task.phase,
         IntakePhase::Locking
@@ -225,18 +221,21 @@ pub(super) async fn pending_at(
     {
         return Err(CatalogError::Corrupt("intake 机械 gate 与原操作不符"));
     }
-    Ok(Some(task))
+    Ok(task)
 }
 
-pub(in crate::managed_catalog::control) async fn intake_gate_at(
+pub(super) async fn intake_gate_from(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
+    raw: &[u8],
 ) -> Result<Option<Value>> {
-    Ok(pending_at(tr, ns, serial).await?.map(|task|
+    let task = pending_from(tr, ns, serial, raw).await?;
+    Ok(Some(
         json!({"status":"running","operation":task.request.request_id,"request":{"change":{
             "kind":"shared-ie-intake","logical_library":task.request.logical_library,
-            "barcode":task.plan.barcode,"pool":task.assignment.map(|value| value["pool"].clone())}}})))
+            "barcode":task.plan.barcode,"pool":task.assignment.map(|value| value["pool"].clone())}}}),
+    ))
 }
 
 pub(super) mod waiting;

@@ -321,21 +321,17 @@ pub(in super::super) async fn dispatch_at(
     ns: Uuid,
     serial: &str,
 ) -> Result<Option<ExportDispatch>> {
-    let key = native_device::library_gate(ns, serial);
-    let Some(raw) = tr.get(&key, false).await? else {
+    let Some(gate) = mechanical_gate_at(tr, ns, serial).await? else {
         return Ok(None);
     };
-    if raw.len() > MAX_RECORD_BYTES {
-        return Err(CatalogError::Corrupt("机械任务 gate 过大"));
-    }
-    let value: Value =
-        serde_json::from_slice(&raw).map_err(|_| CatalogError::Corrupt("机械任务 gate 无效"))?;
-    if value["version"] != 2 {
+    if gate.version != 2 {
         return Ok(None);
     }
-    let gate = read::<ExportDispatch>(tr, &key)
-        .await?
-        .ok_or(CatalogError::Incomplete)?;
+    dispatch_from(ns, serial, &gate.raw).map(Some)
+}
+
+fn dispatch_from(ns: Uuid, serial: &str, raw: &[u8]) -> Result<ExportDispatch> {
+    let gate: ExportDispatch = decode_record(raw)?;
     if gate.binding.namespace != ns
         || gate.scope.library_serial != serial
         || gate.scope.logical_library != gate.binding.logical_library
@@ -346,7 +342,7 @@ pub(in super::super) async fn dispatch_at(
     }
     gate.claim.validate()?;
     gate.binding.validate()?;
-    Ok(Some(gate))
+    Ok(gate)
 }
 
 pub(in crate::managed_catalog::control) async fn shared_export_gate_at(
@@ -357,6 +353,19 @@ pub(in crate::managed_catalog::control) async fn shared_export_gate_at(
     let Some(gate) = dispatch_at(tr, ns, serial).await? else {
         return Ok(None);
     };
+    export_task(tr, gate).await
+}
+
+pub(in super::super) async fn shared_export_gate_from(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    raw: &[u8],
+) -> Result<Option<Value>> {
+    export_task(tr, dispatch_from(ns, serial, raw)?).await
+}
+
+async fn export_task(tr: &Transaction, gate: ExportDispatch) -> Result<Option<Value>> {
     let (_, saved, pos) = indexed(tr, &gate.index).await?;
     let expected = match gate.phase {
         DispatchPhase::Locking => BatchItemState::Dispatching,
