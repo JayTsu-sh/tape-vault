@@ -345,11 +345,13 @@ impl Coordinator {
             }
             ExecEvent::Capability { drives, eligible } => {
                 self.drives = drives;
-                self.up = if eligible {
-                    self.up.saturating_add(1)
+                if eligible {
+                    self.up = self.up.saturating_add(1);
                 } else {
-                    0
-                };
+                    // A local assignment can arrive before this negative
+                    // observation is committed, even without a prior round.
+                    self.invalidate_capability();
+                }
                 // 多库模式下单库通路丢失必须撤销该库资格，不能等待另一候选出现。
                 // 其他库的许可由各自 Coordinator 继续维护。
                 if !eligible
@@ -876,6 +878,35 @@ impl Coordinator {
 
 #[cfg(test)]
 mod placement_tests {
+    #[test]
+    fn path_loss_before_local_assignment_invalidates_old_eligibility() {
+        let mut case = Case::new();
+        case.coordinator.set_scope("@drive/ACQ/D".into());
+        case.coordinator.capability_sequence = 1;
+        case.coordinator.event(
+            ExecEvent::Capability {
+                drives: 0,
+                eligible: false,
+            },
+            &mut case.node,
+            &case.control,
+            &mut String::new(),
+        );
+        assert!(case.coordinator.round.is_none());
+        case.control
+            .apply(43, &Command::Takeover { node: 2, term: 1 });
+        case.control.executor_instance = 1;
+        assert!(case.coordinator.permission.renew(
+            43,
+            Phase::Fencing,
+            Instant::now() + Duration::from_secs(5)
+        ));
+        case.tick();
+        assert!(
+            !case.coordinator.started,
+            "local probe loss must fence a new assignment before the report commits"
+        );
+    }
     #[test]
     fn reassigned_before_capability_refresh_cannot_start_reload() {
         let mut case = Case::new();
