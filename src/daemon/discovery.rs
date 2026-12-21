@@ -40,6 +40,9 @@ static SG_SCOPE_REVISION: AtomicU64 = AtomicU64::new(1);
 /// 单个设备的只读持久预留（PR）检测摘要。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrObservation {
+    /// 路径在确认身份之前失败，未执行 PR IN。不能据此证明路径空闲。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub probe_skipped: bool,
     /// 是否存在任意 PR 注册键或预留持有者。
     pub pr_occupied: bool,
     /// 设备不支持 `PERSISTENT RESERVE IN`（`ILLEGAL REQUEST` 05/20 或 05/24）。
@@ -70,6 +73,7 @@ impl PrObservation {
         };
         let pr_occupied = !keys.is_empty() || holder_key.is_some();
         Self {
+            probe_skipped: false,
             pr_occupied,
             pr_unsupported: false,
             generation: Some(status.generation),
@@ -82,6 +86,7 @@ impl PrObservation {
 
     pub fn unsupported() -> Self {
         Self {
+            probe_skipped: false,
             pr_occupied: false,
             pr_unsupported: true,
             generation: None,
@@ -94,6 +99,7 @@ impl PrObservation {
 
     pub fn probe_error(err: impl Into<String>) -> Self {
         Self {
+            probe_skipped: false,
             pr_occupied: false,
             pr_unsupported: false,
             generation: None,
@@ -2340,6 +2346,7 @@ fn aggregate_pr_observations(paths: &[DiscoveredDevicePath]) -> PrObservation {
     }
 
     PrObservation {
+        probe_skipped: false,
         pr_occupied,
         pr_unsupported: any_unsupported && !pr_occupied && error.is_none(),
         generation,
@@ -2635,7 +2642,10 @@ fn discover_with_scope(
                                 .as_ref()
                                 .err()
                                 .map(ToString::to_string),
-                            pr: Some(PrObservation::probe_error(message.clone())),
+                            pr: Some(PrObservation {
+                                probe_skipped: true,
+                                ..PrObservation::probe_error(message.clone())
+                            }),
                             dvcid_drive_serials: None,
                             loaded_drive_serials: None,
                             dvcid_error: Some(message.clone()),

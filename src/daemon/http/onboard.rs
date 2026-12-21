@@ -827,7 +827,12 @@ fn validate_preflight_scope(
             .any(|path| {
                 path.pr.as_ref().is_some_and(|pr| {
                     pr.error.is_some()
-                        && (!path.pr_unavailable || pr.generation.is_some() || pr.pr_occupied)
+                        && ((!path.pr_unavailable && !pr.probe_skipped)
+                            || pr.generation.is_some()
+                            || pr.pr_occupied
+                            || !pr.keys.is_empty()
+                            || pr.holder_key.is_some()
+                            || pr.holder_type.is_some())
                 })
             })
     {
@@ -5210,6 +5215,7 @@ mod tests {
         use crate::daemon::http::discover::aggregate_cluster_discovery;
 
         let ok_pr = PrObservation {
+            probe_skipped: false,
             pr_occupied: false,
             pr_unsupported: false,
             generation: Some(1),
@@ -5366,6 +5372,7 @@ mod tests {
         use crate::daemon::http::discover::aggregate_cluster_discovery;
 
         let ok_pr = PrObservation {
+            probe_skipped: false,
             pr_occupied: false,
             pr_unsupported: false,
             generation: Some(1),

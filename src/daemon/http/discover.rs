@@ -1420,6 +1420,7 @@ mod tests {
 
     fn clear_pr() -> PrObservation {
         PrObservation {
+            probe_skipped: false,
             pr_occupied: false,
             pr_unsupported: false,
             generation: Some(1),
@@ -1432,6 +1433,7 @@ mod tests {
 
     fn occupied_pr(key: &str) -> PrObservation {
         PrObservation {
+            probe_skipped: false,
             pr_occupied: true,
             pr_unsupported: false,
             generation: Some(7),
