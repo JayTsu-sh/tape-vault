@@ -7,13 +7,87 @@ pub(crate) struct Library {
     pub owner: Option<u64>,
 }
 
-/// 同一 Raft 循环只保留最近一组放置输入。每轮仍重新核对候选资格，
-/// 计划只缓存节点编号，调用方按当前实例及原有协议核验执行权。
+/// Keep one computation in flight. Newer inputs replace the pending snapshot
+/// without queuing more work or waiting for the older result on the Raft loop.
 #[derive(Default)]
 pub(crate) struct Plan {
     libraries: BTreeMap<String, Library>,
     pairs: Vec<(String, String)>,
     targets: BTreeMap<String, u64>,
+    revision: u64,
+    pending: bool,
+    worker: Option<std::sync::mpsc::Receiver<(u64, BTreeMap<String, u64>)>>,
+}
+
+fn compute(
+    libraries: BTreeMap<String, Library>,
+    pairs: Vec<(String, String)>,
+) -> BTreeMap<String, u64> {
+    if pairs.is_empty() {
+        spread(&libraries)
+    } else {
+        with_reclaim_pairs(libraries, pairs)
+    }
+}
+
+// Preserve live executors while the optimal plan is being computed. A missing
+// owner gets a live candidate immediately, preferring a viable reclaim partner.
+fn provisional(
+    rows: &BTreeMap<String, Library>,
+    pairs: &[(String, String)],
+) -> BTreeMap<String, u64> {
+    let mut result = BTreeMap::new();
+    for (source, dest) in pairs {
+        let (Some(a), Some(b)) = (rows.get(source), rows.get(dest)) else {
+            continue;
+        };
+        if result.contains_key(source) || result.contains_key(dest) || source == dest {
+            continue;
+        }
+        let common = a
+            .candidates
+            .intersection(&b.candidates)
+            .copied()
+            .min_by_key(|id| (a.owner != Some(*id) && b.owner != Some(*id), *id));
+        if let Some(node) = common {
+            for (scope, row) in [(source, a), (dest, b)] {
+                result.insert(
+                    scope.clone(),
+                    row.owner
+                        .filter(|id| row.candidates.contains(id))
+                        .unwrap_or(node),
+                );
+            }
+        }
+    }
+    let mut counts = BTreeMap::<(&str, u64), usize>::new();
+    for (scope, row) in rows {
+        let library = drive_scope_parts(scope).map_or("", |v| v.0);
+        if let Some(node) = result
+            .get(scope)
+            .copied()
+            .or_else(|| row.owner.filter(|n| row.candidates.contains(n)))
+        {
+            *counts.entry((library, node)).or_default() += 1;
+            result.insert(scope.clone(), node);
+        }
+    }
+    for (scope, row) in rows {
+        if result.contains_key(scope) {
+            continue;
+        }
+        let library = drive_scope_parts(scope).map_or("", |v| v.0);
+        if let Some(node) = row
+            .candidates
+            .iter()
+            .copied()
+            .min_by_key(|n| counts.get(&(library, *n)).copied().unwrap_or_default())
+        {
+            result.insert(scope.clone(), node);
+            *counts.entry((library, node)).or_default() += 1;
+        }
+    }
+    result
 }
 
 impl Plan {
@@ -23,13 +97,49 @@ impl Plan {
         pairs: Vec<(String, String)>,
     ) -> &BTreeMap<String, u64> {
         if self.libraries != libraries || self.pairs != pairs {
-            self.targets = if pairs.is_empty() {
-                spread(&libraries)
+            self.revision += 1;
+            self.pending = libraries.len() > 32
+                || pairs.len() > 1
+                || libraries
+                    .values()
+                    .map(|row| row.candidates.len())
+                    .sum::<usize>()
+                    > 192;
+            self.targets = if self.pending {
+                provisional(&libraries, &pairs)
             } else {
-                with_reclaim_pairs(libraries.clone(), pairs.iter().cloned())
+                compute(libraries.clone(), pairs.clone())
             };
             self.libraries = libraries;
             self.pairs = pairs;
+        }
+        if let Some(worker) = &self.worker {
+            match worker.try_recv() {
+                Ok((version, targets)) => {
+                    self.worker = None;
+                    if version == self.revision {
+                        self.targets = targets;
+                        self.pending = false;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return &self.targets,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.worker = None,
+            }
+        }
+        if self.pending && self.worker.is_none() {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let revision = self.revision;
+            let inputs = self.libraries.clone();
+            let pairs = self.pairs.clone();
+            if std::thread::Builder::new()
+                .name("drive-placement".into())
+                .spawn(move || {
+                    let _ = tx.send((revision, compute(inputs, pairs)));
+                })
+                .is_ok()
+            {
+                self.worker = Some(rx);
+            }
         }
         &self.targets
     }
@@ -276,6 +386,78 @@ fn augment(graph: &mut [Vec<Edge>], sink: usize) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn large_plan_discards_stale_work_and_fences_failed_owner_without_waiting() {
+        let mut plan = Plan::default();
+        let mut input: BTreeMap<_, _> = (0..40)
+            .map(|i| {
+                (
+                    format!("@drive/A/{i}"),
+                    Library {
+                        candidates: [1, 2].into(),
+                        owner: Some(1),
+                    },
+                )
+            })
+            .collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        plan.worker = Some(rx);
+        let source = "@drive/A/0";
+        let dest = "@drive/A/1";
+        let pairs = vec![(source.into(), dest.into())];
+        plan.resolve(input.clone(), pairs.clone());
+        let old = plan.revision;
+        input.get_mut(source).unwrap().candidates.remove(&1);
+        input.get_mut(dest).unwrap().owner = Some(2);
+        let temporary = plan.resolve(input.clone(), pairs.clone());
+        assert_eq!(temporary[source], 2);
+        assert_eq!(temporary[dest], 2);
+        tx.send((old, BTreeMap::from([(source.into(), 1)])))
+            .unwrap();
+        assert_eq!(plan.resolve(input.clone(), pairs.clone())[source], 2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while plan.pending {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            plan.resolve(input.clone(), pairs.clone());
+        }
+        assert_eq!(plan.targets, compute(input, pairs));
+    }
+
+    #[test]
+    fn placement_64_libraries_single_change_raft_latency() {
+        let mut plan = Plan::default();
+        let mut rows = BTreeMap::new();
+        for l in 0..64 {
+            for d in 0..64 {
+                rows.insert(
+                    format!("@drive/{l}/{d}"),
+                    Library {
+                        owner: Some((l * 64 + d) % 6 + 1),
+                        candidates: (1..=6).collect(),
+                    },
+                );
+            }
+        }
+        for change in 0..3 {
+            if change == 1 {
+                rows.get_mut("@drive/0/0").unwrap().owner = Some(2);
+            }
+            if change == 2 {
+                rows.get_mut("@drive/0/0").unwrap().candidates.remove(&2);
+            }
+            let input = rows.clone();
+            let start = std::time::Instant::now();
+            let targets = plan.resolve(input, vec![]);
+            let elapsed = start.elapsed();
+            eprintln!("placement change {change} took {elapsed:?}");
+            assert_eq!(targets.len(), 4096);
+            assert!(elapsed < std::time::Duration::from_secs(1));
+            if change == 2 {
+                assert_ne!(targets["@drive/0/0"], 2);
+            }
+        }
+    }
     fn libraries(rows: &[(&str, &[u64], Option<u64>)]) -> BTreeMap<String, Library> {
         rows.iter()
             .map(|(id, nodes, owner)| {
