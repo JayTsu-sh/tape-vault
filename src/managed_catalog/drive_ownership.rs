@@ -295,6 +295,7 @@ fn retire_preempted_registration(
 
 pub(crate) enum DeviceFencePlan {
     Initial {
+        registrations:Vec<(u64,Option<FcPrNexus>,bool)>,
         local: Option<(ReservationKey, FcPrNexus)>,
         prior: Option<DeviceClaim>,
         required_scope: Option<FcPrNexus>,
@@ -771,6 +772,7 @@ async fn admit_initial_fence(
         &encode_initial_attempts(vec![InitialFenceAttempt::new(claim)]),
     );
     Ok(DeviceFencePlan::Initial {
+        registrations:Vec::new(),
         local: None,
         prior: None,
         required_scope: None,
@@ -851,6 +853,7 @@ fn initial_fence_plan(
         return Err(CatalogError::OwnerFenced);
     }
     Ok(DeviceFencePlan::Initial {
+        registrations:attempts.iter().filter(|a| a.registered && observed.keys.contains(&a.claim.reservation().0)).map(|a|(a.claim.reservation().0,a.nexus,a.previous_target)).collect(),
         local: local_key,
         prior,
         required_scope: scope,
