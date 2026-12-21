@@ -1117,6 +1117,14 @@ impl FdbClient {
                 {
                     return Err(rejected(response));
                 }
+                Ok(response)
+                    if response.status == 503 && {
+                        let body = response.json();
+                        body["error"] == "upload_route_unavailable" && body["dispatched"] == false
+                    } =>
+                {
+                    continue;
+                }
                 Ok(response) => {
                     problem = format!(
                         "上传 HTTP {}：{}",

@@ -11,8 +11,9 @@ pub(super) async fn prepare(
     if ctx.upload_budget.is_none() {
         return unavailable("未启用 FDB writer");
     }
-    let Some(route) = ctx.route(&serial) else {
-        return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
+    let route = match super::upload::local_upload_route(&ctx, &serial).await {
+        Ok(route) => route,
+        Err(response) => return response,
     };
     if request.uri().query().unwrap_or("").split('&').any(|item| {
         !matches!(
@@ -30,7 +31,7 @@ pub(super) async fn prepare(
         return unavailable("未启用 owner");
     };
     if ctx.drives_for_library(&serial).is_empty() {
-        return unavailable("带库驱动器当前不可达");
+        return super::upload::not_dispatched();
     }
     let Ok(_permit) = owner.requests.clone().try_acquire_owned() else {
         return unavailable("http_busy");

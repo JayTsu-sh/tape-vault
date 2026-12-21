@@ -3552,7 +3552,7 @@ async fn partial_owner_scenario(committed: bool) {
             let body = root.join("body");
             std::fs::write(&body, b"original upload").unwrap();
             let journal = root.join("upload");
-            let upload = mounted
+            let upload = reader
                 .prepare_file(
                     &serial,
                     pool,
@@ -3563,7 +3563,7 @@ async fn partial_owner_scenario(committed: bool) {
                     &journal,
                 )
                 .unwrap();
-            let committed = mounted.upload_saved(&journal).unwrap();
+            let committed = reader.upload_saved(&journal).unwrap();
             // Lose only the local acknowledgement. The query must use the original FDB receipt.
             std::fs::remove_file(journal.join("receipt.json")).unwrap();
             let receipt = reader.saved_receipt(&journal);

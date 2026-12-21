@@ -248,12 +248,33 @@ pub(super) async fn receipt(
         .into_response()
 }
 
+// This response is reserved for local rejection before handing the
+// original request to any writer. Other 503s can follow a dispatched write.
+pub(super) fn not_dispatched() -> Response {
+    reply(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"error":"upload_route_unavailable","dispatched":false}),
+    )
+}
+
+pub(super) async fn local_upload_route(
+    ctx: &Context,
+    serial: &str,
+) -> Result<ActiveLibraryRoute, Response> {
+    if let Some(route) = ctx.route(serial) {
+        return Ok(route);
+    }
+    queries::file_route(ctx, serial, "library_not_found").await?;
+    Err(not_dispatched())
+}
+
 async fn dispatch(ctx: Arc<Context>, serial: String, request: Request) -> Response {
     let Some(budget) = ctx.upload_budget else {
         return unavailable("未启用 FDB writer");
     };
-    let Some(route) = ctx.route(&serial) else {
-        return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
+    let route = match local_upload_route(&ctx, &serial).await {
+        Ok(route) => route,
+        Err(response) => return response,
     };
     let intent = match parse(&request, &serial, route) {
         Ok(intent) => intent,
@@ -301,7 +322,7 @@ async fn dispatch(ctx: Arc<Context>, serial: String, request: Request) -> Respon
     }
     let drives = ctx.drives_for_library(&serial);
     if drives.is_empty() {
-        return unavailable("带库驱动器当前不可达");
+        return not_dispatched();
     }
     super::drive_upload::write(&ctx, route, intent, request, &drives, budget).await
 }
