@@ -212,6 +212,28 @@ fn library_key(serial: &str, logical: Uuid) -> Vec<u8> {
     physical_key(serial, b'G', logical.as_bytes())
 }
 
+// Before queueing, reject a contradictory recorded home. Dispatch still
+// validates the complete bound MOVE plan and its reverse reservation.
+pub(super) async fn export_source_matches(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    barcode: &str,
+    logical: Option<Uuid>,
+    address: u16,
+) -> Result<bool> {
+    Ok(read::<MediaHistory>(tr, &barcode_key(serial, barcode))
+        .await?
+        .is_none_or(|saved| {
+            !saved.outside
+                && saved.namespace == ns
+                && saved.logical_library == logical
+                && saved.barcode == barcode
+                && saved.home == address
+                && !saved.first_export.is_nil()
+        }))
+}
+
 async fn existing(
     tr: &Transaction,
     serial: &str,
