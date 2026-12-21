@@ -499,6 +499,17 @@ pub(super) async fn settle_onboard_fc_switch_at(
     original_pr: Option<&PrRegistrationEvidence>,
     alternate_target: u64,
 ) -> Result<()> {
+    // Even before the first intent, a positive original read rules out
+    // switching to a different PR domain. The per-device checks below
+    // still require every registration to belong to a recorded attempt.
+    if let Some(original) = original_pr
+        && (!original.status.keys.is_empty() || original.status.holder.is_some())
+        && !observations
+            .get(serial)
+            .is_some_and(|alternate| original.same_registrations(alternate))
+    {
+        return Err(CatalogError::OnboardFenceUnconfirmed);
+    }
     // Construct every device future before waiting on any result. Transaction
     // get() starts the non-snapshot reads immediately, on this transaction.
     let checks: Vec<_> = observations

@@ -3580,6 +3580,42 @@ mod tests {
                 .unwrap()
         );
         let proof = BTreeMap::from([(serial.clone(), empty()), (drive, empty())]);
+        use crate::scsi::{onboarding_test_fixture::SimLibrary, reservation};
+        let foreign = SimLibrary::with_serials(serial.clone(), record.drive_serials.clone(), 2, 1);
+        foreign.enable_changer_pr();
+        let path = foreign.changer_as(1);
+        reservation::fence(&path, DeviceClaim { node: 9, round: 77 }.reservation()).unwrap();
+        let registered = reservation::read_fc_registration_evidence(&path).unwrap();
+        let raft = async || {
+            catalog
+                .db
+                .create_trx()
+                .unwrap()
+                .get(&onboard_raft_registration_key(namespace), false)
+                .await
+                .unwrap()
+                .map(|v| v.to_vec())
+        };
+        let before = raft().await.unwrap();
+        assert!(matches!(
+            catalog
+                .commit_onboard_fc_switch(&record, token, alternate, &proof, Some(&registered))
+                .await
+                .unwrap_err()
+                .domain(),
+            CatalogError::OnboardFenceUnconfirmed
+        ));
+        assert_eq!(raft().await, Some(before));
+        assert_eq!(
+            catalog
+                .onboard_fc_switch_record(&serial, token)
+                .await
+                .unwrap()
+                .unwrap()
+                .changer_target_port
+                .as_deref(),
+            Some(original)
+        );
         let updated = catalog
             .commit_onboard_fc_switch(&record, token, alternate, &proof, None)
             .await
