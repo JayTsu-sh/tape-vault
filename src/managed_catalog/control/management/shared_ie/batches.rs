@@ -2566,7 +2566,8 @@ async fn unknown_inventory_is_authorized_before_reporting_rejection() {
     let _network = unsafe { foundationdb::boot() };
     let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
     let (serial, domain, _, route, claim) = new_physical_library(&catalog).await;
-    let (other, _, _, other_route, other_claim) = physical_library_in(&catalog, domain).await;
+    let (other, _, other_ns, other_route, other_claim) =
+        physical_library_in(&catalog, domain).await;
     let barcode = "T001L8";
     let mut inventory = json!({
         "library_serial":serial,"owner":claim.node,"round":claim.round,
@@ -2700,34 +2701,7 @@ async fn unknown_inventory_is_authorized_before_reporting_rejection() {
         .unwrap_err();
     assert!(matches!(error.domain(), CatalogError::OwnerFenced));
 
-    // Create a logical child while the other library has a current empty
-    // observation, then simulate loss of inventory on a new changer round.
-    catalog
-        .enable_logical_business_fixture(&other)
-        .await
-        .unwrap();
-    let logical = Uuid::new_v4();
-    let created = catalog
-        .create_logical_library(
-            &other,
-            other_route,
-            None,
-            crate::logical_library::CreateLogicalLibrary {
-                version: 1,
-                id: logical,
-                name: "unknown-child".into(),
-                resources: crate::logical_library::LogicalLibraryResources {
-                    storage_slots: vec![1001],
-                    ..Default::default()
-                },
-            },
-        )
-        .await
-        .unwrap();
-    assert!(
-        matches!(created, logical_libraries::Creation::Created(_)),
-        "{created:?}"
-    );
+    // Simulate a new changer round without a current inventory sample.
     let new_claim = DeviceClaim {
         node: 2,
         round: other_claim.round + 1,
@@ -2749,13 +2723,47 @@ async fn unknown_inventory_is_authorized_before_reporting_rejection() {
         .confirm_recall_changer(&other, other_route, new_claim)
         .await
         .unwrap();
-    let child = MoveBatchScope {
-        library_serial: other,
-        logical_library: Some(logical),
-    };
+    // A stored child definition appears after preview. Scope discovery must
+    // read the definition in the same transaction as the fresh resolution.
     let request = PrepareMoveBatch {
         request_id: Uuid::new_v4(),
         ..request
+    };
+    let before_child = catalog
+        .preview_move_batch(&routes, principal, &request)
+        .await
+        .unwrap();
+    let logical = Uuid::new_v4();
+    let tr = catalog.db.create_trx().unwrap();
+    logical_libraries::seed_logical_definition_fixture(
+        &tr,
+        other_ns,
+        &other,
+        crate::logical_library::CreateLogicalLibrary {
+            version: 1,
+            id: logical,
+            name: "unknown-child".into(),
+            resources: crate::logical_library::LogicalLibraryResources {
+                storage_slots: vec![1001],
+                ..Default::default()
+            },
+        },
+    );
+    tr.commit().await.unwrap();
+    let error = catalog
+        .prepare_move_batch(
+            &routes,
+            principal,
+            &request,
+            &before_child,
+            &BTreeSet::from([known.clone(), unknown.clone()]),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error.domain(), CatalogError::OwnerFenced));
+    let child = MoveBatchScope {
+        library_serial: other,
+        logical_library: Some(logical),
     };
     let preview = catalog
         .preview_move_batch(&routes, principal, &request)

@@ -160,6 +160,30 @@ fn decode(id: Uuid, raw: &[u8]) -> Result<CreateLogicalLibrary> {
     Ok(record)
 }
 
+#[cfg(test)]
+pub(super) fn seed_logical_definition_fixture(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    mut request: CreateLogicalLibrary,
+) {
+    request.normalize().unwrap();
+    let encoded = serde_json::to_vec(&request).unwrap();
+    tr.set(&by_id(at(ns, serial, b'l'), request.id), &encoded);
+    tr.set(&by_id(at(ns, serial, b'c'), request.id), &encoded);
+    tr.set(
+        &by_id(at(ns, serial, b'v'), request.id),
+        &1u64.to_be_bytes(),
+    );
+    tr.set(
+        &by_name(at(ns, serial, b'n'), &request.name),
+        request.id.as_bytes(),
+    );
+    for key in resource_keys(&at(ns, serial, b'r'), &request.resources) {
+        tr.set(&key, request.id.as_bytes());
+    }
+}
+
 pub(super) async fn definitions_at(
     tr: &Transaction,
     ns: Uuid,
