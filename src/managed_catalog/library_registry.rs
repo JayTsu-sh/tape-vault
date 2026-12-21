@@ -3264,10 +3264,14 @@ mod tests {
         let _net = unsafe { foundationdb::boot() };
         let catalog =
             ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap();
+        let prefix = Uuid::new_v4().simple().to_string();
+        let serial = format!("{prefix}-CH");
+        let bad = format!("{prefix}-OLD");
+        let good = format!("{prefix}-GOOD");
         let input = LibraryOnboardInput {
             namespace: Uuid::new_v4(),
-            changer_serial: "CH".into(),
-            drive_serials: vec!["D".into()],
+            changer_serial: serial.clone(),
+            drive_serials: vec![format!("D-{serial}")],
             name: None,
             changer_target_port: None,
             requested_changer_target_port: None,
@@ -3279,12 +3283,18 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(catalog.get_managed_library("CH").await.unwrap().is_none());
-        for serial in ["OLD", "GOOD"] {
+        assert!(
+            catalog
+                .get_managed_library(&serial)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        for serial in [&bad, &good] {
             catalog
                 .admit_library_onboard(LibraryOnboardInput {
                     namespace: Uuid::new_v4(),
-                    changer_serial: serial.into(),
+                    changer_serial: serial.clone(),
                     drive_serials: vec![format!("D-{serial}")],
                     name: None,
                     changer_target_port: None,
@@ -3294,21 +3304,25 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let mut old = catalog.get_managed_library("OLD").await.unwrap().unwrap();
+        let mut old = catalog.get_managed_library(&bad).await.unwrap().unwrap();
         old.device_models.clear();
         let tr = catalog.db.create_trx().unwrap();
-        tr.set(&library_key("OLD"), &encode_library(&old));
+        tr.set(&library_key(&bad), &encode_library(&old));
         tr.commit().await.unwrap();
-        assert!(catalog.get_managed_library("OLD").await.is_err());
-        assert_eq!(catalog.list_managed_libraries().await.unwrap().len(), 2);
+        assert!(catalog.get_managed_library(&bad).await.is_err());
+        let managed = catalog.list_managed_libraries().await.unwrap();
+        for s in [&bad, &good] {
+            assert!(managed.iter().any(|l| l.changer_serial == *s));
+        }
         let active = catalog.list_active_managed_libraries().await.unwrap();
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].0.changer_serial, "GOOD");
+        assert!(!active.iter().any(|(l, _)| l.changer_serial == bad));
+        assert!(active.iter().any(|(l, _)| l.changer_serial == good));
         let (_, pending) = catalog
-            .pending_raft_registrations_page(None, 64)
+            .pending_raft_registrations_page(Some(&prefix), 64)
             .await
             .unwrap();
-        assert_eq!(pending.len(), 1);
+        assert!(!pending.iter().any(|(l, _)| l.changer_serial == bad));
+        assert!(pending.iter().any(|(l, _)| l.changer_serial == good));
     }
 
     async fn pending_non_fc(attachment: bool) {

@@ -258,9 +258,16 @@ mod tests {
                         .map(Some)
                 };
                 assert!(result.is_err(), "{mode} {result:?}");
-                task.join().unwrap();
+                let method = if mode == 1 { "PUT" } else { "GET" };
+                assert!(task.join().unwrap().starts_with(
+                    format!("{method} /admin/libraries/IBM-01/onboarding ").as_bytes()
+                ));
                 if let Some(t) = first {
-                    t.join().unwrap();
+                    assert!(
+                        t.join()
+                            .unwrap()
+                            .starts_with(b"PUT /admin/libraries/IBM-01/onboarding ")
+                    );
                 }
             }
         }
