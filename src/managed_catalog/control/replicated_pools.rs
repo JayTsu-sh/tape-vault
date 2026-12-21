@@ -936,6 +936,24 @@ mod query_tests {
                 1
             );
             assert_eq!(std::fs::read(&output).unwrap(), b"x");
+            // The successful response was lost. A single partial endpoint
+            // must return the original receipt without preparing a new upload.
+            let replay = FdbClient::new([first])
+                .unwrap()
+                .with_timeouts(std::time::Duration::ZERO, std::time::Duration::from_secs(3));
+            assert_eq!(
+                replay
+                    .archive_replicated(id, &input, Some(&output))
+                    .unwrap(),
+                receipt
+            );
+            let mut changed = input.clone();
+            changed.sha256[0] ^= 1;
+            assert!(matches!(
+                replay.admit_replicated_archive(id, &changed),
+                Err(crate::client::ClientError::Rejected { status: 409, .. })
+            ));
+            assert_eq!(replay.replicated_archive_status(id, op).unwrap(), receipt);
             std::fs::remove_file(output).unwrap();
         })
         .await

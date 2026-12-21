@@ -417,16 +417,33 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let creation = require_published(&tr, parent, routes).await?;
-                        if let Some(old) = job_at(&tr, parent, input.operation).await? {
-                            return if old.input == *input
-                                && object.is_none_or(|object| old.object.as_ref() == Some(object))
-                            {
-                                Ok(view(parent, &creation, &old))
-                            } else {
-                                Err(CatalogError::IdempotencyMismatch)
-                            };
+                        // Recover a lost response from the durable original operation
+                        // before requiring local executors. No child is admitted on replay.
+                        let creation = read_at(&tr, parent)
+                            .await?
+                            .ok_or(CatalogError::Invalid("多副本池或成员不存在"))?;
+                        if !creation.published {
+                            return Err(CatalogError::PoolImporting);
                         }
+                        for member in &creation.input.members {
+                            require_catalog_member(&tr, member, Some(routes)).await?;
+                        }
+                        let local = require_replica_routes(&creation.input, routes);
+                        if let Some(old) = job_at(&tr, parent, input.operation).await? {
+                            old.require_original_members(&creation.input.members)?;
+                            if old.input != *input || old.object.as_ref() != object {
+                                return Err(CatalogError::IdempotencyMismatch);
+                            }
+                            if !matches!(
+                                old.state,
+                                ArchivePhase::Cancelled | ArchivePhase::Committed
+                            ) || !matches!(local, Err(CatalogError::ReplicaRouteUnavailable))
+                            {
+                                local?;
+                            }
+                            return Ok(view(parent, &creation, &old));
+                        }
+                        local?;
                         files::require_write_path(&tr, parent, &input.path, input.previous).await?;
                         let claim = pending_key(parent, &input.path);
                         if tr.get(&claim, false).await?.is_some() {
@@ -685,6 +702,7 @@ impl ManagedCatalog {
                         let Some(mut job) = job_at(&tr, parent, operation).await? else {
                             return Ok(None);
                         };
+                        job.require_original_members(&creation.input.members)?;
                         if matches!(job.state, ArchivePhase::Cancelled | ArchivePhase::Committed) {
                             return Ok(Some(view(parent, &creation, &job)));
                         }
@@ -693,7 +711,6 @@ impl ManagedCatalog {
                         if owner_query {
                             require_replica_routes(&creation.input, routes)?;
                         }
-                        job.require_original_members(&creation.input.members)?;
                         let mut progressed = cancel && job.state.request_cancellation();
                         let mut active = false;
                         for child in &mut job.children {
