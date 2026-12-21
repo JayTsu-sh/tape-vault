@@ -459,6 +459,28 @@ fn validate_preflight_scope(
     let has_multipath = candidate.changer_target_ports.len() > 1
         || candidate.nodes.iter().any(|n| n.multipath_ambiguous);
 
+    let explicit_evidence = requested_port.and_then(|requested| {
+        let port = candidate
+            .changer_target_ports
+            .iter()
+            .find(|port| port.as_str() == requested)?;
+        let drives = candidate
+            .nodes
+            .iter()
+            .flat_map(|node| &node.changer_path_details)
+            .filter(|path| {
+                path.fc_target_port.as_deref() == Some(requested) && path.dvcid_error.is_none()
+            })
+            .find_map(|path| path.dvcid_drive_serials.as_deref())?;
+        Some(discover::ChangerFcEvidence::collect(
+            changer_serial,
+            drives,
+            std::slice::from_ref(port),
+            &candidate.nodes,
+            &discovery.unresolved_devices,
+        ))
+    });
+
     let (effective_port, effective_drive_serials) = match requested_port {
         Some(port) => {
             if !candidate.changer_target_ports.iter().any(|p| p == port) {
@@ -567,6 +589,11 @@ fn validate_preflight_scope(
                             .iter()
                             .filter(|p| p.fc_target_port.as_deref() == Some(port))
                             .map(move |p| (n.node_id, p))
+                    })
+                    .filter(|(node, path)| {
+                        !explicit_evidence
+                            .as_ref()
+                            .is_some_and(|evidence| evidence.covers_dvcid_error(*node, path))
                     })
                     .collect();
                 derive_dvcid_for_paths(changer_serial, &selected_paths)?
@@ -765,11 +792,20 @@ fn validate_preflight_scope(
         let evidence: Vec<_> = candidate
             .nodes
             .iter()
-            .flat_map(|node| &node.changer_path_details)
-            .filter(|path| {
+            .flat_map(|node| {
+                node.changer_path_details
+                    .iter()
+                    .map(move |path| (node.node_id, path))
+            })
+            .filter(|(_, path)| {
                 path.fc_target_port.as_deref() == Some(port) || path.fc_target_port_error.is_some()
             })
-            .map(|path| {
+            .filter(|(node, path)| {
+                !explicit_evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.covers_pr_error(*node, path))
+            })
+            .map(|(_, path)| {
                 if path.fc_target_port_error.is_some() {
                     &missing
                 } else {
@@ -4019,6 +4055,77 @@ mod tests {
             validate_preflight(&wrap(cand), "CH-01", Some("0x500507630f001111")).unwrap_err();
         assert_eq!(failure.status, StatusCode::CONFLICT);
         assert_eq!(failure.error, "drive_already_managed");
+    }
+
+    #[test]
+    fn explicit_wwpn_uses_complete_peer_readback_on_the_same_port() {
+        use crate::daemon::discovery::{DiscoveryFilter, NodeDeviceDiscovery, SimTopology};
+        use crate::scsi::cdb::opcode;
+        use crate::scsi::onboarding_test_fixture::{Fault, FaultAction, SimLibrary};
+
+        let serial = "CH-SAME-PORT";
+        let port = "0x5000a00000000001";
+        let drives = vec!["DR-SAME-PORT".into()];
+        for (opcode, action) in [
+            (opcode::READ_ELEMENT_STATUS, FaultAction::Busy),
+            (opcode::PERSISTENT_RESERVE_IN, FaultAction::HostError(3)),
+        ] {
+            let good = SimLibrary::with_serials(serial, drives.clone(), 2, 1);
+            let unavailable = SimLibrary::with_serials(serial, drives.clone(), 2, 1);
+            good.enable_changer_pr();
+            unavailable.enable_changer_pr();
+            let topology = SimTopology::new();
+            topology.attach_changer(1, "/dev/sg10", &good, 1, Some(port));
+            topology.attach_drive(1, "/dev/sg11", &good, 0, 1, None);
+            topology.attach_custom(2, "/dev/sg20", Some(serial.into()), Some(port), move || {
+                let changer = unavailable.changer_as(2);
+                changer.inject(Fault {
+                    opcode,
+                    action: action.clone(),
+                    after: 0,
+                    remaining: 1,
+                });
+                Ok(Box::new(changer))
+            });
+            let scan = discover::aggregate_cluster_discovery(
+                (1..=2)
+                    .map(|node| {
+                        (
+                            node,
+                            None,
+                            topology
+                                .discovery_for(node)
+                                .discover(&DiscoveryFilter::default())
+                                .unwrap(),
+                        )
+                    })
+                    .collect(),
+                Vec::new(),
+                &BTreeSet::new(),
+            );
+            let path = &scan.candidates[0].nodes[1].changer_path_details[0];
+            if opcode == opcode::READ_ELEMENT_STATUS {
+                assert!(path.dvcid_unavailable, "{path:?}");
+            } else {
+                assert!(path.pr_unavailable, "{path:?}");
+            }
+            let automatic = validate_preflight(&scan, serial, None)
+                .unwrap_or_else(|failure| panic!("自动选择: {}", failure.detail));
+            let explicit = validate_preflight(&scan, serial, Some(port))
+                .unwrap_or_else(|failure| panic!("显式选择 {opcode:#x}: {}", failure.detail));
+            assert_eq!(explicit.changer_target_port, automatic.changer_target_port);
+            assert_eq!(explicit.drive_serials, automatic.drive_serials);
+
+            let mut scan = scan;
+            let path = &mut scan.candidates[0].nodes[1].changer_path_details[0];
+            if opcode == opcode::READ_ELEMENT_STATUS {
+                path.observed_drive_count = Some(2);
+            } else {
+                // A partially read PR table cannot be discarded as a transport outage.
+                path.pr.as_mut().unwrap().generation = Some(1);
+            }
+            assert!(validate_preflight(&scan, serial, Some(port)).is_err());
+        }
     }
 
     #[test]

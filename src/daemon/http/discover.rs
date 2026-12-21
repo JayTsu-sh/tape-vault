@@ -242,7 +242,7 @@ impl<'a> ChangerFcEvidence<'a> {
             && self.has_other_node(node, path)
     }
 
-    fn covers_pr_error(&self, node: u64, path: &CandidateChangerPath) -> bool {
+    pub(super) fn covers_pr_error(&self, node: u64, path: &CandidateChangerPath) -> bool {
         path.pr_unavailable
             && path.pr.as_ref().is_some_and(|pr| {
                 pr.error.is_some()
