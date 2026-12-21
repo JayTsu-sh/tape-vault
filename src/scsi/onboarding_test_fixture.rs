@@ -171,6 +171,7 @@ pub struct SimQuirks {
     pub sim_drive_identity: bool,
     pub wrong_drive_model: bool,
     pub dte_extra_flags:u8,
+    pub wrong_changer_model:bool,
     pub drive_vpd_type: Option<u8>,
 }
 
@@ -987,7 +988,7 @@ fn changer_command(st: &mut LibState, cdb: &[u8], out: Option<&mut [u8]>) -> Res
         }
         opcode::INQUIRY => {
             let serial = st.serial.clone();
-            inquiry_response(0x08, "TAPE-RS CHANGER", &serial, cdb, out)
+            inquiry_response(0x08, if st.quirks.wrong_changer_model {"WRONG-MODEL"}else{"TAPE-RS CHANGER"}, &serial, cdb, out)
         }
         opcode::MODE_SENSE_10 => {
             if cdb[2] & 0x3F != 0x1D {

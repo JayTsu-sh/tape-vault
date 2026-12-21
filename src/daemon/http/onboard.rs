@@ -2372,7 +2372,8 @@ impl FcNodeEvidence {
             return Ok(());
         };
         for port in &changer.fc_target_ports {
-            let spec = DynamicDeviceSpec::changer(serial, Some(port.clone()));
+            let mut spec = DynamicDeviceSpec::changer(serial, Some(port.clone()));
+            spec.expected_model=Some((changer.vendor.clone(),changer.product.clone()));
             let mut paths = changer
                 .paths
                 .iter()
@@ -2778,11 +2779,13 @@ fn read_fc_changer_proof(
     }
     let mut count = None;
     let mut models = BTreeMap::new();
+    let descriptor=inquiry::standard_inquiry(device.as_ref()).map_err(FcSwitchProofError::Path)?;
+    if descriptor.peripheral_type!=8 || changer.expected_model.as_ref().is_some_and(|(vendor,product)| vendor!=&descriptor.vendor || product!=&descriptor.product) {return Err(FcSwitchProofError::Scope("机械手厂商或型号已变化".into()));}
     let mut unconfirmed=false;
     let (observed, loaded) = crate::daemon::discovery::probe_changer_dvcid(
         device.as_ref(),
         serial,
-        &inquiry::standard_inquiry(device.as_ref()).map_err(FcSwitchProofError::Path)?,
+        &descriptor,
         &mut count,
         &mut unconfirmed,
         &mut None,
@@ -4304,6 +4307,11 @@ mod tests {
     async fn fc_switch_stops_when_reopen_model_changes() {
         exercise_fc_switch_scope(SwitchScenario::ReopenModel).await;
     }
+    #[tokio::test]
+    #[ignore = "隔离 FDB 与模拟设备"]
+    async fn fc_switch_stops_when_reopen_changer_changes() {
+        exercise_fc_switch_scope(SwitchScenario::ReopenChangerModel).await;
+    }
 
     #[tokio::test]
     #[ignore = "隔离 FDB"]
@@ -4327,6 +4335,7 @@ mod tests {
         ReopenIoError,
         ReopenWrongIdentity,
         ReopenModel,
+        ReopenChangerModel,
     }
 
     async fn exercise_fc_switch_scope(scenario: SwitchScenario) {
@@ -4447,6 +4456,7 @@ mod tests {
                 | SwitchScenario::Inconsistent
                 | SwitchScenario::ReopenIoError
                 | SwitchScenario::ReopenModel
+                | SwitchScenario::ReopenChangerModel
                 | SwitchScenario::ReopenWrongIdentity
         );
         let alternate = if reject_first_port {
@@ -4511,6 +4521,7 @@ mod tests {
                         if reopening && scenario == SwitchScenario::ReopenWrongIdentity {
                             return Ok(Box::new(replacement.changer_as(3)));
                         }
+                        if reopening && scenario == SwitchScenario::ReopenChangerModel {library.set_quirks(crate::scsi::onboarding_test_fixture::SimQuirks{wrong_changer_model:true,..Default::default()});}
                         if reopening && scenario == SwitchScenario::ReopenModel {
                             library.set_quirks(crate::scsi::onboarding_test_fixture::SimQuirks {
                                 dvcid_vendor_model: true,
@@ -4650,6 +4661,7 @@ mod tests {
             scenario,
             SwitchScenario::AlternateConflict
                 | SwitchScenario::ReopenModel
+                | SwitchScenario::ReopenChangerModel
                 | SwitchScenario::ReopenWrongIdentity
                 | SwitchScenario::Inconsistent
         ) {
@@ -4658,7 +4670,7 @@ mod tests {
                 assert!(error.contains("PR 完整状态"), "{error}");
             } else if scenario == SwitchScenario::AlternateConflict {
                 assert!(error.contains("reservation conflict"), "{error}");
-            } else if scenario == SwitchScenario::ReopenModel {
+            } else if matches!(scenario,SwitchScenario::ReopenModel|SwitchScenario::ReopenChangerModel) {
                 assert!(error.contains("型号"), "{error}");
             } else {
                 assert!(error.contains("与缓存"), "{error}");
