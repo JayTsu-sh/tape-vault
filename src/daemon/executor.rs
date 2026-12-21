@@ -161,18 +161,23 @@ impl OfflineSgProvider {
     pub fn from_registration(
         provider: &crate::managed_catalog::ManagedPhysicalLibrary,
         candidates: Vec<std::path::PathBuf>,
-    ) -> Self {
+    ) -> crate::error::Result<Self> {
+        if !provider.has_complete_models() {
+            return Err(crate::error::TapeError::NotReady(
+                "离线操作缺少登记设备型号".into(),
+            ));
+        }
         let mut spec = super::discovery::DynamicDeviceSpec::library(
             &provider.changer_serial,
             provider.changer_target_port.clone(),
             provider.drive_serials.clone(),
         );
         spec.registered_models = provider.device_models.clone();
-        Self {
+        Ok(Self {
             spec,
             candidates,
             exclusions: Vec::new(),
-        }
+        })
     }
 
     pub fn with_identity_exclusions(mut self, paths: Vec<std::path::PathBuf>) -> Self {

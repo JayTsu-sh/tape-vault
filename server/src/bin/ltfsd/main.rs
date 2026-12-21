@@ -438,7 +438,7 @@ fn main() {
                     let provider = executor::OfflineSgProvider::from_registration(
                         &library,
                         args.offline_sg_paths.clone(),
-                    )
+                    )?
                     .with_identity_exclusions(args.offline_sg_exclude_paths.clone());
                     runtime.block_on(
                         tape_rs::daemon::executor::activate_logical_library_offline(
@@ -466,7 +466,7 @@ fn main() {
             let provider = executor::OfflineSgProvider::from_registration(
                 &library,
                 args.offline_sg_paths.clone(),
-            )
+            )?
             .with_identity_exclusions(args.offline_sg_exclude_paths.clone());
             if let Some(operation) = args.shared_ie_layout_operation {
                 let authorization = runtime.block_on(

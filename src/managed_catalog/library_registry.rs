@@ -34,6 +34,12 @@ pub struct ManagedPhysicalLibrary {
 }
 
 impl ManagedPhysicalLibrary {
+    pub(crate) fn has_complete_models(&self) -> bool {
+        complete_models(
+            std::iter::once(&self.changer_serial).chain(&self.drive_serials),
+            &self.device_models,
+        )
+    }
     pub fn to_library_config(&self) -> crate::daemon::multilib::LibraryConfig {
         crate::daemon::multilib::LibraryConfig {
             changer_serial: self.changer_serial.clone(),
@@ -445,6 +451,9 @@ where
         .collect();
     let mut checks = Vec::new();
     for (library, receipt) in libraries.iter().zip(receipts) {
+        if !library.has_complete_models() {
+            continue;
+        }
         if receipt.await?.as_ref().map(AsRef::as_ref) == Some(library.namespace.as_bytes()) {
             continue;
         }
@@ -685,6 +694,16 @@ fn complete_models<'a>(
 }
 
 pub(super) fn decode_library(bytes: &[u8]) -> Result<ManagedPhysicalLibrary> {
+    let library = decode_library_scope(bytes)?;
+    if !library.has_complete_models() {
+        return Err(CatalogError::Incomplete);
+    }
+    Ok(library)
+}
+
+// An incomplete registration still owns its serials. It cannot run actors
+// or register with Raft, and must not prevent other libraries from starting.
+fn decode_library_scope(bytes: &[u8]) -> Result<ManagedPhysicalLibrary> {
     let stored: StoredLibrary =
         serde_json::from_slice(bytes).map_err(|_| CatalogError::Corrupt("受管物理带库记录损坏"))?;
     if stored.version != SCHEMA_VERSION || stored.library.namespace.is_nil() {
@@ -700,12 +719,6 @@ pub(super) fn decode_library(bytes: &[u8]) -> Result<ManagedPhysicalLibrary> {
             .all(|pair| pair[0] < pair[1])
     {
         return Err(CatalogError::Corrupt("受管物理带库驱动器清单无效"));
-    }
-    if !complete_models(
-        std::iter::once(&stored.library.changer_serial).chain(&stored.library.drive_serials),
-        &stored.library.device_models,
-    ) {
-        return Err(CatalogError::Incomplete);
     }
     Ok(stored.library)
 }
@@ -1328,7 +1341,7 @@ impl ManagedCatalog {
         let libraries = page
             .items
             .into_iter()
-            .map(|(_, value)| decode_library(&value))
+            .map(|(_, value)| decode_library_scope(&value))
             .collect::<Result<Vec<_>>>()?;
         let next = page.next.and_then(|_| {
             libraries
@@ -1421,7 +1434,7 @@ impl ManagedCatalog {
                             let page =
                                 read_page(&tr, &prefix, after.as_deref(), 256, false).await?;
                             for (_, value) in page.items {
-                                out.push(decode_library(&value)?);
+                                out.push(decode_library_scope(&value)?);
                             }
                             after = page.next;
                             if after.is_none() {
@@ -1476,7 +1489,7 @@ impl ManagedCatalog {
         let page = read_page(&tr, &library_prefix(), after.as_deref(), limit, false).await?;
         page.items
             .into_iter()
-            .map(|(_, value)| Ok(decode_library(&value)?.changer_serial))
+            .map(|(_, value)| Ok(decode_library_scope(&value)?.changer_serial))
             .collect()
     }
 
@@ -1549,13 +1562,20 @@ impl ManagedCatalog {
                                 .items
                                 .into_iter()
                                 .map(|(_, value)| {
-                                    let library = decode_library(&value)?;
+                                    let library = decode_library_scope(&value)?;
                                     let route = tr
                                         .get(&routing::active_key(&library.changer_serial), false);
                                     Ok((library, route))
                                 })
                                 .collect::<Result<Vec<_>>>()?;
                             for (library, route) in reads {
+                                if !library.has_complete_models() {
+                                    log::warn!(
+                                        "设备型号不完整，已隔离带库 {}",
+                                        library.changer_serial
+                                    );
+                                    continue;
+                                }
                                 let raw_route = route.await?.ok_or(CatalogError::Incomplete)?;
                                 out.push((library, routing::decode_active(&raw_route)?));
                             }
@@ -3260,6 +3280,35 @@ mod tests {
                 .is_err()
         );
         assert!(catalog.get_managed_library("CH").await.unwrap().is_none());
+        for serial in ["OLD", "GOOD"] {
+            catalog
+                .admit_library_onboard(LibraryOnboardInput {
+                    namespace: Uuid::new_v4(),
+                    changer_serial: serial.into(),
+                    drive_serials: vec![format!("D-{serial}")],
+                    name: None,
+                    changer_target_port: None,
+                    requested_changer_target_port: None,
+                    auto_resume: None,
+                })
+                .await
+                .unwrap();
+        }
+        let mut old = catalog.get_managed_library("OLD").await.unwrap().unwrap();
+        old.device_models.clear();
+        let tr = catalog.db.create_trx().unwrap();
+        tr.set(&library_key("OLD"), &encode_library(&old));
+        tr.commit().await.unwrap();
+        assert!(catalog.get_managed_library("OLD").await.is_err());
+        assert_eq!(catalog.list_managed_libraries().await.unwrap().len(), 2);
+        let active = catalog.list_active_managed_libraries().await.unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].0.changer_serial, "GOOD");
+        let (_, pending) = catalog
+            .pending_raft_registrations_page(None, 64)
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1);
     }
 
     async fn pending_non_fc(attachment: bool) {
