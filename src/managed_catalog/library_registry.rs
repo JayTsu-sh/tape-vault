@@ -2955,11 +2955,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟机械手"]
     async fn fc_rebind_can_return_to_the_original_nexus_before_alternate_dispatch() {
-        use crate::scsi::{onboarding_test_fixture::SimLibrary, reservation};
-
         let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
         let _network = unsafe { foundationdb::boot() };
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        for takeover_issued in [None, Some(true), Some(false)] {
+            check_changer_rebind(&catalog, takeover_issued).await;
+        }
+    }
+
+    async fn check_changer_rebind(catalog: &ManagedCatalog, takeover_issued: Option<bool>) {
+        use crate::scsi::{onboarding_test_fixture::SimLibrary, reservation};
         let namespace = Uuid::new_v4();
         let serial = format!("FC-BACK-{namespace}");
         let drive = format!("D-{namespace}");
@@ -3034,6 +3039,27 @@ mod tests {
             .confirm_recall_changer(&serial, route, original_claim)
             .await
             .unwrap();
+        let candidate = DeviceClaim { node: 2, round: 15 };
+        let dispatch_id = Uuid::new_v4();
+        if let Some(issued) = takeover_issued {
+            let observed = reservation::read_handoff_status(&a).unwrap();
+            assert!(
+                matches!(catalog.begin_recall_changer_on_target(&serial, route, candidate, &observed, Some(original_nexus)).await.unwrap(), DeviceFencePlan::Existing(Some(holder)) if holder == original_claim)
+            );
+            if issued {
+                catalog
+                    .update_ordinary_device_fence(
+                        &serial,
+                        route,
+                        &serial,
+                        candidate,
+                        dispatch_id,
+                        true,
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
         let proof = |transport: &dyn crate::scsi::transport::ScsiTransport| {
             BTreeMap::from([
                 (
@@ -3050,10 +3076,62 @@ mod tests {
             .start_onboard_fc_switch(&record, None)
             .await
             .unwrap();
-        let rebound = catalog
+        if takeover_issued.is_some() {
+            assert!(
+                catalog
+                    .update_ordinary_device_fence(
+                        &serial,
+                        route,
+                        &serial,
+                        candidate,
+                        dispatch_id,
+                        true
+                    )
+                    .await
+                    .is_err()
+            );
+            let mut missing = proof(&b);
+            missing.insert(
+                serial.clone(),
+                reservation::PrRegistrationEvidence::empty_for_test(),
+            );
+            assert!(matches!(
+                catalog
+                    .commit_onboard_fc_switch(&record, token, alternate, &missing, None)
+                    .await
+                    .unwrap_err()
+                    .domain(),
+                CatalogError::OnboardFenceUnconfirmed
+            ));
+        }
+        if takeover_issued == Some(false) {
+            // The right key at a different initiator is not the original holder.
+            let foreign = SimLibrary::with_serials(serial.clone(), vec![drive.clone()], 2, 1);
+            foreign.enable_changer_pr();
+            foreign.set_changer_pr_nexus(1, 0x5000000000000099, 1);
+            foreign.set_changer_pr_nexus(2, 0x5000000000000001, 2);
+            reservation::fence(&foreign.changer_as(1), original_claim.reservation()).unwrap();
+            let mismatch = proof(&foreign.changer_as(2));
+            assert!(matches!(
+                catalog
+                    .commit_onboard_fc_switch(&record, token, alternate, &mismatch, None)
+                    .await
+                    .unwrap_err()
+                    .domain(),
+                CatalogError::OnboardFenceUnconfirmed
+            ));
+        }
+        let result = catalog
             .commit_onboard_fc_switch(&record, token, alternate, &proof(&b), None)
-            .await
-            .unwrap();
+            .await;
+        if takeover_issued == Some(true) {
+            assert!(matches!(
+                result.unwrap_err().domain(),
+                CatalogError::OnboardFenceUnconfirmed
+            ));
+            return;
+        }
+        let rebound = result.expect("未发令接管应允许换绑");
         let authority = catalog
             .get_active_managed_library(&serial)
             .await
@@ -3064,6 +3142,68 @@ mod tests {
             .confirm_onboard_raft_registration_at(&authority.to_library_config(), 1, 20)
             .await
             .unwrap();
+        if takeover_issued.is_some() {
+            assert!(matches!(
+                catalog
+                    .update_ordinary_device_fence(
+                        &serial,
+                        route,
+                        &serial,
+                        candidate,
+                        dispatch_id,
+                        true
+                    )
+                    .await,
+                Err(CatalogError::OwnerFenced)
+            ));
+            let successor = DeviceClaim { node: 2, round: 21 };
+            let observed = reservation::read_handoff_status(&b).unwrap();
+            assert!(
+                matches!(catalog.begin_recall_changer_on_target(&serial, route, successor, &observed, reservation::FcPrNexus::read(&b)).await.unwrap(), DeviceFencePlan::Initial { prior: Some(holder), .. } if holder == original_claim)
+            );
+            let issue = Uuid::new_v4();
+            catalog
+                .update_initial_registration(
+                    &serial,
+                    route,
+                    &serial,
+                    successor,
+                    issue,
+                    InitialRegistrationUpdate::IssueFrom(reservation::FcPrNexus::read(&b).unwrap()),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                reservation::fence_initial_registrations(
+                    &b,
+                    &observed.keys,
+                    None,
+                    successor.reservation()
+                )
+                .unwrap(),
+                reservation::FenceOutcome::Fenced { .. }
+            ));
+            catalog
+                .update_initial_registration(
+                    &serial,
+                    route,
+                    &serial,
+                    successor,
+                    issue,
+                    InitialRegistrationUpdate::Confirm,
+                )
+                .await
+                .unwrap();
+            catalog
+                .confirm_recall_changer(&serial, route, successor)
+                .await
+                .unwrap();
+            catalog
+                .check_recall_changer(&serial, route, successor)
+                .await
+                .unwrap();
+            return;
+        }
         let token = catalog
             .start_onboard_fc_switch(&rebound, None)
             .await

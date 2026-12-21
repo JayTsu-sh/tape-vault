@@ -500,7 +500,11 @@ fn settle_onboard_fc_switch_device_at<'a>(
     let owner =
         (device != serial).then(|| read_fc_switch_point(tr, &owner_key(ns, serial, device)));
     async move {
-        if decode_ordinary_fence(ordinary.await?.as_deref())?.is_some() {
+        let ordinary = decode_ordinary_fence(ordinary.await?.as_deref())?;
+        if ordinary
+            .as_ref()
+            .is_some_and(|intent| device != serial || intent.issue.is_some())
+        {
             return Err(CatalogError::OnboardFenceUnconfirmed);
         }
         if decode_quiesced_device(quiesced_read.await?.as_deref())?
@@ -510,6 +514,9 @@ fn settle_onboard_fc_switch_device_at<'a>(
         }
 
         if let Some(raw) = initial.await? {
+            if ordinary.is_some() {
+                return Err(CatalogError::OnboardFenceUnconfirmed);
+            }
             let mut attempts = decode_initial_attempts(&raw)?;
             let mut settled_mutation = None;
             for attempt in &mut attempts {
@@ -572,6 +579,8 @@ fn settle_onboard_fc_switch_device_at<'a>(
                 Some(record) if matches!(record.phase, Phase::Idle) => Some(record.claim),
                 Some(_) => return Err(CatalogError::OnboardFenceUnconfirmed),
             }
+        } else if let Some(intent) = &ordinary {
+            Some(recall::undispatched_changer_holder_at(tr, ns, serial, intent.claim).await?)
         } else {
             recall::settled_release_claim(tr, ns, serial).await?
         };
@@ -595,7 +604,17 @@ fn settle_onboard_fc_switch_device_at<'a>(
                     if prior != claim || !observed.observes_registration(own, Some(nexus)) {
                         return Err(CatalogError::OnboardFenceUnconfirmed);
                     }
-                    recall::fence_changer_for_fc_switch_at(tr, ns, serial, claim).await?;
+                    // The non-snapshot intent read conflicts with late dispatch.
+                    // Keep the confirmed physical holder as the journal predecessor.
+                    recall::fence_changer_for_fc_switch_at(
+                        tr,
+                        ns,
+                        serial,
+                        claim,
+                        ordinary.map(|intent| intent.claim),
+                    )
+                    .await?;
+                    tr.clear(&ordinary_fence_key(ns, serial, device));
                     tr.clear(&receipt);
                     tr.set(
                         &key,

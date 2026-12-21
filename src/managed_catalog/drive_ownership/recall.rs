@@ -421,22 +421,45 @@ fn invalid() -> CatalogError {
     CatalogError::Corrupt("驱动器冷读检查点无效")
 }
 
+pub(super) async fn undispatched_changer_holder_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    candidate: DeviceClaim,
+) -> Result<DeviceClaim> {
+    changer_at(tr, ns, serial)
+        .await?
+        .filter(|record| !record.ready && record.claim == candidate)
+        .and_then(|record| record.previous)
+        .filter(|prior| prior.round < candidate.round && prior.node != candidate.node)
+        .ok_or(CatalogError::OnboardFenceUnconfirmed)
+}
+
 pub(super) async fn fence_changer_for_fc_switch_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     claim: DeviceClaim,
+    candidate: Option<DeviceClaim>,
 ) -> Result<()> {
     let saved = changer_at(tr, ns, serial)
         .await?
-        .filter(|record| record.ready && record.claim == claim)
+        .filter(|record| match candidate {
+            Some(next) => !record.ready && record.claim == next && record.previous == Some(claim),
+            None => record.ready && record.claim == claim,
+        })
         .ok_or(CatalogError::OwnerFenced)?;
     write(
         tr,
         &changer_key(ns, serial),
         &Changer {
+            claim,
             ready: false,
-            ..saved
+            previous: if candidate.is_some() {
+                None
+            } else {
+                saved.previous
+            },
         },
     )
 }
