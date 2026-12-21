@@ -890,6 +890,46 @@ mod query_tests {
             .admit_replica_archive(id, &input, &routes)
             .await
             .unwrap();
+        // Exercise the SDK's ambiguous PUT boundary against a real partial
+        // owner and a simulated peer. A generic 503 may follow a device write.
+        let route = "/v1/fdb/replicated-pools/{id}/archives/{op}/members/{member}";
+        let mut answered = waiting.clone();
+        let member = Uuid::parse_str(answered["members"][1]["pool_id"].as_str().unwrap()).unwrap();
+        answered["members"][1]["commit"] = json!({"pool_id":member});
+        let (receiver, accepted) = serve(axum::Router::new().route(
+            route,
+            axum::routing::put(move |bytes: axum::body::Bytes| async move {
+                assert_eq!(&bytes[..], b"x");
+                answered.to_string()
+            }),
+        ))
+        .await;
+        let (unknown, uncertain) = serve(axum::Router::new().route(
+            route,
+            axum::routing::put(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+        ))
+        .await;
+        let partial_addr = first.clone();
+        let original = input.clone();
+        tokio::task::spawn_blocking(move || {
+            let path = std::env::temp_dir().join(format!("member-{}", original.operation));
+            std::fs::write(&path, b"x").unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            let ambiguous = FdbClient::new([unknown, receiver.clone()]).unwrap();
+            assert!(matches!(
+                ambiguous.upload_replicated_member(id, &original, member, &file),
+                Err(crate::client::ClientError::Indeterminate(_))
+            ));
+            let reader = FdbClient::new([partial_addr, receiver]).unwrap();
+            reader
+                .upload_replicated_member(id, &original, member, &file)
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        accepted.abort();
+        uncertain.abort();
         let cancelling = ReplicatedArchive {
             operation: Uuid::new_v4(),
             path: "/abort".into(),

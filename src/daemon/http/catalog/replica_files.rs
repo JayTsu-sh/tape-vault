@@ -139,6 +139,18 @@ pub(super) fn try_member_permit(ctx: &Context) -> Option<OwnedSemaphorePermit> {
         .ok()
 }
 
+// Only return this response before handing the request to a member writer.
+// Other transient failures may already have dispatched a write.
+fn member_preflight_error(problem: CatalogError) -> Response {
+    if matches!(problem.domain(), CatalogError::ReplicaRouteUnavailable) {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error":"replica_route_unavailable","dispatched":false}),
+        );
+    }
+    error(problem)
+}
+
 pub(in crate::daemon) async fn upload_member(
     State(ctx): State<Arc<Context>>,
     Path((id, operation, member)): Path<(Uuid, Uuid, Uuid)>,
@@ -155,7 +167,7 @@ pub(in crate::daemon) async fn upload_member(
     {
         Ok(Some(_)) => {}
         Ok(None) => return not_found(),
-        Err(problem) => return error(problem),
+        Err(problem) => return member_preflight_error(problem),
     }
     let planned = match ctx
         .catalog
@@ -164,7 +176,7 @@ pub(in crate::daemon) async fn upload_member(
     {
         Ok(Some(planned)) => planned,
         Ok(None) => return archive_status(&ctx, id, operation, false).await,
-        Err(problem) => return error(problem),
+        Err(problem) => return member_preflight_error(problem),
     };
     if !replica_write::valid_body_headers(&request, planned.spec.size) {
         return invalid("副本上传需要与原请求一致的唯一 Content-Length");
