@@ -25,6 +25,15 @@ pub enum TapeError {
     )]
     ReservationConflict { device: String },
 
+    /// A read failed while rechecking an already scoped and unambiguous FC path.
+    #[error("设备 {device} {command} 暂不可用：{source}")]
+    ScopedInquiryUnavailable {
+        device: String,
+        command: &'static str,
+        #[source]
+        source: Box<TapeError>,
+    },
+
     /// 持有者自检失败：设备报告的预留持有者不是本轮的键。必须停止，不得自动恢复预留。
     #[error("执行资格已失去 ({device}): {detail}")]
     OwnershipLost { device: String, detail: String },

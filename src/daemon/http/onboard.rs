@@ -2369,9 +2369,13 @@ fn read_fc_switch_proof(
     FcSwitchProofError,
 > {
     use crate::scsi::{inquiry, reservation};
-    let device = factory
-        .open_scoped_read_until(changer, deadline)
-        .map_err(|error| FcSwitchProofError::Scope(error.to_string()))?;
+    let device =
+        factory
+            .open_scoped_read_until(changer, deadline)
+            .map_err(|error| match error {
+                TapeError::ScopedInquiryUnavailable { .. } => FcSwitchProofError::Path(error),
+                _ => FcSwitchProofError::Scope(error.to_string()),
+            })?;
     let serial = changer
         .changer_serial
         .as_deref()
@@ -3330,19 +3334,33 @@ mod tests {
         exercise_fc_switch_scope(SwitchScenario::AlternateConflict).await;
     }
 
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开设备"]
+    async fn fc_switch_tries_next_port_when_reopen_inquiry_fails() {
+        exercise_fc_switch_scope(SwitchScenario::ReopenIoError).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开设备"]
+    async fn fc_switch_stops_when_reopen_identity_has_changed() {
+        exercise_fc_switch_scope(SwitchScenario::ReopenWrongIdentity).await;
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SwitchScenario {
         PartialOriginal,
         DelayedReadback,
         AlternateIoError,
         AlternateConflict,
+        ReopenIoError,
+        ReopenWrongIdentity,
     }
 
     async fn exercise_fc_switch_scope(scenario: SwitchScenario) {
         use crate::daemon::discovery::SimTopology;
         use crate::scsi::cdb::opcode;
         use crate::scsi::device::ScsiResult;
-        use crate::scsi::onboarding_test_fixture::SimLibrary;
+        use crate::scsi::onboarding_test_fixture::{Fault, FaultAction, SimLibrary};
         use crate::scsi::transport::ScsiTransport;
         use std::sync::Mutex;
         use std::sync::atomic::{AtomicU32, AtomicUsize};
@@ -3446,7 +3464,10 @@ mod tests {
         let first_alternate = "0x5000a00000000002";
         let reject_first_port = matches!(
             scenario,
-            SwitchScenario::AlternateIoError | SwitchScenario::AlternateConflict
+            SwitchScenario::AlternateIoError
+                | SwitchScenario::AlternateConflict
+                | SwitchScenario::ReopenIoError
+                | SwitchScenario::ReopenWrongIdentity
         );
         let alternate = if reject_first_port {
             "0x5000a00000000003"
@@ -3502,11 +3523,33 @@ mod tests {
                 Some(first_alternate),
                 {
                     let library = complete.clone();
+                    let replacement =
+                        SimLibrary::with_serials("WRONG-CHANGER", drives.clone(), 2, 1);
+                    let opens = AtomicUsize::new(0);
                     move || {
-                        Ok(Box::new(MissingFullStatus {
-                            inner: Box::new(library.changer_as(3)),
-                            conflict: scenario == SwitchScenario::AlternateConflict,
-                        }))
+                        let reopening = opens.fetch_add(1, Ordering::AcqRel) > 0;
+                        if reopening && scenario == SwitchScenario::ReopenWrongIdentity {
+                            return Ok(Box::new(replacement.changer_as(3)));
+                        }
+                        let changer = library.changer_as(3);
+                        if reopening && scenario == SwitchScenario::ReopenIoError {
+                            changer.inject(Fault {
+                                opcode: opcode::INQUIRY,
+                                action: FaultAction::HostError(3),
+                                after: 0,
+                                remaining: 1,
+                            });
+                        }
+                        if matches!(
+                            scenario,
+                            SwitchScenario::AlternateIoError | SwitchScenario::AlternateConflict
+                        ) {
+                            return Ok(Box::new(MissingFullStatus {
+                                inner: Box::new(changer),
+                                conflict: scenario == SwitchScenario::AlternateConflict,
+                            }));
+                        }
+                        Ok(Box::new(changer))
                     }
                 },
             );
@@ -3615,8 +3658,16 @@ mod tests {
             provider_factory: Arc::new(topology.provider_factory_for(2)),
         };
         let result = scan_fc_switch(&catalog, &path_b, &probe_b, &request).await;
-        if scenario == SwitchScenario::AlternateConflict {
-            assert!(result.unwrap_err().contains("reservation conflict"));
+        if matches!(
+            scenario,
+            SwitchScenario::AlternateConflict | SwitchScenario::ReopenWrongIdentity
+        ) {
+            let error = result.unwrap_err();
+            if scenario == SwitchScenario::AlternateConflict {
+                assert!(error.contains("reservation conflict"), "{error}");
+            } else {
+                assert!(error.contains("与缓存"), "{error}");
+            }
             assert_eq!(
                 catalog
                     .onboard_fc_switch_record(&serial, request.token)

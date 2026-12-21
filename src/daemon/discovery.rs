@@ -487,7 +487,7 @@ pub fn evaluate_changer_port_counts_with_errors(
     evaluate_changer_path_binding_ports(&ports, expected_port)
 }
 
-#[cfg(any(test, feature = "onboarding-test-fixtures"))]
+#[cfg(test)]
 fn open_targets(
     targets: Vec<ProbeTarget>,
     spec: &DynamicDeviceSpec,
@@ -519,6 +519,17 @@ fn open_targets_with_explicit_paths(
         .as_deref()
         .map(normalize_fc_target_port)
         .transpose()?;
+
+    let scoped_changer_read = deadline.is_some()
+        && explicit.is_empty()
+        && exclusions.is_empty()
+        && spec.drive_serials.is_empty()
+        && expected_port.is_some()
+        && matches!(targets.as_slice(), [target]
+            if target.serial_confirmed
+                && target.cached_serial.as_ref() == spec.changer_serial.as_ref()
+                && target.cached_serial.is_some()
+                && target.fc_target_port.as_ref().is_ok_and(|port| *port == expected_port));
 
     let mut changer_candidates: Vec<(
         String,
@@ -556,6 +567,7 @@ fn open_targets_with_explicit_paths(
             open,
             target.cached_serial.as_deref(),
             target.sg_identity.as_ref(),
+            scoped_changer_read,
             || {},
         ) {
             Ok(Some(probed)) => probed,
@@ -1506,7 +1518,19 @@ fn open_with_scoped_sg_snapshot(
     // 全局拓扑与序列号提示只影响快照新鲜度。已打开的设备可继续使用，条件是刷新后
     // 该范围内的候选、其 SG 身份以及可能匹配的未知路径均未变化。
     for _ in 0..3 {
-        let devices = open(&snapshot)?;
+        let devices = match open(&snapshot) {
+            Err(error @ TapeError::ScopedInquiryUnavailable { .. }) => {
+                // An inquiry outage can justify trying another WWPN only
+                // if it did not overlap a loss of the original path proof.
+                let current = resolved()?;
+                return if snapshot.has_same_scope(&current, spec) {
+                    Err(error)
+                } else {
+                    Err(sg_topology_changed())
+                };
+            }
+            result => result?,
+        };
         let current = resolved()?;
         if Arc::ptr_eq(&snapshot, &current) || snapshot.has_same_scope(&current, spec) {
             return Ok((devices, current.known_scope(spec).cloned().collect()));
@@ -1856,6 +1880,13 @@ fn sim_probe_targets(topology: &SimTopology, node_id: u64, scoped: bool) -> Vec<
 #[cfg(any(test, feature = "onboarding-test-fixtures"))]
 impl DeviceProvider for SimDynamicProvider {
     fn open_all(&self) -> Result<Vec<ManagedDevice>> {
+        self.open_with_deadline(None)
+    }
+}
+
+#[cfg(any(test, feature = "onboarding-test-fixtures"))]
+impl SimDynamicProvider {
+    fn open_with_deadline(&self, deadline: Option<Instant>) -> Result<Vec<ManagedDevice>> {
         let mut targets = sim_probe_targets(&self.topology, self.node_id, true);
         if self.spec.drive_serials.is_empty() && self.spec.changer_target_port.is_some() {
             // Match the production scoped census. An unreachable path to a
@@ -1868,19 +1899,26 @@ impl DeviceProvider for SimDynamicProvider {
                     || target.fc_target_port.is_err()
             });
         }
-        open_targets(targets, &self.spec, Some(self.node_id))
+        open_targets_with_explicit_paths(
+            targets,
+            &self.spec,
+            Some(self.node_id),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            deadline,
+        )
     }
 }
 
 #[cfg(any(test, feature = "onboarding-test-fixtures"))]
-impl DeviceProviderFactory for SimDeviceProviderFactory {
-    fn build_provider(&self, spec: &DynamicDeviceSpec) -> Result<Box<dyn DeviceProvider>> {
+impl SimDeviceProviderFactory {
+    fn scoped_provider(&self, spec: &DynamicDeviceSpec) -> Result<SimDynamicProvider> {
         let normalized_port = spec
             .changer_target_port
             .as_deref()
             .map(normalize_fc_target_port)
             .transpose()?;
-        Ok(Box::new(SimDynamicProvider {
+        Ok(SimDynamicProvider {
             topology: self.topology.clone(),
             node_id: self.node_id,
             spec: DynamicDeviceSpec {
@@ -1888,7 +1926,28 @@ impl DeviceProviderFactory for SimDeviceProviderFactory {
                 changer_target_port: normalized_port,
                 drive_serials: spec.drive_serials.clone(),
             },
-        }))
+        })
+    }
+}
+
+#[cfg(any(test, feature = "onboarding-test-fixtures"))]
+impl DeviceProviderFactory for SimDeviceProviderFactory {
+    fn build_provider(&self, spec: &DynamicDeviceSpec) -> Result<Box<dyn DeviceProvider>> {
+        Ok(Box::new(self.scoped_provider(spec)?))
+    }
+
+    #[cfg(feature = "fdb")]
+    fn open_scoped_read_until(
+        &self,
+        spec: &DynamicDeviceSpec,
+        deadline: Instant,
+    ) -> Result<Box<dyn ScsiTransport + Send>> {
+        remaining_discovery_timeout(Some(deadline), u32::MAX)?;
+        let devices = self
+            .scoped_provider(spec)?
+            .open_with_deadline(Some(deadline))?;
+        remaining_discovery_timeout(Some(deadline), u32::MAX)?;
+        single_scoped_device(devices)
     }
 }
 
@@ -2056,12 +2115,38 @@ fn probe_target_identity(
     open: ProbeOpen,
     cached: Option<&str>,
     sg_identity: Option<&SgPathIdentity>,
+    scoped_changer_read: bool,
     on_cache_conflict: impl FnOnce(),
 ) -> Result<Option<ProbedIdentity>> {
-    let dev =
-        open().map_err(|error| TapeError::NotReady(format!("打开设备 {path} 失败：{error}")))?;
-    let inquiry = standard_inquiry(dev.as_ref())
-        .map_err(|error| TapeError::NotReady(format!("设备 {path} 标准 INQUIRY 失败：{error}")))?;
+    let failed_inquiry = |command: &'static str, error: TapeError| {
+        if matches!(
+            error,
+            TapeError::OwnershipLost { .. } | TapeError::ReservationConflict { .. }
+        ) {
+            return error;
+        }
+        if scoped_changer_read && probe_unavailable(&error) {
+            TapeError::ScopedInquiryUnavailable {
+                device: path.to_owned(),
+                command,
+                source: Box::new(error),
+            }
+        } else {
+            TapeError::NotReady(format!("设备 {path} {command} 失败：{error}"))
+        }
+    };
+    let dev = open().map_err(|error| {
+        if matches!(
+            error,
+            TapeError::OwnershipLost { .. } | TapeError::ReservationConflict { .. }
+        ) {
+            error
+        } else {
+            TapeError::NotReady(format!("打开设备 {path} 失败：{error}"))
+        }
+    })?;
+    let inquiry =
+        standard_inquiry(dev.as_ref()).map_err(|error| failed_inquiry("标准 INQUIRY", error))?;
     if sg_identity
         .and_then(|id| id.peripheral_type)
         .is_some_and(|kind| kind != inquiry.peripheral_type)
@@ -2082,9 +2167,8 @@ fn probe_target_identity(
             Ok(None)
         };
     }
-    let serial = read_unit_serial_checked(dev.as_ref()).map_err(|error| {
-        TapeError::NotReady(format!("设备 {path} VPD 0x80 INQUIRY 失败：{error}"))
-    })?;
+    let serial = read_unit_serial_checked(dev.as_ref())
+        .map_err(|error| failed_inquiry("VPD 0x80 INQUIRY", error))?;
     if let Some(cached) = cached
         && cached != serial
     {
@@ -2491,6 +2575,7 @@ fn discover_with_scope(
             }),
             target.cached_serial.as_deref(),
             target.sg_identity.as_ref(),
+            false,
             || cache_conflict = true,
         ) {
             Ok(Some(probed)) => probed,
@@ -3429,6 +3514,72 @@ mod tests {
             sysfs_inode: 1,
             wwpn: Ok(None),
             peripheral_type: Some(PERIPHERAL_TYPE_TAPE),
+        }
+    }
+
+    #[test]
+    fn bounded_sg_open_keeps_inquiry_failure_only_if_scope_is_still_unique() {
+        let port = "0x5000000000000001";
+        let serial = "CH-A";
+        let spec = DynamicDeviceSpec::changer(serial, Some(port.to_owned()));
+        let snapshot = |count| {
+            Arc::new(SgPathSnapshot {
+                stamp: None,
+                captured: Instant::now(),
+                by_serial: BTreeMap::from([(
+                    serial.to_owned(),
+                    (1..=count)
+                        .map(|id| {
+                            let path = PathBuf::from(format!("/dev/sg{id}"));
+                            let identity = SgPathIdentity {
+                                peripheral_type: Some(PERIPHERAL_TYPE_CHANGER),
+                                wwpn: Ok(Some(port.to_owned())),
+                                ..test_tape_identity(&path)
+                            };
+                            SgPathObservation {
+                                path,
+                                identity: Ok(identity),
+                                serial: Some(serial.to_owned()),
+                            }
+                        })
+                        .collect(),
+                )]),
+                unresolved: Vec::new(),
+            })
+        };
+        for after in [1, 2] {
+            let probes = std::cell::Cell::new(0);
+            let before = snapshot(1);
+            let refreshed = snapshot(after);
+            let result = open_with_scoped_sg_snapshot(
+                &spec,
+                Some(Instant::now() + Duration::from_secs(1)),
+                || {
+                    probes.set(probes.get() + 1);
+                    Ok(if probes.get() == 1 {
+                        before.clone()
+                    } else {
+                        refreshed.clone()
+                    })
+                },
+                |_| panic!("限时取证不得安排后台探测"),
+                |_| {
+                    Err(TapeError::ScopedInquiryUnavailable {
+                        device: "/dev/sg1".into(),
+                        command: "标准 INQUIRY",
+                        source: Box::new(TapeError::ScsiHost(3)),
+                    })
+                },
+            );
+            assert_eq!(probes.get(), 2);
+            if after == 1 {
+                assert!(matches!(
+                    result,
+                    Err(TapeError::ScopedInquiryUnavailable { .. })
+                ));
+            } else {
+                assert!(matches!(result, Err(TapeError::NotReady(_))));
+            }
         }
     }
 
