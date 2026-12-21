@@ -273,6 +273,8 @@ pub enum CatalogError {
     ManagementQueueFull,
     #[error("池正在接入介质，目录暂不可用")]
     PoolImporting,
+    #[error("本节点未挂载多副本池的全部成员带库")]
+    ReplicaRouteUnavailable,
     #[error("磁带离线或在黑名单中，暂不能执行数据读写")]
     MediaUnavailable,
     #[error("目录维护任务已被新的执行者接管")]

@@ -37,7 +37,8 @@ fn error(error: CatalogError) -> Response {
             StatusCode::CONFLICT,
             json!({"error":"archive_conflict","detail":error.domain().to_string()}),
         ),
-        CatalogError::PoolBusy
+        CatalogError::ReplicaRouteUnavailable
+        | CatalogError::PoolBusy
         | CatalogError::PoolImporting
         | CatalogError::LogicalInventoryBlocked(_) => unavailable(&error.domain().to_string()),
         _ => catalog_error(error),

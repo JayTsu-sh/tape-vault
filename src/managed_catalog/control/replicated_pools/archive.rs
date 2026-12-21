@@ -691,7 +691,7 @@ impl ManagedCatalog {
                         // Polling a nonterminal job can publish a version or
                         // release permits. Keep the full local admission gate.
                         if owner_query {
-                            require_configured(&creation.input, routes)?;
+                            require_replica_routes(&creation.input, routes)?;
                         }
                         job.require_original_members(&creation.input.members)?;
                         let mut progressed = cancel && job.state.request_cancellation();
@@ -830,7 +830,21 @@ pub(super) async fn require_published_query(
     let pool = read_at(tr, id)
         .await?
         .ok_or(CatalogError::Invalid("多副本池或成员不存在"))?;
-    super::require_query_members(tr, &pool.input, configured).await?;
+    if let Some(routes) = configured {
+        if pool
+            .input
+            .members
+            .iter()
+            .any(|m| !routes.contains_key(&m.library_serial))
+        {
+            for member in &pool.input.members {
+                require_catalog_member(tr, member, Some(routes)).await?;
+            }
+        }
+        require_replica_routes(&pool.input, routes)?;
+    } else {
+        super::require_query_members(tr, &pool.input, None).await?;
+    }
     if !pool.published {
         return Err(CatalogError::PoolImporting);
     }
@@ -934,4 +948,35 @@ mod tests {
             Err(CatalogError::Corrupt(_))
         ));
     }
+}
+
+// Simulate durable member receipts or cancellation in flight. The actual
+// endpoint must still settle the parent in its normal FDB transaction.
+#[cfg(test)]
+pub(super) async fn stage_job(
+    catalog: &ManagedCatalog,
+    pool: Uuid,
+    operation: Uuid,
+    cancelling: bool,
+) {
+    let tr = catalog.db.create_trx().unwrap();
+    let mut job = job_at(&tr, pool, operation).await.unwrap().unwrap();
+    if cancelling {
+        assert!(job.state.request_cancellation());
+    } else {
+        for child in &mut job.children {
+            child.commit = Some(CommittedMember {
+                pool_id: child.pool,
+                file_id: Uuid::new_v4(),
+                copy_id: Uuid::new_v4(),
+                volume: Uuid::new_v4(),
+                generation: 1,
+                scan: Uuid::new_v4(),
+                file_uid: 1,
+                barcode: "SIM001L8".into(),
+            });
+        }
+    }
+    tr.set(&job_key(pool, operation), &encode(&job).unwrap());
+    tr.commit().await.unwrap();
 }

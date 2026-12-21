@@ -166,13 +166,30 @@ fn require_configured(
     input: &CreateReplicatedPool,
     routes: &BTreeMap<String, ActiveLibraryRoute>,
 ) -> Result<()> {
+    require_replica_routes(input, routes).map_err(|error| match error {
+        CatalogError::ReplicaRouteUnavailable => CatalogError::Invalid("底层池物理带库未配置"),
+        other => other,
+    })
+}
+
+// Only a valid published member that lacks a local executor is retryable.
+// Check every identity first so member order cannot hide a namespace conflict.
+fn require_replica_routes(
+    input: &CreateReplicatedPool,
+    routes: &BTreeMap<String, ActiveLibraryRoute>,
+) -> Result<()> {
+    let mut missing = false;
     for member in &input.members {
-        let route = routes
-            .get(&member.library_serial)
-            .ok_or(CatalogError::Invalid("底层池物理带库未配置"))?;
-        if route.route.namespace != member.namespace {
-            return Err(CatalogError::Invalid("底层池目录命名空间与物理带库不符"));
+        match routes.get(&member.library_serial) {
+            None => missing = true,
+            Some(route) if route.route.namespace != member.namespace => {
+                return Err(CatalogError::Invalid("底层池目录命名空间与物理带库不符"));
+            }
+            _ => {}
         }
+    }
+    if missing {
+        return Err(CatalogError::ReplicaRouteUnavailable);
     }
     Ok(())
 }
@@ -797,7 +814,7 @@ mod query_tests {
         for (router, allowed, replay) in [
             (unscoped, true, None),
             (scoped, false, None),
-            (partial, true, Some(input.clone())),
+            (partial.clone(), true, Some(input.clone())),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap().to_string();
@@ -833,6 +850,98 @@ mod query_tests {
             .await
             .unwrap();
             server.abort();
+        }
+        check_partial_archive_endpoints(catalog, id, routes, partial).await;
+    }
+
+    async fn check_partial_archive_endpoints(
+        catalog: Arc<ManagedCatalog>,
+        id: Uuid,
+        routes: BTreeMap<String, ActiveLibraryRoute>,
+        partial: axum::Router,
+    ) {
+        use crate::replicated_pool::ReplicatedArchive;
+        use sha2::{Digest, Sha256};
+        let full = crate::daemon::http::catalog::drive_ha_router_with_registry(
+            catalog.clone(),
+            crate::daemon::http::DynamicLibraryRegistry::from_routes(routes.clone()),
+            Default::default(),
+            Some(Default::default()),
+        )
+        .unwrap();
+        async fn serve(router: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            (
+                addr,
+                tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
+            )
+        }
+        let (first, a) = serve(partial).await;
+        let (second, b) = serve(full).await;
+        let input = ReplicatedArchive {
+            operation: Uuid::new_v4(),
+            path: "/body".into(),
+            previous: None,
+            size: 1,
+            sha256: Sha256::digest(b"x").into(),
+        };
+        let waiting = catalog
+            .admit_replica_archive(id, &input, &routes)
+            .await
+            .unwrap();
+        let cancelling = ReplicatedArchive {
+            operation: Uuid::new_v4(),
+            path: "/abort".into(),
+            ..input.clone()
+        };
+        catalog
+            .admit_replica_archive(id, &cancelling, &routes)
+            .await
+            .unwrap();
+        archive::stage_job(&catalog, id, cancelling.operation, true).await;
+        let client = FdbClient::new([first.clone(), second]).unwrap();
+        let op = input.operation;
+        tokio::task::spawn_blocking(move || {
+            assert_eq!(client.replicated_archive_status(id, op).unwrap(), waiting);
+            assert_eq!(
+                client
+                    .replicated_archive_status(id, cancelling.operation)
+                    .unwrap()["status"],
+                "cancelled"
+            );
+        })
+        .await
+        .unwrap();
+        archive::stage_job(&catalog, id, op, false).await;
+        let receipt = catalog
+            .replica_archive_status(id, op, false, &routes)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt["status"], "committed");
+        // The partial owner serves real FDB stat. Only the fallback body is simulated.
+        let (body, c) = serve(axum::Router::new().route(
+            "/v1/fdb/replicated-pools/{id}/file",
+            axum::routing::get(|| async { "x" }),
+        ))
+        .await;
+        tokio::task::spawn_blocking(move || {
+            let reader = FdbClient::new([first.clone(), body]).unwrap();
+            let output = std::env::temp_dir().join(format!("replica-{op}"));
+            assert_eq!(
+                reader
+                    .download_replicated_new(id, "/body", None, &output)
+                    .unwrap(),
+                1
+            );
+            assert_eq!(std::fs::read(&output).unwrap(), b"x");
+            std::fs::remove_file(output).unwrap();
+        })
+        .await
+        .unwrap();
+        for task in [a, b, c] {
+            task.abort();
         }
     }
 
