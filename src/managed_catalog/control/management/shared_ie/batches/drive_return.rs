@@ -2,7 +2,7 @@
 use super::*;
 use crate::managed_catalog::control::library_observations::{
     DriveMountProof, SourceEvidence, current_drive_mount_at, current_ie_inventory_at,
-    observed_barcode_drive_at,
+    drive_observation_at,
 };
 use crate::managed_catalog::drive_ownership::recall::pending;
 use crate::scsi::transport::DriveMountGeneration;
@@ -551,11 +551,14 @@ pub(super) async fn resolve(
     logical_filter: Option<Uuid>,
     prepared_home: Option<u16>,
 ) -> Result<Option<ResolvedSource>> {
-    let Some(drive) = observed_barcode_drive_at(tr, ns, serial, barcode).await? else {
+    let Some(observation) = drive_observation_at(tr, ns, serial, barcode).await? else {
+        return Ok(None);
+    };
+    let Some(drive) = observation.drive_serial() else {
         return Ok(None);
     };
     let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
-    let owner = logical_libraries::drive_library_at(tr, ns, serial, &drive).await?;
+    let owner = logical_libraries::drive_library_at(tr, ns, serial, drive).await?;
     let (logical, revision) = owner.unzip();
     if owner.is_none() && logical_libraries::logical_business_enabled_at(tr, serial).await? {
         return Ok(None);
@@ -592,7 +595,7 @@ pub(super) async fn resolve(
     if assignment.as_ref().is_some_and(|a| a.blacklisted) {
         return Ok(Some(reject("tape_blacklisted")));
     }
-    let Some((mount, observed_at)) = current_drive_mount_at(tr, ns, serial, barcode).await? else {
+    let Some((mount, observed_at)) = observation.mount_after_authorization().await? else {
         return Ok(Some(reject("source_unverified")));
     };
     let history_revision =

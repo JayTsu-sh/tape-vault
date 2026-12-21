@@ -935,13 +935,14 @@ async fn current_changer_inventory_at(
     }) else {
         return Ok(None);
     };
-    let at = chrono::DateTime::parse_from_rfc3339(&inventory.observation.observed_at)
+    Ok(fresh_inventory(&inventory.observation.observed_at)?.then_some((claim, inventory)))
+}
+
+fn fresh_inventory(observed_at: &str) -> Result<bool> {
+    let at = chrono::DateTime::parse_from_rfc3339(observed_at)
         .map_err(|_| CatalogError::Corrupt("存储槽凭证采样时间无效"))?;
     let age = chrono::Utc::now().signed_duration_since(at);
-    if age < chrono::TimeDelta::seconds(-5) || age > chrono::TimeDelta::seconds(90) {
-        return Ok(None);
-    }
-    Ok(Some((claim, inventory)))
+    Ok((chrono::TimeDelta::seconds(-5)..=chrono::TimeDelta::seconds(90)).contains(&age))
 }
 
 pub(super) async fn require_legacy_move_inventory_at(
@@ -1233,22 +1234,101 @@ pub(in crate::managed_catalog::control) struct DriveMountProof {
     pub(in crate::managed_catalog::control) map: crate::changer::element::ElementAddressMap,
 }
 
-pub(super) async fn observed_barcode_drive_at(
-    tr: &Transaction,
+// One read-only resolution in one transaction. Keep only the matching drive,
+// never the full library inventory or a proof reusable across attempts.
+pub(super) struct DriveObservation<'a> {
+    tr: &'a Transaction,
     ns: Uuid,
-    serial: &str,
+    serial: &'a str,
+    changer_claim: DeviceClaim,
+    observed_at: String,
+    drive: Option<Drive>,
+}
+
+pub(super) async fn drive_observation_at<'a>(
+    tr: &'a Transaction,
+    ns: Uuid,
+    serial: &'a str,
     barcode: &str,
-) -> Result<Option<String>> {
-    Ok(current_changer_inventory_at(tr, ns, serial)
-        .await?
-        .and_then(|(_, inventory)| {
-            inventory
-                .observation
-                .drives
-                .into_iter()
-                .find(|drive| drive.barcode.as_deref() == Some(barcode))
-                .map(|drive| drive.serial)
-        }))
+) -> Result<Option<DriveObservation<'a>>> {
+    let Some((changer_claim, inventory)) = current_changer_inventory_at(tr, ns, serial).await?
+    else {
+        return Ok(None);
+    };
+    let observed = inventory.observation;
+    Ok(Some(DriveObservation {
+        tr,
+        ns,
+        serial,
+        changer_claim,
+        observed_at: observed.observed_at,
+        drive: observed
+            .drives
+            .into_iter()
+            .find(|drive| drive.barcode.as_deref() == Some(barcode)),
+    }))
+}
+
+impl DriveObservation<'_> {
+    pub(super) fn drive_serial(&self) -> Option<&str> {
+        self.drive.as_ref().map(|drive| drive.serial.as_str())
+    }
+
+    // Scope and pool authorization can take time. Recheck the age before
+    // reading any mount evidence, just as a second inventory lookup would.
+    pub(super) async fn mount_after_authorization(
+        self,
+    ) -> Result<Option<(DriveMountProof, String)>> {
+        if !fresh_inventory(&self.observed_at)? {
+            return Ok(None);
+        }
+        self.mount().await
+    }
+
+    async fn mount(self) -> Result<Option<(DriveMountProof, String)>> {
+        use crate::managed_catalog::drive_ownership::{current, owner_key};
+        let Self {
+            tr,
+            ns,
+            serial,
+            changer_claim,
+            observed_at,
+            drive,
+        } = self;
+        let Some(sample) = element_sample_at(tr, ns, serial, &observed_at).await? else {
+            return Ok(None);
+        };
+        let Some(drive) = drive else {
+            return Ok(None);
+        };
+        let Some(&media_identity) = sample
+            .drive_media
+            .get(&drive.address)
+            .filter(|id| !id.is_nil())
+        else {
+            return Ok(None);
+        };
+        let Some(device) = current(tr, &owner_key(ns, serial, &drive.serial)).await? else {
+            return Ok(None);
+        };
+        let Some(generation) =
+            placement_generation_at(tr, ns, serial, drive.address, &observed_at).await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((
+            DriveMountProof {
+                drive_claim: device.claim,
+                changer_claim,
+                address: drive.address,
+                drive: drive.serial,
+                generation: crate::scsi::transport::DriveMountGeneration(generation),
+                media_identity,
+                map: sample.map,
+            },
+            observed_at,
+        )))
+    }
 }
 
 // The mount and its owners can stay unchanged while the read session
@@ -1259,49 +1339,10 @@ pub(super) async fn current_drive_mount_at(
     serial: &str,
     barcode: &str,
 ) -> Result<Option<(DriveMountProof, String)>> {
-    use crate::managed_catalog::drive_ownership::{current, owner_key};
-    let Some((changer_claim, inventory)) = current_changer_inventory_at(tr, ns, serial).await?
-    else {
+    let Some(observation) = drive_observation_at(tr, ns, serial, barcode).await? else {
         return Ok(None);
     };
-    let observed = inventory.observation;
-    let Some(sample) = element_sample_at(tr, ns, serial, &observed.observed_at).await? else {
-        return Ok(None);
-    };
-    let Some(drive) = observed
-        .drives
-        .iter()
-        .find(|drive| drive.barcode.as_deref() == Some(barcode))
-    else {
-        return Ok(None);
-    };
-    let Some(&media_identity) = sample
-        .drive_media
-        .get(&drive.address)
-        .filter(|id| !id.is_nil())
-    else {
-        return Ok(None);
-    };
-    let Some(device) = current(tr, &owner_key(ns, serial, &drive.serial)).await? else {
-        return Ok(None);
-    };
-    let Some(generation) =
-        placement_generation_at(tr, ns, serial, drive.address, &observed.observed_at).await?
-    else {
-        return Ok(None);
-    };
-    Ok(Some((
-        DriveMountProof {
-            drive_claim: device.claim,
-            changer_claim,
-            address: drive.address,
-            drive: drive.serial.clone(),
-            generation: crate::scsi::transport::DriveMountGeneration(generation),
-            media_identity,
-            map: sample.map,
-        },
-        observed.observed_at,
-    )))
+    observation.mount().await
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
