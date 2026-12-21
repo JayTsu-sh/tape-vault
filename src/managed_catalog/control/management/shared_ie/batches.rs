@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::managed_catalog::control::library_observations::{MoveInventory, StoragePlacementProof};
+use std::sync::Arc;
 
 pub(crate) use crate::client::fdb::MoveBatchRequest as PrepareMoveBatch;
 pub(super) mod dispatch;
@@ -194,7 +195,7 @@ fn prepare_key(domain: Uuid, principal: Uuid, request_id: Uuid) -> Vec<u8> {
 
 struct SourceCandidates {
     matches: Vec<ResolvedSource>,
-    uncertain: bool,
+    unknown: Vec<Arc<[MoveBatchScope]>>,
 }
 
 impl SourceCandidates {
@@ -205,9 +206,20 @@ impl SourceCandidates {
                 .is_none_or(|scope| !denied.contains(scope))
         });
         match (visible.next(), visible.next()) {
-            (None, _) => ResolvedSource::rejection(None, "shared_ie_forbidden"),
             (_, Some(_)) => ResolvedSource::rejection(None, "source_ambiguous"),
-            (Some(_), None) if self.uncertain => {
+            (None, None)
+                if self
+                    .unknown
+                    .iter()
+                    .flat_map(|scopes| scopes.iter())
+                    .any(|scope| !denied.contains(scope)) =>
+            {
+                ResolvedSource::rejection(None, "source_unverified")
+            }
+            (None, None) => ResolvedSource::rejection(None, "shared_ie_forbidden"),
+            // An unavailable inventory still blocks a positive source decision,
+            // even when its scopes were denied. Authorization is not evidence of absence.
+            (Some(_), None) if !self.unknown.is_empty() => {
                 ResolvedSource::rejection(None, "source_unverified")
             }
             (Some(one), None) => one.clone(),
@@ -228,7 +240,7 @@ impl MoveBatchPreview {
                 .into_iter()
                 .map(|one| SourceCandidates {
                     matches: vec![one],
-                    uncertain: false,
+                    unknown: Vec::new(),
                 })
                 .collect(),
             replay: true,
@@ -245,8 +257,18 @@ impl MoveBatchPreview {
     pub(crate) fn scopes(&self) -> BTreeSet<MoveBatchScope> {
         self.candidates
             .iter()
-            .flat_map(|group| &group.matches)
-            .filter_map(|item| item.scope.clone())
+            .flat_map(|group| {
+                group
+                    .matches
+                    .iter()
+                    .filter_map(|item| item.scope.clone())
+                    .chain(
+                        group
+                            .unknown
+                            .iter()
+                            .flat_map(|scopes| scopes.iter().cloned()),
+                    )
+            })
             .collect()
     }
 }
@@ -706,9 +728,10 @@ async fn resolve(
         _ => None,
     };
     let mut result = Vec::new();
+    let mut unknown_scopes = BTreeMap::<&str, Arc<[MoveBatchScope]>>::new();
     for barcode in &request.barcodes {
         let mut matches = Vec::new();
-        let mut unknown = false;
+        let mut unknown = Vec::new();
         for (serial, ns) in &candidates {
             let per_item = MoveInventory::new(tr, *ns, serial);
             let inventory = single.as_ref().unwrap_or(&per_item);
@@ -737,7 +760,33 @@ async fn resolve(
                     "source_unverified",
                 )),
                 Some(None) => {}
-                None => unknown = true,
+                None if explicit_serial.is_none() => {
+                    // Missing inventory has no verified logical owner. Ask the
+                    // gateway about the parent and existing logical scopes.
+                    // Share the bounded definition lookup across batch items.
+                    let scopes = match unknown_scopes.entry(serial.as_str()) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let parent = MoveBatchScope {
+                                library_serial: (*serial).clone(),
+                                logical_library: None,
+                            };
+                            let mut scopes = vec![parent.clone()];
+                            scopes.extend(
+                                logical_libraries::definitions_at(tr, *ns, serial)
+                                    .await?
+                                    .into_iter()
+                                    .map(|library| MoveBatchScope {
+                                        logical_library: Some(library.id),
+                                        ..parent.clone()
+                                    }),
+                            );
+                            entry.insert(scopes.into()).clone()
+                        }
+                    };
+                    unknown.push(scopes);
+                }
+                None => {}
             }
         }
         if matches.is_empty() {
@@ -758,10 +807,7 @@ async fn resolve(
                 "source_unverified",
             ));
         }
-        result.push(SourceCandidates {
-            matches,
-            uncertain: unknown && explicit_serial.is_none(),
-        });
+        result.push(SourceCandidates { matches, unknown });
     }
     Ok(MoveBatchPreview {
         candidates: result,
@@ -2510,4 +2556,113 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
         accepted["items"][3]["state"], "waiting_resource",
         "{accepted}"
     );
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn unknown_inventory_is_authorized_before_reporting_rejection() {
+    use super::tests::{new_physical_library, physical_library_in};
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (serial, domain, _, route, claim) = new_physical_library(&catalog).await;
+    let (other, _, _, other_route, other_claim) = physical_library_in(&catalog, domain).await;
+    let barcode = "T001L8";
+    let mut inventory = json!({
+        "library_serial":serial,"owner":claim.node,"round":claim.round,
+        "observed_at":chrono::Utc::now().to_rfc3339(),
+        "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
+        "num_of_slots":4,"num_of_ieslots":1,"slot_layout":{"storage_start":1001,"ie_start":101},
+        "volumes":[{"barcode":barcode,"address":1001,"element_type":2,"medium_type":1,
+            "source_address":null,"home_slot":1}],
+        "drives":[{"serial":"SIMDRV0000","address":1,"barcode":null}]
+    });
+    catalog
+        .record_changer_inventory(&serial, route, claim, &inventory)
+        .await
+        .unwrap();
+    let routes = BTreeMap::from([(serial.clone(), route), (other.clone(), other_route)]);
+    let principal = Uuid::new_v4();
+    let known = MoveBatchScope {
+        library_serial: serial.clone(),
+        logical_library: None,
+    };
+    let unknown = MoveBatchScope {
+        library_serial: other.clone(),
+        logical_library: None,
+    };
+    let request = PrepareMoveBatch {
+        management_domain: domain,
+        request_id: Uuid::new_v4(),
+        library: None,
+        barcodes: vec![barcode.into()],
+        location: "ieslot".into(),
+        pool: None,
+    };
+    for (denied, reason) in [
+        (BTreeSet::new(), "source_unverified"),
+        (BTreeSet::from([known.clone()]), "source_unverified"),
+        (BTreeSet::from([unknown.clone()]), "source_unverified"),
+        (
+            BTreeSet::from([known.clone(), unknown.clone()]),
+            "shared_ie_forbidden",
+        ),
+    ] {
+        let request = PrepareMoveBatch {
+            request_id: Uuid::new_v4(),
+            ..request.clone()
+        };
+        let preview = catalog
+            .preview_move_batch(&routes, principal, &request)
+            .await
+            .unwrap();
+        assert_eq!(
+            preview.scopes(),
+            BTreeSet::from([known.clone(), unknown.clone()])
+        );
+        let prepared = catalog
+            .prepare_move_batch(&routes, principal, &request, &preview, &denied)
+            .await
+            .unwrap();
+        assert_eq!(prepared["items"][0]["reason"], reason);
+        assert_eq!(prepared["items"][0]["state"], "rejected");
+        assert!(prepared["items"][0].get("scope").is_none());
+        let proofs = serde_json::from_value(prepared["source_proofs"].clone()).unwrap();
+        let replay = catalog
+            .preview_prepared_move_batch(principal, &request)
+            .await
+            .unwrap();
+        let (accepted, _) = catalog
+            .submit_move_batch(&routes, principal, &request, &replay, &proofs)
+            .await
+            .unwrap();
+        assert_eq!(accepted["items"][0]["state"], "rejected");
+        assert_eq!(accepted["items"][0]["reason"], reason);
+    }
+    // The authorized scope was uncertain during preview but changes before
+    // preparation. The earlier decision must not be persisted on the new facts.
+    let preview = catalog
+        .preview_move_batch(&routes, principal, &request)
+        .await
+        .unwrap();
+    inventory["library_serial"] = json!(other);
+    inventory["owner"] = json!(other_claim.node);
+    inventory["round"] = json!(other_claim.round);
+    inventory["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+    inventory["volumes"] = json!([]);
+    catalog
+        .record_changer_inventory(&other, other_route, other_claim, &inventory)
+        .await
+        .unwrap();
+    let error = catalog
+        .prepare_move_batch(
+            &routes,
+            principal,
+            &request,
+            &preview,
+            &BTreeSet::from([known]),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error.domain(), CatalogError::OwnerFenced));
 }

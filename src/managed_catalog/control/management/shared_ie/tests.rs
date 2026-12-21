@@ -204,8 +204,14 @@ async fn local_and_external_gateway_cannot_both_claim_a_catalog() {
 pub(super) async fn new_physical_library(
     catalog: &ManagedCatalog,
 ) -> (String, Uuid, Uuid, ActiveLibraryRoute, DeviceClaim) {
+    physical_library_in(catalog, Uuid::new_v4()).await
+}
+
+pub(super) async fn physical_library_in(
+    catalog: &ManagedCatalog,
+    domain: Uuid,
+) -> (String, Uuid, Uuid, ActiveLibraryRoute, DeviceClaim) {
     let serial = format!("DIRECT-{}", Uuid::new_v4());
-    let domain = Uuid::new_v4();
     let challenge = Uuid::new_v4();
     let barriers:Vec<_>=(1..=3).map(|node|json!({"version":1,"library_serial":serial,
             "challenge":challenge,"node_id":node,"term":7,"leader":2,"role":if node==2 {"Leader"} else {"Follower"},
