@@ -653,16 +653,45 @@ impl ManagedCatalog {
         cancel: bool,
         routes: &BTreeMap<String, ActiveLibraryRoute>,
     ) -> Result<Option<Value>> {
+        self.replica_archive_status_in(parent, operation, cancel, routes, false)
+            .await
+    }
+
+    pub(crate) async fn owner_archive_status(
+        &self,
+        parent: Uuid,
+        operation: Uuid,
+        routes: &BTreeMap<String, ActiveLibraryRoute>,
+    ) -> Result<Option<Value>> {
+        self.replica_archive_status_in(parent, operation, false, routes, true)
+            .await
+    }
+
+    async fn replica_archive_status_in(
+        &self,
+        parent: Uuid,
+        operation: Uuid,
+        cancel: bool,
+        routes: &BTreeMap<String, ActiveLibraryRoute>,
+        owner_query: bool,
+    ) -> Result<Option<Value>> {
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let creation = require_published(&tr, parent, routes).await?;
+                        let creation =
+                            require_published_query(&tr, parent, (!owner_query).then_some(routes))
+                                .await?;
                         let Some(mut job) = job_at(&tr, parent, operation).await? else {
                             return Ok(None);
                         };
                         if matches!(job.state, ArchivePhase::Cancelled | ArchivePhase::Committed) {
                             return Ok(Some(view(parent, &creation, &job)));
+                        }
+                        // Polling a nonterminal job can publish a version or
+                        // release permits. Keep the full local admission gate.
+                        if owner_query {
+                            require_configured(&creation.input, routes)?;
                         }
                         job.require_original_members(&creation.input.members)?;
                         let mut progressed = cancel && job.state.request_cancellation();

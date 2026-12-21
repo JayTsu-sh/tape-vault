@@ -95,11 +95,17 @@ async fn archive_status(ctx: &Context, id: Uuid, operation: Uuid, cancel: bool) 
     let Ok(_permit) = ctx.admin_requests.clone().try_acquire_owned() else {
         return unavailable("http_busy");
     };
-    match ctx
-        .catalog
-        .replica_archive_status(id, operation, cancel, &ctx.routes_snapshot())
-        .await
-    {
+    let routes = ctx.routes_snapshot();
+    let status = if !cancel && ctx.owner.is_some() {
+        ctx.catalog
+            .owner_archive_status(id, operation, &routes)
+            .await
+    } else {
+        ctx.catalog
+            .replica_archive_status(id, operation, cancel, &routes)
+            .await
+    };
+    match status {
         Ok(Some(value)) => archive_response(value),
         Ok(None) => not_found(),
         Err(problem) => error(problem),

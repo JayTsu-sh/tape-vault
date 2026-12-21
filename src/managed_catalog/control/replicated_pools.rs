@@ -765,6 +765,24 @@ mod query_tests {
             ));
         }
 
+        let operation = Uuid::new_v4();
+        let archive = crate::replicated_pool::ReplicatedArchive {
+            operation,
+            path: "/cancelled".into(),
+            previous: None,
+            size: 1,
+            sha256: [42; 32],
+        };
+        catalog
+            .admit_replica_archive(id, &archive, &routes)
+            .await
+            .unwrap();
+        let terminal = catalog
+            .replica_archive_status(id, operation, true, &routes)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(terminal["status"], "cancelled");
         let first_member = &input.members[0].library_serial;
         let partial = crate::daemon::http::catalog::drive_ha_router_with_registry(
             catalog.clone(),
@@ -787,6 +805,8 @@ mod query_tests {
             tokio::task::spawn_blocking(move || {
                 let client = FdbClient::new([address]).unwrap();
                 if let Some(mut request) = replay {
+                    let receipt = client.replicated_archive_status(id, operation).unwrap();
+                    assert_eq!(receipt["status"], "cancelled");
                     let root = client.replicated_file_stat(id, "/").unwrap().unwrap();
                     assert_eq!(root["kind"], "directory");
                     client.replicated_children(id, "/", None).unwrap();
