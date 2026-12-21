@@ -14,6 +14,9 @@ pub(crate) struct Plan {
     libraries: BTreeMap<String, Library>,
     pairs: Vec<(String, String)>,
     targets: BTreeMap<String, u64>,
+    // Solved drive targets remain valid until that physical library changes.
+    // Never promote an interim assignment to a solved plan.
+    stable: BTreeMap<String, u64>,
     revision: u64,
     pending: bool,
     worker: Option<std::sync::mpsc::Receiver<(u64, BTreeMap<String, u64>)>>,
@@ -104,12 +107,68 @@ fn provisional(
 }
 
 impl Plan {
+    fn invalidate_changed_libraries(
+        &mut self,
+        rows: &BTreeMap<String, Library>,
+        pairs: &[(String, String)],
+    ) {
+        if self.stable.is_empty() {
+            return;
+        }
+        let mut changed = BTreeSet::new();
+        for scope in rows.keys().chain(self.libraries.keys()) {
+            if let Some((library, _)) = drive_scope_parts(scope)
+                && rows.get(scope) != self.libraries.get(scope)
+            {
+                changed.insert(library);
+            }
+        }
+        // Pair order matters within one library, not across independent ones.
+        fn local_pairs(pairs: &[(String, String)]) -> BTreeMap<&str, Vec<&(String, String)>> {
+            let mut groups = BTreeMap::<_, Vec<_>>::new();
+            for pair in pairs {
+                for scope in [&pair.0, &pair.1] {
+                    if let Some((library, _)) = drive_scope_parts(scope) {
+                        groups.entry(library).or_default().push(pair);
+                    }
+                }
+            }
+            groups
+        }
+        if pairs != self.pairs {
+            let before = local_pairs(&self.pairs);
+            let after = local_pairs(pairs);
+            for library in before.keys().chain(after.keys()) {
+                if before.get(library) != after.get(library) {
+                    changed.insert(*library);
+                }
+            }
+        }
+        self.stable.retain(|scope, _| {
+            drive_scope_parts(scope).is_some_and(|(library, _)| !changed.contains(library))
+        });
+    }
+
+    fn install(&mut self, mut targets: BTreeMap<String, u64>) {
+        // Global tie breakers can change while a healthy move is waiting for
+        // its stability interval. Preserve the whole feasible local solution.
+        targets.extend(self.stable.clone());
+        self.stable = targets
+            .iter()
+            .filter(|(scope, _)| drive_scope_parts(scope).is_some())
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        self.targets = targets;
+        self.pending = false;
+    }
+
     pub(crate) fn resolve(
         &mut self,
         libraries: BTreeMap<String, Library>,
         pairs: Vec<(String, String)>,
     ) -> &BTreeMap<String, u64> {
         if self.libraries != libraries || self.pairs != pairs {
+            self.invalidate_changed_libraries(&libraries, &pairs);
             self.revision += 1;
             self.pending = libraries.len() > 32
                 || pairs.len() > 1
@@ -118,11 +177,12 @@ impl Plan {
                     .map(|row| row.candidates.len())
                     .sum::<usize>()
                     > 192;
-            self.targets = if self.pending {
-                provisional(&libraries, &pairs)
+            if self.pending {
+                self.targets = provisional(&libraries, &pairs);
+                self.targets.extend(self.stable.clone());
             } else {
-                compute(libraries.clone(), pairs.clone())
-            };
+                self.install(compute(libraries.clone(), pairs.clone()));
+            }
             self.libraries = libraries;
             self.pairs = pairs;
         }
@@ -131,8 +191,7 @@ impl Plan {
                 Ok((version, targets)) => {
                     self.worker = None;
                     if version == self.revision {
-                        self.targets = targets;
-                        self.pending = false;
+                        self.install(targets);
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return &self.targets,
@@ -397,6 +456,42 @@ fn augment(graph: &mut [Vec<Edge>], sink: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn healthy_spread_survives_other_library_changes() {
+        let mut plan = Plan::default();
+        let a = "@drive/A/a";
+        let b = "@drive/A/b";
+        let mut rows = libraries(&[(a, &[1, 2, 3], Some(1)), (b, &[1, 2, 3], Some(1))]);
+        for i in 0..32 {
+            rows.insert(
+                format!("@drive/B/{i}"),
+                Library {
+                    owner: Some(1),
+                    candidates: [1, 2, 3].into(),
+                },
+            );
+        }
+        for i in 0..4 {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                plan.resolve(rows.clone(), vec![]);
+                if !plan.pending {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let expected = (plan.targets[a], plan.targets[b]);
+            assert_ne!(expected.0, expected.1);
+            rows.get_mut("@drive/B/0").unwrap().candidates = if i % 2 == 0 {
+                [1, 2].into()
+            } else {
+                [1, 2, 3].into()
+            };
+            let next = plan.resolve(rows.clone(), vec![]);
+            assert_eq!((next[a], next[b]), expected);
+        }
+    }
     #[test]
     fn reclaim_survives_unrelated_churn_and_counts_pinned_drives() {
         let mut input: BTreeMap<_, _> = (0..40)
