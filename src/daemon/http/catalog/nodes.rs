@@ -1,7 +1,7 @@
 #![allow(clippy::result_large_err)]
 //! Logical requests only. The Serving executor selects media and owns all
 //! physical attempts; HTTP never accepts a physical plan or a commit proof.
-use super::management::{header_scope, route};
+use super::management::header_scope;
 use super::*;
 use crate::managed_catalog::{
     FilesystemNodeTaskKind, FilesystemNodeTaskState, FilesystemNodeTaskStatus, NodeMutation,
@@ -260,12 +260,26 @@ async fn read_status(
     }
 }
 
+pub(super) async fn local_writer_route(
+    ctx: &Context,
+    serial: &str,
+) -> Result<ActiveLibraryRoute, Response> {
+    if let Some(route) = ctx.route(serial) {
+        return Ok(route);
+    }
+    queries::file_route(ctx, serial, "带库未配置").await?;
+    Err(reply(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"error":"writer_route_unavailable","dispatched":false}),
+    ))
+}
+
 pub(super) async fn prepare(
     State(ctx): State<Arc<Context>>,
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let route = match route(&ctx, &serial) {
+    let route = match local_writer_route(&ctx, &serial).await {
         Ok(value) => value,
         Err(error) => return error,
     };
@@ -351,7 +365,7 @@ pub(super) async fn admit(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let route = match route(&ctx, &serial) {
+    let route = match local_writer_route(&ctx, &serial).await {
         Ok(value) => value,
         Err(error) => return error,
     };
@@ -440,7 +454,7 @@ pub(super) async fn cancel(
     Path((serial, epoch, operation)): Path<(String, u64, String)>,
     request: Request,
 ) -> Response {
-    let route = match route(&ctx, &serial) {
+    let route = match local_writer_route(&ctx, &serial).await {
         Ok(value) => value,
         Err(error) => return error,
     };

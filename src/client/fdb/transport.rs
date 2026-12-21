@@ -215,6 +215,35 @@ impl FdbClient {
         }
     }
 
+    // Saved mutations use the status route after any uncertain dispatch.
+    pub(super) fn writer_request(
+        &self,
+        method: &str,
+        route: &str,
+        body: Option<&[u8]>,
+        headers: &[(&str, &str)],
+    ) -> Result<Response> {
+        let unknown = || ClientError::Indeterminate("变更结果未定，请查询原操作".into());
+        let response = self.retry_request_tracking(
+            method,
+            route,
+            body,
+            headers,
+            |_| true,
+            |response| {
+                let value = response.json();
+                response.status == 503
+                    && value["error"] == "writer_route_unavailable"
+                    && value["dispatched"] == false
+            },
+            || Err(unknown()),
+        )?;
+        if response.status == 408 || response.status >= 500 && response.status != 503 {
+            return Err(unknown());
+        }
+        Ok(response)
+    }
+
     pub(super) fn retry_request_tracking(
         &self,
         method: &str,
@@ -388,13 +417,16 @@ async fn exchange(
     let status = response.status().as_u16();
     let transient_onboard =
         status == 503 && path.starts_with("/admin/libraries/") && path.ends_with("/onboarding");
-    if matches!(status, 429 | 503 | 504) && !transient_onboard {
+    let writer_unavailable = status == 503
+        && matches!(method, "POST" | "DELETE")
+        && (path.starts_with("/v1/fdb/nodes/") || path.starts_with("/v1/fdb/renames/"));
+    if matches!(status, 429 | 503 | 504) && !transient_onboard && !writer_unavailable {
         return Ok(Response {
             status,
             body: Vec::new(),
         });
     }
-    let limit = if transient_onboard {
+    let limit = if transient_onboard || writer_unavailable {
         16 << 10
     } else if path.starts_with("/v1/fdb/attributes/") {
         64 << 20

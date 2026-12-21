@@ -3535,7 +3535,7 @@ async fn partial_owner_scenario(committed: bool) {
                 }
             };
             let request = root.join("mkdir");
-            let node = mounted
+            let node = reader
                 .prepare_node_mutation(
                     &serial,
                     pool,
@@ -3549,7 +3549,7 @@ async fn partial_owner_scenario(committed: bool) {
                 )
                 .unwrap();
             assert!(reader.node_mutation_status(&node).unwrap().is_none());
-            let result = mounted.run_node_mutation_saved(&request).unwrap();
+            let result = reader.run_node_mutation_saved(&request).unwrap();
             let actual = reader.node_mutation_status(&node).unwrap();
             let rename = root.join("rename");
             let spec = RenameSpec {
@@ -3564,9 +3564,9 @@ async fn partial_owner_scenario(committed: bool) {
                 },
                 no_replace: true,
             };
-            let prepared = mounted.prepare_rename(&serial, &spec, &rename).unwrap();
+            let prepared = reader.prepare_rename(&serial, &spec, &rename).unwrap();
             assert!(reader.rename_status(&prepared).unwrap().is_none());
-            let renamed = mounted.run_rename_saved(&rename).unwrap();
+            let renamed = reader.run_rename_saved(&rename).unwrap();
             let actual_rename = reader.rename_status(&prepared).unwrap();
             let FileVersion::Fdb {
                 namespace,

@@ -360,7 +360,7 @@ impl FdbClient {
         let mut status = self.rename_status(request).map_err(uncertain)?;
         if status.is_none() {
             let bytes = request.request().to_string();
-            match self.retry_request(
+            match self.writer_request(
                 "POST",
                 &format!("{}/requests", request.base()),
                 Some(bytes.as_bytes()),
@@ -418,16 +418,29 @@ impl FdbClient {
             return Ok(known);
         }
         let response = self
-            .retry_request(
+            .writer_request(
                 "DELETE",
                 &request.route(),
                 None,
                 &[("x-tapers-catalog-namespace", request.namespace())],
             )
-            .map_err(uncertain)?;
-        if response.status != 200 {
-            return Err(rejected(response));
-        }
+            .map_err(uncertain);
+        let response = match response {
+            Ok(response) if response.status == 200 => response,
+            Ok(response) => return Err(rejected(response)),
+            Err(error) => {
+                if let Some(known) = self.rename_status(&request).map_err(uncertain)?
+                    && matches!(
+                        known["status"].as_str(),
+                        Some("completed" | "cancelled" | "rejected")
+                    )
+                {
+                    saved.record_terminal(&known)?;
+                    return Ok(known);
+                }
+                return Err(error);
+            }
+        };
         let terminal = request.verify(response.json())?;
         saved.record_terminal(&terminal)?;
         Ok(terminal)
