@@ -17,6 +17,10 @@ pub(crate) struct Plan {
     // Solved drive targets remain valid until that physical library changes.
     // Never promote an interim assignment to a solved plan.
     stable: BTreeMap<String, u64>,
+    // First assignments observed while this solve is outstanding. An
+    // assignment still protects the live device, but is not yet a reason
+    // for the solver to prefer an unbalanced plan.
+    interim: BTreeSet<String>,
     revision: u64,
     pending: bool,
     worker: Option<std::sync::mpsc::Receiver<(u64, BTreeMap<String, u64>)>>,
@@ -132,10 +136,13 @@ fn provisional(
             }
         }
     }
-    for (scope, row) in rows {
-        if result.contains_key(scope) {
-            continue;
-        }
+    // Leave scarce paths their feasible slots before flexible scopes.
+    let mut unassigned: Vec<_> = rows
+        .iter()
+        .filter(|(scope, _)| !result.contains_key(*scope))
+        .collect();
+    unassigned.sort_by_key(|(_, row)| row.candidates.len());
+    for (scope, row) in unassigned {
         let library = drive_scope_parts(scope).map_or("", |v| v.0);
         if let Some(node) = row.candidates.iter().copied().min_by_key(|n| {
             (
@@ -232,7 +239,20 @@ impl Plan {
         inputs
     }
 
+    fn solver_inputs(&self) -> BTreeMap<String, Library> {
+        let mut inputs = self.inputs();
+        for scope in &self.interim {
+            if let Some(row) = inputs.get_mut(scope) {
+                row.owner = None;
+            }
+        }
+        inputs
+    }
+
     fn install(&mut self, targets: BTreeMap<String, u64>) {
+        // Raft may apply the first assignment after this result arrives.
+        self.interim
+            .retain(|scope| self.libraries[scope].owner.is_none());
         self.stable = targets
             .iter()
             .filter(|(scope, _)| drive_scope_parts(scope).is_some())
@@ -248,6 +268,14 @@ impl Plan {
         pairs: Vec<(String, String)>,
     ) -> &BTreeMap<String, u64> {
         if self.libraries != libraries || self.pairs != pairs {
+            // Several revisions can be in flight before the first Raft
+            // writeback. Track the scope, not just the last proposed node.
+            self.interim.retain(|scope| {
+                libraries.get(scope).is_some_and(|new| {
+                    let old = &self.libraries[scope];
+                    old.owner.is_none() || old.owner == new.owner
+                })
+            });
             self.invalidate_changed_libraries(&libraries, &pairs);
             self.revision += 1;
             self.pending = libraries.len() > 32
@@ -265,8 +293,16 @@ impl Plan {
                 } else {
                     provisional(&self.inputs(), &self.pairs)
                 };
+                for (scope, row) in &self.libraries {
+                    if row.owner.is_none()
+                        && drive_scope_parts(scope).is_some()
+                        && self.targets.contains_key(scope)
+                    {
+                        self.interim.insert(scope.clone());
+                    }
+                }
             } else {
-                self.install(compute(self.inputs(), self.pairs.clone()));
+                self.install(compute(self.solver_inputs(), self.pairs.clone()));
             }
         }
         if let Some(worker) = &self.worker {
@@ -284,7 +320,7 @@ impl Plan {
         if self.pending && self.worker.is_none() {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             let revision = self.revision;
-            let inputs = self.inputs();
+            let inputs = self.solver_inputs();
             let pairs = self.pairs.clone();
             if std::thread::Builder::new()
                 .name("drive-placement".into())
@@ -707,6 +743,82 @@ mod tests {
         let targets = plan.resolve(rows, pairs);
         assert_eq!((targets[a], targets[b], targets["@drive/B/0"]), (2, 2, 3));
     }
+    #[test]
+    fn cold_start_balances_constrained_libraries_after_writeback() {
+        for (overlapping, late, change) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            let mut rows = BTreeMap::new();
+            for i in 0..18 {
+                let row = Library {
+                    owner: None,
+                    candidates: if overlapping {
+                        match i {
+                            0 => [1, 2].into(),
+                            1 | 2 => [1, 3].into(),
+                            _ => [i % 3 + 1].into(),
+                        }
+                    } else if i < 6 {
+                        [1, 2, 3].into()
+                    } else {
+                        [1, 2].into()
+                    },
+                };
+                rows.insert(format!("L{i:02}"), row.clone());
+                rows.insert(format!("@drive/L{i:02}/0"), row);
+            }
+            let load = |targets: &BTreeMap<String, u64>| {
+                let mut counts = [0; 3];
+                for (scope, node) in targets {
+                    if scope.starts_with("@drive/") {
+                        counts[*node as usize - 1] += 1;
+                    }
+                }
+                counts
+            };
+            let mut plan = Plan::default();
+            let (tx, rx) = std::sync::mpsc::channel();
+            plan.worker = Some(rx);
+            let first = plan.resolve(rows.clone(), vec![]).clone();
+            assert!(plan.pending);
+            if change {
+                rows.get_mut("@drive/L00/0").unwrap().candidates.insert(3);
+                plan.resolve(rows.clone(), vec![]);
+            }
+            let mut tx = Some(tx);
+            if late {
+                drop(tx.take());
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while plan.pending {
+                    plan.resolve(rows.clone(), vec![]);
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                assert_eq!(load(&plan.targets), [6; 3]);
+            }
+            for (scope, row) in &mut rows {
+                row.owner = Some(first[scope]);
+            }
+            plan.resolve(rows.clone(), vec![]);
+            drop(tx);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while plan.pending {
+                plan.resolve(rows.clone(), vec![]);
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            if !overlapping {
+                assert_eq!(load(&first), [6; 3]);
+            }
+            assert_eq!(load(&plan.targets), [6; 3], "first={:?}", load(&first));
+        }
+    }
+
     #[test]
     fn paired_placement_counts_constrained_spread() {
         for prior in [None, Some(3)] {
