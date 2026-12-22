@@ -237,6 +237,17 @@ async fn active_at(
     }
     Ok((state, record))
 }
+pub(super) async fn loaded_for_inventory_at(tr: &Transaction, import: &TapeImport) -> Result<bool> {
+    let Some(record) = read_at(tr, import).await? else {
+        return Ok(false);
+    };
+    if record.phase != TapeImportLoadPhase::Loaded {
+        return Ok(false);
+    }
+    require_plan_scope(tr, import, &record.plan).await?;
+    Ok(true)
+}
+
 pub(super) async fn planned_drive(
     tr: &Transaction,
     import: &TapeImport,

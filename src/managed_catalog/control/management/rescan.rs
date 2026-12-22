@@ -45,6 +45,7 @@ async fn start_rescan_at(
     owner: u64,
     request: &ManagementRequest,
     mut task: Value,
+    changer_route: Option<ActiveLibraryRoute>,
 ) -> Result<Value> {
     if !matches!(task["status"].as_str(), Some("queued" | "running")) {
         return Ok(task);
@@ -59,7 +60,11 @@ async fn start_rescan_at(
     } else {
         claim.require_owned(tr).await?;
     }
-    native_device::require_library_available(tr, ns, serial).await?;
+    if let Some(route) = changer_route {
+        require_changer_inventory_available(tr, ns, serial, route).await?;
+    } else {
+        native_device::require_library_available(tr, ns, serial).await?;
+    }
     if task["status"] != "running" || task["owner_epoch"] != owner {
         task["status"] = json!("running");
         task["owner_epoch"] = json!(owner);
@@ -109,10 +114,40 @@ pub(in crate::managed_catalog) async fn require_changer_inflight_at(
     require_changer(tr, ns, serial, claim).await
 }
 
+async fn require_changer_inventory_available(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    route: ActiveLibraryRoute,
+) -> Result<()> {
+    match native_device::require_library_available(tr, ns, serial).await {
+        Ok(()) => return Ok(()),
+        Err(CatalogError::PoolBusy) => {}
+        Err(error) => return Err(error),
+    }
+    let Some(import) = moves::pending_at(tr, ns, serial).await? else {
+        return Err(CatalogError::PoolBusy);
+    };
+    if !tape_import::loaded_for_inventory_at(tr, route, &import).await? {
+        return Err(CatalogError::PoolBusy);
+    }
+    reclaim::require_media_idle_at(tr, ns, serial).await?;
+    reclaim::require_layout_idle_at(tr, ns, serial).await?;
+    if automatic_media::pending_at(tr, ns, serial).await?.is_some()
+        || crate::managed_catalog::drive_ownership::recall::pending(tr, ns, serial)
+            .await?
+            .is_some()
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    Ok(())
+}
+
 async fn next_rescan_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
+    route: ActiveLibraryRoute,
 ) -> Result<Option<(ManagementRequest, Value)>> {
     if let Some(current) = exclusion::current_at(tr, ns, serial).await? {
         if current["kind"] != "library-rescan" {
@@ -128,7 +163,9 @@ async fn next_rescan_at(
         }
         return Ok(Some((request, task)));
     }
-    if moves::pending_at(tr, ns, serial).await?.is_some() {
+    if let Some(task) = moves::pending_at(tr, ns, serial).await?
+        && !tape_import::loaded_for_inventory_at(tr, route, &task).await?
+    {
         return Ok(None);
     }
     queued_changer_task_at(tr, ns, serial, "library-rescan").await
@@ -353,12 +390,14 @@ impl ManagedCatalog {
                             return Ok(None);
                         }
                         // A sealed release has already drained the queue, so leave it to the release actor.
-                        let Some((request, task)) = next_rescan_at(&tr, ns, serial).await? else {
+                        let Some((request, task)) = next_rescan_at(&tr, ns, serial, route).await?
+                        else {
                             return Ok(None);
                         };
                         require_changer_inflight_at(&tr, ns, serial, claim).await?;
                         rescan_request(serial, route, &request)?;
-                        start_rescan_at(&tr, serial, claim.round, &request, task).await?;
+                        start_rescan_at(&tr, serial, claim.round, &request, task, Some(route))
+                            .await?;
                         Ok(Some(request))
                     }
                     .await,
@@ -440,7 +479,7 @@ impl ManagedCatalog {
                     async {
                         routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
                         let task = original_task(&tr, serial, request).await?;
-                        start_rescan_at(&tr, serial, owner, request, task).await
+                        start_rescan_at(&tr, serial, owner, request, task, None).await
                     }
                     .await,
                 )

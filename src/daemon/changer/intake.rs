@@ -45,12 +45,19 @@ impl Worker {
             .tape_import_load_progress(&import, claim.round)
             .await
             .map_err(super::catalog)?;
+        if progress
+            .as_ref()
+            .is_some_and(|progress| progress.phase == TapeImportLoadPhase::Loaded)
+        {
+            if !self.poll_rescan(active, permit).await? {
+                self.refresh_inventory(active, permit).await?;
+            }
+            return Ok(true);
+        }
         if progress.as_ref().is_some_and(|progress| {
             matches!(
                 progress.phase,
-                TapeImportLoadPhase::Moved
-                    | TapeImportLoadPhase::LoadIssued
-                    | TapeImportLoadPhase::Loaded
+                TapeImportLoadPhase::Moved | TapeImportLoadPhase::LoadIssued
             )
         }) {
             return Ok(true);
