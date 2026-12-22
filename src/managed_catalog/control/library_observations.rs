@@ -149,6 +149,19 @@ struct ElementSample {
     storage_media: BTreeMap<u16, Uuid>,
 }
 
+impl ElementSample {
+    fn contains_outside_ie(&self, identity: Uuid, except: Option<u16>) -> bool {
+        self.storage_media
+            .values()
+            .chain(self.drive_media.values())
+            .any(|id| *id == identity)
+            || self
+                .ie_media
+                .iter()
+                .any(|(address, id)| Some(*address) != except && *id == identity)
+    }
+}
+
 async fn element_sample_at(
     tr: &Transaction,
     ns: Uuid,
@@ -1096,6 +1109,7 @@ pub(super) async fn export_pickup_inventory_at(
     ns: Uuid,
     serial: &str,
     plan: &crate::managed_catalog::MovePlan,
+    original: Uuid,
 ) -> Result<ExportPickupInventory> {
     let (changer, inventory) = current_changer_inventory_at(tr, ns, serial)
         .await?
@@ -1107,11 +1121,13 @@ pub(super) async fn export_pickup_inventory_at(
         .await?
         .filter(|sample| sample.map == plan.map)
         .ok_or(CatalogError::Invalid("当前库存缺少原地址布局证明"))?;
-    if observation.volumes.iter().any(|row| {
-        row.element_type == 1
-            || row.address == source
-            || (row.address != address && row.barcode == plan.barcode)
-    }) {
+    if sample.contains_outside_ie(original, None)
+        || observation.volumes.iter().any(|row| {
+            row.element_type == 1
+                || row.address == source
+                || (row.address != address && row.barcode == plan.barcode)
+        })
+    {
         return Err(CatalogError::Invalid("完整库存与原取走结论不符"));
     }
     let placement = placement_generation_at(tr, ns, serial, address, &observation.observed_at)
@@ -1130,6 +1146,9 @@ pub(super) async fn export_pickup_inventory_at(
                     !id.is_nil() && row.element_type == 3 && matches!(row.medium_type, Some(1 | 4))
                 })
                 .ok_or(CatalogError::Invalid("当前介质缺少可核对的 I/E 实物身份"))?;
+            if sample.contains_outside_ie(identity, Some(address)) {
+                return Err(CatalogError::Invalid("当前放入的实物身份在库内重复"));
+            }
             Ok::<_, CatalogError>(ReplacementMedium {
                 barcode: row.barcode.clone(),
                 identity,
