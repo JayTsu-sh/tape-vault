@@ -22,7 +22,7 @@ impl Worker {
             .await
             .map_err(super::catalog)?;
         let intake = catalog
-            .next_changer_media_import(&control.serial, control.route, claim)
+            .next_changer_media_import(&control.serial, control.route, claim, &self.drives)
             .await;
         let Some(import) = (match intake {
             Err(error)
