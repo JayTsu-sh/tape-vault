@@ -2835,7 +2835,7 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
         storage_start: 1001,
         storage_count: 7,
         ie_start: 101,
-        ie_count: 1,
+        ie_count: 256,
         dt_start: 1,
         dt_count: 1,
     };
@@ -2847,7 +2847,7 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
         &SharedIeLayout {
             robot_only: false,
             generation: layout,
-            slots: BTreeSet::from([101]),
+            slots: map.shared_ie_addresses().unwrap(),
         },
     )
     .unwrap();
@@ -2903,7 +2903,7 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
     let inventory = json!({
         "library_serial":serial,"owner":claim.node,"round":claim.round,"observed_at":at,
         "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
-        "num_of_slots":7,"num_of_ieslots":1,"slot_layout":{"storage_start":1001,"ie_start":101},
+        "num_of_slots":7,"num_of_ieslots":256,"slot_layout":{"storage_start":1001,"ie_start":101},
         "move_map":map,"volumes":volumes,"drives":[{"serial":"SIMDRV0000","address":1,"barcode":null}]
     });
     catalog
@@ -3033,18 +3033,63 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
         },
     )
     .unwrap();
+    // Test the full supported I/E layout, including blocked slots at opposite
+    // ends and across the polling page boundary.
+    let reserved = physical_key(&serial, b's', &101u16.to_be_bytes());
+    let reservation = Uuid::new_v4();
+    tr.set(&reserved, reservation.as_bytes());
+    let deposit_key = door::deposit_key(&serial, 132);
+    write(
+        &tr,
+        &deposit_key,
+        &door::Deposit {
+            generation: Uuid::new_v4(),
+            layout,
+            barcode: "DEPOSITL8".into(),
+            placement: [9; 24],
+            quarantined: false,
+            media_identity: Some(Uuid::new_v4()),
+        },
+    )
+    .unwrap();
+    let quarantine = door::isolate(&tr, &serial, 133, layout).await.unwrap();
+    let last = physical_key(&serial, b's', &356u16.to_be_bytes());
+    tr.set(&last, reservation.as_bytes());
     tr.commit().await.unwrap();
-    let jobs = match catalog
+    let started = std::time::Instant::now();
+    let work = catalog
         .shared_export_work(&serial, route, claim, domain)
-        .await
-        .unwrap()
-    {
+        .await;
+    eprintln!("full I/E layout poll elapsed={:?}", started.elapsed());
+    let jobs = match work.unwrap() {
         dispatch::ExportWork::Waiting(jobs) => jobs,
         _ => panic!("waiting export must not acquire a mechanical gate"),
     };
     assert_eq!(jobs.len(), 1);
-    assert!(matches!(&jobs[0], dispatch::QueuedMove::Export(job) if job.barcode == "NEWL8"));
+    let dispatch::QueuedMove::Export(job) = &jobs[0] else {
+        panic!("expected export")
+    };
+    assert_eq!(job.barcode, "NEWL8");
+    assert_eq!(
+        job.targets,
+        (101..=356)
+            .filter(|address| ![101, 132, 133, 356].contains(address))
+            .collect::<Vec<_>>()
+    );
     let tr = catalog.db.create_trx().unwrap();
+    assert_eq!(
+        tr.get(&reserved, false).await.unwrap().as_deref(),
+        Some(reservation.as_bytes().as_slice())
+    );
+    assert!(door::deposit_at(&tr, &serial, 132).await.unwrap().is_some());
+    assert_eq!(
+        door::quarantine_case_at(&tr, &serial, 133).await.unwrap(),
+        Some(quarantine)
+    );
+    assert_eq!(
+        tr.get(&last, false).await.unwrap().as_deref(),
+        Some(reservation.as_bytes().as_slice())
+    );
     assert_eq!(
         tr.get(&bad, false).await.unwrap().as_deref(),
         Some(b"invalid waiting index".as_slice())
@@ -3059,6 +3104,43 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
     );
     drop(tr);
     let tr = catalog.db.create_trx().unwrap();
+    let corrupt_deposit = door::deposit_key(&serial, 354);
+    tr.set(&corrupt_deposit, b"invalid deposit");
+    tr.commit().await.unwrap();
+    assert!(
+        matches!(catalog.shared_export_work(&serial, route, claim, domain).await, Err(error) if matches!(error.domain(), CatalogError::Corrupt(_)))
+    );
+    let tr = catalog.db.create_trx().unwrap();
+    assert_eq!(
+        tr.get(&corrupt_deposit, false).await.unwrap().as_deref(),
+        Some(b"invalid deposit".as_slice())
+    );
+    let batch_id = Uuid::parse_str(
+        prepared["batch_id"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("batch-")
+            .unwrap(),
+    )
+    .unwrap();
+    let key = accepted_key(domain, principal, batch_id);
+    let mut saved: AcceptedBatch = read(&tr, &key).await.unwrap().unwrap();
+    let deadline = saved.queue_deadline;
+    saved.queue_deadline = chrono::Utc::now().timestamp() - 1;
+    write(&tr, &key, &saved).unwrap();
+    tr.commit().await.unwrap();
+    // An expired task must remain visible for settlement even if an
+    // unrelated target proof cannot be decoded.
+    let work = catalog
+        .shared_export_work(&serial, route, claim, domain)
+        .await
+        .unwrap();
+    assert!(matches!(work, dispatch::ExportWork::Waiting(jobs)
+        if matches!(jobs.as_slice(), [dispatch::QueuedMove::Export(job)] if job.targets.is_empty() && job.return_home.is_none())));
+    let tr = catalog.db.create_trx().unwrap();
+    saved.queue_deadline = deadline;
+    write(&tr, &key, &saved).unwrap();
+    tr.clear(&corrupt_deposit);
     for order in 4..=200 {
         tr.set(&queue_key(&serial, order), b"invalid");
     }
@@ -3409,6 +3491,37 @@ async fn expiry_pages_advance_past_live_waits_while_mechanical_gate_is_busy() {
         .unwrap();
         keys.push(accepted_key(domain, principal, batch));
     }
+    let started = std::time::Instant::now();
+    let work = catalog
+        .shared_export_work(&serial, route, claim, domain)
+        .await
+        .unwrap();
+    eprintln!(
+        "full 100-item scheduling poll elapsed={:?}",
+        started.elapsed()
+    );
+    let dispatch::ExportWork::Waiting(jobs) = work else {
+        panic!("unexpected mechanical gate")
+    };
+    assert_eq!(jobs.len(), 100);
+    for (index, job) in jobs.iter().enumerate() {
+        assert!(
+            matches!(job, dispatch::QueuedMove::Export(job) if job.barcode == format!("T{index:03}L8") && job.targets == [101])
+        );
+    }
+    let tr = catalog.db.create_trx().unwrap();
+    let started = std::time::Instant::now();
+    assert!(
+        strict_return_sources(&tr, ns, &serial, domain)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    eprintln!(
+        "full 100-item strict source proof elapsed={:?}",
+        started.elapsed()
+    );
+    drop(tr);
     let gate = native_device::library_gate(ns, &serial);
     let mechanical =
         json!({"version":1,"epoch":1,"operation":Uuid::new_v4(),"fingerprint":"a".repeat(64)})

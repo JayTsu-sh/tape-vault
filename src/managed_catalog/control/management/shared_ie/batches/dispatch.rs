@@ -1,6 +1,9 @@
 //! Shared export uses the physical mechanical gate used by ordinary tasks.
 use super::*;
 use crate::scsi::transport::IeLockState;
+use futures_util::{StreamExt, stream};
+
+const POLL_READ_CONCURRENCY: usize = 32;
 
 mod reconciliation;
 pub(crate) use reconciliation::{
@@ -387,6 +390,34 @@ async fn export_task(tr: &Transaction, gate: ExportDispatch) -> Result<Option<Va
     ))
 }
 
+// All slot proof reads share the polling transaction and read version.
+async fn free_export_targets(
+    tr: &Transaction,
+    serial: &str,
+    layout: &SharedIeLayout,
+) -> Result<Vec<u16>> {
+    let mut checks = Box::pin(
+        stream::iter(layout.slots.iter().copied())
+            .map(|address| async move {
+                let free = tr
+                    .get(&physical_key(serial, b's', &address.to_be_bytes()), false)
+                    .await?
+                    .is_none()
+                    && door::deposit_at(tr, serial, address).await?.is_none()
+                    && door::quarantine_case_at(tr, serial, address)
+                        .await?
+                        .is_none();
+                Ok::<_, CatalogError>(free.then_some(address))
+            })
+            .buffered(POLL_READ_CONCURRENCY),
+    );
+    let mut targets = Vec::new();
+    while let Some(check) = checks.next().await {
+        targets.extend(check?);
+    }
+    Ok(targets)
+}
+
 async fn return_target(
     tr: &Transaction,
     serial: &str,
@@ -526,11 +557,20 @@ impl ManagedCatalog {
         let mut jobs = Vec::new();
         let available = rows.is_empty() || library_available(&tr, ns, serial).await?;
         let now = chrono::Utc::now().timestamp();
-        for (key, raw) in rows {
+        // Bound independent queue proof reads as well as slot reads. The
+        // ordered stream retains FIFO even if later point reads finish first.
+        let mut candidates = Box::pin(
+            stream::iter(rows)
+                .map(|(key, raw)| {
+                    let tr = &tr;
+                    async move { validated_waiter(tr, ns, serial, domain, &key, &raw).await }
+                })
+                .buffered(POLL_READ_CONCURRENCY),
+        );
+        while let Some(candidate) = candidates.next().await {
             // No mutations or gate acquisition occur during this scan.
             // Skip only corrupt unarmed rows; leave their durable evidence
             // and all conflict checks of the eventual admission intact.
-            let candidate = validated_waiter(&tr, ns, serial, domain, &key, &raw).await;
             let (index, batch, pos) = match candidate {
                 Ok(candidate) => candidate,
                 Err(error)
@@ -549,7 +589,8 @@ impl ManagedCatalog {
             if batch.items[pos].state == BatchItemState::Dispatching {
                 continue;
             }
-            if !available && batch.queue_deadline > now {
+            let expired = batch.queue_deadline <= now;
+            if !available && !expired {
                 continue;
             }
             let operation = index.item;
@@ -569,22 +610,9 @@ impl ManagedCatalog {
                 return Err(CatalogError::OwnerFenced);
             }
             // Intake, drive jobs and returns never need a free export slot.
-            if source.returning.is_none() && export_targets.is_none() {
-                let mut targets = Vec::new();
-                for &address in &layout.slots {
-                    if tr
-                        .get(&physical_key(serial, b's', &address.to_be_bytes()), false)
-                        .await?
-                        .is_none()
-                        && door::deposit_at(&tr, serial, address).await?.is_none()
-                        && door::quarantine_case_at(&tr, serial, address)
-                            .await?
-                            .is_none()
-                    {
-                        targets.push(address);
-                    }
-                }
-                export_targets = Some(targets);
+            // Expired work is only returned for terminal settlement.
+            if !expired && source.returning.is_none() && export_targets.is_none() {
+                export_targets = Some(free_export_targets(&tr, serial, layout).await?);
             }
             jobs.push(QueuedMove::Export(Box::new(QueuedExport {
                 queue_deadline: batch.queue_deadline,
@@ -597,10 +625,12 @@ impl ManagedCatalog {
                 robot_only: source.placement.robot_map.is_some(),
                 returning: source.returning.is_some(),
                 return_home: match source.returning {
-                    Some((_, home)) => return_target(&tr, serial, source, scope, home).await?,
-                    None => None,
+                    Some((_, home)) if !expired => {
+                        return_target(&tr, serial, source, scope, home).await?
+                    }
+                    _ => None,
                 },
-                targets: if source.returning.is_some() {
+                targets: if expired || source.returning.is_some() {
                     Vec::new()
                 } else {
                     export_targets.clone().unwrap_or_default()
