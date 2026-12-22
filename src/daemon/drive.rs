@@ -336,6 +336,9 @@ impl Worker {
             Ok(true) => {}
             Ok(false) => return Ok(()),
             Err(error) => {
+                if reservation::ownership_lost(&error) {
+                    permit.close(active.claim.round);
+                }
                 self.clear_onboard_proof(active).await;
                 active.onboard_proof = None;
                 return Err(error);
@@ -435,7 +438,10 @@ impl Worker {
                     &self.drive,
                     claim,
                     &observed,
-                    scope.filter(|scope| scope.is_bound_to(&device)),
+                    match scope {
+                        Some(path) if path.is_bound_to(&device)? => Some(path),
+                        _ => None,
+                    },
                 )
                 .await
                 .map_err(catalog)?;
@@ -1976,6 +1982,20 @@ mod onboard_proof_tests {
             *pending.lock().unwrap() = Some(notice);
             reservation::verify_holder(&device, claim.reservation()).unwrap();
         }
+        let mut missed = Vec::new();
+        for fault in [
+            ReadFault::EmptyThenFailure,
+            ReadFault::LostInquiry,
+            ReadFault::EmptyKeys,
+            ReadFault::ForeignTarget,
+        ] {
+            *pending.lock().unwrap() = Some(fault);
+            let result = verify_onboard_holder(&device, claim, &permit);
+            if !matches!(result,Err(ref e) if reservation::ownership_lost(e)) {
+                missed.push((fault, result));
+            }
+        }
+        assert!(missed.is_empty(), "{missed:?}");
         let mut accepted = Vec::new();
         for fault in [
             ReadFault::ForeignInitiator,

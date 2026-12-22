@@ -279,6 +279,9 @@ impl Worker {
                 active.claim.reservation(),
                 active.device.fence_nexus,
             ) {
+                if reservation::ownership_lost(&error) {
+                    permit.close(active.claim.round);
+                }
                 self.clear_onboard_proof(active).await;
                 active.onboard_check = None;
                 if !reservation::ownership_lost(&error) && !is_superseded_round_error(&error) {
@@ -497,7 +500,10 @@ impl Worker {
                     control.route,
                     claim,
                     &observed,
-                    scope.filter(|scope| scope.is_bound_to(&device)),
+                    match scope {
+                        Some(path) if path.is_bound_to(&device)? => Some(path),
+                        _ => None,
+                    },
                 )
                 .await
                 .map_err(catalog)?;
@@ -1824,14 +1830,19 @@ mod onboard_tests {
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟机械手与驱动器"]
     async fn successor_settles_original_recall_while_library_release_drains() {
-        exercise_release_and_reload(false).await;
+        exercise_release_and_reload(false, false).await;
     }
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟设备"]
     async fn reload_lost_register_reply_fences_successor_even_without_a_holder() {
-        exercise_release_and_reload(true).await;
+        exercise_release_and_reload(true, false).await;
     }
-    async fn exercise_release_and_reload(register_took_effect: bool) {
+    #[tokio::test]
+    #[ignore = "隔离 FDB 和模拟设备"]
+    async fn reload_lost_authority_after_reserve_cannot_publish() {
+        exercise_release_and_reload(false, true).await;
+    }
+    async fn exercise_release_and_reload(register_took_effect: bool, lost_after_reserve: bool) {
         use crate::logical_library::{CreateLogicalLibrary, LogicalLibraryResources};
         use crate::managed_catalog::{
             DriveReadOwner, LibraryHandoffPhase, LogicalLibraryCreation, PoolRecord,
@@ -2105,6 +2116,7 @@ mod onboard_tests {
         enum Visibility {
             Conflict,
             LoseReserveReply,
+            LoseOnRead(std::cell::Cell<bool>),
             Full,
             Hidden,
             InvalidRtpi,
@@ -2124,9 +2136,10 @@ mod onboard_tests {
             fn pr_target_port(&self) -> Option<FcTargetPort> {
                 match self.2 {
                     Visibility::Hidden => None,
-                    Visibility::Conflict | Visibility::LoseReserveReply | Visibility::Full => {
-                        self.0.pr_target_port()
-                    }
+                    Visibility::Conflict
+                    | Visibility::LoseReserveReply
+                    | Visibility::LoseOnRead(_)
+                    | Visibility::Full => self.0.pr_target_port(),
                     Visibility::InvalidRtpi => Some(FcTargetPort {
                         relative_id: Some(0),
                         ..self.0.pr_target_port()?
@@ -2134,6 +2147,14 @@ mod onboard_tests {
                 }
             }
             fn execute_read(&self, c: &[u8], buf: &mut [u8], t: u32) -> Result<ScsiResult> {
+                if let Visibility::LoseOnRead(flag) = &self.2
+                    && flag.replace(false)
+                {
+                    return Err(crate::error::TapeError::OwnershipLost {
+                        device: self.identity().into(),
+                        detail: "reserve readback".into(),
+                    });
+                }
                 self.0.execute_read(c, buf, t)
             }
             fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
@@ -2154,6 +2175,11 @@ mod onboard_tests {
                             device: self.identity().into(),
                         },
                     ));
+                }
+                if let Visibility::LoseOnRead(flag) = &self.2 {
+                    let reply = self.0.execute_write(c, buf, t).unwrap();
+                    flag.set(c[1] & 31 == 1);
+                    return ScsiWriteDispatch::Dispatched(Ok(reply));
                 }
                 if matches!(self.2, Visibility::LoseReserveReply) {
                     let reply = self.0.execute_write(c, buf, t).unwrap();
@@ -2290,6 +2316,27 @@ mod onboard_tests {
                 ),
                 (false, LibraryHandoffPhase::Acquiring)
             );
+        }
+        if lost_after_reserve {
+            let outcome = fence_acquire(
+                &worker.control,
+                &serial,
+                &Refuse(
+                    &devices.changer_as(3),
+                    None,
+                    Visibility::LoseOnRead(std::cell::Cell::new(false)),
+                ),
+                another,
+            )
+            .await;
+            assert!(
+                matches!(&outcome,Err(e) if reservation::ownership_lost(e)),
+                "{outcome:?}"
+            );
+            assert!(
+                matches!(catalog.device_acquire_work(&serial,route,&serial).await.unwrap(),Some((crate::managed_catalog::DeviceAcquireWork::Issued(id,owner),_)) if id==acquire && owner==another)
+            );
+            return;
         }
         assert_eq!(
             fence_acquire(

@@ -100,7 +100,10 @@ fn read_holder_check_falls_back_once_and_detects_holder_loss() {
     assert_eq!(drive.0.borrow().len(), 2);
     let error = check.verify(&drive, key, || Ok(())).unwrap_err();
     assert!(reservation::ownership_lost(&error));
-    assert_eq!(drive.0.borrow().len(), 0);
+    // READ KEYS already excluded our key. No further CDB is permitted.
+    let pending = drive.0.borrow();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending.as_slice()[0].0, cdb::persistent_reserve_in(1, 1024));
 }
 
 #[test]

@@ -64,11 +64,7 @@ pub(super) fn fc_target_naa(header: &[u8; 4], body: &[u8]) -> Option<u64> {
 }
 
 #[cfg(feature = "fdb")]
-fn read_fc_port_vpd(
-    dev: &dyn ScsiTransport,
-    page: u8,
-    kind: u8,
-) -> std::result::Result<Option<Vec<u8>>, ()> {
+fn read_fc_port_vpd(dev: &dyn ScsiTransport, page: u8, kind: u8) -> Result<Option<Vec<u8>>> {
     const ALLOCATION: u16 = 4096;
     let mut data = vec![0; usize::from(ALLOCATION)];
     let reply = match dev.execute_read(&cdb::inquiry_vpd(page, ALLOCATION), &mut data, 10_000) {
@@ -80,16 +76,17 @@ fn read_fc_port_vpd(
             ascq: 0,
             sense: Some(sense),
         }) if sense.current_condition() == Some((5, asc, 0)) => return Ok(None),
-        Err(_) => return Err(()),
+        Err(error) => return Err(error),
     };
-    data.truncate(reply.good_transfer(data.len()).map_err(|_| ())?);
-    let (header, payload) = data.split_first_chunk::<4>().ok_or(())?;
+    data.truncate(reply.good_transfer(data.len())?);
+    let invalid = || crate::error::TapeError::NotReady(format!("FC VPD {page:#x} 页头或长度无效"));
+    let (header, payload) = data.split_first_chunk::<4>().ok_or_else(invalid)?;
     if !matches!(kind, 1 | 8)
         || header[0] != kind
         || header[1] != page
         || usize::from(u16::from_be_bytes([header[2], header[3]])) != payload.len()
     {
-        return Err(());
+        return Err(invalid());
     }
     Ok(Some(data))
 }
@@ -119,44 +116,52 @@ fn fc_port_designators(mut data: &[u8]) -> Option<(Option<u64>, Option<u16>)> {
 }
 
 #[cfg(feature = "fdb")]
-pub(super) fn read_fc_relative_target_port(dev: &dyn ScsiTransport, wwpn: u64) -> Option<u16> {
+pub(super) fn read_fc_relative_target_port(
+    dev: &dyn ScsiTransport,
+    wwpn: u64,
+) -> Result<Option<u16>> {
     let mut addressed_relative = None;
-    let kind = standard_inquiry(dev).ok()?.peripheral_type;
-    if let Some(vpd) = read_fc_port_vpd(dev, 0x83, kind).ok()? {
-        let (port, relative) = fc_port_designators(&vpd[4..])?;
+    let kind = standard_inquiry(dev)?.peripheral_type;
+    if let Some(vpd) = read_fc_port_vpd(dev, 0x83, kind)? {
+        let Some((port, relative)) = fc_port_designators(&vpd[4..]) else {
+            return Ok(None);
+        };
         if let Some(port) = port {
             if port != wwpn {
-                return None;
+                return Ok(None);
             }
             if relative.is_some() {
-                return relative;
+                return Ok(relative);
             }
         }
         addressed_relative = relative;
     }
     // IBM changers can expose the WWPN-to-RTPI mapping only on the SCSI Ports page.
-    let mapping = port_map_for_type(dev, kind).ok()??;
-    let relative = mapping.get(&wwpn).copied()?;
-    addressed_relative
+    let Some(relative) = port_map_for_type(dev, kind)?.and_then(|m| m.get(&wwpn).copied()) else {
+        return Ok(None);
+    };
+    Ok(addressed_relative
         .is_none_or(|value| value == relative)
-        .then_some(relative)
+        .then_some(relative))
 }
 
 #[cfg(feature = "fdb")]
 pub(super) fn read_fc_target_port_map(
     dev: &dyn ScsiTransport,
-) -> std::result::Result<Option<std::collections::BTreeMap<u64, u16>>, ()> {
-    port_map_for_type(dev, standard_inquiry(dev).map_err(|_| ())?.peripheral_type)
+) -> Result<Option<std::collections::BTreeMap<u64, u16>>> {
+    port_map_for_type(dev, standard_inquiry(dev)?.peripheral_type)
 }
 #[cfg(feature = "fdb")]
 fn port_map_for_type(
     dev: &dyn ScsiTransport,
     kind: u8,
-) -> std::result::Result<Option<std::collections::BTreeMap<u64, u16>>, ()> {
+) -> Result<Option<std::collections::BTreeMap<u64, u16>>> {
     let Some(vpd) = read_fc_port_vpd(dev, 0x88, kind)? else {
         return Ok(None);
     };
-    parse_fc_target_port_map(&vpd).map(Some).ok_or(())
+    parse_fc_target_port_map(&vpd)
+        .map(Some)
+        .ok_or_else(|| crate::error::TapeError::NotReady("FC 端口映射无效".into()))
 }
 #[cfg(feature = "fdb")]
 fn parse_fc_target_port_map(vpd: &[u8]) -> Option<std::collections::BTreeMap<u64, u16>> {
@@ -246,39 +251,38 @@ fn fc_relative_target_port_requires_a_unique_well_formed_wwpn_mapping() {
     let vpd83 = page(0x83, &[]);
     let ports = [descriptor(1, PORT_1), descriptor(2, PORT_2)].concat();
     assert_eq!(
-        read_fc_relative_target_port(&InquiryPages(vpd83.clone(), page(0x88, &ports)), PORT_2),
+        read_fc_relative_target_port(&InquiryPages(vpd83.clone(), page(0x88, &ports)), PORT_2)
+            .unwrap(),
         Some(2)
     );
     let duplicate = [ports.clone(), descriptor(3, PORT_2)].concat();
-    assert_eq!(
-        read_fc_relative_target_port(&InquiryPages(vpd83.clone(), page(0x88, &duplicate)), PORT_2),
-        None
+    assert!(
+        read_fc_relative_target_port(&InquiryPages(vpd83.clone(), page(0x88, &duplicate)), PORT_2)
+            .is_err()
     );
     let mut truncated = page(0x88, &ports);
     truncated.pop();
-    assert_eq!(
-        read_fc_relative_target_port(&InquiryPages(vpd83, truncated), PORT_2),
-        None
-    );
+    assert!(read_fc_relative_target_port(&InquiryPages(vpd83, truncated), PORT_2).is_err());
 
     let mut addressed = vec![0x01, 0x93, 0, 8];
     addressed.extend(PORT_1.to_be_bytes());
     addressed.extend([0x01, 0x94, 0, 4, 0, 0, 0, 1]);
     let mut invalid_map = page(0x88, &ports);
     invalid_map[0] = 1;
-    assert_eq!(
-        read_fc_relative_target_port(&InquiryPages(page(0x83, &[]), invalid_map), PORT_1),
-        None
+    assert!(
+        read_fc_relative_target_port(&InquiryPages(page(0x83, &[]), invalid_map), PORT_1).is_err()
     );
     let mut wrong = page(0x83, &addressed);
     wrong[0] = 1;
-    assert_eq!(
-        read_fc_relative_target_port(&InquiryPages(wrong, page(0x88, &ports)), PORT_1),
-        None
+    assert!(
+        read_fc_relative_target_port(&InquiryPages(wrong, page(0x88, &ports)), PORT_1).is_err()
     );
     let device = InquiryPages(page(0x83, &addressed), page(0x88, &ports));
-    assert_eq!(read_fc_relative_target_port(&device, PORT_1), Some(1));
-    assert_eq!(read_fc_relative_target_port(&device, PORT_2), None);
+    assert_eq!(
+        read_fc_relative_target_port(&device, PORT_1).unwrap(),
+        Some(1)
+    );
+    assert_eq!(read_fc_relative_target_port(&device, PORT_2).unwrap(), None);
 }
 
 /// 标准 INQUIRY 返回的基础字段。

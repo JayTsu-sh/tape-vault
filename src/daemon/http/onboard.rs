@@ -2849,7 +2849,7 @@ fn verify_observed_nexus(
     path: &crate::daemon::discovery::DiscoveredDevicePath,
 ) -> crate::error::Result<()> {
     if let Some(port) = &path.fc_target_port {
-        if !crate::scsi::reservation::FcPrNexus::read(device).is_some_and(|n| {
+        if !crate::scsi::reservation::FcPrNexus::try_read(device)?.is_some_and(|n| {
             *port == format!("0x{:016x}", n.target)
                 && path.fc_nexus == Some((n.initiator, n.relative_target))
         }) {
@@ -2961,7 +2961,9 @@ fn read_fc_changer_proof(
     // Nonempty tables already require a complete nexus during readback.
     // An empty table alone cannot authorize selecting this path.
     if proof.status.keys.is_empty()
-        && crate::scsi::reservation::FcPrNexus::read(device.as_ref()).is_none()
+        && crate::scsi::reservation::FcPrNexus::try_read(device.as_ref())
+            .map_err(FcSwitchProofError::Path)?
+            .is_none()
     {
         return Err(FcSwitchProofError::Unbindable);
     }
@@ -3023,7 +3025,7 @@ fn spawn_library_actors(
                 let _device_locks = &actor_locks;
                 let device = factory.open_scoped(&spec)?;
                 if (requires_fc || device.has_fc_path())
-                    && crate::scsi::reservation::FcPrNexus::read(device.as_ref()).is_none()
+                    && crate::scsi::reservation::FcPrNexus::try_read(device.as_ref())?.is_none()
                 {
                     return Err(TapeError::NotReady("驱动器缺少可核验的 FC 注册路径".into()));
                 }
@@ -3074,7 +3076,7 @@ fn spawn_library_actors(
             // This opener also supplies the capability poll. INQUIRY alone
             // cannot qualify an executor for an FC reservation domain.
             if let Some(port) = &spec.changer_target_port
-                && !crate::scsi::reservation::FcPrNexus::read(device.as_ref())
+                && !crate::scsi::reservation::FcPrNexus::try_read(device.as_ref())?
                     .is_some_and(|n| *port == format!("0x{:016x}", n.target))
             {
                 return Err(TapeError::NotReady(

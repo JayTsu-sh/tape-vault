@@ -686,7 +686,7 @@ fn open_targets_with_explicit_paths(
                     .fc_target_port
                     .as_ref()
                     .map_err(|e| TapeError::NotReady(e.to_string()))?
-                    && !reservation::FcPrNexus::read(dev.as_ref())
+                    && !reservation::FcPrNexus::try_read(dev.as_ref())?
                         .is_some_and(|n| *port == format!("0x{:016x}", n.target))
                 {
                     return Err(TapeError::NotReady(format!(

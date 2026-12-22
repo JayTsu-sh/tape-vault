@@ -528,6 +528,26 @@ pub fn verify_holder(dev: &dyn ScsiTransport, key: ReservationKey) -> Result<()>
     unreachable!()
 }
 
+// Serving has a known key. Once KEYS excludes it, a later failing
+// RESERVATION must not downgrade that fact to a retryable probe failure.
+fn read_owned_status(
+    dev: &dyn ScsiTransport,
+    key: ReservationKey,
+    mut read: impl FnMut(u8) -> Result<Vec<u8>>,
+) -> Result<PrStatus> {
+    let keys = parse_keys(&read(SA_IN_READ_KEYS)?)?;
+    if !keys.keys.contains(&key.0) {
+        return Err(TapeError::OwnershipLost {
+            device: dev.identity().into(),
+            detail: "本轮 PR 注册已消失".into(),
+        });
+    }
+    let holder = parse_reservation(&keys, &read(SA_IN_READ_RESERVATION)?)?;
+    let status = PrStatus { holder, ..keys };
+    verify_reported_holder(dev, key, &status)?;
+    Ok(status)
+}
+
 /// 首次上线须核验一致 PR 快照中的唯一注册与对应独占预留。
 #[cfg(feature = "fdb")]
 pub(crate) fn verify_initial_online_holder(
@@ -536,23 +556,28 @@ pub(crate) fn verify_initial_online_holder(
     expected: Option<FcPrNexus>,
 ) -> Result<()> {
     // Serving cannot clear a loss notification as historical UA.
-    let observed = read_status_with(|action| pr_in_once(dev, action))?;
+    let observed = read_owned_status(dev, key, |action| pr_in_once(dev, action))?;
     let sole_registration = observed.keys.as_slice() == [key.0];
     if sole_registration && (expected.is_some() || dev.has_fc_path()) {
-        let nexus = FcPrNexus::read(dev)
+        let nexus = FcPrNexus::try_read(dev)?
             .ok_or_else(|| TapeError::NotReady("首次上线缺少 FC 路径".into()))?;
-        let proof = fc_registration_snapshot(dev, observed.clone(), false)?;
-        if expected != Some(nexus)
-            || proof.scope != Some(nexus)
-            || !proof.confirms(key.0, Some(nexus))
-        {
+        if expected != Some(nexus) {
             return Err(TapeError::OwnershipLost {
                 device: dev.identity().into(),
-                detail: "独占预留不属于本轮 FC 发起端或目标端口".into(),
+                detail: "FC 发令端已变化".into(),
             });
         }
+        let raw = pr_in_once(dev, SA_IN_READ_FULL_STATUS)?;
+        verify_fc_holder(
+            dev,
+            key,
+            (nexus.initiator, nexus.target, nexus.relative_target),
+            &raw,
+        )?;
+        if pr_payload(&raw)?.0 != observed.generation {
+            return Err(TapeError::NotReady("首次上线核验期间 PR 代次已变化".into()));
+        }
     }
-    verify_reported_holder(dev, key, observed)?;
     if !sole_registration {
         return Err(TapeError::NotReady(format!(
             "设备 {} 的本轮预留存在额外 PR 注册",
@@ -570,6 +595,10 @@ pub(crate) mod onboard_pr_fixture {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum ReadFault {
+        EmptyKeys,
+        ForeignTarget,
+        EmptyThenFailure,
+        LostInquiry,
         ForeignInitiator,
         LostUa,
         MediaChanged,
@@ -592,7 +621,11 @@ pub(crate) mod onboard_pr_fixture {
         }
 
         fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
-            self.0.pr_target_port()
+            let mut port = self.0.pr_target_port()?;
+            if *self.1.lock().unwrap() == Some(ReadFault::LostInquiry) {
+                port.relative_id = None;
+            }
+            Some(port)
         }
 
         fn identity(&self) -> &str {
@@ -600,12 +633,41 @@ pub(crate) mod onboard_pr_fixture {
         }
 
         fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+            if cdb[0] == 0x12 && *self.1.lock().unwrap() == Some(ReadFault::ForeignTarget) {
+                return Err(TapeError::ScsiHost(3));
+            }
+            if cdb[0] == 0x12 && *self.1.lock().unwrap() == Some(ReadFault::LostInquiry) {
+                return Err(TapeError::OwnershipLost {
+                    device: self.identity().into(),
+                    detail: "RTPI".into(),
+                });
+            }
             let mut reply = self.0.execute_read(cdb, data, timeout)?;
             if cdb[0] != crate::scsi::cdb::opcode::PERSISTENT_RESERVE_IN {
                 return Ok(reply);
             }
             let mut pending = self.1.lock().unwrap();
             match (*pending, cdb[1] & 0x1f) {
+                (Some(ReadFault::EmptyKeys), SA_IN_READ_KEYS) => {
+                    data[4..8].fill(0);
+                    reply.transferred = 8;
+                    return Ok(reply);
+                }
+                (Some(ReadFault::EmptyKeys), SA_IN_READ_RESERVATION) => {
+                    return Err(TapeError::ScsiHost(3));
+                }
+                (Some(ReadFault::ForeignTarget), SA_IN_READ_FULL_STATUS) => {
+                    data[26..28].copy_from_slice(&99u16.to_be_bytes());
+                    return Ok(reply);
+                }
+                (Some(ReadFault::EmptyThenFailure), SA_IN_READ_RESERVATION) => {
+                    data[4..8].fill(0);
+                    reply.transferred = 8;
+                    return Ok(reply);
+                }
+                (Some(ReadFault::EmptyThenFailure), SA_IN_READ_FULL_STATUS) => {
+                    return Err(TapeError::ScsiHost(3));
+                }
                 (Some(ReadFault::ForeignInitiator), SA_IN_READ_FULL_STATUS) => {
                     data[40..48].copy_from_slice(&109u64.to_be_bytes());
                 }
@@ -694,12 +756,12 @@ impl ReadHolderCheck {
         }
         if !self.legacy.get() {
             match observe(SA_IN_READ_FULL_STATUS) {
-                Ok(raw) => return verify_reported_holder(dev, key, parse_full_status(&raw)?),
+                Ok(raw) => return verify_reported_holder(dev, key, &parse_full_status(&raw)?),
                 Err(error) if full_status_unsupported(&error) => self.legacy.set(true),
                 Err(error) => return Err(error),
             }
         }
-        verify_reported_holder(dev, key, read_status_with(observe)?)
+        read_owned_status(dev, key, observe).map(|_| ())
     }
 }
 
@@ -760,23 +822,45 @@ pub(crate) struct FcPrNexus {
 #[cfg(feature = "fdb")]
 impl FcPrNexus {
     pub(crate) fn read(dev: &dyn ScsiTransport) -> Option<Self> {
-        let initiator = dev.pr_initiator_port()?;
-        let target = dev.pr_target_port()?;
+        Self::try_read(dev).ok().flatten()
+    }
+
+    pub(crate) fn try_read(dev: &dyn ScsiTransport) -> Result<Option<Self>> {
+        let (Some(initiator), Some(target)) = (dev.pr_initiator_port(), dev.pr_target_port())
+        else {
+            return Ok(None);
+        };
         if dev
             .opened_fc_target()
             .is_some_and(|wwpn| wwpn != target.wwpn)
         {
-            return None;
+            return Err(TapeError::OwnershipLost {
+                device: dev.identity().into(),
+                detail: "FC 目标端口已变化".into(),
+            });
         }
-        let relative_target = target
-            .relative_id
-            .or_else(|| super::inquiry::read_fc_relative_target_port(dev, target.wwpn))?;
+        let relative_target = match target.relative_id {
+            Some(id) => id,
+            None => {
+                let Some(id) = super::inquiry::read_fc_relative_target_port(dev, target.wwpn)?
+                else {
+                    return Ok(None);
+                };
+                id
+            }
+        };
         let nexus = Self {
             initiator,
             target: target.wwpn,
             relative_target,
         };
-        (nexus.valid() && nexus.matches_path_metadata(dev)).then_some(nexus)
+        if !nexus.matches_path_metadata(dev) {
+            return Err(TapeError::OwnershipLost {
+                device: dev.identity().into(),
+                detail: "FC 路径在查询期间变化".into(),
+            });
+        }
+        Ok(nexus.valid().then_some(nexus))
     }
 
     pub(crate) fn valid(self) -> bool {
@@ -787,8 +871,8 @@ impl FcPrNexus {
         self.target == other.target && self.relative_target == other.relative_target
     }
 
-    pub(crate) fn is_bound_to(self, dev: &dyn ScsiTransport) -> bool {
-        Self::read(dev) == Some(self)
+    pub(crate) fn is_bound_to(self, dev: &dyn ScsiTransport) -> Result<bool> {
+        Ok(Self::try_read(dev)? == Some(self))
     }
 
     fn matches_path_metadata(self, dev: &dyn ScsiTransport) -> bool {
@@ -893,15 +977,7 @@ pub(crate) fn read_fc_registration_evidence(
 #[cfg(feature = "fdb")]
 pub(crate) fn complete_fc_registration_evidence(
     dev: &dyn ScsiTransport,
-    status: PrStatus,
-) -> Result<PrRegistrationEvidence> {
-    fc_registration_snapshot(dev, status, true)
-}
-#[cfg(feature = "fdb")]
-fn fc_registration_snapshot(
-    dev: &dyn ScsiTransport,
     mut status: PrStatus,
-    clear_historical_ua: bool,
 ) -> Result<PrRegistrationEvidence> {
     let read = || {
         let mut raw = vec![0u8; 4096];
@@ -910,11 +986,7 @@ fn fc_registration_snapshot(
         raw.truncate(response.good_transfer(raw.len())?);
         Ok(raw)
     };
-    let raw = if clear_historical_ua {
-        through_unit_attention("READ FULL STATUS", dev, read)?
-    } else {
-        read()?
-    };
+    let raw = through_unit_attention("READ FULL STATUS", dev, read)?;
     let inconsistent = || TapeError::NotReady("PR 完整状态与原 FC 注册不能共同核实".into());
     let mut reported = parse_full_status(&raw)?;
     reported.keys.sort_unstable();
@@ -947,16 +1019,14 @@ fn fc_registration_snapshot(
     let scope = if registrations.is_empty() {
         None
     } else {
-        Some(FcPrNexus::read(dev).ok_or_else(inconsistent)?)
+        Some(FcPrNexus::try_read(dev)?.ok_or_else(inconsistent)?)
     };
     let target_ports = if scope.is_some_and(|path| {
         registrations
             .values()
             .any(|(_, relative)| *relative != path.relative_target)
     }) {
-        let ports = super::inquiry::read_fc_target_port_map(dev)
-            .map_err(|_| inconsistent())?
-            .unwrap_or_default();
+        let ports = super::inquiry::read_fc_target_port_map(dev)?.unwrap_or_default();
         if scope.is_some_and(|path| {
             ports
                 .get(&path.target)
@@ -993,11 +1063,7 @@ pub(crate) fn verify_holder_without_ua_retry(
     if let Some(binding) = dev.fenced_fc_path() {
         return verify_fc_holder(dev, key, binding, &pr_in_once(dev, SA_IN_READ_FULL_STATUS)?);
     }
-    verify_reported_holder(
-        dev,
-        key,
-        read_status_with(|action| pr_in_once(dev, action))?,
-    )
+    read_owned_status(dev, key, |action| pr_in_once(dev, action)).map(|_| ())
 }
 
 // A single FULL STATUS snapshot preserves the one-CDB read barrier. Check
@@ -1015,7 +1081,7 @@ fn verify_fc_holder(
         relative_target,
     };
     let status = parse_full_status(raw)?;
-    verify_reported_holder(dev, key, status)?;
+    verify_reported_holder(dev, key, &status)?;
     let (_, row) = pr_payload(raw)?;
     if row.len() != 48
         || row[12] != 1
@@ -1037,7 +1103,7 @@ fn verify_fc_holder(
 fn verify_reported_holder(
     dev: &dyn ScsiTransport,
     key: ReservationKey,
-    st: PrStatus,
+    st: &PrStatus,
 ) -> Result<()> {
     if st.holder == Some((key.0, PR_TYPE_EXCLUSIVE_ACCESS)) && st.keys.contains(&key.0) {
         return Ok(());
@@ -1197,9 +1263,9 @@ mod bracketed_read_tests {
 
         let path = FcPath(std::cell::Cell::new(2));
         let original = FcPrNexus::read(&path).unwrap();
-        assert!(original.is_bound_to(&path));
+        assert!(original.is_bound_to(&path).unwrap());
         path.0.set(1);
-        assert!(!original.is_bound_to(&path));
+        assert!(!original.is_bound_to(&path).unwrap());
         assert_eq!(FcPrNexus::read(&path).unwrap().relative_target, 1);
     }
 

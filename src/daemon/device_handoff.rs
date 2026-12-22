@@ -10,6 +10,16 @@ use crate::scsi::{
 };
 use std::cell::Cell;
 
+// Journal cleanup can fail independently. Never replace a confirmed
+// ownership loss with an ordinary catalog or transport failure.
+fn settle<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
+    if result.as_ref().is_err_and(reservation::ownership_lost) {
+        return result;
+    }
+    cleanup?;
+    result
+}
+
 pub(super) async fn require_onboarding_progress(
     control: &DeviceCatalog,
     device: &str,
@@ -57,7 +67,7 @@ pub(super) async fn reconcile_onboarding_pr(
         .map_err(catalog)?
     {
         None => Ok(None),
-        Some(false) => Ok(FcPrNexus::read(device)),
+        Some(false) => FcPrNexus::try_read(device),
         Some(true) => {
             let observed = reservation::read_fc_registration_evidence(device)?;
             control
@@ -178,10 +188,11 @@ impl FenceTransport<'_> {
         .map_err(catalog)
     }
 
-    fn path_unchanged(&self) -> bool {
+    fn require_dispatch_path(&self) -> Result<()> {
         match self.dispatch_nexus {
-            Some(path) => path.is_bound_to(self.io),
-            None => !self.io.has_fc_path(),
+            Some(path) if path.is_bound_to(self.io)? => Ok(()),
+            None if !self.io.has_fc_path() => Ok(()),
+            _ => Err(TapeError::NotReady("接管期间 FC 发令路径已变化".into())),
         }
     }
 
@@ -279,17 +290,14 @@ impl FenceTransport<'_> {
         if let Err(error) = update(Some((mutation, evidence.as_ref())), Some(&before)) {
             // The marker may have committed before a transaction retry.
             // This call has not reached the transport. Clear only our issue.
-            let _ = update(None, None);
-            return Err(error);
+            return settle(Err(error), update(None, None));
         }
-        if !self.path_unchanged() {
-            update(None, None)?;
-            return Err(TapeError::NotReady("首次隔离的 FC 发令路径已变化".into()));
+        if let Err(error) = self.require_dispatch_path() {
+            return settle(Err(error), update(None, None));
         }
         let result = match self.io.execute_write_with_dispatch(cdb, data, timeout) {
             ScsiWriteDispatch::NotDispatched(error) => {
-                update(None, None)?;
-                return Err(error);
+                return settle(Err(error), update(None, None));
             }
             ScsiWriteDispatch::Dispatched(result) => result,
         };
@@ -304,7 +312,7 @@ impl FenceTransport<'_> {
                 .as_ref()
                 .is_err_and(reservation::current_unit_attention)
         {
-            update(None, None)?;
+            return settle(result, update(None, None));
         }
         result
     }
@@ -313,7 +321,7 @@ impl FenceTransport<'_> {
         // Retry admission may fail before another CDB reaches the transport.
         // The flag only survives while every dispatched REGISTER returned UA.
         if self.retrying_register.get() {
-            self.update(InitialRegistrationUpdate::Reject)?;
+            return settle(result, self.update(InitialRegistrationUpdate::Reject));
         }
         result
     }
@@ -344,10 +352,8 @@ impl ScsiTransport for FenceTransport<'_> {
         timeout: u32,
     ) -> Result<crate::scsi::device::ScsiResult> {
         let pr_out = cdb.first() == Some(&crate::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT);
-        if pr_out && !self.path_unchanged() {
-            return Err(TapeError::NotReady(
-                "纳管机械手的原 FC 发令路径已变化".into(),
-            ));
+        if pr_out {
+            self.require_dispatch_path()?;
         }
 
         if pr_out
@@ -380,9 +386,7 @@ impl ScsiTransport for FenceTransport<'_> {
                     self.verify_registration_paths(true)?;
                 }
                 self.update(InitialRegistrationUpdate::Issue)?;
-                if !self.path_unchanged() {
-                    return Err(TapeError::NotReady("接管期间 FC 发令路径已变化".into()));
-                }
+                self.require_dispatch_path()?;
             }
             return self.io.execute_write(cdb, data, timeout);
         }
@@ -440,14 +444,12 @@ impl ScsiTransport for FenceTransport<'_> {
         // From here each exit settles its own rejection or preserves an
         // ambiguous dispatch. Never reject a new attempt based on an old UA.
         self.retrying_register.set(false);
-        if !self.path_unchanged() {
-            self.update(InitialRegistrationUpdate::Reject)?;
-            return Err(TapeError::NotReady("REGISTER 的 FC 发令路径已变化".into()));
+        if let Err(error) = self.require_dispatch_path() {
+            return settle(Err(error), self.update(InitialRegistrationUpdate::Reject));
         }
         let result = match self.io.execute_write_with_dispatch(cdb, data, timeout) {
             ScsiWriteDispatch::NotDispatched(error) => {
-                self.update(InitialRegistrationUpdate::Reject)?;
-                return Err(error);
+                return settle(Err(error), self.update(InitialRegistrationUpdate::Reject));
             }
             ScsiWriteDispatch::Dispatched(result) => result,
         };
@@ -464,7 +466,7 @@ impl ScsiTransport for FenceTransport<'_> {
                 self.update(InitialRegistrationUpdate::Confirm)?
             }
             (Err(TapeError::ReservationConflict { .. }), _) if registering => {
-                self.update(InitialRegistrationUpdate::Reject)?;
+                return settle(result, self.update(InitialRegistrationUpdate::Reject));
             }
             _ => {}
         }
@@ -508,7 +510,7 @@ pub(super) fn fence_with_dispatch_nexus(
             .filter(|record| record.phase != crate::managed_catalog::LibraryOnboardPhase::Online)
             .and_then(|record| record.changer_target_port);
         port.map(|port| {
-            FcPrNexus::read(device)
+            FcPrNexus::try_read(device)?
                 .filter(|nexus| port == format!("0x{:016x}", nexus.target))
                 .ok_or_else(|| TapeError::NotReady("无法在发令前核验纳管机械手的 FC 路径".into()))
         })
@@ -516,7 +518,10 @@ pub(super) fn fence_with_dispatch_nexus(
     } else {
         None
     };
-    let dispatch_nexus = onboard_changer_nexus.or_else(|| FcPrNexus::read(device));
+    let dispatch_nexus = match onboard_changer_nexus {
+        Some(n) => Some(n),
+        None => FcPrNexus::try_read(device)?,
+    };
     if dispatch_nexus.is_none() && device.has_fc_path() {
         return Err(TapeError::NotReady("接管缺少完整 FC 发令路径".into()));
     }
@@ -584,7 +589,7 @@ pub(super) fn fence_with_dispatch_nexus(
         && matches!(result, reservation::FenceOutcome::Fenced { .. })
     {
         let proof = reservation::read_fc_registration_evidence(device)?;
-        if !nexus.is_bound_to(device) || !proof.confirms(next.0, Some(nexus)) {
+        if !nexus.is_bound_to(device)? || !proof.confirms(next.0, Some(nexus)) {
             return Err(TapeError::NotReady(
                 "无法确认纳管机械手原 FC 发令路径的 PR 回执".into(),
             ));
@@ -964,7 +969,7 @@ pub(super) async fn acquire_with_nexus(
     else {
         return Ok(None);
     };
-    let path = FcPrNexus::read(device);
+    let path = FcPrNexus::try_read(device)?;
     let incomplete = path.is_none() && device.has_fc_path();
     if incomplete && matches!(work, DeviceAcquireWork::Waiting(_)) {
         return Err(TapeError::NotReady("加载缺少完整 FC 发令路径".into()));
@@ -1115,7 +1120,7 @@ pub(super) async fn acquire_with_nexus(
                 true,
             )?;
             require()?;
-            if !nexus.is_bound_to(device) {
+            if !nexus.is_bound_to(device)? {
                 return Err(TapeError::NotReady("加载期间 FC 路径已变化".into()));
             }
         }
@@ -1138,14 +1143,23 @@ pub(super) async fn acquire_with_nexus(
         (false, _) => checked.verify_proof(),
     };
     if fresh && !writes.load(std::sync::atomic::Ordering::Relaxed) {
-        catalog
+        let cleanup = catalog
             .cancel_unissued_acquire(&control.serial, control.route, serial, operation, &ticket)
             .await
-            .map_err(self::catalog)?;
-        return Err(attempt
-            .err()
-            .unwrap_or_else(|| TapeError::NotReady("加载未发令".into())));
+            .map_err(self::catalog);
+        return settle(
+            Err(attempt
+                .err()
+                .unwrap_or_else(|| TapeError::NotReady("加载未发令".into()))),
+            cleanup,
+        );
     }
+    // A later positive observation cannot revive an explicitly lost round.
+    // Keep Issued for the successor to reconcile, without another CDB.
+    let attempt_error = match attempt {
+        Err(error) if reservation::ownership_lost(&error) => return Err(error),
+        other => other.err(),
+    };
     // The result of a completed PR command can be observed even if its
     // original authority guard latched the missing reply.
     require()?;
@@ -1165,7 +1179,10 @@ pub(super) async fn acquire_with_nexus(
         }
     });
     if let Err(error) = verified {
-        let reason = attempt.err().unwrap_or(error);
+        if reservation::ownership_lost(&error) {
+            return Err(error);
+        }
+        let reason = attempt_error.unwrap_or(error);
         catalog
             .block_device_acquire(
                 &control.serial,
@@ -1180,7 +1197,9 @@ pub(super) async fn acquire_with_nexus(
         return Err(reason);
     }
     require()?;
-    if path.is_some_and(|nexus| !nexus.is_bound_to(device)) {
+    if let Some(nexus) = path
+        && !nexus.is_bound_to(device)?
+    {
         return Err(TapeError::NotReady("加载回读后 FC 路径已变化".into()));
     }
     Ok(Some((operation, path)))
