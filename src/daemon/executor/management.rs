@@ -236,15 +236,11 @@ pub(in crate::daemon) fn build_snapshot(
     })
 }
 
-fn inventory_resource_count(map: &crate::changer::element::ElementAddressMap) -> usize {
-    usize::from(map.storage_count) + usize::from(map.ie_count) + usize::from(map.dt_count)
-}
-
 #[cfg(feature = "fdb")]
 pub(in crate::daemon) fn require_inventory_resource_limit(
     map: &crate::changer::element::ElementAddressMap,
 ) -> Result<()> {
-    let resources = inventory_resource_count(map);
+    let resources = map.resource_count();
     let max = crate::logical_library::MAX_RESOURCES;
     if resources > max {
         return Err(error(format!(
@@ -333,7 +329,7 @@ fn observation_for_drives(
                 .and_then(|row| row.drive_serial())
                 == Some(drives[d.dev])
         })
-        && inventory_resource_count(map) <= crate::logical_library::MAX_RESOURCES
+        && map.resource_count() <= crate::logical_library::MAX_RESOURCES
     {
         observation["slot_layout"] =
             json!({"storage_start":map.storage_start,"ie_start":map.ie_start});

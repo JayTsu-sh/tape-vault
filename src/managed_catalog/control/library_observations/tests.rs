@@ -768,6 +768,90 @@ async fn move_source_location_does_not_substitute_for_placement_proof() {
 
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn invalid_element_geometry_cannot_replace_published_inventory() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (ns, serial, route) = setup(&catalog).await;
+    let tr = catalog.db.create_trx().unwrap();
+    let mut active = routing::encode_active(route);
+    active[0] = routing::DRIVE_ROUTE_VERSION;
+    tr.set(&routing::active_key(&serial), &active);
+    tr.commit().await.unwrap();
+    let claim = DeviceClaim {
+        node: 1,
+        round: 100,
+    };
+    catalog
+        .fence_test_changer(&serial, route, claim)
+        .await
+        .unwrap();
+    let mut sample = observation(&serial, claim.round);
+    sample["slot_layout"] = json!({"storage_start":1001,"ie_start":501});
+    sample["move_map"] = json!({"transport_start":0,"transport_count":1,
+        "storage_start":1001,"storage_count":8,"ie_start":501,"ie_count":1,
+        "dt_start":256,"dt_count":2});
+    sample["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+    catalog
+        .record_changer_inventory_sample(&serial, route, claim, &sample, None)
+        .await
+        .unwrap();
+    let keys = [inventory_key(ns, &serial), element_sample_key(ns, &serial)];
+    let original = rows(&catalog, &keys).await;
+    for (path, value) in [
+        ("/move_map/transport_start", json!(1001)),
+        ("/move_map/dt_start", json!(65535)),
+        ("/move_map/dt_start", json!(257)),
+        ("/drives/1/address", json!(258)),
+        ("/volumes/0/address", json!(42)),
+    ] {
+        let mut invalid = sample.clone();
+        invalid["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+        *invalid.pointer_mut(path).unwrap() = value;
+        assert!(
+            matches!(catalog.record_changer_inventory_sample(&serial,route,claim,&invalid,None).await, Err(error) if matches!(error.domain(),CatalogError::Invalid(_))),
+            "accepted malformed geometry at {path}: {invalid}"
+        );
+        assert_eq!(rows(&catalog, &keys).await, original);
+    }
+    for (field, address) in [
+        ("unavailable_storage", 256),
+        ("unavailable_drives", 1001),
+        ("deposit_slots", 502),
+    ] {
+        let mut invalid = sample.clone();
+        invalid["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+        invalid[field] = json!([address]);
+        assert!(
+            matches!(catalog.record_changer_inventory_sample(&serial,route,claim,&invalid,None).await, Err(error) if matches!(error.domain(),CatalogError::Invalid(_))),
+            "accepted capability {field}"
+        );
+        assert_eq!(rows(&catalog, &keys).await, original);
+    }
+    let mut oversized = sample.clone();
+    oversized["move_map"]["dt_start"] = json!(2000);
+    oversized["move_map"]["dt_count"] = json!(4096);
+    oversized["drives"][0]["address"] = json!(2000);
+    oversized["drives"][1]["address"] = json!(2001);
+    oversized["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+    assert!(
+        matches!(catalog.record_changer_inventory_sample(&serial,route,claim,&oversized,None).await, Err(error) if matches!(error.domain(),CatalogError::Invalid(_)))
+    );
+    assert_eq!(rows(&catalog, &keys).await, original);
+    // The final 16-bit address is legitimate, including an unconfigured DTE.
+    sample["move_map"]["dt_start"] = json!(65534);
+    sample["drives"][0]["address"] = json!(65534);
+    sample["drives"].as_array_mut().unwrap().pop();
+    sample["volumes"].as_array_mut().unwrap().push(json!({"barcode":"DETACHEDL8","address":65535,"element_type":4,"medium_type":1,"source_address":null,"home_slot":null}));
+    sample["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+    catalog
+        .record_changer_inventory_sample(&serial, route, claim, &sample, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
 async fn inventory_publication_rejects_older_and_conflicting_samples() {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };

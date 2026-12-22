@@ -132,6 +132,21 @@ async fn install(
     write(tr, &physical_key(serial, b'l', &[]), layout)
 }
 
+impl SharedIeLayout {
+    pub(in crate::managed_catalog) fn for_discovery(
+        geometry: &Value,
+        robot_only: bool,
+    ) -> Result<Self> {
+        let map = ElementAddressMap::deserialize(&geometry["move_map"])
+            .map_err(|_| CatalogError::Incomplete)?;
+        Ok(Self {
+            slots: map.shared_ie_addresses().map_err(CatalogError::Invalid)?,
+            generation: Uuid::new_v4(),
+            robot_only,
+        })
+    }
+}
+
 // Only the current changer may install the initial physical range. Repeated
 // samples never change the mode, generation or reservations of a live station.
 pub(in crate::managed_catalog) async fn discover_at(
@@ -140,22 +155,16 @@ pub(in crate::managed_catalog) async fn discover_at(
     serial: &str,
     geometry: &Value,
     domain: Uuid,
-    robot_only: bool,
-    generation: Uuid,
+    candidate: &SharedIeLayout,
 ) -> Result<()> {
     require_management_domain(tr, domain).await?;
-    let map: ElementAddressMap = serde_json::from_value(geometry["move_map"].clone())
-        .map_err(|_| CatalogError::Incomplete)?;
-    let slots = map
-        .shared_ie_addresses()
-        .ok_or(CatalogError::Invalid("共享 I/E 地址范围无效"))?;
     if let Some(layout) = layout_at(tr, serial).await? {
-        if layout.slots != slots {
+        if layout.slots != candidate.slots {
             return Err(CatalogError::Invalid("共享 I/E 地址变化，须核验原布局"));
         }
         return Ok(());
     }
-    if slots.is_empty() || moves::pending_at(tr, ns, serial).await?.is_some() {
+    if candidate.slots.is_empty() || moves::pending_at(tr, ns, serial).await?.is_some() {
         return Ok(());
     }
     if let Err(error) = handoff::drive::require_admitting(tr, ns, serial).await {
@@ -184,18 +193,7 @@ pub(in crate::managed_catalog) async fn discover_at(
             }
         }
     }
-    install(
-        tr,
-        ns,
-        serial,
-        geometry,
-        &SharedIeLayout {
-            generation,
-            robot_only,
-            slots,
-        },
-    )
-    .await
+    install(tr, ns, serial, geometry, candidate).await
 }
 
 impl ManagedCatalog {

@@ -87,26 +87,8 @@ impl<'a> MediumChanger<'a> {
             dt_count: u16::from_be_bytes([page[16], page[17]]),
         };
 
-        let mut ranges = [
-            (map.transport_start, map.transport_count),
-            (map.storage_start, map.storage_count),
-            (map.ie_start, map.ie_count),
-            (map.dt_start, map.dt_count),
-        ];
-        ranges.sort_unstable();
-        let mut end = 0;
-        for (start, count) in ranges {
-            if count == 0 {
-                continue;
-            }
-            let start = u32::from(start);
-            if start < end || start + u32::from(count) > 65536 {
-                return Err(TapeError::NotReady(
-                    "机械手元素地址重叠或超出 16 位范围".into(),
-                ));
-            }
-            end = start + u32::from(count);
-        }
+        map.validate_ranges()
+            .map_err(|_| TapeError::NotReady("机械手元素地址重叠或超出 16 位范围".into()))?;
         debug!("Element Address Map: {:?}", map);
         Ok(&*self.address_map.insert(map))
     }

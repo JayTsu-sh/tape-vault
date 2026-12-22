@@ -40,12 +40,64 @@ pub struct ElementAddressMap {
 }
 
 impl ElementAddressMap {
-    pub(crate) fn shared_ie_addresses(&self) -> Option<std::collections::BTreeSet<u16>> {
-        if self.ie_count > 256 {
-            return None;
+    pub(crate) const MAX_SHARED_IE_SLOTS: usize = 256;
+
+    pub(crate) fn validate_ranges(&self) -> Result<(), &'static str> {
+        let mut ranges = [
+            (self.transport_start, self.transport_count),
+            (self.storage_start, self.storage_count),
+            (self.ie_start, self.ie_count),
+            (self.dt_start, self.dt_count),
+        ];
+        ranges.sort_unstable();
+        let mut end = 0;
+        for (start, count) in ranges {
+            if count == 0 {
+                continue;
+            }
+            let start = u32::from(start);
+            let next = start + u32::from(count);
+            if next > u32::from(u16::MAX) + 1 {
+                return Err("搬带地址map超过16位地址空间");
+            }
+            if start < end {
+                return Err("搬带地址map元素空间重叠");
+            }
+            end = next;
         }
+        Ok(())
+    }
+
+    pub(crate) fn contains(&self, kind: ElementType, address: u16) -> bool {
+        let (start, count) = match kind {
+            ElementType::Transport => (self.transport_start, self.transport_count),
+            ElementType::Storage => (self.storage_start, self.storage_count),
+            ElementType::ImportExport => (self.ie_start, self.ie_count),
+            ElementType::DataTransfer => (self.dt_start, self.dt_count),
+        };
+        address
+            .checked_sub(start)
+            .is_some_and(|offset| offset < count)
+    }
+
+    pub(crate) fn resource_count(&self) -> usize {
+        usize::from(self.storage_count) + usize::from(self.ie_count) + usize::from(self.dt_count)
+    }
+
+    pub(crate) fn shared_ie_addresses(
+        &self,
+    ) -> Result<std::collections::BTreeSet<u16>, &'static str> {
+        if usize::from(self.ie_count) > Self::MAX_SHARED_IE_SLOTS {
+            return Err("共享 I/E 每个物理库最多支持 256 个槽，无法登记完整布局");
+        }
+        self.validate_ranges()
+            .map_err(|_| "共享 I/E 地址范围无效")?;
         (0..self.ie_count)
-            .map(|offset| self.ie_start.checked_add(offset))
+            .map(|offset| {
+                self.ie_start
+                    .checked_add(offset)
+                    .ok_or("共享 I/E 地址范围无效")
+            })
             .collect()
     }
 }
