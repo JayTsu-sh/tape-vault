@@ -157,8 +157,10 @@ pub(super) async fn child_at(
     operation: Uuid,
     owner: u64,
 ) -> Result<Option<(ActiveFileIntent, u16)>> {
-    let identity = tr.get(&identity_key(ns, operation), false).await?;
-    let Some(token) = pool_gate_at(tr, ns, pool).await? else {
+    let identity_key = identity_key(ns, operation);
+    let (identity, token) = tokio::join!(tr.get(&identity_key, false), pool_gate_at(tr, ns, pool),);
+    let identity = identity?;
+    let Some(token) = token? else {
         if identity.is_some() {
             return Err(CatalogError::Invalid(
                 "回收复制子身份已保留，原父屏障不存在",

@@ -281,11 +281,17 @@ fn pool_gate(ns: Uuid, pool: Uuid) -> Vec<u8> {
     k
 }
 pub(crate) async fn require_pool_readable(tr: &Transaction, ns: Uuid, pool: Uuid) -> Result<()> {
-    selected_pool::require_published_at(tr, ns, pool).await?;
-    if tr.get(&pool_gate(ns, pool), false).await?.is_some() {
+    let gate = pool_gate(ns, pool);
+    let (published, importing, native) = tokio::join!(
+        selected_pool::require_published_at(tr, ns, pool),
+        tr.get(&gate, false),
+        native_device::require_pool_available(tr, ns, pool),
+    );
+    published?;
+    if importing?.is_some() {
         return Err(CatalogError::PoolImporting);
     }
-    native_device::require_pool_available(tr, ns, pool).await?;
+    native?;
     Ok(())
 }
 pub(crate) async fn require_app_pool_readable(
@@ -293,8 +299,12 @@ pub(crate) async fn require_app_pool_readable(
     ns: Uuid,
     pool: Uuid,
 ) -> Result<()> {
-    require_pool_readable(tr, ns, pool).await?;
-    replicated_pools::require_independent_at(tr, ns, pool).await
+    let (readable, independent) = tokio::join!(
+        require_pool_readable(tr, ns, pool),
+        replicated_pools::require_independent_at(tr, ns, pool),
+    );
+    readable?;
+    independent
 }
 pub(super) async fn replica_origin_target_at(
     tr: &Transaction,

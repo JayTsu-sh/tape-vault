@@ -785,24 +785,38 @@ pub(in crate::managed_catalog) async fn require_library_available_in(
     serial: &str,
     drive_scoped: bool,
 ) -> Result<()> {
-    reclaim::require_media_idle_at(tr, ns, serial).await?;
-    reclaim::require_layout_idle_at(tr, ns, serial).await?;
-    let explicit_busy = if drive_scoped && routing::drive_mode_at(tr, serial).await? {
-        management::moves::pending_at(tr, ns, serial)
-            .await?
-            .is_some_and(|task| task["request"]["change"]["kind"] != "media-move")
-    } else {
-        tr.get(&library_gate(ns, serial), false).await?.is_some()
+    let explicit = async {
+        if drive_scoped && routing::drive_mode_at(tr, serial).await? {
+            Ok::<_, CatalogError>(
+                management::moves::pending_at(tr, ns, serial)
+                    .await?
+                    .is_some_and(|task| task["request"]["change"]["kind"] != "media-move"),
+            )
+        } else {
+            Ok(tr.get(&library_gate(ns, serial), false).await?.is_some())
+        }
     };
-    if explicit_busy
-        || super::automatic_media::pending_at(tr, ns, serial)
-            .await?
-            .is_some()
-        || !drive_scoped
-            && crate::managed_catalog::drive_ownership::recall::pending(tr, ns, serial)
-                .await?
-                .is_some()
-    {
+    let recall = async {
+        if drive_scoped {
+            Ok(false)
+        } else {
+            Ok::<_, CatalogError>(
+                crate::managed_catalog::drive_ownership::recall::pending(tr, ns, serial)
+                    .await?
+                    .is_some(),
+            )
+        }
+    };
+    let (media, layout, explicit, automatic, recall) = tokio::join!(
+        reclaim::require_media_idle_at(tr, ns, serial),
+        reclaim::require_layout_idle_at(tr, ns, serial),
+        explicit,
+        super::automatic_media::pending_at(tr, ns, serial),
+        recall,
+    );
+    media?;
+    layout?;
+    if explicit? || automatic?.is_some() || recall? {
         return Err(CatalogError::PoolBusy);
     }
     Ok(())

@@ -1666,10 +1666,12 @@ pub(super) async fn require_volume(
     serial: &str,
     owner: &DriveReadOwner,
 ) -> Result<()> {
-    require_read_role(tr, ns, &owner.drive).await?;
-    let placement = control::verified_placement(tr, owner.volume)
-        .await?
-        .ok_or(CatalogError::Incomplete)?;
+    let (role, placement) = tokio::join!(
+        require_read_role(tr, ns, &owner.drive),
+        control::verified_placement(tr, owner.volume),
+    );
+    role?;
+    let placement = placement?.ok_or(CatalogError::Incomplete)?;
     if placement.namespace != ns || placement.library_serial != serial {
         return Err(CatalogError::Invalid("驱动器装载卷不属于当前带库"));
     }
