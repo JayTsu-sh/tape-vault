@@ -176,7 +176,7 @@ pub(in crate::managed_catalog) async fn check_robot_identity(
     Ok(None)
 }
 
-pub(in crate::managed_catalog) async fn unclaimed_for_logical_allocation(
+pub(in crate::managed_catalog) async fn unclaimed_for_logical_change(
     tr: &Transaction,
     serial: &str,
     barcode: &str,

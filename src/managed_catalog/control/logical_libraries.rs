@@ -1207,8 +1207,14 @@ impl ManagedCatalog {
                                 &[&request.resources],
                             )
                             .await?;
-                            if !resources_claimable(&tr, ns, serial, &inventory, &request.resources)
-                                .await?
+                            if !resources_reassignable(
+                                &tr,
+                                ns,
+                                serial,
+                                &inventory,
+                                &request.resources,
+                            )
+                            .await?
                             {
                                 return Ok(Creation::Conflict(
                                     "待划分资源存在不可划入的介质或 home 引用",
@@ -1363,8 +1369,8 @@ impl ManagedCatalog {
     }
 }
 
-// Allocation may include data media that have no catalog ownership or active claim.
-async fn resources_claimable(
+// Storage ownership may change with data media that have no catalog ownership or active claim.
+async fn resources_reassignable(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
@@ -1403,10 +1409,8 @@ async fn resources_claimable(
                 .await?
                 .is_some()
             || selected_pool::reserved_at(tr, ns, serial, barcode, slot).await?
-            || !management::shared_ie::history::unclaimed_for_logical_allocation(
-                tr, serial, barcode,
-            )
-            .await?
+            || !management::shared_ie::history::unclaimed_for_logical_change(tr, serial, barcode)
+                .await?
         {
             return Ok(false);
         }
@@ -1417,20 +1421,9 @@ async fn resources_claimable(
     if !barcodes.is_empty() {
         management::require_selected_tapes_idle(tr, ns, serial, &barcodes).await?;
     }
-    resources_idle(tr, ns, serial, inventory, resources, &allowed).await
-}
-
-async fn resources_idle(
-    tr: &Transaction,
-    ns: Uuid,
-    serial: &str,
-    inventory: &Inventory,
-    resources: &LogicalLibraryResources,
-    allowed_storage: &BTreeSet<u16>,
-) -> Result<bool> {
     let released = management::shared_ie::released_sources_at(tr, ns, serial).await?;
     Ok(
-        !inventory.has_occupied_resource(resources, &released, allowed_storage)
+        !inventory.has_occupied_resource(resources, &released, &allowed)
             && !management::shared_ie::history::uses_storage_at(
                 tr,
                 serial,
@@ -1652,10 +1645,10 @@ impl ManagedCatalog {
                     }
                     management::shared_ie::require_return_capacity(&tr,ns,serial,Some(id),&removed.storage_slots).await?;
                     require_resources_available(&tr, ns, serial, id, &[&removed, &added]).await?;
-                    if !resources_idle(&tr, ns, serial, &inventory, &removed, &BTreeSet::new()).await? {
-                        return Ok(Change::Conflict("待释放资源仍有介质占用或 home 引用"));
+                    if !resources_reassignable(&tr, ns, serial, &inventory, &removed).await? {
+                        return Ok(Change::Conflict("待释放资源存在不可释放的介质或 home 引用"));
                     }
-                    if !resources_claimable(&tr, ns, serial, &inventory, &added).await? {
+                    if !resources_reassignable(&tr, ns, serial, &inventory, &added).await? {
                         return Ok(Change::Conflict("待加入资源存在不可划入的介质或 home 引用"));
                     }
                 }
@@ -1740,7 +1733,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
-    async fn unassigned_occupied_storage_can_be_created_and_added_but_not_released() {
+    async fn unassigned_occupied_storage_can_be_created_added_and_released() {
         let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
         let _network = unsafe { foundationdb::boot() };
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
@@ -1857,7 +1850,7 @@ mod tests {
             &native_device::home_key(ns, &serial, "T004L8"),
             &serde_json::to_vec(&home).unwrap(),
         );
-        selected_pool::reserve_barcode_fixture(&tr, ns, &serial, "T005L8");
+        selected_pool::set_barcode_reservation_fixture(&tr, ns, &serial, "T005L8", true);
         tr.commit().await.unwrap();
         for slot in [1003, 1004, 1005] {
             let result = catalog
@@ -1872,12 +1865,81 @@ mod tests {
                 .unwrap();
             assert!(matches!(result, Change::Conflict(_)), "slot {slot}");
         }
-        // Removal of an occupied resource remains forbidden.
+        // Release and reallocate an unassigned occupied slot without changing its tape.
+        let removal = change(2, vec![1002]);
         let result = catalog
-            .change_logical_library(&serial, route, Some(owner), id, change(2, vec![1002]))
+            .change_logical_library(&serial, route, Some(owner), id, removal.clone())
             .await
             .unwrap();
-        assert!(matches!(result, Change::Conflict(_)));
+        assert!(matches!(result, Change::Applied(_)));
+        assert!(matches!(
+            catalog
+                .change_logical_library(&serial, route, Some(owner), id, removal)
+                .await
+                .unwrap(),
+            Change::Applied(_)
+        ));
+        let other = Uuid::new_v4();
+        let request = CreateLogicalLibrary {
+            version: 1,
+            id: other,
+            name: "reallocated".into(),
+            resources: LogicalLibraryResources {
+                drives: vec![],
+                storage_slots: vec![1001],
+                ie_slots: vec![],
+            },
+        };
+        assert!(matches!(
+            catalog
+                .create_logical_library(&serial, route, Some(owner), request)
+                .await
+                .unwrap(),
+            Creation::Created(_)
+        ));
+        let deletion = ChangeLogicalLibrary {
+            version: 1,
+            operation: Uuid::new_v4(),
+            revision: 1,
+            replacement: None,
+        };
+        assert!(matches!(
+            catalog
+                .change_logical_library(&serial, route, Some(owner), other, deletion)
+                .await
+                .unwrap(),
+            Change::Applied(_)
+        ));
+
+        // A reservation or pool assignment prevents release of a currently assigned slot.
+        let tr = catalog.db.create_trx().unwrap();
+        selected_pool::set_barcode_reservation_fixture(&tr, ns, &serial, "T002L8", true);
+        tr.commit().await.unwrap();
+        assert!(matches!(
+            catalog
+                .change_logical_library(&serial, route, Some(owner), id, change(3, vec![]))
+                .await
+                .unwrap(),
+            Change::Conflict(_)
+        ));
+        let tr = catalog.db.create_trx().unwrap();
+        selected_pool::set_barcode_reservation_fixture(&tr, ns, &serial, "T002L8", false);
+        tr.set(
+            &assignment_key(&serial, "T002L8"),
+            &encode_assignment(ns, pool.id, None),
+        );
+        tr.set(
+            &namespace_assignment_key(ns, pool.id, &serial, "T002L8"),
+            &encode_namespace_assignment(&serial, "T002L8"),
+        );
+        tr.commit().await.unwrap();
+        assert!(matches!(
+            catalog
+                .change_logical_library(&serial, route, Some(owner), id, change(3, vec![]))
+                .await
+                .unwrap(),
+            Change::Conflict(_)
+        ));
         for resources in [
             LogicalLibraryResources {
                 drives: vec!["DRVB".into()],
@@ -1905,7 +1967,7 @@ mod tests {
             ));
         }
         let tr = catalog.db.create_trx().unwrap();
-        assert_eq!(revision_at(&tr, ns, &serial, id).await.unwrap(), 2);
+        assert_eq!(revision_at(&tr, ns, &serial, id).await.unwrap(), 3);
         assert!(
             ManagedCatalog::verified_assignment(&tr, &serial, "T001L8")
                 .await
@@ -1916,7 +1978,7 @@ mod tests {
             ManagedCatalog::verified_assignment(&tr, &serial, "T002L8")
                 .await
                 .unwrap()
-                .is_none()
+                .is_some()
         );
     }
 }
