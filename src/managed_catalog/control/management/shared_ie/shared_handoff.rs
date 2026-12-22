@@ -217,9 +217,14 @@ pub(in crate::managed_catalog::control) async fn reconcile_handoff_manifest_at(
     }
     for (&address, &generation) in &saved.request.slots {
         intake::waiting::end_on_handoff(tr, ns, serial, address, generation).await?;
-        let case =
-            door::isolate_after_handoff(tr, serial, address, saved.request.layout_generation)
-                .await?;
+        let case = door::isolate_after_handoff(
+            tr,
+            serial,
+            address,
+            saved.request.layout_generation,
+            release,
+        )
+        .await?;
         if let Some(mut record) = export_at_address(tr, serial, address).await? {
             if record.binding.operation != generation || record.binding.namespace != ns {
                 return Err(CatalogError::OwnerFenced);

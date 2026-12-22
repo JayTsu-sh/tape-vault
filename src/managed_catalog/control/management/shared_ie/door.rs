@@ -209,6 +209,13 @@ pub(super) struct Deposit {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+enum PickupRestore {
+    Neighbor,
+    Revoked { release: Uuid },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Quarantine {
     pub(super) case: Uuid,
     layout: Uuid,
@@ -218,6 +225,10 @@ pub(super) struct Quarantine {
     removal_proof: Option<RemovalProof>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pickup_command: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pickup_restore: Option<PickupRestore>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pickup_identity_conflict: Option<Uuid>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     anomalous: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -263,6 +274,7 @@ pub(super) async fn isolate_after_handoff(
     serial: &str,
     address: u16,
     layout: Uuid,
+    release: Uuid,
 ) -> Result<Uuid> {
     let Some(mut record) = quarantine_at(tr, serial, address).await? else {
         return isolate(tr, serial, address, layout).await;
@@ -270,8 +282,11 @@ pub(super) async fn isolate_after_handoff(
     if record.layout != layout || record.address != address {
         return Err(CatalogError::OwnerFenced);
     }
-    // Keep inspection evidence but a pre-release pickup permit cannot resume.
-    if record.pickup_command.take().is_some() {
+    // Retain the original command and first release that broke continuity.
+    if record.pickup_command.is_some()
+        && !matches!(record.pickup_restore, Some(PickupRestore::Revoked { .. }))
+    {
+        record.pickup_restore = Some(PickupRestore::Revoked { release });
         write(tr, &quarantine_key(serial, address), &record)?;
     }
     Ok(record.case)
@@ -307,12 +322,85 @@ pub(super) async fn isolate(
             removal: None,
             removal_proof: None,
             pickup_command: None,
+            pickup_restore: None,
+            pickup_identity_conflict: None,
             anomalous: false,
             inspected_empty: None,
         },
     )?;
     write(tr, &case_key(serial, case), &address)?;
     Ok(case)
+}
+
+// A newer inventory must not erase an observed contradiction. Read only
+// current shared slots, keep the original command and reservations, and
+// persist the first different identity with the inventory publication.
+pub(in crate::managed_catalog::control) async fn record_pickup_conflicts_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    media: &BTreeMap<u16, Uuid>,
+) -> Result<()> {
+    if media.is_empty() {
+        return Ok(());
+    }
+    let Some(layout) = layout_at(tr, serial).await? else {
+        return Ok(());
+    };
+    // A frozen handoff manifest must remain byte-identical. Acquisition
+    // explicitly revokes the pre-release restoration permission.
+    if let Err(error) = handoff::drive::require_admitting(tr, ns, serial).await {
+        return if matches!(error.domain(), CatalogError::OwnerFenced) {
+            Ok(())
+        } else {
+            Err(error)
+        };
+    }
+    let conflicts = futures_util::future::try_join_all(
+        layout
+            .slots
+            .iter()
+            .filter_map(|&address| media.get(&address).map(|&identity| (address, identity)))
+            .map(|(address, identity)| {
+                let layout = &layout;
+                async move {
+                    let Some(mut quarantine) = quarantine_at(tr, serial, address).await? else {
+                        return Ok::<_, CatalogError>(None);
+                    };
+                    if quarantine.pickup_command.is_none()
+                        || !matches!(quarantine.pickup_restore, Some(PickupRestore::Neighbor))
+                        || quarantine.pickup_identity_conflict.is_some()
+                        || quarantine.layout != layout.generation
+                        || quarantine.address != address
+                    {
+                        return Ok(None);
+                    }
+                    let Some(export) = export_at_address(tr, serial, address).await? else {
+                        return Ok(None);
+                    };
+                    if export.binding.namespace != ns
+                        || export.binding.layout != layout.generation
+                        || export.phase
+                            != (SharedExportPhase::NeedsReconciliation {
+                                door: quarantine.case,
+                            })
+                        || !export
+                            .media_identity
+                            .is_some_and(|original| !original.is_nil() && original != identity)
+                    {
+                        return Ok(None);
+                    }
+                    quarantine.pickup_identity_conflict = Some(identity);
+                    quarantine.pickup_restore = None;
+                    Ok(Some((address, quarantine)))
+                }
+            }),
+    )
+    .await?;
+    for (address, quarantine) in conflicts.into_iter().flatten() {
+        write(tr, &quarantine_key(serial, address), &quarantine)?;
+    }
+    Ok(())
 }
 
 pub(super) async fn isolate_door_export(
@@ -329,8 +417,14 @@ pub(super) async fn isolate_door_export(
             .await?
             .filter(|quarantine| quarantine.case == case)
             .ok_or(CatalogError::Incomplete)?;
-        quarantine.pickup_command = Some(command);
-        write(tr, &key, &quarantine)?;
+        if quarantine.pickup_command.is_none()
+            && quarantine.pickup_restore.is_none()
+            && quarantine.pickup_identity_conflict.is_none()
+        {
+            quarantine.pickup_command = Some(command);
+            quarantine.pickup_restore = Some(PickupRestore::Neighbor);
+            write(tr, &key, &quarantine)?;
+        }
     }
     export.phase = SharedExportPhase::NeedsReconciliation { door: case };
     save_export(tr, serial, &export)
@@ -367,6 +461,18 @@ pub(in crate::managed_catalog::control) async fn blocking_deposits_at(
         .collect()
 }
 
+async fn require_unclaimed_source(tr: &Transaction, serial: &str, address: u16) -> Result<()> {
+    intake::waiting::require_free(tr, serial, address).await?;
+    if batches::queued_returns(tr, serial)
+        .await?
+        .keys()
+        .any(|(slot, _)| *slot == address)
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    Ok(())
+}
+
 async fn plan(
     tr: &Transaction,
     domain: Uuid,
@@ -396,6 +502,7 @@ async fn plan(
                     && layout.slots.contains(&address)
             })
             .ok_or(CatalogError::Invalid("共享 I/E 原核对记录已改变"))?;
+        require_unclaimed_source(tr, serial, address).await?;
         if known.removal.is_some() {
             if known.pickup_command.is_some()
                 || export_at_address(tr, serial, address).await?.is_some()
@@ -478,7 +585,7 @@ async fn plan(
             })
             .ok_or(CatalogError::Invalid("原共享出库交接未确认或已结束"))?;
         let address = record.binding.plan.destination.address;
-        intake::waiting::require_free(tr, serial, address).await?;
+        require_unclaimed_source(tr, serial, address).await?;
         let placement = record.target_placement.ok_or(CatalogError::Incomplete)?;
         require_reservation(tr, serial, &record.binding).await?;
         if inventory.slots.get(&address).and_then(Option::as_deref)
@@ -562,6 +669,7 @@ async fn retire_inspected_pickup(tr: &Transaction, task: &DoorTask) -> Result<()
             .filter(|q| q.case == case && q.layout == task.layout)
             .ok_or(CatalogError::OwnerFenced)?;
         if record.pickup_command.take().is_some() {
+            record.pickup_restore = None;
             write(tr, &quarantine_key(serial, task.target), &record)?;
         }
     }
@@ -698,6 +806,7 @@ pub(super) async fn isolate_cycle(
         if !conflicts.is_empty() {
             record.anomalous = true;
             record.pickup_command = None;
+            record.pickup_restore = None;
         }
         write(tr, &quarantine_key(serial, address), &record)?;
         if let Some(deposit) = deposit {
@@ -1530,6 +1639,14 @@ impl ManagedCatalog {
                                     && quarantine.removal.is_none()
                             })
                             .ok_or(CatalogError::Invalid("原隔离槽已开始受控取空"))?;
+                        if quarantine.pickup_identity_conflict.is_some() {
+                            return Err(CatalogError::Invalid(
+                                "相邻槽曾观测到原待取介质身份冲突，须受控核对",
+                            ));
+                        }
+                        if !matches!(quarantine.pickup_restore, Some(PickupRestore::Neighbor)) {
+                            return Err(CatalogError::Invalid("原隔离记录缺少有效的待取恢复许可"));
+                        }
                         let command = quarantine
                             .pickup_command
                             .ok_or(CatalogError::Invalid("原核对缺少相邻槽开门前的待取凭证"))?;
@@ -1620,6 +1737,8 @@ async fn repeated_empty_inspection_requires_changed_generation_when_prior_proof_
         removal: Some(Uuid::new_v4()),
         removal_proof: None,
         pickup_command: None,
+        pickup_restore: None,
+        pickup_identity_conflict: None,
         anomalous: true,
         inspected_empty: Some(old),
     };
@@ -1703,4 +1822,305 @@ async fn repeated_empty_inspection_requires_changed_generation_when_prior_proof_
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn neighbor_pickup_cannot_resume_after_observed_identity_conflict() {
+    use super::tests::physical_library_in;
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let domain = Uuid::new_v4();
+    for scenario in ["current", "conflict", "legacy", "handoff"] {
+        let conflict = scenario == "conflict";
+        let (serial, _, ns, route, claim) = physical_library_in(&catalog, domain).await;
+        let principal = Uuid::new_v4();
+        let original_identity = Uuid::new_v4();
+        let first_conflict = Uuid::new_v4();
+        let layout = Uuid::new_v4();
+        let command = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let barcode = "T001L8";
+        let address = 101u16;
+        let placement = [7; 24];
+        let map = ElementAddressMap {
+            transport_start: 0,
+            transport_count: 1,
+            storage_start: 1001,
+            storage_count: 4,
+            ie_start: address,
+            ie_count: 1,
+            dt_start: 1,
+            dt_count: 1,
+        };
+        let binding = SharedExport {
+            namespace: ns,
+            operation,
+            principal,
+            logical_library: None,
+            layout,
+            plan: MovePlan {
+                version: 1,
+                barcode: barcode.into(),
+                captured_at: chrono::Utc::now().to_rfc3339(),
+                map: map.clone(),
+                source: MoveLocation {
+                    address: 1001,
+                    kind: MoveLocationKind::Storage,
+                    drive_serial: None,
+                },
+                destination: MoveLocation {
+                    address,
+                    kind: MoveLocationKind::ImportExport,
+                    drive_serial: None,
+                },
+                home_address: Some(1001),
+            },
+        };
+        let record = ExportRecord {
+            binding: binding.clone(),
+            station_continuity: Some([2; 24]),
+            source_placement: Some([3; 24]),
+            phase: SharedExportPhase::AwaitingPickup { command },
+            awaiting_pickup_since_millis: Some(chrono::Utc::now().timestamp_millis()),
+            target_placement: Some(placement),
+            media_identity: Some(original_identity),
+        };
+        let tr = catalog.db.create_trx().unwrap();
+        write(
+            &tr,
+            &physical_key(&serial, b'l', &[]),
+            &SharedIeLayout {
+                robot_only: false,
+                generation: layout,
+                slots: BTreeSet::from([address]),
+            },
+        )
+        .unwrap();
+        history::check_identity(&tr, &serial, barcode, original_identity, true)
+            .await
+            .unwrap();
+        for key in record.held_keys(&serial) {
+            tr.set(&key, operation.as_bytes());
+        }
+        save_export(&tr, &serial, &record).unwrap();
+        let case = isolate(&tr, &serial, address, layout).await.unwrap();
+        isolate_door_export(&tr, &serial, address, case, true, record)
+            .await
+            .unwrap();
+        let release = Uuid::new_v4();
+        if scenario == "legacy" {
+            let mut quarantine = quarantine_at(&tr, &serial, address).await.unwrap().unwrap();
+            quarantine.pickup_restore = None;
+            write(&tr, &quarantine_key(&serial, address), &quarantine).unwrap();
+        } else if scenario == "handoff" {
+            assert_eq!(
+                isolate_after_handoff(&tr, &serial, address, layout, release)
+                    .await
+                    .unwrap(),
+                case
+            );
+            assert_eq!(
+                isolate_after_handoff(&tr, &serial, address, layout, Uuid::new_v4())
+                    .await
+                    .unwrap(),
+                case
+            );
+        }
+        tr.commit().await.unwrap();
+        let mut sample = json!({
+            "library_serial":serial,"owner":claim.node,"round":claim.round,
+            "observed_at":chrono::Utc::now().to_rfc3339(),
+            "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
+            "num_of_slots":map.storage_count,"num_of_ieslots":map.ie_count,
+            "slot_layout":{"storage_start":map.storage_start,"ie_start":map.ie_start},"move_map":map,
+            "volumes":[{"barcode":barcode,"address":address,"element_type":3,"medium_type":1,
+                "source_address":null,"home_slot":null,"media_identity":original_identity}],
+            "drives":[{"serial":format!("DRV-{serial}"),"address":map.dt_start,"barcode":null}]
+        });
+        let placements = BTreeMap::from([(address, placement)]);
+        catalog
+            .record_changer_inventory_sample(&serial, route, claim, &sample, Some(&placements))
+            .await
+            .unwrap();
+        if scenario == "current" {
+            let inspection = DoorRequest {
+                request_id: Uuid::new_v4(),
+                export: None,
+                handoff_generation: None,
+                case: Some(case),
+            };
+            let preview = catalog
+                .door_request_preview(domain, &serial, route, principal, &inspection)
+                .await
+                .unwrap();
+            let queue = physical_key(&serial, b'q', &1u64.to_be_bytes());
+            let tr = catalog.db.create_trx().unwrap();
+            tr.set(&queue, &serde_json::to_vec(&json!({
+                "domain":domain,"principal":principal,"batch":Uuid::new_v4(),"item":Uuid::new_v4(),
+                "handoff":[address,operation]
+            })).unwrap());
+            tr.commit().await.unwrap();
+            let error = catalog
+                .door_request_preview(domain, &serial, route, principal, &inspection)
+                .await
+                .err()
+                .expect("queued batch must block inspection");
+            assert!(matches!(error.domain(), CatalogError::PoolBusy));
+            let error = catalog.request_ie_door(route, &preview).await.unwrap_err();
+            assert!(matches!(error.domain(), CatalogError::PoolBusy));
+            let tr = catalog.db.create_trx().unwrap();
+            tr.clear(&queue);
+            tr.commit().await.unwrap();
+        }
+        let mut stale = sample.clone();
+        let captured =
+            chrono::DateTime::parse_from_rfc3339(sample["observed_at"].as_str().unwrap()).unwrap();
+        stale["observed_at"] = json!((captured - chrono::Duration::seconds(1)).to_rfc3339());
+        stale["volumes"][0]["media_identity"] = json!(Uuid::new_v4());
+        assert!(
+            catalog
+                .record_changer_inventory_sample(&serial, route, claim, &stale, Some(&placements))
+                .await
+                .is_err()
+        );
+        if conflict {
+            for identity in [first_conflict, Uuid::new_v4()] {
+                sample["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+                sample["volumes"][0]["media_identity"] = json!(identity);
+                catalog
+                    .record_changer_inventory_sample(
+                        &serial,
+                        route,
+                        claim,
+                        &sample,
+                        Some(&placements),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        let request = RestorePickupReconciliation {
+            request_id: Uuid::new_v4(),
+            original_generation: operation,
+        };
+        sample["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+        sample["volumes"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("media_identity");
+        catalog
+            .record_changer_inventory_sample(&serial, route, claim, &sample, Some(&placements))
+            .await
+            .unwrap();
+        assert!(
+            catalog
+                .restore_ie_pickup(domain, &serial, route, principal, case, &request)
+                .await
+                .is_err()
+        );
+        sample["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+        sample["volumes"][0]["media_identity"] = json!(original_identity);
+        catalog
+            .record_changer_inventory_sample(&serial, route, claim, &sample, Some(&placements))
+            .await
+            .unwrap();
+        let restored = catalog
+            .restore_ie_pickup(domain, &serial, route, principal, case, &request)
+            .await;
+        if conflict {
+            let error = restored.unwrap_err();
+            assert!(error.to_string().contains("身份冲突"), "{error}");
+            let tr = catalog.db.create_trx().unwrap();
+            let export = read_export(&tr, &serial, operation).await.unwrap().unwrap();
+            assert_eq!(
+                export.phase,
+                SharedExportPhase::NeedsReconciliation { door: case }
+            );
+            for key in export.held_keys(&serial) {
+                assert_eq!(
+                    tr.get(&key, false).await.unwrap().as_deref(),
+                    Some(operation.as_bytes().as_slice())
+                );
+            }
+            let quarantine = quarantine_at(&tr, &serial, address).await.unwrap().unwrap();
+            assert_eq!(quarantine.pickup_command, Some(command));
+            assert_eq!(quarantine.pickup_identity_conflict, Some(first_conflict));
+            assert_eq!(
+                isolate_after_handoff(&tr, &serial, address, layout, release)
+                    .await
+                    .unwrap(),
+                case
+            );
+            tr.commit().await.unwrap();
+            let tr = catalog.db.create_trx().unwrap();
+            let quarantine = quarantine_at(&tr, &serial, address).await.unwrap().unwrap();
+            assert_eq!(quarantine.pickup_identity_conflict, Some(first_conflict));
+            assert_eq!(quarantine.pickup_command, Some(command));
+            assert_eq!(
+                quarantine.pickup_restore,
+                Some(PickupRestore::Revoked { release })
+            );
+        } else if scenario == "legacy" || scenario == "handoff" {
+            let error = restored.unwrap_err();
+            assert!(error.to_string().contains("待取恢复许可"), "{error}");
+            let tr = catalog.db.create_trx().unwrap();
+            let quarantine = quarantine_at(&tr, &serial, address).await.unwrap().unwrap();
+            assert_eq!(quarantine.pickup_command, Some(command));
+            assert_eq!(
+                quarantine.pickup_restore,
+                if scenario == "legacy" {
+                    None
+                } else {
+                    Some(PickupRestore::Revoked { release })
+                }
+            );
+            assert_eq!(
+                read_export(&tr, &serial, operation)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .phase,
+                SharedExportPhase::NeedsReconciliation { door: case }
+            );
+        } else {
+            restored.unwrap();
+            let tr = catalog.db.create_trx().unwrap();
+            let export = read_export(&tr, &serial, operation).await.unwrap().unwrap();
+            assert_eq!(export.phase, SharedExportPhase::AwaitingPickup { command });
+            assert!(
+                quarantine_at(&tr, &serial, address)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            drop(tr);
+            let pickup = DoorRequest {
+                request_id: Uuid::new_v4(),
+                export: Some(operation),
+                handoff_generation: Some(operation),
+                case: None,
+            };
+            let preview = catalog
+                .door_request_preview(domain, &serial, route, principal, &pickup)
+                .await
+                .unwrap();
+            let queue = physical_key(&serial, b'q', &1u64.to_be_bytes());
+            let tr = catalog.db.create_trx().unwrap();
+            tr.set(&queue,&serde_json::to_vec(&json!({
+                "domain":domain,"principal":principal,"batch":Uuid::new_v4(),"item":Uuid::new_v4(),
+                "handoff":[address,operation]
+            })).unwrap());
+            tr.commit().await.unwrap();
+            let error = catalog
+                .door_request_preview(domain, &serial, route, principal, &pickup)
+                .await
+                .err()
+                .expect("queued batch must block pickup");
+            assert!(matches!(error.domain(), CatalogError::PoolBusy));
+            let error = catalog.request_ie_door(route, &preview).await.unwrap_err();
+            assert!(matches!(error.domain(), CatalogError::PoolBusy));
+        }
+    }
 }

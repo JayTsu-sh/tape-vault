@@ -22,10 +22,12 @@ pub(in crate::managed_catalog::control) use batches::drive_return::binding_at as
 pub(in crate::managed_catalog::control) use batches::drive_return::is_drive_return;
 pub(super) use batches::drive_return::{leave_drive_queue, queued_child_at};
 pub(crate) use batches::{MoveBatchScope, PrepareMoveBatch};
-pub(in crate::managed_catalog::control) use door::blocking_deposits_at;
 pub(crate) use door::{
     DoorDecision, DoorPhase, DoorRequest, DoorScope, RemovalReconciliation,
     RestorePickupReconciliation,
+};
+pub(in crate::managed_catalog::control) use door::{
+    blocking_deposits_at, record_pickup_conflicts_at,
 };
 pub(in crate::managed_catalog) mod history;
 pub(crate) use history::HistoryReview;

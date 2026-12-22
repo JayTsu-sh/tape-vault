@@ -866,17 +866,18 @@ async fn same_element_evidence(
             })))
 }
 
-fn write_element_placements_at(
+async fn write_element_placements_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     value: &Value,
     placements: Option<&BTreeMap<u16, [u8; 24]>>,
-) {
+) -> Result<()> {
     let observed_at = value["observed_at"]
         .as_str()
         .expect("validated observation time");
     if let Some(sample) = element_sample(value, observed_at) {
+        management::shared_ie::record_pickup_conflicts_at(tr, ns, serial, &sample.ie_media).await?;
         tr.set(
             &element_sample_key(ns, serial),
             &json_value(&sample).to_string().into_bytes(),
@@ -890,6 +891,7 @@ fn write_element_placements_at(
         }
         tr.set(&placement_stamp(ns, serial), observed_at.as_bytes());
     }
+    Ok(())
 }
 
 /// Check the full persisted representation without accessing a transaction.
@@ -1004,7 +1006,7 @@ async fn record_inventory(
     // changer sample can publish new proof in this same transaction.
     invalidate_element_placements(tr, ns, serial);
     if let InventoryElements::Captured(placements) = elements {
-        write_element_placements_at(tr, ns, serial, value, placements);
+        write_element_placements_at(tr, ns, serial, value, placements).await?;
     }
     let mut names = std::collections::BTreeSet::new();
     for observation in [
