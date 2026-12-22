@@ -444,20 +444,39 @@ async fn candidate(
                     .await?
                     .iter()
                     .any(|w| w.scope == scope);
-        let selected = select_home(
-            tr,
-            ns,
-            serial,
-            request.logical_library,
-            &map,
-            &inventory,
-            pinned.or(preferred),
-        )
-        .await?;
-        if pinned.is_some() && selected != pinned {
-            return Err(CatalogError::Incomplete);
-        }
-        let Some(address) = selected.filter(|_| !queued) else {
+        let selected = if let Some(address) = pinned {
+            // The original task cannot be moved to an alternative home.
+            // Prove only its fixed destination, including exclusive claims.
+            let homes = eligible_homes(
+                tr,
+                ns,
+                serial,
+                request.logical_library,
+                &map,
+                &inventory,
+                HomeSearch::Exact(address),
+            )
+            .await?;
+            if homes.first().copied() != Some(address) {
+                return Err(CatalogError::Incomplete);
+            }
+            Some(address)
+        } else if queued {
+            // No destination is admitted before this request's turn.
+            None
+        } else {
+            select_home(
+                tr,
+                ns,
+                serial,
+                request.logical_library,
+                &map,
+                &inventory,
+                preferred,
+            )
+            .await?
+        };
+        let Some(address) = selected else {
             return Ok(Admission::Claim(Box::new(Waiting {
                 known: !first_intake,
                 request: request.clone(),
@@ -546,6 +565,7 @@ pub(super) async fn select_home(
 
 pub(super) enum HomeSearch {
     First(Option<u16>),
+    Exact(u16),
     All,
 }
 
@@ -564,7 +584,9 @@ pub(super) async fn eligible_homes(
             .storage_start
             .checked_add(offset)
             .ok_or(CatalogError::Corrupt("原存储槽布局越界"))?;
-        if !inventory.storage_blocked(address) {
+        if !inventory.storage_blocked(address)
+            && !matches!(search, HomeSearch::Exact(pinned) if address != pinned)
+        {
             candidates.push(address);
         }
     }
