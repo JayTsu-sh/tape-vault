@@ -896,6 +896,55 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
     cluster.shutdown();
 }
 
+async fn submit_and_wait_rescan(
+    addr: SocketAddr,
+    prefix: &str,
+    headers: &[(&str, &str)],
+    rescan: &Value,
+) -> String {
+    let epoch = rescan["epoch"].as_u64().unwrap();
+    let operation = rescan["operation"].as_str().unwrap();
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        &format!("{prefix}/library/rescan"),
+        headers,
+        Some(rescan),
+    )
+    .await;
+    assert_eq!(status, 202, "{body}");
+    let task = format!("tasks/{epoch}/{operation}");
+    wait_for_admin_task(
+        addr,
+        &format!("{prefix}/{task}"),
+        headers,
+        Duration::from_secs(20),
+    )
+    .await;
+    task
+}
+
+async fn wait_for_admin_task(
+    addr: SocketAddr,
+    path: &str,
+    headers: &[(&str, &str)],
+    timeout: Duration,
+) {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let (status, body) = http_request(addr, "GET", path, headers, None).await;
+            assert_eq!(status, 200, "{body}");
+            match body["status"].as_str() {
+                Some("succeeded") => break,
+                Some("queued" | "running") => tokio::time::sleep(Duration::from_millis(50)).await,
+                _ => panic!("管理任务 {path} 失败： {body}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first() {
@@ -910,14 +959,29 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
     let lib_a =
         SimLibrary::with_serials(lib_a_serial.clone(), vec![format!("DRVA1-{suffix}")], 2, 1);
     lib_a.enable_changer_pr();
-    lib_a
-        .insert_cartridge(SimCartridge::blank("R15AL8", 1024), 0)
-        .unwrap();
-
     let topology = SimTopology::new();
     attach_sim_library(&topology, &lib_a, 10, &[None]);
 
-    let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology.clone()).await;
+    // B 已准入后，暂缓每个节点挂载 B，直到 A 的真实读写完成。停在取得
+    // 设备锁之前，避免阻塞已经取得执行权的 actor 或在 CDB 内等待。
+    let lib_b_serial = format!("LIBB-{suffix}");
+    let (entered, mut attaching) = tokio::sync::mpsc::channel(3);
+    let (resume, paused) = mpsc::channel::<()>();
+    let paused = Mutex::new(paused);
+    let target = lib_b_serial.clone();
+    let hook: LockDevicesHook = Arc::new(move |cfg| {
+        if cfg.changer_serial == target {
+            entered.try_send(()).unwrap();
+            let result = paused.lock().unwrap().recv_timeout(Duration::from_secs(60));
+            assert!(
+                matches!(result, Err(mpsc::RecvTimeoutError::Disconnected)),
+                "A 读写超时"
+            );
+        }
+        Ok(Vec::new())
+    });
+    let cluster =
+        ClusterHarness::start_zero_library_with_lock(catalog.clone(), topology.clone(), hook).await;
     let addr = cluster.follower_addr();
 
     // Onboard Library A and wait for online.
@@ -936,8 +1000,68 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
     let ns_a = Uuid::parse_str(body["namespace"].as_str().unwrap()).unwrap();
     wait_onboard_online(addr, &lib_a_serial).await;
 
+    let ns_a_str = ns_a.to_string();
+    let headers = [("x-tapers-catalog-namespace", ns_a_str.as_str())];
+    let admin = format!("/libraries/{lib_a_serial}/admin");
+    let logical = format!("{admin}/logical-libraries");
+    let (status, list) = http_request(addr, "GET", &logical, &headers, None).await;
+    assert_eq!(status, 200, "{list}");
+    let ll = Uuid::new_v4();
+    let (status, created) = http_request(
+        addr,
+        "POST",
+        &logical,
+        &headers,
+        Some(&json!({
+            "version":1, "id":ll, "name":"tenant-a", "resources":list["unallocated_resources"]
+        })),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    lib_a
+        .insert_cartridge(SimCartridge::blank("R15AL8", 1 << 30), 0)
+        .unwrap();
+
+    let (status, context) = http_request(addr, "GET", &format!("{admin}/context"), &[], None).await;
+    assert_eq!(status, 200, "{context}");
+    submit_and_wait_rescan(
+        addr,
+        &admin,
+        &headers,
+        &json!({
+            "version": 1, "library": lib_a_serial, "namespace": ns_a,
+            "epoch":context["window"]["accepting"], "operation":Uuid::new_v4(),
+            "change":{"kind":"library-rescan"}
+        }),
+    )
+    .await;
+    let pool = Uuid::new_v4();
+    let ll_str = ll.to_string();
+    let scoped = [headers[0], ("x-tapers-logical-library", ll_str.as_str())];
+    let (status, created) = http_request(
+        addr,
+        "POST",
+        &format!("{admin}/pools"),
+        &scoped,
+        Some(&json!({
+            "version":1, "id":pool, "name":"pool-a", "file_limit":1000,
+            "created_at_millis":1_700_000_000_000u64, "confirm_format":true,"tapes":["R15AL8"],
+            "policy":{"media_restriction":"none","mount_limit":0,"low_space_warning_enabled":false,
+                "low_space_warning_threshold":0,"no_space_warning_enabled":false}
+        })),
+    )
+    .await;
+    assert_eq!(status, 202, "{created}");
+    wait_for_admin_task(
+        addr,
+        &format!("{admin}/pool-create/{pool}"),
+        &scoped,
+        Duration::from_secs(40),
+    )
+    .await;
+
     // Hot-plug Library B with 2 FC multipath target ports into the live cluster!
-    let lib_b_serial = format!("LIBB-{suffix}");
+
     let lib_b = SimLibrary::with_serials(
         lib_b_serial.clone(),
         vec![format!("DRVB1-{suffix}"), format!("DRVB2-{suffix}")],
@@ -976,8 +1100,86 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
     .await;
     let ns_b = Uuid::parse_str(admit_b["namespace"].as_str().unwrap()).unwrap();
     assert_eq!(st, 202, "{admit_b}");
+    tokio::time::timeout(Duration::from_secs(10), attaching.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let (status, view) =
+        http_request(addr, "GET", &format!("{admin}/library"), &headers, None).await;
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(view["library_serial"], lib_a_serial);
+    let serial = lib_a_serial.clone();
+    let root = cluster.root.join("workload-a");
+    let verify = tokio::task::spawn_blocking(move || {
+        use sha2::{Digest, Sha256};
+        use tape_rs::client::fdb::{FdbClient, UploadCondition};
+        let sdk = FdbClient::new([addr.to_string()])
+            .unwrap()
+            .with_logical_library(ll)
+            .unwrap();
+        let stat = sdk.stat(&serial, pool, "/").unwrap().unwrap();
+        let parent = Uuid::parse_str(stat["id"].as_str().unwrap()).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let body = root.join("body");
+        let data = b"library A during library B attachment";
+        std::fs::write(&body, data).unwrap();
+        let journal = root.join("upload");
+        sdk.prepare_file(
+            &serial,
+            pool,
+            "/file",
+            &body,
+            UploadCondition::Create {
+                namespace: ns_a,
+                parent,
+            },
+            None,
+            &journal,
+        )
+        .unwrap();
+        let original = sdk.upload_saved(&journal).unwrap();
+        assert_eq!(
+            original.details()["sha256"],
+            format!("{:x}", Sha256::digest(data))
+        );
+        std::fs::remove_file(journal.join("receipt.json")).unwrap();
+        let verify = move |name: &str| {
+            assert_eq!(sdk.saved_receipt(&journal).unwrap().unwrap(), original);
+            let stat = sdk.stat(&serial, pool, "/file").unwrap().unwrap();
+            for field in ["namespace", "id", "version"] {
+                assert_eq!(stat[field], original.details()[field]);
+            }
+            let output = root.join(name);
+            sdk.download_new(&serial, pool, "/file", &output).unwrap();
+            assert_eq!(std::fs::read(output).unwrap(), data);
+        };
+        verify("during");
+        verify
+    })
+    .await
+    .unwrap();
+    let (status, pending) = http_request(
+        addr,
+        "GET",
+        &format!("/admin/libraries/{lib_b_serial}/onboarding"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{pending}");
+    assert_eq!(pending["phase"], "onboarding", "{pending}");
+    // 恢复 B 的挂载时继续通过 A 的 SDK 读取，同步轮询 B 的上线状态。
+    let reading = tokio::task::spawn_blocking(move || {
+        drop(resume);
+        verify("attaching");
+        verify
+    });
     let online_b = wait_onboard_online(addr, &lib_b_serial).await;
     assert_eq!(online_b["changer_target_port"], port1);
+    let verify = reading.await.unwrap();
+    tokio::task::spawn_blocking(move || verify("after"))
+        .await
+        .unwrap();
 
     // Strict replay check: specifying a port after automatic selection returns 409 Conflict.
     let (st, explicit_port_replay) = http_request(
@@ -1011,7 +1213,6 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
         }
     }
 
-    let ns_a_str = ns_a.to_string();
     let ns_b_str = ns_b.to_string();
     let (st, show_a) = http_request(
         addr,
@@ -1067,7 +1268,7 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
     assert_eq!(
         locations,
         vec![
-            ("R15AL8".into(), json!("homeslot")),
+            ("R15AL8".into(), json!("drive")),
             ("R15BL8".into(), json!("homeslot"))
         ]
     );
@@ -3429,36 +3630,7 @@ async fn partial_owner_scenario(committed: bool) {
         "version": 1, "library": serial_b, "namespace": namespace,
         "epoch": epoch, "operation": operation, "change": {"kind": "library-rescan"}
     });
-    let (status, body) = http_request(
-        peer.addr,
-        "POST",
-        &format!("{prefix}/library/rescan"),
-        &correct,
-        Some(&rescan),
-    )
-    .await;
-    assert_eq!(status, 202, "{body}");
-    let task = format!("tasks/{epoch}/{operation}");
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            let (status, body) = http_request(
-                peer.addr,
-                "GET",
-                &format!("{prefix}/{task}"),
-                &correct,
-                None,
-            )
-            .await;
-            assert_eq!(status, 200, "{body}");
-            match body["status"].as_str() {
-                Some("succeeded") => break,
-                Some("queued" | "running") => tokio::time::sleep(Duration::from_millis(50)).await,
-                _ => panic!("rescan failed: {body}"),
-            }
-        }
-    })
-    .await
-    .unwrap();
+    let task = submit_and_wait_rescan(peer.addr, &prefix, &correct, &rescan).await;
     let preview =
         json!({"version":1,"name":"selected","file_limit":1000,"tapes":[selected_barcode]});
     let (status, body) = http_request(
@@ -3549,28 +3721,13 @@ async fn partial_owner_scenario(committed: bool) {
     assert_eq!(status, 404, "{body}");
     assert_eq!(body["error"], "pool_creation_not_found");
     if committed {
-        tokio::time::timeout(Duration::from_secs(40), async {
-            loop {
-                let (status, row) = http_request(
-                    peer.addr,
-                    "GET",
-                    &format!("{prefix}/{receipt}"),
-                    &scoped,
-                    None,
-                )
-                .await;
-                assert_eq!(status, 200, "{row}");
-                match row["status"].as_str() {
-                    Some("succeeded") => break,
-                    Some("queued" | "running") => {
-                        tokio::time::sleep(Duration::from_millis(100)).await
-                    }
-                    _ => panic!("模拟池创建失败 {row}"),
-                }
-            }
-        })
-        .await
-        .unwrap();
+        wait_for_admin_task(
+            peer.addr,
+            &format!("{prefix}/{receipt}"),
+            &scoped,
+            Duration::from_secs(40),
+        )
+        .await;
         let serial = serial_b.clone();
         let catalog_namespace = Uuid::parse_str(namespace).unwrap();
         let endpoints = [partial.addr.to_string(), peer.addr.to_string()];
