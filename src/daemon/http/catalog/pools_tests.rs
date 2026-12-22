@@ -262,9 +262,11 @@ async fn replicated_pool_publishes_two_physical_members_together_and_replays() {
     for index in 0..2 {
         let ns = Uuid::new_v4();
         let serial = format!("REPLICA-{ns}");
-        let route = catalog.onboard_test_library(&serial, ns).await.unwrap();
-        members.push(json!({"library_serial":serial,"namespace":ns,
-            "pool_id":Uuid::new_v4(),"name":format!("member-{index}")}));
+        let (route, logical) = catalog.onboard_test_replica_member(&serial, ns).await;
+        members.push(
+            json!({"library_serial":serial,"namespace":ns,"logical_library":logical,
+            "pool_id":Uuid::new_v4(),"name":format!("member-{index}")}),
+        );
         routes.insert(serial, route);
     }
     let ctx = Arc::new(Context {
@@ -293,11 +295,18 @@ async fn replicated_pool_publishes_two_physical_members_together_and_replays() {
         let ns = member["namespace"].as_str().unwrap();
         let pool = member["pool_id"].as_str().unwrap();
         let path = format!("/libraries/{serial}/admin/pools/{pool}");
-        assert_eq!(request(&address, "GET", &path, Some(ns), b"").await.0, 404);
+        let logical = serde_json::from_value(member["logical_library"].clone()).unwrap();
+        let (code, result) =
+            request_scoped(&address, "GET", &path, Some(ns), Some(logical), b"").await;
+        assert_eq!(code, 404, "{result}");
     }
     let (serial, route) = routes.first_key_value().unwrap();
     catalog
-        .advance_selected_pool_create(serial, *route, route.initial_owner_epoch)
+        .advance_drive_selected_pool(
+            serial,
+            *route,
+            crate::managed_catalog::DeviceClaim { node: 1, round: 1 },
+        )
         .await
         .unwrap();
     let (code, saved) = request(&address, "GET", &status, None, b"").await;

@@ -651,59 +651,32 @@ mod query_tests {
     use crate::daemon::http::catalog::{metadata_only_router, metadata_only_scoped_router};
     use std::sync::Arc;
 
-    async fn onboard_member_library(
-        catalog: &ManagedCatalog,
-        serial: &str,
-        ns: Uuid,
-    ) -> (ActiveLibraryRoute, Uuid) {
-        use crate::logical_library::{CreateLogicalLibrary, LogicalLibraryResources};
-        use crate::managed_catalog::{DeviceClaim, InitialRegistrationUpdate};
-        use crate::scsi::reservation::PrStatus;
+    impl ManagedCatalog {
+        pub(crate) async fn onboard_test_replica_member(
+            &self,
+            serial: &str,
+            ns: Uuid,
+        ) -> (ActiveLibraryRoute, Uuid) {
+            use crate::logical_library::{CreateLogicalLibrary, LogicalLibraryResources};
+            use crate::managed_catalog::DeviceClaim;
 
-        let drive = format!("META-D-{ns}");
-        let route = catalog
-            .onboard_test_library_with_drives(serial, ns, &[&drive])
-            .await
-            .unwrap();
-        let claim = DeviceClaim { node: 1, round: 1 };
-        catalog
-            .begin_recall_changer(
-                serial,
-                route,
-                claim,
-                &PrStatus {
-                    generation: 0,
-                    keys: vec![],
-                    holder: None,
-                },
-            )
-            .await
-            .unwrap();
-        let issue = Uuid::new_v4();
-        for update in [
-            InitialRegistrationUpdate::Issue,
-            InitialRegistrationUpdate::Confirm,
-        ] {
-            catalog
-                .update_initial_registration(serial, route, serial, claim, issue, update)
+            let drive = format!("META-D-{ns}");
+            let route = self
+                .onboard_test_library_with_drives(serial, ns, &[&drive])
                 .await
                 .unwrap();
-        }
-        catalog
-            .confirm_recall_changer(serial, route, claim)
-            .await
-            .unwrap();
-        catalog.record_changer_inventory(serial, route, claim, &serde_json::json!({
-            "library_serial":serial, "owner":1, "round":1,
-            "observed_at":crate::ltfs::label::ltfs_time_now(),
-            "volumes":[], "drives":[{"serial":drive,"address":1,"barcode":null}],
-            "num_of_slots":1, "num_of_ieslots":0, "slot_layout":{"storage_start":1001,"ie_start":0},
-            "scsi_vendor_id":"IBM", "scsi_product_id":"TEST", "scsi_firmware_revision":"1",
-        })).await.unwrap();
-        let logical = Uuid::new_v4();
-        assert!(matches!(
-            catalog
-                .create_logical_library(
+            let claim = DeviceClaim { node: 1, round: 1 };
+            self.fence_test_changer(serial, route, claim).await.unwrap();
+            self.record_changer_inventory(serial, route, claim, &serde_json::json!({
+                "library_serial":serial, "owner":1, "round":1,
+                "observed_at":crate::ltfs::label::ltfs_time_now(),
+                "volumes":[], "drives":[{"serial":drive,"address":1,"barcode":null}],
+                "num_of_slots":1, "num_of_ieslots":0, "slot_layout":{"storage_start":1001,"ie_start":0},
+                "scsi_vendor_id":"IBM", "scsi_product_id":"TEST", "scsi_firmware_revision":"1",
+            })).await.unwrap();
+            let logical = Uuid::new_v4();
+            assert!(matches!(
+                self.create_logical_library(
                     serial,
                     route,
                     None,
@@ -720,9 +693,10 @@ mod query_tests {
                 )
                 .await
                 .unwrap(),
-            LogicalLibraryCreation::Created(_)
-        ));
-        (route, logical)
+                LogicalLibraryCreation::Created(_)
+            ));
+            (route, logical)
+        }
     }
 
     #[tokio::test]
@@ -738,7 +712,9 @@ mod query_tests {
         for side in ["A", "B"] {
             let namespace = Uuid::new_v4();
             let serial = format!("META-REPLICA-{side}-{namespace}");
-            let (route, logical) = onboard_member_library(&catalog, &serial, namespace).await;
+            let (route, logical) = catalog
+                .onboard_test_replica_member(&serial, namespace)
+                .await;
             members.push(ReplicatedPoolMember {
                 library_serial: serial.clone(),
                 namespace,
@@ -1058,7 +1034,9 @@ mod query_tests {
         for side in ["A", "B"] {
             let namespace = Uuid::new_v4();
             let serial = format!("REPLAY-{side}-{namespace}");
-            let (route, logical) = onboard_member_library(&catalog, &serial, namespace).await;
+            let (route, logical) = catalog
+                .onboard_test_replica_member(&serial, namespace)
+                .await;
             input.members.push(ReplicatedPoolMember {
                 library_serial: serial.clone(),
                 namespace,
