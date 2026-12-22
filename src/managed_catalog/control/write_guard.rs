@@ -2,6 +2,10 @@
 //! No proof is cached across device commands; the transport still checks PR,
 //! runtime permission and the original authority before and after every CDB.
 use super::*;
+use futures_util::{StreamExt, TryStreamExt, stream};
+
+// Bound outstanding metadata reads even for large write groups.
+const GROUP_CHECK_CONCURRENCY: usize = 8;
 
 impl ManagedCatalog {
     /// Check the whole original group in one coherent read-only transaction.
@@ -27,35 +31,61 @@ impl ManagedCatalog {
                 return Err(CatalogError::Invalid("写入原请求不属于当前库或命名空间"));
             }
         }
-        let tr = self.db.create_trx()?;
-        let ns = if volume_write_binding::is_drive_epoch(owner) {
-            let volume = intents[0].volume_id;
-            if intents
+        let ns = route.route.namespace;
+        let volume = intents[0].volume_id;
+        if volume_write_binding::is_drive_epoch(owner)
+            && intents
                 .iter()
                 .any(|intent| intent.volume_id != volume || intent.owner_epoch != owner)
-            {
-                return Err(CatalogError::OwnerFenced);
-            }
-            volume_write_binding::require_for_route(&tr, serial, route, owner, volume).await?
-        } else {
-            routing::require_runtime_active_owner(&tr, serial, route, owner).await?
-        };
-        reclaim::require_write_group_lane_at(&tr, ns, serial, owner, &requests).await?;
-        let mut pools = std::collections::BTreeSet::new();
-        let mut observed = Vec::with_capacity(intents.len());
-        for (request, original) in requests.iter().zip(intents) {
-            if let Some(pool) = request.pool_id
-                && pools.insert(pool)
-            {
-                require_pool_library(&tr, ns, pool, serial).await?;
-            }
-            reclaim::require_request_at(&tr, request, owner).await?;
-            let current = reservation::active_file_attempt_at(&tr, request).await?;
-            if current.as_ref().is_some_and(|current| current != original) {
-                return Err(CatalogError::Invalid("上传原物理尝试已改变"));
-            }
-            observed.push(current.is_some());
+        {
+            return Err(CatalogError::OwnerFenced);
         }
-        Ok(observed)
+        let tr = self.db.create_trx()?;
+        // All these are read-only checks of the same original group at one
+        // FDB read version. No result authorizes a CDB until *all* checks pass.
+        let authority = async {
+            if volume_write_binding::is_drive_epoch(owner) {
+                volume_write_binding::require_for_route(&tr, serial, route, owner, volume).await
+            } else {
+                routing::require_runtime_active_owner(&tr, serial, route, owner).await
+            }
+        };
+        let mut pools = std::collections::BTreeSet::new();
+        let members = stream::iter(requests.iter().zip(intents).map(|(request, original)| {
+            let pool = request.pool_id.filter(|pool| pools.insert(*pool));
+            let tr = &tr;
+            async move {
+                let pool_check = async {
+                    if let Some(pool) = pool {
+                        require_pool_library(tr, ns, pool, serial).await?;
+                    }
+                    Ok::<_, CatalogError>(())
+                };
+                let (pool, request_check, current) = tokio::join!(
+                    pool_check,
+                    reclaim::require_request_at(tr, request, owner),
+                    reservation::active_file_attempt_at(tr, request),
+                );
+                pool?;
+                request_check?;
+                let current = current?;
+                if current.as_ref().is_some_and(|current| current != original) {
+                    return Err(CatalogError::Invalid("上传原物理尝试已改变"));
+                }
+                Ok(current.is_some())
+            }
+        }))
+        .buffered(GROUP_CHECK_CONCURRENCY)
+        .try_collect::<Vec<_>>();
+        let (authority, lane, observed) = tokio::join!(
+            authority,
+            reclaim::require_write_group_lane_at(&tr, ns, serial, owner, &requests),
+            members,
+        );
+        if authority? != ns {
+            return Err(CatalogError::OwnerFenced);
+        }
+        lane?;
+        observed
     }
 }

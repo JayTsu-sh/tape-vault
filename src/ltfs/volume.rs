@@ -1799,7 +1799,7 @@ impl<'a> LtfsVolume<'a> {
             xattrs: expected.xattrs.clone(),
         };
         let mut input = reader.take(limit);
-        self.append_file_inner(path, &mut input, &[], Some(&metadata))?;
+        self.append_file_inner(path, &mut input, &[], Some(&metadata), None)?;
         if let Err(error) = self.working.finish_reclaimed_body(path, expected) {
             self.freeze_after_commit_failure("reclaim_data_verification", &error);
             return Err(error);
@@ -1906,7 +1906,7 @@ impl<'a> LtfsVolume<'a> {
         r: &mut R,
         xattrs: &[(&str, &str)],
     ) -> Result<u64> {
-        self.append_file_inner(path, r, xattrs, None)
+        self.append_file_inner(path, r, xattrs, None, None)
     }
 
     #[cfg(feature = "fdb")]
@@ -1916,7 +1916,28 @@ impl<'a> LtfsVolume<'a> {
         r: &mut R,
         metadata: &FileMetadata,
     ) -> Result<u64> {
-        self.append_file_inner(path, r, &[], Some(metadata))
+        self.append_file_inner(path, r, &[], Some(metadata), None)
+    }
+
+    /// An admitted managed upload has a known length. Batch only entire
+    /// 512 KiB records; restore variable mode before any trailing record.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn append_managed_file<R: Read>(
+        &mut self,
+        path: &str,
+        reader: &mut R,
+        metadata: Option<&FileMetadata>,
+        size: u64,
+        batch_enabled: bool,
+    ) -> Result<u64> {
+        use crate::tape::commands::{BATCH_RECORD_BYTES, BATCH_RECORDS};
+        let fixed = (batch_enabled
+            && self.block_size as usize == BATCH_RECORD_BYTES
+            // Amortize the mode selection, readback, restore, and exact
+            // position proof over at least four useful batches.
+            && size >= (4 * BATCH_RECORD_BYTES * BATCH_RECORDS) as u64)
+            .then_some(size);
+        self.append_file_inner(path, reader, &[], metadata, fixed)
     }
 
     fn append_file_inner<R: Read>(
@@ -1925,6 +1946,7 @@ impl<'a> LtfsVolume<'a> {
         r: &mut R,
         xattrs: &[(&str, &str)],
         preserved: Option<&FileMetadata>,
+        fixed: Option<u64>,
     ) -> Result<u64> {
         let mut source = StreamBlocks {
             reader: r,
@@ -1932,7 +1954,7 @@ impl<'a> LtfsVolume<'a> {
                 crate::scsi::buffer::TransferBuffer::new(self.block_size as usize)
             }),
         };
-        let result = self.append_blocks(path, &mut source, xattrs, preserved);
+        let result = self.append_blocks(path, &mut source, xattrs, preserved, fixed);
         self.write_buffer = Some(source.buffer);
         result
     }
@@ -1941,7 +1963,7 @@ impl<'a> LtfsVolume<'a> {
     /// 内核是否直接映射用户页由 ScsiDevice::direct_io_stats() 的实际返回计数判断。
     pub fn append_bytes(&mut self, path: &str, data: &[u8]) -> Result<u64> {
         let mut source = SliceBlocks(data.chunks(self.block_size as usize));
-        self.append_blocks(path, &mut source, &[], None)
+        self.append_blocks(path, &mut source, &[], None, None)
     }
 
     fn append_blocks(
@@ -1950,6 +1972,7 @@ impl<'a> LtfsVolume<'a> {
         source: &mut impl BlockSource,
         xattrs: &[(&str, &str)],
         preserved: Option<&FileMetadata>,
+        fixed: Option<u64>,
     ) -> Result<u64> {
         self.ensure_writable()?;
         if path.is_empty() || path.ends_with('/') {
@@ -1969,6 +1992,61 @@ impl<'a> LtfsVolume<'a> {
         let had_hash = |key: &str| preserved.is_some_and(|m| m.xattrs.iter().any(|x| x.key == key));
         let mut md5 = (self.hash_policy.md5 || had_hash(XATTR_MD5)).then(Md5::new);
         let mut sha256 = (self.hash_policy.sha256 || had_hash(XATTR_SHA256)).then(Sha256::new);
+
+        #[cfg(not(feature = "fdb"))]
+        let _ = fixed;
+        #[cfg(feature = "fdb")]
+        if let Some(size) = fixed {
+            use crate::tape::commands::{BATCH_RECORD_BYTES, BATCH_RECORDS};
+            let batch_bytes = BATCH_RECORD_BYTES * BATCH_RECORDS;
+            let result = self.drive.with_fixed_batches(
+                || Ok(()),
+                || {
+                    let mut buffer = crate::scsi::buffer::TransferBuffer::try_new(batch_bytes)
+                        .map_err(|_| TapeError::NotReady("无法分配批量写带缓冲区".into()))?;
+                    for _ in 0..size / batch_bytes as u64 {
+                        for record in buffer
+                            .as_mut_slice()
+                            .chunks_exact_mut(self.block_size as usize)
+                        {
+                            let block = source.next_block()?.ok_or_else(|| {
+                                TapeError::Ltfs("上传正文在固定块批次中提前结束".into())
+                            })?;
+                            if block.len() != record.len() {
+                                return Err(TapeError::InvalidResponse {
+                                    expected: record.len(),
+                                    actual: block.len(),
+                                });
+                            }
+                            record.copy_from_slice(block);
+                        }
+                        self.drive.write_fixed_batch(buffer.as_slice())?;
+                        if let Some(hash) = md5.as_mut() {
+                            hash.update(buffer.as_slice());
+                        }
+                        if let Some(hash) = sha256.as_mut() {
+                            hash.update(buffer.as_slice());
+                        }
+                        byte_count += batch_bytes as u64;
+                        cur_block += (batch_bytes / self.block_size as usize) as u64;
+                    }
+                    Ok(())
+                },
+            );
+            // Mode rejection is a fallback only before any data was consumed.
+            // Verify the physical write head before switching back to ordinary
+            // records. A mismatch is an unknown tail, never a seek-and-retry.
+            let result = result.and_then(|written| {
+                if written.is_some() {
+                    self.drive.require_exact_position(1, cur_block)?;
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                self.freeze_after_commit_failure("data_records", &error);
+                return Err(error);
+            }
+        }
 
         loop {
             let block = match source.next_block() {

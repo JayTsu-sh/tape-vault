@@ -128,6 +128,7 @@ impl<'a> TapeDrive<'a> {
             });
         }
 
+        result.require_good()?;
         Ok(buf)
     }
 
@@ -148,6 +149,14 @@ impl<'a> TapeDrive<'a> {
             at_bot,
             at_eot,
         })
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) fn require_exact_position(&self, partition: u8, block: u64) -> Result<()> {
+        if !short_position_matches(&self.read_position_data()?, partition, block) {
+            return Err(TapeError::Ltfs("批量写入后的实际分区或块位置不符".into()));
+        }
+        Ok(())
     }
 
     /// 用实时位置避免顺序追加之间的重复 LOCATE，不缓存设备位置。
@@ -367,14 +376,14 @@ impl<'a> TapeDrive<'a> {
     pub(crate) fn with_fixed_batches<T>(
         &self,
         ready: impl Fn() -> Result<()>,
-        read: impl FnOnce() -> Result<T>,
+        transfer: impl FnOnce() -> Result<T>,
     ) -> Result<Option<T>> {
         ready()?;
         let Some((header, size)) = self.block_mode()? else {
             return Ok(None);
         };
         if size != 0 {
-            return Err(TapeError::NotReady("读取前的驱动器变长块模式未确认".into()));
+            return Err(TapeError::NotReady("传输前的驱动器变长块模式未确认".into()));
         }
         ready()?;
         let selected = self.select_block_mode(header, BATCH_RECORD_BYTES);
@@ -390,17 +399,50 @@ impl<'a> TapeDrive<'a> {
             if selected != Some((header, BATCH_RECORD_BYTES)) {
                 return Err(TapeError::NotReady("驱动器固定块模式未获回读确认".into()));
             }
-            read().map(Some)
+            transfer().map(Some)
         });
         if let Err(restore) = self.require_variable_blocks(header) {
             // A failed/latched guard cannot authorize restoration. The next
             // fenced owner must inspect the actual mode before data I/O.
             return Err(TapeError::NotReady(format!(
-                "驱动器块模式需接管核验: {restore}，原读取错误: {:?}",
+                "驱动器块模式需接管核验: {restore}，原传输错误: {:?}",
                 result.as_ref().err()
             )));
         }
         result
+    }
+
+    /// WRITE(6) FIXED=1: the transfer length is the number of complete
+    /// LTFS records. Any non-GOOD or short response is an unresolved write;
+    /// callers must freeze the original attempt rather than retry the batch.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn write_fixed_batch(&self, data: &[u8]) -> Result<()> {
+        let records = data.len() / BATCH_RECORD_BYTES;
+        if !data.len().is_multiple_of(BATCH_RECORD_BYTES) || records != BATCH_RECORDS {
+            return Err(TapeError::Refused {
+                reason: "固定块 WRITE 必须提供四条完整记录".into(),
+            });
+        }
+        let cdb = cdb::write_6(true, records as u32);
+        let reply = self.device.execute_write(&cdb, data, 120_000)?;
+        let actual = reply.transferred;
+        if reply.sense.ili || reply.sense.eom || reply.sense.filemark {
+            return Err(TapeError::ScsiCommand {
+                status: reply.status,
+                sense_key: reply.sense.sense_key,
+                asc: reply.sense.asc,
+                ascq: reply.sense.ascq,
+                sense: Some(Box::new(reply.sense)),
+            });
+        }
+        reply.require_good()?;
+        if actual != data.len() {
+            return Err(TapeError::InvalidResponse {
+                expected: data.len(),
+                actual,
+            });
+        }
+        Ok(())
     }
 
     /// READ(6) FIXED=1 and SILI=0. Transfer length is a record count.

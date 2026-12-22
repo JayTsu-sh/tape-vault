@@ -196,21 +196,24 @@ async fn check_loaded(
     serial: &str,
     owner: &DriveReadOwner,
 ) -> Result<()> {
-    if !current(tr, &owner_key(ns, serial, &owner.drive))
-        .await?
-        .is_some_and(|record| {
-            !record.identity_wait
-                && record.claim == owner.claim
-                && record.phase
-                    == Phase::Reading {
-                        volume: owner.volume,
-                    }
-        })
-    {
+    let owner_key = owner_key(ns, serial, &owner.drive);
+    let (record, volume, settings) = tokio::join!(
+        current(tr, &owner_key),
+        require_volume(tr, ns, serial, owner),
+        control::management::extensions::settings(tr, ns, &owner.drive),
+    );
+    if !record?.is_some_and(|record| {
+        !record.identity_wait
+            && record.claim == owner.claim
+            && record.phase
+                == Phase::Reading {
+                    volume: owner.volume,
+                }
+    }) {
         return Err(CatalogError::OwnerFenced);
     }
-    require_volume(tr, ns, serial, owner).await?;
-    let settings = control::management::extensions::settings(tr, ns, &owner.drive).await?;
+    volume?;
+    let settings = settings?;
     if settings["enabled"] != true
         || !settings["role"]
             .as_str()
@@ -245,25 +248,22 @@ pub(super) async fn require_volume_owner(
         )
         .await;
     };
-    let route = routing::require_expected_active_namespace(tr, serial, None).await?;
-    if route != ns {
+    let loaded = DriveReadOwner {
+        drive: writer.drive,
+        claim: writer.claim,
+        volume,
+    };
+    let (route, handoff, readable, loaded) = tokio::join!(
+        routing::require_expected_active_namespace(tr, serial, None),
+        control::management::handoff::drive::allow_inflight(tr, ns, serial),
+        control::management::moves::require_drive_readable_at(tr, ns, serial),
+        check_loaded(tr, ns, serial, &loaded),
+    );
+    if route? != ns || !handoff? {
         return Ok(false);
     }
-    if !control::management::handoff::drive::allow_inflight(tr, ns, serial).await? {
-        return Ok(false);
-    }
-    control::management::moves::require_drive_readable_at(tr, ns, serial).await?;
-    check_loaded(
-        tr,
-        ns,
-        serial,
-        &DriveReadOwner {
-            drive: writer.drive,
-            claim: writer.claim,
-            volume,
-        },
-    )
-    .await?;
+    readable?;
+    loaded?;
     Ok(true)
 }
 
