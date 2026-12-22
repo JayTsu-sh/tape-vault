@@ -3,13 +3,14 @@
 use super::*;
 use crate::ltfs::mam::{ATTR_MAXIMUM_CAPACITY, ATTR_REMAINING_CAPACITY, Mam};
 use crate::managed_catalog::{TapeCapacity, TapeMonitorError, TapeMonitorSample};
+use crate::scsi::cdb::opcode;
 use std::cell::Cell;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Default)]
 pub(in crate::daemon) struct BodyReadTiming {
-    locate_returned: Option<Instant>,
+    positioned_at: Option<Instant>,
     last_read_returned: Option<Instant>,
     pr_since_read: Duration,
     pub first_read_delay: Duration,
@@ -23,8 +24,12 @@ pub(in crate::daemon) struct BodyReadTiming {
 impl BodyReadTiming {
     pub fn elapsed(self) -> Duration {
         self.last_read_returned
-            .zip(self.locate_returned)
+            .zip(self.positioned_at)
             .map_or(Duration::ZERO, |(end, start)| end - start)
+    }
+
+    pub fn command_span(self) -> Duration {
+        self.elapsed().saturating_sub(self.first_read_delay)
     }
 
     pub fn since_last_read(self) -> Duration {
@@ -50,13 +55,26 @@ impl<'a> Tracked<'a> {
             body: Cell::new(None),
         }
     }
-    pub fn time_body_from_locate(&self) {
+    /// Arm just before confirming the target, after any discarded gap records.
+    pub fn time_body_from_position(&self) {
         self.body.set(Some(BodyReadTiming::default()));
     }
-    pub fn body_read_timing(&self) -> BodyReadTiming {
-        self.body.get().unwrap_or_default()
-    }
     fn returned(&self, cdb: &[u8], result: &Result<crate::scsi::device::ScsiResult>) {
+        // A mismatched READ POSITION can lead to LOCATE. Only the last
+        // positioning command before the first payload READ sets the clock.
+        if matches!(
+            cdb.first().copied(),
+            Some(opcode::READ_POSITION | opcode::LOCATE_16)
+        ) && result
+            .as_ref()
+            .is_ok_and(|reply| reply.status == crate::scsi::sg_io::SCSI_STATUS_GOOD)
+            && let Some(mut body) = self.body.get()
+            && body.last_read_returned.is_none()
+        {
+            body.positioned_at = Some(Instant::now());
+            self.body.set(Some(body));
+        }
+
         if let Err(error) = result {
             // Reservation loss belongs to the execution fence, not the tape.
             if ownership_lost(error) {
@@ -101,6 +119,9 @@ impl<'a> Tracked<'a> {
             });
         }
     }
+    pub fn body_read_timing(&self) -> BodyReadTiming {
+        self.body.get().unwrap_or_default()
+    }
     pub fn error(&self) -> Option<TapeMonitorError> {
         self.error.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -113,14 +134,6 @@ impl ScsiTransport for Tracked<'_> {
 
     fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<crate::scsi::device::ScsiResult> {
         let result = self.device.execute_no_data(cdb, timeout);
-        if cdb.first() == Some(&0x92)
-            && result.is_ok()
-            && let Some(mut body) = self.body.get()
-            && body.locate_returned.is_none()
-        {
-            body.locate_returned = Some(Instant::now());
-            self.body.set(Some(body));
-        }
         self.returned(cdb, &result);
         result
     }
@@ -133,17 +146,22 @@ impl ScsiTransport for Tracked<'_> {
         let measured = self
             .body
             .get()
-            .filter(|body| body.locate_returned.is_some())
-            .filter(|_| matches!(cdb.first(), Some(0x08 | 0x5e)))
+            .filter(|body| body.positioned_at.is_some())
+            .filter(|_| {
+                matches!(
+                    cdb.first().copied(),
+                    Some(opcode::READ_6 | opcode::PERSISTENT_RESERVE_IN)
+                )
+            })
             .map(|body| (body, Instant::now()));
         let result = self.device.execute_read(cdb, out, timeout);
         if let Some((mut body, start)) = measured {
             let end = Instant::now();
-            if cdb.first() == Some(&0x08) {
+            if cdb.first() == Some(&opcode::READ_6) {
                 if let Some(previous) = body.last_read_returned {
                     body.read_gaps += start - previous;
                     body.gap_pr_time += body.pr_since_read;
-                } else if let Some(located) = body.locate_returned {
+                } else if let Some(located) = body.positioned_at {
                     body.first_read_delay = start - located;
                 }
                 body.calls += 1;
@@ -286,3 +304,6 @@ pub(in crate::daemon) fn capture_sample(
         errors,
     })
 }
+
+#[cfg(test)]
+mod body_timing;
