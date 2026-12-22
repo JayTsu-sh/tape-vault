@@ -1219,6 +1219,12 @@ pub(super) struct IeInventory {
     pub(super) ie_media: BTreeMap<u16, Uuid>,
 }
 
+impl IeInventory {
+    pub(super) fn storage_blocked(&self, address: u16) -> bool {
+        self.occupied_storage.contains(&address) || self.unavailable_storage.contains(&address)
+    }
+}
+
 pub(super) async fn current_ie_inventory_at(
     tr: &Transaction,
     ns: Uuid,

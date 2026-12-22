@@ -72,9 +72,7 @@ impl DriveReturn {
             return Ok(true);
         };
         let home = self.plan.destination.address;
-        if !inventory.occupied_storage.contains(&home)
-            && !inventory.unavailable_storage.contains(&home)
-        {
+        if !inventory.storage_blocked(home) {
             return Ok(false);
         }
         Ok(current_drive_mount_at(tr, ns, serial, &self.plan.barcode)
@@ -631,9 +629,10 @@ pub(super) async fn resolve(
     // An already prepared return keeps waiting for its exact destination.
     // The arming path checks current capacity again before enqueuing the child.
     if prepared_home != Some(home)
-        && current_ie_inventory_at(tr, ns, serial)
+        && inventory
+            .ie_inventory()
             .await?
-            .is_none_or(|inventory| inventory.occupied_storage.contains(&home))
+            .is_none_or(|sample| sample.storage_blocked(home))
     {
         return Ok(Some(reject("home_unavailable")));
     }
@@ -1030,7 +1029,7 @@ async fn drive_resolution_uses_current_mount_and_rechecks_each_attempt() {
     let map = catalog
         .mounted_home_fixture(ns, &serial, &drive, barcode, Uuid::new_v4(), true)
         .await;
-    let inventory = json!({
+    let mut inventory = json!({
         "library_serial":serial, "owner":claim.node, "round":claim.round,
         "observed_at":chrono::Utc::now().to_rfc3339(),
         "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
@@ -1054,6 +1053,45 @@ async fn drive_resolution_uses_current_mount_and_rechecks_each_attempt() {
         library: Some(serial.clone()),
         pool: None,
     };
+    // A physically empty, disabled home must not be admitted as a new return.
+    inventory["unavailable_storage"] = json!([map.storage_start]);
+    inventory["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+    catalog
+        .record_changer_inventory_sample(&serial, route, claim, &inventory, Some(&placements))
+        .await
+        .unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    let unavailable = resolve(
+        &MoveInventory::new(&tr, ns, &serial),
+        barcode,
+        &request,
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(unavailable.reason.as_deref(), Some("home_unavailable"));
+    let prepared = resolve(
+        &MoveInventory::new(&tr, ns, &serial),
+        barcode,
+        &request,
+        None,
+        Some(map.storage_start),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .drive
+    .unwrap();
+    assert!(prepared.waiting_for_home(&tr, ns, &serial).await.unwrap());
+    drop(tr);
+    inventory["unavailable_storage"] = json!([]);
+    inventory["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+    catalog
+        .record_changer_inventory_sample(&serial, route, claim, &inventory, Some(&placements))
+        .await
+        .unwrap();
     let tr = catalog.db.create_trx().unwrap();
     let first = resolve(
         &MoveInventory::new(&tr, ns, &serial),
