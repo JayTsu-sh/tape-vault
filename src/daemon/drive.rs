@@ -275,9 +275,26 @@ pub(super) async fn stop_with_quiescence(
     }
 }
 
-fn is_superseded_round_error(error: &TapeError) -> bool {
+#[test]
+fn guard_read_fault_does_not_prove_supersession() {
+    let library = crate::scsi::onboarding_test_fixture::SimLibrary::new(1, 1, 1);
+    let io = library.drive_as(0, 1);
+    let guard = super::executor::operation_guard::Guard::new(&io, || {
+        Err(TapeError::NotReady("PR IN failed".into()))
+    });
+    let error = TapeDrive::new(&guard)
+        .restore_variable_blocks()
+        .unwrap_err();
+    assert!(matches!(error, TapeError::OwnershipLost { .. }));
+    assert!(!is_superseded_round_error(&error, true));
+    assert!(is_superseded_round_error(&error, false));
+}
+
+fn is_superseded_round_error(error: &TapeError, current_recovery: bool) -> bool {
     match error {
-        TapeError::OwnershipLost { .. } => true,
+        // The guard also latches a transient PR IN error. During recovery,
+        // a live local permit and the FDB claim check allow reporting it.
+        TapeError::OwnershipLost { .. } => !current_recovery,
         TapeError::Catalog(msg) => {
             msg.contains("已由新的执行轮次接管") || msg.contains("OwnerFenced")
         }
@@ -1420,7 +1437,7 @@ impl Worker {
                                 self.drive,
                                 round
                             );
-                            if !is_superseded_round_error(&error)
+                            if !is_superseded_round_error(&error, false)
                                 && !matches!(error, crate::error::TapeError::OnboardPaused)
                                 && let Err(fdb_err) = runtime.block_on(
                                     self.control.catalog.mark_device_onboard_blocked(
@@ -1478,8 +1495,10 @@ impl Worker {
                                 self.drive,
                                 round
                             );
-                            if !is_superseded_round_error(&error)
-                                && !matches!(error, crate::error::TapeError::OnboardPaused)
+                            if !is_superseded_round_error(
+                                &error,
+                                permit.allows(round, Phase::Execution),
+                            ) && !matches!(error, crate::error::TapeError::OnboardPaused)
                                 && let Err(fdb_err) = runtime.block_on(
                                     self.control.catalog.mark_device_onboard_blocked(
                                         &self.control.serial,
