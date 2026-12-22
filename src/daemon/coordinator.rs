@@ -91,6 +91,7 @@ pub(super) struct Coordinator {
     drives: usize,
     up: u8,
     capability_sequence: u64,
+    pending_healthy: Option<(usize, u64, Instant)>,
     // A replacement assignment may race the first ineligible report after
     // local loss. Require Raft to apply a new eligible probe before PR OUT.
     invalid_through: Option<u64>,
@@ -171,6 +172,7 @@ impl Coordinator {
             drives: 0,
             up: 0,
             capability_sequence: 0,
+            pending_healthy: None,
             invalid_through: None,
             round: None,
             started_at: now,
@@ -372,15 +374,26 @@ impl Coordinator {
                 }
                 let now = Instant::now();
                 let eligible = self.up >= 2 && now >= self.cooldown_until;
-                // Probing stays at device cadence. Coalesce only an identical,
-                // already applied healthy report. Never refresh freshness here:
-                // only observing a new Raft sequence can do that.
+                // Keep probing. Suppress identical device reports while Raft
+                // catches up, but never grant or refresh eligibility here.
+                // A dropped proposal must be retried within the same bound.
+                let refresh = (self.cfg.validity / 4).min(Duration::from_millis(500));
+                let device = self
+                    .scope
+                    .as_deref()
+                    .is_some_and(|s| s != super::multilib::GATEWAY);
+                if device
+                    && eligible
+                    && self.pending_healthy.is_some_and(|(count, term, sent)| {
+                        count == drives
+                            && term == node.raft.term
+                            && now.duration_since(sent) < refresh
+                    })
+                {
+                    return;
+                }
                 if eligible
-                    && self
-                        .scope
-                        .as_deref()
-                        .and_then(placement::drive_scope_parts)
-                        .is_some()
+                    && device
                     && self.capability_refreshed(ctl, now)
                     && ctl.candidates.get(&self.id).is_some_and(|c| {
                         c.eligible
@@ -395,14 +408,13 @@ impl Coordinator {
                         .is_some_and(|&(instance, sequence, at)| {
                             instance == self.instance
                                 && sequence == self.capability_sequence
-                                && now.duration_since(at)
-                                    < (self.cfg.validity / 4).min(Duration::from_millis(500))
+                                && now.duration_since(at) < refresh
                         })
                 {
                     return;
                 }
                 self.capability_sequence += 1;
-                self.propose(
+                let proposed = self.propose(
                     node,
                     &Command::Candidate {
                         node: self.id,
@@ -413,6 +425,8 @@ impl Coordinator {
                         eligible,
                     },
                 );
+                self.pending_healthy =
+                    (proposed && eligible && device).then_some((drives, node.raft.term, now));
             }
             ExecEvent::Fenced { round } => self.report(
                 round,
@@ -542,6 +556,7 @@ impl Coordinator {
     }
 
     fn invalidate_capability(&mut self) {
+        self.pending_healthy = None;
         self.up = 0;
         if self.scope.is_some() {
             self.invalid_through = Some(self.capability_sequence);
@@ -564,6 +579,12 @@ impl Coordinator {
             .observe_activity(ctl.device_activity.as_ref());
         let now = Instant::now();
         for (&id, c) in &ctl.candidates {
+            if id == self.id
+                && c.instance == self.instance
+                && c.sequence == self.capability_sequence
+            {
+                self.pending_healthy = None;
+            }
             if self
                 .capabilities
                 .get(&id)
@@ -959,11 +980,65 @@ mod placement_tests {
             previous - Duration::from_millis(500)
         );
         let first = case.coordinator.capability_sequence;
+        // A delayed Raft apply must not amplify probe traffic. The previous
+        // report remains the only evidence until the refresh actually commits.
+        for _ in 0..8 {
+            probe(&mut case, true);
+        }
+        assert_eq!(
+            case.coordinator.capability_sequence, first,
+            "in-flight refresh duplicated"
+        );
+        assert_eq!(
+            case.coordinator.capabilities[&2].2,
+            previous - Duration::from_millis(500)
+        );
+        case.coordinator.pending_healthy.as_mut().unwrap().2 -= Duration::from_millis(500);
+        probe(&mut case, true);
+        assert_eq!(
+            case.coordinator.capability_sequence,
+            first + 1,
+            "lost proposal must retry"
+        );
+        let first = case.coordinator.capability_sequence;
         probe(&mut case, false);
         assert_eq!(case.coordinator.capability_sequence, first + 1);
         probe(&mut case, true);
         probe(&mut case, true);
         assert_eq!(case.coordinator.capability_sequence, first + 3);
+    }
+    #[test]
+    fn pending_changer_probe_does_not_mask_new_term_or_device_change() {
+        let mut case = Case::new();
+        case.coordinator.set_scope("LIB".into());
+        let probe = |case: &mut Case, drives| {
+            case.coordinator.event(
+                ExecEvent::Capability {
+                    drives,
+                    eligible: true,
+                },
+                &mut case.node,
+                &case.control,
+                &mut String::new(),
+            );
+            case.coordinator.capability_sequence
+        };
+        assert_eq!(probe(&mut case, 1), 1);
+        // Sequence one is the ineligible warm-up, not the seeded healthy path.
+        case.control.candidates.get_mut(&2).unwrap().eligible = false;
+        assert_eq!(probe(&mut case, 1), 2);
+        assert_eq!(probe(&mut case, 1), 2);
+        assert_eq!(probe(&mut case, 2), 3);
+        case.node.raft.term += 1;
+        assert_eq!(probe(&mut case, 2), 4);
+        case.coordinator.invalidate_capability();
+        assert!(case.coordinator.pending_healthy.is_none());
+        assert_eq!(probe(&mut case, 2), 5);
+        assert!(
+            !case
+                .coordinator
+                .capability_refreshed(&case.control, Instant::now())
+        );
     }
     #[test]
     fn path_loss_before_local_assignment_invalidates_old_eligibility() {
