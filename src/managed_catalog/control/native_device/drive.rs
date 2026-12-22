@@ -123,6 +123,7 @@ impl ManagedCatalog {
         serial: &str,
         route: ActiveLibraryRoute,
         claim: DeviceClaim,
+        drives: &[String],
     ) -> Result<Option<NativeDeviceTask>> {
         let tr = self.db.create_trx()?;
         let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
@@ -130,13 +131,77 @@ impl ManagedCatalog {
             return Ok(None);
         }
         let request = if let Some(task) = management::moves::pending_at(&tr, ns, serial).await? {
-            if !matches!(
+            let current = matches!(
                 task["request"]["change"]["kind"].as_str(),
                 Some("media-unassign" | "media-online" | "media-validate")
-            ) {
+            );
+            if registered_loaded_task_at(&tr, route, &task).await?
+                && management::exclusion::current_at(&tr, ns, serial)
+                    .await?
+                    .is_none()
+                && drive_ownership::recall::pending(&tr, ns, serial)
+                    .await?
+                    .is_none()
+            {
+                let mut ready = None;
+                for drive in drives {
+                    let Some(receipt) = loaded_device_task_at(&tr, route, serial, drive).await?
+                    else {
+                        continue;
+                    };
+                    if !matches!(
+                        receipt["request"]["change"]["kind"].as_str(),
+                        Some("media-online" | "media-validate")
+                    ) {
+                        continue;
+                    }
+                    let candidate = NativeDeviceTask {
+                        request: ManagementRequest::parse(receipt["request"].clone())?,
+                        route,
+                        actor: MediaActor::Changer(claim),
+                    };
+                    let state = task_progress(&tr, &receipt).await?;
+                    let current_proof = if let Some(proof) = proof_at(&tr, &candidate).await? {
+                        drive_ownership::current(
+                            &tr,
+                            &drive_ownership::owner_key(ns, serial, drive),
+                        )
+                        .await?
+                        .is_some_and(|record| record.claim == proof.claim)
+                    } else {
+                        false
+                    };
+                    if state["phase"] == "verified"
+                        || state["cancel_requested"] == true
+                        || current_proof
+                    {
+                        ready = Some(candidate.request);
+                        break;
+                    }
+                }
+                if let Some(request) = ready {
+                    request
+                } else if let Some(request) = tape_import::next_parallel_task_at(
+                    &tr,
+                    ns,
+                    serial,
+                    route,
+                    drives,
+                    &["media-validate", "media-online"],
+                )
+                .await?
+                {
+                    request
+                } else if current {
+                    ManagementRequest::parse(task["request"].clone())?
+                } else {
+                    return Ok(None);
+                }
+            } else if current {
+                ManagementRequest::parse(task["request"].clone())?
+            } else {
                 return Ok(None);
             }
-            ManagementRequest::parse(task["request"].clone())?
         } else {
             match management::exclusion::require_available_at(&tr, ns, serial).await {
                 Err(CatalogError::PoolBusy) => return Ok(None),
@@ -285,6 +350,12 @@ impl ManagedCatalog {
         let volume = request_volume(task);
         let mut candidates = Vec::new();
         for drive in drives {
+            if loaded_device_task_at(&tr, task.route, serial, drive)
+                .await?
+                .is_some()
+            {
+                continue;
+            }
             if resources
                 .as_ref()
                 .is_some_and(|resources| !resources.drives.contains(drive))
@@ -347,6 +418,12 @@ impl ManagedCatalog {
                         let drive = state["plan"]["drive_serial"]
                             .as_str()
                             .ok_or(CatalogError::Incomplete)?;
+                        if loaded_device_task_at(&tr, task.route, task.serial(), drive)
+                            .await?
+                            .is_some()
+                        {
+                            return Err(CatalogError::PoolBusy);
+                        }
                         let key = drive_ownership::owner_key(
                             task.request.namespace(),
                             task.serial(),
@@ -387,7 +464,11 @@ impl ManagedCatalog {
         if !routing::drive_mode_at(&tr, serial).await? {
             return Ok(None);
         }
-        let Some(receipt) = management::moves::pending_at(&tr, ns, serial).await? else {
+        let receipt = match loaded_device_task_at(&tr, route, serial, driver).await? {
+            Some(task) => Some(task),
+            None => management::moves::pending_at(&tr, ns, serial).await?,
+        };
+        let Some(receipt) = receipt else {
             return Ok(None);
         };
         if !matches!(
@@ -603,8 +684,12 @@ impl ManagedCatalog {
                         if !routing::drive_mode_at(&tr, serial).await? {
                             return Ok(false);
                         }
-                        let Some(task) = management::moves::pending_at(&tr, ns, serial).await?
-                        else {
+                        let pending =
+                            match loaded_device_task_at(&tr, route, serial, drive_serial).await? {
+                                Some(task) => Some(task),
+                                None => management::moves::pending_at(&tr, ns, serial).await?,
+                            };
+                        let Some(task) = pending else {
                             return Ok(false);
                         };
                         if !matches!(

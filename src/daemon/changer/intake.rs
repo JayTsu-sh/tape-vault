@@ -49,10 +49,11 @@ impl Worker {
             .as_ref()
             .is_some_and(|progress| progress.phase == TapeImportLoadPhase::Loaded)
         {
-            if !self.poll_rescan(active, permit).await? {
-                self.refresh_inventory(active, permit).await?;
+            if self.poll_rescan(active, permit).await? {
+                return Ok(true);
             }
-            return Ok(true);
+            self.refresh_inventory(active, permit).await?;
+            return Ok(false);
         }
         if progress.as_ref().is_some_and(|progress| {
             matches!(

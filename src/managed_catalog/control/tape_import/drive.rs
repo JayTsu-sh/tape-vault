@@ -87,18 +87,19 @@ pub(super) async fn publish_drive_at(
     )
 }
 
-// Another import can enter the mechanical queue only when a distinct idle
+// Another independent task can enter the mechanical queue only when a distinct idle
 // drive is available within its original logical scope and its pool is free.
-async fn next_parallel_import_at(
+pub(in crate::managed_catalog::control) async fn next_parallel_task_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     route: ActiveLibraryRoute,
     drives: &[String],
+    kinds: &[&str],
 ) -> Result<Option<ManagementRequest>> {
     let mut free = Vec::new();
     for drive in drives {
-        if native_device::loaded_import_task_at(tr, route, serial, drive)
+        if native_device::loaded_device_task_at(tr, route, serial, drive)
             .await?
             .is_some()
         {
@@ -138,10 +139,13 @@ async fn next_parallel_import_at(
         let (request, task) =
             management::task_for_identity(tr, serial, ns, epoch, operation).await?;
         if task["status"] != "queued"
-            || request.value()["change"]["kind"] != "media-import"
-            || selected_pool::original_tape_at(tr, &request)
-                .await?
-                .is_some()
+            || !request.value()["change"]["kind"]
+                .as_str()
+                .is_some_and(|kind| kinds.contains(&kind))
+            || (request.value()["change"]["kind"] == "media-import"
+                && selected_pool::original_tape_at(tr, &request)
+                    .await?
+                    .is_some())
         {
             continue;
         }
@@ -151,8 +155,10 @@ async fn next_parallel_import_at(
                 .expect("validated pool"),
         )
         .expect("validated UUID");
-        if tr.get(&pool_gate(ns, pool), false).await?.is_some() {
-            continue;
+        match require_pool_readable(tr, ns, pool).await {
+            Ok(()) => {}
+            Err(CatalogError::PoolBusy | CatalogError::PoolImporting) => continue,
+            Err(error) => return Err(error),
         }
         let barcode = request.value()["change"]["barcode"]
             .as_str()
@@ -187,7 +193,7 @@ async fn drive_import_task_at(
     route: ActiveLibraryRoute,
     drive: &str,
 ) -> Result<Option<Value>> {
-    if let Some(task) = native_device::loaded_import_task_at(tr, route, serial, drive).await? {
+    if let Some(task) = native_device::loaded_device_task_at(tr, route, serial, drive).await? {
         return Ok(Some(task));
     }
     management::moves::pending_at(tr, ns, serial).await
@@ -208,11 +214,12 @@ impl ManagedCatalog {
         }
         let task = management::moves::pending_at(&tr, ns, serial).await?;
         let request = if let Some(task) = task {
-            if task["request"]["change"]["kind"] != "media-import" {
-                return Ok(None);
-            }
-            let current = ManagementRequest::parse(task["request"].clone())?;
-            if native_device::registered_loaded_import_at(&tr, route, &task).await?
+            let current = if task["request"]["change"]["kind"] == "media-import" {
+                Some(ManagementRequest::parse(task["request"].clone())?)
+            } else {
+                None
+            };
+            let next = if native_device::registered_loaded_task_at(&tr, route, &task).await?
                 && management::exclusion::current_at(&tr, ns, serial)
                     .await?
                     .is_none()
@@ -220,12 +227,16 @@ impl ManagedCatalog {
                     .await?
                     .is_none()
             {
-                next_parallel_import_at(&tr, ns, serial, route, drives)
+                next_parallel_task_at(&tr, ns, serial, route, drives, &["media-import"])
                     .await?
-                    .unwrap_or(current)
+                    .or(current)
             } else {
                 current
-            }
+            };
+            let Some(next) = next else {
+                return Ok(None);
+            };
+            next
         } else {
             match management::exclusion::require_available_at(&tr, ns, serial).await {
                 Ok(()) => {}
@@ -358,7 +369,7 @@ impl ManagedCatalog {
             if resources
                 .as_ref()
                 .is_some_and(|resources| !resources.drives.contains(drive))
-                || native_device::loaded_import_task_at(&tr, import.route(), serial, drive)
+                || native_device::loaded_device_task_at(&tr, import.route(), serial, drive)
                     .await?
                     .is_some()
                 || !drive_ownership::current(&tr, &drive_ownership::owner_key(ns, serial, drive))

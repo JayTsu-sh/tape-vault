@@ -128,7 +128,9 @@ async fn require_changer_inventory_available(
     let Some(import) = moves::pending_at(tr, ns, serial).await? else {
         return Err(CatalogError::PoolBusy);
     };
-    if !tape_import::loaded_for_inventory_at(tr, route, &import).await? {
+    if !tape_import::loaded_for_inventory_at(tr, route, &import).await?
+        && !native_device::registered_loaded_task_at(tr, route, &import).await?
+    {
         return Err(CatalogError::PoolBusy);
     }
     reclaim::require_media_idle_at(tr, ns, serial).await?;
@@ -165,6 +167,7 @@ async fn next_rescan_at(
     }
     if let Some(task) = moves::pending_at(tr, ns, serial).await?
         && !tape_import::loaded_for_inventory_at(tr, route, &task).await?
+        && !native_device::registered_loaded_task_at(tr, route, &task).await?
     {
         return Ok(None);
     }
