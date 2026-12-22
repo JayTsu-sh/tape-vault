@@ -385,17 +385,8 @@ pub(crate) fn with_reclaim_pairs(
     mut libraries: BTreeMap<String, Library>,
     pairs: impl IntoIterator<Item = (String, String)>,
 ) -> BTreeMap<String, u64> {
-    // Project each library's minimum-spread assignment once. A live but
-    // clustered set of owners is not the final load after balancing.
-    let mut groups = BTreeMap::<String, BTreeMap<String, Library>>::new();
-    for (id, row) in &libraries {
-        let lib = drive_scope_parts(id).map_or("", |v| v.0);
-        groups
-            .entry(lib.to_owned())
-            .or_default()
-            .insert(id.clone(), row.clone());
-    }
-    let mut projection: BTreeMap<_, _> = groups.values().flat_map(spread).collect();
+    let mut drive_pairs = Vec::new();
+    let mut legacy_projection = None;
     let mut assigned = BTreeSet::new();
     for (source, destination) in pairs {
         if source == destination || assigned.contains(&source) || assigned.contains(&destination) {
@@ -405,89 +396,49 @@ pub(crate) fn with_reclaim_pairs(
         else {
             continue;
         };
-        // Compare the best achievable placement of this physical library
-        // for each common node, before constraining the global plan.
-        let physical = drive_scope_parts(&source)
-            .map(|(lib, _)| lib)
-            .filter(|lib| drive_scope_parts(&destination).is_some_and(|(other, _)| other == *lib));
-        // For small plans evaluate the final joint assignment. A flexible
-        // sibling can move off the chosen node at no migration cost. Keep
-        // large trials bounded by one library and project the other groups.
-        let joint = physical.is_some() && libraries.len() <= 64;
-        let local = physical.map(|serial| {
-            if joint {
-                return libraries
-                    .iter()
-                    .filter(|(id, _)| drive_scope_parts(id).is_some())
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-            }
-            let prefix = format!("@drive/{serial}/");
-            libraries
-                .range(prefix.clone()..)
-                .take_while(|(k, _)| k.starts_with(&prefix))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect::<BTreeMap<_, _>>()
-        });
-        let Some(node) = left
-            .candidates
-            .intersection(&right.candidates)
-            .copied()
-            .min_by_key(|node| {
-                let moves = usize::from(left.owner != Some(*node))
-                    + usize::from(right.owner != Some(*node));
-                let mut load = projection
-                    .iter()
-                    .filter(|(scope, target)| {
-                        *scope != &source
-                            && *scope != &destination
-                            && (physical.is_none() || drive_scope_parts(scope).is_some())
-                            && *target == node
-                    })
-                    .count();
-                let preserved = left.owner == Some(*node) && right.owner == Some(*node);
-                let (imbalance, migrations) = if let Some(mut trial) = local.clone() {
-                    for id in [&source, &destination] {
-                        trial.get_mut(id).unwrap().candidates = BTreeSet::from([*node]);
-                    }
-                    let mut counts = BTreeMap::<u64, usize>::new();
-                    let mut migrations = 0;
-                    let mut total = BTreeMap::<u64, usize>::new();
-                    for (id, target) in spread(&trial) {
-                        *total.entry(target).or_default() += 1;
-                        if drive_scope_parts(&id).map(|p| p.0) == physical {
-                            *counts.entry(target).or_default() += 1;
-                        }
-                        let before = &libraries[&id];
-                        if before
-                            .owner
-                            .is_some_and(|n| before.candidates.contains(&n) && n != target)
-                        {
-                            migrations += 1;
-                        }
-                    }
-                    if joint {
-                        load = total.values().map(|v| v * v).sum();
-                    }
-                    (counts.values().map(|v| v * v).sum::<usize>(), migrations)
-                } else {
-                    (0, moves)
-                };
-                (!preserved, imbalance, migrations, load, *node)
-            })
-        else {
+        if left.candidates.is_disjoint(&right.candidates) {
             continue;
-        };
-        for scope in [source, destination] {
-            libraries
-                .get_mut(&scope)
-                .expect("known live scope")
-                .candidates = BTreeSet::from([node]);
-            projection.insert(scope.clone(), node);
-            assigned.insert(scope);
+        }
+        assigned.insert(source.clone());
+        assigned.insert(destination.clone());
+        if drive_scope_parts(&source).is_some() && drive_scope_parts(&destination).is_some() {
+            drive_pairs.push((source, destination));
+        } else {
+            // Compatibility for legacy unqualified scope names.
+            let projection = legacy_projection.get_or_insert_with(|| {
+                let mut groups = BTreeMap::<_, BTreeMap<_, _>>::new();
+                for (id, row) in &libraries {
+                    let lib = drive_scope_parts(id).map_or("", |v| v.0).to_owned();
+                    groups
+                        .entry(lib)
+                        .or_default()
+                        .insert(id.clone(), row.clone());
+                }
+                groups.values().flat_map(spread).collect::<BTreeMap<_, _>>()
+            });
+            let node = left
+                .candidates
+                .intersection(&right.candidates)
+                .copied()
+                .min_by_key(|node| {
+                    let moves = usize::from(left.owner != Some(*node))
+                        + usize::from(right.owner != Some(*node));
+                    let load = projection
+                        .iter()
+                        .filter(|(id, target)| {
+                            *id != &source && *id != &destination && *target == node
+                        })
+                        .count();
+                    (moves, load, *node)
+                })
+                .unwrap();
+            for id in [source, destination] {
+                libraries.get_mut(&id).unwrap().candidates = [node].into();
+                projection.insert(id, node);
+            }
         }
     }
-    spread(&libraries)
+    spread_with_pairs(&libraries, &drive_pairs)
 }
 
 pub(crate) fn drive_scope_parts(scope: &str) -> Option<(&str, &str)> {
@@ -497,6 +448,13 @@ pub(crate) fn drive_scope_parts(scope: &str) -> Option<(&str, &str)> {
 /// 驱动器按物理库分散，再保留健康 owner，最后考虑驱动器全局负载。
 /// 机械手和其他作用域独立沿用全局负载优先的策略。
 pub(crate) fn spread(libraries: &BTreeMap<String, Library>) -> BTreeMap<String, u64> {
+    spread_with_pairs(libraries, &[])
+}
+
+fn spread_with_pairs(
+    libraries: &BTreeMap<String, Library>,
+    pairs: &[(String, String)],
+) -> BTreeMap<String, u64> {
     let (drives, others): (Vec<_>, Vec<_>) = libraries
         .iter()
         .filter(|(_, input)| !input.candidates.is_empty())
@@ -505,8 +463,8 @@ pub(crate) fn spread(libraries: &BTreeMap<String, Library>) -> BTreeMap<String, 
             (scope, input, physical_library)
         })
         .partition(|(_, _, physical_library)| physical_library.is_some());
-    let mut plan = match_scopes(&drives, true);
-    plan.extend(match_scopes(&others, false));
+    let mut plan = match_scopes(&drives, true, pairs);
+    plan.extend(match_scopes(&others, false, &[]));
     plan
 }
 
@@ -516,6 +474,7 @@ type Cost = [i64; 3];
 fn match_scopes(
     scopes: &[(&String, &Library, Option<&str>)],
     drives: bool,
+    pairs: &[(String, String)],
 ) -> BTreeMap<String, u64> {
     let mut node_slots = BTreeMap::<u64, usize>::new();
     let mut library_slots = BTreeMap::<(&str, u64), usize>::new();
@@ -565,14 +524,47 @@ fn match_scopes(
             connect(&mut graph, first_node + i, sink, cost);
         }
     }
-    while augment(&mut graph, sink) {}
+    while augment(&mut graph, 0, sink).is_some() {}
+    // A joint optimum is already available. For each common node, reroute
+    // only the two constrained units of flow. Residual paths can adjust
+    // flexible siblings anywhere, regardless of the number of changers.
+    for (source, destination) in pairs {
+        let [a, b] =
+            [source, destination].map(|id| scopes.binary_search_by_key(&id, |row| row.0).unwrap());
+        let left = scopes[a].1;
+        let right = scopes[b].1;
+        let preserved = left.owner.filter(|n| {
+            right.owner == Some(*n) && left.candidates.contains(n) && right.candidates.contains(n)
+        });
+        let mut best = None;
+        for node in left.candidates.intersection(&right.candidates) {
+            if preserved.is_some_and(|n| n != *node) {
+                continue;
+            }
+            let mut trial = graph.clone();
+            let mut delta = [0; 3];
+            for i in [a, b] {
+                let serial = scopes[i].2.unwrap();
+                let target =
+                    first_library_node + library_nodes.binary_search(&(serial, *node)).unwrap();
+                let cost = pin_drive(&mut trial, 1 + i, target);
+                for k in 0..3 {
+                    delta[k] += cost[k];
+                }
+            }
+            if best.as_ref().is_none_or(|(cost, _)| delta < *cost) {
+                best = Some((delta, trial));
+            }
+        }
+        graph = best.unwrap().1;
+    }
     scopes
         .iter()
         .enumerate()
         .filter_map(|(i, (scope, _, _))| {
             let edge = graph[1 + i]
                 .iter()
-                .find(|e| !e.available && (first_node..sink).contains(&e.to))?;
+                .find(|e| (first_node..sink).contains(&e.to) && graph[e.to][e.reverse].available)?;
             let node = if drives {
                 library_nodes[edge.to - first_library_node].1
             } else {
@@ -608,14 +600,42 @@ fn connect(graph: &mut [Vec<Edge>], from: usize, to: usize, cost: Cost) {
     });
 }
 
+// Freeze one drive by removing every outgoing choice. Its old assignment
+// leaves a one-unit deficit. The cheapest path from the new library slot
+// to the old one restores flow conservation at minimum additional cost.
+fn pin_drive(graph: &mut [Vec<Edge>], drive: usize, target: usize) -> Cost {
+    let old = graph[drive]
+        .iter()
+        .find(|e| e.to != 0 && !e.available)
+        .unwrap()
+        .clone();
+    let new = graph[drive]
+        .iter()
+        .find(|e| e.to == target)
+        .unwrap()
+        .clone();
+    for edge in &mut graph[drive] {
+        if edge.to != 0 {
+            edge.available = false;
+        }
+    }
+    if old.to == target {
+        return [0; 3];
+    }
+    graph[old.to][old.reverse].available = false;
+    graph[new.to][new.reverse].available = true;
+    let delta = augment(graph, target, old.to).expect("both candidate slots have capacity");
+    std::array::from_fn(|k| delta[k] + new.cost[k] - old.cost[k])
+}
+
 // 最短增广路允许重新安排受限库，避免逐库贪心把唯一可用节点占满。
-fn augment(graph: &mut [Vec<Edge>], sink: usize) -> bool {
+fn augment(graph: &mut [Vec<Edge>], start: usize, sink: usize) -> Option<Cost> {
     let mut distance = vec![[i64::MAX; 3]; graph.len()];
     let mut previous = vec![None; graph.len()];
     let mut queued = vec![false; graph.len()];
-    let mut queue = VecDeque::from([0]);
-    distance[0] = [0; 3];
-    queued[0] = true;
+    let mut queue = VecDeque::from([start]);
+    distance[start] = [0; 3];
+    queued[start] = true;
     while let Some(from) = queue.pop_front() {
         queued[from] = false;
         for (index, edge) in graph[from].iter().enumerate() {
@@ -634,10 +654,8 @@ fn augment(graph: &mut [Vec<Edge>], sink: usize) -> bool {
         }
     }
     let mut at = sink;
-    if previous[at].is_none() {
-        return false;
-    }
-    while at != 0 {
+    previous[at]?;
+    while at != start {
         let (from, index) = previous[at].unwrap();
         let edge = &mut graph[from][index];
         edge.available = false;
@@ -645,11 +663,60 @@ fn augment(graph: &mut [Vec<Edge>], sink: usize) -> bool {
         graph[at][reverse].available = true;
         at = from;
     }
-    true
+    Some(distance[sink])
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn balanced_library_should_not_change_flexible_sibling_tie_break() {
+        let a = "@drive/A/0";
+        let b = "@drive/A/1";
+        let mut rows = libraries(&[
+            (a, &[1, 2], Some(1)),
+            (b, &[1, 2], Some(2)),
+            ("@drive/C/0", &[1], None),
+            ("@drive/B/0", &[2, 3], None),
+        ]);
+        for i in 0..63 {
+            let node = 1 + i % 3;
+            rows.insert(
+                format!("@drive/D/{i}"),
+                Library {
+                    owner: Some(node),
+                    candidates: [node].into(),
+                },
+            );
+        }
+        let pairs = [(a.to_owned(), b.to_owned())];
+        let targets = with_reclaim_pairs(rows.clone(), pairs.clone());
+        assert_eq!((targets[a], targets[b], targets["@drive/B/0"]), (2, 2, 3));
+        for id in ["A", "B", "C", "D"] {
+            rows.insert(
+                id.to_owned(),
+                Library {
+                    owner: Some(1),
+                    candidates: [1].into(),
+                },
+            );
+        }
+        let targets = with_reclaim_pairs(rows, pairs);
+        assert_eq!((targets[a], targets[b], targets["@drive/B/0"]), (2, 2, 3));
+    }
+
+    #[test]
+    fn later_pair_cannot_reroute_an_already_pinned_pair() {
+        let (a, b, c, d) = ("@drive/A/a", "@drive/A/b", "@drive/A/c", "@drive/A/d");
+        let input = libraries(&[
+            (a, &[1, 2], Some(1)),
+            (b, &[1, 2], Some(2)),
+            (c, &[1, 2], Some(1)),
+            (d, &[1, 2], Some(2)),
+        ]);
+        let targets = with_reclaim_pairs(input, [(a.into(), b.into()), (c.into(), d.into())]);
+        assert_eq!([a, b, c, d].map(|id| targets[id]), [1, 1, 2, 2]);
+    }
+
     #[test]
     fn stale_worker_spreads_only_unchanged_libraries_after_path_recovery() {
         let (a, b, c, d) = ("@drive/A/a", "@drive/A/b", "@drive/B/c", "@drive/B/d");
