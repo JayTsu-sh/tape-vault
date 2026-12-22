@@ -15,6 +15,16 @@ pub(super) fn retry_delay(attempt: u32) -> Duration {
     Duration::from_millis((100_u64 << attempt.min(5)) + u64::from(Uuid::new_v4().as_bytes()[0]))
 }
 
+// Only a structured refusal from the writer router proves the operation
+// never reached dispatch. A generic 503 may hide a committed mutation.
+fn writer_not_dispatched(response: &Response) -> bool {
+    if response.status != 503 {
+        return false;
+    }
+    let value = response.json();
+    value["error"] == "writer_route_unavailable" && value["dispatched"] == false
+}
+
 impl FdbClient {
     pub fn new<S: Into<String>>(endpoints: impl IntoIterator<Item = S>) -> Result<Self> {
         let transport = Client::new(endpoints);
@@ -183,8 +193,7 @@ impl FdbClient {
         self.retry_request_tracking(method, route, body, headers, accept, |_| false, || Ok(()))
     }
 
-    // Only connection failures before dispatch can advance to another
-    // writer. After dispatch, look up the original identity and let the
+    // After possible dispatch, look up the original identity and let the
     // caller verify the complete response against the submitted fields.
     pub(super) fn catalog_write(
         &self,
@@ -202,10 +211,15 @@ impl FdbClient {
             Some(body),
             headers,
             |_| true,
-            |_| false,
+            writer_not_dispatched,
             || Err(unknown()),
         ) {
-            Ok(response) if response.status < 500 && response.status != 408 => return Ok(response),
+            Ok(response)
+                if writer_not_dispatched(&response)
+                    || response.status < 500 && response.status != 408 =>
+            {
+                return Ok(response);
+            }
             Err(error) if !matches!(error, ClientError::Indeterminate(_)) => return Err(error),
             _ => {}
         }
@@ -230,12 +244,7 @@ impl FdbClient {
             body,
             headers,
             |_| true,
-            |response| {
-                let value = response.json();
-                response.status == 503
-                    && value["error"] == "writer_route_unavailable"
-                    && value["dispatched"] == false
-            },
+            writer_not_dispatched,
             || Err(unknown()),
         )?;
         if response.status == 408 || response.status >= 500 && response.status != 503 {

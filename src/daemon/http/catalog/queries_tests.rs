@@ -5,6 +5,9 @@ use hyper_util::rt::TokioIo;
 use uuid::Uuid;
 
 async fn request(address: &str, path: &str, ns: Option<&str>) -> (u16, Value) {
+    request_method("GET", address, path, ns).await
+}
+async fn request_method(method: &str, address: &str, path: &str, ns: Option<&str>) -> (u16, Value) {
     let socket = tokio::net::TcpStream::connect(address).await.unwrap();
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
         .await
@@ -12,7 +15,10 @@ async fn request(address: &str, path: &str, ns: Option<&str>) -> (u16, Value) {
     let connection = tokio::spawn(async move {
         let _ = connection.await;
     });
-    let mut request = hyper::Request::builder().uri(path).header("host", address);
+    let mut request = hyper::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", address);
     if let Some(ns) = ns {
         request = request.header("x-tapers-catalog-namespace", ns);
     }
@@ -124,11 +130,39 @@ async fn run_queries(cluster: &str) {
         notify_requests: Arc::new(Semaphore::new(1)),
         admin_requests: Arc::new(Semaphore::new(32)),
     });
+    let busy = ctx
+        .admin_requests
+        .clone()
+        .try_acquire_many_owned(32)
+        .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let server = tokio::spawn(async move {
         axum::serve(listener, metadata_router(ctx)).await.unwrap();
     });
+    let base = format!("/libraries/{serial}/admin");
+    let logical = format!("{base}/logical-libraries");
+    let target = format!("{logical}/{}", Uuid::new_v4());
+    for (method, path) in [
+        ("POST", format!("{base}/pools")),
+        ("POST", logical.clone()),
+        ("PATCH", target.clone()),
+        ("DELETE", target),
+        ("GET", logical),
+    ] {
+        let (code, body) = request_method(method, &address, &path, Some(&ns.to_string())).await;
+        assert_eq!(code, 503, "{method} {path}: {body}");
+        if method == "GET" {
+            assert!(body.get("dispatched").is_none());
+        } else {
+            assert_eq!(
+                body["error"], "writer_route_unavailable",
+                "{method} {path}: {body}"
+            );
+            assert_eq!(body["dispatched"], false);
+        }
+    }
+    drop(busy);
     let (code, value) = request(&address, "/admin/libraries", None).await;
     assert_eq!(
         code, 200,

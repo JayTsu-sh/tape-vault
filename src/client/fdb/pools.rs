@@ -212,6 +212,64 @@ mod tests {
     }
 
     #[test]
+    fn direct_pool_create_retries_only_undispatched() {
+        use super::super::tests::{response, server};
+        use std::time::Duration;
+        let namespace = Uuid::new_v4();
+        let pool = sample();
+        let id = Uuid::parse_str(pool["id"].as_str().unwrap()).unwrap();
+        let body =
+            json!({"library_serial":"SIM-POOLS","namespace":namespace,"pool":pool}).to_string();
+        for (first, delay, post) in [
+            (
+                r#"{"error":"writer_route_unavailable","dispatched":false}"#,
+                Duration::ZERO,
+                true,
+            ),
+            ("{}", Duration::ZERO, false),
+            (
+                r#"{"error":"writer_route_unavailable","dispatched":true}"#,
+                Duration::ZERO,
+                false,
+            ),
+            ("{}", Duration::from_millis(600), false),
+        ] {
+            let (a, ta) = server(response(503, first), delay);
+            let (b, tb) = server(
+                response(if post { 201 } else { 200 }, &body),
+                Duration::ZERO,
+            );
+            let result = FdbClient::new([a, b])
+                .unwrap()
+                .with_timeouts(Duration::from_secs(3), Duration::from_millis(300))
+                .create_pool(
+                    "SIM-POOLS",
+                    namespace,
+                    id,
+                    "归档",
+                    200_000,
+                    1_793_405_000_123,
+                );
+            let a = String::from_utf8(ta.join().unwrap()).unwrap();
+            let b = String::from_utf8(tb.join().unwrap()).unwrap();
+            assert!(a.starts_with("POST "));
+            assert_eq!(
+                b.split_whitespace().next().unwrap(),
+                if post { "POST" } else { "GET" }
+            );
+            if post {
+                assert_eq!(
+                    a.split_once("\r\n\r\n").unwrap().1,
+                    b.split_once("\r\n\r\n").unwrap().1
+                );
+            } else {
+                assert!(b.contains(&id.to_string()));
+            }
+            assert_eq!(result.unwrap()["pool"]["id"], id.to_string());
+        }
+    }
+
+    #[test]
     fn pool_reply_requires_scope_time_and_policy() {
         let value = sample();
         assert!(verify_pool(&value, "SIM-POOLS").is_ok());

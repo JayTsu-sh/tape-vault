@@ -226,3 +226,76 @@ fn stored_empty_library_is_readable_but_cannot_be_created() {
     let mut record = verify_definition(&value).unwrap();
     assert!(record.normalize().is_err());
 }
+
+#[test]
+fn logical_writes_preserve_method_only_after_explicit_refusal() {
+    use super::tests::{response, server};
+    use serde_json::json;
+    use std::time::Duration;
+    let namespace = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let operation = Uuid::new_v4();
+    let definition = json!({"version":1,"id":id,"name":"test","resources":{"drives":["D1"],"storage_slots":[],"ie_slots":[]}});
+    for method in ["POST", "PATCH", "DELETE"] {
+        for refused in [false, true] {
+            let mut value = json!({"version":1,"namespace":namespace,"library_serial":"LIB","operation":operation,"fingerprint":"a".repeat(64),"deleted":method=="DELETE","logical_library":definition});
+            value["logical_library"]["revision"] = json!(if method == "POST" { 1 } else { 2 });
+            let (a, ta) = server(
+                response(
+                    503,
+                    if refused {
+                        r#"{"error":"writer_route_unavailable","dispatched":false}"#
+                    } else {
+                        "{}"
+                    },
+                ),
+                Duration::ZERO,
+            );
+            let (b, tb) = server(response(200, &value.to_string()), Duration::ZERO);
+            let client = FdbClient::new([a, b])
+                .unwrap()
+                .with_timeouts(Duration::from_secs(3), Duration::from_secs(1));
+            let result = if method == "POST" {
+                client.create_logical_library(
+                    "LIB",
+                    namespace,
+                    &serde_json::from_value(definition.clone()).unwrap(),
+                )
+            } else {
+                let replacement = (method == "PATCH").then(|| {
+                    serde_json::from_value(
+                        json!({"name":"test","resources":definition["resources"]}),
+                    )
+                    .unwrap()
+                });
+                client.change_logical_library(
+                    "LIB",
+                    namespace,
+                    id,
+                    ChangeLogicalLibrary {
+                        version: 1,
+                        operation,
+                        revision: 1,
+                        replacement,
+                    },
+                )
+            };
+            let first = String::from_utf8(ta.join().unwrap()).unwrap();
+            let second = String::from_utf8(tb.join().unwrap()).unwrap();
+            assert!(first.starts_with(method));
+            if refused {
+                assert!(second.starts_with(method), "{second}");
+                assert_eq!(
+                    first.split_once("\r\n\r\n").unwrap().1,
+                    second.split_once("\r\n\r\n").unwrap().1
+                );
+            } else {
+                assert!(second.starts_with("GET "));
+                assert!(
+                    second.contains(&if method == "POST" { id } else { operation }.to_string())
+                );
+            }
+            assert_eq!(result.unwrap(), value);
+        }
+    }
+}

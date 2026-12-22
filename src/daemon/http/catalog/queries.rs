@@ -36,7 +36,24 @@ pub(super) async fn scoped_metadata(
     ctx: &Context,
     serial: &str,
 ) -> Result<(OwnedSemaphorePermit, ActiveLibraryRoute), Box<Response>> {
-    let permit = pools::budget(ctx)?;
+    metadata_with_permit(ctx, serial, pools::budget(ctx)?).await
+}
+
+pub(super) async fn scoped_metadata_write(
+    ctx: &Context,
+    serial: &str,
+) -> Result<(OwnedSemaphorePermit, ActiveLibraryRoute), Box<Response>> {
+    // Only this pre-body refusal is known not to have reached the catalog.
+    let permit =
+        pools::budget(ctx).map_err(|_| Box::new(nodes::writer_unavailable("管理并发已达上限")))?;
+    metadata_with_permit(ctx, serial, permit).await
+}
+
+async fn metadata_with_permit(
+    ctx: &Context,
+    serial: &str,
+    permit: OwnedSemaphorePermit,
+) -> Result<(OwnedSemaphorePermit, ActiveLibraryRoute), Box<Response>> {
     let route = read_library_route(ctx, serial)
         .await
         .map_err(|error| Box::new(pools::failure(error)))?
