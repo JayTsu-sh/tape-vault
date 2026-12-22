@@ -1038,6 +1038,7 @@ impl ManagedCatalog {
             let placement=VolumePlacement{volume_id:volume,namespace:ns,pool_id:import.pool(),library_serial:import.serial().into(),barcode:import.barcode().into()};
             let mut task=management::read_task(&tr,import.serial(),&import.request).await?;
             task["status"]=json!("succeeded");task["result"]=json!({"pool":import.pool().to_string(),"barcode":import.barcode(),"source":source_value(&proof)});task["completed_at_millis"]=json!(management::now().max(task["created_at_millis"].as_u64().expect("validated time")));
+            native_device::clear_import_gate_at(&tr,import).await?;
             native_device::publish_intake_home_at(&tr,import,volume).await?;
             tr.set(&placement_key(volume),&encode_placement(&placement));tr.set(&barcode_key(import.serial(),import.barcode()),volume.as_bytes());
             tr.set(&assignment_key(import.serial(),import.barcode()),&encode_assignment(ns,import.pool(),Some(volume)));
@@ -1045,7 +1046,7 @@ impl ManagedCatalog {
             tr.set(&source_key(volume,scan.id),&index_evidence::encode_source(&proof.identity,proof.files));tr.set(&source_revision_key(ns),&revision.to_be_bytes());
             tr.set(&refresh::base_key(ns,volume),target::base(import)?.as_bytes());
             management::write_task(&tr,&import.request,&task).await?;management::clear_queued(&tr,&import.request);
-            tr.clear(&volume_claim_key(volume));tr.clear(&import.gate());native_device::clear_import_gate_at(&tr,import).await?;
+            tr.clear(&volume_claim_key(volume));tr.clear(&import.gate());
             let journal=import.journal();tr.clear_range(&journal,&prefix_end(&journal));
             let mapping=target::prefix(import);tr.clear_range(&mapping,&prefix_end(&mapping));
             notifications::tape_changed_at(&tr, ns, import.serial(), import.barcode(), "import_completed").await?;
@@ -2101,9 +2102,26 @@ mod tests {
             native_device::require_library_available(&tr, ns, &serial).await,
             Err(CatalogError::PoolBusy)
         ));
-        native_device::clear_import_gate_at(&tr, &original)
+        drop(tr);
+        let root = std::env::temp_dir().join(format!("parallel-import-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let (spool, proof) = target_source(&root, 0);
+        catalog
+            .bind_tape_import_source(&original, 100, &proof)
             .await
             .unwrap();
+        catalog
+            .begin_tape_import_projection(&original, 100)
+            .await
+            .unwrap();
+        let completed = catalog
+            .finish_tape_import(&original, 100, &proof)
+            .await
+            .unwrap();
+        assert_eq!(completed["status"], "succeeded");
+        drop(spool);
+        std::fs::remove_dir_all(root).unwrap();
+        let tr = catalog.db.create_trx().unwrap();
         assert!(
             native_device::loaded_import_task_at(&tr, route, &serial, &plan.drive_serial)
                 .await
