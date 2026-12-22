@@ -111,13 +111,23 @@ pub(in crate::managed_catalog::control) async fn pending_at(
     if gate.version != 1 {
         return shared_ie::shared_gate_from(tr, ns, serial, gate).await;
     }
-    let raw = gate.raw;
+    task_for_mechanical_token(tr, ns, serial, gate.raw.as_ref())
+        .await
+        .map(Some)
+}
+
+pub(in crate::managed_catalog::control) async fn task_for_mechanical_token(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    raw: &[u8],
+) -> Result<Value> {
     if raw.len() > 1024 {
         return Err(CatalogError::Corrupt("机械任务gate过大"));
     }
     let gate: Value =
-        serde_json::from_slice(&raw).map_err(|_| CatalogError::Corrupt("机械任务gate JSON损坏"))?;
-    if encode(&gate) != raw.as_ref()
+        serde_json::from_slice(raw).map_err(|_| CatalogError::Corrupt("机械任务gate JSON损坏"))?;
+    if encode(&gate) != raw
         || !gate.as_object().is_some_and(|g| {
             g.len() == 4
                 && ["version", "epoch", "operation", "fingerprint"]
@@ -165,7 +175,7 @@ pub(in crate::managed_catalog::control) async fn pending_at(
     ) {
         tape_import::task_progress(tr, &task).await?;
     }
-    Ok(Some(task))
+    Ok(task)
 }
 pub(super) async fn require_gate(
     tr: &Transaction,

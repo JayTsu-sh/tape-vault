@@ -238,14 +238,21 @@ async fn active_at(
     Ok((state, record))
 }
 pub(super) async fn loaded_for_inventory_at(tr: &Transaction, import: &TapeImport) -> Result<bool> {
+    Ok(loaded_drive_at(tr, import).await?.is_some())
+}
+
+pub(in crate::managed_catalog::control) async fn loaded_drive_at(
+    tr: &Transaction,
+    import: &TapeImport,
+) -> Result<Option<String>> {
     let Some(record) = read_at(tr, import).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     if record.phase != TapeImportLoadPhase::Loaded {
-        return Ok(false);
+        return Ok(None);
     }
     require_plan_scope(tr, import, &record.plan).await?;
-    Ok(true)
+    Ok(Some(record.plan.drive_serial))
 }
 
 pub(super) async fn planned_drive(
@@ -428,6 +435,17 @@ impl ManagedCatalog {
                             return Ok(progress(saved));
                         }
                         let request = import.request();
+                        if native_device::loaded_import_task_at(
+                            &tr,
+                            import.route(),
+                            import.serial(),
+                            &plan.drive_serial,
+                        )
+                        .await?
+                        .is_some()
+                        {
+                            return Err(CatalogError::PoolBusy);
+                        }
                         let source = if plan.source != plan.destination {
                             Some(plan.source)
                         } else {
@@ -680,6 +698,19 @@ impl ManagedCatalog {
                             eviction::confirm_return_at(&tr, import, &record).await?;
                         }
                         tr.set(&key(import), &encoded);
+                        if to == TapeImportLoadPhase::Loaded
+                            && matches!(import.actor, MediaActor::Drive { .. })
+                            && selected_pool::original_tape_at(&tr, import.request())
+                                .await?
+                                .is_none()
+                        {
+                            native_device::register_loaded_import_at(
+                                &tr,
+                                import,
+                                &record.plan.drive_serial,
+                            )
+                            .await?;
+                        }
                         Ok(())
                     }
                     .await

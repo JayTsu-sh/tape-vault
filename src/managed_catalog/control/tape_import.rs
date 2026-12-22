@@ -67,6 +67,23 @@ pub(super) async fn loaded_for_inventory_at(
     load::loaded_for_inventory_at(tr, &import).await
 }
 
+pub(super) async fn loaded_import_drive_at(
+    tr: &Transaction,
+    route: ActiveLibraryRoute,
+    task: &Value,
+) -> Result<Option<String>> {
+    if task["request"]["change"]["kind"] != "media-import" {
+        return Ok(None);
+    }
+    let import = TapeImport {
+        request: ManagementRequest::parse(task["request"].clone())?,
+        route,
+        refresh: None,
+        actor: MediaActor::Library,
+    };
+    load::loaded_drive_at(tr, &import).await
+}
+
 impl TapeImport {
     pub(in crate::managed_catalog) async fn require_layout_stage(
         &self,
@@ -148,6 +165,10 @@ impl TapeImport {
             .map(refresh::Refresh::volume)
             .transpose()
     }
+    pub(super) fn changer_actor(&self) -> bool {
+        matches!(self.actor, MediaActor::Changer(_))
+    }
+
     pub fn request(&self) -> &ManagementRequest {
         &self.request
     }
@@ -1024,7 +1045,7 @@ impl ManagedCatalog {
             tr.set(&source_key(volume,scan.id),&index_evidence::encode_source(&proof.identity,proof.files));tr.set(&source_revision_key(ns),&revision.to_be_bytes());
             tr.set(&refresh::base_key(ns,volume),target::base(import)?.as_bytes());
             management::write_task(&tr,&import.request,&task).await?;management::clear_queued(&tr,&import.request);
-            tr.clear(&volume_claim_key(volume));tr.clear(&import.gate());native_device::clear_import_gate_at(&tr,import);
+            tr.clear(&volume_claim_key(volume));tr.clear(&import.gate());native_device::clear_import_gate_at(&tr,import).await?;
             let journal=import.journal();tr.clear_range(&journal,&prefix_end(&journal));
             let mapping=target::prefix(import);tr.clear_range(&mapping,&prefix_end(&mapping));
             notifications::tape_changed_at(&tr, ns, import.serial(), import.barcode(), "import_completed").await?;
@@ -1712,7 +1733,7 @@ impl ManagedCatalog {
                         ));
                         clear_import_layouts_at(&tr, import);
                         tr.clear(&import.gate());
-                        native_device::clear_import_gate_at(&tr, import);
+                        native_device::clear_import_gate_at(&tr, import).await?;
                         native_device::clear_intake_home_at(&tr, import);
                         let mapping = target::prefix(import);
                         tr.clear_range(&mapping, &prefix_end(&mapping));
@@ -1974,6 +1995,126 @@ mod tests {
         tr.commit().await.unwrap();
         assert!(
             loaded_for_inventory_at(&catalog.db.create_trx().unwrap(), route, &task)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+    async fn loaded_import_keeps_its_drive_claim_when_changer_moves_to_next_import() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let (serial, route, pool) = fixture(&catalog).await;
+        let ns = route.route.namespace;
+        let other = PoolRecord {
+            id: Uuid::new_v4(),
+            name: "other".into(),
+            ..pool.clone()
+        };
+        catalog
+            .create_active_pool(&serial, route, 100, &other)
+            .await
+            .unwrap();
+        let original = start(&catalog, &serial, route, pool.id, 100, "FIRST0L8").await;
+        let plan = TapeImportLoadPlan {
+            source: 1,
+            destination: 1,
+            drive_serial: "SIMDRV0000".into(),
+            home: Some(1001),
+            eviction: None,
+        };
+        catalog
+            .prepare_tape_import_load(&original, 100, &plan)
+            .await
+            .unwrap();
+        catalog
+            .confirm_tape_import_moved(&original, 100)
+            .await
+            .unwrap();
+        catalog
+            .confirm_tape_import_loaded(&original, 100)
+            .await
+            .unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        native_device::register_loaded_import_at(&tr, &original, &plan.drive_serial)
+            .await
+            .unwrap();
+        tr.commit().await.unwrap();
+
+        let task = ManagementRequest::parse(json!({"version":1,"library":serial,"namespace":ns,"epoch":1,
+            "operation":Uuid::new_v4(),"change":{"kind":"media-import","pool":other.id,"barcode":"SECOND0L8",
+                "volume":null,"path":"/","merge_tapes":true}})).unwrap();
+        catalog
+            .admit_management(&serial, route, 100, &task)
+            .await
+            .unwrap();
+        // Model the lower-level drive-HA admission transaction on the legacy FDB
+        // fixture. The production actor's route/claim check precedes this step.
+        let next = TapeImport {
+            request: task,
+            route,
+            refresh: None,
+            actor: MediaActor::Changer(DeviceClaim {
+                node: 1,
+                round: 100,
+            }),
+        };
+        let tr = catalog.db.create_trx().unwrap();
+        native_device::acquire_import_gate_at(&tr, &next)
+            .await
+            .unwrap();
+        let mut task = management::read_task(&tr, &serial, next.request())
+            .await
+            .unwrap();
+        task["status"] = json!("running");
+        task["owner_epoch"] = json!(100);
+        management::write_task(&tr, next.request(), &task)
+            .await
+            .unwrap();
+        tr.set(
+            &next.gate(),
+            &encode(&json!({"version":1,"namespace":ns,"pool":other.id,
+            "epoch":1,"operation":next.request().operation(),"source":null,"phase":"preflight",
+            "after":null,"rows":0,"abort":false,"error":null})),
+        );
+        tr.commit().await.unwrap();
+
+        let tr = catalog.db.create_trx().unwrap();
+        native_device::require_import_gate_at(&tr, &original)
+            .await
+            .unwrap();
+        native_device::require_import_gate_at(&tr, &next)
+            .await
+            .unwrap();
+        let retained =
+            native_device::loaded_import_task_at(&tr, route, &serial, &plan.drive_serial)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            retained["operation"],
+            original.request().operation().to_string()
+        );
+        assert!(matches!(
+            native_device::require_library_available(&tr, ns, &serial).await,
+            Err(CatalogError::PoolBusy)
+        ));
+        native_device::clear_import_gate_at(&tr, &original)
+            .await
+            .unwrap();
+        assert!(
+            native_device::loaded_import_task_at(&tr, route, &serial, &plan.drive_serial)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        native_device::require_import_gate_at(&tr, &next)
+            .await
+            .unwrap();
+        assert!(
+            native_device::require_import_gate_at(&tr, &original)
                 .await
                 .is_err()
         );

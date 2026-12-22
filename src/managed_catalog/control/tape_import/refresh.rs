@@ -1080,7 +1080,7 @@ pub(super) async fn publish(
     management::clear_queued(tr, &import.request);
     tr.clear(&volume_claim_key(volume));
     tr.clear(&import.gate());
-    native_device::clear_import_gate_at(tr, import);
+    native_device::clear_import_gate_at(tr, import).await?;
     tr.clear_range(
         &target::prefix(import),
         &prefix_end(&target::prefix(import)),
@@ -1142,7 +1142,7 @@ pub(super) async fn rollback(tr: &Transaction, import: &TapeImport, value: &Valu
     management::clear_queued(tr, &import.request);
     clear_import_layouts_at(tr, import);
     tr.clear(&import.gate());
-    native_device::clear_import_gate_at(tr, import);
+    native_device::clear_import_gate_at(tr, import).await?;
     tr.clear_range(
         &target::prefix(import),
         &prefix_end(&target::prefix(import)),

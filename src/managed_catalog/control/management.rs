@@ -100,7 +100,7 @@ async fn project_progress(tr: &Transaction, value: &mut Value) -> Result<()> {
     Ok(())
 }
 
-const MAX_QUEUED: usize = 100;
+pub(super) const MAX_QUEUED: usize = 100;
 // One empty key per ordinary task. The paginated API never walks private children.
 const VISIBLE_TASK: u8 = 0x90;
 
@@ -110,7 +110,7 @@ pub(crate) fn prefix(namespace: Uuid, kind: u8) -> Vec<u8> {
     out.push(kind);
     out
 }
-fn library_prefix(namespace: Uuid, serial: &str, kind: u8) -> Vec<u8> {
+pub(super) fn library_prefix(namespace: Uuid, serial: &str, kind: u8) -> Vec<u8> {
     let mut out = prefix(namespace, kind);
     append_component(&mut out, serial.as_bytes());
     out

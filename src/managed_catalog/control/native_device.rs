@@ -85,35 +85,191 @@ pub(super) fn mechanical_token(request: &ManagementRequest) -> Vec<u8> {
         &json!({"version":1,"epoch":request.epoch(),"operation":request.operation().to_string(),"fingerprint":request.fingerprint()}),
     )
 }
-pub(super) async fn require_import_gate_at(tr: &Transaction, import: &TapeImport) -> Result<()> {
-    let request = import.request();
-    let serial = request.value()["library"].as_str().expect("library");
-    if tr
-        .get(&library_gate(request.namespace(), serial), false)
+// The library gate continues to fence other mechanical protocols. Once an
+// ordinary import has confirmed LOAD, its original token is also retained by
+// the selected drive; the library gate can point to another import.
+fn loaded_import_prefix(ns: Uuid, serial: &str) -> Vec<u8> {
+    let mut out = domain(ns, b'd');
+    append_component(&mut out, serial.as_bytes());
+    out
+}
+
+pub(super) fn loaded_import_key(ns: Uuid, serial: &str, drive: &str) -> Vec<u8> {
+    let mut out = loaded_import_prefix(ns, serial);
+    append_component(&mut out, drive.as_bytes());
+    out
+}
+
+pub(super) async fn loaded_import_task_at(
+    tr: &Transaction,
+    route: ActiveLibraryRoute,
+    serial: &str,
+    drive: &str,
+) -> Result<Option<Value>> {
+    let ns = route.route.namespace;
+    let Some(raw) = tr.get(&loaded_import_key(ns, serial, drive), false).await? else {
+        return Ok(None);
+    };
+    let task = management::moves::task_for_mechanical_token(tr, ns, serial, &raw).await?;
+    if tape_import::loaded_import_drive_at(tr, route, &task)
         .await?
         .as_deref()
-        != Some(mechanical_token(request).as_slice())
+        != Some(drive)
     {
-        return Err(CatalogError::Corrupt("介质导入原任务库屏障缺失或身份不符"));
+        return Err(CatalogError::Corrupt("导入驱动器预约与原装带记录不符"));
     }
+    Ok(Some(task))
+}
+
+pub(super) async fn registered_loaded_import_at(
+    tr: &Transaction,
+    route: ActiveLibraryRoute,
+    task: &Value,
+) -> Result<bool> {
+    let Some(drive) = tape_import::loaded_import_drive_at(tr, route, task).await? else {
+        return Ok(false);
+    };
+    let request = ManagementRequest::parse(task["request"].clone())?;
+    let serial = request.value()["library"]
+        .as_str()
+        .expect("validated library");
+    let Some(registered) = loaded_import_task_at(tr, route, serial, &drive).await? else {
+        return Ok(false);
+    };
+    if registered["fingerprint"] != task["fingerprint"]
+        || registered["operation"] != task["operation"]
+    {
+        return Err(CatalogError::Corrupt("导入驱动器预约属于其他任务"));
+    }
+    Ok(true)
+}
+
+pub(super) async fn register_loaded_import_at(
+    tr: &Transaction,
+    import: &TapeImport,
+    drive: &str,
+) -> Result<()> {
+    let request = import.request();
+    let ns = request.namespace();
+    let serial = import.serial();
+    let token = mechanical_token(request);
+    if tr.get(&library_gate(ns, serial), false).await?.as_deref() != Some(token.as_slice()) {
+        return Err(CatalogError::Corrupt("装带确认时原机械屏障不符"));
+    }
+    let key = loaded_import_key(ns, serial, drive);
+    if tr.get(&key, false).await?.is_some() {
+        return Err(CatalogError::PoolBusy);
+    }
+    tr.set(&key, &token);
     Ok(())
 }
+
+pub(super) async fn require_import_gate_at(tr: &Transaction, import: &TapeImport) -> Result<()> {
+    let request = import.request();
+    let ns = request.namespace();
+    let serial = import.serial();
+    let token = mechanical_token(request);
+    let gate = tr.get(&library_gate(ns, serial), false).await?;
+    if gate.as_deref() == Some(token.as_slice()) {
+        return Ok(());
+    }
+    if let Some(gate) = gate
+        && let Some(drive) = tape_import::load::loaded_drive_at(tr, import).await?
+        && tr
+            .get(&loaded_import_key(ns, serial, &drive), false)
+            .await?
+            .as_deref()
+            == Some(token.as_slice())
+    {
+        let current = management::moves::task_for_mechanical_token(tr, ns, serial, &gate).await?;
+        if current["request"]["change"]["kind"] == "media-import" {
+            return Ok(());
+        }
+    }
+    Err(CatalogError::Corrupt(
+        "介质导入原任务库或驱动器屏障缺失或身份不符",
+    ))
+}
+
 pub(super) async fn acquire_import_gate_at(tr: &Transaction, import: &TapeImport) -> Result<()> {
     let request = import.request();
-    let serial = request.value()["library"].as_str().expect("library");
-    require_library_available(tr, request.namespace(), serial).await?;
-    tr.set(
-        &library_gate(request.namespace(), serial),
-        &mechanical_token(request),
-    );
+    let ns = request.namespace();
+    let serial = import.serial();
+    match require_library_available(tr, ns, serial).await {
+        Ok(()) => {}
+        Err(CatalogError::PoolBusy)
+            if import.changer_actor()
+                && selected_pool::original_tape_at(tr, request)
+                    .await?
+                    .is_none() =>
+        {
+            let current = management::moves::pending_at(tr, ns, serial)
+                .await?
+                .ok_or(CatalogError::PoolBusy)?;
+            if !registered_loaded_import_at(tr, import.route(), &current).await? {
+                return Err(CatalogError::PoolBusy);
+            }
+            management::exclusion::require_available_at(tr, ns, serial).await?;
+            reclaim::require_media_idle_at(tr, ns, serial).await?;
+            reclaim::require_layout_idle_at(tr, ns, serial).await?;
+            if super::automatic_media::pending_at(tr, ns, serial)
+                .await?
+                .is_some()
+                || crate::managed_catalog::drive_ownership::recall::pending(tr, ns, serial)
+                    .await?
+                    .is_some()
+            {
+                return Err(CatalogError::PoolBusy);
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    tr.set(&library_gate(ns, serial), &mechanical_token(request));
     Ok(())
 }
-pub(super) fn clear_import_gate_at(tr: &Transaction, import: &TapeImport) {
-    let request = import.request();
-    tr.clear(&library_gate(
-        request.namespace(),
-        request.value()["library"].as_str().expect("library"),
-    ));
+
+pub(super) async fn clear_import_gate_at(tr: &Transaction, import: &TapeImport) -> Result<()> {
+    let ns = import.request().namespace();
+    let serial = import.serial();
+    let token = mechanical_token(import.request());
+    let key = library_gate(ns, serial);
+    let existing = tr
+        .get(&key, false)
+        .await?
+        .ok_or(CatalogError::Corrupt("导入原库屏障缺失"))?;
+    let mut registered = false;
+    if let Some(drive) = tape_import::load::loaded_drive_at(tr, import).await? {
+        let drive_key = loaded_import_key(ns, serial, &drive);
+        if let Some(raw) = tr.get(&drive_key, false).await? {
+            if raw.as_ref() != token.as_slice() {
+                return Err(CatalogError::Corrupt("待释放导入驱动器预约不符"));
+            }
+            tr.clear(&drive_key);
+            registered = true;
+        }
+    }
+    if existing.as_ref() != token.as_slice() {
+        if !registered {
+            return Err(CatalogError::Corrupt("待释放导入任务未持有原屏障"));
+        }
+        return Ok(());
+    }
+    let prefix = loaded_import_prefix(ns, serial);
+    let page = read_page(tr, &prefix, None, 100, false).await?;
+    if page.next.is_some() {
+        return Err(CatalogError::Corrupt("导入驱动器预约超过队列上限"));
+    }
+    if let Some((next_key, raw)) = page.items.into_iter().next() {
+        let drive = String::from_utf8(decode_name(&next_key[prefix.len()..])?)
+            .map_err(|_| CatalogError::Corrupt("导入驱动器序列号编码"))?;
+        loaded_import_task_at(tr, import.route(), serial, &drive)
+            .await?
+            .ok_or(CatalogError::Corrupt("继任导入驱动器预约缺失"))?;
+        tr.set(&key, &raw);
+    } else {
+        tr.clear(&key);
+    }
+    Ok(())
 }
 fn home_prefix(ns: Uuid, serial: &str) -> Vec<u8> {
     let mut out = domain(ns, b'h');
