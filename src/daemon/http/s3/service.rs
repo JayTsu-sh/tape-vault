@@ -74,6 +74,17 @@ impl FdbS3 {
         Ok(())
     }
 
+    async fn refresh_replica_routes(&mut self, pool: Uuid) -> S3Result<()> {
+        let routes = self
+            .catalog
+            .replica_bucket_routes(pool, (!self.dynamic_routes).then_some(self.routes.as_ref()))
+            .await
+            .map_err(catalog_error)?
+            .ok_or_else(|| S3Error::new(404, "NoSuchBucket", "指定 bucket 不存在"))?;
+        self.routes = Arc::new(routes);
+        Ok(())
+    }
+
     async fn catalog_routes(&self) -> S3Result<BTreeMap<String, ActiveLibraryRoute>> {
         Ok(self
             .catalog
@@ -528,16 +539,10 @@ async fn dispatch_bucket_request(
         && let Ok(pool) = Uuid::parse_str(id)
         && pool.to_string() == id
     {
-        s.refresh_catalog_routes().await?;
-        if !s
-            .catalog
-            .replica_bucket_exists(pool, &s.routes)
-            .await
-            .map_err(catalog_error)?
-        {
-            return Err(S3Error::new(404, "NoSuchBucket", "指定 bucket 不存在"));
+        s.refresh_replica_routes(pool).await?;
+        if !key.is_empty() {
+            s.refresh_devices(None);
         }
-        s.refresh_devices(None);
         return replica::dispatch(&s, pool, &bucket, &key, &q, req, permit).await;
     }
     let scope = if bucket.is_empty() {
@@ -1798,6 +1803,16 @@ mod tests {
             .replace_s3_test_active_row(&b_serial, None)
             .await
             .unwrap();
+        let head_replica = async |state: FdbS3, id: Uuid| {
+            let req = Request::builder()
+                .method("HEAD")
+                .uri(format!("/replica-{id}"))
+                .body(Body::empty())
+                .unwrap();
+            dispatch(State(state), req).await.status()
+        };
+        let missing = Uuid::new_v4();
+        assert_eq!(head_replica(s.clone(), missing).await, 404);
         assert!(s.clone().refresh_catalog_routes().await.is_err());
         for count in [0, 6400] {
             use crate::daemon::http::registry::S3_DEVICE_SNAPSHOTS;
@@ -1839,6 +1854,7 @@ mod tests {
         catalog
             .replace_s3_test_active_row(&b_serial, Some(b_active))
             .await;
+        assert_eq!(head_replica(s.clone(), missing).await, 404);
         let send = async |state: FdbS3, method: &str, q| {
             let request = Request::builder()
                 .method(method)
@@ -1944,6 +1960,14 @@ mod tests {
             .await
             .unwrap();
         catalog.publish_test_replicated_pool(parent).await;
+        let unrelated = catalog.replace_s3_test_active_row(&b_serial, None).await;
+        assert_eq!(head_replica(s.clone(), parent).await, 200);
+        let member = catalog.replace_s3_test_active_row(&serial, None).await;
+        assert_eq!(head_replica(s.clone(), parent).await, 503);
+        catalog.replace_s3_test_active_row(&serial, member).await;
+        catalog
+            .replace_s3_test_active_row(&b_serial, unrelated)
+            .await;
         s.refresh_catalog_routes().await.unwrap();
         let listed = buckets(&s).await.unwrap();
         assert_eq!(listed.len(), 4096);

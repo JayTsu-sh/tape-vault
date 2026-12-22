@@ -224,7 +224,7 @@ async fn require_catalog_member(
     tr: &Transaction,
     member: &ReplicatedPoolMember,
     legacy_routes: Option<&BTreeMap<String, ActiveLibraryRoute>>,
-) -> Result<()> {
+) -> Result<ActiveLibraryRoute> {
     let serial = &member.library_serial;
     if let Some(raw) = tr
         .get(&library_registry::library_key(serial), false)
@@ -240,10 +240,11 @@ async fn require_catalog_member(
     {
         return Err(CatalogError::Invalid("底层池物理带库未配置"));
     }
-    if routing::require_active_namespace(tr, serial).await? != member.namespace {
+    let (route, _, _) = routing::require_expected_active_route(tr, serial, None).await?;
+    if route.route.namespace != member.namespace {
         return Err(CatalogError::Invalid("底层池目录命名空间与物理带库不符"));
     }
-    Ok(())
+    Ok(route)
 }
 
 async fn owner_at(tr: &Transaction, serial: &str) -> Result<u64> {
@@ -584,15 +585,37 @@ impl ManagedCatalog {
 }
 
 impl ManagedCatalog {
-    pub(crate) async fn replica_bucket_exists(
+    pub(crate) async fn replica_bucket_routes(
         &self,
         pool: Uuid,
-        routes: &BTreeMap<String, ActiveLibraryRoute>,
-    ) -> Result<bool> {
+        configured: Option<&BTreeMap<String, ActiveLibraryRoute>>,
+    ) -> Result<Option<BTreeMap<String, ActiveLibraryRoute>>> {
         let tr = self.db.create_trx()?;
-        Ok(read_at(&tr, pool).await?.is_some_and(|creation| {
-            creation.published && require_configured(&creation.input, routes).is_ok()
-        }))
+        let Some(creation) = read_at(&tr, pool).await?.filter(|c| c.published) else {
+            return Ok(None);
+        };
+        // Static gateways must stay inside their configured scope. Dynamic gateways
+        // resolve only this pool's members at the same read version as publication.
+        if let Some(routes) = configured
+            && require_configured(&creation.input, routes).is_err()
+        {
+            return Ok(None);
+        }
+        let mut routes = BTreeMap::new();
+        for member in &creation.input.members {
+            let serial = &member.library_serial;
+            if !routes.contains_key(serial) {
+                let route = match configured {
+                    Some(configured) => configured[serial],
+                    None => require_catalog_member(&tr, member, None).await?,
+                };
+                routes.insert(serial.clone(), route);
+            }
+            if routes[serial].route.namespace != member.namespace {
+                return Err(CatalogError::Incomplete);
+            }
+        }
+        Ok(Some(routes))
     }
 
     pub(crate) async fn replicated_buckets(

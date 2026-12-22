@@ -178,8 +178,8 @@ pub(super) async fn forwarded_member(
             return Err(unavailable("副本写驱入口需要原转发目标"));
         }
         let permit = member_permit(&s)?;
+        s.refresh_replica_routes(parent).await?;
         s.refresh_devices(None);
-        s.refresh_catalog_routes().await?;
         let member = Member {
             parent,
             archive,
