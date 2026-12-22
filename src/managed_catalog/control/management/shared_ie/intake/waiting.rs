@@ -464,6 +464,9 @@ impl ManagedCatalog {
                         }
                         handoff::drive::require_admitting(&tr, ns, serial).await?;
                         rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
+                        // Only queue/receipt and source quarantine records change
+                        // before arming. MoveInventory rechecks freshness per use.
+                        let inventory = library_observations::MoveInventory::new(&tr, ns, serial);
                         for mut wait in queue {
                             let id = wait.request.request_id;
                             let k = index(serial, wait.source);
@@ -472,7 +475,7 @@ impl ManagedCatalog {
                                 continue;
                             }
                             let task = match candidate(
-                                &library_observations::MoveInventory::new(&tr, ns, serial),
+                                &inventory,
                                 wait.domain,
                                 wait.principal,
                                 &wait.barcode,
@@ -941,6 +944,45 @@ async fn ready_intake_survives_corrupt_and_foreign_waiting_indexes() {
     assert!(matches!(admission, Admission::Claim(_)));
     let receipt = catalog.request_ie_intake(route, &admission).await.unwrap();
     assert_eq!(receipt["execution"]["phase"], "waiting_resource");
+    // A new preparation behind an existing claim must not search for a
+    // destination until its own admission becomes eligible.
+    inventory["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+    inventory["unavailable_storage"] = json!([1001, 1003, 1004]);
+    catalog
+        .record_changer_inventory_sample(&serial, route, claim, &inventory, Some(&placements))
+        .await
+        .unwrap();
+    let mut unrelated = crate::managed_catalog::control::management::prefix(ns, b'C');
+    unrelated.push(b'h');
+    crate::managed_catalog::append_component(&mut unrelated, serial.as_bytes());
+    unrelated.extend_from_slice(&1002u16.to_be_bytes());
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(&unrelated, b"invalid selected pool home");
+    let mut later = request.clone();
+    later.request_id = Uuid::new_v4();
+    later.version = None;
+    later.management_domain = None;
+    later.source_proofs = None;
+    assert!(matches!(
+        candidate(
+            &library_observations::MoveInventory::new(&tr, ns, &serial),
+            domain,
+            principal,
+            barcode,
+            SourceRequest::Direct(&later)
+        )
+        .await
+        .unwrap(),
+        Admission::Claim(_)
+    ));
+    assert!(require_free(&tr, &serial, 101).await.is_err());
+    assert!(
+        current(&tr, ns, &serial, later.request_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(tr);
     let tr = catalog.db.create_trx().unwrap();
     let saved = current(&tr, ns, &serial, request.request_id)
         .await
@@ -999,6 +1041,67 @@ async fn ready_intake_survives_corrupt_and_foreign_waiting_indexes() {
             .unwrap()
             .is_some()
     );
+    drop(tr);
+    // The admitted task is already pinned to 1001. A different slot's
+    // damaged pool reservation must not participate in its revalidation.
+    inventory["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+    inventory["unavailable_storage"] = json!([1001]);
+    catalog
+        .record_changer_inventory_sample(&serial, route, claim, &inventory, Some(&placements))
+        .await
+        .unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(&unrelated, b"invalid selected pool home");
+    let result = plan(
+        &tr,
+        ns,
+        &serial,
+        domain,
+        principal,
+        barcode,
+        SourceRequest::Direct(&request),
+    )
+    .await;
+    assert!(
+        matches!(&result, Err(error) if matches!(error.domain(), CatalogError::Incomplete)),
+        "pinned home returned {:?}",
+        result.as_ref().err()
+    );
+    assert_eq!(
+        tr.get(&unrelated, false).await.unwrap().as_deref(),
+        Some(b"invalid selected pool home".as_slice())
+    );
+    assert_eq!(
+        task_at(&tr, ns, &serial, request.request_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .plan
+            .destination
+            .address,
+        1001
+    );
+    drop(tr);
+    inventory["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+    inventory["unavailable_storage"] = json!([]);
+    catalog
+        .record_changer_inventory_sample(&serial, route, claim, &inventory, Some(&placements))
+        .await
+        .unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(&unrelated, b"invalid selected pool home");
+    let original = plan(
+        &tr,
+        ns,
+        &serial,
+        domain,
+        principal,
+        barcode,
+        SourceRequest::Direct(&request),
+    )
+    .await
+    .unwrap();
+    assert_eq!(original.plan.destination.address, 1001);
     drop(tr);
     let tr = catalog.db.create_trx().unwrap();
     // Oversized corrupted queues are suspended, without deleting any index.
