@@ -22,6 +22,8 @@ pub(crate) struct Plan {
     // for the solver to prefer an unbalanced plan.
     interim: BTreeSet<String>,
     revision: u64,
+    // Latest local change while the single worker is outstanding.
+    changed_at: BTreeMap<String, u64>,
     pending: bool,
     worker: Option<std::sync::mpsc::Receiver<(u64, BTreeMap<String, u64>)>>,
 }
@@ -170,15 +172,27 @@ impl Plan {
         rows: &BTreeMap<String, Library>,
         pairs: &[(String, String)],
     ) {
-        if self.stable.is_empty() {
+        if self.stable.is_empty() && self.worker.is_none() {
             return;
         }
         let mut changed = BTreeSet::new();
-        for scope in rows.keys().chain(self.libraries.keys()) {
-            if let Some((library, _)) = drive_scope_parts(scope)
-                && rows.get(scope) != self.libraries.get(scope)
-            {
-                changed.insert(library);
+        // Path and owner changes normally leave the scope list intact.
+        // Walk both sorted maps in lockstep on this Raft-loop hot path.
+        if rows.keys().eq(self.libraries.keys()) {
+            for ((scope, row), before) in rows.iter().zip(self.libraries.values()) {
+                if row != before
+                    && let Some((library, _)) = drive_scope_parts(scope)
+                {
+                    changed.insert(library);
+                }
+            }
+        } else {
+            for scope in rows.keys().chain(self.libraries.keys()) {
+                if let Some((library, _)) = drive_scope_parts(scope)
+                    && rows.get(scope) != self.libraries.get(scope)
+                {
+                    changed.insert(library);
+                }
             }
         }
         // Pair order matters within one library, not across independent ones.
@@ -202,6 +216,21 @@ impl Plan {
                 }
             }
         }
+        if self.worker.is_some() {
+            for library in &changed {
+                self.changed_at.insert((*library).to_owned(), self.revision);
+            }
+        }
+        if self.stable.is_empty() {
+            return;
+        }
+        self.stable.retain(|scope, _| {
+            drive_scope_parts(scope).is_some_and(|(lib, _)| !changed.contains(lib))
+        });
+        Self::retain_waiting_moves(&mut self.stable, rows);
+    }
+
+    fn retain_waiting_moves(stable: &mut BTreeMap<String, u64>, rows: &BTreeMap<String, Library>) {
         // Only an actual healthy migration needs a stable timer. A sibling
         // without candidates must not invalidate that move, and cold-only
         // libraries must consider any new global pins before first writeback.
@@ -211,16 +240,12 @@ impl Plan {
                 let (library, _) = drive_scope_parts(scope)?;
                 let owner = row.owner?;
                 (row.candidates.contains(&owner)
-                    && self
-                        .stable
-                        .get(scope)
-                        .is_some_and(|target| *target != owner))
+                    && stable.get(scope).is_some_and(|target| *target != owner))
                 .then_some(library)
             })
             .collect();
-        self.stable.retain(|scope, _| {
-            drive_scope_parts(scope)
-                .is_some_and(|(library, _)| waiting.contains(library) && !changed.contains(library))
+        stable.retain(|scope, _| {
+            drive_scope_parts(scope).is_some_and(|(library, _)| waiting.contains(library))
                 && rows
                     .get(scope)
                     .is_some_and(|row| row.owner.is_some_and(|n| row.candidates.contains(&n)))
@@ -276,8 +301,8 @@ impl Plan {
                     old.owner.is_none() || old.owner == new.owner
                 })
             });
-            self.invalidate_changed_libraries(&libraries, &pairs);
             self.revision += 1;
+            self.invalidate_changed_libraries(&libraries, &pairs);
             self.pending = libraries.len() > 32
                 || pairs.len() > 1
                 || libraries
@@ -311,11 +336,29 @@ impl Plan {
                     self.worker = None;
                     if version == self.revision {
                         self.install(targets);
+                    } else if self.pending {
+                        // Only local spread and healthy-owner costs survive a
+                        // global revision. Recompute cold and paired targets
+                        // against current constraints while the next solve runs.
+                        self.stable
+                            .extend(targets.into_iter().filter(|(scope, node)| {
+                                drive_scope_parts(scope).is_some_and(|(lib, _)| {
+                                    self.changed_at.get(lib).is_none_or(|v| *v <= version)
+                                }) && self
+                                    .libraries
+                                    .get(scope)
+                                    .is_some_and(|row| row.candidates.contains(node))
+                            }));
+                        Self::retain_waiting_moves(&mut self.stable, &self.libraries);
+                        self.targets = provisional(&self.inputs(), &self.pairs);
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return &self.targets,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.worker = None,
             }
+        }
+        if self.worker.is_none() {
+            self.changed_at.clear();
         }
         if self.pending && self.worker.is_none() {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -607,6 +650,45 @@ fn augment(graph: &mut [Vec<Edge>], sink: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stale_worker_spreads_only_unchanged_libraries_after_path_recovery() {
+        let (a, b, c, d) = ("@drive/A/a", "@drive/A/b", "@drive/B/c", "@drive/B/d");
+        let mut rows = libraries(&[
+            (a, &[1], Some(1)),
+            (b, &[1], Some(1)),
+            (c, &[1], Some(1)),
+            (d, &[1], Some(1)),
+        ]);
+        for i in 0..29 {
+            rows.insert(
+                format!("@drive/C/{i}"),
+                Library {
+                    owner: Some(1),
+                    candidates: [1].into(),
+                },
+            );
+        }
+        let mut plan = Plan {
+            libraries: rows.clone(),
+            ..Default::default()
+        };
+        plan.install(spread(&rows));
+        for scope in [a, b, c, d] {
+            rows.get_mut(scope).unwrap().candidates.insert(2);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        plan.worker = Some(rx);
+        plan.resolve(rows.clone(), vec![]);
+        let answer = (plan.revision, compute(plan.solver_inputs(), vec![]));
+        assert_ne!(answer.1[c], answer.1[d]);
+        let pairs = vec![(c.to_owned(), d.to_owned())];
+        plan.resolve(rows.clone(), pairs.clone());
+        tx.send(answer).unwrap();
+        let targets = plan.resolve(rows, pairs);
+        assert_eq!(targets[c], targets[d]);
+        assert_ne!(targets[a], targets[b]);
+        assert!(plan.pending);
+    }
     #[test]
     fn waiting_migration_does_not_pin_independent_cold_sibling() {
         let a = "@drive/A/a";
