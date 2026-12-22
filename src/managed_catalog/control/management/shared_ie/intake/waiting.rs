@@ -213,12 +213,65 @@ pub(in super::super) async fn ordered(
     ns: Uuid,
     serial: &str,
 ) -> Result<Vec<Waiting>> {
+    read_waits(tr, ns, serial, false).await
+}
+
+async fn schedulable(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Vec<Waiting>> {
+    read_waits(tr, ns, serial, true).await
+}
+
+async fn read_waits(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    scheduling: bool,
+) -> Result<Vec<Waiting>> {
+    let prefix = physical_key(serial, 0x04, &[]);
+    let rows = if scheduling {
+        scheduling_rows(tr, &prefix, 256).await?
+    } else {
+        let page = read_page(tr, &prefix, None, 256, false).await?;
+        if page.next.is_some() {
+            return Err(CatalogError::Corrupt("入库等待队列超过上限"));
+        }
+        page.items
+    };
+    let domain = if scheduling && !rows.is_empty() {
+        let raw = tr
+            .get(&management_domain_key(), false)
+            .await?
+            .ok_or(CatalogError::Invalid("缺少共享 I/E 管理域"))?;
+        let domain = uuid_from(&raw)?;
+        if domain.is_nil() {
+            return Err(CatalogError::Corrupt("共享 I/E 管理域 UUID 无效"));
+        }
+        Some(domain)
+    } else {
+        None
+    };
     let mut queue = Vec::new();
-    for (key, raw) in read_page(tr, &physical_key(serial, 0x04, &[]), None, 256, false)
-        .await?
-        .items
-    {
-        queue.push(indexed_wait(tr, ns, serial, &key, &raw).await?);
+    let candidates = futures_util::future::join_all(
+        rows.iter()
+            .map(|(key, raw)| indexed_wait(tr, ns, serial, key, raw)),
+    )
+    .await;
+    for candidate in candidates {
+        match candidate {
+            Ok(wait) if domain.is_some_and(|id| id != wait.domain) => {
+                log::warn!("带库 {serial} 保留管理域不符的入库等待项");
+            }
+            Ok(wait) => queue.push(wait),
+            Err(error)
+                if scheduling
+                    && matches!(
+                        error.domain(),
+                        CatalogError::Corrupt(_) | CatalogError::Incomplete
+                    ) =>
+            {
+                log::warn!("带库 {serial} 保留异常入库等待项：{error}");
+            }
+            Err(error) => return Err(error),
+        }
     }
     queue.sort_by_key(|wait| wait.order);
     Ok(queue)
@@ -404,7 +457,7 @@ impl ManagedCatalog {
                         {
                             return Ok(None);
                         }
-                        let queue = ordered(&tr, ns, serial).await?;
+                        let queue = schedulable(&tr, ns, serial).await?;
                         if queue.is_empty() {
                             return Ok(None);
                         }
@@ -413,7 +466,6 @@ impl ManagedCatalog {
                         for mut wait in queue {
                             let id = wait.request.request_id;
                             let k = index(serial, wait.source);
-                            require_management_domain(&tr, wait.domain).await?;
                             if chrono::Utc::now().timestamp() >= wait.deadline {
                                 finish(&tr, &mut wait, ClaimPhase::Expired).await?;
                                 continue;
@@ -770,4 +822,198 @@ async fn intake_expiry_pages_wrap_at_full_capacity() {
     for id in ids {
         assert!(current(&tr, ns, &serial, id).await.unwrap().unwrap().phase == ClaimPhase::Expired);
     }
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn ready_intake_survives_corrupt_and_foreign_waiting_indexes() {
+    use super::super::tests::new_physical_library;
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (serial, domain, ns, route, claim) = new_physical_library(&catalog).await;
+    let principal = Uuid::new_v4();
+    let barcode = "IE001L8";
+    let deposit = door::Deposit {
+        generation: Uuid::new_v4(),
+        layout: Uuid::new_v4(),
+        barcode: barcode.into(),
+        placement: [7; 24],
+        quarantined: false,
+        media_identity: Some(Uuid::new_v4()),
+    };
+    let map = ElementAddressMap {
+        transport_start: 0,
+        transport_count: 1,
+        storage_start: 1001,
+        storage_count: 4,
+        ie_start: 101,
+        ie_count: 1,
+        dt_start: 1,
+        dt_count: 1,
+    };
+    let tr = catalog.db.create_trx().unwrap();
+    write(&tr, &door::deposit_key(&serial, 101), &deposit).unwrap();
+    write(
+        &tr,
+        &physical_key(&serial, b'l', &[]),
+        &SharedIeLayout {
+            robot_only: false,
+            generation: deposit.layout,
+            slots: BTreeSet::from([101]),
+        },
+    )
+    .unwrap();
+    history::record(
+        &tr,
+        &serial,
+        &SharedExport {
+            namespace: ns,
+            operation: Uuid::new_v4(),
+            principal,
+            logical_library: None,
+            layout: deposit.layout,
+            plan: MovePlan {
+                version: 1,
+                barcode: barcode.into(),
+                captured_at: chrono::Utc::now().to_rfc3339(),
+                map: map.clone(),
+                source: MoveLocation {
+                    address: 1001,
+                    kind: MoveLocationKind::Storage,
+                    drive_serial: None,
+                },
+                destination: MoveLocation {
+                    address: 101,
+                    kind: MoveLocationKind::ImportExport,
+                    drive_serial: None,
+                },
+                home_address: Some(1001),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    tr.commit().await.unwrap();
+    let mut inventory = json!({
+        "library_serial":serial,"owner":claim.node,"round":claim.round,
+        "observed_at":chrono::Utc::now().to_rfc3339(),
+        "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
+        "num_of_slots":map.storage_count,"num_of_ieslots":map.ie_count,
+        "slot_layout":{"storage_start":map.storage_start,"ie_start":map.ie_start},"move_map":map,
+        "unavailable_storage":[1001,1002,1003,1004],
+        "volumes":[{"barcode":barcode,"address":101,"element_type":3,"medium_type":1,
+            "source_address":null,"home_slot":null,"media_identity":deposit.media_identity}],
+        "drives":[{"serial":format!("DRV-{serial}"),"address":1,"barcode":null}]
+    });
+    let placements = BTreeMap::from([(101, deposit.placement)]);
+    catalog
+        .record_changer_inventory_sample(&serial, route, claim, &inventory, Some(&placements))
+        .await
+        .unwrap();
+    let input = PrepareIntake {
+        management_domain: domain,
+        request_id: Uuid::new_v4(),
+        library: serial.clone(),
+        barcode: barcode.into(),
+    };
+    let routes = BTreeMap::from([(serial.clone(), route)]);
+    let scope = catalog.intake_scope(&routes, &input).await.unwrap();
+    let proof = catalog
+        .prepare_intake(&routes, principal, &input, &scope)
+        .await
+        .unwrap();
+    let request = IntakeRequest {
+        version: Some(2),
+        management_domain: Some(domain),
+        source_proofs: Some(serde_json::from_value(proof["source_proofs"].clone()).unwrap()),
+        request_id: input.request_id,
+        logical_library: None,
+        physical_library: Some(serial.clone()),
+        handoff_generation: None,
+        deposit_generation: Some(deposit.generation),
+    };
+    let admission = catalog
+        .ie_intake_preview(&serial, route, domain, principal, barcode, &request)
+        .await
+        .unwrap();
+    assert!(matches!(admission, Admission::Claim(_)));
+    let receipt = catalog.request_ie_intake(route, &admission).await.unwrap();
+    assert_eq!(receipt["execution"]["phase"], "waiting_resource");
+    let tr = catalog.db.create_trx().unwrap();
+    let saved = current(&tr, ns, &serial, request.request_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut foreign = saved.clone();
+    foreign.request.request_id = Uuid::new_v4();
+    foreign.domain = Uuid::new_v4();
+    foreign.source = 102;
+    foreign.order = 2;
+    let bad = index(&serial, 100);
+    let foreign_key = index(&serial, 102);
+    tr.set(&bad, b"invalid");
+    write(&tr, &foreign_key, &foreign.request.request_id).unwrap();
+    write(&tr, &key(&serial, foreign.request.request_id), &foreign).unwrap();
+    tr.commit().await.unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(ordered(&tr, ns, &serial).await.is_err());
+    assert_eq!(schedulable(&tr, ns, &serial).await.unwrap().len(), 1);
+    assert!(require_free(&tr, &serial, 100).await.is_err());
+    drop(tr);
+    inventory["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+    inventory["unavailable_storage"] = json!([]);
+    catalog
+        .record_changer_inventory_sample(&serial, route, claim, &inventory, Some(&placements))
+        .await
+        .unwrap();
+    let task = catalog
+        .arm_claim(route, &serial, claim)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.request.request_id, request.request_id);
+    assert_eq!(task.plan.destination.address, 1001);
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(
+        current(&tr, ns, &serial, request.request_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        tr.get(&bad, false).await.unwrap().as_deref(),
+        Some(b"invalid".as_slice())
+    );
+    assert!(
+        current(&tr, ns, &serial, foreign.request.request_id)
+            .await
+            .unwrap()
+            .as_ref()
+            == Some(&foreign)
+    );
+    assert!(
+        tr.get(&native_device::library_gate(ns, &serial), false)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    drop(tr);
+    let tr = catalog.db.create_trx().unwrap();
+    // Oversized corrupted queues are suspended, without deleting any index.
+    for address in 1000..1511 {
+        tr.set(&index(&serial, address), b"invalid");
+    }
+    tr.commit().await.unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(schedulable(&tr, ns, &serial).await.unwrap().is_empty());
+    assert!(ordered(&tr, ns, &serial).await.is_err());
+    assert_eq!(
+        read_page(&tr, &physical_key(&serial, 0x04, &[]), None, 514, false)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        513
+    );
 }
