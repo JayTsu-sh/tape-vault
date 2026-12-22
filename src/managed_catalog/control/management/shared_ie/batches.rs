@@ -2047,44 +2047,51 @@ async fn reconcile_waiter(
 }
 
 impl ManagedCatalog {
-    // No admission or gate transfer here. A stuck device command must not
-    // extend a waiting claim or cause a queued return to start.
+    // No admission or gate transfer here. Each index has an independent
+    // cursor so live earlier claims cannot starve expired later claims.
     pub(crate) async fn expire_ie_waiters(
         &self,
         route: ActiveLibraryRoute,
         serial: &str,
         claim: DeviceClaim,
-    ) -> Result<()> {
+        after: &[Option<Vec<u8>>; 2],
+    ) -> Result<[Option<Vec<u8>>; 2]> {
+        const LIMIT: usize = 16;
         let now = chrono::Utc::now().timestamp();
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
                         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
-                        let prefix = physical_key(serial, b'q', &[]);
-                        let mut waiting = intake::waiting::ordered(&tr, ns, serial).await?;
-                        let page = read_page(&tr, &prefix, None, MAX_WAITING_ITEMS, false).await?;
-                        if waiting.is_empty() && page.items.is_empty() {
-                            return Ok(());
+                        let page = read_page(
+                            &tr,
+                            &physical_key(serial, b'q', &[]),
+                            after[0].as_deref(),
+                            LIMIT,
+                            false,
+                        )
+                        .await?;
+                        let claims = read_page(
+                            &tr,
+                            &physical_key(serial, 0x04, &[]),
+                            after[1].as_deref(),
+                            LIMIT,
+                            false,
+                        )
+                        .await?;
+                        if claims.items.is_empty() && page.items.is_empty() {
+                            return Ok(Default::default());
                         }
                         if let Err(error) = handoff::drive::require_admitting(&tr, ns, serial).await
                         {
                             return if matches!(error.domain(), CatalogError::OwnerFenced) {
-                                Ok(())
+                                Ok(Default::default())
                             } else {
                                 Err(error)
                             };
                         }
                         rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
-                        for wait in waiting.iter_mut().filter(|w| now >= w.deadline) {
-                            require_management_domain(&tr, wait.domain).await?;
-                            intake::waiting::finish(
-                                &tr,
-                                wait,
-                                intake::waiting::ClaimPhase::Expired,
-                            )
-                            .await?;
-                        }
+                        intake::waiting::expire_rows(&tr, ns, serial, now, claims.items).await?;
                         for (queue, raw) in page.items {
                             let idx: QueuedItem = serde_json::from_slice(&raw)
                                 .map_err(|_| CatalogError::Corrupt("归槽队列索引无效"))?;
@@ -2099,7 +2106,7 @@ impl ManagedCatalog {
                             )
                             .await?;
                         }
-                        Ok(())
+                        Ok([page.next, claims.next])
                     }
                     .await
                     .map_err(notifications::atomic_error),
@@ -2796,4 +2803,197 @@ async fn unknown_inventory_is_authorized_before_reporting_rejection() {
     assert_eq!(prepared["items"][0]["reason"], "source_unverified");
     assert_eq!(prepared["items"][0]["state"], "rejected");
     assert!(prepared["items"][0].get("scope").is_none());
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn expiry_pages_advance_past_live_waits_while_mechanical_gate_is_busy() {
+    use super::tests::new_physical_library;
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (serial, domain, ns, route, claim) = new_physical_library(&catalog).await;
+    let principal = Uuid::new_v4();
+    let map = ElementAddressMap {
+        transport_start: 0,
+        transport_count: 1,
+        storage_start: 1001,
+        storage_count: 100,
+        ie_start: 101,
+        ie_count: 1,
+        dt_start: 1,
+        dt_count: 1,
+    };
+    let layout = SharedIeLayout {
+        robot_only: false,
+        generation: Uuid::new_v4(),
+        slots: BTreeSet::from([101]),
+    };
+    let tr = catalog.db.create_trx().unwrap();
+    write(&tr, &physical_key(&serial, b'l', &[]), &layout).unwrap();
+    tr.commit().await.unwrap();
+    let volumes: Vec<_> = (0..100)
+        .map(|i| {
+            json!({
+                "barcode":format!("T{i:03}L8"),"address":1001+i,"element_type":2,"medium_type":1,
+                "source_address":null,"home_slot":i+1,"media_identity":Uuid::new_v4()
+            })
+        })
+        .collect();
+    let inventory = json!({
+        "library_serial":serial,"owner":claim.node,"round":claim.round,
+        "observed_at":chrono::Utc::now().to_rfc3339(),
+        "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
+        "num_of_slots":100,"num_of_ieslots":1,"slot_layout":{"storage_start":1001,"ie_start":101},
+        "move_map":map,"volumes":volumes,"drives":[{"serial":format!("DRV-{serial}"),"address":1,"barcode":null}]
+    });
+    catalog
+        .record_changer_inventory_sample(
+            &serial,
+            route,
+            claim,
+            &inventory,
+            Some(&(0..100).map(|i| (1001 + i, [i as u8 + 1; 24])).collect()),
+        )
+        .await
+        .unwrap();
+    let routes = BTreeMap::from([(serial.clone(), route)]);
+    let mut keys = Vec::new();
+    for start in (0..100).step_by(16) {
+        let request = PrepareMoveBatch {
+            management_domain: domain,
+            request_id: Uuid::new_v4(),
+            barcodes: (start..100.min(start + 16))
+                .map(|i| format!("T{i:03}L8"))
+                .collect(),
+            location: "ieslot".into(),
+            library: Some(serial.clone()),
+            pool: None,
+        };
+        let preview = catalog
+            .preview_move_batch(&routes, principal, &request)
+            .await
+            .unwrap();
+        let prepared = catalog
+            .prepare_move_batch(&routes, principal, &request, &preview, &BTreeSet::new())
+            .await
+            .unwrap();
+        let proofs = serde_json::from_value(prepared["source_proofs"].clone()).unwrap();
+        let preview = catalog
+            .preview_prepared_move_batch(principal, &request)
+            .await
+            .unwrap();
+        let (accepted, _) = catalog
+            .submit_move_batch(&routes, principal, &request, &preview, &proofs)
+            .await
+            .unwrap();
+        assert!(
+            accepted["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["state"] == "waiting_resource"),
+            "{accepted}"
+        );
+        let batch = Uuid::parse_str(
+            accepted["batch_id"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("batch-")
+                .unwrap(),
+        )
+        .unwrap();
+        keys.push(accepted_key(domain, principal, batch));
+    }
+    let gate = native_device::library_gate(ns, &serial);
+    let mechanical =
+        json!({"version":1,"epoch":1,"operation":Uuid::new_v4(),"fingerprint":"a".repeat(64)})
+            .to_string();
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(&gate, mechanical.as_bytes());
+    let mut expired: AcceptedBatch = read(&tr, keys.last().unwrap()).await.unwrap().unwrap();
+    expired.queue_deadline = chrono::Utc::now().timestamp() - 1;
+    write(&tr, keys.last().unwrap(), &expired).unwrap();
+    tr.commit().await.unwrap();
+
+    assert!(matches!(
+        catalog.shared_export_work(&serial, route, claim, domain).await.unwrap(),
+        dispatch::ExportWork::Waiting(jobs) if jobs.is_empty()
+    ));
+    let mut cursor = Default::default();
+    for _ in 0..6 {
+        cursor = catalog
+            .expire_ie_waiters(route, &serial, claim, &cursor)
+            .await
+            .unwrap();
+        assert!(cursor[0].is_some());
+        assert!(cursor[1].is_none());
+    }
+    let tr = catalog.db.create_trx().unwrap();
+    let page = read_page(&tr, &physical_key(&serial, b'q', &[]), None, 100, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.items.len(),
+        100,
+        "live earlier pages must retain all later waiting work until its own sweep"
+    );
+    assert_eq!(
+        tr.get(&gate, false).await.unwrap().as_deref(),
+        Some(mechanical.as_bytes())
+    );
+    drop(tr);
+    cursor = catalog
+        .expire_ie_waiters(route, &serial, claim, &cursor)
+        .await
+        .unwrap();
+    assert_eq!(cursor, [None, None]);
+    let tr = catalog.db.create_trx().unwrap();
+    let page = read_page(&tr, &physical_key(&serial, b'q', &[]), None, 100, false)
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 96);
+    let saved: AcceptedBatch = read(&tr, keys.last().unwrap()).await.unwrap().unwrap();
+    assert!(
+        saved
+            .items
+            .iter()
+            .all(|item| item.state == BatchItemState::Rejected
+                && item.reason.as_deref() == Some("queue_deadline_exceeded"))
+    );
+    for key in &keys[..6] {
+        let mut live: AcceptedBatch = read(&tr, key).await.unwrap().unwrap();
+        live.queue_deadline = chrono::Utc::now().timestamp() - 1;
+        write(&tr, key, &live).unwrap();
+    }
+    tr.commit().await.unwrap();
+    for _ in 0..6 {
+        cursor = catalog
+            .expire_ie_waiters(route, &serial, claim, &cursor)
+            .await
+            .unwrap();
+    }
+    assert_eq!(cursor, [None, None]);
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(
+        read_page(&tr, &physical_key(&serial, b'q', &[]), None, 1, false)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    assert_eq!(
+        tr.get(&gate, false).await.unwrap().as_deref(),
+        Some(mechanical.as_bytes())
+    );
+    for key in keys {
+        let saved: AcceptedBatch = read(&tr, &key).await.unwrap().unwrap();
+        assert!(
+            saved
+                .items
+                .iter()
+                .all(|item| item.state == BatchItemState::Rejected
+                    && item.reason.as_deref() == Some("queue_deadline_exceeded"))
+        );
+    }
 }

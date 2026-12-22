@@ -183,6 +183,7 @@ struct Active {
     stopped_intake_move: Option<shared_ie::StoppedMove<crate::managed_catalog::IntakePhase>>,
     shared_export_due: Instant,
     expiry_due: Instant,
+    expiry_after: [Option<Vec<u8>>; 2],
     deferred_exports: std::collections::BTreeSet<uuid::Uuid>,
     // A cancelled or failed FDB write cannot make this round retry a
     // rejected authorization. Only the catalog may complete cleanup.
@@ -229,6 +230,7 @@ impl Active {
             stopped_intake_move: None,
             shared_export_due: Instant::now(),
             expiry_due: Instant::now(),
+            expiry_after: Default::default(),
             deferred_exports: Default::default(),
             stopped_door: None,
             stopped_export: None,
@@ -861,17 +863,21 @@ impl Worker {
         if self.shared_ie.is_some() && Instant::now() >= active.expiry_due {
             active.expiry_due = Instant::now() + Duration::from_secs(1);
             let control = &self.control;
-            if let Err(error) = tokio::time::timeout(
+            match tokio::time::timeout(
                 INVENTORY_RPC_BUDGET,
-                control
-                    .catalog
-                    .expire_ie_waiters(control.route, &control.serial, active.claim),
+                control.catalog.expire_ie_waiters(
+                    control.route,
+                    &control.serial,
+                    active.claim,
+                    &active.expiry_after,
+                ),
             )
             .await
             .map_err(|_| unavailable("共享 I/E 等待期限检查超时"))
             .and_then(|r| r.map_err(catalog))
             {
-                log::warn!("共享 I/E 等待期限检查失败，保留在途任务：{error}");
+                Ok(next) => active.expiry_after = next,
+                Err(error) => log::warn!("共享 I/E 等待期限检查失败，保留在途任务：{error}"),
             }
         }
         if active.pending_rescan.is_some() {

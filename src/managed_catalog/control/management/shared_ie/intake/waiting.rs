@@ -162,28 +162,55 @@ pub(in super::super) async fn finish(
     write(tr, &key(&serial, wait.request.request_id), wait)
 }
 
+async fn indexed_wait(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    key: &[u8],
+    raw: &[u8],
+) -> Result<Waiting> {
+    let id =
+        serde_json::from_slice::<Uuid>(raw).map_err(|_| CatalogError::Corrupt("等槽索引无效"))?;
+    let wait = current(tr, ns, serial, id)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    if wait.order == 0
+        || wait.phase != ClaimPhase::WaitingResource
+        || index(serial, wait.source) != key
+    {
+        return Err(CatalogError::Incomplete);
+    }
+    Ok(wait)
+}
+
+pub(in super::super) async fn expire_rows(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    now: i64,
+    rows: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<()> {
+    for (key, raw) in rows {
+        let mut wait = indexed_wait(tr, ns, serial, &key, &raw).await?;
+        if now >= wait.deadline {
+            require_management_domain(tr, wait.domain).await?;
+            finish(tr, &mut wait, ClaimPhase::Expired).await?;
+        }
+    }
+    Ok(())
+}
+
 pub(in super::super) async fn ordered(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
 ) -> Result<Vec<Waiting>> {
     let mut queue = Vec::new();
-    for (k, raw) in read_page(tr, &physical_key(serial, 0x04, &[]), None, 256, false)
+    for (key, raw) in read_page(tr, &physical_key(serial, 0x04, &[]), None, 256, false)
         .await?
         .items
     {
-        let id = serde_json::from_slice::<Uuid>(&raw)
-            .map_err(|_| CatalogError::Corrupt("等槽索引无效"))?;
-        let wait = current(tr, ns, serial, id)
-            .await?
-            .ok_or(CatalogError::Incomplete)?;
-        if wait.order == 0
-            || wait.phase != ClaimPhase::WaitingResource
-            || index(serial, wait.source) != k
-        {
-            return Err(CatalogError::Incomplete);
-        }
-        queue.push(wait);
+        queue.push(indexed_wait(tr, ns, serial, &key, &raw).await?);
     }
     queue.sort_by_key(|wait| wait.order);
     Ok(queue)
@@ -588,4 +615,117 @@ async fn fifo_uses_durable_order_and_ends_only_the_frozen_deposit() {
     require_free(&tr, serial, 102).await.unwrap();
     assert!(current(&tr, ns, serial, id).await.unwrap().unwrap().phase == ClaimPhase::ClaimEnded);
     assert_eq!(ordered(&tr, ns, serial).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn intake_expiry_pages_wrap_at_full_capacity() {
+    use super::super::tests::new_physical_library;
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (serial, domain, ns, route, claim) = new_physical_library(&catalog).await;
+    let tr = catalog.db.create_trx().unwrap();
+    let mut ids = Vec::new();
+    let now = chrono::Utc::now().timestamp();
+    for source in 101..357 {
+        let id = Uuid::new_v4();
+        let generation = Uuid::new_v4();
+        let wait = Waiting {
+            known: false,
+            request: IntakeRequest {
+                version: None,
+                management_domain: None,
+                source_proofs: None,
+                request_id: id,
+                logical_library: None,
+                physical_library: Some(serial.clone()),
+                deposit_generation: Some(generation),
+                handoff_generation: None,
+            },
+            scope: MoveBatchScope {
+                library_serial: serial.clone(),
+                logical_library: None,
+            },
+            namespace: ns,
+            source,
+            order: u64::from(source - 100),
+            generation,
+            principal: Uuid::new_v4(),
+            domain,
+            layout: Uuid::new_v4(),
+            placement: [1; 24],
+            identity: Uuid::new_v4(),
+            barcode: format!("T{source}L8"),
+            history_revision: None,
+            deadline: if source >= 341 { now - 1 } else { now + 900 },
+            phase: ClaimPhase::WaitingResource,
+        };
+        write(&tr, &key(&serial, id), &wait).unwrap();
+        write(&tr, &index(&serial, source), &id).unwrap();
+        ids.push(id);
+    }
+    tr.commit().await.unwrap();
+    let mut cursor = Default::default();
+    for _ in 0..15 {
+        cursor = catalog
+            .expire_ie_waiters(route, &serial, claim, &cursor)
+            .await
+            .unwrap();
+        assert!(cursor[0].is_none());
+        assert!(cursor[1].is_some());
+    }
+    let tr = catalog.db.create_trx().unwrap();
+    assert_eq!(
+        read_page(&tr, &physical_key(&serial, 0x04, &[]), None, 256, false)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        256
+    );
+    drop(tr);
+    cursor = catalog
+        .expire_ie_waiters(route, &serial, claim, &cursor)
+        .await
+        .unwrap();
+    assert_eq!(cursor, [None, None]);
+    let tr = catalog.db.create_trx().unwrap();
+    assert_eq!(
+        read_page(&tr, &physical_key(&serial, 0x04, &[]), None, 256, false)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        240
+    );
+    for (i, id) in ids.iter().enumerate() {
+        let mut wait = current(&tr, ns, &serial, *id).await.unwrap().unwrap();
+        if i < 240 {
+            assert!(wait.phase == ClaimPhase::WaitingResource);
+            wait.deadline = now - 1;
+            write(&tr, &key(&serial, *id), &wait).unwrap();
+        } else {
+            assert!(wait.phase == ClaimPhase::Expired);
+        }
+    }
+    tr.commit().await.unwrap();
+    for _ in 0..15 {
+        cursor = catalog
+            .expire_ie_waiters(route, &serial, claim, &cursor)
+            .await
+            .unwrap();
+    }
+    assert_eq!(cursor, [None, None]);
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(
+        read_page(&tr, &physical_key(&serial, 0x04, &[]), None, 1, false)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    for id in ids {
+        assert!(current(&tr, ns, &serial, id).await.unwrap().unwrap().phase == ClaimPhase::Expired);
+    }
 }
