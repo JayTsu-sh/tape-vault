@@ -13,7 +13,7 @@
 //! - `TAPE_RS_LAB_ONBOARD_ACCEPTANCE=1`
 //! - `TAPE_RS_LAB_KIND=physical|holo`
 //! - `TAPE_RS_LAB_CHANGER_SERIAL=<机械手 VPD 0x80 序列号>`
-//! - `TAPE_RS_LAB_DRIVE_SERIALS=<可选，逗号分隔的预期驱动器序列号>`
+//! - `TAPE_RS_LAB_DRIVE_SERIALS=<可选，额外核对的预期序列号，始终要求全部 DVCID 驱动器本机 PR 读回>`
 //! - `TAPE_RS_LAB_EXPECT_PR_CLEAR=<可选，1 表示断言所有目标设备 PR 为空>`
 //!
 //! 运行示例：
@@ -183,24 +183,35 @@ fn validate_drive_pr(
             return Err(format!("预期驱动器 {drive} 未出现在机械手的 DVCID 列表中"));
         }
     }
-    for drive in dvcid
-        .iter()
-        .copied()
-        .filter(|drive| require_clear || expected.contains(*drive))
-    {
-        let observed = observations
-            .iter()
-            .find(|entry| entry.serial == drive)
-            .ok_or_else(|| format!("驱动器 {drive} 未在本机可见"))?;
-        if let Some(error) = &observed.pr.error {
-            return Err(format!("驱动器 {drive} PR IN 检测失败：{error}"));
+    let mut failures = Vec::new();
+    for &drive in dvcid {
+        match observations.iter().find(|entry| entry.serial == drive) {
+            None => failures.push(format!("驱动器 {drive} 未在本机可见")),
+            Some(entry) => {
+                if let Err(error) = validate_pr(&entry.pr, require_clear) {
+                    failures.push(format!("驱动器 {drive} {error}"));
+                }
+            }
         }
-        if require_clear && !observed.pr.is_clear() {
-            return Err(format!(
-                "驱动器 {drive} 的 PR 未确认清空：{:?}",
-                observed.pr
-            ));
-        }
+    }
+    if !failures.is_empty() {
+        return Err(failures.join("；"));
+    }
+    Ok(())
+}
+
+fn validate_pr(
+    pr: &tape_rs::daemon::discovery::PrObservation,
+    require_clear: bool,
+) -> Result<(), String> {
+    if let Some(error) = &pr.error {
+        return Err(format!("PR IN 检测失败：{error}"));
+    }
+    if pr.probe_skipped || pr.pr_unsupported || pr.generation.is_none() {
+        return Err("缺少有效 PR IN 读回证据".into());
+    }
+    if require_clear && !pr.is_clear() {
+        return Err("PR 未确认清空".into());
     }
     Ok(())
 }
@@ -267,18 +278,8 @@ fn hardware_readonly_sg_dvcid_and_pr_discovery() {
         !changer.dvcid_drive_serials.is_empty(),
         "机械手 {expected_changer} DVCID 关联驱动器列表为空"
     );
-    assert!(
-        changer.pr.error.is_none(),
-        "机械手 {expected_changer} PR IN 只读检测失败：{:?}",
-        changer.pr.error
-    );
-    if expect_pr_clear {
-        assert!(
-            changer.pr.is_clear(),
-            "机械手 {expected_changer} 存在外部 PR 占用：{:?}",
-            changer.pr
-        );
-    }
+    validate_pr(&changer.pr, expect_pr_clear)
+        .unwrap_or_else(|error| panic!("机械手 {expected_changer} {error}"));
 
     let dvcid_set: BTreeSet<&str> = changer
         .dvcid_drive_serials
@@ -303,6 +304,8 @@ fn hardware_readonly_sg_dvcid_and_pr_discovery() {
             "multipath_ambiguous": changer.multipath_ambiguous,
             "dvcid_drive_serials": changer.dvcid_drive_serials,
             "changer_pr": changer.pr,
+            "drive_pr": report.drives.iter().filter(|drive| dvcid_set.contains(drive.serial.as_str()))
+                .map(|drive| (&drive.serial, &drive.pr)).collect::<BTreeMap<_,_>>(),
             "visible_drives": report.drives.len(),
             "warnings": report.warnings,
         }))
@@ -705,6 +708,12 @@ fn clear_pr_requires_every_dvcid_drive_without_an_explicit_inventory() {
         .iter()
         .map(String::as_str)
         .collect();
+    validate_drive_pr(&report.drives, &dvcid, &BTreeSet::new(), false).unwrap();
+    let mut incomplete = report.drives.clone();
+    incomplete[0].pr = tape_rs::daemon::discovery::PrObservation::unsupported();
+    assert!(validate_drive_pr(&incomplete, &dvcid, &BTreeSet::new(), false).is_err());
+    incomplete[0].pr = tape_rs::daemon::discovery::PrObservation::probe_error("故障注入");
+    assert!(validate_drive_pr(&incomplete, &dvcid, &BTreeSet::new(), false).is_err());
     let result = validate_drive_pr(&report.drives, &dvcid, &BTreeSet::new(), true);
     assert!(result.unwrap_err().contains("SIMDRV0001"));
     reservation::release_and_unregister(&occupied, key).unwrap();
@@ -713,4 +722,11 @@ fn clear_pr_requires_every_dvcid_drive_without_an_explicit_inventory() {
         .discover(&DiscoveryFilter::default())
         .unwrap();
     assert!(validate_drive_pr(&report.drives, &dvcid, &BTreeSet::new(), true).is_ok());
+}
+
+#[test]
+fn default_pr_checks_need_drive_evidence() {
+    let error =
+        validate_drive_pr(&[], &BTreeSet::from(["D1"]), &BTreeSet::new(), false).unwrap_err();
+    assert!(error.contains("D1"));
 }
