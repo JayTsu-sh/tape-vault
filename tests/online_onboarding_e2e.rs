@@ -36,6 +36,9 @@ use tape_rs::managed_catalog::{LibraryOnboardInput, ManagedCatalog};
 use tape_rs::scsi::onboarding_test_fixture::SimLibrary;
 use tape_rs::scsi::reservation;
 
+#[path = "online_onboarding_e2e/sas_restart.rs"]
+mod sas_restart;
+
 struct MemNet {
     peers: HashMap<u64, mpsc::Sender<NodeInput>>,
     offline: Arc<AtomicU64>,
