@@ -472,7 +472,12 @@ impl ManagedCatalog {
         let tr = self.db.create_trx()?;
         require_management_domain(&tr, domain).await?;
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
-        if let Some(gate) = dispatch_at(&tr, ns, serial).await? {
+        if let Some(gate) = mechanical_gate_at(&tr, ns, serial).await? {
+            // The expiry sweep is independent of the current mechanical operation.
+            if gate.version != 2 {
+                return Ok(ExportWork::Waiting(Vec::new()));
+            }
+            let gate = dispatch_from(ns, serial, &gate.raw)?;
             rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
             if gate.domain() != domain {
                 return Err(CatalogError::OwnerFenced);

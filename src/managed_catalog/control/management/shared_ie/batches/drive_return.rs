@@ -1241,6 +1241,7 @@ async fn expired_queued_drive_returns_keep_the_same_terminal_reason() {
             write(&tr, &binding_key, &binding).unwrap();
         }
         tr.commit().await.unwrap();
+        let cursor = Default::default();
         match action {
             "cancel" | "cancel-before-deadline" => {
                 catalog
@@ -1256,14 +1257,14 @@ async fn expired_queued_drive_returns_keep_the_same_terminal_reason() {
             }
             "sweep" => {
                 catalog
-                    .expire_ie_waiters(route, &serial, claim)
+                    .expire_ie_waiters(route, &serial, claim, &cursor)
                     .await
                     .unwrap();
             }
             "cancel-vs-sweep" => {
                 let (cancel, sweep) = tokio::join!(
                     catalog.cancel_move_batch(domain, principal, batch, Some(operation)),
-                    catalog.expire_ie_waiters(route, &serial, claim),
+                    catalog.expire_ie_waiters(route, &serial, claim, &cursor),
                 );
                 cancel.unwrap();
                 sweep.unwrap();
@@ -1278,7 +1279,7 @@ async fn expired_queued_drive_returns_keep_the_same_terminal_reason() {
                         false,
                         "准备失败"
                     ),
-                    catalog.expire_ie_waiters(route, &serial, claim),
+                    catalog.expire_ie_waiters(route, &serial, claim, &cursor),
                 );
                 failure.unwrap();
                 sweep.unwrap();
