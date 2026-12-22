@@ -855,6 +855,9 @@ impl SgPathIdentity {
     fn open_verified(&self, path: &Path, display: &str) -> Result<ScsiDevice> {
         let mut dev = ScsiDevice::open(display)?;
         self.verify(&Self::capture(path)?, &dev.scsi_address()?)?;
+        // A failed WWPN lookup is not evidence of a non-FC transport. The
+        // canonical sysfs path, inode and open fd's SCSI address matched above.
+        dev.opened_non_fc = matches!(self.wwpn, Ok(None));
         if let Ok(Some(port)) = &self.wwpn {
             dev.opened_fc_target = Some(
                 u64::from_str_radix(port.trim_start_matches("0x"), 16)
@@ -1622,6 +1625,9 @@ struct ScopedSgTransport {
 }
 
 impl ScsiTransport for ScopedSgTransport {
+    fn verified_non_fc(&self) -> bool {
+        self.inner.verified_non_fc()
+    }
     fn opened_fc_target(&self) -> Option<u64> {
         self.inner.opened_fc_target()
     }
@@ -2128,6 +2134,9 @@ struct RecordingTransport {
 
 #[cfg(any(test, feature = "onboarding-test-fixtures"))]
 impl ScsiTransport for RecordingTransport {
+    fn verified_non_fc(&self) -> bool {
+        self.inner.verified_non_fc()
+    }
     fn opened_fc_target(&self) -> Option<u64> {
         self.inner.opened_fc_target()
     }
@@ -2596,6 +2605,9 @@ struct DiscoveryTransport {
 }
 
 impl ScsiTransport for DiscoveryTransport {
+    fn verified_non_fc(&self) -> bool {
+        self.inner.verified_non_fc()
+    }
     fn opened_fc_target(&self) -> Option<u64> {
         self.inner.opened_fc_target()
     }

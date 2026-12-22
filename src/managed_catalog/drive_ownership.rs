@@ -276,6 +276,9 @@ struct InitialFenceAttempt {
     nexus: Option<FcPrNexus>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     previous_target: bool,
+    // Missing FC metadata alone never authorizes key-only recovery.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    non_fc: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     retired: bool,
 }
@@ -290,8 +293,19 @@ impl InitialFenceAttempt {
             mutation: None,
             nexus: None,
             previous_target: false,
+            non_fc: false,
             retired: false,
         }
+    }
+
+    fn confirmed_non_fc(&self) -> bool {
+        self.non_fc
+            && self.nexus.is_none()
+            && !self.previous_target
+            && !self.retired
+            && self.registered
+            && !self.not_issued
+            && self.issue.is_some()
     }
 
     fn unresolved(&self) -> bool {
@@ -316,7 +330,7 @@ fn retire_preempted_registration(
 pub(crate) enum DeviceFencePlan {
     Initial {
         registrations: Vec<(u64, Option<FcPrNexus>, bool)>,
-        local: Option<(ReservationKey, FcPrNexus)>,
+        local: Option<(ReservationKey, Option<FcPrNexus>)>,
         prior: Option<DeviceClaim>,
         required_scope: Option<FcPrNexus>,
     },
@@ -484,9 +498,11 @@ fn decode_initial_attempts(raw: &[u8]) -> Result<Vec<InitialFenceAttempt>> {
     if !matches!(journal.version, 2 | 3)
         || journal.attempts.is_empty()
         || journal.attempts.iter().any(|attempt| {
-            attempt
-                .nexus
-                .is_some_and(|nexus| journal.version != 3 || !nexus.valid())
+            attempt.non_fc
+                && (journal.version != 3 || attempt.nexus.is_some() || attempt.previous_target)
+                || attempt
+                    .nexus
+                    .is_some_and(|nexus| journal.version != 3 || !nexus.valid())
         })
     {
         return Err(CatalogError::Corrupt("首次设备隔离意图版本或范围无效"));
@@ -915,7 +931,9 @@ fn require_initial_target_scope(
 ) -> Result<()> {
     if attempts.iter().any(|attempt| {
         attempt.registered
-            && if attempt.previous_target {
+            && if attempt.confirmed_non_fc() {
+                scope.is_some() || !observed.keys.contains(&attempt.claim.reservation().0)
+            } else if attempt.previous_target {
                 scope.is_none() || !observed.keys.contains(&attempt.claim.reservation().0)
             } else {
                 !attempt
@@ -942,15 +960,7 @@ fn initial_fence_plan(
             && attempt.claim.node == claim.node
             && observed.keys.contains(&attempt.claim.reservation().0)
     });
-    let local_key = local
-        .next()
-        .map(|attempt| {
-            attempt
-                .nexus
-                .map(|nexus| (attempt.claim.reservation(), nexus))
-                .ok_or(CatalogError::OnboardFenceUnconfirmed)
-        })
-        .transpose()?;
+    let local_key = local.next().map(|a| (a.claim.reservation(), a.nexus));
     if local.next().is_some() {
         return Err(CatalogError::OwnerFenced);
     }
@@ -1983,6 +1993,7 @@ impl ManagedCatalog {
                             {
                                 attempt.not_issued = false;
                                 attempt.issue = Some(issue);
+                                attempt.non_fc = matches!(update, InitialRegistrationUpdate::Issue);
                                 attempt.nexus = match update {
                                     InitialRegistrationUpdate::IssueFrom(nexus) => Some(nexus),
                                     _ => None,
@@ -1999,6 +2010,15 @@ impl ManagedCatalog {
                                 if attempt.issue == Some(issue) && !attempt.not_issued =>
                             {
                                 attempt.registered = true;
+                                if attempt.confirmed_non_fc() {
+                                    // A successful conditional REGISTER replaced this node's old key.
+                                    for old in attempts.iter_mut().rev().skip(1) {
+                                        if old.claim.node == claim.node && old.confirmed_non_fc() {
+                                            old.registered = false;
+                                            old.retired = true;
+                                        }
+                                    }
+                                }
                             }
                             InitialRegistrationUpdate::Reject
                                 if attempt.issue == Some(issue) && !attempt.registered =>
@@ -2127,8 +2147,14 @@ impl ManagedCatalog {
                             let observed = observed.ok_or(CatalogError::Incomplete)?;
                             initial_fence_predecessor(&attempts, observed)?;
                             if matches!(step, InitialPrMutation::Preempt { .. }) {
+                                if evidence.is_none() {
+                                    require_initial_target_scope(&attempts, None, observed)?;
+                                }
                                 for old in &attempts {
                                     let key = old.claim.reservation().0;
+                                    if evidence.is_none() && old.confirmed_non_fc() {
+                                        continue;
+                                    }
                                     if observed.keys.contains(&key)
                                         && !evidence.is_some_and(|proof| {
                                             if old.previous_target {
@@ -2683,4 +2709,103 @@ impl ManagedCatalog {
         let tr = self.db.create_trx()?;
         require_at(&tr, serial, route, owner).await.map(|_| ())
     }
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；不访问设备"]
+async fn sas_confirmed_registration_survives_restart() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let ns = Uuid::new_v4();
+    let serial = format!("SAS-{ns}");
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let route = catalog.onboard_test_library(&serial, ns).await.unwrap();
+    let first = DeviceClaim { node: 1, round: 10 };
+    let next = DeviceClaim { node: 2, round: 20 };
+    let mut observed = PrStatus {
+        generation: 0,
+        keys: vec![],
+        holder: None,
+    };
+    catalog
+        .begin_recall_changer(&serial, route, first, &observed)
+        .await
+        .unwrap();
+    let issue = Uuid::new_v4();
+    for update in [
+        InitialRegistrationUpdate::Issue,
+        InitialRegistrationUpdate::Confirm,
+    ] {
+        catalog
+            .update_initial_registration(&serial, route, &serial, first, issue, update)
+            .await
+            .unwrap();
+    }
+    drop(catalog);
+    observed.keys.push(first.reservation().0);
+    let reopened = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let plan = reopened
+        .begin_recall_changer(&serial, route, next, &observed)
+        .await
+        .unwrap();
+    assert!(matches!(plan, DeviceFencePlan::Initial { prior: Some(old), .. } if old == first));
+}
+
+#[test]
+fn sas_registration_requires_exact_typed_receipts() {
+    let old = DeviceClaim { node: 1, round: 10 };
+    let next = DeviceClaim { node: 2, round: 20 };
+    let key = old.reservation().0;
+    let mut saved = InitialFenceAttempt::new(old);
+    saved.registered = true;
+    saved.not_issued = false;
+    saved.issue = Some(Uuid::new_v4());
+    let status = PrStatus {
+        keys: vec![key],
+        generation: 1,
+        holder: None,
+    };
+    let plan = |a, observed: &PrStatus, scope| initial_fence_plan(&[a], next, observed, scope);
+    let fc = FcPrNexus {
+        initiator: 0x5000000000000001,
+        target: 0x500000000000005d,
+        relative_target: 1,
+    };
+    // An older receipt with no transport evidence must not imply SAS.
+    assert!(plan(saved, &status, None).is_err());
+    saved.non_fc = true;
+    assert!(plan(saved, &status, Some(fc)).is_err());
+    assert!(plan(saved, &status, None).is_ok());
+    for keys in [vec![], vec![key, key], vec![key, 42], vec![42]] {
+        assert!(
+            plan(
+                saved,
+                &PrStatus {
+                    generation: 1,
+                    keys,
+                    holder: None
+                },
+                None
+            )
+            .is_err()
+        );
+    }
+    for holder in [(key, 0), (42, PR_TYPE_EXCLUSIVE_ACCESS)] {
+        assert!(
+            plan(
+                saved,
+                &PrStatus {
+                    generation: 1,
+                    keys: vec![key],
+                    holder: Some(holder)
+                },
+                None
+            )
+            .is_err()
+        );
+    }
+    saved.non_fc = false;
+    saved.nexus = Some(fc);
+    assert!(plan(saved, &status, None).is_err());
+    assert!(plan(saved, &status, Some(fc)).is_ok());
 }

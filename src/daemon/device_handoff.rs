@@ -67,7 +67,15 @@ pub(super) async fn reconcile_onboarding_pr(
         .map_err(catalog)?
     {
         None => Ok(None),
-        Some(false) => FcPrNexus::try_read(device),
+        Some(false) => {
+            let path = FcPrNexus::try_read(device)?;
+            if path.is_none() && (device.has_fc_path() || !device.verified_non_fc()) {
+                return Err(TapeError::NotReady(
+                    "首次隔离恢复缺少已核验的设备路径".into(),
+                ));
+            }
+            Ok(path)
+        }
         Some(true) => {
             let observed = reservation::read_fc_registration_evidence(device)?;
             control
@@ -205,13 +213,32 @@ impl FenceTransport<'_> {
     fn require_dispatch_path(&self) -> Result<()> {
         match self.dispatch_nexus {
             Some(path) if path.is_bound_to(self.io)? => Ok(()),
-            None if !self.io.has_fc_path() => Ok(()),
+            None if !self.io.has_fc_path()
+                && (!matches!(self.mode, FenceMode::Initial) || self.io.verified_non_fc()) =>
+            {
+                Ok(())
+            }
             _ => Err(TapeError::NotReady("接管期间 FC 发令路径已变化".into())),
         }
     }
 
     fn verify_registration_paths(&self, registered: bool) -> Result<()> {
         if self.registrations.is_empty() && !registered && self.dispatch_nexus.is_none() {
+            return Ok(());
+        }
+        if matches!(self.mode, FenceMode::Initial) && self.dispatch_nexus.is_none() {
+            self.require_dispatch_path()?;
+            let before = reservation::read_handoff_status(self.io)?;
+            if before.keys.len() != self.registrations.len()
+                || !self.registrations.iter().all(|(key, path, previous)| {
+                    path.is_none() && !previous && before.keys.contains(key)
+                })
+                || before.holder.is_some_and(|(key, kind)| {
+                    kind != reservation::PR_TYPE_EXCLUSIVE_ACCESS || !before.keys.contains(&key)
+                })
+            {
+                return Err(TapeError::NotReady("首次非 FC 隔离的原注册已变化".into()));
+            }
             return Ok(());
         }
         let mut expected = self.registrations.clone();
@@ -282,7 +309,9 @@ impl FenceTransport<'_> {
                 ));
             }
         }
-        let evidence = if matches!(mutation, InitialPrMutation::Preempt { .. }) {
+        let evidence = if self.dispatch_nexus.is_some()
+            && matches!(mutation, InitialPrMutation::Preempt { .. })
+        {
             let proof = reservation::read_fc_registration_evidence(self.io)?;
             let mut compared = before.clone();
             compared.keys.sort_unstable();
@@ -618,7 +647,9 @@ pub(super) fn fence_with_dispatch_nexus(
         dispatch_nexus,
         registrations,
         local_registration: match &plan {
-            DeviceFencePlan::Initial { local, .. } => *local,
+            DeviceFencePlan::Initial { local, .. } => {
+                local.and_then(|(key, path)| path.map(|p| (key, p)))
+            }
             DeviceFencePlan::ResumeRegistration {
                 local,
                 path: Some(path),
@@ -3180,3 +3211,6 @@ async fn ordinary_fc_takeover_preserves_external_same_key() {
     assert_eq!(reservation::read_handoff_status(&next).unwrap(), observed);
     assert!(outcome.is_err());
 }
+
+#[cfg(test)]
+mod sas_tests;

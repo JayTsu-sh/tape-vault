@@ -253,6 +253,9 @@ impl ScsiTransport for GuardedTransport {
         self.fence_nexus
             .map(|n| (n.initiator, n.target, n.relative_target))
     }
+    fn verified_non_fc(&self) -> bool {
+        self.inner.verified_non_fc()
+    }
     fn opened_fc_target(&self) -> Option<u64> {
         self.inner.opened_fc_target()
     }

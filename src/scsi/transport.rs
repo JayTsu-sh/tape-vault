@@ -90,6 +90,7 @@ pub struct FcTargetPort {
 macro_rules! forward_fc_path {
     ($($field:tt)+) => {
         fn fenced_fc_path(&self)->Option<(u64,u64,u16)> {self.$($field)+.fenced_fc_path()}
+        fn verified_non_fc(&self)->bool {self.$($field)+.verified_non_fc()}
         fn opened_fc_target(&self)->Option<u64>{self.$($field)+.opened_fc_target()}
         fn pr_initiator_port(&self)->Option<u64>{self.$($field)+.pr_initiator_port()}
         fn pr_target_port(&self)->Option<$crate::scsi::transport::FcTargetPort>{self.$($field)+.pr_target_port()}
@@ -107,6 +108,11 @@ pub trait ScsiTransport {
     /// WWPN verified at open. A later sysfs failure cannot convert this path to non-FC.
     fn opened_fc_target(&self) -> Option<u64> {
         None
+    }
+
+    /// Positive evidence from the verified open. Unknown paths fail closed.
+    fn verified_non_fc(&self) -> bool {
+        false
     }
 
     fn has_fc_path(&self) -> bool {
@@ -293,6 +299,9 @@ pub(crate) fn changes_session(cdb: &[u8]) -> bool {
 }
 
 impl ScsiTransport for ScsiDevice {
+    fn verified_non_fc(&self) -> bool {
+        self.opened_non_fc
+    }
     fn opened_fc_target(&self) -> Option<u64> {
         self.opened_fc_target
     }
