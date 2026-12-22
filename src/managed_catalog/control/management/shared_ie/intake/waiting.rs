@@ -183,19 +183,27 @@ async fn indexed_wait(
     Ok(wait)
 }
 
-pub(in super::super) async fn expire_rows(
+pub(in super::super) async fn expire_row(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
+    domain: Uuid,
     now: i64,
-    rows: Vec<(Vec<u8>, Vec<u8>)>,
+    key: &[u8],
+    raw: &[u8],
 ) -> Result<()> {
-    for (key, raw) in rows {
-        let mut wait = indexed_wait(tr, ns, serial, &key, &raw).await?;
-        if now >= wait.deadline {
-            require_management_domain(tr, wait.domain).await?;
-            finish(tr, &mut wait, ClaimPhase::Expired).await?;
+    let mut wait = indexed_wait(tr, ns, serial, key, raw).await?;
+    if wait.domain != domain {
+        return Err(CatalogError::Corrupt("入库等待项的管理域不符"));
+    }
+    if now >= wait.deadline {
+        if task_at(tr, ns, serial, wait.request.request_id)
+            .await?
+            .is_some()
+        {
+            return Err(CatalogError::Corrupt("入库等待项已有原设备任务"));
         }
+        finish(tr, &mut wait, ClaimPhase::Expired).await?;
     }
     Ok(())
 }
@@ -665,39 +673,60 @@ async fn intake_expiry_pages_wrap_at_full_capacity() {
         write(&tr, &index(&serial, source), &id).unwrap();
         ids.push(id);
     }
+    let bad_claim = index(&serial, 357);
+    let bad_batch = physical_key(&serial, b'q', &1u64.to_be_bytes());
+    tr.set(&bad_claim, b"invalid claim index");
+    tr.set(&bad_batch, b"invalid batch index");
     tr.commit().await.unwrap();
-    let mut cursor = Default::default();
+    let mut cursor = None;
+    assert_eq!(
+        catalog
+            .expire_ie_waiters(route, &serial, claim, domain, false, None)
+            .await
+            .unwrap(),
+        (None, 1)
+    );
     for _ in 0..15 {
-        cursor = catalog
-            .expire_ie_waiters(route, &serial, claim, &cursor)
+        let (next, skipped) = catalog
+            .expire_ie_waiters(route, &serial, claim, domain, true, cursor.as_deref())
             .await
             .unwrap();
-        assert!(cursor[0].is_none());
-        assert!(cursor[1].is_some());
+        assert!(next.is_some());
+        assert_eq!(skipped, 0);
+        cursor = next;
     }
     let tr = catalog.db.create_trx().unwrap();
     assert_eq!(
-        read_page(&tr, &physical_key(&serial, 0x04, &[]), None, 256, false)
+        read_page(&tr, &physical_key(&serial, 0x04, &[]), None, 258, false)
             .await
             .unwrap()
             .items
             .len(),
-        256
+        257
     );
     drop(tr);
-    cursor = catalog
-        .expire_ie_waiters(route, &serial, claim, &cursor)
+    let (next, skipped) = catalog
+        .expire_ie_waiters(route, &serial, claim, domain, true, cursor.as_deref())
         .await
         .unwrap();
-    assert_eq!(cursor, [None, None]);
+    assert!(next.is_some());
+    assert_eq!(skipped, 0);
+    assert_eq!(
+        catalog
+            .expire_ie_waiters(route, &serial, claim, domain, true, next.as_deref())
+            .await
+            .unwrap(),
+        (None, 1)
+    );
+    cursor = None;
     let tr = catalog.db.create_trx().unwrap();
     assert_eq!(
-        read_page(&tr, &physical_key(&serial, 0x04, &[]), None, 256, false)
+        read_page(&tr, &physical_key(&serial, 0x04, &[]), None, 258, false)
             .await
             .unwrap()
             .items
             .len(),
-        240
+        241
     );
     for (i, id) in ids.iter().enumerate() {
         let mut wait = current(&tr, ns, &serial, *id).await.unwrap().unwrap();
@@ -711,19 +740,32 @@ async fn intake_expiry_pages_wrap_at_full_capacity() {
     }
     tr.commit().await.unwrap();
     for _ in 0..15 {
-        cursor = catalog
-            .expire_ie_waiters(route, &serial, claim, &cursor)
+        let (next, skipped) = catalog
+            .expire_ie_waiters(route, &serial, claim, domain, true, cursor.as_deref())
             .await
             .unwrap();
+        assert!(next.is_some());
+        assert_eq!(skipped, 0);
+        cursor = next;
     }
-    assert_eq!(cursor, [None, None]);
-    let tr = catalog.db.create_trx().unwrap();
-    assert!(
-        read_page(&tr, &physical_key(&serial, 0x04, &[]), None, 1, false)
+    assert_eq!(
+        catalog
+            .expire_ie_waiters(route, &serial, claim, domain, true, cursor.as_deref())
             .await
-            .unwrap()
-            .items
-            .is_empty()
+            .unwrap(),
+        (None, 1)
+    );
+    let tr = catalog.db.create_trx().unwrap();
+    let page = read_page(&tr, &physical_key(&serial, 0x04, &[]), None, 2, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.items,
+        vec![(bad_claim, b"invalid claim index".to_vec())]
+    );
+    assert_eq!(
+        tr.get(&bad_batch, false).await.unwrap().as_deref(),
+        Some(b"invalid batch index".as_slice())
     );
     for id in ids {
         assert!(current(&tr, ns, &serial, id).await.unwrap().unwrap().phase == ClaimPhase::Expired);

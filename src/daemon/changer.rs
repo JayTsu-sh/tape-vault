@@ -860,24 +860,37 @@ impl Worker {
                 round: active.claim.round,
             });
         }
-        if self.shared_ie.is_some() && Instant::now() >= active.expiry_due {
+        if let Some(config) = &self.shared_ie
+            && Instant::now() >= active.expiry_due
+        {
             active.expiry_due = Instant::now() + Duration::from_secs(1);
             let control = &self.control;
-            match tokio::time::timeout(
-                INVENTORY_RPC_BUDGET,
-                control.catalog.expire_ie_waiters(
-                    control.route,
-                    &control.serial,
-                    active.claim,
-                    &active.expiry_after,
-                ),
-            )
-            .await
-            .map_err(|_| unavailable("共享 I/E 等待期限检查超时"))
-            .and_then(|r| r.map_err(catalog))
-            {
-                Ok(next) => active.expiry_after = next,
-                Err(error) => log::warn!("共享 I/E 等待期限检查失败，保留在途任务：{error}"),
+            let sweep = |intake: bool| {
+                tokio::time::timeout(
+                    INVENTORY_RPC_BUDGET,
+                    control.catalog.expire_ie_waiters(
+                        control.route,
+                        &control.serial,
+                        active.claim,
+                        config.management_domain(),
+                        intake,
+                        active.expiry_after[usize::from(intake)].as_deref(),
+                    ),
+                )
+            };
+            let (batch, intake) = tokio::join!(sweep(false), sweep(true));
+            for (index, result) in [batch, intake].into_iter().enumerate() {
+                let name = ["批次", "入库"][index];
+                match result {
+                    Ok(Ok((next, skipped))) => {
+                        active.expiry_after[index] = next;
+                        if skipped > 0 {
+                            log::warn!("共享 I/E {name}等待队列保留了 {skipped} 条异常记录");
+                        }
+                    }
+                    Ok(Err(error)) => log::warn!("共享 I/E {name}等待期限检查失败：{error}"),
+                    Err(_) => log::warn!("共享 I/E {name}等待期限检查超时"),
+                }
             }
         }
         if active.pending_rescan.is_some() {
