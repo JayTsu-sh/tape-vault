@@ -399,8 +399,12 @@ pub(in crate::managed_catalog) async fn require_pool_without_reclaim_in(
     pool: Uuid,
     drive_scoped: bool,
 ) -> Result<()> {
-    tape_import::require_app_pool_readable(tr, namespace, pool).await?;
-    require_pool_mutation_barriers_in(tr, namespace, pool, drive_scoped).await
+    let (readable, barriers) = tokio::join!(
+        tape_import::require_app_pool_readable(tr, namespace, pool),
+        require_pool_mutation_barriers_in(tr, namespace, pool, drive_scoped),
+    );
+    readable?;
+    barriers
 }
 
 pub(in crate::managed_catalog) async fn require_pool_mutation_barriers_at(
@@ -417,18 +421,27 @@ pub(in crate::managed_catalog) async fn require_pool_mutation_barriers_in(
     pool: Uuid,
     drive_scoped: bool,
 ) -> Result<()> {
-    tape_import::require_pool_readable(tr, namespace, pool).await?;
-    if let Some(raw) = tr.get(&pool_key(namespace, pool), false).await? {
-        let record = decode_pool(pool, &raw)?;
-        native_device::require_library_available_in(
-            tr,
-            namespace,
-            &record.library_serial,
-            drive_scoped,
-        )
-        .await?;
-    }
-    if held_task_at(tr, namespace, pool).await?.is_some() {
+    let library = async {
+        if let Some(raw) = tr.get(&pool_key(namespace, pool), false).await? {
+            let record = decode_pool(pool, &raw)?;
+            native_device::require_library_available_in(
+                tr,
+                namespace,
+                &record.library_serial,
+                drive_scoped,
+            )
+            .await?;
+        }
+        Ok::<_, CatalogError>(())
+    };
+    let (readable, library, held) = tokio::join!(
+        tape_import::require_pool_readable(tr, namespace, pool),
+        library,
+        held_task_at(tr, namespace, pool),
+    );
+    readable?;
+    library?;
+    if held?.is_some() {
         return Err(CatalogError::PoolBusy);
     }
     Ok(())

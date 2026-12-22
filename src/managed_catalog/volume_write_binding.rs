@@ -274,8 +274,14 @@ pub(super) async fn require_for_route(
     epoch: u64,
     volume: Uuid,
 ) -> Result<Uuid> {
-    let ns = routing::require_expected_active_namespace(tr, serial, Some(route)).await?;
-    if !require_volume_owner(tr, ns, serial, epoch, volume).await? {
+    // The expected namespace is already part of the frozen route. Both
+    // checks must succeed at this transaction's read version.
+    let (namespace, owner) = tokio::join!(
+        routing::require_expected_active_namespace(tr, serial, Some(route)),
+        require_volume_owner(tr, route.route.namespace, serial, epoch, volume),
+    );
+    let ns = namespace?;
+    if !owner? {
         return Err(CatalogError::OwnerFenced);
     }
     Ok(ns)
