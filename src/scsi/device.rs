@@ -92,7 +92,9 @@ pub struct ScsiDevice {
     direct: [AtomicU64; 2],
     mixed: [AtomicU64; 2],
     indirect: [AtomicU64; 2],
-    command: Mutex<()>,
+    // Largest SG reserve requested on this fd, protected by the same lock
+    // that serializes synchronous SG_IO. Failed growth is attempted once.
+    command: Mutex<usize>,
     failed: AtomicBool,
     session_epoch: AtomicU64,
 }
@@ -158,11 +160,15 @@ impl ReadOnlyCapture {
     }
 }
 
-/// 打开后、发出任何命令前配置；申请失败或不足仍可由 sg 动态分配间接缓冲。
-fn configure_reserved_buffer(fd: &OwnedFd, path: &str) {
-    let requested: i32 = 1024 * 1024;
+const INITIAL_RESERVE_BYTES: usize = 1 << 20;
+#[cfg(feature = "fdb")]
+const MAX_WRITE_RESERVE_BYTES: usize = 8 << 20;
+
+/// 在打开时或无在途命令且持有命令互斥时配置；不足则保留 sg 的间接分配能力。
+fn configure_reserved_buffer(fd: &OwnedFd, path: &str, bytes: usize) {
+    let requested = bytes as i32;
     // SAFETY: fd 在本调用期间由 OwnedFd 保持有效；内核同步读取一个有效的 int，
-    // 不保留此指针。此时尚未发布句柄，无并发命令、mmap 或在途 DMA。
+    // 不保留此指针。调用方保证无并发命令、mmap 或在途 DMA。
     if let Err(e) = unsafe { crate::scsi::sg_io::sg_set_reserved_size(fd.as_raw_fd(), &requested) }
     {
         warn!("{}: SG 预留缓冲申请失败，继续使用内核间接分配: {}", path, e);
@@ -170,7 +176,18 @@ fn configure_reserved_buffer(fd: &OwnedFd, path: &str) {
     let mut actual: i32 = 0;
     // SAFETY: 同上；actual 为完整、可写且存活至 ioctl 返回的 int。
     match unsafe { crate::scsi::sg_io::sg_get_reserved_size(fd.as_raw_fd(), &mut actual) } {
-        Ok(_) if actual >= requested => debug!("{}: SG 预留缓冲 {} 字节", path, actual),
+        Ok(_) if actual >= requested => {
+            if bytes > INITIAL_RESERVE_BYTES {
+                log::info!(
+                    "{}: SG 写入预留缓冲 requested={} actual={}",
+                    path,
+                    bytes,
+                    actual
+                );
+            } else {
+                debug!("{}: SG 预留缓冲 {} 字节", path, actual);
+            }
+        }
         Ok(_) => warn!(
             "{}: SG 预留缓冲 {} 字节，小于申请的 {}，大请求使用间接分配",
             path, actual, requested
@@ -211,9 +228,9 @@ impl ScsiDevice {
 
         // direct I/O 的错误返回必须能查询尚未完成的命令，先核实当前 fd 支持 sg v3。
         pending_io(fd.as_raw_fd())?;
-        // 与 LTFS sg 后端一致，按 fd 预留 1MiB，覆盖常用 512KiB 记录。
+        // 初始预留 1 MiB；大 WRITE 按实际传输量在本 fd 上安全扩容。
         // 仅调整内核缓冲，不改变介质/驱动模式或全机 allow_dio。
-        configure_reserved_buffer(&fd, path);
+        configure_reserved_buffer(&fd, path, INITIAL_RESERVE_BYTES);
         Ok(Self::with_fd(fd, path))
     }
 
@@ -253,7 +270,7 @@ impl ScsiDevice {
             direct: std::array::from_fn(|_| AtomicU64::new(0)),
             mixed: std::array::from_fn(|_| AtomicU64::new(0)),
             indirect: std::array::from_fn(|_| AtomicU64::new(0)),
-            command: Mutex::new(()),
+            command: Mutex::new(INITIAL_RESERVE_BYTES),
             failed: AtomicBool::new(false),
             session_epoch: AtomicU64::new(0),
         }
@@ -262,6 +279,18 @@ impl ScsiDevice {
     /// 获取设备路径
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// Prepare the local SG buffer before write admission and positioning.
+    /// This ioctl allocates host memory and never issues a tape CDB.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn prepare_write_buffer(&self, bytes: usize) {
+        let mut attempted = self.command.lock().unwrap_or_else(|e| e.into_inner());
+        let requested = bytes.min(MAX_WRITE_RESERVE_BYTES);
+        if !self.failed.load(Ordering::Relaxed) && requested > *attempted {
+            configure_reserved_buffer(&self.fd, &self.path, requested);
+            *attempted = requested;
+        }
     }
 
     pub(crate) fn session_epoch_value(&self) -> u64 {

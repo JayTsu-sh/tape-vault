@@ -1928,15 +1928,10 @@ impl<'a> LtfsVolume<'a> {
         reader: &mut R,
         metadata: Option<&FileMetadata>,
         size: u64,
-        batch_enabled: bool,
+        batch_cap_mib: usize,
     ) -> Result<u64> {
-        use crate::tape::commands::{BATCH_RECORD_BYTES, BATCH_RECORDS};
-        let fixed = (batch_enabled
-            && self.block_size as usize == BATCH_RECORD_BYTES
-            // Amortize the mode selection, readback, restore, and exact
-            // position proof over at least four useful batches.
-            && size >= (4 * BATCH_RECORD_BYTES * BATCH_RECORDS) as u64)
-            .then_some(size);
+        let fixed = managed_write_batch_bytes(self.block_size, size, batch_cap_mib)
+            .map(|bytes| (size, bytes));
         self.append_file_inner(path, reader, &[], metadata, fixed)
     }
 
@@ -1946,7 +1941,7 @@ impl<'a> LtfsVolume<'a> {
         r: &mut R,
         xattrs: &[(&str, &str)],
         preserved: Option<&FileMetadata>,
-        fixed: Option<u64>,
+        fixed: Option<(u64, usize)>,
     ) -> Result<u64> {
         let mut source = StreamBlocks {
             reader: r,
@@ -1972,11 +1967,15 @@ impl<'a> LtfsVolume<'a> {
         source: &mut impl BlockSource,
         xattrs: &[(&str, &str)],
         preserved: Option<&FileMetadata>,
-        fixed: Option<u64>,
+        fixed: Option<(u64, usize)>,
     ) -> Result<u64> {
         self.ensure_writable()?;
         if path.is_empty() || path.ends_with('/') {
             return Err(TapeError::Ltfs(format!("非法文件路径: {}", path)));
+        }
+        #[cfg(feature = "fdb")]
+        if let Some((_, batch_bytes)) = fixed {
+            self.drive.prepare_write_buffer(batch_bytes);
         }
         // 写第一个字节之前先确认自己仍是预留持有者：陈旧轮次的实例在这里就停下，什么也不落带。
         self.check_reservation_guard()?;
@@ -1996,9 +1995,9 @@ impl<'a> LtfsVolume<'a> {
         #[cfg(not(feature = "fdb"))]
         let _ = fixed;
         #[cfg(feature = "fdb")]
-        if let Some(size) = fixed {
-            use crate::tape::commands::{BATCH_RECORD_BYTES, BATCH_RECORDS};
-            let batch_bytes = BATCH_RECORD_BYTES * BATCH_RECORDS;
+        if let Some((size, batch_bytes)) = fixed {
+            let record_bytes = self.block_size as usize;
+            let mut complete_bytes = size / record_bytes as u64 * record_bytes as u64;
             let result = self.drive.with_fixed_batches(
                 || Ok(()),
                 || {
@@ -2012,7 +2011,7 @@ impl<'a> LtfsVolume<'a> {
                     let mut buffer = allocate()?;
                     let mut standby = Some(allocate()?);
                     std::thread::scope(|scope| {
-                        let (written, completed) = sync_channel::<TransferBuffer>(1);
+                        let (written, completed) = sync_channel::<(TransferBuffer, usize)>(1);
                         let (recycle, available) = sync_channel(2);
                         let md5 = &mut md5;
                         let sha256 = &mut sha256;
@@ -2021,12 +2020,13 @@ impl<'a> LtfsVolume<'a> {
                         let worker = std::thread::Builder::new()
                             .name("ltfsd-write-digest".into())
                             .spawn_scoped(scope, move || {
-                                while let Ok(buffer) = completed.recv() {
+                                while let Ok((buffer, used)) = completed.recv() {
+                                    let data = &buffer.as_slice()[..used];
                                     if let Some(hash) = md5.as_mut() {
-                                        hash.update(buffer.as_slice());
+                                        hash.update(data);
                                     }
                                     if let Some(hash) = sha256.as_mut() {
-                                        hash.update(buffer.as_slice());
+                                        hash.update(data);
                                     }
                                     if recycle.send(buffer).is_err() {
                                         break;
@@ -2036,19 +2036,21 @@ impl<'a> LtfsVolume<'a> {
                         let stopped =
                             || TapeError::Io(std::io::Error::other("写带摘要线程异常退出"));
                         let transfer = (|| {
-                            for _ in 0..size / batch_bytes as u64 {
+                            while complete_bytes != 0 {
+                                let used = complete_bytes.min(batch_bytes as u64) as usize;
                                 source.fill_fixed_batch(
-                                    buffer.as_mut_slice(),
-                                    self.block_size as usize,
+                                    &mut buffer.as_mut_slice()[..used],
+                                    record_bytes,
                                 )?;
-                                self.drive.write_fixed_batch(buffer.as_slice())?;
-                                written.send(buffer).map_err(|_| stopped())?;
+                                self.drive.write_fixed_batch(&buffer.as_slice()[..used])?;
+                                written.send((buffer, used)).map_err(|_| stopped())?;
                                 buffer = match standby.take() {
                                     Some(buffer) => buffer,
                                     None => available.recv().map_err(|_| stopped())?,
                                 };
-                                byte_count += batch_bytes as u64;
-                                cur_block += (batch_bytes / self.block_size as usize) as u64;
+                                complete_bytes -= used as u64;
+                                byte_count += used as u64;
+                                cur_block += (used / record_bytes) as u64;
                             }
                             Ok(())
                         })();
@@ -2468,6 +2470,25 @@ impl<'a> LtfsVolume<'a> {
         self.drive.rewind()?;
         Ok(())
     }
+}
+
+/// Use a fixed transfer only when there are at least four complete batches
+/// to amortize block-mode setup and restoration. The override sets a cap.
+#[cfg(feature = "fdb")]
+fn managed_write_batch_bytes(
+    record_bytes: u32,
+    length: u64,
+    batch_cap_mib: usize,
+) -> Option<usize> {
+    use crate::tape::commands::BATCH_RECORD_BYTES;
+    if record_bytes as usize != BATCH_RECORD_BYTES {
+        return None;
+    }
+    [8, 4, 2]
+        .into_iter()
+        .filter(|mib| *mib <= batch_cap_mib)
+        .map(|mib| mib << 20)
+        .find(|bytes| length >= (4 * bytes) as u64)
 }
 
 trait BlockSource {

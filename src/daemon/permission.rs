@@ -249,6 +249,11 @@ impl GuardedTransport {
 
 impl ScsiTransport for GuardedTransport {
     #[cfg(feature = "fdb")]
+    fn prepare_write_buffer(&self, bytes: usize) {
+        self.inner.prepare_write_buffer(bytes);
+    }
+
+    #[cfg(feature = "fdb")]
     fn fenced_fc_path(&self) -> Option<(u64, u64, u16)> {
         self.fence_nexus
             .map(|n| (n.initiator, n.target, n.relative_target))

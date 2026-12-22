@@ -1938,7 +1938,7 @@ mod tests {
         let mut source = std::io::Cursor::new(&input);
         assert_eq!(
             volume
-                .append_managed_file("/large", &mut source, None, input.len() as u64, true)
+                .append_managed_file("/large", &mut source, None, input.len() as u64, 2)
                 .unwrap(),
             input.len() as u64
         );
@@ -1964,7 +1964,7 @@ mod tests {
         let small = vec![0x5a; 4 * BATCH_RECORD_BYTES + 13];
         let before = dev.command_log().len();
         volume
-            .append_managed_file("/small", &mut &small[..], None, small.len() as u64, true)
+            .append_managed_file("/small", &mut &small[..], None, small.len() as u64, 2)
             .unwrap();
         assert!(!dev.command_log()[before..].contains(&opcode::MODE_SELECT_10));
         volume.sync_batch().unwrap();
@@ -1974,6 +1974,67 @@ mod tests {
         actual.clear();
         volume.read_file_to_writer("/small", &mut actual).unwrap();
         assert_eq!(actual, small);
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn managed_large_write_batches_keep_records_and_digest_through_mixed_tail() {
+        use crate::ltfs::{
+            index::XATTR_SHA256,
+            mkltfs::{MkltfsOptions, mkltfs},
+            volume::LtfsVolume,
+        };
+        use crate::tape::commands::BATCH_RECORD_BYTES;
+        use sha2::{Digest, Sha256};
+        for cap_mib in [4usize, 8] {
+            let lib = SimLibrary::new(1, 2, 1);
+            lib.insert_cartridge(SimCartridge::blank("T00001L8", 8 << 30), 0)
+                .unwrap();
+            lib.load_into_drive("T00001L8", 0).unwrap();
+            let dev = lib.drive(0);
+            mkltfs(&dev, &MkltfsOptions::default()).unwrap();
+            let mut volume = LtfsVolume::mount(&dev).unwrap();
+            let batch_bytes = cap_mib << 20;
+            let input: Vec<u8> = (0..4 * batch_bytes + 7 * BATCH_RECORD_BYTES + 13)
+                .map(|n| (n % 251) as u8)
+                .collect();
+            let before = dev.command_log().len();
+            assert_eq!(
+                volume
+                    .append_managed_file(
+                        "/large",
+                        &mut &input[..],
+                        None,
+                        input.len() as u64,
+                        cap_mib
+                    )
+                    .unwrap(),
+                input.len() as u64
+            );
+            // Four complete batches, one shorter fixed batch, then the
+            // thirteen byte variable record. No extra data WRITE.
+            assert_eq!(
+                dev.command_log()[before..]
+                    .iter()
+                    .filter(|&&op| op == opcode::WRITE_6)
+                    .count(),
+                6
+            );
+            let node = volume.pending_file_node("/large").unwrap();
+            let hash = Sha256::digest(&input)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            assert_eq!(node.xattr(XATTR_SHA256), Some(hash.as_str()));
+            let extent = &node.extents[0];
+            let cartridge = lib.cartridge("T00001L8").unwrap();
+            for (at, chunk) in input.chunks(BATCH_RECORD_BYTES).enumerate() {
+                assert_eq!(
+                    cartridge.partitions[1].objects[extent.start_block as usize + at],
+                    LogicalObject::Record(chunk.to_vec())
+                );
+            }
+        }
     }
 
     #[cfg(feature = "fdb")]
@@ -2016,7 +2077,7 @@ mod tests {
             let before = dev.command_log().len();
             assert!(
                 volume
-                    .append_managed_file("/failed", &mut &input[..], None, (4 * batch) as u64, true)
+                    .append_managed_file("/failed", &mut &input[..], None, (4 * batch) as u64, 2)
                     .is_err()
             );
             assert!(!volume.writable());
