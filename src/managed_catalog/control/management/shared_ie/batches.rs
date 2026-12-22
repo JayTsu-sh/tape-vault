@@ -1395,10 +1395,11 @@ pub(super) async fn queued_returns(
 ) -> Result<BTreeMap<(u16, Uuid), Uuid>> {
     let mut returns = BTreeMap::new();
     let prefix = physical_key(serial, b'q', &[]);
-    for (_, raw) in read_page(tr, &prefix, None, MAX_WAITING_ITEMS, false)
-        .await?
-        .items
-    {
+    let page = read_page(tr, &prefix, None, MAX_WAITING_ITEMS, false).await?;
+    if page.next.is_some() {
+        return Err(CatalogError::Corrupt("共享 MOVE 等待队列超过上限"));
+    }
+    for (_, raw) in page.items {
         let queued: QueuedItem =
             serde_json::from_slice(&raw).map_err(|_| CatalogError::Corrupt("MOVE 等待索引无效"))?;
         if let Some(key) = queued.handoff {
@@ -1986,17 +1987,15 @@ enum WaiterCheck {
 
 // Live and published source conflicts settle the same original queued
 // child, both indexes and the parent. A running child has no queue index.
-async fn reconcile_waiter(
-    tr: &Transaction,
+fn validate_waiter_binding(
     ns: Uuid,
     serial: &str,
-    queue: Vec<u8>,
+    queue: &[u8],
     idx: &QueuedItem,
-    now: i64,
-    check: WaiterCheck,
+    batch: &AcceptedBatch,
+    pos: usize,
 ) -> Result<()> {
-    let (key, mut batch, pos) = dispatch::indexed(tr, idx).await?;
-    let item = &mut batch.items[pos];
+    let item = &batch.items[pos];
     let resolution = &batch.prepared.items[pos].resolution;
     let bound = match (&resolution.source, &resolution.inbound, &resolution.drive) {
         (Some(source), None, None) => {
@@ -2013,6 +2012,8 @@ async fn reconcile_waiter(
         _ => false,
     };
     if !bound
+        || batch.prepared.request.barcodes.len() != batch.prepared.items.len()
+        || batch.items.len() != batch.prepared.items.len()
         || item
             .queue_order
             .is_none_or(|n| queue_key(serial, n) != queue)
@@ -2025,6 +2026,21 @@ async fn reconcile_waiter(
     {
         return Err(CatalogError::Corrupt("等待队列与原任务不符"));
     }
+    Ok(())
+}
+
+async fn reconcile_waiter(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    queue: Vec<u8>,
+    idx: &QueuedItem,
+    now: i64,
+    check: WaiterCheck,
+) -> Result<()> {
+    let (key, mut batch, pos) = dispatch::indexed(tr, idx).await?;
+    validate_waiter_binding(ns, serial, &queue, idx, &batch, pos)?;
+    let item = &mut batch.items[pos];
     // A second return may have finished this mount while
     // the first child was backing off. The physical index
     // exists only until the child acquires the gate.
@@ -2687,6 +2703,79 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
         accepted["items"][3]["state"], "waiting_resource",
         "{accepted}"
     );
+    let tr = catalog.db.create_trx().unwrap();
+    let bad = queue_key(&serial, 0);
+    tr.set(&bad, b"invalid waiting index");
+    let foreign = queue_key(&serial, 2);
+    write(
+        &tr,
+        &foreign,
+        &QueuedItem {
+            domain: Uuid::new_v4(),
+            principal,
+            batch: Uuid::new_v4(),
+            item: Uuid::new_v4(),
+            handoff: None,
+        },
+    )
+    .unwrap();
+    let missing = queue_key(&serial, 3);
+    write(
+        &tr,
+        &missing,
+        &QueuedItem {
+            domain,
+            principal,
+            batch: Uuid::new_v4(),
+            item: Uuid::new_v4(),
+            handoff: None,
+        },
+    )
+    .unwrap();
+    tr.commit().await.unwrap();
+    let jobs = match catalog
+        .shared_export_work(&serial, route, claim, domain)
+        .await
+        .unwrap()
+    {
+        dispatch::ExportWork::Waiting(jobs) => jobs,
+        _ => panic!("waiting export must not acquire a mechanical gate"),
+    };
+    assert_eq!(jobs.len(), 1);
+    assert!(matches!(&jobs[0], dispatch::QueuedMove::Export(job) if job.barcode == "NEWL8"));
+    let tr = catalog.db.create_trx().unwrap();
+    assert_eq!(
+        tr.get(&bad, false).await.unwrap().as_deref(),
+        Some(b"invalid waiting index".as_slice())
+    );
+    assert!(tr.get(&foreign, false).await.unwrap().is_some());
+    assert!(tr.get(&missing, false).await.unwrap().is_some());
+    assert!(
+        tr.get(&native_device::library_gate(ns, &serial), false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(tr);
+    let tr = catalog.db.create_trx().unwrap();
+    for order in 4..=200 {
+        tr.set(&queue_key(&serial, order), b"invalid");
+    }
+    tr.commit().await.unwrap();
+    assert!(
+        matches!(catalog.shared_export_work(&serial,route,claim,domain).await.unwrap(),
+        dispatch::ExportWork::Waiting(jobs) if jobs.is_empty())
+    );
+    let tr = catalog.db.create_trx().unwrap();
+    assert_eq!(
+        read_page(&tr, &physical_key(&serial, b'q', &[]), None, 202, false)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        201
+    );
+    assert!(queued_returns(&tr, &serial).await.is_err());
 }
 
 #[tokio::test]

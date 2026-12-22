@@ -495,34 +495,50 @@ impl ManagedCatalog {
         let layout = layout_at(&tr, serial).await?;
         let mut export_targets = None;
         let prefix = physical_key(serial, b'q', &[]);
-        let page = read_page(&tr, &prefix, None, MAX_WAITING_ITEMS, false).await?;
+        let rows = scheduling_rows(&tr, &prefix, MAX_WAITING_ITEMS).await?;
         let mut jobs = Vec::new();
-        let available = page.items.is_empty() || library_available(&tr, ns, serial).await?;
+        let available = rows.is_empty() || library_available(&tr, ns, serial).await?;
         let now = chrono::Utc::now().timestamp();
-        for (key, raw) in page.items {
-            let index: QueuedItem = serde_json::from_slice(&raw)
-                .map_err(|_| CatalogError::Corrupt("共享出库队列编码无效"))?;
-            let (_, batch, pos) = indexed(&tr, &index).await?;
+        for (key, raw) in rows {
+            // No mutations or gate acquisition occur during this scan.
+            // Skip only corrupt unarmed rows; leave their durable evidence
+            // and all conflict checks of the eventual admission intact.
+            let candidate = async {
+                let index: QueuedItem = serde_json::from_slice(&raw)
+                    .map_err(|_| CatalogError::Corrupt("共享出库队列编码无效"))?;
+                if index.domain != domain {
+                    return Err(CatalogError::Corrupt("共享 MOVE 等待项管理域不符"));
+                }
+                let (_, batch, pos) = indexed(&tr, &index).await?;
+                validate_waiter_binding(ns, serial, &key, &index, &batch, pos)?;
+                if tr
+                    .get(&batch_operation_key(serial, index.item), false)
+                    .await?
+                    .as_deref()
+                    != Some(index.batch.as_bytes().as_slice())
+                {
+                    return Err(CatalogError::Corrupt("共享 MOVE 等待项目缺少批次绑定"));
+                }
+                Ok((index, batch, pos))
+            }
+            .await;
+            let (index, batch, pos) = match candidate {
+                Ok(candidate) => candidate,
+                Err(error)
+                    if matches!(
+                        error.domain(),
+                        CatalogError::Corrupt(_) | CatalogError::Incomplete
+                    ) =>
+                {
+                    log::warn!("带库 {serial} 保留异常共享 MOVE 等待项：{error}");
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let resolution = &batch.prepared.items[pos].resolution;
-            let order = batch.items[pos]
-                .queue_order
-                .ok_or(CatalogError::Corrupt("共享 MOVE 缺少排队顺序"))?;
-            if index.domain != domain
-                || resolution
-                    .scope
-                    .as_ref()
-                    .is_none_or(|scope| scope.library_serial != serial)
-                || queue_key(serial, order) != key
-            {
-                return Err(CatalogError::Corrupt("共享 MOVE 队列与原请求不符"));
-            }
-            if resolution.drive.is_some() && batch.items[pos].state == BatchItemState::Dispatching {
-                // The ordinary MOVE actor owns scheduling, but admission and
-                // expiry still count this child until gate acquisition.
+            let order = batch.items[pos].queue_order.expect("validated queue order");
+            if batch.items[pos].state == BatchItemState::Dispatching {
                 continue;
-            }
-            if batch.items[pos].state != BatchItemState::WaitingResource {
-                return Err(CatalogError::Corrupt("共享 MOVE 队列状态与原请求不符"));
             }
             if !available && batch.queue_deadline > now {
                 continue;

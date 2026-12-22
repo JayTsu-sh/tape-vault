@@ -1165,6 +1165,21 @@ fn local_principal_key() -> Vec<u8> {
     [PREFIX, b"shared-ie/local-root/1"].concat()
 }
 
+// Scheduling may isolate malformed unarmed rows, but cannot use a partial
+// snapshot when the durable queue itself exceeds the bounded scan.
+async fn scheduling_rows(
+    tr: &Transaction,
+    prefix: &[u8],
+    capacity: usize,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let page = read_page(tr, prefix, None, capacity * 2, false).await?;
+    if page.next.is_some() {
+        log::warn!("共享 I/E 等待队列超过调度扫描上限，保留全部等待记录");
+        return Ok(Vec::new());
+    }
+    Ok(page.items)
+}
+
 fn management_domain_key() -> Vec<u8> {
     [PREFIX, b"shared-ie/domain/1"].concat()
 }
