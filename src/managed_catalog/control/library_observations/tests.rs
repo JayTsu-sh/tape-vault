@@ -768,6 +768,98 @@ async fn move_source_location_does_not_substitute_for_placement_proof() {
 
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn inventory_publication_rejects_older_and_conflicting_samples() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (ns, serial, route) = setup(&catalog).await;
+    let tr = catalog.db.create_trx().unwrap();
+    let mut active = routing::encode_active(route);
+    active[0] = routing::DRIVE_ROUTE_VERSION;
+    tr.set(&routing::active_key(&serial), &active);
+    tr.commit().await.unwrap();
+    let claim = DeviceClaim {
+        node: 1,
+        round: 100,
+    };
+    catalog
+        .fence_test_changer(&serial, route, claim)
+        .await
+        .unwrap();
+    let captured = chrono::Utc::now();
+    let mut sample = observation(&serial, claim.round);
+    sample["slot_layout"] = json!({"storage_start":1001,"ie_start":501});
+    sample["move_map"] = json!({"transport_start":0,"transport_count":1,
+        "storage_start":1001,"storage_count":8,"ie_start":501,"ie_count":1,
+        "dt_start":256,"dt_count":2});
+    sample["observed_at"] = json!(captured.to_rfc3339());
+    let identity = Uuid::new_v4();
+    sample["volumes"][0]["media_identity"] = json!(identity);
+    let placements = BTreeMap::from([(1001, [7; 24])]);
+    let publish = async |sample: &Value, placements: Option<&BTreeMap<u16, [u8; 24]>>| {
+        catalog
+            .record_changer_inventory_sample(&serial, route, claim, sample, placements)
+            .await
+    };
+    publish(&sample, Some(&placements)).await.unwrap();
+    let keys = [
+        inventory_key(ns, &serial),
+        element_sample_key(ns, &serial),
+        placement_stamp(ns, &serial),
+        placement_key(&placement_prefix(ns, &serial), 1001),
+    ];
+    let original = rows(&catalog, &keys).await;
+    publish(&sample, Some(&placements)).await.unwrap();
+    assert_eq!(rows(&catalog, &keys).await, original);
+    let mut stale = sample.clone();
+    stale["observed_at"] = json!((captured - chrono::Duration::seconds(1)).to_rfc3339());
+    let mut changed_identity = sample.clone();
+    changed_identity["volumes"][0]["media_identity"] = json!(Uuid::new_v4());
+    let mut inaccessible = sample.clone();
+    inaccessible["unavailable_storage"] = json!([1003]);
+    let mut different_map = sample.clone();
+    different_map["move_map"]["transport_start"] = json!(10);
+    let mut changed_rows = sample.clone();
+    changed_rows["volumes"][0]["barcode"] = json!("OTHERL8");
+    for invalid in [
+        &stale,
+        &changed_identity,
+        &inaccessible,
+        &different_map,
+        &changed_rows,
+    ] {
+        assert!(
+            matches!(publish(invalid, Some(&placements)).await, Err(error) if matches!(error.domain(), CatalogError::Invalid(_))),
+            "conflicting sample accepted: {invalid}"
+        );
+        assert_eq!(rows(&catalog, &keys).await, original);
+    }
+    for evidence in [None, Some(&BTreeMap::from([(1001, [8; 24])]))] {
+        assert!(
+            matches!(publish(&sample, evidence).await, Err(error) if matches!(error.domain(), CatalogError::Invalid(_)))
+        );
+        assert_eq!(rows(&catalog, &keys).await, original);
+    }
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(matches!(
+        commit_changer_inventory_at(&tr, ns, &serial, claim, &stale).await,
+        Err(CatalogError::Invalid(_))
+    ));
+    assert!(matches!(
+        commit_changer_inventory_at(&tr, ns, &serial, claim, &sample).await,
+        Err(CatalogError::Invalid(_))
+    ));
+    drop(tr);
+    let mut newer = sample.clone();
+    newer["observed_at"] = json!((captured + chrono::Duration::seconds(1)).to_rfc3339());
+    publish(&newer, Some(&placements)).await.unwrap();
+    assert!(
+        matches!(publish(&sample,Some(&placements)).await, Err(error) if matches!(error.domain(), CatalogError::Invalid(_)))
+    );
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
 async fn ie_placement_identity_and_generation_must_match_same_inventory() {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };

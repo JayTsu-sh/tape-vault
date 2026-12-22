@@ -131,7 +131,7 @@ fn element_sample_key(ns: Uuid, serial: &str) -> Vec<u8> {
     cache_key(ns, serial, b"/element-sample/1/")
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ElementSample {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -662,8 +662,54 @@ pub(super) async fn commit_changer_inventory_at(
     claim: DeviceClaim,
     value: &Value,
 ) -> Result<Value> {
+    commit_changer_observation(tr, ns, serial, claim, value, InventoryElements::Unrecorded).await
+}
+
+pub(super) async fn commit_changer_inventory_with_elements_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    claim: DeviceClaim,
+    value: &Value,
+    placements: Option<&BTreeMap<u16, [u8; 24]>>,
+) -> Result<Value> {
+    validate_element_placements(serial, claim, value, placements)?;
+    commit_changer_observation(
+        tr,
+        ns,
+        serial,
+        claim,
+        value,
+        InventoryElements::Captured(placements),
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum InventoryElements<'a> {
+    Unrecorded,
+    Captured(Option<&'a BTreeMap<u16, [u8; 24]>>),
+}
+
+async fn commit_changer_observation(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    claim: DeviceClaim,
+    value: &Value,
+    elements: InventoryElements<'_>,
+) -> Result<Value> {
     let observation = changer_inventory(serial, claim, value)?;
-    record_inventory(tr, serial, ns, claim.round, value, CHANGER_INVENTORY).await?;
+    record_inventory(
+        tr,
+        serial,
+        ns,
+        claim.round,
+        value,
+        CHANGER_INVENTORY,
+        elements,
+    )
+    .await?;
     record_monitor_at(tr, ns, serial, claim.round, &observation.observed_at, None).await?;
     Ok(rescan_receipt(&observation))
 }
@@ -710,7 +756,86 @@ pub(super) fn validate_element_placements(
     Ok(())
 }
 
-pub(super) fn write_element_placements_at(
+fn element_sample(value: &Value, observed_at: &str) -> Option<ElementSample> {
+    let map = value.get("move_map")?;
+    let media = |kind: u8| {
+        value["volumes"]
+            .as_array()
+            .expect("validated volumes")
+            .iter()
+            .filter(|volume| volume["element_type"] == json!(kind))
+            .filter_map(|volume| {
+                let identity = volume["media_identity"].as_str()?.parse().ok()?;
+                let address = u16::try_from(volume["address"].as_u64()?).ok()?;
+                Some((address, identity))
+            })
+            .collect()
+    };
+    Some(ElementSample {
+        deposit_slots: value
+            .get("deposit_slots")
+            .map(|v| serde_json::from_value(v.clone()).expect("validated deposit slots"))
+            .unwrap_or_default(),
+        unavailable_drives: value
+            .get("unavailable_drives")
+            .map(|v| serde_json::from_value(v.clone()).expect("validated drive addresses"))
+            .unwrap_or_default(),
+        unavailable_storage: value
+            .get("unavailable_storage")
+            .map(|v| serde_json::from_value(v.clone()).expect("validated storage addresses"))
+            .unwrap_or_default(),
+        observed_at: observed_at.to_owned(),
+        map: serde_json::from_value(map.clone()).expect("validated map"),
+        drive_media: media(4),
+        ie_media: media(3),
+        storage_media: media(2),
+    })
+}
+
+async fn same_element_evidence(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    value: &Value,
+    observed_at: &str,
+    elements: InventoryElements<'_>,
+) -> Result<bool> {
+    let (expected, placements) = match elements {
+        InventoryElements::Unrecorded => (None, None),
+        InventoryElements::Captured(placements) => (element_sample(value, observed_at), placements),
+    };
+    let saved: Option<ElementSample> = tr
+        .get(&element_sample_key(ns, serial), false)
+        .await?
+        .map(|raw| {
+            serde_json::from_slice(&raw)
+                .map_err(|_| CatalogError::Corrupt("机械布局或驱动器介质证据损坏"))
+        })
+        .transpose()?;
+    if saved != expected {
+        return Ok(false);
+    }
+    let stamp = tr.get(&placement_stamp(ns, serial), false).await?;
+    let Some(placements) = placements.filter(|slots| !slots.is_empty()) else {
+        // Invalidating a sample removes its stamp; old unstamped rows are not evidence.
+        return Ok(stamp.is_none());
+    };
+    if stamp.as_deref() != Some(observed_at.as_bytes()) {
+        return Ok(false);
+    }
+    let prefix = placement_prefix(ns, serial);
+    let saved = read_page(tr, &prefix, None, placements.len(), false).await?;
+    Ok(saved.next.is_none()
+        && saved
+            .items
+            .iter()
+            .map(|(key, value)| (key.clone(), value.as_slice()))
+            .eq(placements.iter().map(|(&address, generation)| {
+                (placement_key(&prefix, address), generation.as_slice())
+            })))
+}
+
+fn write_element_placements_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
@@ -720,39 +845,7 @@ pub(super) fn write_element_placements_at(
     let observed_at = value["observed_at"]
         .as_str()
         .expect("validated observation time");
-    if let Some(map) = value.get("move_map") {
-        let media = |kind: u8| {
-            value["volumes"]
-                .as_array()
-                .expect("validated volumes")
-                .iter()
-                .filter(|volume| volume["element_type"] == json!(kind))
-                .filter_map(|volume| {
-                    let identity = volume["media_identity"].as_str()?.parse().ok()?;
-                    let address = u16::try_from(volume["address"].as_u64()?).ok()?;
-                    Some((address, identity))
-                })
-                .collect()
-        };
-        let sample = ElementSample {
-            deposit_slots: value
-                .get("deposit_slots")
-                .map(|v| serde_json::from_value(v.clone()).expect("validated deposit slots"))
-                .unwrap_or_default(),
-            unavailable_drives: value
-                .get("unavailable_drives")
-                .map(|v| serde_json::from_value(v.clone()).expect("validated drive addresses"))
-                .unwrap_or_default(),
-            unavailable_storage: value
-                .get("unavailable_storage")
-                .map(|v| serde_json::from_value(v.clone()).expect("validated storage addresses"))
-                .unwrap_or_default(),
-            observed_at: observed_at.to_owned(),
-            map: serde_json::from_value(map.clone()).expect("validated map"),
-            drive_media: media(4),
-            ie_media: media(3),
-            storage_media: media(2),
-        };
+    if let Some(sample) = element_sample(value, observed_at) {
         tr.set(
             &element_sample_key(ns, serial),
             &json_value(&sample).to_string().into_bytes(),
@@ -805,7 +898,16 @@ pub(super) async fn record_inventory_at(
     owner: u64,
     value: &Value,
 ) -> Result<()> {
-    record_inventory(tr, serial, ns, owner, value, LIBRARY_INVENTORY).await
+    record_inventory(
+        tr,
+        serial,
+        ns,
+        owner,
+        value,
+        LIBRARY_INVENTORY,
+        InventoryElements::Unrecorded,
+    )
+    .await
 }
 
 async fn record_inventory(
@@ -815,10 +917,45 @@ async fn record_inventory(
     owner: u64,
     value: &Value,
     version: u8,
+    elements: InventoryElements<'_>,
 ) -> Result<()> {
     let observation = input(serial, owner, value)?;
     let (record, raw) = inventory_record(ns, owner, version, observation)?;
     let old = inventory_at(tr, ns, serial).await?;
+    // Within one changer grant, a late response must not supersede a newer
+    // capture. A retry at the same instant must match all published evidence.
+    if version == CHANGER_INVENTORY
+        && let Some(previous) = &old
+        && previous.version == version
+        && previous.owner_epoch == owner
+        && previous.observation.owner == record.observation.owner
+    {
+        let captured = |time: &str| {
+            chrono::DateTime::parse_from_rfc3339(time)
+                .map_err(|_| CatalogError::Corrupt("机械手库存观测时间无效"))
+        };
+        let current = captured(&record.observation.observed_at)?;
+        let last = captured(&previous.observation.observed_at)?;
+        if current == last
+            && raw == encode(previous)?
+            && same_element_evidence(
+                tr,
+                ns,
+                serial,
+                value,
+                &record.observation.observed_at,
+                elements,
+            )
+            .await?
+        {
+            return Ok(());
+        }
+        if current <= last {
+            return Err(CatalogError::Invalid(
+                "机械手库存观测版本落后或冲突，须重新盘点",
+            ));
+        }
+    }
     logical_libraries::reconcile_after_acquire(tr, ns, serial, owner, value).await?;
     let before = old.as_ref().map(|r| inventory_view(&r.observation));
     notifications::changed_at(
@@ -835,6 +972,9 @@ async fn record_inventory(
     // Every new inventory invalidates the previous proof set. The specific
     // changer sample can publish new proof in this same transaction.
     invalidate_element_placements(tr, ns, serial);
+    if let InventoryElements::Captured(placements) = elements {
+        write_element_placements_at(tr, ns, serial, value, placements);
+    }
     let mut names = std::collections::BTreeSet::new();
     for observation in [
         old.as_ref().map(|r| json_value(&r.observation)),
@@ -1898,10 +2038,9 @@ impl ManagedCatalog {
                             .await
                             .map_err(notifications::atomic_error)?;
                         }
-                        record_inventory(&tr, serial, ns, claim.round, value, CHANGER_INVENTORY)
+                        record_inventory(&tr, serial, ns, claim.round, value, CHANGER_INVENTORY, InventoryElements::Captured(placements))
                             .await
                             .map_err(notifications::atomic_error)?;
-                        write_element_placements_at(&tr, ns, serial, value, placements);
                         Ok(())
                     }
                     .await,

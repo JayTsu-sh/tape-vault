@@ -1698,13 +1698,7 @@ impl ManagedCatalog {
                                     serial, claim, value, placements,
                                 )?;
                                 require_empty_drive_source(&execution.plan.source, value)?;
-                                let result = library_observations::commit_changer_inventory_at(
-                                    &tr, ns, serial, claim, value,
-                                )
-                                .await?;
-                                library_observations::write_element_placements_at(
-                                    &tr, ns, serial, value, placements,
-                                );
+                                let result = library_observations::commit_changer_inventory_with_elements_at(&tr, ns, serial, claim, value, placements).await?;
                                 (result, value.clone())
                             }
                         };

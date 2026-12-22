@@ -1082,16 +1082,10 @@ impl ManagedCatalog {
                                     }
                                     require_intake_source(&tr, serial, task, identity).await?;
                                 }
-                                library_observations::commit_changer_inventory_at(
-                                    &tr, ns, serial, claim, inventory,
+                                library_observations::commit_changer_inventory_with_elements_at(
+                                    &tr, ns, serial, claim, inventory, storage,
                                 )
                                 .await?;
-                                library_observations::validate_element_placements(
-                                    serial, claim, inventory, storage,
-                                )?;
-                                library_observations::write_element_placements_at(
-                                    &tr, ns, serial, inventory, storage,
-                                );
                                 IntakePhase::Unlocking { lock, arrived }
                             }
                             (

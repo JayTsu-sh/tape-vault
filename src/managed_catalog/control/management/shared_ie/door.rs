@@ -1141,13 +1141,10 @@ impl ManagedCatalog {
                             }
                             .into(),
                         );
-                        library_observations::commit_changer_inventory_at(
-                            &tr, ns, serial, claim, inventory,
+                        library_observations::commit_changer_inventory_with_elements_at(
+                            &tr, ns, serial, claim, inventory, storage,
                         )
                         .await?;
-                        library_observations::write_element_placements_at(
-                            &tr, ns, serial, inventory, storage,
-                        );
                         write(&tr, &task_key(serial, task.request.request_id), &next)?;
                         tr.clear(&native_device::library_gate(ns, serial));
                         Ok(())
