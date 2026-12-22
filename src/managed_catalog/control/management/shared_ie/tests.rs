@@ -488,3 +488,71 @@ impl ManagedCatalog {
         (door_id, intake_id)
     }
 }
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，使用固定库存样本"]
+async fn discovery_rejects_oversized_shared_ie_range_without_partial_layout() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (serial, domain, _, route, claim) = new_physical_library(&catalog).await;
+    for count in [257, 256, 257] {
+        let before = catalog
+            .shared_ie_physical_view(&serial, route, domain)
+            .await
+            .unwrap();
+        let previous = catalog
+            .active_library_inventory(&serial, route)
+            .await
+            .unwrap();
+        let map = ElementAddressMap {
+            transport_start: 0,
+            transport_count: 1,
+            storage_start: 1001,
+            storage_count: 2,
+            ie_start: 101,
+            ie_count: count,
+            dt_start: 1,
+            dt_count: 1,
+        };
+        let sample = json!({"num_of_slots":2,"num_of_ieslots":count,"scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
+            "library_serial":serial,"owner":claim.node,"round":claim.round,"observed_at":chrono::Utc::now().to_rfc3339(),
+            "slot_layout":{"storage_start":map.storage_start,"ie_start":map.ie_start},"move_map":map,
+            "volumes":[],"drives":[{"serial":format!("DRV-{serial}"),"address":map.dt_start,"barcode":null}]});
+        let result = catalog
+            .publish_changer_inventory(
+                &serial,
+                route,
+                claim,
+                &sample,
+                &[],
+                None,
+                Some((domain, true)),
+            )
+            .await;
+        let view = catalog
+            .shared_ie_physical_view(&serial, route, domain)
+            .await
+            .unwrap();
+        if count == 257 {
+            assert_eq!(view["layout_generation"], before["layout_generation"]);
+            assert_eq!(view["slots"], before["slots"]);
+            assert_eq!(
+                catalog
+                    .active_library_inventory(&serial, route)
+                    .await
+                    .unwrap(),
+                previous
+            );
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("共享 I/E") && error.contains("256"),
+                "{error}"
+            );
+        } else {
+            result.unwrap();
+            assert_eq!(view["slots"].as_array().unwrap().len(), 256);
+            assert_eq!(view["slots"][255]["address"], 356);
+        }
+    }
+}

@@ -255,7 +255,7 @@ pub async fn apply_shared_ie_layout_offline(
     let elements = changer.read_all_status()?;
     let addresses = map
         .shared_ie_addresses()
-        .ok_or_else(|| TapeError::NotReady("共享 I/E 地址范围无效".into()))?;
+        .map_err(|reason| TapeError::NotReady(reason.into()))?;
     for &address in &addresses {
         if !elements.iter().any(|element| {
             element.address == address

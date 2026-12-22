@@ -143,7 +143,7 @@ impl Worker {
                     let rows = changer.read_all_status()?;
                     if task.inspect_anomaly && task.request.case.is_some() {
                         approved = task.permits_inspection(device.ie_slot_generation(task.target))
-                            && map.shared_ie_addresses().is_some_and(|slots| {
+                            && map.shared_ie_addresses().is_ok_and(|slots| {
                                 slots
                                     .iter()
                                     .copied()
@@ -272,7 +272,7 @@ impl Worker {
                 let rows = changer.read_all_status()?;
                 let conflicts = station_conflicts(&rows);
                 if !conflicts.is_empty() {
-                    if !map.shared_ie_addresses().is_some_and(|slots| {
+                    if !map.shared_ie_addresses().is_ok_and(|slots| {
                         slots
                             .iter()
                             .copied()

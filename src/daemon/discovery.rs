@@ -2365,7 +2365,7 @@ pub(super) fn probe_changer_dvcid(
     let mut changer = MediumChanger::new(dev);
     let map = changer.load_address_map()?;
     *observed_drive_count = Some(map.dt_count);
-    *shared_ie_out_of_range = map.shared_ie_addresses().is_none();
+    *shared_ie_out_of_range = map.shared_ie_addresses().is_err();
     #[cfg(feature = "fdb")]
     let map = map.clone();
     #[cfg(feature = "fdb")]

@@ -1,6 +1,6 @@
 //! Strict original physical plan. Reconciliation never chooses a new target.
 use super::*;
-use crate::changer::element::ElementAddressMap;
+use crate::changer::element::{ElementAddressMap, ElementType};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,9 +113,6 @@ pub struct MoveExecution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) preflight_rejection: Option<String>,
 }
-fn contains(start: u16, count: u16, address: u16) -> bool {
-    (u32::from(start)..u32::from(start) + u32::from(count)).contains(&u32::from(address))
-}
 impl MovePlan {
     pub fn parse(value: Value) -> Result<Self> {
         let plan: Self = serde_json::from_value(value.clone())
@@ -135,37 +132,17 @@ impl MovePlan {
             return Err(CatalogError::Invalid("搬带计划版本或原采样时间无效"));
         }
         let m = &self.map;
-        let ranges = [
-            (m.transport_start, m.transport_count),
-            (m.storage_start, m.storage_count),
-            (m.ie_start, m.ie_count),
-            (m.dt_start, m.dt_count),
-        ];
         if m.transport_count == 0 || m.storage_count == 0 {
             return Err(CatalogError::Invalid("搬带地址map缺少机械手或存储槽"));
         }
-        for (i, &(start, count)) in ranges.iter().enumerate() {
-            let (start, end) = (u32::from(start), u32::from(start) + u32::from(count));
-            if end > 65536 {
-                return Err(CatalogError::Invalid("搬带地址map超过16位地址空间"));
-            }
-            if count > 0
-                && ranges[..i].iter().any(|&(s, c)| {
-                    c > 0 && start < u32::from(s) + u32::from(c) && u32::from(s) < end
-                })
-            {
-                return Err(CatalogError::Invalid("搬带地址map元素空间重叠"));
-            }
-        }
+        m.validate_ranges().map_err(CatalogError::Invalid)?;
         for location in [&self.source, &self.destination] {
             let valid = match location.kind {
-                MoveLocationKind::Storage => {
-                    contains(m.storage_start, m.storage_count, location.address)
-                }
+                MoveLocationKind::Storage => m.contains(ElementType::Storage, location.address),
                 MoveLocationKind::ImportExport => {
-                    contains(m.ie_start, m.ie_count, location.address)
+                    m.contains(ElementType::ImportExport, location.address)
                 }
-                MoveLocationKind::Drive => contains(m.dt_start, m.dt_count, location.address),
+                MoveLocationKind::Drive => m.contains(ElementType::DataTransfer, location.address),
             };
             if !valid
                 || (location.kind == MoveLocationKind::Drive) != location.drive_serial.is_some()
@@ -179,7 +156,7 @@ impl MovePlan {
         if self.destination.kind == MoveLocationKind::Drive
             || self
                 .home_address
-                .is_some_and(|a| !contains(m.storage_start, m.storage_count, a))
+                .is_some_and(|a| !m.contains(ElementType::Storage, a))
         {
             return Err(CatalogError::Invalid("搬带目标或home地址无效"));
         }

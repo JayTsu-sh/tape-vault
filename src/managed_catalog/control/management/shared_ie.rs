@@ -320,7 +320,8 @@ impl<'a> SharedIeObservation<'a> {
 
 impl SharedIeLayout {
     fn valid(&self) -> bool {
-        !self.generation.is_nil() && (1..=256).contains(&self.slots.len())
+        !self.generation.is_nil()
+            && (1..=ElementAddressMap::MAX_SHARED_IE_SLOTS).contains(&self.slots.len())
     }
 }
 

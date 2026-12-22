@@ -1,6 +1,7 @@
 //! Owner-fenced historical observations, never an authority to issue device I/O.
 //! Only semantic changes append events; poll timestamps remain in the cache.
 use super::*;
+use crate::changer::element::{ElementAddressMap, ElementType};
 use crate::managed_catalog::DeviceClaim;
 use crate::managed_catalog::drive_ownership::recall::inventory_changer_at;
 use serde::{Deserialize, Serialize};
@@ -333,7 +334,7 @@ fn input(serial: &str, owner: u64, value: &Value) -> Result<Observation> {
         }
         names.push("slot_layout");
     }
-    if let Some(map) = value.get("move_map") {
+    let move_map = if let Some(map) = value.get("move_map") {
         if !fields(
             map,
             &[
@@ -359,19 +360,35 @@ fn input(serial: &str, owner: u64, value: &Value) -> Result<Observation> {
         {
             return Err(CatalogError::Invalid("带库库存搬带布局无效"));
         }
-        for field in ["unavailable_storage", "unavailable_drives", "deposit_slots"] {
+        let map: ElementAddressMap = serde_json::from_value(map.clone())
+            .map_err(|_| CatalogError::Invalid("带库库存搬带布局无效"))?;
+        map.validate_ranges().map_err(CatalogError::Invalid)?;
+        if map.resource_count() > crate::logical_library::MAX_RESOURCES {
+            return Err(CatalogError::Invalid("机械手库存资源总数超过上限"));
+        }
+        for (field, kind) in [
+            ("unavailable_storage", ElementType::Storage),
+            ("unavailable_drives", ElementType::DataTransfer),
+            ("deposit_slots", ElementType::ImportExport),
+        ] {
             if let Some(addresses) = value.get(field) {
-                if !addresses
-                    .as_array()
-                    .is_some_and(|items| items.iter().all(|v| number(v, u16::MAX.into())))
-                {
+                if !addresses.as_array().is_some_and(|items| {
+                    items.iter().all(|v| {
+                        v.as_u64()
+                            .and_then(|n| u16::try_from(n).ok())
+                            .is_some_and(|address| map.contains(kind, address))
+                    })
+                }) {
                     return Err(CatalogError::Invalid("库存槽位能力清单无效"));
                 }
                 names.push(field);
             }
         }
         names.push("move_map");
-    }
+        Some(map)
+    } else {
+        None
+    };
     if !fields(value, &names)
         || !number(&value["num_of_slots"], u16::MAX.into())
         || !number(&value["num_of_ieslots"], u16::MAX.into())
@@ -452,6 +469,20 @@ fn input(serial: &str, owner: u64, value: &Value) -> Result<Observation> {
     let mut observation: Observation = serde_json::from_value(inventory)
         .map_err(|_| CatalogError::Invalid("带库观测字段类型无效"))?;
     normalize(&mut observation, serial, owner)?;
+    if let Some(map) = move_map
+        && (observation
+            .drives
+            .iter()
+            .any(|drive| !map.contains(ElementType::DataTransfer, drive.address))
+            || observation.volumes.iter().any(|volume| {
+                ElementType::from_u8(volume.element_type)
+                    .is_none_or(|kind| !map.contains(kind, volume.address))
+            }))
+    {
+        return Err(CatalogError::Invalid(
+            "带库库存元素类型或地址与搬带布局不符",
+        ));
+    }
     Ok(observation)
 }
 fn inventory_view(observation: &Observation) -> Value {
@@ -1994,8 +2025,14 @@ impl ManagedCatalog {
         placements: Option<&BTreeMap<u16, [u8; 24]>>,
         gateway: Option<(Uuid, bool)>,
     ) -> Result<()> {
-        let discovery = gateway.map(|(domain, robot_only)| (domain, robot_only, Uuid::new_v4()));
         validate_element_placements(serial, claim, value, placements)?;
+        let discovery = gateway
+            .map(|(domain, robot_only)| {
+                management::shared_ie::SharedIeLayout::for_discovery(value, robot_only)
+                    .map(|layout| (domain, layout))
+            })
+            .transpose()?;
+        let discovery = discovery.as_ref();
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
@@ -2031,9 +2068,9 @@ impl ManagedCatalog {
                         }
                         // Ownership checks are read-only. Preserve their domain errors.
                         // Once discovery can stage index writes, any error must abort.
-                        if let Some((domain, robot_only, generation)) = discovery {
+                        if let Some((domain, layout)) = discovery {
                             management::shared_ie::discover_at(
-                                &tr, ns, serial, value, domain, robot_only, generation,
+                                &tr, ns, serial, value, *domain, layout,
                             )
                             .await
                             .map_err(notifications::atomic_error)?;
