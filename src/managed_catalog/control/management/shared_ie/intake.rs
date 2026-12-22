@@ -478,6 +478,9 @@ async fn candidate(
         };
         let Some(address) = selected else {
             return Ok(Admission::Claim(Box::new(Waiting {
+                assignment: Some(waiting::OriginalAssignment {
+                    value: assignment.as_ref().map(TapeAssignment::to_json),
+                }),
                 known: !first_intake,
                 request: request.clone(),
                 principal,
@@ -983,6 +986,14 @@ impl ManagedCatalog {
                     && task.started_by(claim)
                     && matches!(task.phase, IntakePhase::Moving { command: saved, .. } if saved == command) =>
             {
+                if ManagedCatalog::verified_assignment(&tr, serial, &task.plan.barcode)
+                    .await?
+                    .as_ref()
+                    .map(TapeAssignment::to_json)
+                    != task.assignment
+                {
+                    return Ok(false);
+                }
                 let identity = task.media_identity.ok_or(CatalogError::Incomplete)?;
                 match history::check_identity(&tr, serial, &task.plan.barcode, identity, false)
                     .await

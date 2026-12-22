@@ -3,7 +3,17 @@ use super::*;
 
 #[derive(Clone, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub(super) struct OriginalAssignment {
+    pub(super) value: Option<Value>,
+}
+
+#[derive(Clone, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Waiting {
+    // Missing means a legacy claim without assignment evidence. A present
+    // wrapper with value: null explicitly proves an unassigned medium.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) assignment: Option<OriginalAssignment>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) known: bool,
     pub(in super::super) request: IntakeRequest,
@@ -291,6 +301,10 @@ impl Waiting {
             && Some(self.identity) == task.media_identity
             && self.barcode == task.plan.barcode
             && self.history_revision == task.history_revision
+            && self
+                .assignment
+                .as_ref()
+                .is_some_and(|original| original.value == task.assignment)
             && self.known != task.first_intake
     }
 }
@@ -474,6 +488,10 @@ impl ManagedCatalog {
                                 finish(&tr, &mut wait, ClaimPhase::Expired).await?;
                                 continue;
                             }
+                            if wait.assignment.is_none() {
+                                finish(&tr, &mut wait, ClaimPhase::ClaimEnded).await?;
+                                continue;
+                            }
                             let task = match candidate(
                                 &inventory,
                                 wait.domain,
@@ -483,17 +501,12 @@ impl ManagedCatalog {
                             )
                             .await
                             {
-                                Ok(Admission::Claim(_)) => continue,
-                                Ok(Admission::Task(task))
-                                    if task.first_intake != wait.known
-                                        && task.history_revision == wait.history_revision
-                                        && task.layout == wait.layout
-                                        && task.placement == wait.placement
-                                        && task.media_identity == Some(wait.identity)
-                                        && task.plan.source.address == wait.source =>
+                                Ok(Admission::Claim(fresh))
+                                    if fresh.assignment == wait.assignment =>
                                 {
-                                    task
+                                    continue;
                                 }
+                                Ok(Admission::Task(task)) if wait.matches_task(&task) => task,
                                 Err(err) if keep_waiting(&err) => continue,
                                 Err(err)
                                     if !matches!(
@@ -629,6 +642,7 @@ async fn fifo_uses_durable_order_and_ends_only_the_frozen_deposit() {
     for (source, order) in [(101, 3), (102, 2), (103, 1)] {
         let id = Uuid::new_v4();
         let wait = Waiting {
+            assignment: None,
             known: false,
             request: IntakeRequest {
                 version: None,
@@ -696,6 +710,7 @@ async fn intake_expiry_pages_wrap_at_full_capacity() {
         let id = Uuid::new_v4();
         let generation = Uuid::new_v4();
         let wait = Waiting {
+            assignment: None,
             known: false,
             request: IntakeRequest {
                 version: None,
@@ -988,6 +1003,12 @@ async fn ready_intake_survives_corrupt_and_foreign_waiting_indexes() {
         .await
         .unwrap()
         .unwrap();
+    assert!(
+        saved
+            .assignment
+            .as_ref()
+            .is_some_and(|original| original.value.is_none())
+    );
     let mut foreign = saved.clone();
     foreign.request.request_id = Uuid::new_v4();
     foreign.domain = Uuid::new_v4();
@@ -1120,4 +1141,309 @@ async fn ready_intake_survives_corrupt_and_foreign_waiting_indexes() {
             .len(),
         513
     );
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn waiting_intake_requires_original_assignment() {
+    use super::super::tests::new_physical_library;
+    use crate::managed_catalog::control::{
+        ActivePoolCreation, PoolPolicy, PoolRecord, VolumePlacement, active_pools, assignment_key,
+        barcode_key, encode_assignment_state, encode_namespace_assignment, encode_placement,
+        namespace_assignment_key, placement_key,
+    };
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (serial, domain, ns, route, claim) = new_physical_library(&catalog).await;
+    let principal = Uuid::new_v4();
+    let barcode = "WAITL8";
+    let pool = Uuid::new_v4();
+    let volume = Uuid::new_v4();
+    let identity = Uuid::new_v4();
+    let deposit = door::Deposit {
+        generation: Uuid::new_v4(),
+        layout: Uuid::new_v4(),
+        barcode: barcode.into(),
+        placement: [7; 24],
+        quarantined: false,
+        media_identity: Some(identity),
+    };
+    let map = ElementAddressMap {
+        transport_start: 0,
+        transport_count: 1,
+        storage_start: 1001,
+        storage_count: 4,
+        ie_start: 101,
+        ie_count: 1,
+        dt_start: 1,
+        dt_count: 1,
+    };
+    let tr = catalog.db.create_trx().unwrap();
+    let pool_record = PoolRecord {
+        id: pool,
+        library_serial: serial.clone(),
+        name: "waiting-test".into(),
+        file_limit: 1,
+        created_at_millis: 1,
+        policy: PoolPolicy::default(),
+        revision: 1,
+    };
+    assert!(matches!(
+        active_pools::create_pool_at(&tr, ns, None, false, false, &pool_record)
+            .await
+            .unwrap(),
+        ActivePoolCreation::Created(_)
+    ));
+    tr.set(
+        &namespace_assignment_key(ns, pool, &serial, barcode),
+        &encode_namespace_assignment(&serial, barcode),
+    );
+    let assignment = assignment_key(&serial, barcode);
+    tr.set(
+        &assignment,
+        &encode_assignment_state(ns, pool, Some(volume), 1, false, false),
+    );
+    tr.set(&barcode_key(&serial, barcode), volume.as_bytes());
+    tr.set(
+        &placement_key(volume),
+        &encode_placement(&VolumePlacement {
+            namespace: ns,
+            pool_id: pool,
+            volume_id: volume,
+            library_serial: serial.clone(),
+            barcode: barcode.into(),
+        }),
+    );
+    write(&tr, &door::deposit_key(&serial, 101), &deposit).unwrap();
+    write(
+        &tr,
+        &physical_key(&serial, b'l', &[]),
+        &SharedIeLayout {
+            robot_only: false,
+            generation: deposit.layout,
+            slots: BTreeSet::from([101]),
+        },
+    )
+    .unwrap();
+    history::record(
+        &tr,
+        &serial,
+        &SharedExport {
+            namespace: ns,
+            operation: Uuid::new_v4(),
+            principal,
+            logical_library: None,
+            layout: deposit.layout,
+            plan: MovePlan {
+                version: 1,
+                barcode: barcode.into(),
+                captured_at: chrono::Utc::now().to_rfc3339(),
+                map: map.clone(),
+                source: MoveLocation {
+                    address: 1001,
+                    kind: MoveLocationKind::Storage,
+                    drive_serial: None,
+                },
+                destination: MoveLocation {
+                    address: 101,
+                    kind: MoveLocationKind::ImportExport,
+                    drive_serial: None,
+                },
+                home_address: Some(1001),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    tr.commit().await.unwrap();
+    let mut inventory = json!({
+        "library_serial":serial,"owner":claim.node,"round":claim.round,
+        "observed_at":chrono::Utc::now().to_rfc3339(),
+        "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
+        "num_of_slots":map.storage_count,"num_of_ieslots":map.ie_count,
+        "slot_layout":{"storage_start":map.storage_start,"ie_start":map.ie_start},"move_map":map,
+        "unavailable_storage":[1001,1002,1003,1004],
+        "volumes":[{"barcode":barcode,"address":101,"element_type":3,"medium_type":1,
+            "source_address":null,"home_slot":null,"media_identity":identity}],
+        "drives":[{"serial":format!("DRV-{serial}"),"address":1,"barcode":null}]
+    });
+    let placements = BTreeMap::from([(101, deposit.placement)]);
+    catalog
+        .record_changer_inventory_sample(&serial, route, claim, &inventory, Some(&placements))
+        .await
+        .unwrap();
+    let routes = BTreeMap::from([(serial.clone(), route)]);
+    let input = PrepareIntake {
+        management_domain: domain,
+        request_id: Uuid::new_v4(),
+        library: serial.clone(),
+        barcode: barcode.into(),
+    };
+    let scope = catalog.intake_scope(&routes, &input).await.unwrap();
+    let proof = catalog
+        .prepare_intake(&routes, principal, &input, &scope)
+        .await
+        .unwrap();
+    let request = IntakeRequest {
+        version: Some(2),
+        management_domain: Some(domain),
+        source_proofs: Some(serde_json::from_value(proof["source_proofs"].clone()).unwrap()),
+        request_id: input.request_id,
+        logical_library: None,
+        physical_library: Some(serial.clone()),
+        handoff_generation: None,
+        deposit_generation: Some(deposit.generation),
+    };
+    let admission = catalog
+        .ie_intake_preview(&serial, route, domain, principal, barcode, &request)
+        .await
+        .unwrap();
+    assert!(matches!(admission, Admission::Claim(_)));
+    catalog.request_ie_intake(route, &admission).await.unwrap();
+    // A policy revision changes while the original medium and home are unchanged.
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(
+        &assignment,
+        &encode_assignment_state(ns, pool, Some(volume), 2, false, false),
+    );
+    tr.commit().await.unwrap();
+    assert!(
+        catalog
+            .arm_claim(route, &serial, claim)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let tr = catalog.db.create_trx().unwrap();
+    let saved = current(&tr, ns, &serial, request.request_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(saved.phase == ClaimPhase::ClaimEnded);
+    let stored = saved.assignment.as_ref().unwrap().value.as_ref().unwrap();
+    assert_eq!(stored["pool"], pool.to_string());
+    assert_eq!(stored["volume"], volume.to_string());
+    assert_eq!(stored["revision"], 1);
+    assert_eq!(stored["online"], false);
+    assert!(tr.get(&index(&serial, 101), false).await.unwrap().is_none());
+    assert!(
+        tr.get(&native_device::library_gate(ns, &serial), false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    drop(tr);
+
+    let new_wait = || async {
+        let mut next = request.clone();
+        next.request_id = Uuid::new_v4();
+        let input = PrepareIntake {
+            management_domain: domain,
+            request_id: next.request_id,
+            library: serial.clone(),
+            barcode: barcode.into(),
+        };
+        let proof = catalog
+            .prepare_intake(&routes, principal, &input, &scope)
+            .await
+            .unwrap();
+        next.source_proofs = Some(serde_json::from_value(proof["source_proofs"].clone()).unwrap());
+        let admission = catalog
+            .ie_intake_preview(&serial, route, domain, principal, barcode, &next)
+            .await
+            .unwrap();
+        assert!(matches!(admission, Admission::Claim(_)));
+        catalog.request_ie_intake(route, &admission).await.unwrap();
+        next
+    };
+
+    // An old record with no persisted assignment can be queried and
+    // replayed, but never acquire a mechanical gate after upgrade.
+    let legacy = new_wait().await;
+    let tr = catalog.db.create_trx().unwrap();
+    let mut saved = current(&tr, ns, &serial, legacy.request_id)
+        .await
+        .unwrap()
+        .unwrap();
+    saved.assignment = None;
+    write(&tr, &key(&serial, legacy.request_id), &saved).unwrap();
+    tr.commit().await.unwrap();
+    let replay = catalog
+        .ie_intake_preview(&serial, route, domain, principal, barcode, &legacy)
+        .await
+        .unwrap();
+    assert!(
+        matches!(replay, Admission::Claim(wait) if wait.assignment.is_none() && wait.phase == ClaimPhase::WaitingResource)
+    );
+    assert!(
+        catalog
+            .arm_claim(route, &serial, claim)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let tr = catalog.db.create_trx().unwrap();
+    let legacy = current(&tr, ns, &serial, legacy.request_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(legacy.phase == ClaimPhase::ClaimEnded && legacy.assignment.is_none());
+    assert!(tr.get(&index(&serial, 101), false).await.unwrap().is_none());
+    assert!(
+        tr.get(&native_device::library_gate(ns, &serial), false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(tr);
+
+    // A new claim with the current assignment can arm the original home.
+    let valid = new_wait().await;
+    inventory["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+    inventory["unavailable_storage"] = json!([]);
+    catalog
+        .record_changer_inventory_sample(&serial, route, claim, &inventory, Some(&placements))
+        .await
+        .unwrap();
+    let mut task = catalog
+        .arm_claim(route, &serial, claim)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.request.request_id, valid.request_id);
+    assert_eq!(task.plan.destination.address, 1001);
+    assert_eq!(task.assignment.as_ref().unwrap()["revision"], 2);
+
+    // Seed the durable intent for the final preflight without issuing a
+    // device command. A later revision change must revoke MOVE permission.
+    let command = Uuid::new_v4();
+    task.phase = IntakePhase::Moving {
+        command,
+        lock: [8; 24],
+    };
+    let tr = catalog.db.create_trx().unwrap();
+    save(&tr, &task).unwrap();
+    tr.commit().await.unwrap();
+    assert!(
+        catalog
+            .ie_intake_move_allowed(route, claim, &serial, valid.request_id, command)
+            .await
+            .unwrap()
+    );
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(
+        &assignment,
+        &encode_assignment_state(ns, pool, Some(volume), 3, false, true),
+    );
+    tr.commit().await.unwrap();
+    assert!(
+        !catalog
+            .ie_intake_move_allowed(route, claim, &serial, valid.request_id, command)
+            .await
+            .unwrap()
+    );
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(pending_at(&tr, ns, &serial).await.unwrap().as_ref() == Some(&task));
 }
