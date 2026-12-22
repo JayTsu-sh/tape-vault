@@ -604,9 +604,19 @@ async fn cancel_queued_at(
     request: &ManagementRequest,
     mut value: Value,
 ) -> Result<Value> {
-    value["status"] = json!("cancelled");
+    let expired = if value["status"] == "queued" {
+        moves::expired_drive_result(tr, serial, request).await?
+    } else {
+        None
+    };
+    if let Some(result) = expired {
+        value["status"] = json!("failed");
+        value["result"] = result;
+    } else {
+        value["status"] = json!("cancelled");
+        value["result"] = json!({"cancelled":true});
+    }
     value["owner_epoch"] = json!(owner);
-    value["result"] = json!({"cancelled":true});
     value["completed_at_millis"] =
         json!(now().max(value["created_at_millis"].as_u64().expect("validated time")));
     write_task(tr, request, &value).await?;

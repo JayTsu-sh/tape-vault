@@ -462,8 +462,8 @@ pub(in crate::managed_catalog::control::management) async fn queued_child_at(
     // timed-out checks yield. Ready children retain their original order.
     pending.sort_unstable_by_key(|(_, binding)| binding.queue_order);
     for (operation, binding) in pending {
-        // Only the independent expiry transaction may reject a timed-out
-        // waiter. It settles both the queued child and the parent receipt.
+        // Skip expired waiters. Expiry, cancellation or an in-flight
+        // preparation failure can settle the original queued child.
         if now / 1000 >= binding.queue_deadline
             || binding
                 .retry
@@ -779,20 +779,21 @@ pub(super) async fn cancel(
     serial: &str,
     path: &DriveReturn,
     operation: Uuid,
-) -> Result<bool> {
+) -> Result<Option<Value>> {
     let Some((task, _)) = receipt(tr, serial, path, operation).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     let request = ManagementRequest::parse(task["request"].clone())?;
     if task["status"] == "running" && task["execution"]["phase"] == "prepared" {
         moves::request_prepared_drive_cancel(tr, serial, &request, &path.plan).await?;
-        return Ok(false);
+        return Ok(None);
     }
     if task["status"] != "queued" {
-        return Ok(false);
+        return Ok(None);
     }
-    cancel_queued_at(tr, serial, path.mount.changer_claim.round, &request, task).await?;
-    Ok(true)
+    let settled =
+        cancel_queued_at(tr, serial, path.mount.changer_claim.round, &request, task).await?;
+    Ok(Some(settled))
 }
 
 impl ManagedCatalog {
@@ -1119,4 +1120,218 @@ async fn drive_resolution_uses_current_mount_and_rechecks_each_attempt() {
     .unwrap()
     .unwrap();
     assert_eq!(retry.reason.as_deref(), Some("source_unverified"));
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn expired_queued_drive_returns_keep_the_same_terminal_reason() {
+    use super::super::tests::physical_library_in;
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let domain = Uuid::new_v4();
+    for action in [
+        "cancel",
+        "failure",
+        "sweep",
+        "cancel-vs-sweep",
+        "failure-vs-sweep",
+        "cancel-before-deadline",
+    ] {
+        let (serial, _, ns, route, claim) = physical_library_in(&catalog, domain).await;
+        let barcode = "T001L8";
+        let drive = format!("DRV-{serial}");
+        let map = catalog
+            .mounted_home_fixture(ns, &serial, &drive, barcode, Uuid::new_v4(), true)
+            .await;
+        // Unassigned media can occupy a drive whose catalog owner is idle.
+        let tr = catalog.db.create_trx().unwrap();
+        let key = crate::managed_catalog::drive_ownership::owner_key(ns, &serial, &drive);
+        let mut owner = crate::managed_catalog::drive_ownership::current(&tr, &key)
+            .await
+            .unwrap()
+            .unwrap();
+        owner.phase = crate::managed_catalog::drive_ownership::Phase::Idle;
+        crate::managed_catalog::drive_ownership::store(&tr, &key, owner).unwrap();
+        tr.commit().await.unwrap();
+        let inventory = json!({
+            "library_serial":serial, "owner":claim.node, "round":claim.round,
+            "observed_at":chrono::Utc::now().to_rfc3339(),
+            "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
+            "num_of_slots":map.storage_count,"num_of_ieslots":map.ie_count,
+            "slot_layout":{"storage_start":map.storage_start,"ie_start":map.ie_start},
+            "move_map":map,
+            "volumes":[{"barcode":barcode,"address":map.dt_start,"element_type":4,
+                "medium_type":1,"source_address":null,"home_slot":null,"media_identity":Uuid::new_v4()}],
+            "drives":[{"serial":drive,"address":map.dt_start,"barcode":barcode}]
+        });
+        catalog
+            .record_changer_inventory_sample(
+                &serial,
+                route,
+                claim,
+                &inventory,
+                Some(&BTreeMap::from([(map.dt_start, [7; 24])])),
+            )
+            .await
+            .unwrap();
+        let request = PrepareMoveBatch {
+            management_domain: domain,
+            request_id: Uuid::new_v4(),
+            barcodes: vec![barcode.into()],
+            location: "homeslot".into(),
+            library: Some(serial.clone()),
+            pool: None,
+        };
+        let principal = Uuid::new_v4();
+        let routes = BTreeMap::from([(serial.clone(), route)]);
+        let preview = catalog
+            .preview_move_batch(&routes, principal, &request)
+            .await
+            .unwrap();
+        let prepared = catalog
+            .prepare_move_batch(&routes, principal, &request, &preview, &BTreeSet::new())
+            .await
+            .unwrap();
+        assert_eq!(prepared["items"][0]["state"], "prepared", "{prepared}");
+        let proofs = serde_json::from_value(prepared["source_proofs"].clone()).unwrap();
+        let preview = catalog
+            .preview_prepared_move_batch(principal, &request)
+            .await
+            .unwrap();
+        let (accepted, _) = catalog
+            .submit_move_batch(&routes, principal, &request, &preview, &proofs)
+            .await
+            .unwrap();
+        assert_eq!(
+            accepted["items"][0]["state"], "waiting_resource",
+            "{accepted}"
+        );
+        let batch = Uuid::parse_str(
+            accepted["batch_id"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("batch-")
+                .unwrap(),
+        )
+        .unwrap();
+        let operation: Uuid =
+            serde_json::from_value(accepted["items"][0]["item_id"].clone()).unwrap();
+        let key = accepted_key(domain, principal, batch);
+        let tr = catalog.db.create_trx().unwrap();
+        let saved: AcceptedBatch = read(&tr, &key).await.unwrap().unwrap();
+        let order = saved.items[0].queue_order.unwrap();
+        let path = saved.prepared.items[0].resolution.drive.clone().unwrap();
+        drop(tr);
+        assert!(
+            catalog
+                .try_queue_drive_return(route, &serial, claim, order, operation)
+                .await
+                .unwrap()
+        );
+        let tr = catalog.db.create_trx().unwrap();
+        let mut saved: AcceptedBatch = read(&tr, &key).await.unwrap().unwrap();
+        let binding_key = binding_key(&serial, operation);
+        let mut binding: DriveReturnBinding = read(&tr, &binding_key).await.unwrap().unwrap();
+        let child = path.request(&serial, binding.epoch, operation).unwrap();
+        if action != "cancel-before-deadline" {
+            saved.queue_deadline = chrono::Utc::now().timestamp() - 10;
+            binding.queue_deadline = saved.queue_deadline;
+            write(&tr, &key, &saved).unwrap();
+            write(&tr, &binding_key, &binding).unwrap();
+        }
+        tr.commit().await.unwrap();
+        match action {
+            "cancel" | "cancel-before-deadline" => {
+                catalog
+                    .cancel_move_batch(domain, principal, batch, Some(operation))
+                    .await
+                    .unwrap();
+            }
+            "failure" => {
+                catalog
+                    .note_changer_move_failure(&serial, route, claim, &child, false, "准备失败")
+                    .await
+                    .unwrap();
+            }
+            "sweep" => {
+                catalog
+                    .expire_ie_waiters(route, &serial, claim)
+                    .await
+                    .unwrap();
+            }
+            "cancel-vs-sweep" => {
+                let (cancel, sweep) = tokio::join!(
+                    catalog.cancel_move_batch(domain, principal, batch, Some(operation)),
+                    catalog.expire_ie_waiters(route, &serial, claim),
+                );
+                cancel.unwrap();
+                sweep.unwrap();
+            }
+            "failure-vs-sweep" => {
+                let (failure, sweep) = tokio::join!(
+                    catalog.note_changer_move_failure(
+                        &serial,
+                        route,
+                        claim,
+                        &child,
+                        false,
+                        "准备失败"
+                    ),
+                    catalog.expire_ie_waiters(route, &serial, claim),
+                );
+                failure.unwrap();
+                sweep.unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let tr = catalog.db.create_trx().unwrap();
+        let task = read_task(&tr, &serial, &child).await.unwrap();
+        assert!(
+            tr.get(&queue_key(&serial, order), false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            tr.get(
+                &identity_key(ns, &serial, b'q', child.epoch(), operation),
+                false
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert!(moves::pending_at(&tr, ns, &serial).await.unwrap().is_none());
+        let receipt = catalog
+            .get_move_batch(domain, principal, batch, Some(operation))
+            .await
+            .unwrap()
+            .unwrap();
+        if action == "cancel-before-deadline" {
+            assert_eq!(task["status"], "cancelled", "{action}");
+            assert_eq!(receipt["state"], "cancelled", "{action}");
+        } else {
+            assert_eq!(task["status"], "failed", "{action}: {task}");
+            assert_eq!(
+                task["result"]["reason"], "queue_deadline_exceeded",
+                "{action}"
+            );
+            assert_eq!(task["result"]["effects"], "not_started", "{action}");
+            assert_eq!(receipt["state"], "rejected", "{action}");
+            assert_eq!(receipt["reason"], "queue_deadline_exceeded", "{action}");
+        }
+        let replay = catalog
+            .cancel_move_batch(domain, principal, batch, Some(operation))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt, replay);
+        let batch_receipt = catalog
+            .get_move_batch(domain, principal, batch, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch_receipt["items"][0], receipt);
+    }
 }
