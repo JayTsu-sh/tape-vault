@@ -1134,6 +1134,7 @@ async fn expired_queued_drive_returns_keep_the_same_terminal_reason() {
         "cancel",
         "failure",
         "sweep",
+        "notification-corruption",
         "cancel-vs-sweep",
         "failure-vs-sweep",
         "cancel-before-deadline",
@@ -1241,7 +1242,6 @@ async fn expired_queued_drive_returns_keep_the_same_terminal_reason() {
             write(&tr, &binding_key, &binding).unwrap();
         }
         tr.commit().await.unwrap();
-        let cursor = Default::default();
         match action {
             "cancel" | "cancel-before-deadline" => {
                 catalog
@@ -1257,14 +1257,61 @@ async fn expired_queued_drive_returns_keep_the_same_terminal_reason() {
             }
             "sweep" => {
                 catalog
-                    .expire_ie_waiters(route, &serial, claim, &cursor)
+                    .expire_ie_waiters(route, &serial, claim, domain, false, None)
                     .await
                     .unwrap();
+            }
+            "notification-corruption" => {
+                // write_task stages the child and its queue deletion before
+                // appending the notification. Force that last step to fail.
+                let mut notify = crate::managed_catalog::key(b'~');
+                notify.extend_from_slice(ns.as_bytes());
+                append_component(&mut notify, serial.as_bytes());
+                notify.push(b'h');
+                let task_key = identity_key(ns, &serial, b'o', child.epoch(), operation);
+                let child_queue = identity_key(ns, &serial, b'q', child.epoch(), operation);
+                let physical_queue = queue_key(&serial, order);
+                let keys = [&task_key, &child_queue, &physical_queue, &key, &binding_key];
+                let tr = catalog.db.create_trx().unwrap();
+                let mut original = Vec::new();
+                for key in keys {
+                    original.push(tr.get(key, false).await.unwrap().unwrap().to_vec());
+                }
+                let head = tr.get(&notify, false).await.unwrap().unwrap().to_vec();
+                tr.set(&notify, b"invalid notification head");
+                tr.commit().await.unwrap();
+                assert_eq!(
+                    catalog
+                        .expire_ie_waiters(route, &serial, claim, domain, false, None)
+                        .await
+                        .unwrap(),
+                    (None, 1)
+                );
+                let tr = catalog.db.create_trx().unwrap();
+                for (key, original) in keys.into_iter().zip(original) {
+                    assert_eq!(
+                        tr.get(key, false).await.unwrap().unwrap().as_ref(),
+                        original.as_slice()
+                    );
+                }
+                assert_eq!(
+                    tr.get(&notify, false).await.unwrap().unwrap().as_ref(),
+                    b"invalid notification head"
+                );
+                tr.set(&notify, &head);
+                tr.commit().await.unwrap();
+                assert_eq!(
+                    catalog
+                        .expire_ie_waiters(route, &serial, claim, domain, false, None)
+                        .await
+                        .unwrap(),
+                    (None, 0)
+                );
             }
             "cancel-vs-sweep" => {
                 let (cancel, sweep) = tokio::join!(
                     catalog.cancel_move_batch(domain, principal, batch, Some(operation)),
-                    catalog.expire_ie_waiters(route, &serial, claim, &cursor),
+                    catalog.expire_ie_waiters(route, &serial, claim, domain, false, None),
                 );
                 cancel.unwrap();
                 sweep.unwrap();
@@ -1279,7 +1326,7 @@ async fn expired_queued_drive_returns_keep_the_same_terminal_reason() {
                         false,
                         "准备失败"
                     ),
-                    catalog.expire_ie_waiters(route, &serial, claim, &cursor),
+                    catalog.expire_ie_waiters(route, &serial, claim, domain, false, None),
                 );
                 failure.unwrap();
                 sweep.unwrap();

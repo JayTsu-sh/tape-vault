@@ -51,7 +51,7 @@ pub(crate) struct IntakeTask {
     pub(super) refusal: Option<CleanupReason>,
     claim: DeviceClaim,
     pub(super) domain: Uuid,
-    namespace: Uuid,
+    pub(super) namespace: Uuid,
     layout: Uuid,
     pub(super) deposit: Uuid,
     pub(super) assignment: Option<Value>,

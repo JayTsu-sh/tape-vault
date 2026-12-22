@@ -1997,6 +1997,34 @@ async fn reconcile_waiter(
 ) -> Result<()> {
     let (key, mut batch, pos) = dispatch::indexed(tr, idx).await?;
     let item = &mut batch.items[pos];
+    let resolution = &batch.prepared.items[pos].resolution;
+    let bound = match (&resolution.source, &resolution.inbound, &resolution.drive) {
+        (Some(source), None, None) => {
+            source.namespace == ns
+                && idx.handoff
+                    == source
+                        .returning
+                        .map(|(id, _)| (source.placement.address, id))
+        }
+        (None, Some(task), None) => {
+            task.namespace == ns && idx.handoff == Some((task.plan.source.address, task.deposit))
+        }
+        (None, None, Some(path)) => path.namespace == ns && idx.handoff.is_none(),
+        _ => false,
+    };
+    if !bound
+        || item
+            .queue_order
+            .is_none_or(|n| queue_key(serial, n) != queue)
+        || resolution
+            .scope
+            .as_ref()
+            .is_none_or(|s| s.library_serial != serial)
+        || !(item.state == BatchItemState::WaitingResource
+            || (item.state == BatchItemState::Dispatching && resolution.drive.is_some()))
+    {
+        return Err(CatalogError::Corrupt("等待队列与原任务不符"));
+    }
     // A second return may have finished this mount while
     // the first child was backing off. The physical index
     // exists only until the child acquires the gate.
@@ -2013,17 +2041,6 @@ async fn reconcile_waiter(
     } else {
         return Ok(());
     };
-    if item
-        .queue_order
-        .is_none_or(|n| queue_key(serial, n) != queue)
-        || batch.prepared.items[pos]
-            .resolution
-            .scope
-            .as_ref()
-            .is_none_or(|s| s.library_serial != serial)
-    {
-        return Err(CatalogError::Corrupt("等待队列与原任务不符"));
-    }
     require_management_domain(tr, idx.domain).await?;
     if item.state == BatchItemState::Dispatching {
         let path = batch.prepared.items[pos]
@@ -2037,8 +2054,6 @@ async fn reconcile_waiter(
         if settled["result"]["reason"] == "queue_deadline_exceeded" {
             reason = "queue_deadline_exceeded";
         }
-    } else if item.state != BatchItemState::WaitingResource {
-        return Err(CatalogError::Corrupt("等待队列与原任务状态不符"));
     }
     *item = BatchItemResult::reject(reason);
     write(tr, &key, &batch)?;
@@ -2046,73 +2061,172 @@ async fn reconcile_waiter(
     Ok(())
 }
 
+async fn require_expiry_admission(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    claim: DeviceClaim,
+    domain: Uuid,
+) -> Result<bool> {
+    require_management_domain(tr, domain).await?;
+    if let Err(error) = handoff::drive::require_admitting(tr, ns, serial).await {
+        return if matches!(error.domain(), CatalogError::OwnerFenced) {
+            Ok(false)
+        } else {
+            Err(error)
+        };
+    }
+    rescan::require_changer_inflight_at(tr, ns, serial, claim).await?;
+    Ok(true)
+}
+
+async fn expire_waiter_row(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    domain: Uuid,
+    intake: bool,
+    now: i64,
+    (key, raw): (Vec<u8>, &[u8]),
+) -> Result<()> {
+    if intake {
+        return intake::waiting::expire_row(tr, ns, serial, domain, now, &key, raw).await;
+    }
+    let idx: QueuedItem =
+        serde_json::from_slice(raw).map_err(|_| CatalogError::Corrupt("归槽队列索引无效"))?;
+    if idx.domain != domain {
+        return Err(CatalogError::Corrupt("批次等待项的管理域不符"));
+    }
+    reconcile_waiter(tr, ns, serial, key, &idx, now, WaiterCheck::Inventory).await
+}
+
+// Only row-level errors are wrapped for rollback. A failed owner/domain check
+// or a transient database error must stop the sweep, not advance its cursor.
+fn corrupt_expiry_row(error: &CatalogError) -> bool {
+    matches!(error, CatalogError::Fdb(FdbBindingError::CustomError(_)))
+        && matches!(
+            error.domain(),
+            CatalogError::Corrupt(_) | CatalogError::Incomplete
+        )
+}
+
 impl ManagedCatalog {
-    // No admission or gate transfer here. Each index has an independent
-    // cursor so live earlier claims cannot starve expired later claims.
+    // Separate transactions and cursors per waiting index. In the normal case
+    // commit the bounded page together. If a corrupt row aborts that page,
+    // retry each current row in its own transaction, never commit partial
+    // mutations from a failed row, and leave its original bytes untouched.
     pub(crate) async fn expire_ie_waiters(
         &self,
         route: ActiveLibraryRoute,
         serial: &str,
         claim: DeviceClaim,
-        after: &[Option<Vec<u8>>; 2],
-    ) -> Result<[Option<Vec<u8>>; 2]> {
+        domain: Uuid,
+        intake: bool,
+        after: Option<&[u8]>,
+    ) -> Result<(Option<Vec<u8>>, usize)> {
         const LIMIT: usize = 16;
         let now = chrono::Utc::now().timestamp();
-        self.db
-            .run(|tr, _| async move {
-                requests::retry_result(
-                    async {
-                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
-                        let page = read_page(
-                            &tr,
-                            &physical_key(serial, b'q', &[]),
-                            after[0].as_deref(),
-                            LIMIT,
-                            false,
-                        )
-                        .await?;
-                        let claims = read_page(
-                            &tr,
-                            &physical_key(serial, 0x04, &[]),
-                            after[1].as_deref(),
-                            LIMIT,
-                            false,
-                        )
-                        .await?;
-                        if claims.items.is_empty() && page.items.is_empty() {
-                            return Ok(Default::default());
+        let prefix = physical_key(serial, if intake { 0x04 } else { b'q' }, &[]);
+        let page_result = self
+            .db
+            .run(|tr, _| {
+                let prefix = &prefix;
+                async move {
+                    requests::retry_result(
+                        async {
+                            let ns =
+                                routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                            let page = read_page(&tr, prefix, after, LIMIT, false).await?;
+                            if page.items.is_empty()
+                                || !require_expiry_admission(&tr, ns, serial, claim, domain).await?
+                            {
+                                return Ok(None);
+                            }
+                            for (key, raw) in page.items {
+                                expire_waiter_row(
+                                    &tr,
+                                    ns,
+                                    serial,
+                                    domain,
+                                    intake,
+                                    now,
+                                    (key, &raw),
+                                )
+                                .await
+                                .map_err(notifications::atomic_error)?;
+                            }
+                            Ok(page.next)
                         }
-                        if let Err(error) = handoff::drive::require_admitting(&tr, ns, serial).await
-                        {
-                            return if matches!(error.domain(), CatalogError::OwnerFenced) {
-                                Ok(Default::default())
-                            } else {
-                                Err(error)
-                            };
-                        }
-                        rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
-                        intake::waiting::expire_rows(&tr, ns, serial, now, claims.items).await?;
-                        for (queue, raw) in page.items {
-                            let idx: QueuedItem = serde_json::from_slice(&raw)
-                                .map_err(|_| CatalogError::Corrupt("归槽队列索引无效"))?;
-                            reconcile_waiter(
-                                &tr,
-                                ns,
-                                serial,
-                                queue,
-                                &idx,
-                                now,
-                                WaiterCheck::Inventory,
-                            )
-                            .await?;
-                        }
-                        Ok([page.next, claims.next])
-                    }
-                    .await
-                    .map_err(notifications::atomic_error),
-                )
+                        .await,
+                    )
+                }
             })
-            .await?
+            .await
+            .map_err(CatalogError::from)
+            .and_then(|result| result);
+        match page_result {
+            Ok(next) => return Ok((next, 0)),
+            Err(error) if corrupt_expiry_row(&error) => (),
+            Err(error) => return Err(error),
+        }
+
+        let tr = self.db.create_trx()?;
+        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+        let page = read_page(&tr, &prefix, after, LIMIT, false).await?;
+        if page.items.is_empty()
+            || !require_expiry_admission(&tr, ns, serial, claim, domain).await?
+        {
+            return Ok((None, 0));
+        }
+        drop(tr);
+        let mut skipped = 0;
+        for (key, _) in page.items {
+            let row_result = self
+                .db
+                .run(|tr, _| {
+                    let key = &key;
+                    async move {
+                        requests::retry_result(
+                            async {
+                                let ns =
+                                    routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                                if !require_expiry_admission(&tr, ns, serial, claim, domain).await?
+                                {
+                                    return Ok(false);
+                                }
+                                if let Some(raw) = tr.get(key, false).await? {
+                                    expire_waiter_row(
+                                        &tr,
+                                        ns,
+                                        serial,
+                                        domain,
+                                        intake,
+                                        now,
+                                        (key.clone(), &raw),
+                                    )
+                                    .await
+                                    .map_err(notifications::atomic_error)?;
+                                }
+                                Ok(true)
+                            }
+                            .await,
+                        )
+                    }
+                })
+                .await
+                .map_err(CatalogError::from)
+                .and_then(|result| result);
+            match row_result {
+                Ok(true) => (),
+                Ok(false) => return Ok((None, skipped)),
+                Err(error) if corrupt_expiry_row(&error) => {
+                    skipped += 1;
+                    log::warn!("带库 {serial} 保留异常共享 I/E 等待记录：{error}");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((page.next, skipped))
     }
 
     pub(crate) async fn try_arm_queued_return(
@@ -2914,45 +3028,60 @@ async fn expiry_pages_advance_past_live_waits_while_mechanical_gate_is_busy() {
     let mut expired: AcceptedBatch = read(&tr, keys.last().unwrap()).await.unwrap().unwrap();
     expired.queue_deadline = chrono::Utc::now().timestamp() - 1;
     write(&tr, keys.last().unwrap(), &expired).unwrap();
+    let bad_batch = queue_key(&serial, 101);
+    let bad_claim = physical_key(&serial, 0x04, &101u16.to_be_bytes());
+    tr.set(&bad_batch, b"invalid batch index");
+    tr.set(&bad_claim, b"invalid claim index");
     tr.commit().await.unwrap();
 
     assert!(matches!(
         catalog.shared_export_work(&serial, route, claim, domain).await.unwrap(),
         dispatch::ExportWork::Waiting(jobs) if jobs.is_empty()
     ));
-    let mut cursor = Default::default();
-    for _ in 0..6 {
-        cursor = catalog
-            .expire_ie_waiters(route, &serial, claim, &cursor)
+    assert!(
+        catalog
+            .expire_ie_waiters(route, &serial, claim, Uuid::new_v4(), false, None)
+            .await
+            .is_err()
+    );
+    let (batch, intake) = tokio::join!(
+        catalog.expire_ie_waiters(route, &serial, claim, domain, false, None),
+        catalog.expire_ie_waiters(route, &serial, claim, domain, true, None),
+    );
+    let (next, skipped) = batch.unwrap();
+    assert!(next.is_some());
+    assert_eq!(skipped, 0);
+    let mut cursor = next;
+    assert_eq!(intake.unwrap(), (None, 1));
+    for _ in 1..6 {
+        let (next, skipped) = catalog
+            .expire_ie_waiters(route, &serial, claim, domain, false, cursor.as_deref())
             .await
             .unwrap();
-        assert!(cursor[0].is_some());
-        assert!(cursor[1].is_none());
+        assert!(next.is_some());
+        assert_eq!(skipped, 0);
+        cursor = next;
     }
     let tr = catalog.db.create_trx().unwrap();
-    let page = read_page(&tr, &physical_key(&serial, b'q', &[]), None, 100, false)
+    let page = read_page(&tr, &physical_key(&serial, b'q', &[]), None, 102, false)
         .await
         .unwrap();
-    assert_eq!(
-        page.items.len(),
-        100,
-        "live earlier pages must retain all later waiting work until its own sweep"
-    );
+    assert_eq!(page.items.len(), 101);
     assert_eq!(
         tr.get(&gate, false).await.unwrap().as_deref(),
         Some(mechanical.as_bytes())
     );
     drop(tr);
-    cursor = catalog
-        .expire_ie_waiters(route, &serial, claim, &cursor)
+    let (next, skipped) = catalog
+        .expire_ie_waiters(route, &serial, claim, domain, false, cursor.as_deref())
         .await
         .unwrap();
-    assert_eq!(cursor, [None, None]);
+    assert_eq!((next, skipped), (None, 1));
     let tr = catalog.db.create_trx().unwrap();
-    let page = read_page(&tr, &physical_key(&serial, b'q', &[]), None, 100, false)
+    let page = read_page(&tr, &physical_key(&serial, b'q', &[]), None, 102, false)
         .await
         .unwrap();
-    assert_eq!(page.items.len(), 96);
+    assert_eq!(page.items.len(), 97);
     let saved: AcceptedBatch = read(&tr, keys.last().unwrap()).await.unwrap().unwrap();
     assert!(
         saved
@@ -2967,20 +3096,34 @@ async fn expiry_pages_advance_past_live_waits_while_mechanical_gate_is_busy() {
         write(&tr, key, &live).unwrap();
     }
     tr.commit().await.unwrap();
+    cursor = None;
     for _ in 0..6 {
-        cursor = catalog
-            .expire_ie_waiters(route, &serial, claim, &cursor)
+        let (next, skipped) = catalog
+            .expire_ie_waiters(route, &serial, claim, domain, false, cursor.as_deref())
             .await
             .unwrap();
+        assert!(next.is_some());
+        assert_eq!(skipped, 0);
+        cursor = next;
     }
-    assert_eq!(cursor, [None, None]);
-    let tr = catalog.db.create_trx().unwrap();
-    assert!(
-        read_page(&tr, &physical_key(&serial, b'q', &[]), None, 1, false)
+    assert_eq!(
+        catalog
+            .expire_ie_waiters(route, &serial, claim, domain, false, cursor.as_deref())
             .await
-            .unwrap()
-            .items
-            .is_empty()
+            .unwrap(),
+        (None, 1)
+    );
+    let tr = catalog.db.create_trx().unwrap();
+    let page = read_page(&tr, &physical_key(&serial, b'q', &[]), None, 2, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.items,
+        vec![(bad_batch, b"invalid batch index".to_vec())]
+    );
+    assert_eq!(
+        tr.get(&bad_claim, false).await.unwrap().as_deref(),
+        Some(b"invalid claim index".as_slice())
     );
     assert_eq!(
         tr.get(&gate, false).await.unwrap().as_deref(),
