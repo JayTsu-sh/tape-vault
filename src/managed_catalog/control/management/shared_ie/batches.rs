@@ -964,6 +964,7 @@ fn queued_drive_failure_preserves_rejection_reason() {
     for reason in [
         "identity_unverified",
         "identity_revision_changed",
+        "queue_deadline_exceeded",
         "home_unverified",
         "home_conflict",
         "tape_blacklisted",
@@ -1012,8 +1013,10 @@ fn project_drive_return(item: &mut Value, task: &Value) {
             item["reason"] = if task["execution"]["cancel_requested"] == true {
                 json!("original_drive_mount_ended")
             } else if let Some(reason) = task["result"]["reason"].as_str().filter(|reason| {
-                matches!(*reason, "identity_unverified" | "identity_revision_changed")
-                    || moves::home_hold(reason)
+                matches!(
+                    *reason,
+                    "identity_unverified" | "identity_revision_changed" | "queue_deadline_exceeded"
+                ) || moves::home_hold(reason)
             }) {
                 json!(reason)
             } else {
@@ -1829,13 +1832,14 @@ impl ManagedCatalog {
                                         result.reason = Some("cancel_requested".into());
                                     } else if let (Some(path), Some(scope)) =
                                         (&original.resolution.drive, &original.resolution.scope)
-                                        && drive_return::cancel(
+                                        && let Some(settled) = drive_return::cancel(
                                             &tr,
                                             &scope.library_serial,
                                             path,
                                             original.item_id,
                                         )
                                         .await?
+                                        && settled["status"] == "cancelled"
                                     {
                                         result.state = BatchItemState::Cancelled;
                                     }
@@ -1996,7 +2000,7 @@ async fn reconcile_waiter(
     // A second return may have finished this mount while
     // the first child was backing off. The physical index
     // exists only until the child acquires the gate.
-    let reason = if now >= batch.queue_deadline {
+    let mut reason = if now >= batch.queue_deadline {
         "queue_deadline_exceeded"
     } else if item.state == BatchItemState::Dispatching
         && let Some(path) = &batch.prepared.items[pos].resolution.drive
@@ -2027,8 +2031,11 @@ async fn reconcile_waiter(
             .drive
             .as_ref()
             .ok_or(CatalogError::Corrupt("排队归槽缺少原驱动器路径"))?;
-        if !drive_return::cancel(tr, serial, path, idx.item).await? {
-            return Err(CatalogError::Corrupt("排队归槽子任务不在等待队列"));
+        let settled = drive_return::cancel(tr, serial, path, idx.item)
+            .await?
+            .ok_or(CatalogError::Corrupt("排队归槽子任务不在等待队列"))?;
+        if settled["result"]["reason"] == "queue_deadline_exceeded" {
+            reason = "queue_deadline_exceeded";
         }
     } else if item.state != BatchItemState::WaitingResource {
         return Err(CatalogError::Corrupt("等待队列与原任务状态不符"));

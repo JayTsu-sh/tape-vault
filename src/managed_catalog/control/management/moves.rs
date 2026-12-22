@@ -11,6 +11,26 @@ pub(in crate::managed_catalog) use drive::require_move_drive_record;
 pub(super) use drive::require_prepare_at;
 pub use plan::{MoveExecution, MoveLocation, MoveLocationKind, MovePhase, MovePlan};
 
+// Only a still queued drive return can expire without device effects.
+pub(super) async fn expired_drive_result(
+    tr: &Transaction,
+    serial: &str,
+    request: &ManagementRequest,
+) -> Result<Option<Value>> {
+    if request.value()["change"]["kind"] == "media-move"
+        && shared_ie::drive_return_binding_at(tr, serial, request)
+            .await?
+            .is_some_and(|binding| binding.queue_expired())
+    {
+        return Ok(Some(json!({
+            "error":"驱动器归槽等待期限已到",
+            "effects":"not_started",
+            "reason":"queue_deadline_exceeded"
+        })));
+    }
+    Ok(None)
+}
+
 pub(super) fn validate_execution(task: &Value, request: &ManagementRequest) -> Result<()> {
     if request.value()["change"]["kind"] != "media-move" {
         return Ok(());
@@ -1594,11 +1614,15 @@ impl ManagedCatalog {
                         task["owner_epoch"] = json!(owner);
                         task["completed_at_millis"] =
                             json!(now().max(task["created_at_millis"].as_u64().expect("time")));
-                        task["result"] = json!({"error":detail,"effects":"not_started"});
-                        if let Some((reason, _)) =
-                            move_policy_at(&tr, serial, request, None).await?.rejection
-                        {
-                            task["result"]["reason"] = json!(reason);
+                        if let Some(expired) = expired_drive_result(&tr, serial, request).await? {
+                            task["result"] = expired;
+                        } else {
+                            task["result"] = json!({"error":detail,"effects":"not_started"});
+                            if let Some((reason, _)) =
+                                move_policy_at(&tr, serial, request, None).await?.rejection
+                            {
+                                task["result"]["reason"] = json!(reason);
+                            }
                         }
                         write_task(&tr, request, &task).await?;
                         tr.clear(&identity_key(
