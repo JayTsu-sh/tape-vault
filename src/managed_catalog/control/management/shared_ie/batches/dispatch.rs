@@ -440,6 +440,32 @@ async fn library_available(tr: &Transaction, ns: Uuid, serial: &str) -> Result<b
     }
 }
 
+pub(super) async fn validated_waiter(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    domain: Uuid,
+    key: &[u8],
+    raw: &[u8],
+) -> Result<(QueuedItem, AcceptedBatch, usize)> {
+    let index: QueuedItem =
+        serde_json::from_slice(raw).map_err(|_| CatalogError::Corrupt("共享出库队列编码无效"))?;
+    if index.domain != domain {
+        return Err(CatalogError::Corrupt("共享 MOVE 等待项管理域不符"));
+    }
+    let (_, batch, pos) = indexed(tr, &index).await?;
+    validate_waiter_binding(ns, serial, key, &index, &batch, pos)?;
+    if tr
+        .get(&batch_operation_key(serial, index.item), false)
+        .await?
+        .as_deref()
+        != Some(index.batch.as_bytes().as_slice())
+    {
+        return Err(CatalogError::Corrupt("共享 MOVE 等待项目缺少批次绑定"));
+    }
+    Ok((index, batch, pos))
+}
+
 async fn recheck_source(
     tr: &Transaction,
     ns: Uuid,
@@ -504,25 +530,7 @@ impl ManagedCatalog {
             // No mutations or gate acquisition occur during this scan.
             // Skip only corrupt unarmed rows; leave their durable evidence
             // and all conflict checks of the eventual admission intact.
-            let candidate = async {
-                let index: QueuedItem = serde_json::from_slice(&raw)
-                    .map_err(|_| CatalogError::Corrupt("共享出库队列编码无效"))?;
-                if index.domain != domain {
-                    return Err(CatalogError::Corrupt("共享 MOVE 等待项管理域不符"));
-                }
-                let (_, batch, pos) = indexed(&tr, &index).await?;
-                validate_waiter_binding(ns, serial, &key, &index, &batch, pos)?;
-                if tr
-                    .get(&batch_operation_key(serial, index.item), false)
-                    .await?
-                    .as_deref()
-                    != Some(index.batch.as_bytes().as_slice())
-                {
-                    return Err(CatalogError::Corrupt("共享 MOVE 等待项目缺少批次绑定"));
-                }
-                Ok((index, batch, pos))
-            }
-            .await;
+            let candidate = validated_waiter(&tr, ns, serial, domain, &key, &raw).await;
             let (index, batch, pos) = match candidate {
                 Ok(candidate) => candidate,
                 Err(error)

@@ -734,6 +734,14 @@ impl ManagedCatalog {
                         }
                         require_direct_id(&tr, serial, task.request.request_id).await?;
                         waiting::require_free(&tr, serial, task.plan.source.address).await?;
+                        batches::require_batch_return_source_free(
+                            &tr,
+                            ns,
+                            serial,
+                            task.domain,
+                            task.plan.source.address,
+                        )
+                        .await?;
                         let current = match candidate(
                             &library_observations::MoveInventory::new(&tr, ns, serial),
                             task.domain,
