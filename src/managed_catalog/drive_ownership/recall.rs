@@ -2432,9 +2432,34 @@ mod tests {
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
         let tr = catalog.db.create_trx().unwrap();
         let ns = Uuid::new_v4();
-        let serial = "LIB";
+        let serial = &format!("LIB-{ns}");
+        let drive = format!("D-{ns}");
+        let LibraryOnboardOutcome::Admitted {
+            library,
+            route,
+            record,
+        } = catalog
+            .admit_library_onboard(LibraryOnboardInput {
+                namespace: ns,
+                changer_serial: serial.clone(),
+                drive_serials: vec![drive.clone()],
+                name: None,
+                changer_target_port: Some("0x500507630f001111".into()),
+                requested_changer_target_port: None,
+                auto_resume: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("new library expected")
+        };
+        catalog
+            .confirm_onboard_raft_registration(&library.to_library_config())
+            .await
+            .unwrap();
+        let online = catalog.mark_library_onboard_online(serial).await.unwrap();
         let mut plan = RecallPlan {
-            drive: "D1".into(),
+            drive: drive.clone(),
             claim: DeviceClaim {
                 node: 1,
                 round: 100,
@@ -2487,6 +2512,52 @@ mod tests {
             Some(recall.clone())
         );
 
+        tr.commit().await.unwrap();
+        // A stale onboarding snapshot cannot reopen FC switching while
+        // a single-drive recall owns the writer's eviction checkpoint.
+        for basis in [&record, &online] {
+            assert!(catalog.start_onboard_fc_switch(basis, None).await.is_err());
+        }
+        let next = RecallPhase::Unthreading { plan: plan.clone() };
+        let stale = DeviceClaim {
+            node: 1,
+            round: plan.claim.round - 1,
+        };
+        for (claim, expected) in [
+            (stale, CatalogError::OwnerFenced),
+            (plan.claim, CatalogError::Incomplete),
+        ] {
+            let error = catalog
+                .start_recall_unthreading(serial, route, claim, &recall, &next, None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(error.domain()),
+                std::mem::discriminant(&expected),
+                "{error:?}"
+            );
+        }
+        let tr = catalog.db.create_trx().unwrap();
+        assert_eq!(
+            pending(&tr, ns, serial).await.unwrap(),
+            Some(recall.clone())
+        );
+        let mut moved = recall.clone();
+        moved.phase = RecallPhase::Moved {
+            plan: plan.clone(),
+            changer: DeviceClaim { node: 2, round: 90 },
+        };
+        write(&tr, &key, &moved).unwrap();
+        let owner = DriveReadOwner {
+            drive,
+            claim: stale,
+            volume: recall.volume,
+        };
+        assert!(matches!(
+            require_recalled_at(&tr, serial, route, &owner).await,
+            Err(CatalogError::OwnerFenced)
+        ));
+        assert_eq!(pending(&tr, ns, serial).await.unwrap(), Some(moved));
         let old = plan.eviction.as_mut().unwrap();
         old.map.dt_count = 2;
         recall.phase = RecallPhase::Offered { plan: plan.clone() };
