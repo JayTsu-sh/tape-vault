@@ -98,8 +98,8 @@ impl<'a> TapeDrive<'a> {
     /// Under a fenced claim a reset must reach the owner without a retry.
     pub(crate) fn test_unit_ready_once(&self) -> Result<()> {
         self.device
-            .execute_no_data(&cdb::test_unit_ready(), 10_000)?;
-        Ok(())
+            .execute_no_data(&cdb::test_unit_ready(), 10_000)?
+            .require_good()
     }
 
     /// REWIND: 倒带到 BOT
@@ -216,7 +216,9 @@ impl<'a> TapeDrive<'a> {
         info!("装载磁带...");
         let cdb_bytes = cdb::load_unload(true);
         retry_unit_attention("LOAD", || {
-            self.device.execute_no_data(&cdb_bytes, LOAD_TIMEOUT_MS)
+            self.device
+                .execute_no_data(&cdb_bytes, LOAD_TIMEOUT_MS)?
+                .require_good()
         })?;
         info!("装载完成");
         Ok(())
@@ -227,7 +229,9 @@ impl<'a> TapeDrive<'a> {
         info!("弹出磁带...");
         let cdb_bytes = cdb::load_unload(false);
         retry_unit_attention("UNLOAD", || {
-            self.device.execute_no_data(&cdb_bytes, 300_000)
+            self.device
+                .execute_no_data(&cdb_bytes, 300_000)?
+                .require_good()
         })?;
         info!("弹出完成");
         Ok(())
@@ -238,8 +242,8 @@ impl<'a> TapeDrive<'a> {
     pub(crate) fn set_threaded_once(&self, load: bool) -> Result<()> {
         let timeout = if load { LOAD_TIMEOUT_MS } else { 300_000 };
         self.device
-            .execute_no_data(&cdb::load_unload(load), timeout)?;
-        Ok(())
+            .execute_no_data(&cdb::load_unload(load), timeout)?
+            .require_good()
     }
 
     /// WRITE: 写入数据块（变长模式）
