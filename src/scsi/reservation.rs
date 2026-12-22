@@ -116,10 +116,17 @@ fn pr_out(dev: &dyn ScsiTransport, sa: u8, pr_type: u8, key: u64, sa_key: u64) -
     param[0..8].copy_from_slice(&key.to_be_bytes());
     param[8..16].copy_from_slice(&sa_key.to_be_bytes());
     let c = cdb::persistent_reserve_out(sa, pr_type, param.len() as u32);
-    through_unit_attention("PERSISTENT RESERVE OUT", dev, || {
+    let result = through_unit_attention("PERSISTENT RESERVE OUT", dev, || {
         dev.execute_write(&c, &param, PR_TIMEOUT_MS)
-    })?
-    .require_good()
+    })?;
+    let actual = result.good_transfer(param.len())?;
+    if actual != param.len() {
+        return Err(TapeError::InvalidResponse {
+            expected: param.len(),
+            actual,
+        });
+    }
+    Ok(())
 }
 
 /// 读注册表与预留持有者。只读，任何发起方都可以执行。

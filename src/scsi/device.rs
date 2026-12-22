@@ -477,12 +477,16 @@ fn wait_for_io_completion(mut pending: impl FnMut() -> nix::Result<bool>, mut wa
 }
 
 fn transferred_bytes(cdb: &[u8], status: u8, length: u32, resid: i32) -> Result<usize> {
-    use crate::scsi::cdb::opcode::{MODE_SENSE_10, PERSISTENT_RESERVE_IN, READ_ELEMENT_STATUS};
+    use crate::scsi::cdb::opcode::{
+        INQUIRY, MODE_SENSE_10, PERSISTENT_RESERVE_IN, PERSISTENT_RESERVE_OUT, READ_ELEMENT_STATUS,
+    };
     // 预留和机械手盘点证据不能掩盖异常残差。非 GOOD 仍保留原始状态和 sense。
     if status == SCSI_STATUS_GOOD
         && (matches!(
             cdb.first(),
-            Some(&PERSISTENT_RESERVE_IN | &READ_ELEMENT_STATUS)
+            Some(
+                &INQUIRY | &PERSISTENT_RESERVE_OUT | &PERSISTENT_RESERVE_IN | &READ_ELEMENT_STATUS
+            )
         ) || matches!(cdb, [MODE_SENSE_10, _, page, ..] if page & 0x3f == 0x1d))
         && (resid < 0 || resid as u32 > length)
     {
@@ -584,6 +588,17 @@ pub(crate) fn finish_command(
 mod tests {
     use super::*;
 
+    #[test]
+    fn identity_and_reservation_reject_invalid_residual() {
+        for (opcode, len) in [(0x12, 96), (0x5f, 24)] {
+            assert!(transferred_bytes(&[opcode], 0, len, -1).is_err());
+            assert!(transferred_bytes(&[opcode], 0, len, len as i32 + 1).is_err());
+            assert_eq!(
+                transferred_bytes(&[opcode], 0, len, 1).unwrap(),
+                (len - 1) as usize
+            );
+        }
+    }
     #[test]
     fn status_reads_check_signed_residual_only_on_good_completions() {
         let cdb = crate::scsi::cdb::persistent_reserve_in(0, 1024);

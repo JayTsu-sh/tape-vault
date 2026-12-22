@@ -322,10 +322,9 @@ impl FenceTransport<'_> {
             }
             ScsiWriteDispatch::Dispatched(result) => result,
         };
-        if result
-            .as_ref()
-            .is_ok_and(|r| r.status == crate::scsi::sg_io::SCSI_STATUS_GOOD)
-        {
+        if result.as_ref().is_ok_and(|r| {
+            r.status == crate::scsi::sg_io::SCSI_STATUS_GOOD && r.transferred == data.len()
+        }) {
             let after = reservation::read_handoff_status(self.io)?;
             update(None, Some(&after))?;
         } else if matches!(result, Err(TapeError::ReservationConflict { .. }))
@@ -512,7 +511,8 @@ impl ScsiTransport for FenceTransport<'_> {
                 self.ordinary_registered(true)?
             }
             (Ok(reply), FenceMode::Initial)
-                if reply.status == crate::scsi::sg_io::SCSI_STATUS_GOOD =>
+                if reply.status == crate::scsi::sg_io::SCSI_STATUS_GOOD
+                    && reply.transferred == data.len() =>
             {
                 self.update(InitialRegistrationUpdate::Confirm)?
             }
@@ -1798,6 +1798,7 @@ async fn initial_fence_does_not_reserve_after_inconsistent_pr_readback() {
     struct BadRegistrationRead<T> {
         io: T,
         truncate: bool,
+        short_out: bool,
         register_seen: Cell<bool>,
     }
 
@@ -1820,7 +1821,10 @@ async fn initial_fence_does_not_reserve_after_inconsistent_pr_readback() {
 
         fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout: u32) -> Result<ScsiResult> {
             let mut result = self.io.execute_read(cdb, data, timeout)?;
-            if self.register_seen.get() && cdb[0] == opcode::PERSISTENT_RESERVE_IN {
+            if !self.short_out
+                && self.register_seen.get()
+                && cdb[0] == opcode::PERSISTENT_RESERVE_IN
+            {
                 if self.truncate && cdb[1] & 0x1f == 0 {
                     // Report a second key but transfer only the real first key.
                     data[4..8].copy_from_slice(&16u32.to_be_bytes());
@@ -1837,14 +1841,18 @@ async fn initial_fence_does_not_reserve_after_inconsistent_pr_readback() {
             assert_eq!(cdb[0], opcode::PERSISTENT_RESERVE_OUT);
             assert_eq!(cdb[1] & 0x1f, 0, "只允许发送条件 REGISTER");
             assert!(!self.register_seen.replace(true));
-            self.io.execute_write(cdb, data, timeout)
+            let mut reply = self.io.execute_write(cdb, data, timeout)?;
+            if self.short_out {
+                reply.transferred = data.len() - 1;
+            }
+            Ok(reply)
         }
     }
 
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
-    for truncate in [false, true] {
+    for (truncate, short_out) in [(false, false), (true, false), (false, true)] {
         let namespace = Uuid::new_v4();
         let serial = format!("PR-READBACK-{namespace}");
         let drive = format!("DRV-{namespace}");
@@ -1863,6 +1871,7 @@ async fn initial_fence_does_not_reserve_after_inconsistent_pr_readback() {
         let device = BadRegistrationRead {
             io: lib.drive_as(0, 1),
             truncate,
+            short_out,
             register_seen: Cell::new(false),
         };
         let claim = DeviceClaim { node: 1, round: 10 };
@@ -1872,7 +1881,7 @@ async fn initial_fence_does_not_reserve_after_inconsistent_pr_readback() {
             .await
             .unwrap();
         let failure = fence_after_intent(&control, &drive, &device, claim, plan, &empty);
-        if truncate {
+        if truncate || short_out {
             assert!(matches!(failure, Err(TapeError::InvalidResponse { .. })));
         } else {
             assert!(matches!(failure, Err(TapeError::NotReady(_))));
@@ -1881,6 +1890,16 @@ async fn initial_fence_does_not_reserve_after_inconsistent_pr_readback() {
         assert_eq!(saved.keys, [claim.reservation().0]);
         assert_eq!(saved.holder, None);
 
+        if short_out {
+            assert_eq!(
+                catalog
+                    .initial_pr_journal_state(&control.serial, route, &drive)
+                    .await
+                    .unwrap(),
+                Some(true)
+            );
+            continue;
+        }
         let next = DeviceClaim { node: 2, round: 20 };
         let retry = catalog
             .begin_drive_read_fence_on_target(
