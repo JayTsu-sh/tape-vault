@@ -111,6 +111,11 @@ pub(super) async fn name_available_at(tr: &Transaction, ns: Uuid, name: &str) ->
     Ok(tr.get(&name_key(ns, name), false).await?.is_none())
 }
 
+#[cfg(test)]
+pub(super) fn reserve_barcode_fixture(tr: &Transaction, ns: Uuid, serial: &str, barcode: &str) {
+    tr.set(&barcode_key(ns, serial, barcode), Uuid::new_v4().as_bytes());
+}
+
 pub(super) async fn reserved_at(
     tr: &Transaction,
     ns: Uuid,

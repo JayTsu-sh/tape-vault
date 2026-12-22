@@ -12,11 +12,9 @@ ltfsctl -e HOST:7401 -l LIBRARY logical-library create archive-a \
 ltfsctl -e HOST:7401 -l LIBRARY logical-library show archive-a --namespace NAMESPACE_UUID
 ```
 
-在线纳管的物理库已启用逻辑带库能力。只有原活动路由的旧库须遵守[版本边界](#旧库版本边界)。创建前生成并保存 UUID 与选择的全部资源。新增或移除资源需要当前完整库存证明资源为空，且没有未结清动作或 home 引用。可以重复使用 `--drive`、`--storage-slot` 和 `--ie-slot` 指定同类资源。创建响应丢失时，按原 UUID 查询，或用相同 UUID 和完整参数重试。重复分配和篡改原请求都会返回冲突。创建只登记共享目录中的资源归属。
+在线纳管的物理库已启用逻辑带库能力。只有原活动路由的旧库须遵守[版本边界](#旧库版本边界)。创建前生成并保存 UUID 与选择的全部资源。新建或修改逻辑库时，可以划入尚未分配的存储槽，包括存有未分池、无归属、无 home 引用、无预约且无在途任务的数据磁带的槽位。须有当前完整库存证明。划入驱动器、独占 I/E 槽，以及释放任何资源，仍要求资源为空且没有未结清动作或 home 引用。可以重复使用 `--drive`、`--storage-slot` 和 `--ie-slot` 指定同类资源。创建响应丢失时，按原 UUID 查询，或用相同 UUID 和完整参数重试。重复分配和篡改原请求都会返回冲突。创建只登记共享目录中的资源归属。
 
 已有物理库直接归属的共享 I/E 历史时，首次划库会拒绝执行，避免把旧带静默转给默认库。当前未提供历史迁移命令。已有逻辑库若仅分配了独占 I/E，自动共享后保留库身份，独占资源可为空。新建时仍须指定资源。
-
-物理库必须先完成[离线启用](#首次启用已有物理带库)，才能在线新增逻辑库。创建前生成并保存 UUID 与选择的全部资源。新增或移除资源需要当前完整库存证明资源为空，且没有未结清动作或 home 引用。可以重复使用 `--drive` 和 `--storage-slot` 指定同类资源。仅原生独占路径使用 `--ie-slot`。创建响应丢失时，按原 UUID 查询，或用相同 UUID 和完整参数重试。重复分配和篡改原请求都会返回冲突。创建只登记共享目录中的资源归属。
 
 HTTP 使用 `/libraries/{serial}/admin/logical-libraries` 的 `GET` 和 `POST`。详情使用 `GET /libraries/{serial}/admin/logical-libraries/{selector}`，选择器为名称或 UUID。所有请求携带 `x-tapers-catalog-namespace`。`POST` 的 JSON 包含 `version`、`id`、`name` 和 `resources`，资源对象包含 `drives`、`storage_slots` 和 `ie_slots` 三个数组。共享模式下 `ie_slots` 传空数组。首次成功返回 201，重试成功返回 200。Rust 客户端提供 `FdbClient::create_logical_library`、`list_logical_libraries` 和 `logical_library`。
 
