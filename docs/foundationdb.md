@@ -303,7 +303,7 @@ HEAD/GET 返回真实 LTFS 修改时间的 Last-Modified；对象列举返回 La
 
 受管上传依据卷标签和已准入正文长度选择 WRITE 方式。8 MiB 及以上、记录大小为 512 KiB 的文件，其完整 2 MiB 正文区段在设备确认固定块模式后每条 WRITE(6) 发送四条记录。进入及退出块模式均核验设备响应，恢复变长模式并核对预期带位后才写不足一个批次的尾部及索引。小文件、其他记录大小或明确确认设备仍处于变长模式的模式选择拒绝沿用逐记录写入。`TAPE_RS_WRITE_BATCH_MIB=0` 可关闭固定块批量写入。短传输、命令结果未知或块模式/带位无法确认时冻结原写入尝试，保留原任务与物理预约，接管核验后恢复，禁止重发可能已部分成功的 WRITE。记录边界、哈希覆盖、DP 索引与 S4 发布协议保持原义。SCSI 语义依据 [IBM LTO SCSI Reference GA32-0928-06 第 4.11 节](https://www.ibm.com/support/pages/system/files/inline-files/%5BAPPROVED%5D%20LTO%20SCSI%20Reference%20GA32-0928-06.pdf#page=78)。
 
-逐 CDB 写入守护仍读取新 FDB 事务并核实 PR。独立的 owner、机械/管理屏障、pool 归属及原任务/物理尝试查询在同一一致读版本中并行，全部满足才允许发令。每次最多处理八个并发组成员查询。8 MiB 及以上的已封存上传使用两槽 2 MiB 预读队列，前一块写带时读取后续正文并生成原分块摘要；只有驱动器线程消费正文、发出 SCSI 命令和登记物理收据。预读未完成、中断或写入失败时关闭通道并结清线程，保留原暂存及故障恢复证据。
+逐 CDB 写入守护仍读取新 FDB 事务并核实 PR。独立的 owner、机械/管理屏障、pool 归属及原任务/物理尝试查询在同一一致读版本中并行，全部满足才允许发令。每次最多处理八个并发组成员查询。8 MiB 及以上的已封存上传使用两槽 2 MiB 预读队列，前一块写带时读取后续正文并生成原分块摘要；只有驱动器线程消费正文、发出 SCSI 命令和登记物理收据。预读未完成、中断或写入失败时关闭通道并结清线程，保留原暂存及故障恢复证据。 固定块批次直接从输入填充页对齐的传输缓冲，成功 WRITE 后将同一个缓冲交给独立摘要线程，驱动器同时填充或写入下一缓冲。两块缓冲循环使用，按写带顺序计算 LTFS 哈希，进入变长尾块前等待摘要线程结清；异常结果冻结原尝试。写入守护计时分别记录整个批次的 FDB 核验与 PR 核验次数和耗时。
 
 `--fdb-s3` 取代仅表示只读的旧开关，不保留别名。`--fdb-owner-writable` 下支持 `PUT /<bucket>/<key>?renameObject`，返回成功时为 `200` 空正文；只读 owner 返回405。现有 pool bucket、匿名和 path-style 规则保持，不要求 AWS 目录桶名称。这是本项目扩展，AWS 仅对 S3 Express One Zone 目录桶提供该操作。[AWS API](https://docs.aws.amazon.com/AmazonS3/latest/API/API_RenameObject.html)、[请求示例](https://docs.aws.amazon.com/AmazonS3/latest/userguide/directory-buckets-objects-rename.html)。
 

@@ -535,22 +535,34 @@ impl Worker {
         let epoch = intents[0].owner_epoch;
         let key = active.claim.reservation();
         let seen = std::cell::RefCell::new(vec![false; intents.len()]);
+        let fdb_checks = std::cell::Cell::new(0u64);
+        let fdb_time = std::cell::Cell::new(std::time::Duration::ZERO);
+        let pr_checks = std::cell::Cell::new(0u64);
+        let pr_time = std::cell::Cell::new(std::time::Duration::ZERO);
+        let started = std::time::Instant::now();
         let tracked = crate::daemon::executor::monitor::Tracked::new(&active.device, "write");
         let checked = Guard::new(&tracked, || {
+            let begin = std::time::Instant::now();
             let observed = futures_executor::block_on(control.catalog.check_active_write_group(
                 &control.serial,
                 control.route,
                 epoch,
                 &intents,
-            ))
-            .map_err(catalog)?;
+            ));
+            fdb_checks.set(fdb_checks.get() + 1);
+            fdb_time.set(fdb_time.get() + begin.elapsed());
+            let observed = observed.map_err(catalog)?;
             for (prior, current) in seen.borrow_mut().iter_mut().zip(observed) {
                 if *prior && !current {
                     return Err(unavailable("原写带尝试已改变"));
                 }
                 *prior |= current;
             }
-            reservation::verify_holder(&active.device, key)
+            let begin = std::time::Instant::now();
+            let holder = reservation::verify_holder(&active.device, key);
+            pr_checks.set(pr_checks.get() + 1);
+            pr_time.set(pr_time.get() + begin.elapsed());
+            holder
         });
         let result = async {
             let mut volume = match active.session.take().filter(|session| {
@@ -626,6 +638,20 @@ impl Worker {
             Ok(index)
         }
         .await;
+        log::info!(
+            "写入守护计时 device={} volume={} files={} bytes={} ok={} elapsed_us={} fdb_checks={} fdb_us={} pr_checks={} pr_us={}",
+            active.device.identity(),
+            intents[0].volume_id,
+            intents.len(),
+            intents.iter().fold(0u64, |total, intent| total
+                .saturating_add(intent.expected_size)),
+            result.is_ok(),
+            started.elapsed().as_micros(),
+            fdb_checks.get(),
+            fdb_time.get().as_micros(),
+            pr_checks.get(),
+            pr_time.get().as_micros(),
+        );
         if let Some(owner) = &active.owner {
             self.note_tape_io(owner, permit, &tracked, result.as_ref().ok().copied())
                 .await;
