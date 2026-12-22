@@ -555,4 +555,51 @@ async fn discovery_rejects_oversized_shared_ie_range_without_partial_layout() {
             assert_eq!(view["slots"][255]["address"], 356);
         }
     }
+
+    let tr = catalog.db.create_trx().unwrap();
+    let layout = layout_at(&tr, &serial).await.unwrap().unwrap();
+    let mut deposits = BTreeMap::new();
+    for &address in &layout.slots {
+        let deposit = door::Deposit {
+            generation: Uuid::new_v4(),
+            layout: layout.generation,
+            barcode: format!("T{address:03}L8"),
+            placement: [1; 24],
+            quarantined: false,
+            media_identity: Some(Uuid::new_v4()),
+        };
+        write(&tr, &door::deposit_key(&serial, address), &deposit).unwrap();
+        deposits.insert(address, deposit);
+    }
+    let case = door::isolate(&tr, &serial, 356, layout.generation)
+        .await
+        .unwrap();
+    tr.commit().await.unwrap();
+
+    let view = catalog
+        .shared_ie_physical_view(&serial, route, domain)
+        .await
+        .unwrap();
+    let slots = view["slots"].as_array().unwrap();
+    assert_eq!(slots.len(), 256);
+    for (slot, (address, deposit)) in slots.iter().zip(&deposits) {
+        assert_eq!(slot["address"], *address);
+        assert_eq!(slot["reservation"]["generation"], json!(deposit.generation));
+        assert_eq!(slot["reservation"]["barcode"], deposit.barcode);
+        if *address == 356 {
+            assert_eq!(slot["case_id"], json!(case));
+            assert_eq!(slot["reservation"]["state"], "needs_reconciliation");
+        } else {
+            assert_eq!(slot["case_id"], Value::Null);
+            assert_eq!(slot["reservation"]["state"], "pending_claim");
+        }
+    }
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(&door::deposit_key(&serial, 356), b"invalid");
+    tr.commit().await.unwrap();
+    let error = catalog
+        .shared_ie_physical_view(&serial, route, domain)
+        .await
+        .unwrap_err();
+    assert!(matches!(error.domain(), CatalogError::Corrupt(_)));
 }

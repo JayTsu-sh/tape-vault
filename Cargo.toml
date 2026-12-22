@@ -57,6 +57,7 @@ httpdate = "1"
 tokio-util = { version = "0.7", features = ["io"] }
 foundationdb = { workspace = true, optional = true }
 futures-executor = { version = "0.3", optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 # 集成测试直接查控制存储，验证日志确实被压缩过
@@ -64,7 +65,7 @@ rusqlite.workspace = true
 
 [features]
 # 服务端包固定启用；单独构建 HTTP 客户端时无需启用。
-fdb = ["dep:foundationdb", "dep:futures-executor", "dep:crc32fast"]
+fdb = ["dep:foundationdb", "dep:futures-executor", "dep:futures-util", "dep:crc32fast"]
 # 仅实验室故障验收；正常发行构建不包含设备提交暂停检查点。
 hardware-fault-tests = ["fdb"]
 # 为候选发现与在线纳管的集成测试启用内存设备夹具。

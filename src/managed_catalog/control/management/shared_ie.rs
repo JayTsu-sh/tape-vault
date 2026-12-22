@@ -1269,16 +1269,20 @@ impl ManagedCatalog {
         let gate = shared_export_gate_at(&tr, ns, serial).await?;
         let activity = StationActivity::load(&tr, ns, serial).await?;
         let inbound = &activity.inbound;
-        let mut slots = Vec::new();
-        if let Some(layout) = &layout {
-            for &address in &layout.slots {
+        // All slots share one FDB read version. The layout bound also caps
+        // the number of independent lookups in flight.
+        let slots = if let Some(layout) = &layout {
+            let tr = &tr;
+            let gate = &gate;
+            let activity = &activity;
+            futures_util::future::try_join_all(layout.slots.iter().map(|&address| async move {
                 let mut pickup_since = None;
                 let reservation = if let Some(raw) = tr
                     .get(&physical_key(serial, b's', &address.to_be_bytes()), false)
                     .await?
                 {
                     let operation = uuid_from(&raw)?;
-                    let record = read_export(&tr, serial, operation)
+                    let record = read_export(tr, serial, operation)
                         .await?
                         .ok_or(CatalogError::Corrupt("共享 I/E 预约缺少原操作"))?;
                     if record.binding.plan.destination.address != address
@@ -1299,7 +1303,7 @@ impl ManagedCatalog {
                     pickup_since = record.awaiting_pickup_since_millis;
                     if let SharedExportPhase::Moving { command }
                     | SharedExportPhase::Returning { command } = record.phase
-                        && let Some(active) = &gate
+                        && let Some(active) = gate
                     {
                         reservation["command"] = json!(command);
                         reservation["move_operation"] = active["operation"].clone();
@@ -1309,7 +1313,7 @@ impl ManagedCatalog {
                     None
                 };
                 let mut reservation = if reservation.is_none() {
-                    door::deposit_at(&tr, serial, address).await?.map(|deposit| {
+                    door::deposit_at(tr, serial, address).await?.map(|deposit| {
                         json!({"state":if deposit.quarantined {"needs_reconciliation"} else {"pending_claim"},"generation":deposit.generation,"barcode":deposit.barcode})
                     })
                 } else {
@@ -1333,17 +1337,19 @@ impl ManagedCatalog {
                     }
                     reservation = Some(row);
                 }
-                let case = door::quarantine_case_at(&tr, serial, address).await?;
+                let case = door::quarantine_case_at(tr, serial, address).await?;
                 if let Some(row) = reservation.as_mut() {
-                    project_station_activity(&tr, ns, serial, address, &activity, case, row)
+                    project_station_activity(tr, ns, serial, address, activity, case, row)
                         .await?;
                     show_pickup_time(row, pickup_since);
                 }
                 let mut slot = json!({"address":address,"shared":true,"reservation":reservation,"case_id":case});
                 activity.show_cleanup(address, None, &mut slot);
-                slots.push(slot);
-            }
-        }
+                Ok::<_, CatalogError>(slot)
+            })).await?
+        } else {
+            Vec::new()
+        };
         let evidence =
             crate::managed_catalog::control::library_observations::shared_ie_evidence_at(
                 &tr, ns, serial,
