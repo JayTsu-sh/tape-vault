@@ -34,6 +34,7 @@ use crate::managed_catalog::{
 use crate::scsi::reservation::ReservationKey;
 
 mod reclaim_batch_media;
+mod upload_prefetch;
 pub(in crate::daemon) use reclaim_batch_media::{
     ReclaimCheckpointSession, commit_reclaim_media_checkpoint,
 };
@@ -1546,16 +1547,31 @@ pub async fn commit_active_media_batch<'a>(
             upload.intent.expected_size,
             upload.intent.expected_digest,
         );
-        if let Some(metadata) = metadata {
-            volume.append_replacement_file(path, &mut spool, &metadata)?;
+        let batch_enabled = std::env::var("TAPE_RS_WRITE_BATCH_MIB").as_deref() != Ok("0");
+        let digests = if upload.intent.expected_size >= upload_prefetch::PREFETCH_MIN_BYTES {
+            upload_prefetch::append(spool, |mut reader| {
+                volume.append_managed_file(
+                    path,
+                    &mut reader,
+                    metadata.as_ref(),
+                    upload.intent.expected_size,
+                    batch_enabled,
+                )
+            })?
         } else {
-            volume.append_file(path, &mut spool)?;
-        }
+            volume.append_managed_file(
+                path,
+                &mut spool,
+                metadata.as_ref(),
+                upload.intent.expected_size,
+                batch_enabled,
+            )?;
+            spool
+                .finish()
+                .map_err(|error| catalog_error("确认上传分块摘要", error))?
+        };
         let prepared = prepare_active_file(&volume, path, &upload.intent)
             .map_err(|error| catalog_error("核对物理收据", error))?;
-        let digests = spool
-            .finish()
-            .map_err(|error| catalog_error("确认上传分块摘要", error))?;
         expect_outcome(
             "升级物理收据",
             catalog

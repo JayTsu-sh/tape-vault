@@ -584,25 +584,32 @@ pub(in crate::managed_catalog) async fn require_request_in(
     context: ReclaimProtocolContext<'_>,
 ) -> Result<()> {
     if let Some(pool) = request.pool_id {
-        require_metadata_copy_idle_at(tr, request.namespace, pool).await?;
-        if let Some((saved, _)) = child_at(
-            tr,
-            request.namespace,
-            pool,
-            request.request_epoch,
-            request.operation_id,
-            owner,
-        )
-        .await?
-        {
+        let (idle, child) = tokio::join!(
+            require_metadata_copy_idle_at(tr, request.namespace, pool),
+            child_at(
+                tr,
+                request.namespace,
+                pool,
+                request.request_epoch,
+                request.operation_id,
+                owner
+            ),
+        );
+        idle?;
+        if let Some((saved, _)) = child? {
             require_child_protocol_at(tr, &saved, owner, context).await?;
-        } else if matches!(context, ReclaimProtocolContext::Group(_)) {
+            if saved.request() != *request {
+                return Err(CatalogError::Invalid("回收复制必须复用封存的完整原请求"));
+            }
+            return Ok(());
+        }
+        if matches!(context, ReclaimProtocolContext::Group(_)) {
             return Err(CatalogError::Invalid("分组写入缺少原回收子请求"));
         }
     } else if matches!(context, ReclaimProtocolContext::Group(_)) {
         return Err(CatalogError::Invalid("分组写入缺少原pool作用域"));
     }
-    require_request_identity_at(tr, request, owner).await
+    replicated_pools::archive::authorize_request(tr, request).await
 }
 
 async fn require_child_protocol_at(

@@ -301,6 +301,10 @@ HEAD/GET 返回真实 LTFS 修改时间的 Last-Modified；对象列举返回 La
 
 ### S3 RenameObject
 
+受管上传依据卷标签和已准入正文长度选择 WRITE 方式。8 MiB 及以上、记录大小为 512 KiB 的文件，其完整 2 MiB 正文区段在设备确认固定块模式后每条 WRITE(6) 发送四条记录。进入及退出块模式均核验设备响应，恢复变长模式并核对预期带位后才写不足一个批次的尾部及索引。小文件、其他记录大小或明确确认设备仍处于变长模式的模式选择拒绝沿用逐记录写入。`TAPE_RS_WRITE_BATCH_MIB=0` 可关闭固定块批量写入。短传输、命令结果未知或块模式/带位无法确认时冻结原写入尝试，保留原任务与物理预约，接管核验后恢复，禁止重发可能已部分成功的 WRITE。记录边界、哈希覆盖、DP 索引与 S4 发布协议保持原义。SCSI 语义依据 [IBM LTO SCSI Reference GA32-0928-06 第 4.11 节](https://www.ibm.com/support/pages/system/files/inline-files/%5BAPPROVED%5D%20LTO%20SCSI%20Reference%20GA32-0928-06.pdf#page=78)。
+
+逐 CDB 写入守护仍读取新 FDB 事务并核实 PR。独立的 owner、机械/管理屏障、pool 归属及原任务/物理尝试查询在同一一致读版本中并行，全部满足才允许发令。每次最多处理八个并发组成员查询。8 MiB 及以上的已封存上传使用两槽 2 MiB 预读队列，前一块写带时读取后续正文并生成原分块摘要；只有驱动器线程消费正文、发出 SCSI 命令和登记物理收据。预读未完成、中断或写入失败时关闭通道并结清线程，保留原暂存及故障恢复证据。
+
 `--fdb-s3` 取代仅表示只读的旧开关，不保留别名。`--fdb-owner-writable` 下支持 `PUT /<bucket>/<key>?renameObject`，返回成功时为 `200` 空正文；只读 owner 返回405。现有 pool bucket、匿名和 path-style 规则保持，不要求 AWS 目录桶名称。这是本项目扩展，AWS 仅对 S3 Express One Zone 目录桶提供该操作。[AWS API](https://docs.aws.amazon.com/AmazonS3/latest/API/API_RenameObject.html)、[请求示例](https://docs.aws.amazon.com/AmazonS3/latest/userguide/directory-buckets-objects-rename.html)。
 
 `x-amz-rename-source` 接受 URL 编码的源 key 或同 bucket 的 `bucket/key`，只解码一次；源与目标 key 最长1024个UTF-8字节。源与替换目标必须是普通对象，两端父目录须已存在；不改名目录、符号链接或跨 bucket 对象。支持源 `x-amz-rename-source-if-match/if-none-match/if-modified-since/if-unmodified-since` 和目标对应的四个 HTTP 条件；不满足返回412。ETag 条件优先于对应时间条件。重复头、无效日期、非空正文和未支持的重命名条件拒绝，不忽略后执行。

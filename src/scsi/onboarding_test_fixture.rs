@@ -1623,9 +1623,6 @@ fn drive_media_command(
             }
         }
         opcode::WRITE_6 => {
-            if cdb[1] & 0x01 != 0 {
-                return illegal_request();
-            }
             if cart.write_protected {
                 return check(SENSE_KEY_DATA_PROTECT, 0x27, 0x00);
             }
@@ -1633,16 +1630,33 @@ fn drive_media_command(
             let Some(data) = data_in else {
                 return illegal_request();
             };
-            if data.len() != want {
-                return illegal_request();
-            }
+            let record_size = if cdb[1] & 0x01 != 0 {
+                let size = d.fixed_block_bytes;
+                if size == 0 || want.checked_mul(size) != Some(data.len()) {
+                    return illegal_request();
+                }
+                size
+            } else {
+                if data.len() != want {
+                    return illegal_request();
+                }
+                want
+            };
             let p = &mut cart.partitions[part_idx];
             p.truncate_at(d.pos);
             if p.used_bytes() + data.len() as u64 > p.capacity {
                 return check(SENSE_KEY_VOLUME_OVERFLOW, 0x00, 0x02);
             }
-            p.objects.push(LogicalObject::Record(data.to_vec()));
-            d.pos += 1;
+            if record_size == 0 {
+                // Keep the prior variable-length fixture behavior.
+                p.objects.push(LogicalObject::Record(Vec::new()));
+                d.pos += 1;
+            } else {
+                for record in data.chunks_exact(record_size) {
+                    p.objects.push(LogicalObject::Record(record.to_vec()));
+                    d.pos += 1;
+                }
+            }
             if !quirks.vcr_never_changes {
                 cart.vcr = cart.vcr.wrapping_add(1).max(1);
             }
@@ -1893,6 +1907,87 @@ mod tests {
         lib.load_into_drive("T00001L8", 0).unwrap();
         let dev = lib.drive(0);
         (lib, dev)
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn managed_write_batches_preserve_ltfs_record_boundaries_and_variable_tail() {
+        use crate::ltfs::{
+            mkltfs::{MkltfsOptions, mkltfs},
+            volume::LtfsVolume,
+        };
+        use crate::tape::commands::BATCH_RECORD_BYTES;
+        let lib = SimLibrary::new(1, 2, 1);
+        lib.insert_cartridge(SimCartridge::blank("T00001L8", 8 << 30), 0)
+            .unwrap();
+        lib.load_into_drive("T00001L8", 0).unwrap();
+        let dev = lib.drive(0);
+        mkltfs(&dev, &MkltfsOptions::default()).unwrap();
+        let mut volume = LtfsVolume::mount(&dev).unwrap();
+        let input: Vec<u8> = (0..17 * BATCH_RECORD_BYTES + 13)
+            .map(|n| (n % 251) as u8)
+            .collect();
+        let mut source = std::io::Cursor::new(&input);
+        assert_eq!(
+            volume
+                .append_managed_file("/large", &mut source, None, input.len() as u64, true)
+                .unwrap(),
+            input.len() as u64
+        );
+        let extent = volume.pending_file_node("/large").unwrap().extents[0].clone();
+        let cartridge = lib.cartridge("T00001L8").unwrap();
+        let objects = &cartridge.partitions[1].objects;
+        for (at, chunk) in input.chunks(BATCH_RECORD_BYTES).enumerate() {
+            assert_eq!(
+                objects[extent.start_block as usize + at],
+                LogicalObject::Record(chunk.to_vec())
+            );
+        }
+        let small = vec![0x5a; 4 * BATCH_RECORD_BYTES + 13];
+        let before = dev.command_log().len();
+        volume
+            .append_managed_file("/small", &mut &small[..], None, small.len() as u64, true)
+            .unwrap();
+        assert!(!dev.command_log()[before..].contains(&opcode::MODE_SELECT_10));
+        volume.sync_batch().unwrap();
+        let mut actual = Vec::new();
+        volume.read_file_to_writer("/large", &mut actual).unwrap();
+        assert_eq!(actual, input);
+        actual.clear();
+        volume.read_file_to_writer("/small", &mut actual).unwrap();
+        assert_eq!(actual, small);
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn fixed_write_error_never_reissues_data() {
+        use crate::tape::commands::{BATCH_RECORD_BYTES, BATCH_RECORDS, TapeDrive};
+        let (_lib, dev) = one_drive();
+        let drive = TapeDrive::new(&dev);
+        dev.inject(Fault {
+            opcode: opcode::WRITE_6,
+            action: FaultAction::CheckCondition {
+                sense_key: 0x03,
+                asc: 0x0c,
+                ascq: 0,
+            },
+            after: 0,
+            remaining: 1,
+        });
+        let bytes = vec![0; BATCH_RECORD_BYTES * BATCH_RECORDS];
+        assert!(
+            drive
+                .with_fixed_batches(|| Ok(()), || drive.write_fixed_batch(&bytes))
+                .is_err()
+        );
+        assert_eq!(
+            dev.command_log()
+                .iter()
+                .filter(|&&opcode| opcode == crate::scsi::cdb::opcode::WRITE_6)
+                .count(),
+            1
+        );
+        assert_eq!(read_pos(&dev), (0, 0));
     }
 
     #[test]
