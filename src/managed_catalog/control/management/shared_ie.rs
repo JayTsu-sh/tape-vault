@@ -853,7 +853,7 @@ pub(in crate::managed_catalog) async fn require_unreserved_storage_at(
     Ok(())
 }
 
-pub(super) async fn require_unreserved_barcode_at(
+pub(in crate::managed_catalog) async fn require_unreserved_barcode_at(
     tr: &Transaction,
     serial: &str,
     barcode: &str,

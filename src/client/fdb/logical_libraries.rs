@@ -195,7 +195,23 @@ impl FdbClient {
             .as_array()
             .ok_or_else(|| ClientError::Verification("逻辑带库清单应答无效".into()))?;
         for item in items {
-            verify_definition(item)?;
+            let mut definition = item.clone();
+            if let Some(metadata) = definition
+                .as_object_mut()
+                .and_then(|item| item.remove("reconciliation"))
+            {
+                if !metadata.is_null()
+                    && (!metadata.is_object()
+                        || metadata["detail"].as_str().is_none_or(str::is_empty)
+                        || !metadata["operation"]
+                            .as_str()
+                            .and_then(|value| Uuid::parse_str(value).ok())
+                            .is_some_and(|id| !id.is_nil()))
+                {
+                    return Err(ClientError::Verification("逻辑带库对账信息无效".into()));
+                }
+            }
+            verify_definition(&definition)?;
         }
         Ok(value)
     }
@@ -297,5 +313,38 @@ fn logical_writes_preserve_method_only_after_explicit_refusal() {
             }
             assert_eq!(result.unwrap(), value);
         }
+    }
+}
+
+#[test]
+fn list_logical_libraries_accepts_reconciliation_metadata() {
+    use crate::client::fdb::tests::{response, server};
+    use serde_json::json;
+    let namespace = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    for (metadata, valid) in [
+        (Value::Null, true),
+        (
+            json!({"operation":Uuid::new_v4(),"observed_at":"2026-12-22T09:00:00Z","detail":"inventory changed"}),
+            true,
+        ),
+        (
+            json!({"operation":"bad","detail":"inventory changed"}),
+            false,
+        ),
+    ] {
+        let body = json!({"version":1,"library_serial":"LIB","namespace":namespace,"items":[{
+            "version":1,"id":id,"name":"test","revision":1,"resources":{"drives":["DRV"],"storage_slots":[1001],"ie_slots":[]},"reconciliation":metadata
+        }]});
+        let (endpoint, worker) =
+            server(response(200, &body.to_string()), std::time::Duration::ZERO);
+        let client = FdbClient::new([endpoint]).unwrap();
+        let result = client.list_logical_libraries("LIB", namespace);
+        if valid {
+            assert_eq!(result.unwrap(), body);
+        } else {
+            assert!(matches!(result, Err(ClientError::Verification(_))));
+        }
+        worker.join().unwrap();
     }
 }

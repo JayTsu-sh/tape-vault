@@ -176,6 +176,22 @@ pub(in crate::managed_catalog) async fn check_robot_identity(
     Ok(None)
 }
 
+pub(in crate::managed_catalog) async fn unclaimed_for_logical_change(
+    tr: &Transaction,
+    serial: &str,
+    barcode: &str,
+) -> Result<bool> {
+    Ok(tr
+        .get(&barcode_key(serial, barcode), false)
+        .await?
+        .is_none()
+        && tr
+            .get(&physical_key(serial, 0x01, barcode.as_bytes()), false)
+            .await?
+            .is_none()
+        && !review::has_revision(tr, serial, barcode).await?)
+}
+
 fn coverage_key(serial: &str) -> Vec<u8> {
     physical_key(serial, b'F', &[])
 }
