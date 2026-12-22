@@ -172,7 +172,19 @@ fn require_configured(
     })
 }
 
-// Only a valid published member that lacks a local executor is retryable.
+// Missing local executors are retryable only for valid catalog members.
+// Keep explicitly scoped queries on require_configured.
+async fn require_mutation_routes(
+    tr: &Transaction,
+    input: &CreateReplicatedPool,
+    routes: &BTreeMap<String, ActiveLibraryRoute>,
+) -> Result<()> {
+    for member in &input.members {
+        require_catalog_member(tr, member, Some(routes)).await?;
+    }
+    require_replica_routes(input, routes)
+}
+
 // Check every identity first so member order cannot hide a namespace conflict.
 fn require_replica_routes(
     input: &CreateReplicatedPool,
@@ -440,7 +452,7 @@ impl ManagedCatalog {
                             require_query_members(&tr, &saved.input, None).await?;
                             return view_at(&tr, &saved, false).await;
                         }
-                        require_configured(input, routes)?;
+                        require_mutation_routes(&tr, input, routes).await?;
                         let name = name_key(&input.name);
                         if tr.get(&name, false).await?.is_some() {
                             return Err(CatalogError::Invalid("多副本池名称已存在"));
@@ -551,7 +563,7 @@ impl ManagedCatalog {
                             }
                             return view_at(&tr, &creation, true).await.map(Some);
                         }
-                        require_configured(&creation.input, routes)?;
+                        require_mutation_routes(&tr, &creation.input, routes).await?;
                         files::resolve_at(&tr, id, choice).await?;
                         if try_publish_at(&tr, id).await? {
                             let published = Creation {
@@ -1035,10 +1047,41 @@ mod query_tests {
             });
             routes.insert(serial, route);
         }
-        catalog
-            .admit_replicated_pool(&input, &routes)
-            .await
+
+        let first = &input.members[0].library_serial;
+        let partial = BTreeMap::from([(first.clone(), routes[first])]);
+        assert!(matches!(
+            catalog.admit_replicated_pool(&input, &partial).await,
+            Err(CatalogError::ReplicaRouteUnavailable)
+        ));
+        let mut nodes = Vec::new();
+        for routes in [routes, partial.clone()] {
+            let app = drive_ha_router_with_registry(
+                catalog.clone(),
+                DynamicLibraryRegistry::from_routes(routes),
+                Default::default(),
+                Some(Default::default()),
+            )
             .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = listener.local_addr().unwrap().to_string();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            nodes.push((endpoint, server));
+        }
+        let endpoints = [nodes[1].0.clone(), nodes[0].0.clone()];
+        let req = input.clone();
+        tokio::task::spawn_blocking(move || {
+            let client = FdbClient::new(endpoints).unwrap();
+            let mut invalid = req.clone();
+            invalid.members[1].namespace = Uuid::new_v4();
+            assert!(matches!(
+                client.create_replicated_pool(&invalid),
+                Err(crate::client::ClientError::Rejected { status: 400, .. })
+            ));
+            client.create_replicated_pool(&req).unwrap();
+        })
+        .await
+        .unwrap();
 
         // Model the verified import output without reading physical media.
         let path = "/conflict";
@@ -1083,38 +1126,24 @@ mod query_tests {
         );
         tr.commit().await.unwrap();
 
-        let first = &input.members[0].library_serial;
-        let partial = BTreeMap::from([(first.clone(), routes[first])]);
-        let mut nodes = Vec::new();
-        for routes in [routes, partial] {
-            let app = drive_ha_router_with_registry(
-                catalog.clone(),
-                DynamicLibraryRegistry::from_routes(routes),
-                Default::default(),
-                Some(Default::default()),
-            )
-            .unwrap();
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let endpoint = listener.local_addr().unwrap().to_string();
-            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            nodes.push((endpoint, server));
-        }
+        let mut choice = ResolveReplicatedPoolConflict {
+            version: 1,
+            path: path.into(),
+            revision: 1,
+            volume_uuid: choices[1],
+        };
+        assert!(matches!(
+            catalog
+                .resolve_replicated_pool_conflict(id, &choice, &partial)
+                .await,
+            Err(CatalogError::ReplicaRouteUnavailable)
+        ));
         let primary = nodes[0].0.clone();
         let fallback = nodes[1].0.clone();
         tokio::task::spawn_blocking(move || {
-            let primary = FdbClient::new([primary]).unwrap();
+            let primary = FdbClient::new([fallback.clone(), primary]).unwrap();
             let fallback = FdbClient::new([fallback]).unwrap();
-            let mut choice = ResolveReplicatedPoolConflict {
-                version: 1,
-                path: path.into(),
-                revision: 1,
-                volume_uuid: choices[1],
-            };
-            // A partial owner may retrieve the original result but cannot submit a new choice.
-            assert!(matches!(
-                fallback.resolve_replicated_pool_conflict(id, &choice),
-                Err(crate::client::ClientError::Rejected { status: 400, .. })
-            ));
+            // First submission must fail over. A partial owner can replay the saved result.
             let first = primary
                 .resolve_replicated_pool_conflict(id, &choice)
                 .unwrap();
