@@ -2202,9 +2202,10 @@ impl ManagedCatalog {
         serial: &str,
         reason: &str,
     ) -> Result<Option<LibraryOnboardRecord>> {
-        // A local flock failure carries no cluster authority. Only the
-        // leader's sustained no-candidate observation may pause this library.
-        if reason.split(':').next() == Some("device_lock_failed") {
+        // Local locks, thread creation and node-local route lookups do not
+        // establish cluster-wide absence. Only a catalog contradiction
+        // warrants a shared failure here. The leader handles absence.
+        if !reason.starts_with("catalog_mismatch:") {
             return Ok(None);
         }
         self.update_library_onboard_blocked_by_serial(serial, reason, None, None, true)
@@ -3354,14 +3355,30 @@ mod tests {
             .await
             .unwrap();
         if attachment {
-            catalog
-                .mark_initial_attachment_blocked(serial, "device_lock_failed")
+            for reason in [
+                "device_lock_failed: busy",
+                "actor_attach_failed: no local directory",
+                "fc_binding_unavailable: timeout",
+            ] {
+                catalog
+                    .mark_initial_attachment_blocked(serial, reason)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    catalog
+                        .get_library_onboard_by_serial(serial)
+                        .await
+                        .unwrap()
+                        .as_ref(),
+                    Some(&record)
+                );
+            }
+            let blocked = catalog
+                .mark_initial_attachment_blocked(serial, "catalog_mismatch: invalid namespace")
                 .await
+                .unwrap()
                 .unwrap();
-            assert_eq!(
-                catalog.get_library_onboard_by_serial(serial).await.unwrap(),
-                Some(record)
-            );
+            assert_eq!(blocked.phase, LibraryOnboardPhase::Blocked);
         } else {
             assert!(matches!(
                 catalog
