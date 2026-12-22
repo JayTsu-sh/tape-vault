@@ -50,6 +50,47 @@ impl ElementAddressMap {
     }
 }
 
+/// DTE 的 DVCID 扩展，保留编码、标识类型和完整原始标识。
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct DriveIdentifier {
+    pub code_set: u8,
+    pub identifier_type: u8,
+    pub raw: Vec<u8>,
+}
+
+impl DriveIdentifier {
+    pub(crate) fn t10_model(&self) -> Option<(&str, &str)> {
+        self.serial()?;
+        if self.identifier_type != 1 {
+            return None;
+        }
+        let raw = std::str::from_utf8(&self.raw).ok()?;
+        Some((raw.get(..8)?.trim(), raw.get(8..24)?.trim()))
+    }
+
+    fn serial(&self) -> Option<&str> {
+        if !matches!(self.code_set, 2 | 3) {
+            return None;
+        }
+        let raw = std::str::from_utf8(&self.raw).ok()?;
+        let serial = match self.identifier_type {
+            // 设备定义的 VTL 标识直接返回完整序列号。
+            0 => raw,
+            // IBM SC27-4641 的 DTE T10 ID 是 8 字节厂商、16 字节型号及序列号。
+            1 if raw.get(..8) == Some("IBM     ") => {
+                let product = raw.get(8..24)?.trim_end_matches(' ');
+                if product.is_empty() || !product.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+                    return None;
+                }
+                raw.get(24..)?
+            }
+            _ => return None,
+        }
+        .trim_matches(['\0', ' ']);
+        (!serial.is_empty() && serial.bytes().all(|b| (0x20..=0x7e).contains(&b))).then_some(serial)
+    }
+}
+
 /// 单个 Element 的状态
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ElementStatus {
@@ -78,16 +119,19 @@ pub struct ElementStatus {
     pub volume_tag: Option<String>,
     /// 源 element 地址（如果介质被移入）
     pub source_address: Option<u16>,
-    /// DTE 元素返回的 device identifier（DVCID 位启用时），通常是驱动器序列号。
+    /// DVCID 的原始文本展示值。
     pub drive_id: Option<String>,
+    pub drive_identifier: Option<DriveIdentifier>,
 }
 
 impl ElementStatus {
-    /// DVCID may contain fixed vendor/model fields before the VPD 0x80 serial.
-    /// Compare the complete final token, never a substring of another serial.
+    pub(crate) fn confirmed_empty(&self) -> bool {
+        !self.full && !self.exception && !self.disabled
+    }
+    /// 提取可核验的完整 VPD 0x80 序列号。
     pub fn drive_serial(&self) -> Option<&str> {
         (self.element_type == ElementType::DataTransfer)
-            .then(|| self.drive_id.as_deref()?.split_whitespace().last())
+            .then(|| self.drive_identifier.as_ref()?.serial())
             .flatten()
     }
 
@@ -132,7 +176,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dvcid_serial_is_the_complete_last_token_of_a_drive() {
+    fn dvcid_serial_uses_the_complete_identifier_or_ibm_serial_field() {
         let mut row = ElementStatus {
             address: 1,
             element_type: ElementType::DataTransfer,
@@ -149,19 +193,26 @@ mod tests {
             volume_tag: None,
             source_address: None,
             drive_id: None,
+            drive_identifier: None,
         };
-        for (id, expected) in [
-            (None, None),
-            (Some(""), None),
-            (Some("   "), None),
-            (Some("117018605B"), Some("117018605B")),
+        for (identifier_type, raw, expected) in [
+            (0, "", None),
+            (0, "   ", None),
+            (0, "117018605B", Some("117018605B")),
+            (0, "RACK 001", Some("RACK 001")),
             (
-                Some("IBM     ULT3580-TD8     117018605B  "),
+                1,
+                "IBM     ULT3580-TD8     117018605B  ",
                 Some("117018605B"),
             ),
-            (Some("IBM 117018605B 117018605BX"), Some("117018605BX")),
+            (1, "IBM ULT3580-TD8 117018605B", None),
+            (3, "117018605B", None),
         ] {
-            row.drive_id = id.map(str::to_owned);
+            row.drive_identifier = Some(DriveIdentifier {
+                code_set: 2,
+                identifier_type,
+                raw: raw.as_bytes().into(),
+            });
             assert_eq!(row.drive_serial(), expected);
         }
         row.element_type = ElementType::Storage;

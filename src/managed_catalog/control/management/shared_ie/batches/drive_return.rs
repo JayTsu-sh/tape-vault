@@ -1025,9 +1025,10 @@ async fn drive_resolution_uses_current_mount_and_rechecks_each_attempt() {
     let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
     let (serial, domain, ns, route, claim) = new_physical_library(&catalog).await;
     let barcode = "T001L8";
+    let drive = format!("DRV-{serial}");
     let identity = Uuid::new_v4();
     let map = catalog
-        .mounted_home_fixture(ns, &serial, barcode, Uuid::new_v4(), true)
+        .mounted_home_fixture(ns, &serial, &drive, barcode, Uuid::new_v4(), true)
         .await;
     let inventory = json!({
         "library_serial":serial, "owner":claim.node, "round":claim.round,
@@ -1038,7 +1039,7 @@ async fn drive_resolution_uses_current_mount_and_rechecks_each_attempt() {
         "move_map":map,
         "volumes":[{"barcode":barcode,"address":map.dt_start,"element_type":4,
             "medium_type":1,"source_address":null,"home_slot":null,"media_identity":identity}],
-        "drives":[{"serial":"SIMDRV0000","address":map.dt_start,"barcode":barcode}]
+        "drives":[{"serial":drive,"address":map.dt_start,"barcode":barcode}]
     });
     let placements = std::collections::BTreeMap::from([(map.dt_start, [7; 24])]);
     catalog

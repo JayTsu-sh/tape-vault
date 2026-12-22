@@ -85,6 +85,8 @@ pub struct DirectIoStats {
 
 /// SCSI 通用设备
 pub struct ScsiDevice {
+    pub(crate) opened_fc_target: Option<u64>,
+    pub(crate) opened_non_fc: bool,
     fd: OwnedFd,
     path: String,
     direct: [AtomicU64; 2],
@@ -178,7 +180,18 @@ fn configure_reserved_buffer(fd: &OwnedFd, path: &str) {
 }
 
 impl ScsiDevice {
-    /// 打开 SCSI 通用设备（/dev/sg*）
+    /// 读取已打开的 sg 文件描述符所对应的 H:C:T:L。
+    pub(crate) fn scsi_address(&self) -> Result<String> {
+        let mut id = super::sg_io::SgScsiId::default();
+        // SG_GET_SCSI_ID writes a fixed-size sg_scsi_id into this live buffer.
+        unsafe { super::sg_io::sg_get_scsi_id(self.fd.as_raw_fd(), &mut id)? };
+        Ok(format!(
+            "{}:{}:{}:{}",
+            id.host, id.channel, id.target, id.lun
+        ))
+    }
+
+    /// 打开 SCSI 通用设备（/dev/sg*）。
     pub fn open(path: &str) -> Result<Self> {
         // 非阻塞打开：别的进程以 O_EXCL 持有该 sg 节点时（IBM LTFS 对它自己的驱动器就是这样），
         // 阻塞式 open 会在内核 sg_open/open_wait 里无限等待。O_NONBLOCK 下立即得到 EBUSY。
@@ -233,6 +246,8 @@ impl ScsiDevice {
 
     fn with_fd(fd: OwnedFd, path: &str) -> Self {
         Self {
+            opened_fc_target: None,
+            opened_non_fc: false,
             fd,
             path: path.to_string(),
             direct: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -464,12 +479,16 @@ fn wait_for_io_completion(mut pending: impl FnMut() -> nix::Result<bool>, mut wa
 }
 
 fn transferred_bytes(cdb: &[u8], status: u8, length: u32, resid: i32) -> Result<usize> {
-    use crate::scsi::cdb::opcode::{MODE_SENSE_10, PERSISTENT_RESERVE_IN, READ_ELEMENT_STATUS};
+    use crate::scsi::cdb::opcode::{
+        INQUIRY, MODE_SENSE_10, PERSISTENT_RESERVE_IN, PERSISTENT_RESERVE_OUT, READ_ELEMENT_STATUS,
+    };
     // 预留和机械手盘点证据不能掩盖异常残差。非 GOOD 仍保留原始状态和 sense。
     if status == SCSI_STATUS_GOOD
         && (matches!(
             cdb.first(),
-            Some(&PERSISTENT_RESERVE_IN | &READ_ELEMENT_STATUS)
+            Some(
+                &INQUIRY | &PERSISTENT_RESERVE_OUT | &PERSISTENT_RESERVE_IN | &READ_ELEMENT_STATUS
+            )
         ) || matches!(cdb, [MODE_SENSE_10, _, page, ..] if page & 0x3f == 0x1d))
         && (resid < 0 || resid as u32 > length)
     {
@@ -571,6 +590,17 @@ pub(crate) fn finish_command(
 mod tests {
     use super::*;
 
+    #[test]
+    fn identity_and_reservation_reject_invalid_residual() {
+        for (opcode, len) in [(0x12, 96), (0x5f, 24)] {
+            assert!(transferred_bytes(&[opcode], 0, len, -1).is_err());
+            assert!(transferred_bytes(&[opcode], 0, len, len as i32 + 1).is_err());
+            assert_eq!(
+                transferred_bytes(&[opcode], 0, len, 1).unwrap(),
+                (len - 1) as usize
+            );
+        }
+    }
     #[test]
     fn status_reads_check_signed_residual_only_on_good_completions() {
         let cdb = crate::scsi::cdb::persistent_reserve_in(0, 1024);

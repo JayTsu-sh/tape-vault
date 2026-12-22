@@ -25,6 +25,15 @@ pub enum TapeError {
     )]
     ReservationConflict { device: String },
 
+    /// A read failed while rechecking an already scoped and unambiguous FC path.
+    #[error("设备 {device} {command} 暂不可用：{source}")]
+    ScopedInquiryUnavailable {
+        device: String,
+        command: &'static str,
+        #[source]
+        source: Box<TapeError>,
+    },
+
     /// 持有者自检失败：设备报告的预留持有者不是本轮的键。必须停止，不得自动恢复预留。
     #[error("执行资格已失去 ({device}): {detail}")]
     OwnershipLost { device: String, detail: String },
@@ -110,6 +119,9 @@ pub enum TapeError {
 
     #[error("Catalog error: {0}")]
     Catalog(String),
+
+    #[error("带库纳管正在等待续跑")]
+    OnboardPaused,
 
     /// A clean, same-UUID medium changed outside the catalog, without owned
     /// work that could explain it. Keep management reachable; do not adopt it.

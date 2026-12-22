@@ -157,6 +157,18 @@ impl RaftStore {
     /// 本机进程代数，不属于 Raft 日志；安装快照、日志回滚不能把它退回旧值。
     /// 复制/回滚整个 data-dir 不受此计数保护，部署必须保留独占目录和节点身份。
     pub fn next_instance(&mut self) -> Result<u64> {
+        Ok(*self.reserve_instances(1)?.start())
+    }
+    // Persist the high-water mark before constructing any coordinator.
+    // A failed attachment burns the range, including across restart.
+    pub(super) fn reserve_instances(
+        &mut self,
+        count: usize,
+    ) -> Result<std::ops::RangeInclusive<u64>> {
+        let count = i64::try_from(count)
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| TapeError::Ltfs("实例号批次大小无效".into()))?;
         self.db.execute_batch(
             "CREATE TABLE IF NOT EXISTS local_instance (id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL);"
         ).map_err(db_err)?;
@@ -172,12 +184,12 @@ impl RaftStore {
             .map_err(db_err)?
             .unwrap_or(0);
         let next = old
-            .checked_add(1)
-            .filter(|v| *v > 0)
+            .checked_add(count)
+            .filter(|_| old >= 0)
             .ok_or_else(|| TapeError::Ltfs("本机执行实例计数溢出".into()))?;
         tx.execute("INSERT INTO local_instance(id,value) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET value=excluded.value", [next]).map_err(db_err)?;
         tx.commit().map_err(db_err)?;
-        Ok(next as u64)
+        Ok((old as u64 + 1)..=next as u64)
     }
 
     /// 打开（或创建）控制存储，并把已有状态装入内存。`voters` 是固定的三节点成员。
@@ -525,6 +537,17 @@ mod tests {
         path
     }
 
+    #[test]
+    fn instance_ranges_survive_partial_attachment_and_restart() {
+        let path = scratch("instance-range");
+        let mut store = RaftStore::open(&path, &[1, 2, 3]).unwrap();
+        assert_eq!(store.reserve_instances(65).unwrap(), 1..=65);
+        drop(store);
+        let mut store = RaftStore::open(&path, &[1, 2, 3]).unwrap();
+        assert_eq!(store.next_instance().unwrap(), 66);
+        assert!(store.reserve_instances(usize::MAX).is_err());
+        assert_eq!(store.next_instance().unwrap(), 67);
+    }
     #[test]
     fn term_vote_and_log_survive_a_restart() {
         let path = scratch("restart");

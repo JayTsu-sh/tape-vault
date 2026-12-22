@@ -1,7 +1,7 @@
 #![allow(clippy::result_large_err)]
 //! Logical requests only. The Serving executor selects media and owns all
 //! physical attempts; HTTP never accepts a physical plan or a commit proof.
-use super::management::{header_scope, route};
+use super::management::header_scope;
 use super::*;
 use crate::managed_catalog::{
     FilesystemNodeTaskKind, FilesystemNodeTaskState, FilesystemNodeTaskStatus, NodeMutation,
@@ -43,7 +43,7 @@ pub(super) fn writer(
         .admin_requests
         .clone()
         .try_acquire_owned()
-        .map_err(|_| unavailable("http_busy"))?;
+        .map_err(|_| writer_unavailable("http_busy"))?;
     Ok(NodeWriter {
         request,
         round: route.initial_owner_epoch,
@@ -56,8 +56,8 @@ pub(super) async fn attributes(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let route = match route(&ctx, &serial) {
-        Ok(value) => value,
+    let route = match queries::file_route(&ctx, &serial, "带库未配置").await {
+        Ok(route) => route,
         Err(error) => return error,
     };
     if request.uri().query().unwrap_or("").split('&').any(|item| {
@@ -260,12 +260,30 @@ async fn read_status(
     }
 }
 
+pub(super) fn writer_unavailable(detail: &str) -> Response {
+    reply(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"error":"writer_route_unavailable","dispatched":false,"detail":detail}),
+    )
+}
+
+pub(super) async fn local_writer_route(
+    ctx: &Context,
+    serial: &str,
+) -> Result<ActiveLibraryRoute, Response> {
+    if let Some(route) = ctx.route(serial) {
+        return Ok(route);
+    }
+    queries::file_route(ctx, serial, "带库未配置").await?;
+    Err(writer_unavailable("带库未在本节点挂载"))
+}
+
 pub(super) async fn prepare(
     State(ctx): State<Arc<Context>>,
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let route = match route(&ctx, &serial) {
+    let route = match local_writer_route(&ctx, &serial).await {
         Ok(value) => value,
         Err(error) => return error,
     };
@@ -351,7 +369,7 @@ pub(super) async fn admit(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let route = match route(&ctx, &serial) {
+    let route = match local_writer_route(&ctx, &serial).await {
         Ok(value) => value,
         Err(error) => return error,
     };
@@ -417,8 +435,8 @@ pub(super) async fn status(
     Path((serial, epoch, operation)): Path<(String, u64, String)>,
     request: Request,
 ) -> Response {
-    let route = match route(&ctx, &serial) {
-        Ok(value) => value,
+    let route = match queries::file_route(&ctx, &serial, "带库未配置").await {
+        Ok(route) => route,
         Err(error) => return error,
     };
     if let Err(error) = scope(&request, route) {
@@ -440,7 +458,7 @@ pub(super) async fn cancel(
     Path((serial, epoch, operation)): Path<(String, u64, String)>,
     request: Request,
 ) -> Response {
-    let route = match route(&ctx, &serial) {
+    let route = match local_writer_route(&ctx, &serial).await {
         Ok(value) => value,
         Err(error) => return error,
     };

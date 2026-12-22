@@ -12,6 +12,8 @@ mod ie_door;
 pub use ie_door::{IntakeCheckpoint, PreparedIntake, ReturnCheckpoint};
 mod inventory;
 mod library_handoff;
+mod library_onboard;
+pub use library_onboard::LibraryOnboardOptions;
 mod listing;
 mod logical_libraries;
 pub mod management;
@@ -864,6 +866,60 @@ mod upload_tests {
     }
 
     #[test]
+    fn lost_pool_creation_response_queries_original_uuid_before_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let id = Uuid::new_v4();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            listener.set_nonblocking(true).unwrap();
+            let until = Instant::now() + Duration::from_secs(4);
+            while requests.len() < 2 && Instant::now() < until {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = std::io::BufReader::new(&mut stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(std::io::BufRead::read_line(&mut reader, &mut headers).unwrap() > 0);
+                }
+                requests.push(headers);
+                if requests.len() == 2 {
+                    write!(stream, "HTTP/1.1 404 Missing\r\nContent-Length: 0\r\n\r\n").unwrap();
+                }
+            }
+            requests
+        });
+        let logical = Uuid::new_v4();
+        let client = FdbClient::new([addr])
+            .unwrap()
+            .with_logical_library(logical)
+            .unwrap()
+            .with_timeouts(Duration::from_secs(1), Duration::from_secs(2));
+        let result = client.create_pool("LIB", Uuid::new_v4(), id, "pool", 100, 12345);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains(&format!("x-tapers-logical-library: {logical}\r\n")),
+                "{request}"
+            );
+        }
+        assert!(requests[0].starts_with("POST "));
+        assert!(
+            requests[1].starts_with("GET ") && requests[1].contains(&id.to_string()),
+            "{requests:?}"
+        );
+        assert!(matches!(result, Err(ClientError::Indeterminate(_))));
+    }
+
+    #[test]
     fn uncertain_put_queries_original_request_and_never_retransmits() {
         let root = std::env::temp_dir().join(format!("fdb-client-retry-{}", Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
@@ -1114,6 +1170,14 @@ impl FdbClient {
                         && !matches!(response.status, 408 | 429) =>
                 {
                     return Err(rejected(response));
+                }
+                Ok(response)
+                    if response.status == 503 && {
+                        let body = response.json();
+                        body["error"] == "upload_route_unavailable" && body["dispatched"] == false
+                    } =>
+                {
+                    continue;
                 }
                 Ok(response) => {
                     problem = format!(

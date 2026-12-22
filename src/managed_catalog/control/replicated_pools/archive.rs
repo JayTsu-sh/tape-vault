@@ -417,16 +417,33 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let creation = require_published(&tr, parent, routes).await?;
-                        if let Some(old) = job_at(&tr, parent, input.operation).await? {
-                            return if old.input == *input
-                                && object.is_none_or(|object| old.object.as_ref() == Some(object))
-                            {
-                                Ok(view(parent, &creation, &old))
-                            } else {
-                                Err(CatalogError::IdempotencyMismatch)
-                            };
+                        // Recover a lost response from the durable original operation
+                        // before requiring local executors. No child is admitted on replay.
+                        let creation = read_at(&tr, parent)
+                            .await?
+                            .ok_or(CatalogError::Invalid("多副本池或成员不存在"))?;
+                        if !creation.published {
+                            return Err(CatalogError::PoolImporting);
                         }
+                        for member in &creation.input.members {
+                            require_catalog_member(&tr, member, Some(routes)).await?;
+                        }
+                        let local = require_replica_routes(&creation.input, routes);
+                        if let Some(old) = job_at(&tr, parent, input.operation).await? {
+                            old.require_original_members(&creation.input.members)?;
+                            if old.input != *input || old.object.as_ref() != object {
+                                return Err(CatalogError::IdempotencyMismatch);
+                            }
+                            if !matches!(
+                                old.state,
+                                ArchivePhase::Cancelled | ArchivePhase::Committed
+                            ) || !matches!(local, Err(CatalogError::ReplicaRouteUnavailable))
+                            {
+                                local?;
+                            }
+                            return Ok(view(parent, &creation, &old));
+                        }
+                        local?;
                         files::require_write_path(&tr, parent, &input.path, input.previous).await?;
                         let claim = pending_key(parent, &input.path);
                         if tr.get(&claim, false).await?.is_some() {
@@ -653,18 +670,47 @@ impl ManagedCatalog {
         cancel: bool,
         routes: &BTreeMap<String, ActiveLibraryRoute>,
     ) -> Result<Option<Value>> {
+        self.replica_archive_status_in(parent, operation, cancel, routes, false)
+            .await
+    }
+
+    pub(crate) async fn owner_archive_status(
+        &self,
+        parent: Uuid,
+        operation: Uuid,
+        routes: &BTreeMap<String, ActiveLibraryRoute>,
+    ) -> Result<Option<Value>> {
+        self.replica_archive_status_in(parent, operation, false, routes, true)
+            .await
+    }
+
+    async fn replica_archive_status_in(
+        &self,
+        parent: Uuid,
+        operation: Uuid,
+        cancel: bool,
+        routes: &BTreeMap<String, ActiveLibraryRoute>,
+        owner_query: bool,
+    ) -> Result<Option<Value>> {
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let creation = require_published(&tr, parent, routes).await?;
+                        let creation =
+                            require_published_query(&tr, parent, (!owner_query).then_some(routes))
+                                .await?;
                         let Some(mut job) = job_at(&tr, parent, operation).await? else {
                             return Ok(None);
                         };
+                        job.require_original_members(&creation.input.members)?;
                         if matches!(job.state, ArchivePhase::Cancelled | ArchivePhase::Committed) {
                             return Ok(Some(view(parent, &creation, &job)));
                         }
-                        job.require_original_members(&creation.input.members)?;
+                        // Polling a nonterminal job can publish a version or
+                        // release permits. Keep the full local admission gate.
+                        if owner_query {
+                            require_replica_routes(&creation.input, routes)?;
+                        }
                         let mut progressed = cancel && job.state.request_cancellation();
                         let mut active = false;
                         for child in &mut job.children {
@@ -790,10 +836,32 @@ pub(super) async fn require_published(
     id: Uuid,
     routes: &BTreeMap<String, ActiveLibraryRoute>,
 ) -> Result<Creation> {
+    require_published_query(tr, id, Some(routes)).await
+}
+
+pub(super) async fn require_published_query(
+    tr: &Transaction,
+    id: Uuid,
+    configured: Option<&BTreeMap<String, ActiveLibraryRoute>>,
+) -> Result<Creation> {
     let pool = read_at(tr, id)
         .await?
         .ok_or(CatalogError::Invalid("多副本池或成员不存在"))?;
-    require_configured(&pool.input, routes)?;
+    if let Some(routes) = configured {
+        if pool
+            .input
+            .members
+            .iter()
+            .any(|m| !routes.contains_key(&m.library_serial))
+        {
+            for member in &pool.input.members {
+                require_catalog_member(tr, member, Some(routes)).await?;
+            }
+        }
+        require_replica_routes(&pool.input, routes)?;
+    } else {
+        super::require_query_members(tr, &pool.input, None).await?;
+    }
     if !pool.published {
         return Err(CatalogError::PoolImporting);
     }
@@ -897,4 +965,35 @@ mod tests {
             Err(CatalogError::Corrupt(_))
         ));
     }
+}
+
+// Simulate durable member receipts or cancellation in flight. The actual
+// endpoint must still settle the parent in its normal FDB transaction.
+#[cfg(test)]
+pub(super) async fn stage_job(
+    catalog: &ManagedCatalog,
+    pool: Uuid,
+    operation: Uuid,
+    cancelling: bool,
+) {
+    let tr = catalog.db.create_trx().unwrap();
+    let mut job = job_at(&tr, pool, operation).await.unwrap().unwrap();
+    if cancelling {
+        assert!(job.state.request_cancellation());
+    } else {
+        for child in &mut job.children {
+            child.commit = Some(CommittedMember {
+                pool_id: child.pool,
+                file_id: Uuid::new_v4(),
+                copy_id: Uuid::new_v4(),
+                volume: Uuid::new_v4(),
+                generation: 1,
+                scan: Uuid::new_v4(),
+                file_uid: 1,
+                barcode: "SIM001L8".into(),
+            });
+        }
+    }
+    tr.set(&job_key(pool, operation), &encode(&job).unwrap());
+    tr.commit().await.unwrap();
 }

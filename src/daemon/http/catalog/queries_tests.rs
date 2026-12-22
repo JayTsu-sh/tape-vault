@@ -5,6 +5,9 @@ use hyper_util::rt::TokioIo;
 use uuid::Uuid;
 
 async fn request(address: &str, path: &str, ns: Option<&str>) -> (u16, Value) {
+    request_method("GET", address, path, ns).await
+}
+async fn request_method(method: &str, address: &str, path: &str, ns: Option<&str>) -> (u16, Value) {
     let socket = tokio::net::TcpStream::connect(address).await.unwrap();
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
         .await
@@ -12,7 +15,10 @@ async fn request(address: &str, path: &str, ns: Option<&str>) -> (u16, Value) {
     let connection = tokio::spawn(async move {
         let _ = connection.await;
     });
-    let mut request = hyper::Request::builder().uri(path).header("host", address);
+    let mut request = hyper::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", address);
     if let Some(ns) = ns {
         request = request.header("x-tapers-catalog-namespace", ns);
     }
@@ -107,25 +113,56 @@ async fn run_queries(cluster: &str) {
     let catalog = Arc::new(ManagedCatalog::open(Some(cluster)).unwrap());
     let ns = Uuid::new_v4();
     let serial = format!("QUERY-{ns}");
-    let challenge = Uuid::new_v4();
-    let replies=(1..=3).map(|id|json!({"version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":id,"term":7,"leader":2,"role":if id==2{"Leader"}else{"Follower"},"members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,"applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect::<Vec<_>>();
-    let proof =
-        crate::managed_catalog::verify_native_barriers(&serial, challenge, &replies).unwrap();
-    let route = catalog.initialize_native_library(ns, &proof).await.unwrap();
+    let route = catalog
+        .init_test_whole_library_route(&serial, ns)
+        .await
+        .unwrap();
     let ctx = Arc::new(Context {
         catalog: catalog.clone(),
-        routes: BTreeMap::from([(serial.clone(), route)]),
+        registry: http::DynamicLibraryRegistry::from_routes(BTreeMap::from([(
+            serial.clone(),
+            route,
+        )])),
+        discover_replica_member_routes: false,
         owner: None,
         upload_budget: None,
         notify_streams: Arc::new(Semaphore::new(1)),
         notify_requests: Arc::new(Semaphore::new(1)),
         admin_requests: Arc::new(Semaphore::new(32)),
     });
+    let busy = ctx
+        .admin_requests
+        .clone()
+        .try_acquire_many_owned(32)
+        .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let server = tokio::spawn(async move {
         axum::serve(listener, metadata_router(ctx)).await.unwrap();
     });
+    let base = format!("/libraries/{serial}/admin");
+    let logical = format!("{base}/logical-libraries");
+    let target = format!("{logical}/{}", Uuid::new_v4());
+    for (method, path) in [
+        ("POST", format!("{base}/pools")),
+        ("POST", logical.clone()),
+        ("PATCH", target.clone()),
+        ("DELETE", target),
+        ("GET", logical),
+    ] {
+        let (code, body) = request_method(method, &address, &path, Some(&ns.to_string())).await;
+        assert_eq!(code, 503, "{method} {path}: {body}");
+        if method == "GET" {
+            assert!(body.get("dispatched").is_none());
+        } else {
+            assert_eq!(
+                body["error"], "writer_route_unavailable",
+                "{method} {path}: {body}"
+            );
+            assert_eq!(body["dispatched"], false);
+        }
+    }
+    drop(busy);
     let (code, value) = request(&address, "/admin/libraries", None).await;
     assert_eq!(
         code, 200,
@@ -481,10 +518,17 @@ async fn run_queries(cluster: &str) {
     });
     let owner_ctx = Arc::new(Context {
         catalog: catalog.clone(),
-        routes: BTreeMap::from([(serial.clone(), route)]),
+        registry: http::DynamicLibraryRegistry::from_static(
+            BTreeMap::from([(serial.clone(), route)]),
+            BTreeMap::from([(serial.clone(), status.clone())]),
+            Vec::new(),
+            std::collections::BTreeSet::new(),
+            Vec::new(),
+            String::new(),
+        ),
         upload_budget: None,
+        discover_replica_member_routes: false,
         owner: Some(DeviceRuntime {
-            changers: BTreeMap::from([(serial.clone(), status.clone())]),
             peers: HashMap::from([
                 (1, "a:7411".into()),
                 (2, "b:7411".into()),
@@ -616,7 +660,11 @@ async fn run_queries(cluster: &str) {
     .unwrap();
     let unavailable = Arc::new(Context {
         catalog: Arc::new(ManagedCatalog::open(Some(fail_path.to_str().unwrap())).unwrap()),
-        routes: BTreeMap::from([(serial.clone(), route)]),
+        registry: http::DynamicLibraryRegistry::from_routes(BTreeMap::from([(
+            serial.clone(),
+            route,
+        )])),
+        discover_replica_member_routes: false,
         owner: None,
         upload_budget: None,
         notify_streams: Arc::new(Semaphore::new(1)),
@@ -647,4 +695,48 @@ async fn run_queries(cluster: &str) {
         "管理查询不能生成事件或修改确认进度"
     );
     server.abort();
+}
+
+#[test]
+#[ignore = "显式隔离 FDB_TEST_CLUSTER 和回环 HTTP，不访问设备"]
+fn metadata_route_cache_miss_obeys_admin_budget() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+            let ns = Uuid::new_v4();
+            let serial = format!("MISS-{ns}");
+            catalog.onboard_test_library(&serial, ns).await.unwrap();
+            let ctx = Arc::new(Context {
+                catalog,
+                registry: http::DynamicLibraryRegistry::new_empty(),
+                discover_replica_member_routes: true,
+                owner: None,
+                upload_budget: None,
+                notify_streams: Arc::new(Semaphore::new(1)),
+                notify_requests: Arc::new(Semaphore::new(1)),
+                admin_requests: Arc::new(Semaphore::new(1)),
+            });
+            let busy = ctx.admin_requests.clone().try_acquire_owned().unwrap();
+            let app = metadata_router(ctx.clone()).layer(axum::middleware::from_fn_with_state(
+                (ctx.clone(), None),
+                refresh_metadata_only_routes_middleware,
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let path = format!("/libraries/{serial}/admin/context");
+            assert_eq!(request(&address, &path, None).await.0, 503);
+            assert!(!ctx.contains_route(&serial));
+            drop(busy);
+            assert_eq!(request(&address, &path, None).await.0, 200);
+            assert!(ctx.contains_route(&serial));
+            server.abort();
+        });
 }

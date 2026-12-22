@@ -213,12 +213,14 @@ fn receipt(ns: Uuid, pool: &PoolRecord, selection: &Selection) -> Result<Value> 
         tapes[index]["volume_uuid"] = json!(volume);
         tapes[index]["status"] = json!("succeeded");
     }
+    let descriptor = pool.to_json()?;
     Ok(json!({
+        "created_at_millis":pool.created_at_millis,"policy":descriptor["policy"],
         "version":1,"library_serial":selection.serial,"namespace":ns,"logical_library":selection.logical,
         "id":pool.id,"name":pool.name,"file_limit":pool.file_limit,"status":status,
         "confirm_format":selection.confirm_format,"owner_epoch":selection.owner_epoch,
         "inventory_observed_at":selection.inventory_observed_at,"tapes":tapes,"detail":selection.detail,
-        "pool":if status == "succeeded" { Some(pool.to_json()?) } else { None },
+        "pool":if status == "succeeded" { Some(descriptor) } else { None },
     }))
 }
 

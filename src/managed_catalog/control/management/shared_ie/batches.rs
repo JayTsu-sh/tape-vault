@@ -704,6 +704,9 @@ async fn resolve(
     if request.library.is_some() && explicit_serial.is_none() && logical_filter.is_none() {
         return Err(CatalogError::Invalid("带库范围无效"));
     }
+    if explicit_serial.is_none() || uuid.is_some() {
+        ManagedCatalog::require_complete_managed_routes_at(tr, routes).await?;
+    }
     let mut candidates = Vec::new();
     for (serial, &route) in routes {
         if uuid.is_none() && explicit_serial.is_some_and(|target| target != serial) {

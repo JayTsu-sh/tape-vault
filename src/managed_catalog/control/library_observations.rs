@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_RECORD: usize = 90_000;
 const MAX_ITEMS: usize = 4096;
-const MAX_OWNER_EPOCH: u64 = 0xFFFF_FFFF_FFFF;
+pub(crate) const MAX_INVENTORY_OWNER_EPOCH: u64 = 0xFFFF_FFFF_FFFF;
 const MAX_MONITOR_RECORD: usize = 16 * 1024;
 const INVENTORY_ENTITY: &str = "library-inventory";
 const MONITOR_ENTITY: &str = "library-monitor";
@@ -98,6 +98,13 @@ struct MonitorRecord {
 }
 pub(super) fn valid_time(value: &str) -> bool {
     value.len() <= 64 && chrono::DateTime::parse_from_rfc3339(value).is_ok()
+}
+
+pub(crate) fn inventory_observation_is_fresh(
+    observed_at: chrono::DateTime<chrono::FixedOffset>,
+) -> bool {
+    let age = chrono::Utc::now().signed_duration_since(observed_at);
+    age >= chrono::TimeDelta::seconds(-5) && age <= chrono::TimeDelta::seconds(90)
 }
 fn cache_key(ns: Uuid, serial: &str, kind: &[u8]) -> Vec<u8> {
     let mut key = owner_key(serial);
@@ -191,7 +198,7 @@ fn normalize(value: &mut Observation, serial: &str, owner: u64) -> Result<()> {
     }
     if value.library_serial != serial
         || owner == 0
-        || owner > MAX_OWNER_EPOCH
+        || owner > MAX_INVENTORY_OWNER_EPOCH
         || value.round != owner
         || value.owner == 0
         || !valid_time(&value.observed_at)
@@ -508,7 +515,7 @@ async fn monitor_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<M
             || r.namespace != ns.to_string()
             || r.library_serial != serial
             || r.owner_epoch == 0
-            || r.owner_epoch > MAX_OWNER_EPOCH
+            || r.owner_epoch > MAX_INVENTORY_OWNER_EPOCH
             || r.interval_seconds != 30
             || !valid_time(&r.last_attempt)
             || (r.error.is_none() && r.last_success.as_deref() != Some(r.last_attempt.as_str()))
@@ -549,8 +556,31 @@ pub(super) async fn observations_at(
     serial: &str,
 ) -> Result<(Option<Value>, Option<Value>)> {
     let inventory = observation_at(tr, ns, serial).await?;
-    let monitor = monitor_at(tr, ns, serial).await?.map(|r| json_value(&r));
+    let monitor = inventory_monitor_at(tr, ns, serial).await?;
     Ok((inventory, monitor))
+}
+
+pub(in crate::managed_catalog) async fn inventory_monitor_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<Value>> {
+    Ok(monitor_at(tr, ns, serial)
+        .await?
+        .map(|record| json_value(&record)))
+}
+
+pub(in crate::managed_catalog) fn inventory_monitor_failed(
+    monitor: &Value,
+    epoch: u64,
+    observed_at: chrono::DateTime<chrono::FixedOffset>,
+) -> bool {
+    monitor["owner_epoch"].as_u64() == Some(epoch)
+        && !monitor["error"].is_null()
+        && monitor["last_attempt"]
+            .as_str()
+            .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
+            .is_some_and(|attempt| attempt >= observed_at)
 }
 
 pub(super) async fn rescan_result_at(
@@ -725,6 +755,32 @@ pub(super) fn write_element_placements_at(
     }
 }
 
+/// Check the full persisted representation without accessing a transaction.
+pub(crate) fn validate_changer_inventory(
+    serial: &str,
+    claim: DeviceClaim,
+    value: &Value,
+) -> Result<()> {
+    let observation = changer_inventory(serial, claim, value)?;
+    inventory_record(Uuid::nil(), claim.round, CHANGER_INVENTORY, observation).map(|_| ())
+}
+
+fn inventory_record(
+    namespace: Uuid,
+    owner_epoch: u64,
+    version: u8,
+    observation: Observation,
+) -> Result<(InventoryRecord, Vec<u8>)> {
+    let record = InventoryRecord {
+        version,
+        namespace: namespace.to_string(),
+        owner_epoch,
+        observation,
+    };
+    let raw = encode(&record)?;
+    Ok((record, raw))
+}
+
 pub(super) fn canonical_inventory(serial: &str, owner: u64, value: &Value) -> Result<Value> {
     input(serial, owner, value).map(|observation| json_value(&observation))
 }
@@ -748,13 +804,7 @@ async fn record_inventory(
     version: u8,
 ) -> Result<()> {
     let observation = input(serial, owner, value)?;
-    let record = InventoryRecord {
-        version,
-        namespace: ns.to_string(),
-        owner_epoch: owner,
-        observation,
-    };
-    let raw = encode(&record)?;
+    let (record, raw) = inventory_record(ns, owner, version, observation)?;
     let old = inventory_at(tr, ns, serial).await?;
     logical_libraries::reconcile_after_acquire(tr, ns, serial, owner, value).await?;
     let before = old.as_ref().map(|r| inventory_view(&r.observation));
@@ -805,6 +855,34 @@ pub(super) async fn matches_changer_inventory_at(
     }))
 }
 
+/// Return the sorted drive serials and sample time for the current changer claim.
+pub(in crate::managed_catalog) async fn changer_inventory_scope_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    claim: DeviceClaim,
+) -> Result<Option<(Vec<String>, chrono::DateTime<chrono::FixedOffset>)>> {
+    let Some(record) = inventory_at(tr, ns, serial).await? else {
+        return Ok(None);
+    };
+    if record.version != CHANGER_INVENTORY
+        || record.owner_epoch != claim.round
+        || record.observation.owner != u64::from(claim.node)
+    {
+        return Ok(None);
+    }
+    let observed_at = chrono::DateTime::parse_from_rfc3339(&record.observation.observed_at)
+        .map_err(|_| CatalogError::Corrupt("机械手库存观测时间无效"))?;
+    let mut drives: Vec<String> = record
+        .observation
+        .drives
+        .into_iter()
+        .map(|d| d.serial)
+        .collect();
+    drives.sort();
+    Ok(Some((drives, observed_at)))
+}
+
 pub(super) async fn management_inventory_at(
     tr: &Transaction,
     ns: Uuid,
@@ -849,7 +927,7 @@ pub(super) async fn management_observations_at(
 
 fn validate_monitor(owner: u64, captured_at: &str, error: Option<&str>) -> Result<()> {
     if owner == 0
-        || owner > MAX_OWNER_EPOCH
+        || owner > MAX_INVENTORY_OWNER_EPOCH
         || !valid_time(captured_at)
         || error.is_some_and(|s| s.len() > 2048)
     {
@@ -1704,6 +1782,14 @@ impl ManagedCatalog {
     ) -> Result<bool> {
         let tr = self.db.create_trx()?;
         let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        match crate::managed_catalog::library_registry::require_device_onboard_advance_at(
+            &tr, serial, serial,
+        )
+        .await
+        {
+            Err(CatalogError::OnboardPaused) => return Ok(false),
+            result => result?,
+        }
         Ok(routing::drive_mode_at(&tr, serial).await?
             && inventory_changer_at(&tr, ns, serial).await? == Some(claim))
     }
@@ -1729,7 +1815,7 @@ impl ManagedCatalog {
         value: &Value,
         placements: Option<&BTreeMap<u16, [u8; 24]>>,
     ) -> Result<()> {
-        self.publish_changer_inventory(serial, route, claim, value, placements, None)
+        self.publish_changer_inventory(serial, route, claim, value, &[], placements, None)
             .await
     }
 
@@ -1739,6 +1825,7 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         claim: DeviceClaim,
         value: &Value,
+        rows: &[crate::changer::element::ElementStatus],
         placements: Option<&BTreeMap<u16, [u8; 24]>>,
         gateway: Option<(Uuid, bool)>,
     ) -> Result<()> {
@@ -1755,6 +1842,27 @@ impl ManagedCatalog {
                             || inventory_changer_at(&tr, ns, serial).await? != Some(claim)
                         {
                             return Err(CatalogError::OwnerFenced);
+                        }
+                        crate::managed_catalog::library_registry::require_device_onboard_advance_at(&tr,serial,serial).await?;
+                        use crate::managed_catalog::library_registry as registry;
+                        if registry::pending_onboard_at(&tr,serial).await?.is_some() {
+                            let raw=tr.get(&registry::library_key(serial),false).await?.ok_or(CatalogError::OwnerFenced)?;
+                            let library=registry::decode_library(&raw)?;
+                            if !library.device_models.get(serial).is_some_and(|(vendor, product)| {
+                                value["scsi_vendor_id"].as_str() == Some(vendor.as_str())
+                                    && value["scsi_product_id"].as_str() == Some(product.as_str())
+                            }) {
+                                return Err(CatalogError::Invalid("首次库存机械手厂商或型号与登记不一致"));
+                            }
+                            for row in rows.iter().filter(|row| row.element_type==crate::changer::element::ElementType::DataTransfer) {
+                                if !row.confirmed_empty() { return Err(CatalogError::Invalid("首次库存无法确认驱动器空载")); }
+                                let drive=row.drive_serial().ok_or(CatalogError::Invalid("首次库存缺少驱动器身份"))?;
+                                if let Some((vendor,product))=row.drive_identifier.as_ref().and_then(|id|id.t10_model())
+                                    && !library.device_models.get(drive).is_some_and(|(v,p)|v==vendor && p==product)
+                                {
+                                    return Err(CatalogError::Invalid("首次库存 DVCID 型号与登记不一致"));
+                                }
+                            }
                         }
                         // Ownership checks are read-only. Preserve their domain errors.
                         // Once discovery can stage index writes, any error must abort.
@@ -1792,6 +1900,27 @@ impl ManagedCatalog {
             .map(|entry| {
                 entry.and_then(|observation| observation.placement.map(|(proof, _)| proof))
             })
+    }
+
+    /// Reconcile an expired sample whose original publish result may have been lost.
+    pub(crate) async fn changer_inventory_was_recorded(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        value: &Value,
+    ) -> Result<bool> {
+        let expected = json_value(&changer_inventory(serial, claim, value)?);
+        let tr = self.db.create_trx()?;
+        let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        if inventory_changer_at(&tr, ns, serial).await? != Some(claim) {
+            return Err(CatalogError::OwnerFenced);
+        }
+        Ok(inventory_at(&tr, ns, serial).await?.is_some_and(|record| {
+            record.version == CHANGER_INVENTORY
+                && record.owner_epoch == claim.round
+                && json_value(&record.observation) == expected
+        }))
     }
 
     /// Persist one complete observation from a current, externally guarded owner.

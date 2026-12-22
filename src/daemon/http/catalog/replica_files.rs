@@ -1,7 +1,6 @@
 //! Native file data plane. Only opaque catalog selections reach the executor.
 use super::*;
 use crate::daemon::application::replica_member::{Member, MemberError, MemberWriter, RecallPolicy};
-use crate::daemon::drive::DriveHandle;
 use crate::managed_catalog::{ReplicaFile, ReplicaUpload};
 use crate::replicated_pool::ReplicatedArchive;
 use uuid::Uuid;
@@ -38,7 +37,8 @@ fn error(error: CatalogError) -> Response {
             StatusCode::CONFLICT,
             json!({"error":"archive_conflict","detail":error.domain().to_string()}),
         ),
-        CatalogError::PoolBusy
+        CatalogError::ReplicaRouteUnavailable
+        | CatalogError::PoolBusy
         | CatalogError::PoolImporting
         | CatalogError::LogicalInventoryBlocked(_) => unavailable(&error.domain().to_string()),
         _ => catalog_error(error),
@@ -75,7 +75,7 @@ async fn admit(
     }
     match ctx
         .catalog
-        .admit_replica_archive(id, &input, &ctx.routes)
+        .admit_replica_archive(id, &input, &ctx.routes_snapshot())
         .await
     {
         Ok(value) => archive_response(value),
@@ -96,11 +96,17 @@ async fn archive_status(ctx: &Context, id: Uuid, operation: Uuid, cancel: bool) 
     let Ok(_permit) = ctx.admin_requests.clone().try_acquire_owned() else {
         return unavailable("http_busy");
     };
-    match ctx
-        .catalog
-        .replica_archive_status(id, operation, cancel, &ctx.routes)
-        .await
-    {
+    let routes = ctx.routes_snapshot();
+    let status = if !cancel && ctx.owner.is_some() {
+        ctx.catalog
+            .owner_archive_status(id, operation, &routes)
+            .await
+    } else {
+        ctx.catalog
+            .replica_archive_status(id, operation, cancel, &routes)
+            .await
+    };
+    match status {
         Ok(Some(value)) => archive_response(value),
         Ok(None) => not_found(),
         Err(problem) => error(problem),
@@ -133,6 +139,18 @@ pub(super) fn try_member_permit(ctx: &Context) -> Option<OwnedSemaphorePermit> {
         .ok()
 }
 
+// Only return this response before handing the request to a member writer.
+// Other transient failures may already have dispatched a write.
+fn member_preflight_error(problem: CatalogError) -> Response {
+    if matches!(problem.domain(), CatalogError::ReplicaRouteUnavailable) {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error":"replica_route_unavailable","dispatched":false}),
+        );
+    }
+    error(problem)
+}
+
 pub(in crate::daemon) async fn upload_member(
     State(ctx): State<Arc<Context>>,
     Path((id, operation, member)): Path<(Uuid, Uuid, Uuid)>,
@@ -144,21 +162,21 @@ pub(in crate::daemon) async fn upload_member(
     // Reconcile a possibly lost S4 response before considering this request body.
     match ctx
         .catalog
-        .replica_archive_status(id, operation, false, &ctx.routes)
+        .replica_archive_status(id, operation, false, &ctx.routes_snapshot())
         .await
     {
         Ok(Some(_)) => {}
         Ok(None) => return not_found(),
-        Err(problem) => return error(problem),
+        Err(problem) => return member_preflight_error(problem),
     }
     let planned = match ctx
         .catalog
-        .replica_upload(id, operation, member, &ctx.routes)
+        .replica_upload(id, operation, member, &ctx.routes_snapshot())
         .await
     {
         Ok(Some(planned)) => planned,
         Ok(None) => return archive_status(&ctx, id, operation, false).await,
-        Err(problem) => return error(problem),
+        Err(problem) => return member_preflight_error(problem),
     };
     if !replica_write::valid_body_headers(&request, planned.spec.size) {
         return invalid("副本上传需要与原请求一致的唯一 Content-Length");
@@ -169,15 +187,14 @@ pub(in crate::daemon) async fn upload_member(
             json!({"error":"upload_too_large"}),
         );
     }
-    let Some(drives) = request.extensions().get::<Arc<Vec<DriveHandle>>>().cloned() else {
-        return unavailable("原副本写驱不可用");
-    };
+    let routes = ctx.routes_snapshot();
+    let drives = ctx.drives_snapshot();
     let Some(drive) = drives.iter().find(|drive| drive.library == planned.serial) else {
         return unavailable("原副本写驱不可用");
     };
     let writer = MemberWriter::new(
         &ctx.catalog,
-        &ctx.routes,
+        &routes,
         &drives,
         budget,
         drive.context.wait_timeout,
@@ -285,7 +302,12 @@ async fn stat(State(ctx): State<Arc<Context>>, Path(id): Path<Uuid>, request: Re
         Ok(path) => path,
         Err(reason) => return invalid(reason),
     };
-    match ctx.catalog.replica_file(id, &path, &ctx.routes).await {
+    let configured = ctx.owner.is_none().then(|| ctx.routes_snapshot());
+    match ctx
+        .catalog
+        .replica_file(id, &path, configured.as_ref())
+        .await
+    {
         Ok(Some(mut file)) => {
             file.info["id"] = json!(id);
             reply(StatusCode::OK, file.info)
@@ -324,9 +346,10 @@ async fn children(
         Ok(after) => after,
         Err(reason) => return invalid(reason),
     };
+    let configured = ctx.owner.is_none().then(|| ctx.routes_snapshot());
     match ctx
         .catalog
-        .replica_children(id, &path, after.as_deref(), &ctx.routes)
+        .replica_children(id, &path, after.as_deref(), configured.as_ref())
         .await
     {
         Ok(Some(value)) => reply(StatusCode::OK, value),
@@ -372,7 +395,11 @@ async fn content(
         Ok(expected) => expected,
         Err(reason) => return invalid(reason),
     };
-    let file = match ctx.catalog.replica_file(id, &path, &ctx.routes).await {
+    let file = match ctx
+        .catalog
+        .replica_file(id, &path, Some(&ctx.routes_snapshot()))
+        .await
+    {
         Ok(Some(file)) => file,
         Ok(None) => return not_found(),
         Err(problem) => return error(problem),
@@ -413,7 +440,7 @@ async fn recovery_content(
     }
     let file = match ctx
         .catalog
-        .replica_recovery_file(id, operation, &ctx.routes)
+        .replica_recovery_file(id, operation, &ctx.routes_snapshot())
         .await
     {
         Ok(Some(file)) => file,
@@ -437,14 +464,15 @@ async fn read_http_file(
     file: ReplicaFile,
     member: Option<Uuid>,
     headers: &axum::http::HeaderMap,
-    extensions: &axum::http::Extensions,
+    _extensions: &axum::http::Extensions,
     range: Option<&str>,
     route: impl Fn(Uuid) -> String,
 ) -> Response {
-    let Some(drives) = extensions.get::<Arc<Vec<DriveHandle>>>() else {
+    let drives = ctx.drives_snapshot();
+    if drives.is_empty() {
         return unavailable("原副本驱动器不可用");
-    };
-    replica_drive_read::read(ctx, drives, file, member, headers, range, route).await
+    }
+    replica_drive_read::read(ctx, &drives, file, member, headers, range, route).await
 }
 
 pub(super) fn file_version(info: &Value) -> String {

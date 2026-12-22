@@ -61,7 +61,83 @@ impl DriveMountGeneration {
     }
 }
 
+/// A transport may attest that a local guard refused a write before dispatch.
+/// Once handed to a transport, an error alone does not prove non-execution.
+pub enum ScsiWriteDispatch {
+    NotDispatched(TapeError),
+    Dispatched(Result<ScsiResult>),
+}
+
+impl ScsiWriteDispatch {
+    pub(crate) fn into_result(self) -> Result<ScsiResult> {
+        match self {
+            Self::NotDispatched(error) => Err(error),
+            Self::Dispatched(result) => result,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct FcTargetPort {
+    pub wwpn: u64,
+    /// Set when the transport can supply the relative identifier of this path.
+    pub relative_id: Option<u16>,
+}
+
+// Wrappers must not downgrade a fenced handle to key-only verification.
+// Forward identity evidence only, never expose the underlying transport.
+#[cfg(feature = "fdb")]
+macro_rules! forward_fc_path {
+    ($($field:tt)+) => {
+        fn fenced_fc_path(&self)->Option<(u64,u64,u16)> {self.$($field)+.fenced_fc_path()}
+        fn verified_non_fc(&self)->bool {self.$($field)+.verified_non_fc()}
+        fn opened_fc_target(&self)->Option<u64>{self.$($field)+.opened_fc_target()}
+        fn pr_initiator_port(&self)->Option<u64>{self.$($field)+.pr_initiator_port()}
+        fn pr_target_port(&self)->Option<$crate::scsi::transport::FcTargetPort>{self.$($field)+.pr_target_port()}
+    };
+}
+#[cfg(feature = "fdb")]
+pub(crate) use forward_fc_path;
+
 pub trait ScsiTransport {
+    /// 等待已绑定设备的路径核验。返回 true 时，调用方须重新核验执行许可。
+    fn wait_for_device_path(&self, _permit_deadline: std::time::Instant) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// WWPN verified at open. A later sysfs failure cannot convert this path to non-FC.
+    fn opened_fc_target(&self) -> Option<u64> {
+        None
+    }
+
+    /// Positive evidence from the verified open. Unknown paths fail closed.
+    fn verified_non_fc(&self) -> bool {
+        false
+    }
+
+    fn has_fc_path(&self) -> bool {
+        self.opened_fc_target().is_some()
+            || self.pr_target_port().is_some()
+            || self.pr_initiator_port().is_some()
+    }
+
+    /// Initiator WWPN, target WWPN and RTPI pinned by a successful FC fence.
+    /// Unfenced probes cannot supply a binding.
+    #[cfg(feature = "fdb")]
+    fn fenced_fc_path(&self) -> Option<(u64, u64, u16)> {
+        None
+    }
+
+    /// FC initiator port of this specific device path, if known.
+    fn pr_initiator_port(&self) -> Option<u64> {
+        None
+    }
+
+    /// FC target port of this specific device path, if known.
+    fn pr_target_port(&self) -> Option<FcTargetPort> {
+        None
+    }
+
     /// 无数据传输的命令。
     fn execute_no_data(&self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult>;
 
@@ -70,6 +146,15 @@ pub trait ScsiTransport {
 
     /// 把 `buf` 写入设备。
     fn execute_write(&self, cdb: &[u8], buf: &[u8], timeout_ms: u32) -> Result<ScsiResult>;
+
+    fn execute_write_with_dispatch(
+        &self,
+        cdb: &[u8],
+        buf: &[u8],
+        timeout_ms: u32,
+    ) -> ScsiWriteDispatch {
+        ScsiWriteDispatch::Dispatched(self.execute_write(cdb, buf, timeout_ms))
+    }
 
     /// 本句柄观察到的状态变化代数；未实现的transport不允许复用可写卷会话。
     /// 必须在错误/UA被重试层消费前更新；修改或定位命令也使旧快照失效。
@@ -214,6 +299,39 @@ pub(crate) fn changes_session(cdb: &[u8]) -> bool {
 }
 
 impl ScsiTransport for ScsiDevice {
+    fn verified_non_fc(&self) -> bool {
+        self.opened_non_fc
+    }
+    fn opened_fc_target(&self) -> Option<u64> {
+        self.opened_fc_target
+    }
+    fn pr_initiator_port(&self) -> Option<u64> {
+        // Read the SCSI host from the open fd, rather than trusting an sg number.
+        let address = self.scsi_address().ok()?;
+        let (host, _) = address.split_once(':')?;
+        let host: u32 = host.parse().ok()?;
+        let port =
+            std::fs::read_to_string(format!("/sys/class/fc_host/host{host}/port_name")).ok()?;
+        let port = super::inquiry::normalize_fc_target_port(port.trim()).ok()?;
+        u64::from_str_radix(port.strip_prefix("0x")?, 16)
+            .ok()
+            .filter(|port| *port != 0)
+    }
+
+    fn pr_target_port(&self) -> Option<FcTargetPort> {
+        let address = self.scsi_address().ok()?;
+        let root = std::path::Path::new("/sys");
+        let device =
+            std::fs::canonicalize(root.join("class/scsi_device").join(address).join("device"))
+                .ok()?;
+        let port = super::inquiry::fc_target_port_for_device(root, &device).ok()??;
+        let wwpn = u64::from_str_radix(port.strip_prefix("0x")?, 16).ok()?;
+        Some(FcTargetPort {
+            wwpn,
+            relative_id: None,
+        })
+    }
+
     fn session_epoch(&self) -> Option<u64> {
         Some(self.session_epoch_value())
     }

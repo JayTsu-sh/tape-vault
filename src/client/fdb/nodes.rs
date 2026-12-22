@@ -463,7 +463,7 @@ impl FdbClient {
         let mut status = self.node_mutation_status(request).map_err(uncertain)?;
         if status.is_none() {
             let bytes = request.request().to_string();
-            match self.retry_request(
+            match self.writer_request(
                 "POST",
                 &format!("{}/requests", request.base()),
                 Some(bytes.as_bytes()),
@@ -476,7 +476,7 @@ impl FdbClient {
                     status = Some(request.verify(response.json())?)
                 }
                 Ok(response) => return Err(rejected(response)),
-                Err(_) => {}
+                Err(_) => status = self.node_mutation_status(request).map_err(uncertain)?,
             }
         }
         loop {
@@ -512,16 +512,29 @@ impl FdbClient {
             .prepared()
             .ok_or_else(|| invalid("原节点请求尚未准备或登记，不发送取消"))?;
         let response = self
-            .retry_request(
+            .writer_request(
                 "DELETE",
                 &request.route(),
                 None,
                 &[("x-tapers-catalog-namespace", request.namespace())],
             )
-            .map_err(uncertain)?;
-        if response.status != 200 {
-            return Err(rejected(response));
-        }
+            .map_err(uncertain);
+        let response = match response {
+            Ok(response) if response.status == 200 => response,
+            Ok(response) => return Err(rejected(response)),
+            Err(error) => {
+                if let Some(known) = self.node_mutation_status(&request).map_err(uncertain)?
+                    && matches!(
+                        known["status"].as_str(),
+                        Some("completed" | "cancelled" | "rejected")
+                    )
+                {
+                    saved.record_terminal(&known)?;
+                    return Ok(known);
+                }
+                return Err(error);
+            }
+        };
         let terminal = request.verify(response.json())?;
         saved.record_terminal(&terminal)?;
         Ok(terminal)

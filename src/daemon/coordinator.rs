@@ -9,8 +9,10 @@ use super::executor::{ExecEvent, ExecRequest};
 use super::node::{CoordinationConfig, propose};
 use super::permission::{Permission, Phase};
 use super::raft_store::RaftStorageView;
-use super::state::{Command, ControlState};
+use super::state::{Candidate, Command, ControlState};
 use crate::error::{Result, TapeError};
+
+const OWNER_CHECKS_PER_VALIDITY: u32 = 4;
 
 struct Check {
     context: Vec<u8>,
@@ -81,12 +83,18 @@ pub(super) struct Coordinator {
     cfg: CoordinationConfig,
     scope: Option<String>,
     cooldown: Duration,
+    fc_fence_intervals: u32,
+    lost_fence_round: Option<u64>,
     cooldown_until: Instant,
     permission: Arc<Permission>,
     capabilities: BTreeMap<u64, (u64, u64, Instant)>,
     drives: usize,
     up: u8,
     capability_sequence: u64,
+    pending_healthy: Option<(usize, u64, Instant)>,
+    // A replacement assignment may race the first ineligible report after
+    // local loss. Require Raft to apply a new eligible probe before PR OUT.
+    invalid_through: Option<u64>,
     round: Option<u64>,
     started_at: Instant,
     started: bool,
@@ -95,11 +103,12 @@ pub(super) struct Coordinator {
     report_sequence: u64,
     reports: VecDeque<Command>,
     pending: VecDeque<PendingReport>,
-    check: Option<Check>,
+    checks: VecDeque<Check>,
     serial: u64,
     next_check: Instant,
     next_report: Instant,
     next_assign: Instant,
+    pub(super) reclaim_check_pending: bool,
     placement: Option<Preference>,
 }
 
@@ -133,25 +142,38 @@ impl Coordinator {
                 "控制/执行分离需要非空设备组和至少 100ms 的执行许可".into(),
             ));
         }
-        let permission = Arc::new(Permission::default());
-        permission.enable_activity(id, instance);
+        let coordinator = Self::scheduler(id, instance, cfg, cooldown);
+        coordinator.permission.enable_activity(id, instance);
         exec.send(ExecRequest::AttachPermission {
-            permission: permission.clone(),
+            permission: coordinator.permission.clone(),
         })
         .map_err(|_| TapeError::Ltfs("设备执行线程已退出".into()))?;
+        Ok(coordinator)
+    }
+
+    pub(super) fn scheduler(
+        id: u64,
+        instance: u64,
+        cfg: CoordinationConfig,
+        cooldown: Duration,
+    ) -> Self {
         let now = Instant::now();
-        Ok(Self {
+        Self {
             id,
             instance,
             cfg,
             scope: None,
             cooldown,
+            fc_fence_intervals: 3,
+            lost_fence_round: None,
             cooldown_until: now,
-            permission,
+            permission: Arc::new(Permission::default()),
             capabilities: BTreeMap::new(),
             drives: 0,
             up: 0,
             capability_sequence: 0,
+            pending_healthy: None,
+            invalid_through: None,
             round: None,
             started_at: now,
             started: false,
@@ -160,13 +182,33 @@ impl Coordinator {
             report_sequence: 0,
             reports: VecDeque::new(),
             pending: VecDeque::new(),
-            check: None,
+            checks: VecDeque::new(),
             serial: 0,
             next_check: now,
             next_report: now,
             next_assign: now,
+            reclaim_check_pending: false,
             placement: None,
-        })
+        }
+    }
+
+    // Leave two full permit intervals for absence confirmation plus
+    // delivery time. Staggered failures on other initiators may consume
+    // that margin, so extend it on consecutive failures, up to 12 intervals.
+    fn fence_cooldown(&mut self, auto_fc_resume: bool) -> Duration {
+        if !auto_fc_resume {
+            return self.cooldown;
+        }
+        let window = self.cfg.validity.saturating_mul(self.fc_fence_intervals);
+        self.fc_fence_intervals = (self.fc_fence_intervals * 2).min(12);
+        self.cooldown.max(window)
+    }
+
+    /// Attach local workers without renewing or losing remote capability leases.
+    pub(super) fn inherit_scheduler(&mut self, mut previous: Self) {
+        self.capabilities = std::mem::take(&mut previous.capabilities);
+        self.placement = previous.placement.take();
+        self.next_assign = previous.next_assign;
     }
 
     pub(super) fn set_scope(&mut self, scope: String) {
@@ -272,6 +314,13 @@ impl Coordinator {
         ctl: &ControlState,
         local: &mut String,
     ) {
+        let auto_fc_resume = matches!(
+            &event,
+            ExecEvent::FenceFailed {
+                auto_fc_resume: true,
+                ..
+            }
+        );
         match event {
             #[cfg(feature = "fdb")]
             ExecEvent::ReclaimPlacement(_) => {}
@@ -300,11 +349,13 @@ impl Coordinator {
             }
             ExecEvent::Capability { drives, eligible } => {
                 self.drives = drives;
-                self.up = if eligible {
-                    self.up.saturating_add(1)
+                if eligible {
+                    self.up = self.up.saturating_add(1);
                 } else {
-                    0
-                };
+                    // A local assignment can arrive before this negative
+                    // observation is committed, even without a prior round.
+                    self.invalidate_capability();
+                }
                 // 多库模式下单库通路丢失必须撤销该库资格，不能等待另一候选出现。
                 // 其他库的许可由各自 Coordinator 继续维护。
                 if !eligible
@@ -321,8 +372,49 @@ impl Coordinator {
                         local,
                     );
                 }
+                let now = Instant::now();
+                let eligible = self.up >= 2 && now >= self.cooldown_until;
+                // Keep probing. Suppress identical device reports while Raft
+                // catches up, but never grant or refresh eligibility here.
+                // A dropped proposal must be retried within the same bound.
+                let refresh = (self.cfg.validity / 4).min(Duration::from_millis(500));
+                let device = self
+                    .scope
+                    .as_deref()
+                    .is_some_and(|s| s != super::multilib::GATEWAY);
+                if device
+                    && eligible
+                    && self.pending_healthy.is_some_and(|(count, term, sent)| {
+                        count == drives
+                            && term == node.raft.term
+                            && now.duration_since(sent) < refresh
+                    })
+                {
+                    return;
+                }
+                if eligible
+                    && device
+                    && self.capability_refreshed(ctl, now)
+                    && ctl.candidates.get(&self.id).is_some_and(|c| {
+                        c.eligible
+                            && c.instance == self.instance
+                            && c.group == self.cfg.group
+                            && c.drives == drives
+                            && c.sequence == self.capability_sequence
+                    })
+                    && self
+                        .capabilities
+                        .get(&self.id)
+                        .is_some_and(|&(instance, sequence, at)| {
+                            instance == self.instance
+                                && sequence == self.capability_sequence
+                                && now.duration_since(at) < refresh
+                        })
+                {
+                    return;
+                }
                 self.capability_sequence += 1;
-                self.propose(
+                let proposed = self.propose(
                     node,
                     &Command::Candidate {
                         node: self.id,
@@ -330,9 +422,11 @@ impl Coordinator {
                         sequence: self.capability_sequence,
                         group: self.cfg.group.clone(),
                         drives,
-                        eligible: self.up >= 2 && Instant::now() >= self.cooldown_until,
+                        eligible,
                     },
                 );
+                self.pending_healthy =
+                    (proposed && eligible && device).then_some((drives, node.raft.term, now));
             }
             ExecEvent::Fenced { round } => self.report(
                 round,
@@ -341,6 +435,14 @@ impl Coordinator {
                     round,
                 },
             ),
+            // Serving only confirms PR. Retain backoff across staggered
+            // inventory failures until the library actually comes online.
+            #[cfg(feature = "fdb")]
+            ExecEvent::ChangerOnline { round } => {
+                if self.round == Some(round) {
+                    self.fc_fence_intervals = 3;
+                }
+            }
             ExecEvent::Serving { round, summary } => {
                 if self.round == Some(round) {
                     *local = format!("轮次 {round}：恢复完成，等待发布。{summary}");
@@ -420,11 +522,25 @@ impl Coordinator {
                     volume_uuid,
                 },
             ),
-            ExecEvent::FenceFailed { round, reason } | ExecEvent::Lost { round, reason } => {
+            ExecEvent::FenceFailed { round, reason, .. } | ExecEvent::Lost { round, reason } => {
+                // Closing permission is immediate. Raft can apply Lost before
+                // the worker returns from FDB. A late classification can only
+                // extend this instance's cooldown, never revive a round.
+                if auto_fc_resume && self.round.is_none() && self.lost_fence_round == Some(round) {
+                    self.lost_fence_round = None;
+                    self.cooldown_until = self
+                        .cooldown_until
+                        .max(Instant::now() + self.fence_cooldown(true));
+                    self.invalidate_capability();
+                    return;
+                }
                 if self.round == Some(round) {
                     self.permission.close(round);
-                    self.cooldown_until = Instant::now() + self.cooldown;
-                    self.up = 0;
+                    self.lost_fence_round = (!auto_fc_resume).then_some(round);
+                    self.cooldown_until = self
+                        .cooldown_until
+                        .max(Instant::now() + self.fence_cooldown(auto_fc_resume));
+                    self.invalidate_capability();
                     *local = format!("轮次 {round} 已停止：{reason}");
                     self.report(
                         round,
@@ -439,11 +555,36 @@ impl Coordinator {
         }
     }
 
+    fn invalidate_capability(&mut self) {
+        self.pending_healthy = None;
+        self.up = 0;
+        if self.scope.is_some() {
+            self.invalid_through = Some(self.capability_sequence);
+        }
+    }
+
+    fn capability_refreshed(&self, ctl: &ControlState, now: Instant) -> bool {
+        self.invalid_through.is_none_or(|sequence| {
+            self.up >= 2
+                && self.fresh(ctl, self.id, now)
+                && ctl
+                    .candidates
+                    .get(&self.id)
+                    .is_some_and(|c| c.instance == self.instance && c.sequence > sequence)
+        })
+    }
+
     pub(super) fn observe(&mut self, ctl: &ControlState, directory_idle: bool) {
         self.permission
             .observe_activity(ctl.device_activity.as_ref());
         let now = Instant::now();
         for (&id, c) in &ctl.candidates {
+            if id == self.id
+                && c.instance == self.instance
+                && c.sequence == self.capability_sequence
+            {
+                self.pending_healthy = None;
+            }
             if self
                 .capabilities
                 .get(&id)
@@ -462,14 +603,29 @@ impl Coordinator {
     }
 
     fn fresh(&self, ctl: &ControlState, id: u64, now: Instant) -> bool {
-        ctl.candidates.get(&id).is_some_and(|c| {
-            c.group == self.cfg.group
-                && c.eligible
-                && self.capabilities.get(&id).is_some_and(|(inst, seq, at)| {
-                    *inst == c.instance
-                        && *seq == c.sequence
+        ctl.candidates
+            .get(&id)
+            .is_some_and(|c| c.eligible && self.fresh_capability(id, c, now))
+    }
+
+    fn fresh_capability(&self, id: u64, candidate: &Candidate, now: Instant) -> bool {
+        candidate.group == self.cfg.group
+            && self
+                .capabilities
+                .get(&id)
+                .is_some_and(|(instance, sequence, at)| {
+                    *instance == candidate.instance
+                        && *sequence == candidate.sequence
                         && now.duration_since(*at) < self.cfg.validity * 2
                 })
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(super) fn has_visible_device(&self, ctl: &ControlState, now: Instant) -> bool {
+        // Dynamic device actors report one slot after successfully opening the
+        // scoped device. Eligibility also requires warm-up and fence cooldown.
+        ctl.candidates.iter().any(|(&id, candidate)| {
+            candidate.drives > 0 && self.fresh_capability(id, candidate, now)
         })
     }
 
@@ -495,6 +651,9 @@ impl Coordinator {
                     reason: "设备 owner 已变更".into(),
                 });
             }
+            if own.is_some() {
+                self.lost_fence_round = None;
+            }
             self.round = own;
             self.started_at = now;
             self.started = false;
@@ -503,7 +662,7 @@ impl Coordinator {
             self.next_report = now;
             self.reports.clear();
             self.retire_pending();
-            self.check = None;
+            self.checks.clear();
             self.next_check = now;
         }
         if let Some(round) = own {
@@ -530,7 +689,7 @@ impl Coordinator {
                 || self.permission.allows(round, Phase::Execution)
                 || self.permission.allows(round, Phase::Serving);
             if (!directory_ready
-                || (self.started && !alive)
+                || (self.started && !alive && !self.permission.classifying_failure(round, now))
                 || (!self.started
                     && !alive
                     && now.duration_since(self.started_at) > self.cfg.validity))
@@ -551,6 +710,14 @@ impl Coordinator {
                 });
             }
             if directory_ready && now >= self.cooldown_until && now >= self.next_check {
+                let term = node.raft.term;
+                self.checks.retain(|check| {
+                    check.term == term && check.phase == phase && check.deadline > now
+                });
+                // Later reads overlap earlier ones without superseding their original deadlines.
+                if self.checks.len() == OWNER_CHECKS_PER_VALIDITY as usize {
+                    self.checks.pop_front();
+                }
                 self.serial += 1;
                 let context = format!(
                     "owner:{}:{}:{}:{}:{}",
@@ -561,17 +728,20 @@ impl Coordinator {
                     self.serial
                 )
                 .into_bytes();
-                self.check = Some(Check {
+                self.checks.push_back(Check {
                     context: context.clone(),
-                    term: node.raft.term,
+                    term,
                     round,
                     phase,
                     deadline: now + self.cfg.validity,
                 });
                 node.read_index(context);
-                self.next_check = now + self.cfg.validity / 4;
+                self.next_check = now + self.cfg.validity / OWNER_CHECKS_PER_VALIDITY;
             }
-            if !self.started && self.catalog_ready && self.permission.allows(round, Phase::Fencing)
+            if !self.started
+                && self.catalog_ready
+                && self.capability_refreshed(ctl, now)
+                && self.permission.allows(round, Phase::Fencing)
             {
                 self.started = true;
                 *local = format!("轮次 {round}：正在隔离设备");
@@ -601,6 +771,16 @@ impl Coordinator {
                 }
             }
         }
+        self.schedule(node, ctl, directory_ready);
+    }
+
+    pub(super) fn schedule(
+        &mut self,
+        node: &mut RawNode<RaftStorageView>,
+        ctl: &ControlState,
+        directory_ready: bool,
+    ) {
+        let now = Instant::now();
         if node.raft.state == StateRole::Leader && now >= self.next_assign {
             let healthy_owner = ctl.executor.as_ref().is_some_and(|e| {
                 self.fresh(ctl, e.node, now)
@@ -634,7 +814,10 @@ impl Coordinator {
                     .map(|(id, _)| id);
                 let differs =
                     chosen.is_some_and(|id| ctl.executor.as_ref().is_none_or(|e| e.node != id));
-                (chosen, !healthy_owner || (differs && stable))
+                (
+                    chosen,
+                    !healthy_owner || (differs && stable && !self.reclaim_check_pending),
+                )
             } else {
                 // 单库与 gateway 保留 Leader 优先；设备库由多库主循环统一分散。
                 let leader_should_own = self.fresh(ctl, self.id, now)
@@ -718,9 +901,9 @@ impl Coordinator {
         applied: u64,
         directory_ready: bool,
     ) {
-        let Some(check) = self.check.as_ref() else {
+        if !directory_ready || ctl.executor_instance != self.instance || reads.is_empty() {
             return;
-        };
+        }
         let current_phase = if ctl.executor_ready {
             Phase::Serving
         } else if ctl.executor.as_ref().is_some_and(|e| e.fenced) {
@@ -728,27 +911,224 @@ impl Coordinator {
         } else {
             Phase::Fencing
         };
-        if directory_ready
-            && node.raft.term == check.term
-            && check.phase == current_phase
-            && ctl.executor_instance == self.instance
-            && ctl
-                .executor
-                .as_ref()
-                .is_some_and(|e| e.node == self.id && e.round == check.round)
-            && reads
-                .iter()
-                .any(|r| r.request_ctx == check.context && r.index <= applied)
-        {
-            self.permission
-                .renew(check.round, check.phase, check.deadline);
-            self.check = None;
-        }
+        let Some(executor) = ctl.executor.as_ref().filter(|e| e.node == self.id) else {
+            return;
+        };
+        let now = Instant::now();
+        let Some(confirmed) = self.checks.iter().rposition(|check| {
+            check.term == node.raft.term
+                && check.phase == current_phase
+                && check.round == executor.round
+                && check.deadline > now
+                && reads
+                    .iter()
+                    .any(|r| r.request_ctx == check.context && r.index <= applied)
+        }) else {
+            return;
+        };
+        let check = &self.checks[confirmed];
+        self.permission
+            .renew(check.round, check.phase, check.deadline);
+        self.checks.drain(..=confirmed);
     }
 }
 
 #[cfg(test)]
 mod placement_tests {
+    #[test]
+    fn duplicate_healthy_device_probes_yield_to_raft_permission_traffic() {
+        let mut case = Case::new();
+        case.coordinator.set_scope("@drive/ACQ/D".into());
+        let probe = |case: &mut Case, eligible| {
+            case.coordinator.event(
+                ExecEvent::Capability {
+                    drives: usize::from(eligible),
+                    eligible,
+                },
+                &mut case.node,
+                &case.control,
+                &mut String::new(),
+            )
+        };
+        // Apply the first warm-up report as ineligible. Case::new otherwise
+        // seeds the same sequence with an already-eligible candidate.
+        probe(&mut case, true);
+        case.control.candidates.get_mut(&2).unwrap().eligible = false;
+        probe(&mut case, true);
+        let first = case.coordinator.capability_sequence;
+        assert_eq!(first, 2);
+        let candidate = case.control.candidates.get_mut(&2).unwrap();
+        candidate.sequence = first;
+        candidate.eligible = true;
+        case.coordinator.observe(&case.control, true);
+        let index = case.node.raft.raft_log.last_index();
+        for _ in 0..8 {
+            probe(&mut case, true);
+        }
+        assert_eq!(
+            case.node.raft.raft_log.last_index(),
+            index,
+            "unchanged path flooded Raft"
+        );
+        let previous = case.coordinator.capabilities[&2].2;
+        case.coordinator.capabilities.get_mut(&2).unwrap().2 =
+            previous - Duration::from_millis(500);
+        probe(&mut case, true);
+        assert_eq!(case.coordinator.capability_sequence, first + 1);
+        assert_eq!(
+            case.coordinator.capabilities[&2].2,
+            previous - Duration::from_millis(500)
+        );
+        let first = case.coordinator.capability_sequence;
+        // A delayed Raft apply must not amplify probe traffic. The previous
+        // report remains the only evidence until the refresh actually commits.
+        for _ in 0..8 {
+            probe(&mut case, true);
+        }
+        assert_eq!(
+            case.coordinator.capability_sequence, first,
+            "in-flight refresh duplicated"
+        );
+        assert_eq!(
+            case.coordinator.capabilities[&2].2,
+            previous - Duration::from_millis(500)
+        );
+        case.coordinator.pending_healthy.as_mut().unwrap().2 -= Duration::from_millis(500);
+        probe(&mut case, true);
+        assert_eq!(
+            case.coordinator.capability_sequence,
+            first + 1,
+            "lost proposal must retry"
+        );
+        let first = case.coordinator.capability_sequence;
+        probe(&mut case, false);
+        assert_eq!(case.coordinator.capability_sequence, first + 1);
+        probe(&mut case, true);
+        probe(&mut case, true);
+        assert_eq!(case.coordinator.capability_sequence, first + 3);
+    }
+    #[test]
+    fn pending_changer_probe_does_not_mask_new_term_or_device_change() {
+        let mut case = Case::new();
+        case.coordinator.set_scope("LIB".into());
+        let probe = |case: &mut Case, drives| {
+            case.coordinator.event(
+                ExecEvent::Capability {
+                    drives,
+                    eligible: true,
+                },
+                &mut case.node,
+                &case.control,
+                &mut String::new(),
+            );
+            case.coordinator.capability_sequence
+        };
+        assert_eq!(probe(&mut case, 1), 1);
+        // Sequence one is the ineligible warm-up, not the seeded healthy path.
+        case.control.candidates.get_mut(&2).unwrap().eligible = false;
+        assert_eq!(probe(&mut case, 1), 2);
+        assert_eq!(probe(&mut case, 1), 2);
+        assert_eq!(probe(&mut case, 2), 3);
+        case.node.raft.term += 1;
+        assert_eq!(probe(&mut case, 2), 4);
+        case.coordinator.invalidate_capability();
+        assert!(case.coordinator.pending_healthy.is_none());
+        assert_eq!(probe(&mut case, 2), 5);
+        assert!(
+            !case
+                .coordinator
+                .capability_refreshed(&case.control, Instant::now())
+        );
+    }
+    #[test]
+    fn path_loss_before_local_assignment_invalidates_old_eligibility() {
+        let mut case = Case::new();
+        case.coordinator.set_scope("@drive/ACQ/D".into());
+        case.coordinator.capability_sequence = 1;
+        case.coordinator.event(
+            ExecEvent::Capability {
+                drives: 0,
+                eligible: false,
+            },
+            &mut case.node,
+            &case.control,
+            &mut String::new(),
+        );
+        assert!(case.coordinator.round.is_none());
+        case.control
+            .apply(43, &Command::Takeover { node: 2, term: 1 });
+        case.control.executor_instance = 1;
+        assert!(case.coordinator.permission.renew(
+            43,
+            Phase::Fencing,
+            Instant::now() + Duration::from_secs(5)
+        ));
+        case.tick();
+        assert!(
+            !case.coordinator.started,
+            "local probe loss must fence a new assignment before the report commits"
+        );
+    }
+    #[test]
+    fn reassigned_before_capability_refresh_cannot_start_reload() {
+        let mut case = Case::new();
+        case.coordinator.set_scope("@drive/ACQ/D".into());
+        case.coordinator.capability_sequence = 1;
+        case.control.executor.as_mut().unwrap().node = 2;
+        case.coordinator.set_placement(Some((2, 1)));
+        case.tick();
+        case.coordinator.event(
+            ExecEvent::Lost {
+                round: 42,
+                reason: "release".into(),
+            },
+            &mut case.node,
+            &case.control,
+            &mut String::new(),
+        );
+        // The next assignment overtakes the first post-release capability
+        // report. It refers to the same instance but the old eligible probe.
+        case.control
+            .apply(43, &Command::Takeover { node: 2, term: 1 });
+        case.control.executor_instance = 1;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(
+            case.coordinator
+                .permission
+                .renew(43, Phase::Fencing, deadline)
+        );
+        case.tick();
+        assert!(
+            !case
+                .requests
+                .try_iter()
+                .any(|r| matches!(r, ExecRequest::Takeover { round: 43 })),
+            "stale eligibility started reload before the cooldown report"
+        );
+        for sequence in 2..=3 {
+            case.coordinator.event(
+                ExecEvent::Capability {
+                    drives: 1,
+                    eligible: true,
+                },
+                &mut case.node,
+                &case.control,
+                &mut String::new(),
+            );
+            case.tick();
+            assert!(!case.coordinator.started);
+            let c = case.control.candidates.get_mut(&2).unwrap();
+            c.sequence = sequence;
+            c.eligible = sequence == 3;
+            case.coordinator.observe(&case.control, true);
+        }
+        case.tick();
+        assert!(
+            case.requests
+                .try_iter()
+                .any(|r| matches!(r, ExecRequest::Takeover { round: 43 }))
+        );
+    }
     use super::super::raft_store::RaftStore;
     use super::super::state::Candidate;
     use super::*;
@@ -852,6 +1232,62 @@ mod placement_tests {
     }
 
     #[test]
+    fn accepts_older_unexpired_read_index_after_sending_the_next_check() {
+        let mut case = Case::new();
+        case.control.executor.as_mut().unwrap().node = 2;
+        case.coordinator.set_placement(Some((2, 1)));
+        case.tick();
+
+        let first = case.coordinator.checks.back().unwrap();
+        let first_context = first.context.clone();
+        let first_deadline = first.deadline;
+        case.coordinator.next_check = Instant::now();
+        case.tick();
+        let next_context = case.coordinator.checks.back().unwrap().context.clone();
+        assert_ne!(first_context, next_context);
+
+        case.coordinator.confirm(
+            vec![ReadState {
+                index: 43,
+                request_ctx: first_context.clone(),
+            }],
+            &case.node,
+            &case.control,
+            42,
+            true,
+        );
+        assert!(!case.coordinator.permission.allows(42, Phase::Serving));
+
+        case.coordinator.confirm(
+            vec![ReadState {
+                index: 43,
+                request_ctx: first_context,
+            }],
+            &case.node,
+            &case.control,
+            43,
+            true,
+        );
+        assert_eq!(
+            case.coordinator.permission.deadline(42, Phase::Serving),
+            Some(first_deadline)
+        );
+
+        case.coordinator.permission.close(42);
+        case.coordinator.confirm(
+            vec![ReadState {
+                index: 43,
+                request_ctx: next_context,
+            }],
+            &case.node,
+            &case.control,
+            43,
+            true,
+        );
+        assert!(!case.coordinator.permission.allows(42, Phase::Serving));
+    }
+
+    #[test]
     fn submits_first_busy_report_after_idle_without_waiting_for_retry() {
         let mut case = Case::new();
         case.control.executor.as_mut().unwrap().node = 2;
@@ -903,6 +1339,10 @@ mod placement_tests {
             "健康 owner 不得立即迁移"
         );
         case.stable();
+        case.coordinator.reclaim_check_pending = true;
+        case.tick();
+        assert_eq!(case.node.raft.raft_log.last_index(), before);
+        case.coordinator.reclaim_check_pending = false;
         case.tick();
         assert!(matches!(
             case.last_command(),
@@ -930,6 +1370,7 @@ mod placement_tests {
     #[test]
     fn placement_failed_owner_moves_immediately_to_the_selected_healthy_candidate() {
         let mut case = Case::new();
+        case.coordinator.reclaim_check_pending = true;
         case.control.candidates.get_mut(&1).unwrap().eligible = false;
         case.coordinator.set_placement(Some((3, 1)));
         case.tick();
@@ -1024,6 +1465,52 @@ mod placement_tests {
     }
 
     #[test]
+    fn serving_before_first_inventory_preserves_fc_backoff() {
+        let mut case = Case::new();
+        let c = &mut case.coordinator;
+        c.round = Some(42);
+        c.fence_cooldown(true);
+        c.event(
+            ExecEvent::Serving {
+                round: 42,
+                summary: String::new(),
+            },
+            &mut case.node,
+            &case.control,
+            &mut String::new(),
+        );
+        assert_eq!(c.fc_fence_intervals, 6);
+        #[cfg(feature = "fdb")]
+        for (round, expected) in [(41, 6), (42, 3)] {
+            c.event(
+                ExecEvent::ChangerOnline { round },
+                &mut case.node,
+                &case.control,
+                &mut String::new(),
+            );
+            assert_eq!(c.fc_fence_intervals, expected);
+        }
+    }
+
+    #[test]
+    fn fc_fence_backoff_covers_permit_windows_and_staggered_failures() {
+        for (permit, cooldown, windows) in [
+            (3, 4, [9, 18, 36, 36]),
+            (15, 20, [45, 90, 180, 180]),
+            (3, 12, [12, 18, 36, 36]),
+        ] {
+            let mut case = Case::new();
+            let c = &mut case.coordinator;
+            c.cfg.validity = Duration::from_secs(permit);
+            c.cooldown = Duration::from_secs(cooldown);
+            assert_eq!(c.fence_cooldown(false), c.cooldown);
+            for expected in windows {
+                assert_eq!(c.fence_cooldown(true), Duration::from_secs(expected));
+            }
+        }
+    }
+
+    #[test]
     fn placement_does_not_use_a_stale_target_instance() {
         let mut case = Case::new();
         case.control.candidates.get_mut(&1).unwrap().eligible = false;
@@ -1031,6 +1518,34 @@ mod placement_tests {
         let before = case.node.raft.raft_log.last_index();
         case.tick();
         assert_eq!(case.node.raft.raft_log.last_index(), before);
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn device_visibility_uses_fresh_probe_evidence_during_fence_cooldown() {
+        let mut case = Case::new();
+        for candidate in case.control.candidates.values_mut() {
+            candidate.eligible = false;
+        }
+        case.control.candidates.get_mut(&1).unwrap().group = "other".into();
+        case.control.candidates.get_mut(&2).unwrap().instance += 1;
+        let now = Instant::now();
+        assert!(case.coordinator.has_visible_device(&case.control, now));
+        assert!(
+            case.coordinator
+                .placement_input(&case.control)
+                .candidates
+                .is_empty()
+        );
+
+        let candidate = case.control.candidates.get_mut(&3).unwrap();
+        candidate.drives = 0;
+        assert!(!case.coordinator.has_visible_device(&case.control, now));
+
+        case.control.candidates.get_mut(&3).unwrap().drives = 1;
+        case.coordinator.capabilities.get_mut(&3).unwrap().2 =
+            now - case.coordinator.cfg.validity * 2;
+        assert!(!case.coordinator.has_visible_device(&case.control, now));
     }
 
     #[test]

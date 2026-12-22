@@ -136,15 +136,6 @@ enum FdbCmd {
         #[command(subcommand)]
         cmd: FdbDriveCmd,
     },
-    /// 从三节点冻结屏障初始化全新空目录；需 fdb 特性，不导入旧目录、不操作磁带
-    #[cfg(feature = "fdb")]
-    Init {
-        #[arg(long)]
-        cluster_file: std::path::PathBuf,
-        /// 稳定初始化身份；重复执行必须使用同一 UUID
-        #[arg(long)]
-        namespace: uuid::Uuid,
-    },
     /// 查询库级命名空间的路径元数据（不读磁带）
     Stat { path: String },
     /// 按 S3 ListObjectsV2 规则列举池内对象；完整对象键字典序
@@ -302,16 +293,20 @@ fn require_namespace(
 enum LibraryCmd {
     /// 只读查询物理库共享布局、预约和当前库存凭证，需要 -l 序列号
     SharedIe,
-    /// 从单一物理节点读取已冻结空目录屏障，不写FDB或磁带
-    NativeBarrier {
-        #[arg(long)]
-        challenge: uuid::Uuid,
-    },
     /// 列出集群内所有带库
     List {
         #[command(flatten)]
         output: inventory::ListOutput,
     },
+    /// 跨节点只读扫描尚未纳管的候选物理带库
+    Discover {
+        #[command(flatten)]
+        output: inventory::ListOutput,
+    },
+    /// 按机械手序列号在线纳管一台已发现的物理带库，支持重复提交
+    Onboard(LibraryOnboardArgs),
+    /// 查询物理带库在线纳管进度、阻塞原因与终态回执
+    OnboardStatus(LibraryOnboardStatusArgs),
     /// 查询一台带库；单库可省略，多库须指定此参数或 --library
     Show {
         serial: Option<String>,
@@ -331,6 +326,35 @@ enum LibraryCmd {
     },
     /// 按原操作 ID 查询带库交还或加载状态
     HandoffStatus(LibraryHandoffArgs),
+}
+
+#[derive(clap::Args)]
+struct LibraryOnboardArgs {
+    /// 机械手序列号
+    changer_serial: String,
+    /// 带库显示名称（可选）
+    #[arg(long)]
+    name: Option<String>,
+    /// 首次纳管的 FC 目标端口 WWPN（可选）
+    #[arg(long)]
+    changer_target_port: Option<String>,
+    /// 启用阻塞后的自动续跑（首次纳管缺省关闭）
+    #[arg(long)]
+    auto_resume: bool,
+    #[arg(long, conflicts_with = "jsonpp")]
+    json: bool,
+    #[arg(long)]
+    jsonpp: bool,
+}
+
+#[derive(clap::Args)]
+struct LibraryOnboardStatusArgs {
+    /// 机械手序列号
+    changer_serial: String,
+    #[arg(long, conflicts_with = "jsonpp")]
+    json: bool,
+    #[arg(long)]
+    jsonpp: bool,
 }
 
 #[derive(clap::Args)]
@@ -502,6 +526,16 @@ fn main() {
         }
         if args.pool.is_some() && matches!(&args.cmd, Cmd::Library { .. } | Cmd::Task { .. }) {
             return Err("library 与 task 管理命令不接受 --pool".into());
+        }
+        if args.library.is_some()
+            && matches!(
+                &args.cmd,
+                Cmd::Library {
+                    cmd: LibraryCmd::Onboard(_) | LibraryCmd::OnboardStatus(_)
+                }
+            )
+        {
+            return Err("library onboard 与 onboard-status 不接受 --library，目标由位置参数中的机械手序列号确定".into());
         }
         if let Some(serial) = &args.library {
             c = c.with_library(serial.clone())?;
@@ -694,67 +728,6 @@ fn main() {
                                 )?;
                             }
                         }
-                    }
-                    #[cfg(feature = "fdb")]
-                    FdbCmd::Init {
-                        cluster_file,
-                        namespace,
-                    } => {
-                        if args.pool.is_some() {
-                            return Err("FDB init 不接受 --pool；初始目录没有池".into());
-                        }
-                        let serial = args
-                            .library
-                            .as_deref()
-                            .ok_or("FDB init 必须指定 --library")?;
-                        if args.endpoints.len() != 3
-                            || args
-                                .endpoints
-                                .iter()
-                                .collect::<std::collections::BTreeSet<_>>()
-                                .len()
-                                != 3
-                        {
-                            return Err("FDB init 必须给出三个不同节点的 --endpoint".into());
-                        }
-                        let _network = unsafe { foundationdb::boot() };
-                        let catalog = tape_rs::managed_catalog::ManagedCatalog::open(Some(
-                            cluster_file.to_str().ok_or("集群文件路径必须是 UTF-8")?,
-                        ))?;
-                        let runtime = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()?;
-                        let active = if let Some(active) = runtime
-                            .block_on(catalog.native_initialization_status(serial, namespace))?
-                        {
-                            if runtime
-                                .block_on(catalog.drive_ha_devices(serial, active))?
-                                .is_none()
-                            {
-                                return Err("原初始化记录缺少逐设备作用域".into());
-                            }
-                            active
-                        } else {
-                            let challenge = uuid::Uuid::new_v4();
-                            let replies = args
-                                .endpoints
-                                .iter()
-                                .map(|endpoint| {
-                                    Client::new([endpoint])
-                                        .with_library(serial)?
-                                        .native_library_barrier(challenge)
-                                })
-                                .collect::<Result<Vec<_>, _>>()?;
-                            let proof = tape_rs::managed_catalog::verify_native_barriers(
-                                serial, challenge, &replies,
-                            )?;
-                            runtime.block_on(
-                                catalog.initialize_native_drive_library(namespace, &proof),
-                            )?
-                        };
-                        print_json(
-                            serde_json::json!({"library_serial":serial,"namespace":active.route.namespace.to_string(),"frozen_index":active.frozen_index,"initial_owner_epoch":active.initial_owner_epoch}),
-                        );
                     }
                     FdbCmd::Stat { path } => {
                         let pool = args
@@ -1014,11 +987,35 @@ fn main() {
                 print_json(client.shared_ie_status(domain, serial)?);
             }
             Cmd::Library {
-                cmd: LibraryCmd::NativeBarrier { challenge },
-            } => print_json(c.native_library_barrier(challenge)?),
-            Cmd::Library {
                 cmd: LibraryCmd::List { output },
             } => inventory::libraries(c.libraries()?, output)?,
+            Cmd::Library {
+                cmd: LibraryCmd::Discover { output },
+            } => inventory::discover(c.discover_libraries()?, output)?,
+            Cmd::Library {
+                cmd: LibraryCmd::Onboard(cmd),
+            } => {
+                use tape_rs::client::fdb::{FdbClient, LibraryOnboardOptions};
+                let client = FdbClient::new(args.endpoints.clone())?;
+                let receipt = client.onboard_library(
+                    &cmd.changer_serial,
+                    LibraryOnboardOptions {
+                        name: cmd.name,
+                        changer_target_port: cmd.changer_target_port,
+                        auto_resume: cmd.auto_resume.then_some(true),
+                    },
+                )?;
+                inventory::onboard_receipt(receipt, cmd.json, cmd.jsonpp)?;
+            }
+            Cmd::Library {
+                cmd: LibraryCmd::OnboardStatus(cmd),
+            } => {
+                let client = tape_rs::client::fdb::FdbClient::new(args.endpoints.clone())?;
+                let receipt = client
+                    .onboard_library_status(&cmd.changer_serial)?
+                    .ok_or_else(|| format!("找不到机械手 {} 的纳管记录", cmd.changer_serial))?;
+                inventory::onboard_receipt(receipt, cmd.json, cmd.jsonpp)?;
+            }
             Cmd::Library {
                 cmd: LibraryCmd::Show { serial, output },
             } => {

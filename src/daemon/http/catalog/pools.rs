@@ -17,12 +17,13 @@ fn busy(reason: &str) -> Box<Response> {
     Box::new(unavailable(reason))
 }
 pub(super) fn route(ctx: &Context, serial: &str) -> Result<ActiveLibraryRoute, Box<Response>> {
-    ctx.routes.get(serial).copied().ok_or_else(|| {
-        boxed_reply(
-            StatusCode::NOT_FOUND,
-            json!({"error":"library_not_found","detail":"带库未配置"}),
-        )
-    })
+    ctx.route(serial).ok_or_else(library_not_found)
+}
+pub(super) fn library_not_found() -> Box<Response> {
+    boxed_reply(
+        StatusCode::NOT_FOUND,
+        json!({"error":"library_not_found","detail":"带库未配置"}),
+    )
 }
 pub(super) fn namespace(
     headers: &HeaderMap,
@@ -127,9 +128,10 @@ pub(super) async fn context(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let expected = match route(&ctx, &serial) {
-        Ok(v) => v,
-        Err(r) => return *r,
+    let expected = match super::queries::read_library_route(&ctx, &serial).await {
+        Ok(Some(route)) => route,
+        Ok(None) => return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"})),
+        Err(error) => return failure(error),
     };
     match ctx
         .catalog
@@ -148,13 +150,9 @@ pub(super) async fn list(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let _permit = match budget(&ctx) {
-        Ok(p) => p,
-        Err(r) => return *r,
-    };
-    let expected = match route(&ctx, &serial) {
-        Ok(v) => v,
-        Err(r) => return *r,
+    let (_permit, expected) = match super::queries::scoped_metadata(&ctx, &serial).await {
+        Ok(scope) => scope,
+        Err(response) => return *response,
     };
     if let Err(r) = namespace(request.headers(), expected) {
         return *r;
@@ -231,13 +229,9 @@ pub(super) async fn show(
     Path((serial, selector)): Path<(String, String)>,
     request: Request,
 ) -> Response {
-    let _permit = match budget(&ctx) {
-        Ok(p) => p,
-        Err(r) => return *r,
-    };
-    let expected = match route(&ctx, &serial) {
-        Ok(v) => v,
-        Err(r) => return *r,
+    let (_permit, expected) = match super::queries::scoped_metadata(&ctx, &serial).await {
+        Ok(scope) => scope,
+        Err(response) => return *response,
     };
     if let Err(r) = namespace(request.headers(), expected) {
         return *r;
@@ -335,12 +329,8 @@ pub(super) async fn preview_create(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let _permit = match budget(&ctx) {
-        Ok(permit) => permit,
-        Err(response) => return *response,
-    };
-    let expected = match route(&ctx, &serial) {
-        Ok(route) => route,
+    let (_permit, expected) = match super::queries::scoped_metadata(&ctx, &serial).await {
+        Ok(scope) => scope,
         Err(response) => return *response,
     };
     if let Err(response) = namespace(request.headers(), expected) {
@@ -382,11 +372,12 @@ pub(super) async fn create(
     use crate::managed_catalog::{ActivePoolCreation, PoolPolicy, PoolRecord};
     let _permit = match budget(&ctx) {
         Ok(p) => p,
-        Err(r) => return *r,
+        Err(_) => return nodes::writer_unavailable("管理并发已达上限"),
     };
-    let expected = match route(&ctx, &serial) {
-        Ok(v) => v,
-        Err(r) => return *r,
+    let expected = match super::queries::read_library_route(&ctx, &serial).await {
+        Ok(Some(route)) => route,
+        Ok(None) => return *library_not_found(),
+        Err(error) => return failure(error),
     };
     if let Err(r) = namespace(request.headers(), expected) {
         return *r;
@@ -431,6 +422,9 @@ pub(super) async fn create(
         );
     }
     if !input.tapes.is_empty() {
+        if ctx.route(&serial) != Some(expected) {
+            return nodes::writer_unavailable("选带建池需要本地挂载当前带库");
+        }
         let result = ctx
             .catalog
             .admit_drive_selected_pool(expected, logical, &pool, &input.tapes, input.confirm_format)
@@ -497,12 +491,8 @@ pub(super) async fn create_status(
     Path((serial, id)): Path<(String, String)>,
     request: Request,
 ) -> Response {
-    let _permit = match budget(&ctx) {
-        Ok(permit) => permit,
-        Err(response) => return *response,
-    };
-    let expected = match route(&ctx, &serial) {
-        Ok(route) => route,
+    let (_permit, expected) = match super::queries::scoped_metadata(&ctx, &serial).await {
+        Ok(scope) => scope,
         Err(response) => return *response,
     };
     if let Err(response) = namespace(request.headers(), expected) {
@@ -556,9 +546,12 @@ pub(super) async fn rescan(
 ) -> Response {
     let _permit = match budget(&ctx) {
         Ok(p) => p,
-        Err(r) => return *r,
+        Err(_) => return nodes::writer_unavailable("管理并发已达上限"),
     };
-    let expected = match route(&ctx, &serial) {
+    let expected = match nodes::local_writer_route(&ctx, &serial)
+        .await
+        .map_err(Box::new)
+    {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -643,9 +636,12 @@ async fn tape_mechanical(
 ) -> Response {
     let _permit = match budget(&ctx) {
         Ok(p) => p,
-        Err(r) => return *r,
+        Err(_) => return nodes::writer_unavailable("管理并发已达上限"),
     };
-    let expected = match route(&ctx, &serial) {
+    let expected = match nodes::local_writer_route(&ctx, &serial)
+        .await
+        .map_err(Box::new)
+    {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -747,9 +743,12 @@ async fn admit(
     use crate::managed_catalog::ManagementRequest;
     let _permit = match budget(&ctx) {
         Ok(p) => p,
-        Err(r) => return *r,
+        Err(_) => return nodes::writer_unavailable("管理并发已达上限"),
     };
-    let expected = match route(&ctx, &serial) {
+    let expected = match nodes::local_writer_route(&ctx, &serial)
+        .await
+        .map_err(Box::new)
+    {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -816,13 +815,9 @@ pub(super) async fn task(
     Path((serial, epoch, id)): Path<(String, String, String)>,
     request: Request,
 ) -> Response {
-    let _permit = match budget(&ctx) {
-        Ok(p) => p,
-        Err(r) => return *r,
-    };
-    let expected = match route(&ctx, &serial) {
-        Ok(v) => v,
-        Err(r) => return *r,
+    let (_permit, expected) = match super::queries::scoped_metadata(&ctx, &serial).await {
+        Ok(scope) => scope,
+        Err(response) => return *response,
     };
     if let Err(r) = namespace(request.headers(), expected) {
         return *r;
@@ -846,13 +841,9 @@ pub(super) async fn tasks(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let _permit = match budget(&ctx) {
-        Ok(p) => p,
-        Err(r) => return *r,
-    };
-    let expected = match route(&ctx, &serial) {
-        Ok(v) => v,
-        Err(r) => return *r,
+    let (_permit, expected) = match super::queries::scoped_metadata(&ctx, &serial).await {
+        Ok(scope) => scope,
+        Err(response) => return *response,
     };
     if let Err(r) = namespace(request.headers(), expected) {
         return *r;
@@ -892,9 +883,12 @@ pub(super) async fn cancel(
 ) -> Response {
     let _permit = match budget(&ctx) {
         Ok(p) => p,
-        Err(r) => return *r,
+        Err(_) => return nodes::writer_unavailable("管理并发已达上限"),
     };
-    let expected = match route(&ctx, &serial) {
+    let expected = match nodes::local_writer_route(&ctx, &serial)
+        .await
+        .map_err(Box::new)
+    {
         Ok(v) => v,
         Err(r) => return *r,
     };

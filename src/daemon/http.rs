@@ -21,11 +21,16 @@ use tokio::sync::Semaphore;
 #[cfg(feature = "fdb")]
 pub mod catalog;
 pub mod control;
+pub mod discover;
 #[cfg(any(feature = "fdb", test))]
 mod download;
 #[cfg(feature = "fdb")]
 mod drive_download;
+#[cfg(feature = "fdb")]
+pub mod onboard;
 mod proxy;
+pub mod registry;
+pub use registry::DynamicLibraryRegistry;
 #[cfg(feature = "fdb")]
 mod replica_write;
 pub mod s3;

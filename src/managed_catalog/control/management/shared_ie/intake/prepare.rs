@@ -39,6 +39,7 @@ async fn resolve(
         && !id.is_nil()
         && id.to_string() == input.library
     {
+        ManagedCatalog::require_complete_managed_routes_at(tr, routes).await?;
         for (serial, &route) in routes {
             let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
             if logical_libraries::library_exists_at(tr, ns, serial, id).await? {

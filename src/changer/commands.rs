@@ -7,7 +7,7 @@ use crate::error::{Result, TapeError};
 use crate::scsi::cdb;
 use crate::scsi::transport::{ScsiTransport, retry_unit_attention};
 
-use super::element::{ElementAddressMap, ElementStatus, ElementType};
+use super::element::{DriveIdentifier, ElementAddressMap, ElementStatus, ElementType};
 
 /// Medium Changer 高层封装
 pub struct MediumChanger<'a> {
@@ -118,6 +118,14 @@ impl<'a> MediumChanger<'a> {
 
     /// 读取所有 element 状态
     pub fn read_all_status(&self) -> Result<Vec<ElementStatus>> {
+        self.read_all_status_observing(|_| {})
+    }
+
+    /// Observations can veto a claim, but only the validated result proves inventory.
+    pub(crate) fn read_all_status_observing(
+        &self,
+        observe: impl FnOnce(&[ElementStatus]),
+    ) -> Result<Vec<ElementStatus>> {
         let map = self.address_map.as_ref().ok_or_else(|| {
             TapeError::NotReady("address map not loaded, call load_address_map() first".into())
         })?;
@@ -149,7 +157,12 @@ impl<'a> MediumChanger<'a> {
         })?;
 
         let transferred = result.good_transfer(buf.len())?;
-        let elements = parse_element_status_data(&buf[..transferred])?;
+        // Preserve complete positive claims even if a later descriptor fails.
+        // Only a fully parsed report may establish device scope.
+        let mut elements = Vec::new();
+        let parsed = parse_element_status_into(&buf[..transferred], &mut elements);
+        observe(&elements);
+        parsed?;
         // This call requests the whole map. A protocol-valid partial reply is
         // still insufficient to infer absence or choose a mechanical target.
         if elements.len() != total_u32 as usize {
@@ -345,7 +358,13 @@ impl<'a> MediumChanger<'a> {
 ///
 /// 布局（SMC-3）：
 ///   [Data header 8B] [Page header 8B][desc × N] [Page header 8B][desc × N] ...
+#[cfg(test)]
 fn parse_element_status_data(data: &[u8]) -> Result<Vec<ElementStatus>> {
+    let mut rows = Vec::new();
+    parse_element_status_into(data, &mut rows)?;
+    Ok(rows)
+}
+fn parse_element_status_into(data: &[u8], elements: &mut Vec<ElementStatus>) -> Result<()> {
     if data.len() < 8 {
         return Err(TapeError::InvalidResponse {
             expected: 8,
@@ -355,15 +374,7 @@ fn parse_element_status_data(data: &[u8]) -> Result<Vec<ElementStatus>> {
 
     // Data header: byte 5-7 = Byte Count of Report Available（u24 BE）
     let byte_count = u32::from_be_bytes([0, data[5], data[6], data[7]]) as usize;
-    let data_end = 8 + byte_count;
-    if data_end > data.len() {
-        return Err(TapeError::InvalidResponse {
-            expected: data_end,
-            actual: data.len(),
-        });
-    }
-
-    let mut elements = Vec::new();
+    let data_end = (8 + byte_count).min(data.len());
     let mut offset = 8;
 
     while offset < data_end {
@@ -405,21 +416,7 @@ fn parse_element_status_data(data: &[u8]) -> Result<Vec<ElementStatus>> {
             });
         }
         let page_end = offset + desc_byte_count;
-        if page_end > data_end {
-            return Err(TapeError::InvalidResponse {
-                expected: page_end,
-                actual: data_end,
-            });
-        }
-        if !desc_byte_count.is_multiple_of(desc_len) {
-            return Err(TapeError::Refused {
-                reason: format!(
-                    "READ ELEMENT STATUS 页长度 {desc_byte_count} 不能整除描述符长度 {desc_len}"
-                ),
-            });
-        }
-
-        while offset + desc_len <= page_end {
+        while offset + desc_len <= page_end.min(data_end) {
             let desc = &data[offset..offset + desc_len];
             if elem_type_code == ElementType::DataTransfer as u8 && desc_len > fixed_and_tags {
                 let id_start = fixed_and_tags + 4;
@@ -445,6 +442,26 @@ fn parse_element_status_data(data: &[u8]) -> Result<Vec<ElementStatus>> {
             ));
             offset += desc_len;
         }
+        if page_end > data_end {
+            return Err(TapeError::InvalidResponse {
+                expected: page_end,
+                actual: data_end,
+            });
+        }
+        if !desc_byte_count.is_multiple_of(desc_len) {
+            return Err(TapeError::Refused {
+                reason: format!(
+                    "READ ELEMENT STATUS 页长度 {desc_byte_count} 不能整除描述符长度 {desc_len}"
+                ),
+            });
+        }
+    }
+    let data_end = 8 + byte_count;
+    if data_end > data.len() {
+        return Err(TapeError::InvalidResponse {
+            expected: data_end,
+            actual: data.len(),
+        });
     }
 
     let reported = u16::from_be_bytes([data[2], data[3]]) as usize;
@@ -457,7 +474,7 @@ fn parse_element_status_data(data: &[u8]) -> Result<Vec<ElementStatus>> {
             ),
         });
     }
-    Ok(elements)
+    Ok(())
 }
 
 /// 调用方已校验固定字段、声明卷标及存在的 DVCID 扩展范围。
@@ -485,7 +502,7 @@ fn parse_descriptor(
 
     // DVCID 扩展位于 PVolTag/AVolTag 之后。仅 DTE 元素带有意义的 device identifier。
     // PVolTag/AVolTag 各 36 字节（SMC-3 §6.10.1：32 字节 Volume Identification + 4 字节 Sequence Number）。
-    let drive_id = if element_type == ElementType::DataTransfer {
+    let drive_identifier = if element_type == ElementType::DataTransfer {
         let mut id_off = 12;
         if has_pvoltag {
             id_off += 36;
@@ -497,6 +514,10 @@ fn parse_descriptor(
     } else {
         None
     };
+    let drive_id = drive_identifier.as_ref().and_then(|id| {
+        let text = std::str::from_utf8(&id.raw).ok()?.trim_matches(['\0', ' ']);
+        (!text.is_empty()).then(|| text.to_owned())
+    });
 
     ElementStatus {
         address,
@@ -516,6 +537,7 @@ fn parse_descriptor(
         volume_tag,
         source_address,
         drive_id,
+        drive_identifier,
     }
 }
 
@@ -525,7 +547,7 @@ fn parse_descriptor(
 ///   off+2: Reserved
 ///   off+3: Identifier Length (N)
 ///   off+4..off+4+N: Identifier
-fn extract_drive_id(desc: &[u8], off: usize) -> Option<String> {
+fn extract_drive_id(desc: &[u8], off: usize) -> Option<DriveIdentifier> {
     if off + 4 > desc.len() {
         return None;
     }
@@ -535,10 +557,11 @@ fn extract_drive_id(desc: &[u8], off: usize) -> Option<String> {
     if end > desc.len() || id_len == 0 {
         return None;
     }
-    let id = String::from_utf8_lossy(&desc[start..end])
-        .trim_matches(|c: char| c == '\0' || c.is_whitespace())
-        .to_string();
-    if id.is_empty() { None } else { Some(id) }
+    Some(DriveIdentifier {
+        code_set: desc[off] & 0x0f,
+        identifier_type: desc[off + 1] & 0x0f,
+        raw: desc[start..end].into(),
+    })
 }
 
 /// PVolTag 位于 descriptor byte 12..44，32 字节 ASCII。
@@ -652,6 +675,7 @@ mod tests {
 
     #[derive(Default)]
     struct FixedReport {
+        report: Option<Vec<u8>>,
         count: u16,
         failure: std::cell::Cell<Option<(u8, u8)>>,
         corrupt: std::cell::Cell<Option<(usize, u8)>>,
@@ -674,7 +698,7 @@ mod tests {
                     28
                 }
                 0xb8 => {
-                    let report = one_element_report();
+                    let report = self.report.clone().unwrap_or_else(one_element_report);
                     buf[..report.len()].copy_from_slice(&report);
                     report.len()
                 }
@@ -730,6 +754,38 @@ mod tests {
                 changer.move_medium(1, 2),
                 Err(TapeError::NotReady(_))
             ));
+        }
+    }
+
+    #[test]
+    fn malformed_second_dte_preserves_first_claim() {
+        let mut bytes = descriptor_report(4, 0, &[0; 40]);
+        bytes[3] = 2;
+        bytes[11] = 20;
+        bytes[28..34].copy_from_slice(&[2, 0, 0, 2, b'D', b'1']);
+        bytes[51] = 255;
+        let mut short = bytes.clone();
+        short.pop();
+        let mut partial = bytes.clone();
+        partial[15] -= 1;
+        for bytes in [bytes, short, partial] {
+            let report = FixedReport {
+                count: 2,
+                report: Some(bytes),
+                ..Default::default()
+            };
+            let mut changer = MediumChanger::new(&report);
+            changer.load_address_map().unwrap();
+            let mut claims = Vec::new();
+            assert!(
+                changer
+                    .read_all_status_observing(|rows| claims.extend(
+                        rows.iter()
+                            .filter_map(|r| r.drive_serial().map(str::to_owned))
+                    ))
+                    .is_err()
+            );
+            assert_eq!(claims, ["D1"]);
         }
     }
 

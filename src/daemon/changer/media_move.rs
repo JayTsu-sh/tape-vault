@@ -422,6 +422,7 @@ impl Worker {
                         route,
                         claim,
                         &snapshot.observation,
+                        &snapshot.rows,
                         snapshot.element_placements.as_ref().map(|p| &p.slots),
                         None,
                     )

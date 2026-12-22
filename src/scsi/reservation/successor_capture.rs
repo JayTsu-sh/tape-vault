@@ -771,14 +771,15 @@ fn vpd83_identity(bytes: &[u8], spec: DeviceSpec) -> CaptureResult<VpdIdentity> 
             .split_at_checked(usize::from(header[3]))
             .ok_or_else(|| Failure::unsupported("VPD 83 描述符长度越界"))?;
         remaining = tail;
+        if let Some(wwpn) = crate::scsi::inquiry::fc_target_naa(header, value) {
+            set_once(&mut port, format!("0x{wwpn:016x}"))?;
+            continue;
+        }
         // 只采纳明确的 LU NAA、FC target-port NAA 及同一目标的 RTPI。
         // 非采纳的辅助标识也只接受其作用域与基本格式明确的形状。
         match (header[0], header[1], header[2], value) {
             (0x01, 0x03, 0, value @ [first, ..]) if value.len() == 8 && first >> 4 == 5 => {
                 set_once(&mut lu, hex(value))?;
-            }
-            (0x01, 0x93, 0, value @ [first, ..]) if value.len() == 8 && first >> 4 == 5 => {
-                set_once(&mut port, format!("0x{}", hex(value)))?;
             }
             (0x01, 0x94, 0, [0, 0, hi, lo]) if *hi != 0 || *lo != 0 => {
                 set_once(&mut rtpi, u16::from_be_bytes([*hi, *lo]))?;

@@ -20,9 +20,18 @@ async fn snapshot(tr: &Transaction, serial: &str, route: ActiveLibraryRoute) -> 
     let drive_ha = routing::drive_mode_at(tr, serial).await?;
     let (inventory, monitor, current) =
         library_observations::management_observations_at(tr, ns, serial, owner, drive_ha).await?;
-    Ok(
-        json!({"version":1,"library_serial":serial,"namespace":ns.to_string(),"owner_epoch":owner,"drive_level_ha":drive_ha,"inventory":inventory,"monitor":monitor,"inventory_owner_current":current}),
-    )
+    let managed_name = tr
+        .get(&library_registry::library_key(serial), false)
+        .await?
+        .as_deref()
+        .map(library_registry::decode_library)
+        .transpose()?
+        .and_then(|lib| lib.name);
+    let mut view = json!({"version":1,"library_serial":serial,"namespace":ns.to_string(),"owner_epoch":owner,"drive_level_ha":drive_ha,"inventory":inventory,"monitor":monitor,"inventory_owner_current":current});
+    if let Some(name) = managed_name {
+        view["name"] = json!(name);
+    }
+    Ok(view)
 }
 fn volumes(view: &Value) -> Result<BTreeMap<String, Value>> {
     if view["inventory"].is_null() {

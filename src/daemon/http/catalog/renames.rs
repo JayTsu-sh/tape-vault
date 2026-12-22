@@ -1,6 +1,6 @@
 #![allow(clippy::result_large_err)]
 //! Original two-path requests. Device work belongs exclusively to the owner.
-use super::management::route;
+use super::nodes::local_writer_route;
 use super::nodes::{body, identity, limit, scope, writer};
 use super::*;
 use crate::managed_catalog::{
@@ -143,7 +143,7 @@ pub(super) async fn prepare(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let route = match route(&ctx, &serial) {
+    let route = match local_writer_route(&ctx, &serial).await {
         Ok(value) => value,
         Err(error) => return error,
     };
@@ -245,7 +245,7 @@ pub(super) async fn admit(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let route = match route(&ctx, &serial) {
+    let route = match local_writer_route(&ctx, &serial).await {
         Ok(value) => value,
         Err(error) => return error,
     };
@@ -306,8 +306,8 @@ pub(super) async fn status(
     Path((serial, epoch, operation)): Path<(String, u64, String)>,
     request: Request,
 ) -> Response {
-    let route = match route(&ctx, &serial) {
-        Ok(value) => value,
+    let route = match queries::file_route(&ctx, &serial, "带库未配置").await {
+        Ok(route) => route,
         Err(error) => return error,
     };
     if let Err(error) = scope(&request, route) {
@@ -328,7 +328,7 @@ pub(super) async fn cancel(
     Path((serial, epoch, operation)): Path<(String, u64, String)>,
     request: Request,
 ) -> Response {
-    let route = match route(&ctx, &serial) {
+    let route = match local_writer_route(&ctx, &serial).await {
         Ok(value) => value,
         Err(error) => return error,
     };

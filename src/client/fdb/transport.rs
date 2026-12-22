@@ -15,6 +15,16 @@ pub(super) fn retry_delay(attempt: u32) -> Duration {
     Duration::from_millis((100_u64 << attempt.min(5)) + u64::from(Uuid::new_v4().as_bytes()[0]))
 }
 
+// Only a structured refusal from the writer router proves the operation
+// never reached dispatch. A generic 503 may hide a committed mutation.
+fn writer_not_dispatched(response: &Response) -> bool {
+    if response.status != 503 {
+        return false;
+    }
+    let value = response.json();
+    value["error"] == "writer_route_unavailable" && value["dispatched"] == false
+}
+
 impl FdbClient {
     pub fn new<S: Into<String>>(endpoints: impl IntoIterator<Item = S>) -> Result<Self> {
         let transport = Client::new(endpoints);
@@ -167,6 +177,92 @@ impl FdbClient {
         body: Option<&[u8]>,
         headers: &[(&str, &str)],
     ) -> Result<Response> {
+        self.retry_request_accepting(method, route, body, headers, |_| true)
+    }
+
+    /// Try other endpoints when a response does not speak the requested protocol.
+    /// Preserve such a response if no endpoint can return an accepted answer.
+    pub(super) fn retry_request_accepting(
+        &self,
+        method: &str,
+        route: &str,
+        body: Option<&[u8]>,
+        headers: &[(&str, &str)],
+        accept: impl Fn(&Response) -> bool,
+    ) -> Result<Response> {
+        self.retry_request_tracking(method, route, body, headers, accept, |_| false, || Ok(()))
+    }
+
+    // After possible dispatch, look up the original identity and let the
+    // caller verify the complete response against the submitted fields.
+    pub(super) fn catalog_write(
+        &self,
+        method: &str,
+        route: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+        receipt: &str,
+    ) -> Result<Response> {
+        let unknown =
+            || ClientError::Indeterminate(format!("目录变更结果未定，请查询原记录 {receipt}"));
+        match self.retry_request_tracking(
+            method,
+            route,
+            Some(body),
+            headers,
+            |_| true,
+            writer_not_dispatched,
+            || Err(unknown()),
+        ) {
+            Ok(response)
+                if writer_not_dispatched(&response)
+                    || response.status < 500 && response.status != 408 =>
+            {
+                return Ok(response);
+            }
+            Err(error) if !matches!(error, ClientError::Indeterminate(_)) => return Err(error),
+            _ => {}
+        }
+        match self.retry_request("GET", receipt, None, headers) {
+            Ok(response) if response.status == 200 => Ok(response),
+            _ => Err(unknown()),
+        }
+    }
+
+    // Saved mutations use the status route after any uncertain dispatch.
+    pub(super) fn writer_request(
+        &self,
+        method: &str,
+        route: &str,
+        body: Option<&[u8]>,
+        headers: &[(&str, &str)],
+    ) -> Result<Response> {
+        let unknown = || ClientError::Indeterminate("变更结果未定，请查询原操作".into());
+        let response = self.retry_request_tracking(
+            method,
+            route,
+            body,
+            headers,
+            |_| true,
+            writer_not_dispatched,
+            || Err(unknown()),
+        )?;
+        if response.status == 408 || response.status >= 500 && response.status != 503 {
+            return Err(unknown());
+        }
+        Ok(response)
+    }
+
+    pub(super) fn retry_request_tracking(
+        &self,
+        method: &str,
+        route: &str,
+        body: Option<&[u8]>,
+        headers: &[(&str, &str)],
+        accept: impl Fn(&Response) -> bool,
+        retain_transient: impl Fn(&Response) -> bool,
+        after_send_failure: impl Fn() -> Result<()>,
+    ) -> Result<Response> {
         let mut scoped_headers;
         let headers = if let Some(logical) = self.file_logical_scope()
             && route.starts_with("/v1/fdb/")
@@ -210,32 +306,55 @@ impl FdbClient {
                 self.transport.retry_for
             };
         let mut attempt = 0;
+        let mut unmatched = None;
+        let mut transient = None;
+        let exhausted = || connection_error("重试预算已耗尽");
         loop {
+            let mut unmatched_endpoints = 0;
             for endpoint in &self.transport.endpoints {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(connection_error("重试预算已耗尽"));
+                    return transient.or(unmatched).ok_or_else(exhausted);
                 }
+                let sent = std::cell::Cell::new(false);
                 let result = rt.block_on(async {
                     tokio::time::timeout(
                         remaining.min(self.transport.io_timeout),
-                        rpc_once(endpoint, method, route, body, headers),
+                        rpc_once(endpoint, method, route, body, headers, &sent),
                     )
                     .await
                 });
                 match result {
                     Ok(Ok(response)) if !matches!(response.status, 429 | 503 | 504) => {
-                        return Ok(response);
+                        if accept(&response) {
+                            return Ok(response);
+                        }
+                        unmatched = Some(response);
+                        unmatched_endpoints += 1;
+                    }
+                    Ok(Ok(response)) if retain_transient(&response) => {
+                        transient = Some(response);
                     }
                     Ok(Err(error)) if !matches!(error, ClientError::NoLeader(_)) => {
+                        // A rejected response body says nothing about execution.
+                        if sent.get() {
+                            after_send_failure()?;
+                        }
                         return Err(error);
                     }
-                    _ => {}
+                    _ => {
+                        if sent.get() {
+                            after_send_failure()?;
+                        }
+                    }
                 }
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if single_attempt || remaining.is_zero() {
-                return Err(connection_error("重试预算已耗尽"));
+            if single_attempt
+                || remaining.is_zero()
+                || unmatched_endpoints == self.transport.endpoints.len()
+            {
+                return transient.or(unmatched).ok_or_else(exhausted);
             }
             std::thread::sleep(retry_delay(attempt).min(remaining));
             attempt = attempt.saturating_add(1);
@@ -248,6 +367,7 @@ async fn rpc_once(
     path: &str,
     body: Option<&[u8]>,
     headers: &[(&str, &str)],
+    sent: &std::cell::Cell<bool>,
 ) -> Result<Response> {
     if let Some(file) = endpoint
         .strip_prefix("unix:")
@@ -263,7 +383,7 @@ async fn rpc_once(
         if socket.peer_cred().map_err(connection_error)?.uid() != 0 {
             return Err(invalid("共享 I/E 服务端必须由 root 运行"));
         }
-        return exchange(socket, "localhost", method, path, body, headers).await;
+        return exchange(socket, "localhost", method, path, body, headers, sent).await;
     }
     let socket = tokio::time::timeout(
         Duration::from_secs(3),
@@ -272,7 +392,7 @@ async fn rpc_once(
     .await
     .map_err(connection_error)?
     .map_err(connection_error)?;
-    exchange(socket, endpoint, method, path, body, headers).await
+    exchange(socket, endpoint, method, path, body, headers, sent).await
 }
 
 async fn exchange(
@@ -282,6 +402,7 @@ async fn exchange(
     path: &str,
     body: Option<&[u8]>,
     headers: &[(&str, &str)],
+    sent: &std::cell::Cell<bool>,
 ) -> Result<Response> {
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
         .await
@@ -301,18 +422,30 @@ async fn exchange(
             body.unwrap_or_default(),
         )))
         .map_err(|_| invalid("FDB 管理请求无效"))?;
+    sent.set(true);
     let response = sender
         .send_request(request)
         .await
         .map_err(connection_error)?;
     let status = response.status().as_u16();
-    if matches!(status, 429 | 503 | 504) {
+    let discovery_unavailable = status == 503 && path == "/admin/libraries/discover";
+    let transient_onboard = status == 503
+        && (path == "/admin/libraries/discover"
+            || path.starts_with("/admin/libraries/") && path.ends_with("/onboarding"));
+    let writer_unavailable = status == 503
+        && matches!(method, "POST" | "DELETE" | "PUT" | "PATCH")
+        && (path.starts_with("/v1/fdb/nodes/")
+            || path.starts_with("/v1/fdb/renames/")
+            || path.starts_with("/libraries/") && path.contains("/admin/"));
+    if matches!(status, 429 | 503 | 504) && !transient_onboard && !writer_unavailable {
         return Ok(Response {
             status,
             body: Vec::new(),
         });
     }
-    let limit = if path.starts_with("/v1/fdb/attributes/") {
+    let limit = if transient_onboard || writer_unavailable {
+        16 << 10
+    } else if path.starts_with("/v1/fdb/attributes/") {
         64 << 20
     } else if path.starts_with("/v1/fdb/nodes/") || path.starts_with("/v1/fdb/renames/") {
         (8 << 20) + 4096
@@ -326,6 +459,12 @@ async fn exchange(
         .and_then(|v| v.parse::<u64>().ok())
         .is_some_and(|v| v > limit as u64)
     {
+        if discovery_unavailable {
+            return Ok(Response {
+                status,
+                body: Vec::new(),
+            });
+        }
         return Err(ClientError::Verification("FDB 响应超过对应接口上限".into()));
     }
     let mut incoming = response.into_body();
@@ -333,6 +472,12 @@ async fn exchange(
     while let Some(frame) = incoming.frame().await {
         if let Ok(data) = frame.map_err(connection_error)?.into_data() {
             if data.len() > limit - bytes.len() {
+                if discovery_unavailable {
+                    return Ok(Response {
+                        status,
+                        body: Vec::new(),
+                    });
+                }
                 return Err(ClientError::Verification("FDB 响应超过对应接口上限".into()));
             }
             bytes.extend_from_slice(&data);

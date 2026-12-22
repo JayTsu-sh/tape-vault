@@ -10,8 +10,9 @@ mod management_policy;
 mod management_request;
 pub use management_request::ManagementRequest;
 
-mod library_observations;
-pub(crate) use library_observations::ChangerRescanSample;
+pub(super) mod library_observations;
+pub(crate) use library_observations::{ChangerRescanSample, inventory_observation_is_fresh};
+pub(crate) use library_observations::{MAX_INVENTORY_OWNER_EPOCH, validate_changer_inventory};
 pub(super) mod logical_libraries;
 pub(crate) use logical_libraries::{
     Change as LogicalLibraryChange, Creation as LogicalLibraryCreation,
@@ -33,6 +34,8 @@ pub(super) mod replicated_pools;
 pub(crate) use replicated_pools::archive::{ReplicaObjectMetadata, ReplicaUpload};
 pub(crate) use replicated_pools::files::ReplicaFile;
 pub use replicated_pools::files::ReplicaRead;
+pub(super) mod s3_buckets;
+pub(crate) use s3_buckets::S3BucketLookup;
 mod scoped_pools;
 mod selected_pool;
 pub use active_pools::ActivePoolCreation;
@@ -424,15 +427,7 @@ pub(crate) fn validate_barcode(barcode: &str) -> Result<()> {
 }
 
 pub(crate) fn validate_physical_serial(serial: &str) -> Result<()> {
-    validate_serial(serial)?;
-    if serial.len() > 64
-        || !serial
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err(CatalogError::Invalid("带库序列号不符合集群配置格式"));
-    }
-    Ok(())
+    crate::library::validate_physical_serial(serial).map_err(CatalogError::Invalid)
 }
 
 fn validate_placement(p: &VolumePlacement) -> Result<()> {
@@ -886,7 +881,16 @@ pub(super) async fn require_pool_library(
         .await?
         .ok_or(CatalogError::Invalid("pool 不存在"))?;
     let pool = decode_pool(pool_id, &pool)?;
-    if retired_pool_revision_at(tr, namespace, pool_id)
+    require_pool_library_for_record(tr, namespace, &pool, serial).await
+}
+
+async fn require_pool_library_for_record(
+    tr: &Transaction,
+    namespace: Uuid,
+    pool: &PoolRecord,
+    serial: &str,
+) -> Result<()> {
+    if retired_pool_revision_at(tr, namespace, pool.id)
         .await?
         .is_some()
     {
@@ -2318,16 +2322,15 @@ pub(super) mod tests {
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；验证布局版本拒绝与不回填，不操作设备"]
     async fn managed_layout_is_required_before_active_use_and_is_never_backfilled() {
-        use serde_json::json;
         let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
         let _network = unsafe { foundationdb::boot() };
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
         let ns = Uuid::new_v4();
         let serial = format!("SIM-LAYOUT-{ns}");
-        let challenge = Uuid::new_v4();
-        let replies=(1..=3).map(|node|json!({"version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":node,"term":7,"leader":2,"role":if node==2 {"Leader"}else{"Follower"},"members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,"applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect::<Vec<_>>();
-        let proof = verify_native_barriers(&serial, challenge, &replies).unwrap();
-        let route = catalog.initialize_native_library(ns, &proof).await.unwrap();
+        let route = catalog
+            .init_test_whole_library_route(&serial, ns)
+            .await
+            .unwrap();
         catalog
             .claim_active_owner_epoch(&serial, 100)
             .await
@@ -2342,11 +2345,11 @@ pub(super) mod tests {
         tr.clear(&layout_key);
         tr.commit().await.unwrap();
         assert!(matches!(
-            catalog.native_initialization_status(&serial, ns).await,
+            catalog.active_library_route(&serial).await,
             Err(CatalogError::Corrupt(_))
         ));
         assert!(matches!(
-            catalog.initialize_native_library(ns, &proof).await,
+            catalog.init_test_whole_library_route(&serial, ns).await,
             Err(CatalogError::Corrupt(_))
         ));
         assert!(matches!(
@@ -2371,7 +2374,7 @@ pub(super) mod tests {
             tr.set(&layout_key, &[unsupported]);
             tr.commit().await.unwrap();
             assert!(matches!(
-                catalog.native_initialization_status(&serial, ns).await,
+                catalog.active_library_route(&serial).await,
                 Err(CatalogError::Corrupt(_))
             ));
             assert!(matches!(
@@ -2388,10 +2391,7 @@ pub(super) mod tests {
         tr.set(&layout_key, &[MANAGED_LAYOUT_VERSION]);
         tr.commit().await.unwrap();
         assert_eq!(
-            catalog
-                .native_initialization_status(&serial, ns)
-                .await
-                .unwrap(),
+            catalog.active_library_route(&serial).await.unwrap(),
             Some(route)
         );
         let candidate = Uuid::new_v4();
@@ -2431,7 +2431,6 @@ pub(super) mod tests {
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；旧孤立索引不能获得新布局标记，不操作设备"]
     async fn orphan_namespace_rows_are_not_relabelled_as_current_data() {
-        use serde_json::json;
         let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
         let _network = unsafe { foundationdb::boot() };
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
@@ -2454,11 +2453,8 @@ pub(super) mod tests {
                 Err(CatalogError::Corrupt(_))
             ));
             let serial = format!("SIM-ORPHAN-{ns}");
-            let challenge = Uuid::new_v4();
-            let replies=(1..=3).map(|node|json!({"version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":node,"term":7,"leader":2,"role":if node==2 {"Leader"}else{"Follower"},"members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,"applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect::<Vec<_>>();
-            let proof = verify_native_barriers(&serial, challenge, &replies).unwrap();
             assert!(matches!(
-                catalog.initialize_native_library(ns, &proof).await,
+                catalog.init_test_whole_library_route(&serial, ns).await,
                 Err(CatalogError::Invalid(_))
             ));
             assert!(

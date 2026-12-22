@@ -375,6 +375,9 @@ pub(super) async fn active_context(
     if certificate.first() == Some(&b'N') {
         return native_init::active_context(tr, serial, active, &certificate).await;
     }
+    if certificate.first() == Some(&b'O') {
+        return library_registry::active_context(tr, serial, active, &certificate).await;
+    }
     control::require_managed_layout(tr, active.route.namespace).await?;
     let decoded = decode_certificate(&certificate)?;
     if Sha256::digest(&certificate)[..] != active.certificate_sha256

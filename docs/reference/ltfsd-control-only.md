@@ -1,6 +1,6 @@
 # 显式无业务控制副本
 
-`ltfsd --fdb-control-only --control-binding FILE` 要求 `fdb` 构建特性、原 `--fdb-cluster-file`、原 `--libraries-config`、原绝对 `--data-dir` 和完整三节点 `--peer`。`--listen` 必须等于本节点原成员地址。此模式与 FDB owner、metadata readonly、S3、VIP、demo write、salvage 及离线配置变更互斥；未提供绑定或原来源缺失时拒绝启动。
+`ltfsd --fdb-control-only --control-binding FILE` 要求 `fdb` 构建特性、原 `--fdb-cluster-file`、原数据目录中已封存的 `libraries.json`、原绝对 `--data-dir` 和完整三节点 `--peer`。`--listen` 必须等于本节点原成员地址。此模式与 FDB owner、metadata readonly、S3、VIP、demo write及 salvage互斥；未提供绑定或原来源缺失时拒绝启动。
 
 该模式继续持久化原 Raft 控制链，所有库和统一入口只报告 `eligible=false, drives=0`，不构造设备 provider，不创建/清理 spool。旧 executor 由现有 Coordinator 提交和应用原 `Abandoned` 后清除；这不改变旧 FDB 任务的结果，也不释放或接管设备 PR。控制副本能够被观察不表示业务就绪，`/readyz` 始终返回 503。
 
@@ -26,7 +26,7 @@
 
 所有路由字段必须与权威 FDB 完全一致；缺路由、路由变化、FDB 不可用或损坏均拒绝审计。`AbsentAfterReset` 尚无审定回执 decoder，本批明确拒绝。此模式不执行 reset、init、格式化或设备操作。
 
-HTTP 仅允许本地 `GET /cluster`、`GET /admin/libraries` 和 exact 配置库的 `GET /libraries/SERIAL/admin/catalog/current`、`audit`、`native-barrier?challenge=UUID`。`current` 明确返回 `mode=control_only`、绑定路由及审计源。原 native-barrier 的空目录、稳定三节点、无 executor 等谓词保持不变。所有业务读取、上传、任务正文、mutation、export、S3、编码别名和未知路径均拒绝；不代理或转发。
+HTTP 仅允许本地 `GET /cluster`、`GET /admin/libraries` 和来源绑定内各库的 `GET /libraries/SERIAL/admin/catalog/current`、`audit`、`native-barrier?challenge=UUID`。`current` 明确返回 `mode=control_only`、绑定路由及审计源。原 native-barrier 的空目录、稳定三节点、无 executor 等谓词保持不变。所有业务读取、上传、任务正文、mutation、export、S3、编码别名和未知路径均拒绝；不代理或转发。
 
 仅完成本模式的软件检查不表示新的 namespace、PR 接管或实带基准验收完成。生产启动须由主会话核对原链、实时 FDB 路由、冻结来源和候选证据后统一调度。
 

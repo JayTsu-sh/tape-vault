@@ -34,19 +34,7 @@ async fn rows(c: &ManagedCatalog, keys: &[Vec<u8>]) -> Vec<Option<Vec<u8>>> {
 async fn setup(c: &ManagedCatalog) -> (Uuid, String, ActiveLibraryRoute) {
     let ns = Uuid::new_v4();
     let serial = format!("OBS-{ns}");
-    let challenge = Uuid::new_v4();
-    let replies:Vec<_>=(1..=3).map(|id|json!({"version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":id,
-        "term":7,"leader":2,"role":if id==2{"Leader"}else{"Follower"},
-        "members":{"1":"127.0.0.1:8001","2":"127.0.0.1:8002","3":"127.0.0.1:8003"},
-        "quiesce_index":89,"frozen_index":90,"applied_index":92,"executor_absent":true,
-        "catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect();
-    let route = c
-        .initialize_native_library(
-            ns,
-            &verify_native_barriers(&serial, challenge, &replies).unwrap(),
-        )
-        .await
-        .unwrap();
+    let route = c.init_test_whole_library_route(&serial, ns).await.unwrap();
     (ns, serial, route)
 }
 
@@ -79,6 +67,16 @@ async fn changer_rescan_rolls_back_inventory_when_receipt_transaction_fails() {
         )
         .await
         .unwrap();
+    let issue = Uuid::new_v4();
+    for update in [
+        crate::managed_catalog::InitialRegistrationUpdate::Issue,
+        crate::managed_catalog::InitialRegistrationUpdate::Confirm,
+    ] {
+        catalog
+            .update_initial_registration(&serial, route, &serial, claim, issue, update)
+            .await
+            .unwrap();
+    }
     catalog
         .confirm_recall_changer(&serial, route, claim)
         .await
@@ -729,20 +727,7 @@ async fn move_source_location_does_not_substitute_for_placement_proof() {
         round: 100,
     };
     catalog
-        .begin_recall_changer(
-            &serial,
-            route,
-            claim,
-            &crate::scsi::reservation::PrStatus {
-                generation: 0,
-                keys: Vec::new(),
-                holder: None,
-            },
-        )
-        .await
-        .unwrap();
-    catalog
-        .confirm_recall_changer(&serial, route, claim)
+        .fence_test_changer(&serial, route, claim)
         .await
         .unwrap();
     let empty = catalog.db.create_trx().unwrap();
@@ -798,20 +783,7 @@ async fn ie_placement_identity_and_generation_must_match_same_inventory() {
         round: 100,
     };
     catalog
-        .begin_recall_changer(
-            &serial,
-            route,
-            claim,
-            &crate::scsi::reservation::PrStatus {
-                generation: 0,
-                keys: Vec::new(),
-                holder: None,
-            },
-        )
-        .await
-        .unwrap();
-    catalog
-        .confirm_recall_changer(&serial, route, claim)
+        .fence_test_changer(&serial, route, claim)
         .await
         .unwrap();
     let identity = Uuid::new_v4();

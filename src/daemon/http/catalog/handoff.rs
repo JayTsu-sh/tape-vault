@@ -22,9 +22,9 @@ pub(super) async fn status(
     Path((serial, operation)): Path<(String, Uuid)>,
     request: Request,
 ) -> Response {
-    let route = match management::route(&ctx, &serial) {
-        Ok(route) => route,
-        Err(error) => return error,
+    let (_permit, route) = match queries::scoped_metadata(&ctx, &serial).await {
+        Ok(scope) => scope,
+        Err(error) => return *error,
     };
     if let Err(error) = management::header_scope(&request, route) {
         return error;
@@ -48,7 +48,7 @@ pub(super) async fn submit(
     Path((serial, operation)): Path<(String, Uuid)>,
     request: Request,
 ) -> Response {
-    let route = match management::route(&ctx, &serial) {
+    let route = match nodes::local_writer_route(&ctx, &serial).await {
         Ok(route) => route,
         Err(error) => return error,
     };
@@ -116,6 +116,10 @@ pub(super) async fn submit(
 
 fn catalog_error_domain(error: CatalogError) -> Response {
     match error.domain() {
+        CatalogError::OnboardPaused => reply(
+            StatusCode::CONFLICT,
+            json!({"error":"onboarding_pending","detail":"首次上线完成前不能交还带库"}),
+        ),
         CatalogError::Invalid(detail) => invalid(detail),
         _ => catalog_error(error),
     }
@@ -124,6 +128,13 @@ fn catalog_error_domain(error: CatalogError) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pending_handoff_is_a_conflict() {
+        assert_eq!(
+            catalog_error_domain(CatalogError::OnboardPaused).status(),
+            StatusCode::CONFLICT
+        );
+    }
 
     #[test]
     fn handoff_actions_require_explicit_valid_shapes() {

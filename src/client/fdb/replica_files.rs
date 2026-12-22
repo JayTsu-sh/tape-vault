@@ -110,6 +110,17 @@ impl FdbClient {
                     }
                     break;
                 }
+                // Only an explicit pre-dispatch rejection permits another PUT.
+                // With any uncertain outcome, query the original operation below.
+                Ok(response)
+                    if response.status == 503
+                        && serde_json::from_slice::<Value>(&response.body).is_ok_and(|value| {
+                            value["error"] == "replica_route_unavailable"
+                                && value["dispatched"] == false
+                        }) =>
+                {
+                    continue;
+                }
                 Ok(response) if matches!(response.status, 429 | 503 | 504) => {
                     reason =
                         String::from_utf8_lossy(&response.body[..response.body.len().min(4096)])

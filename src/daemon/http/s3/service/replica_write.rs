@@ -56,14 +56,17 @@ async fn submit_local(
     dest: Destination<'_>,
     req: Request,
 ) -> S3Result<()> {
-    let permit = s
-        .member_requests
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| unavailable("副本写入并发已达上限"))?;
+    let permit = member_permit(s)?;
     member_http::write_member(&member_writer(s), member, dest, req, permit)
         .await
         .map_err(member_error)
+}
+
+fn member_permit(s: &FdbS3) -> S3Result<OwnedSemaphorePermit> {
+    s.member_requests
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| unavailable("副本写入并发已达上限"))
 }
 
 pub(super) async fn write_members(
@@ -166,7 +169,7 @@ async fn send_member(
 }
 
 pub(super) async fn forwarded_member(
-    State(s): State<FdbS3>,
+    State(mut s): State<FdbS3>,
     axum::extract::Path((parent, archive, pool)): axum::extract::Path<(Uuid, Uuid, Uuid)>,
     req: Request,
 ) -> Response {
@@ -174,6 +177,9 @@ pub(super) async fn forwarded_member(
         if !req.headers().contains_key("x-tapers-forwarded") {
             return Err(unavailable("副本写驱入口需要原转发目标"));
         }
+        let permit = member_permit(&s)?;
+        s.refresh_replica_routes(parent).await?;
+        s.refresh_devices(None);
         let member = Member {
             parent,
             archive,
@@ -189,7 +195,9 @@ pub(super) async fn forwarded_member(
         let dest = forwarded_destination(&member_writer(&s), &upload, req.headers())
             .await
             .map_err(member_error)?;
-        submit_local(&s, member, dest, req).await
+        member_http::write_member(&member_writer(&s), member, dest, req, permit)
+            .await
+            .map_err(member_error)
     }
     .await;
     match result {

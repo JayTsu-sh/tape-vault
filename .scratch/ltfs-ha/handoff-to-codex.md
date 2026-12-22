@@ -71,6 +71,10 @@
 - CLI 支持 `--async`，默认等待各原任务结果，等待超时保留回执和请求文件。用户选择可信网关，接口约定见 `docs/reference/shared-ie-gateway.md`。网关接入、共享槽预约和交接连续性、显式取放与 intake、跨库持久批次和源凭证仍待实现。用户限定本轮使用隔离 FDB 和 SimLibrary，实际站锁能力仍待实验室验证。
 - 直出回归在基线复现驱动器到 I/E 成功，修复后验证零 UNLOAD、零 MOVE。最终工作区串行测试 1177 通过、186 忽略。三项隔离 FDB 回归、CLI 的本机 HTTP 验证、格式、全目标编译和全特性 Clippy 通过，Clippy 保留基线告警。日志目录 `/tmp/tape-shared-ie-fdb-hav88ves`。临时 FDB 已关闭，未运行 Holo 或真实带库操作，未部署。
 
+# 在线纳管分支接续
+
+`feat/online-library-onboarding` 同步主线 `e0ee9ca` 后，物理带库仍通过[在线纳管](../../docs/foundationdb.md#在线纳管物理带库)接入。下方记录保留各自版本的构建和现场证据，其中原生初始化入口属于历史流程。
+
 # 接续更新（FUSE 客户端独立构建）
 
 - `tape-fuse` 移入独立 Cargo 包，由该包固定依赖 `fuser`。仓库根目录默认构建含 `tape-fuse`。单独构建用 `cargo build -p tape-fuse`，内核挂载测试用 `cargo test -p tape-fuse -- --ignored`。本机 B 库构建助手已改用 `--features fdb`。 [客户端构建说明](../../docs/file-client.md#文件客户端使用)

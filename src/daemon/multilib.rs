@@ -9,10 +9,16 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use protobuf::Message as _;
+#[cfg(feature = "fdb")]
+use crate::managed_catalog::LibraryOnboardRecord;
+#[cfg(feature = "fdb")]
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
 use raft::eraftpb::EntryType;
 use raft::{Config, RawNode, StateRole, Storage as _};
-use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use slog::Drain;
 
@@ -28,6 +34,21 @@ use crate::error::{Result, TapeError};
 
 pub const GATEWAY: &str = "@gateway";
 
+/// Config-independent shared Raft group identifier for FDB-authoritative clusters.
+/// Adding physical libraries dynamically never alters this identity.
+pub fn fdb_cluster_group(peer_ids: &[u64]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut ids = peer_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    format!(
+        "fdb-cluster:{:x}",
+        Sha256::digest(serde_json::to_vec(&ids).expect("peer ids encode"))
+    )
+}
+
+pub(super) const ATTACH_SHUTDOWN: &str = "节点正在停机，拒绝动态注册带库";
+
 fn invalid(s: impl Into<String>) -> TapeError {
     TapeError::Ltfs(s.into())
 }
@@ -39,14 +60,553 @@ pub struct LibraryConfig {
     pub drive_serials: Vec<String>,
 }
 
-impl LibraryConfig {
-    fn ensure_same_changer_port(&self, next: &Self) -> Result<()> {
-        if self.changer_target_port != next.changer_target_port {
-            return Err(invalid("离线库/驱动变更不得隐式改变换带器 FC 预留域"));
+/// 动态带库挂载钩子事件：由共享 Raft 循环在提交 `RegisterLibrary` 或通过快照追齐时发出。
+#[derive(Debug, Clone)]
+pub enum LibraryHookEvent {
+    /// 新物理带库的 `Command::RegisterLibrary` 日志条目已提交并应用。
+    Register(LibraryConfig),
+    FcBinding {
+        library: LibraryConfig,
+        revision: u64,
+        index: u64,
+    },
+    /// 共享 Raft Leader 对缺失的设备探测或机械手执行资格进行有界复核。
+    #[cfg(feature = "fdb")]
+    NoDeviceCandidate {
+        serial: String,
+        device: String,
+        observation: Arc<DeviceAbsenceObservation>,
+        minimum_absence: Duration,
+        completion: Sender<()>,
+    },
+    /// 查询已固定的回收驱动器布局，即使 Leader 本机没有带库执行器。
+    #[cfg(feature = "fdb")]
+    ReadReclaimPlacement {
+        serial: String,
+        reply: Sender<ReclaimPlacementReply>,
+    },
+    #[cfg(feature = "fdb")]
+    ReadPendingRegistrations {
+        after: Option<String>,
+        limit: usize,
+        reply: Sender<PendingRegistrationsReply>,
+    },
+    /// 落后节点通过 `ClusterState::restore` 安装了 Raft 快照，
+    /// 需对照 FDB 权威带库清单与快照中恢复的带库作用域补齐本地挂载。
+    ReconcileFromSnapshot {
+        /// 快照 `controls` 中存在但本节点 `running` 尚未挂载的非 `@` 带库序列号。
+        restored_serials: Vec<String>,
+        fc_revisions: BTreeMap<String, u64>,
+    },
+}
+
+#[cfg(feature = "fdb")]
+#[derive(Debug)]
+pub struct DeviceAbsenceObservation {
+    pub(crate) visible: bool,
+    pub(crate) active: AtomicBool,
+    basis: Mutex<Option<(LibraryOnboardRecord, Instant)>>,
+}
+
+#[cfg(feature = "fdb")]
+impl DeviceAbsenceObservation {
+    pub(crate) fn new(visible: bool) -> Self {
+        Self {
+            visible,
+            active: AtomicBool::new(true),
+            basis: Mutex::new(None),
         }
-        Ok(())
     }
 
+    pub(crate) fn confirms(&self, record: &LibraryOnboardRecord, minimum: Duration) -> bool {
+        let mut basis = self.basis.lock().unwrap();
+        match basis.as_ref() {
+            Some((observed, since)) if observed == record => since.elapsed() >= minimum,
+            _ => {
+                *basis = Some((record.clone(), Instant::now()));
+                false
+            }
+        }
+    }
+}
+
+#[cfg(feature = "fdb")]
+pub(super) const MAX_ABSENCE_NOTICES: usize = 4;
+
+#[cfg(feature = "fdb")]
+type AbsenceNotices = BTreeMap<String, (String, Arc<DeviceAbsenceObservation>, Receiver<()>)>;
+
+#[cfg(feature = "fdb")]
+fn publish_absence_notice(
+    notices: &mut AbsenceNotices,
+    device_absences: &mut BTreeMap<String, DeviceAbsence>,
+    hook: &Sender<LibraryHookEvent>,
+    now: Instant,
+    validity: Duration,
+) {
+    // Deduplicate per library. Never queue behind another
+    // library's slow FC readback; retry the oldest eligible scope.
+    notices.retain(|_, (id, observation, done)| {
+        if matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            return true;
+        }
+        if let Some(missing) = device_absences.get_mut(id)
+            && Arc::ptr_eq(&missing.observation, observation)
+            && !missing.recheck
+        {
+            missing.next_notice = now + validity * 2;
+        }
+        false
+    });
+    if notices.len() < MAX_ABSENCE_NOTICES
+        && let Some((id, missing)) = device_absences
+            .iter_mut()
+            .filter(|(id, m)| {
+                now >= m.next_notice
+                    && !notices.contains_key(
+                        placement::drive_scope_parts(id).map_or(id.as_str(), |(lib, _)| lib),
+                    )
+            })
+            .min_by_key(|(_, m)| m.next_notice)
+    {
+        missing.recheck = false;
+        let (serial, device) = placement::drive_scope_parts(id).unwrap_or((id, id));
+        let (completion, done) = mpsc::channel();
+        let _ = hook.send(LibraryHookEvent::NoDeviceCandidate {
+            serial: serial.to_owned(),
+            device: device.to_owned(),
+            observation: missing.observation.clone(),
+            minimum_absence: validity * 2,
+            completion,
+        });
+        notices.insert(
+            serial.to_owned(),
+            (id.clone(), missing.observation.clone(), done),
+        );
+    }
+}
+#[cfg(all(feature = "fdb", test))]
+#[test]
+fn pending_probe_deduplicates_one_library_without_starving_another() {
+    let now = Instant::now();
+    let mut notices = AbsenceNotices::new();
+    let (hook, rx) = mpsc::channel();
+    let mut missing = BTreeMap::from([("A".into(), DeviceAbsence::new(false, now))]);
+    let tick = |notices: &mut AbsenceNotices, missing: &mut BTreeMap<String, DeviceAbsence>| {
+        publish_absence_notice(notices, missing, &hook, now, Duration::from_secs(3))
+    };
+    tick(&mut notices, &mut missing);
+    let LibraryHookEvent::NoDeviceCandidate {
+        serial, completion, ..
+    } = rx.try_recv().unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(serial, "A");
+    missing.insert("@drive/A/D".into(), DeviceAbsence::new(false, now));
+    missing.insert("B".into(), DeviceAbsence::new(false, now));
+    tick(&mut notices, &mut missing);
+    assert!(
+        matches!(rx.try_recv(),Ok(LibraryHookEvent::NoDeviceCandidate{serial,..}) if serial=="B")
+    );
+    tick(&mut notices, &mut missing);
+    assert!(rx.try_recv().is_err());
+    drop(completion);
+    tick(&mut notices, &mut missing);
+    assert!(
+        matches!(rx.try_recv(),Ok(LibraryHookEvent::NoDeviceCandidate{device,..}) if device=="D")
+    );
+}
+#[cfg(feature = "fdb")]
+struct DeviceAbsence {
+    observation: Arc<DeviceAbsenceObservation>,
+    next_notice: Instant,
+    recheck: bool,
+}
+
+#[cfg(feature = "fdb")]
+impl DeviceAbsence {
+    fn new(visible: bool, now: Instant) -> Self {
+        Self {
+            observation: Arc::new(DeviceAbsenceObservation::new(visible)),
+            next_notice: now,
+            recheck: false,
+        }
+    }
+}
+
+#[cfg(feature = "fdb")]
+impl Drop for DeviceAbsence {
+    fn drop(&mut self) {
+        self.observation.active.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(feature = "fdb")]
+pub type ReclaimPlacementReply = std::result::Result<Option<(String, String)>, String>;
+
+#[cfg(feature = "fdb")]
+pub type PendingRegistrationsReply =
+    std::result::Result<(Option<String>, Vec<(LibraryConfig, u64)>), PendingRegistrationsError>;
+
+#[cfg(feature = "fdb")]
+#[derive(Debug)]
+pub enum PendingRegistrationsError {
+    Timeout,
+    Read(String),
+}
+
+#[cfg(feature = "fdb")]
+const REGISTRATION_PAGE_SIZE: usize = 16;
+
+#[cfg(feature = "fdb")]
+struct OnboardRegistrationPoll {
+    term: Option<u64>,
+    after: Option<String>,
+    limit: usize,
+    successful_pages: u8,
+    next: Instant,
+    pending: Option<(u64, Receiver<PendingRegistrationsReply>)>,
+    proposed_through: u64,
+}
+
+#[cfg(feature = "fdb")]
+impl OnboardRegistrationPoll {
+    fn new() -> Self {
+        Self {
+            term: None,
+            after: None,
+            limit: REGISTRATION_PAGE_SIZE,
+            successful_pages: 0,
+            next: Instant::now(),
+            pending: None,
+            proposed_through: 0,
+        }
+    }
+
+    fn poll(
+        &mut self,
+        term: Option<u64>,
+        applied: u64,
+        hook: &Sender<LibraryHookEvent>,
+    ) -> Vec<(LibraryConfig, u64)> {
+        let now = Instant::now();
+        if self.term != term {
+            self.term = term;
+            self.after = None;
+            self.limit = REGISTRATION_PAGE_SIZE;
+            self.successful_pages = 0;
+            self.next = now;
+            self.proposed_through = 0;
+        }
+        if let Some((requested_term, reply)) = &self.pending {
+            let received = match reply.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return Vec::new(),
+                result => result,
+            };
+            let current_term = term == Some(*requested_term);
+            self.pending = None;
+            if current_term {
+                match received {
+                    Ok(Ok((after, libraries))) => {
+                        self.after = after;
+                        // Require consecutive successes before probing a larger page.
+                        if self.limit < REGISTRATION_PAGE_SIZE {
+                            self.successful_pages += 1;
+                            if self.successful_pages == 2 {
+                                self.limit = (self.limit * 2).min(REGISTRATION_PAGE_SIZE);
+                                self.successful_pages = 0;
+                            }
+                        }
+                        if self.after.is_none() {
+                            self.next = now + Duration::from_secs(5);
+                        }
+                        return libraries;
+                    }
+                    Ok(Err(PendingRegistrationsError::Timeout)) => {
+                        self.limit = (self.limit / 2).max(1);
+                        log::debug!("读取待登记带库超时，下次每页读取 {} 项", self.limit);
+                    }
+                    Ok(Err(PendingRegistrationsError::Read(reason))) => {
+                        log::debug!("读取待登记带库失败：{reason}");
+                    }
+                    Err(_) => {}
+                }
+                self.successful_pages = 0;
+            }
+        }
+        if let Some(term) = term
+            && now >= self.next
+            && applied >= self.proposed_through
+        {
+            self.next = now + Duration::from_secs(1);
+            let (reply, response) = mpsc::channel();
+            if hook
+                .send(LibraryHookEvent::ReadPendingRegistrations {
+                    after: self.after.clone(),
+                    limit: self.limit,
+                    reply,
+                })
+                .is_ok()
+            {
+                self.pending = Some((term, response));
+            }
+        }
+        Vec::new()
+    }
+}
+
+#[cfg(all(test, feature = "fdb"))]
+#[test]
+fn registration_poll_shrinks_timed_out_page_without_skipping_cursor() {
+    const LIBRARY_COUNT: usize = 128;
+    let (events, reads) = mpsc::channel();
+    let mut poll = OnboardRegistrationPoll::new();
+    let read_page = |poll: &mut OnboardRegistrationPoll| {
+        poll.next = Instant::now();
+        assert!(poll.poll(Some(1), 0, &events).is_empty());
+        let LibraryHookEvent::ReadPendingRegistrations {
+            after,
+            limit,
+            reply,
+        } = reads.try_recv().unwrap()
+        else {
+            panic!("应读取待登记带库");
+        };
+        (after, limit, reply)
+    };
+    let (after, limit, reply) = read_page(&mut poll);
+    assert_eq!((after, limit), (None, REGISTRATION_PAGE_SIZE));
+    let after_first = format!("{limit:03}");
+    reply
+        .send(Ok((Some(after_first.clone()), Vec::new())))
+        .unwrap();
+    assert!(poll.poll(Some(1), 0, &events).is_empty());
+
+    for limit_before in [16, 8, 4, 2, 1, 1] {
+        let (after, limit, reply) = read_page(&mut poll);
+        assert_eq!(after.as_deref(), Some(after_first.as_str()));
+        assert_eq!(limit, limit_before);
+        reply.send(Err(PendingRegistrationsError::Timeout)).unwrap();
+        assert!(poll.poll(Some(1), 0, &events).is_empty());
+    }
+
+    // Resume the first scan at the exact cursor despite the transient timeouts.
+    let mut scanned = REGISTRATION_PAGE_SIZE;
+    let mut requests = 0;
+    while scanned < LIBRARY_COUNT {
+        let (after, limit, reply) = read_page(&mut poll);
+        assert_eq!(after, Some(format!("{scanned:03}")));
+        scanned = (scanned + limit).min(LIBRARY_COUNT);
+        let next = (scanned < LIBRARY_COUNT).then(|| format!("{scanned:03}"));
+        reply.send(Ok((next, Vec::new()))).unwrap();
+        assert!(poll.poll(Some(1), 0, &events).is_empty());
+        requests += 1;
+    }
+    assert!(requests <= 14, "FDB 恢复后，完成本轮扫描用了 {requests} 页");
+    assert_eq!(poll.limit, REGISTRATION_PAGE_SIZE);
+    assert!(poll.poll(Some(1), 0, &events).is_empty());
+    assert!(matches!(reads.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    // The last library acquired a pending FC revision after the first scan.
+    let last = (
+        LibraryConfig {
+            changer_serial: format!("LIB-{LIBRARY_COUNT:03}"),
+            changer_target_port: Some("0x5000a00000000002".into()),
+            drive_serials: vec!["DRV-LAST".into()],
+        },
+        2,
+    );
+    for start in (0..LIBRARY_COUNT).step_by(REGISTRATION_PAGE_SIZE) {
+        let (after, limit, reply) = read_page(&mut poll);
+        assert_eq!(after, (start > 0).then(|| format!("{start:03}")));
+        assert_eq!(limit, REGISTRATION_PAGE_SIZE);
+        let end = start + limit;
+        let (next, candidates) = if end == LIBRARY_COUNT {
+            (None, vec![last.clone()])
+        } else {
+            (Some(format!("{end:03}")), Vec::new())
+        };
+        reply.send(Ok((next, candidates.clone()))).unwrap();
+        assert_eq!(poll.poll(Some(1), 0, &events), candidates);
+    }
+}
+
+#[cfg(feature = "fdb")]
+struct ReclaimPlacementPoll {
+    term: Option<u64>,
+    next: Instant,
+    after: Option<String>,
+    refresh_first: BTreeSet<String>,
+    checked: BTreeMap<String, Instant>,
+    requested: Instant,
+    pending: Option<(u64, String, Receiver<ReclaimPlacementReply>)>,
+}
+
+#[cfg(feature = "fdb")]
+impl ReclaimPlacementPoll {
+    fn new(now: Instant) -> Self {
+        Self {
+            term: None,
+            next: now,
+            after: None,
+            refresh_first: BTreeSet::new(),
+            checked: BTreeMap::new(),
+            requested: now,
+            pending: None,
+        }
+    }
+
+    fn can_pair(controls: &BTreeMap<String, ControlState>, serial: &str) -> bool {
+        if serial.starts_with('@') {
+            return false;
+        }
+        let prefix = format!("@drive/{serial}/");
+        controls
+            .range(prefix.clone()..)
+            .take(2)
+            .filter(|(scope, _)| scope.starts_with(&prefix))
+            .count()
+            == 2
+    }
+
+    // Keep the stable placement timer running between polls. Only the
+    // actual voluntary migration needs a recent successful FDB observation.
+    fn permits_move(
+        &self,
+        scope: &str,
+        controls: &BTreeMap<String, ControlState>,
+        now: Instant,
+    ) -> bool {
+        let Some((serial, _)) = placement::drive_scope_parts(scope) else {
+            return true;
+        };
+        !Self::can_pair(controls, serial)
+            || self
+                .checked
+                .get(serial)
+                .is_some_and(|at| now.saturating_duration_since(*at) < Duration::from_secs(2))
+    }
+    fn invalidate(&mut self, serial: &str) {
+        self.checked.remove(serial);
+        if self.pending.as_ref().is_some_and(|(_, s, _)| s == serial) {
+            self.pending = None;
+        }
+        self.refresh_first.insert(serial.to_owned());
+    }
+    fn preserve_unchecked_owners(
+        &self,
+        controls: &BTreeMap<String, ControlState>,
+        input: &mut BTreeMap<String, placement::Library>,
+    ) {
+        // A draining leader stops polling before relinquishing leadership.
+        // Treat every scope as unchecked while polling is suspended.
+        // Only constrain voluntary placement. An expired owner is absent
+        // from placement_input, so takeover keeps all eligible candidates.
+        for (scope, library) in input {
+            if let Some(owner) = library.owner
+                && library.candidates.contains(&owner)
+                && let Some((serial, _)) = placement::drive_scope_parts(scope)
+                && !self.checked.contains_key(serial)
+                && Self::can_pair(controls, serial)
+            {
+                library.candidates.retain(|node| *node == owner);
+            }
+        }
+    }
+
+    fn poll(
+        &mut self,
+        now: Instant,
+        leader_term: Option<u64>,
+        controls: &BTreeMap<String, ControlState>,
+        hook: &Sender<LibraryHookEvent>,
+        pairs: &mut BTreeMap<String, (String, String)>,
+    ) {
+        if self.term != leader_term {
+            self.term = leader_term;
+            self.checked.clear();
+            self.refresh_first.extend(std::mem::take(pairs).into_keys());
+            if let Some((_, serial, _)) = self.pending.take() {
+                self.refresh_first.insert(serial);
+            }
+            self.after = None;
+            self.next = now;
+        }
+        if let Some((term, serial, reply)) = &self.pending {
+            let result = reply.try_recv();
+            if matches!(result, Err(mpsc::TryRecvError::Empty))
+                && now.saturating_duration_since(self.requested) < Duration::from_secs(2)
+            {
+                return;
+            }
+            self.checked.remove(serial);
+            match result {
+                Ok(result)
+                    if leader_term == Some(*term)
+                        && controls.contains_key(serial)
+                        && now.saturating_duration_since(self.requested)
+                            < Duration::from_secs(2) =>
+                {
+                    match result {
+                        Ok(Some((source, destination))) => {
+                            if let (Ok(source), Ok(destination)) = (
+                                super::drive::scope(serial, &source),
+                                super::drive::scope(serial, &destination),
+                            ) && source != destination
+                                && controls.contains_key(&source)
+                                && controls.contains_key(&destination)
+                            {
+                                self.checked.insert(serial.clone(), self.requested);
+                                pairs.insert(serial.clone(), (source, destination));
+                            }
+                        }
+                        Ok(None) => {
+                            self.checked.insert(serial.clone(), self.requested);
+                            pairs.remove(serial);
+                        }
+                        Err(reason) => log::debug!("查询带库 {serial} 的回收布局失败：{reason}"),
+                    }
+                }
+                _ => {}
+            }
+            self.pending = None;
+        }
+        let Some(term) = leader_term else { return };
+        if now < self.next {
+            return;
+        }
+        self.next = now + Duration::from_secs(1);
+        let eligible = |serial: &&String| Self::can_pair(controls, serial);
+        let priority = std::iter::from_fn(|| self.refresh_first.pop_first())
+            .find(|serial| controls.contains_key(serial) && eligible(&serial));
+        let serial = priority.or_else(|| {
+            let serial = controls
+                .keys()
+                .filter(|serial| self.after.as_ref().is_none_or(|after| *serial > after))
+                .find(eligible)
+                .or_else(|| controls.keys().find(eligible))
+                .cloned();
+            self.after.clone_from(&serial);
+            serial
+        });
+        if let Some(serial) = serial {
+            let (reply, result) = mpsc::channel();
+            if hook
+                .send(LibraryHookEvent::ReadReclaimPlacement {
+                    serial: serial.clone(),
+                    reply,
+                })
+                .is_ok()
+            {
+                self.requested = now;
+                self.pending = Some((term, serial, result));
+            }
+        }
+    }
+}
+
+impl LibraryConfig {
     pub fn http_prefix(&self) -> String {
         format!(
             "/libraries/{}",
@@ -59,6 +619,8 @@ impl LibraryConfig {
 pub struct LibrariesConfig {
     pub default_library: String,
     pub libraries: Vec<LibraryConfig>,
+    /// True when libraries are loaded dynamically from FDB (supports 0 libraries and runtime attach).
+    dynamic: bool,
     /// 显式离线扩容允许旧快照暂时不含这些新库；正常启动时为空。
     additions: BTreeSet<String>,
     addition_floors: BTreeMap<String, u64>,
@@ -160,6 +722,7 @@ impl LibrariesConfig {
         Ok(Self {
             default_library,
             libraries,
+            dynamic: false,
             additions: BTreeSet::new(),
             addition_floors: BTreeMap::new(),
             drive_replacements: Vec::new(),
@@ -169,6 +732,83 @@ impl LibrariesConfig {
             #[cfg(feature = "fdb")]
             drive_recall_libraries: BTreeSet::new(),
         })
+    }
+
+    /// Empty 0-library configuration for FDB-authoritative startup before any
+    /// physical library has been onboarded.
+    pub fn empty() -> Self {
+        Self {
+            default_library: String::new(),
+            libraries: Vec::new(),
+            dynamic: true,
+            additions: BTreeSet::new(),
+            addition_floors: BTreeMap::new(),
+            drive_replacements: Vec::new(),
+            drive_removals: Vec::new(),
+            #[cfg(feature = "fdb")]
+            read_drive_libraries: BTreeSet::new(),
+            #[cfg(feature = "fdb")]
+            drive_recall_libraries: BTreeSet::new(),
+        }
+    }
+
+    /// Build a dynamic FDB-authoritative configuration from 0 or more managed
+    /// physical libraries (each automatically enabled for drive-level HA).
+    #[cfg(feature = "fdb")]
+    pub fn from_managed(libraries: Vec<LibraryConfig>) -> Result<Self> {
+        let mut cfg = Self::empty();
+        for library in libraries {
+            cfg.register_library(library)?;
+        }
+        Ok(cfg)
+    }
+
+    pub fn is_dynamic(&self) -> bool {
+        self.dynamic
+    }
+
+    /// Dynamically register a newly onboarded physical library into this config.
+    /// Idempotent when the same `changer_serial` is already present with matching devices.
+    pub fn register_library(&mut self, mut library: LibraryConfig) -> Result<()> {
+        if library.changer_serial.is_empty()
+            || library.changer_serial.len() > 64
+            || !library
+                .changer_serial
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || library.drive_serials.is_empty()
+        {
+            return Err(invalid(
+                "动态注册带库需要有效的换带器与至少一台驱动器序列号",
+            ));
+        }
+        library.drive_serials.sort();
+        library.drive_serials.dedup();
+        if let Some(existing) = self.resolve_library(&library.changer_serial) {
+            if existing == &library {
+                return Ok(());
+            }
+            return Err(invalid(format!(
+                "带库 {} 已注册且设备范围不同",
+                library.changer_serial
+            )));
+        }
+        let serial = library.changer_serial.clone();
+        self.libraries.push(library);
+        self.libraries
+            .sort_by(|a, b| a.changer_serial.cmp(&b.changer_serial));
+        #[cfg(feature = "fdb")]
+        {
+            let lib = self.resolve_library(&serial).expect("just inserted");
+            for drive in &lib.drive_serials {
+                super::drive::scope(&serial, drive)?;
+            }
+            self.read_drive_libraries.insert(serial.clone());
+            self.drive_recall_libraries.insert(serial);
+        }
+        #[cfg(not(feature = "fdb"))]
+        let _ = serial;
+        Ok(())
     }
 
     pub fn resolve_library(&self, selector: &str) -> Option<&LibraryConfig> {
@@ -240,475 +880,6 @@ impl LibrariesConfig {
             root.join("libraries").join(id)
         }
     }
-
-    pub fn check_manifest(&self, root: &Path) -> Result<()> {
-        let path = root.join("libraries.json");
-        let value = self.value();
-        if path.exists() {
-            let old: Value = serde_json::from_slice(&std::fs::read(&path)?)
-                .map_err(|e| invalid(format!("库配置记录损坏：{e}")))?;
-            if old != value {
-                return Err(invalid(
-                    "持久化多库配置与启动配置不一致；禁止隐式重映射库或设备",
-                ));
-            }
-        } else {
-            let tmp = path.with_extension("tmp");
-            std::fs::write(&tmp, serde_json::to_vec(&value).unwrap())?;
-            std::fs::rename(tmp, path)?;
-        }
-        Ok(())
-    }
-
-    /// 仅在全体节点停机后逐节点执行。保留旧库/驱动身份；新增库从空状态开始。
-    pub fn add_libraries_offline(&self, root: &Path) -> Result<u64> {
-        let manifest = root.join("libraries.json");
-        let old_value: Value = serde_json::from_slice(&std::fs::read(&manifest)?)
-            .map_err(|e| invalid(format!("原带库配置损坏：{e}")))?;
-        let old = Self::parse(&old_value)?.load_additions(root)?;
-        self.reject_removed_serial_reuse(&old)?;
-        if old.default_library != self.default_library {
-            return Err(invalid("离线扩容不得变更默认带库"));
-        }
-        let mut additions = BTreeSet::new();
-        let mut drive_additions = BTreeMap::<String, BTreeSet<String>>::new();
-        for previous in &old.libraries {
-            let Some(next) = self.resolve_library(&previous.changer_serial) else {
-                return Err(invalid(format!(
-                    "离线扩容不得移除或更换旧库设备：{}",
-                    previous.changer_serial
-                )));
-            };
-            previous.ensure_same_changer_port(next)?;
-            let before: BTreeSet<_> = previous.drive_serials.iter().cloned().collect();
-            let after: BTreeSet<_> = next.drive_serials.iter().cloned().collect();
-            if !before.is_subset(&after) {
-                return Err(invalid(format!(
-                    "离线扩容不得移除或更换旧库驱动：{}",
-                    previous.changer_serial
-                )));
-            }
-            let added = after.difference(&before).cloned().collect::<BTreeSet<_>>();
-            if !added.is_empty() {
-                drive_additions.insert(previous.changer_serial.clone(), added);
-            }
-        }
-        for library in &self.libraries {
-            if old.resolve_library(&library.changer_serial).is_none() {
-                let directory = self.library_dir(root, &library.changer_serial);
-                match directory.symlink_metadata() {
-                    Ok(metadata)
-                        if metadata.is_dir()
-                            && !metadata.file_type().is_symlink()
-                            && directory.read_dir()?.next().is_none() => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Ok(_) => {
-                        return Err(invalid(format!(
-                            "新库 {} 的数据目录不是空目录，拒绝覆盖",
-                            library.changer_serial
-                        )));
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-                additions.insert(library.changer_serial.clone());
-            }
-        }
-        if additions.is_empty() && drive_additions.is_empty() {
-            return Err(invalid("没有待新增的带库或驱动器"));
-        }
-        let floor = committed_log_floor(root)?;
-        let step = json!({"from":old.value(),"to":self.value(),"additions":additions,"drive_additions":drive_additions,"before_index":floor});
-        let marker = root.join("libraries-addition.json");
-        let mut steps = if marker.exists() {
-            let current: Value = serde_json::from_slice(&std::fs::read(&marker)?)
-                .map_err(|e| invalid(format!("扩容记录损坏：{e}")))?;
-            current["steps"]
-                .as_array()
-                .cloned()
-                .ok_or_else(|| invalid("扩容记录缺少步骤"))?
-        } else {
-            Vec::new()
-        };
-        if let Some(last) = steps.last() {
-            if last == &step {
-                // 上次在记录落盘后、manifest 更新前中断，直接完成原步骤。
-            } else if last["to"] == old.value() {
-                steps.push(step);
-            } else {
-                return Err(invalid("已有未完成或不同的扩容记录"));
-            }
-        } else {
-            steps.push(step);
-        }
-        atomic_json(&marker, &json!({"steps":steps}))?;
-        atomic_json(&manifest, &self.value())?;
-        Ok(floor)
-    }
-
-    /// 全体节点停机后逐节点执行；只允许同一库的一台驱动换成一台新序列号。
-    /// 旧管理策略在日志回放时迁到新驱动，旧库存观测在变更索引前失效。
-    pub fn replace_drive_offline(
-        &self,
-        root: &Path,
-        old_serial: &str,
-        new_serial: &str,
-    ) -> Result<u64> {
-        let manifest = root.join("libraries.json");
-        let old_value: Value = serde_json::from_slice(&std::fs::read(&manifest)?)
-            .map_err(|e| invalid(format!("原带库配置损坏：{e}")))?;
-        let old = Self::parse(&old_value)?.load_additions(root)?;
-        self.reject_removed_serial_reuse(&old)?;
-        if old.default_library != self.default_library
-            || old.libraries.len() != self.libraries.len()
-        {
-            return Err(invalid("更换驱动不得改变默认库或库集合"));
-        }
-        let mut replacements = BTreeMap::<String, BTreeMap<String, String>>::new();
-        for previous in &old.libraries {
-            let next = self
-                .resolve_library(&previous.changer_serial)
-                .ok_or_else(|| invalid("更换驱动不得移除带库"))?;
-            previous.ensure_same_changer_port(next)?;
-            let before: BTreeSet<_> = previous.drive_serials.iter().cloned().collect();
-            let after: BTreeSet<_> = next.drive_serials.iter().cloned().collect();
-            let removed: Vec<_> = before.difference(&after).cloned().collect();
-            let added: Vec<_> = after.difference(&before).cloned().collect();
-            if !removed.is_empty() || !added.is_empty() {
-                if removed.first().map(String::as_str) != Some(old_serial)
-                    || added.first().map(String::as_str) != Some(new_serial)
-                    || removed.len() != 1
-                    || added.len() != 1
-                {
-                    return Err(invalid("一次只能在同一库显式更换一台驱动"));
-                }
-                replacements.insert(
-                    previous.changer_serial.clone(),
-                    BTreeMap::from([(old_serial.to_owned(), new_serial.to_owned())]),
-                );
-            }
-        }
-        if replacements.len() != 1 || old_serial == new_serial {
-            return Err(invalid("配置中没有指定的旧驱动到新驱动变更"));
-        }
-        let floor = committed_log_floor(root)?;
-        let step = json!({"from":old.value(),"to":self.value(),"additions":[],"drive_additions":{},"drive_replacements":replacements,"before_index":floor});
-        let marker = root.join("libraries-addition.json");
-        let mut steps = if marker.exists() {
-            let current: Value = serde_json::from_slice(&std::fs::read(&marker)?)
-                .map_err(|e| invalid(format!("配置变更记录损坏：{e}")))?;
-            current["steps"]
-                .as_array()
-                .cloned()
-                .ok_or_else(|| invalid("配置变更记录缺少步骤"))?
-        } else {
-            Vec::new()
-        };
-        if let Some(last) = steps.last() {
-            if last != &step {
-                if last["to"] != old.value() {
-                    return Err(invalid("已有未完成或不同的配置变更记录"));
-                }
-                steps.push(step);
-            }
-        } else {
-            steps.push(step);
-        }
-        atomic_json(&marker, &json!({"steps":steps}))?;
-        atomic_json(&manifest, &self.value())?;
-        Ok(floor)
-    }
-
-    /// 全体节点停机后逐节点执行；一次只移除一台非末台驱动，保留库及磁带目录。
-    pub fn remove_drive_offline(&self, root: &Path, serial: &str) -> Result<u64> {
-        let manifest = root.join("libraries.json");
-        let old_value: Value = serde_json::from_slice(&std::fs::read(&manifest)?)
-            .map_err(|e| invalid(format!("原带库配置损坏：{e}")))?;
-        let old = Self::parse(&old_value)?.load_additions(root)?;
-        self.reject_removed_serial_reuse(&old)?;
-        if old.default_library != self.default_library
-            || old.libraries.len() != self.libraries.len()
-        {
-            return Err(invalid("移除驱动不得改变默认库或库集合"));
-        }
-        let mut removals = BTreeMap::<String, BTreeSet<String>>::new();
-        for previous in &old.libraries {
-            let next = self
-                .resolve_library(&previous.changer_serial)
-                .ok_or_else(|| invalid("移除驱动不得移除带库"))?;
-            previous.ensure_same_changer_port(next)?;
-            let before: BTreeSet<_> = previous.drive_serials.iter().cloned().collect();
-            let after: BTreeSet<_> = next.drive_serials.iter().cloned().collect();
-            let removed: Vec<_> = before.difference(&after).cloned().collect();
-            if !after.is_subset(&before) || removed.len() > 1 {
-                return Err(invalid("一次只能显式移除一台驱动，不得同时新增或更换"));
-            }
-            if let Some(removed) = removed.first() {
-                if removed != serial {
-                    return Err(invalid("移除的驱动与命令指定的序列号不一致"));
-                }
-                removals.insert(
-                    previous.changer_serial.clone(),
-                    BTreeSet::from([removed.clone()]),
-                );
-            }
-        }
-        if removals.len() != 1 {
-            return Err(invalid("配置中没有指定的驱动移除变更"));
-        }
-        let floor = committed_log_floor(root)?;
-        let step = json!({"from":old.value(),"to":self.value(),"additions":[],"drive_additions":{},"drive_removals":removals,"before_index":floor});
-        let marker = root.join("libraries-addition.json");
-        let mut steps = if marker.exists() {
-            let current: Value = serde_json::from_slice(&std::fs::read(&marker)?)
-                .map_err(|e| invalid(format!("配置变更记录损坏：{e}")))?;
-            current["steps"]
-                .as_array()
-                .cloned()
-                .ok_or_else(|| invalid("配置变更记录缺少步骤"))?
-        } else {
-            Vec::new()
-        };
-        if let Some(last) = steps.last() {
-            if last != &step {
-                if last["to"] != old.value() {
-                    return Err(invalid("已有未完成或不同的配置变更记录"));
-                }
-                steps.push(step);
-            }
-        } else {
-            steps.push(step);
-        }
-        atomic_json(&marker, &json!({"steps":steps}))?;
-        atomic_json(&manifest, &self.value())?;
-        Ok(floor)
-    }
-
-    /// 只有显式扩容记录列出的新增库可缺席于旧控制/目录快照。
-    pub fn load_additions(mut self, root: &Path) -> Result<Self> {
-        let marker = root.join("libraries-addition.json");
-        if !marker.exists() {
-            return Ok(self);
-        }
-        let record: Value = serde_json::from_slice(&std::fs::read(marker)?)
-            .map_err(|e| invalid(format!("扩容记录损坏：{e}")))?;
-        let steps = record["steps"]
-            .as_array()
-            .filter(|steps| !steps.is_empty())
-            .ok_or_else(|| invalid("扩容记录步骤为空"))?;
-        let mut previous: Option<Value> = None;
-        let mut additions = BTreeMap::new();
-        let mut replacements = Vec::new();
-        let mut removals = Vec::new();
-        let mut matched = None;
-        let mut matched_replacements = None;
-        let mut matched_removals = None;
-        let mut previous_floor = None;
-        for step in steps {
-            let old = Self::parse(&step["from"])?;
-            let next = Self::parse(&step["to"])?;
-            if previous.as_ref().is_some_and(|v| *v != old.value())
-                || old.default_library != next.default_library
-            {
-                return Err(invalid("扩容记录修改了旧库身份或设备"));
-            }
-            if next.libraries.iter().any(|library| {
-                library.drive_serials.iter().any(|serial| {
-                    removals
-                        .iter()
-                        .any(|removed: &DriveRemoval| &removed.serial == serial)
-                })
-            }) {
-                return Err(invalid("已移除的驱动序列号不得在后续配置中复用"));
-            }
-            let mut drive_delta = BTreeMap::<String, BTreeSet<String>>::new();
-            let mut replacement_delta = BTreeMap::<String, BTreeMap<String, String>>::new();
-            let mut removal_delta = BTreeMap::<String, BTreeSet<String>>::new();
-            for library in &old.libraries {
-                let Some(updated) = next.resolve_library(&library.changer_serial) else {
-                    return Err(invalid("扩容记录移除了旧库"));
-                };
-                library.ensure_same_changer_port(updated)?;
-                let before: BTreeSet<_> = library.drive_serials.iter().cloned().collect();
-                let after: BTreeSet<_> = updated.drive_serials.iter().cloned().collect();
-                let removed: Vec<_> = before.difference(&after).cloned().collect();
-                let added = after.difference(&before).cloned().collect::<BTreeSet<_>>();
-                if removed.is_empty() && !added.is_empty() {
-                    drive_delta.insert(library.changer_serial.clone(), added);
-                } else if removed.len() == 1 && added.len() == 1 {
-                    replacement_delta.insert(
-                        library.changer_serial.clone(),
-                        BTreeMap::from([(
-                            removed[0].clone(),
-                            added.iter().next().unwrap().clone(),
-                        )]),
-                    );
-                } else if removed.len() == 1 && added.is_empty() {
-                    removal_delta.insert(
-                        library.changer_serial.clone(),
-                        BTreeSet::from([removed[0].clone()]),
-                    );
-                } else if !removed.is_empty() {
-                    return Err(invalid("配置变更记录移除或批量更换了驱动"));
-                }
-            }
-            let delta: BTreeSet<String> = next
-                .libraries
-                .iter()
-                .filter(|l| old.resolve_library(&l.changer_serial).is_none())
-                .map(|l| l.changer_serial.clone())
-                .collect();
-            let recorded: BTreeSet<String> = serde_json::from_value(step["additions"].clone())
-                .map_err(|e| invalid(format!("扩容记录新增库字段无效：{e}")))?;
-            let recorded_drives: BTreeMap<String, BTreeSet<String>> =
-                if step.get("drive_additions").is_some() {
-                    serde_json::from_value(step["drive_additions"].clone())
-                        .map_err(|e| invalid(format!("扩容记录新增驱动字段无效：{e}")))?
-                } else {
-                    BTreeMap::new()
-                };
-            let recorded_replacements: BTreeMap<String, BTreeMap<String, String>> =
-                if step.get("drive_replacements").is_some() {
-                    serde_json::from_value(step["drive_replacements"].clone())
-                        .map_err(|e| invalid(format!("配置变更记录更换驱动字段无效：{e}")))?
-                } else {
-                    BTreeMap::new()
-                };
-            let recorded_removals: BTreeMap<String, BTreeSet<String>> =
-                if step.get("drive_removals").is_some() {
-                    serde_json::from_value(step["drive_removals"].clone())
-                        .map_err(|e| invalid(format!("配置变更记录移除驱动字段无效：{e}")))?
-                } else {
-                    BTreeMap::new()
-                };
-            if (delta.is_empty()
-                && drive_delta.is_empty()
-                && replacement_delta.is_empty()
-                && removal_delta.is_empty())
-                || delta != recorded
-                || drive_delta != recorded_drives
-                || replacement_delta != recorded_replacements
-                || removal_delta != recorded_removals
-                || (!replacement_delta.is_empty()
-                    && (!delta.is_empty()
-                        || !drive_delta.is_empty()
-                        || !removal_delta.is_empty()
-                        || replacement_delta.len() != 1))
-                || (!removal_delta.is_empty()
-                    && (!delta.is_empty()
-                        || !drive_delta.is_empty()
-                        || !replacement_delta.is_empty()
-                        || removal_delta.len() != 1))
-            {
-                return Err(invalid("配置变更记录与新增库或驱动集合不匹配"));
-            }
-            let floor = step["before_index"]
-                .as_u64()
-                .ok_or_else(|| invalid("扩容记录缺少 Raft 索引"))?;
-            if previous_floor.is_some_and(|previous| previous > floor)
-                || additions.values().any(|previous| *previous > floor)
-            {
-                return Err(invalid("扩容记录 Raft 索引回退"));
-            }
-            previous_floor = Some(floor);
-            if old.value() == self.value() {
-                matched = Some(additions.clone());
-                matched_replacements = Some(replacements.clone());
-                matched_removals = Some(removals.clone());
-            }
-            additions.extend(delta.into_iter().map(|id| (id, floor)));
-            for (library, pairs) in replacement_delta {
-                for (old, new) in pairs {
-                    replacements.push(DriveReplacement {
-                        library: library.clone(),
-                        old,
-                        new,
-                    });
-                }
-            }
-            for (library, serials) in removal_delta {
-                for serial in serials {
-                    removals.push(DriveRemoval {
-                        library: library.clone(),
-                        serial,
-                    });
-                }
-            }
-            if next.value() == self.value() {
-                matched = Some(additions.clone());
-                matched_replacements = Some(replacements.clone());
-                matched_removals = Some(removals.clone());
-            }
-            previous = Some(next.value());
-        }
-        self.addition_floors = matched.ok_or_else(|| invalid("扩容记录与带库配置不匹配"))?;
-        self.additions = self.addition_floors.keys().cloned().collect();
-        self.drive_replacements = matched_replacements.unwrap_or_default();
-        self.drive_removals = matched_removals.unwrap_or_default();
-        Ok(self)
-    }
-
-    fn reject_removed_serial_reuse(&self, old: &Self) -> Result<()> {
-        if self.libraries.iter().any(|library| {
-            library.drive_serials.iter().any(|serial| {
-                old.drive_removals
-                    .iter()
-                    .any(|removed| &removed.serial == serial)
-            })
-        }) {
-            return Err(invalid("已移除的驱动序列号不得在后续配置中复用"));
-        }
-        Ok(())
-    }
-}
-
-fn committed_index(path: &Path) -> Result<u64> {
-    if !path.exists() {
-        return Err(invalid("缺少 Raft 存储；不得在未同步的节点离线扩容"));
-    }
-    let db =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| invalid(format!("读取 Raft 存储失败：{e}")))?;
-    let bytes: Option<Vec<u8>> = db
-        .query_row("SELECT data FROM hardstate WHERE id=1", [], |r| r.get(0))
-        .optional()
-        .map_err(|e| invalid(format!("读取 Raft 提交索引失败：{e}")))?;
-    let bytes = bytes.ok_or_else(|| invalid("Raft 存储缺少 HardState；不得离线扩容"))?;
-    raft::eraftpb::HardState::parse_from_bytes(&bytes)
-        .map(|h| h.commit)
-        .map_err(|e| invalid(format!("Raft HardState 损坏：{e}")))
-}
-
-fn committed_log_floor(root: &Path) -> Result<u64> {
-    let path = root.join("raft.db");
-    let floor = committed_index(&path)?;
-    let db =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| invalid(format!("读取 Raft 存储失败：{e}")))?;
-    let last: Option<u64> = db
-        .query_row("SELECT MAX(idx) FROM entries", [], |r| r.get(0))
-        .map_err(|e| invalid(format!("读取 Raft 日志尾部失败：{e}")))?;
-    if last.is_some_and(|last| last > floor) {
-        return Err(invalid("Raft 存在未提交日志；不得离线变更带库配置"));
-    }
-    Ok(floor)
-}
-
-fn atomic_json(path: &Path, value: &Value) -> Result<()> {
-    use std::io::Write;
-    let tmp = path.with_file_name(format!(
-        ".{}.{}.tmp",
-        path.file_name().unwrap().to_string_lossy(),
-        uuid::Uuid::new_v4()
-    ));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)?;
-    file.write_all(&serde_json::to_vec(value).unwrap())?;
-    file.sync_all()?;
-    std::fs::rename(&tmp, path)?;
-    std::fs::File::open(path.parent().unwrap())?.sync_all()?;
-    Ok(())
 }
 
 pub(super) fn encode_command(library: &str, command: &Command) -> Vec<u8> {
@@ -739,7 +910,9 @@ fn decode_command(data: &[u8], default: &str) -> Result<(String, Command)> {
 #[derive(Clone)]
 struct ClusterState {
     default_library: String,
+    dynamic: bool,
     controls: BTreeMap<String, ControlState>,
+    onboard_fc_revisions: BTreeMap<String, u64>,
     drive_replacements: Vec<DriveReplacement>,
     drive_removals: Vec<DriveRemoval>,
 }
@@ -770,7 +943,9 @@ impl ClusterState {
         };
         Self {
             default_library: config.default_library.clone(),
+            dynamic: config.dynamic,
             controls,
+            onboard_fc_revisions: BTreeMap::new(),
             drive_replacements: config.drive_replacements.clone(),
             drive_removals: config.drive_removals.clone(),
         }
@@ -870,7 +1045,7 @@ impl ClusterState {
                 )
             })
             .collect();
-        serde_json::to_vec(&json!({"cluster_version":2,"default_library":self.default_library,"source":source,"directory_index":index,"controls":controls})).unwrap()
+        serde_json::to_vec(&json!({"cluster_version":2,"default_library":self.default_library,"source":source,"directory_index":index,"controls":controls,"onboard_fc_revisions":self.onboard_fc_revisions})).unwrap()
     }
     fn restore(config: &LibrariesConfig, data: &[u8]) -> Result<(Self, u64, u64)> {
         let value: Value =
@@ -908,6 +1083,10 @@ impl ClusterState {
             .as_u64()
             .ok_or_else(|| invalid("快照缺少目录索引"))?;
         let mut state = Self::new(config);
+        if let Some(revisions) = value.get("onboard_fc_revisions") {
+            state.onboard_fc_revisions = serde_json::from_value(revisions.clone())
+                .map_err(|_| invalid("控制快照中的 FC 切换代次无效"))?;
+        }
         let expected: BTreeSet<_> = state.controls.keys().cloned().collect();
         let actual: BTreeSet<_> = rows.keys().cloned().collect();
         let missing: BTreeSet<_> = expected.difference(&actual).cloned().collect();
@@ -936,13 +1115,14 @@ impl ClusterState {
             }
             missing
         };
-        if !actual.is_subset(&expected)
-            || missing.iter().any(|id| {
-                config
-                    .addition_floors
-                    .get(id)
-                    .is_none_or(|floor| directory_index > *floor)
-            })
+        if !config.dynamic
+            && (!actual.is_subset(&expected)
+                || missing.iter().any(|id| {
+                    config
+                        .addition_floors
+                        .get(id)
+                        .is_none_or(|floor| directory_index > *floor)
+                }))
         {
             return Err(invalid("快照与配置的库集合不匹配"));
         }
@@ -974,10 +1154,36 @@ pub struct LibraryRuntime {
     pub status: SharedStatus,
 }
 
+impl std::fmt::Debug for LibraryRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LibraryRuntime")
+            .field("id", &self.id)
+            .field("group", &self.group)
+            .field("drives", &self.drives)
+            .finish()
+    }
+}
+
 /// 把现有 HTTP/执行输入绑定到库，不允许调用方影响另一库。
-pub fn scoped_sender(library: String, target: Sender<NodeInput>) -> Sender<NodeInput> {
+pub fn scoped_sender(
+    library: String,
+    target: Sender<NodeInput>,
+) -> std::io::Result<Sender<NodeInput>> {
+    #[cfg(test)]
+    if FAIL_SCOPED_SENDER.with(|scope| {
+        let mut scope = scope.borrow_mut();
+        if scope.as_deref() == Some(library.as_str()) {
+            scope.take();
+            true
+        } else {
+            false
+        }
+    }) {
+        return Err(std::io::Error::other("注入设备事件转发线程创建失败"));
+    }
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
+    let name = format!("ltfsd-forward-{library}");
+    std::thread::Builder::new().name(name).spawn(move || {
         for event in rx {
             if target
                 .send(NodeInput::Library {
@@ -989,8 +1195,81 @@ pub fn scoped_sender(library: String, target: Sender<NodeInput>) -> Sender<NodeI
                 break;
             }
         }
-    });
-    tx
+    })?;
+    Ok(tx)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_SCOPED_SENDER: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "fdb")]
+pub(super) fn wait_actor_ready(
+    initialized: Receiver<std::io::Result<()>>,
+    actor: std::thread::JoinHandle<()>,
+) -> Result<std::thread::JoinHandle<()>> {
+    let ready = initialized
+        .recv()
+        .unwrap_or_else(|_| Err(std::io::Error::other("设备执行器在完成初始化前已退出")));
+    match ready {
+        Ok(()) => Ok(actor),
+        Err(error) => {
+            let _ = actor.join();
+            Err(error.into())
+        }
+    }
+}
+
+#[cfg(feature = "fdb")]
+pub(super) struct DeviceProbe {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(feature = "fdb")]
+impl DeviceProbe {
+    pub(super) fn spawn(
+        name: String,
+        run: impl FnOnce(Arc<std::sync::atomic::AtomicBool>) + Send + 'static,
+    ) -> std::io::Result<Self> {
+        #[cfg(test)]
+        if let Some((_, failed)) = FAIL_DEVICE_PROBE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(target, _)| target == &name)
+        {
+            failed.store(true, std::sync::atomic::Ordering::Release);
+            return Err(std::io::Error::other("模拟设备探测线程创建失败"));
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signal = stop.clone();
+        let worker = std::thread::Builder::new()
+            .name(name)
+            .spawn(move || run(signal))?;
+        Ok(Self {
+            stop,
+            worker: Some(worker),
+        })
+    }
+}
+
+#[cfg(all(test, feature = "fdb"))]
+pub(super) static FAIL_DEVICE_PROBE: std::sync::Mutex<
+    Option<(String, Arc<std::sync::atomic::AtomicBool>)>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(feature = "fdb")]
+impl Drop for DeviceProbe {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
 }
 
 /// 入口候选仅要求网络资格；其隔离/恢复步骤没有设备副作用。
@@ -1154,17 +1433,124 @@ fn poll_directories(running: &mut BTreeMap<String, Running>) -> Result<()> {
     Ok(())
 }
 
+/// 原子批量附加一组带库执行器：先在临时列表完成配置校验、实例号分配和协调器构建，
+/// 仅当全部成功时才一次性写入 `config`、`state.controls` 与 `running`，避免部分插入
+/// 导致失败时遗留无设备锁运行的执行器。
+fn attach_runtimes_batch(
+    config: &mut LibrariesConfig,
+    cfg: &NodeConfig,
+    state: &mut ClusterState,
+    running: &mut BTreeMap<String, Running>,
+    library: LibraryConfig,
+    added: Vec<LibraryRuntime>,
+    reserve_instances: impl FnOnce(usize) -> Result<std::ops::RangeInclusive<u64>>,
+) -> Result<()> {
+    let mut next_config = config.clone();
+    next_config.register_library(library)?;
+    let validity = cfg
+        .coordination
+        .as_ref()
+        .ok_or_else(|| invalid("多库需要执行许可配置"))?
+        .validity;
+
+    let mut seen_ids = std::collections::HashSet::with_capacity(added.len());
+    for runtime in &added {
+        if !seen_ids.insert(runtime.id.as_str()) {
+            return Err(invalid(format!(
+                "批量附加包含重复执行器作用域 {}",
+                runtime.id
+            )));
+        }
+    }
+
+    let count = added
+        .iter()
+        .filter(|runtime| !running.contains_key(&runtime.id))
+        .count();
+    let mut instances = if count == 0 {
+        None
+    } else {
+        Some(reserve_instances(count)?)
+    };
+    let mut staged: Vec<(String, Running)> = Vec::with_capacity(added.len());
+    for runtime in added {
+        if running.contains_key(&runtime.id) {
+            continue;
+        }
+        let coordination = CoordinationConfig {
+            group: runtime.group.clone(),
+            validity,
+        };
+        let mut coordinator = Coordinator::new(
+            cfg.id,
+            instances
+                .as_mut()
+                .and_then(Iterator::next)
+                .ok_or_else(|| invalid("执行实例号批次不足"))?,
+            coordination.clone(),
+            cfg.cooldown,
+            &runtime.exec,
+        )?;
+        coordinator.set_scope(runtime.id.clone());
+        let mut local_cfg = cfg.clone();
+        local_cfg.coordination = Some(coordination);
+        local_cfg.drives = runtime.drives;
+        local_cfg.directory_file = runtime.directory_file.clone();
+        local_cfg.status_file = None;
+        let id = runtime.id.clone();
+        staged.push((
+            id,
+            Running {
+                runtime,
+                coordinator,
+                directory: None,
+                catalog_job: None,
+                directory_queue: VecDeque::new(),
+                cfg: local_cfg,
+                local: "启动中".into(),
+                last_status: String::new(),
+            },
+        ));
+    }
+
+    *config = next_config;
+    for (id, entry) in staged {
+        state.controls.entry(id.clone()).or_default();
+        running.insert(id, entry);
+    }
+    Ok(())
+}
+
 /// 单一 Raft 循环；每库独立 Coordinator 和 ReadIndex 上下文。所有快照一起覆盖同一全局索引。
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     cfg: NodeConfig,
     config: LibrariesConfig,
+    store: RaftStore,
+    net: Box<dyn Network>,
+    fetcher: Option<Arc<dyn DirectoryFetch>>,
+    self_tx: Sender<NodeInput>,
+    inbox: Receiver<NodeInput>,
+    runtimes: Vec<LibraryRuntime>,
+) -> Result<()> {
+    run_with_library_hook(
+        cfg, config, store, net, fetcher, self_tx, inbox, runtimes, None,
+    )
+}
+
+/// 支持动态在线纳管的单一 Raft 循环；当共享 Raft 提交 `Command::RegisterLibrary` 或
+/// 通过快照追齐时，向 `on_register_library` 发送事件以驱动本节点动态挂载执行器与路由。
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_library_hook(
+    cfg: NodeConfig,
+    mut config: LibrariesConfig,
     mut store: RaftStore,
     net: Box<dyn Network>,
     fetcher: Option<Arc<dyn DirectoryFetch>>,
     self_tx: Sender<NodeInput>,
     inbox: Receiver<NodeInput>,
     runtimes: Vec<LibraryRuntime>,
+    on_register_library: Option<Sender<LibraryHookEvent>>,
 ) -> Result<()> {
     let raft_cfg = Config {
         id: cfg.id,
@@ -1201,6 +1587,16 @@ pub fn run(
                 .collect()
         })
         .unwrap_or_default();
+    // 未能本地挂载的设备仍参与集群调度。本机没有执行器或执行许可。
+    #[cfg(feature = "fdb")]
+    let mut device_absences = BTreeMap::<String, DeviceAbsence>::new();
+    #[cfg(feature = "fdb")]
+    let mut notices = AbsenceNotices::new();
+    let mut remote_schedulers = BTreeMap::<String, Coordinator>::new();
+    let validity = cfg
+        .coordination
+        .as_ref()
+        .map(|coordination| coordination.validity);
     let mut running = BTreeMap::new();
     for runtime in runtimes {
         let coordination = CoordinationConfig {
@@ -1258,7 +1654,7 @@ pub fn run(
         .keys()
         .filter(|id| !config.uses_loaded_drive_readers(id) || config.uses_changer_runtime(id))
         .collect();
-    if running.keys().collect::<BTreeSet<_>>() != expected_running {
+    if !config.dynamic && running.keys().collect::<BTreeSet<_>>() != expected_running {
         return Err(invalid("运行时与配置库集合不一致"));
     }
     if legacy_snapshot
@@ -1304,8 +1700,13 @@ pub fn run(
     let mut next_fetch = Instant::now();
     let mut next_tick = Instant::now() + cfg.tick;
     let mut waiters: HashMap<u64, Sender<AdminReply>> = HashMap::new();
+    let mut placement_plan = placement::Plan::default();
     #[cfg(feature = "fdb")]
     let mut reclaim_placements = BTreeMap::new();
+    #[cfg(feature = "fdb")]
+    let mut reclaim_placement_poll = ReclaimPlacementPoll::new(Instant::now());
+    #[cfg(feature = "fdb")]
+    let mut onboard_registration_poll = OnboardRegistrationPoll::new();
     let mut request_id = 0u64;
     let mut shutdown: Option<(Instant, Vec<Receiver<()>>)> = None;
     let mut shutdown_vips = super::vip::ShutdownVips::default();
@@ -1398,10 +1799,17 @@ pub fn run(
             }
             #[cfg(feature = "fdb")]
             Some(NodeInput::Exec(ExecEvent::ReclaimPlacement(pair))) => {
-                if config
-                    .libraries
-                    .iter()
-                    .any(|library| library.changer_serial == scope)
+                if config.dynamic
+                    && on_register_library.is_some()
+                    && ReclaimPlacementPoll::can_pair(&state.controls, &scope)
+                {
+                    reclaim_placement_poll.invalidate(&scope);
+                }
+                if (!config.dynamic || on_register_library.is_none())
+                    && config
+                        .libraries
+                        .iter()
+                        .any(|library| library.changer_serial == scope)
                 {
                     if let Some((source, destination)) = pair {
                         reclaim_placements.insert(
@@ -1417,9 +1825,13 @@ pub fn run(
                 }
             }
             Some(NodeInput::Exec(event)) => {
-                let r = running
-                    .get_mut(&scope)
-                    .ok_or_else(|| invalid(format!("未知事件库 {scope}")))?;
+                let Some(r) = running.get_mut(&scope) else {
+                    if config.dynamic {
+                        log::debug!("忽略尚未挂载动态运行时的早期事件：{scope}");
+                        continue;
+                    }
+                    return Err(invalid(format!("未知事件库 {scope}")));
+                };
                 r.coordinator
                     .event(event, &mut node, &state.controls[&scope], &mut r.local);
             }
@@ -1435,7 +1847,16 @@ pub fn run(
                 }
             }
             Some(NodeInput::Admin { cmd, reply }) => {
-                let reject = if scope.starts_with('@') || !running.contains_key(&scope) {
+                let is_register_library = matches!(cmd, Command::RegisterLibrary { .. });
+                let reject = if is_register_library {
+                    if scope != GATEWAY || !config.dynamic {
+                        Some("动态带库注册仅支持在动态集群网关作用域提交".into())
+                    } else if shutdown.is_some() {
+                        Some("节点正在停机".into())
+                    } else {
+                        None
+                    }
+                } else if scope.starts_with('@') || !running.contains_key(&scope) {
                     Some("管理命令需要明确的已配置带库".into())
                 } else if matches!(cmd, Command::VipAcquire { .. } | Command::VipRelease { .. }) {
                     Some("禁止通过管理入口提交 VIP 命令".into())
@@ -1509,6 +1930,37 @@ pub fn run(
                     );
                 }
             }
+            Some(NodeInput::AttachRuntimes {
+                library,
+                fc_revision,
+                runtimes: added,
+                reply,
+            }) => {
+                let result = if shutdown.is_some() {
+                    Err(invalid(ATTACH_SHUTDOWN))
+                } else if state
+                    .onboard_fc_revisions
+                    .get(&library.changer_serial)
+                    .copied()
+                    .unwrap_or_default()
+                    != fc_revision
+                {
+                    Err(invalid(
+                        "设备运行时的 FC 绑定代次与本机已应用的 Raft 代次不同",
+                    ))
+                } else {
+                    attach_runtimes_batch(
+                        &mut config,
+                        &cfg,
+                        &mut state,
+                        &mut running,
+                        library,
+                        added,
+                        |count| store.reserve_instances(count),
+                    )
+                };
+                let _ = reply.send(result);
+            }
             Some(NodeInput::Library { .. }) => return Err(invalid("禁止嵌套带库事件")),
             None => {}
         }
@@ -1519,23 +1971,132 @@ pub fn run(
         if node.raft.state != StateRole::Leader {
             waiters.clear();
         }
-        let placement_input = running
+        for (id, worker) in &mut running {
+            if let Some(previous) = remote_schedulers.remove(id) {
+                worker.coordinator.inherit_scheduler(previous);
+                // Raft may have applied another sequence after the remote
+                // scheduler observed candidates during the previous tick.
+                let idle = directory_idle(worker);
+                worker.coordinator.observe(&state.controls[id], idle);
+            }
+        }
+        remote_schedulers.retain(|id, _| state.controls.contains_key(id));
+        if config.dynamic
+            && let Some(validity) = validity
+        {
+            for (id, control) in &state.controls {
+                if id == GATEWAY || running.contains_key(id) {
+                    continue;
+                }
+                let scheduler = remote_schedulers.entry(id.clone()).or_insert_with(|| {
+                    let mut scheduler = Coordinator::scheduler(
+                        cfg.id,
+                        0,
+                        CoordinationConfig {
+                            group: id.clone(),
+                            validity,
+                        },
+                        cfg.cooldown,
+                    );
+                    scheduler.set_scope(id.clone());
+                    scheduler
+                });
+                scheduler.observe(control, true);
+            }
+        }
+        let coordinators = running
             .iter()
             .filter(|(id, _)| id.as_str() != GATEWAY)
-            .map(|(id, r)| {
-                (
-                    id.clone(),
-                    r.coordinator.placement_input(&state.controls[id]),
-                )
-            })
+            .map(|(id, r)| (id, &r.coordinator))
+            .chain(remote_schedulers.iter());
+        #[allow(unused_mut)]
+        let mut placement_input: BTreeMap<_, _> = coordinators
+            .clone()
+            .map(|(id, coordinator)| (id.clone(), coordinator.placement_input(&state.controls[id])))
             .collect();
         #[cfg(feature = "fdb")]
-        let plan =
-            placement::with_reclaim_pairs(placement_input, reclaim_placements.values().cloned());
+        if let (Some(hook), Some(validity)) = (&on_register_library, validity) {
+            if node.raft.state == StateRole::Leader && shutdown.is_none() {
+                let now = Instant::now();
+                device_absences.retain(|id, _| placement_input.contains_key(id));
+                for (id, coordinator) in coordinators {
+                    let control = &state.controls[id];
+                    if control.executor.is_some() || !placement_input[id].candidates.is_empty() {
+                        device_absences.remove(id);
+                        continue;
+                    }
+                    let visible = coordinator.has_visible_device(control, now);
+                    if visible && placement::drive_scope_parts(id).is_some() {
+                        device_absences.remove(id);
+                        continue;
+                    }
+                    // A changer that answers inquiry can still fail DVCID or PR
+                    // checks. Keep the FC probe when all executor candidates are absent.
+                    let missing = device_absences
+                        .entry(id.clone())
+                        .or_insert_with(|| DeviceAbsence::new(visible, now));
+                    if missing.observation.visible != visible {
+                        *missing = DeviceAbsence::new(visible, now);
+                    }
+                }
+                publish_absence_notice(&mut notices, &mut device_absences, hook, now, validity);
+            } else {
+                device_absences.clear();
+            }
+        }
+        #[cfg(feature = "fdb")]
+        if config.dynamic
+            && let Some(hook) = &on_register_library
+        {
+            let term = (node.raft.state == StateRole::Leader && shutdown.is_none())
+                .then_some(node.raft.term);
+            for (library, revision) in onboard_registration_poll.poll(term, applied, hook) {
+                let cmd = if revision == 0 {
+                    Command::RegisterLibrary {
+                        changer_serial: library.changer_serial,
+                        changer_target_port: library.changer_target_port,
+                        drive_serials: library.drive_serials,
+                    }
+                } else {
+                    let Some(port) = library.changer_target_port else {
+                        continue;
+                    };
+                    Command::OnboardFcBinding {
+                        changer_serial: library.changer_serial,
+                        changer_target_port: port,
+                        drive_serials: library.drive_serials,
+                        revision,
+                    }
+                };
+                if node.propose(vec![], encode_command(GATEWAY, &cmd)).is_ok() {
+                    onboard_registration_poll.proposed_through = node.raft.raft_log.last_index();
+                }
+            }
+            reclaim_placement_poll.poll(
+                Instant::now(),
+                term,
+                &state.controls,
+                hook,
+                &mut reclaim_placements,
+            );
+            reclaim_placement_poll.preserve_unchecked_owners(&state.controls, &mut placement_input);
+        }
+        #[cfg(feature = "fdb")]
+        let pairs = reclaim_placements.values().cloned().collect();
         #[cfg(not(feature = "fdb"))]
-        let plan = placement::spread(&placement_input);
+        let pairs = Vec::new();
+        let plan = placement_plan.resolve(placement_input, pairs);
         for (id, r) in &mut running {
             if id != GATEWAY {
+                #[cfg(feature = "fdb")]
+                {
+                    r.coordinator.reclaim_check_pending = on_register_library.is_some()
+                        && !reclaim_placement_poll.permits_move(
+                            id,
+                            &state.controls,
+                            Instant::now(),
+                        );
+                }
                 r.coordinator.set_placement(
                     plan.get(id)
                         .map(|node| (*node, state.controls[id].candidates[node].instance)),
@@ -1555,6 +2116,23 @@ pub fn run(
                 pending.is_none() && applied >= directory_floor,
                 &r.runtime.exec,
                 &mut r.local,
+            );
+        }
+        for (id, scheduler) in &mut remote_schedulers {
+            let control = &state.controls[id];
+            #[cfg(feature = "fdb")]
+            {
+                scheduler.reclaim_check_pending = on_register_library.is_some()
+                    && !reclaim_placement_poll.permits_move(id, &state.controls, Instant::now());
+            }
+            scheduler.set_placement(
+                plan.get(id)
+                    .map(|node| (*node, control.candidates[node].instance)),
+            );
+            scheduler.schedule(
+                &mut node,
+                control,
+                pending.is_none() && applied >= directory_floor,
             );
         }
         let (snapshot, entries, reads) = on_ready(&mut node, &mut store, net.as_ref())?;
@@ -1581,6 +2159,15 @@ pub fn run(
                     .into(),
                 });
             }
+            if let Some(hook) = on_register_library.as_ref()
+                && config.dynamic
+            {
+                let restored_serials = missing_library_serials(&state, &running);
+                let _ = hook.send(LibraryHookEvent::ReconcileFromSnapshot {
+                    restored_serials,
+                    fc_revisions: state.onboard_fc_revisions.clone(),
+                });
+            }
         }
         for entry in entries {
             if entry.get_entry_type() != EntryType::EntryNormal || entry.data.is_empty() {
@@ -1594,6 +2181,57 @@ pub fn run(
                 &entry.data,
                 pending.is_none(),
             )?;
+            if let Some(hook) = on_register_library.as_ref()
+                && let Ok((
+                    _,
+                    Command::RegisterLibrary {
+                        changer_serial,
+                        changer_target_port,
+                        drive_serials,
+                    },
+                )) = decode_command(&entry.data, &state.default_library)
+            {
+                // Recheck promptly on manual resume, without dropping a
+                // valid observation when the same registration is replayed.
+                #[cfg(feature = "fdb")]
+                if let Some(missing) = device_absences.get_mut(&changer_serial) {
+                    missing.next_notice = Instant::now();
+                    missing.recheck = true;
+                }
+                let _ = hook.send(LibraryHookEvent::Register(LibraryConfig {
+                    changer_serial,
+                    changer_target_port,
+                    drive_serials,
+                }));
+            }
+            if let Some(hook) = on_register_library.as_ref()
+                && !matches!(outcome, Applied::CatalogRejected)
+                && let Ok((
+                    _,
+                    Command::OnboardFcBinding {
+                        changer_serial,
+                        changer_target_port,
+                        drive_serials,
+                        revision,
+                    },
+                )) = decode_command(&entry.data, &state.default_library)
+            {
+                #[cfg(feature = "fdb")]
+                device_absences.retain(|id, _| {
+                    id != &changer_serial
+                        && !placement::drive_scope_parts(id)
+                            .is_some_and(|(serial, _)| serial == changer_serial)
+                });
+                let _ = hook.send(LibraryHookEvent::FcBinding {
+                    library: LibraryConfig {
+                        changer_serial,
+                        changer_target_port: Some(changer_target_port),
+                        drive_serials,
+                    },
+                    revision,
+                    index: entry.index,
+                });
+            }
             applied = applied.max(entry.index);
             if let Ok(bytes) = <[u8; 8]>::try_from(entry.context.as_ref())
                 && let Some(reply) = waiters.remove(&u64::from_be_bytes(bytes))
@@ -1695,6 +2333,18 @@ pub fn run(
     }
 }
 
+fn missing_library_serials(
+    state: &ClusterState,
+    running: &BTreeMap<String, Running>,
+) -> Vec<String> {
+    state
+        .controls
+        .keys()
+        .filter(|id| !id.starts_with('@') && !running.contains_key(*id))
+        .cloned()
+        .collect()
+}
+
 fn apply_entry(
     state: &mut ClusterState,
     running: &mut BTreeMap<String, Running>,
@@ -1703,11 +2353,65 @@ fn apply_entry(
     write: bool,
 ) -> Result<Applied> {
     let (scope, command) = decode_command(data, &state.default_library)?;
-    let control = state
-        .controls
-        .get_mut(&scope)
-        .ok_or_else(|| invalid(format!("日志引用未配置的库 {scope}")))?;
+    if let Command::OnboardFcBinding {
+        changer_serial,
+        revision,
+        ..
+    } = &command
+    {
+        let Some(control) = state
+            .controls
+            .get_mut(changer_serial)
+            .filter(|_| state.dynamic && scope == GATEWAY && *revision != 0)
+        else {
+            return Ok(Applied::CatalogRejected);
+        };
+        let applied = state
+            .onboard_fc_revisions
+            .entry(changer_serial.clone())
+            .or_default();
+        if *revision < *applied {
+            return Ok(Applied::CatalogRejected);
+        }
+        if *revision > *applied {
+            *applied = *revision;
+            if let Some(old) = control.executor.take()
+                && let Some(runtime) = running.get(changer_serial)
+            {
+                let _ = runtime.runtime.exec.send(ExecRequest::Stop {
+                    round: Some(old.round),
+                    reason: "已应用带库 FC 控制端口切换".into(),
+                });
+            }
+        }
+        return Ok(Applied::Nothing);
+    }
+    let control = if state.dynamic {
+        state.controls.entry(scope.clone()).or_default()
+    } else {
+        state
+            .controls
+            .get_mut(&scope)
+            .ok_or_else(|| invalid(format!("日志引用未配置的库 {scope}")))?
+    };
     let outcome = control.apply(index, &command);
+    if state.dynamic
+        && let Command::RegisterLibrary {
+            changer_serial,
+            drive_serials,
+            ..
+        } = &command
+    {
+        state.controls.entry(changer_serial.clone()).or_default();
+        #[cfg(feature = "fdb")]
+        for drive in drive_serials {
+            if let Ok(drive_scope) = super::drive::scope(changer_serial, drive) {
+                state.controls.entry(drive_scope).or_default();
+            }
+        }
+        #[cfg(not(feature = "fdb"))]
+        let _ = drive_serials;
+    }
     state.reconcile_drive_replacements(&scope)?;
     if write
         && let Some(r) = running
@@ -2224,27 +2928,6 @@ mod tests {
             changed["libraries"][0]["changer_target_port"] = bad;
             assert!(LibrariesConfig::parse(&changed).is_err());
         }
-        let root = std::env::temp_dir().join(format!("changer-port-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&root).unwrap();
-        config.check_manifest(&root).unwrap();
-        let original = std::fs::read(root.join("libraries.json")).unwrap();
-        let mut changed = config.value();
-        changed["libraries"][0]["changer_target_port"] = json!("0x5000e11170186070");
-        let changed = LibrariesConfig::parse(&changed).unwrap();
-        assert!(changed.check_manifest(&root).is_err());
-        for result in [
-            changed.add_libraries_offline(&root),
-            changed.replace_drive_offline(&root, "D1", "D3"),
-            changed.remove_drive_offline(&root, "D1"),
-        ] {
-            assert!(result.unwrap_err().to_string().contains("预留域"));
-        }
-        assert_eq!(
-            std::fs::read(root.join("libraries.json")).unwrap(),
-            original
-        );
-        assert!(!root.join("libraries-addition.json").exists());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2307,394 +2990,8 @@ mod tests {
         value = cfg.value();
         value["libraries"][1]["id"] = json!("../escape");
         assert!(LibrariesConfig::parse(&value).is_err());
-        let root = std::env::temp_dir().join(format!("multi-config-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        cfg.check_manifest(&root).unwrap();
-        value = cfg.value();
-        value["libraries"].as_array_mut().unwrap().reverse();
-        LibrariesConfig::parse(&value)
-            .unwrap()
-            .check_manifest(&root)
-            .unwrap();
-        value["default_library"] = json!("b");
-        assert!(
-            LibrariesConfig::parse(&value)
-                .unwrap()
-                .check_manifest(&root)
-                .is_err()
-        );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn explicit_offline_addition_preserves_old_snapshot_and_creates_empty_new_directory() {
-        let root = std::env::temp_dir().join(format!("multi-add-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        let old = config();
-        old.check_manifest(&root).unwrap();
-        let mut value = old.value();
-        value["libraries"].as_array_mut().unwrap().push(json!({
-            "changer_serial":"c", "drive_serials":["dc"]
-        }));
-        let desired = LibrariesConfig::parse(&value).unwrap();
-        assert!(desired.add_libraries_offline(&root).is_err());
-        let raft = rusqlite::Connection::open(root.join("raft.db")).unwrap();
-        raft.execute_batch("CREATE TABLE hardstate(id INTEGER PRIMARY KEY, data BLOB NOT NULL); CREATE TABLE entries(idx INTEGER PRIMARY KEY, data BLOB NOT NULL)")
-            .unwrap();
-        assert!(desired.add_libraries_offline(&root).is_err());
-        let mut hard = raft::eraftpb::HardState::new();
-        hard.set_commit(42);
-        raft.execute(
-            "INSERT INTO hardstate VALUES(1,?1)",
-            [hard.write_to_bytes().unwrap()],
-        )
-        .unwrap();
-        raft.execute("INSERT INTO entries VALUES(43,?1)", [b"pending".as_slice()])
-            .unwrap();
-        assert!(desired.add_libraries_offline(&root).is_err());
-        assert!(!root.join("libraries-addition.json").exists());
-        old.check_manifest(&root).unwrap();
-        raft.execute("DELETE FROM entries WHERE idx=43", [])
-            .unwrap();
-        drop(raft);
-        assert!(desired.check_manifest(&root).is_err());
-        desired.add_libraries_offline(&root).unwrap();
-        // 扩驱版本仍可读取此前只记录新增库的扩容链。
-        let marker = root.join("libraries-addition.json");
-        let mut legacy_marker: Value =
-            serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
-        legacy_marker["steps"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("drive_additions");
-        std::fs::write(&marker, legacy_marker.to_string()).unwrap();
-        let new = desired.clone().load_additions(&root).unwrap();
-        assert_eq!(new.additions, BTreeSet::from(["c".to_owned()]));
-        new.check_manifest(&root).unwrap();
-        let mut later_value = new.value();
-        later_value["libraries"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({
-                "changer_serial":"d", "drive_serials":["dd"]
-            }));
-        let later = LibrariesConfig::parse(&later_value).unwrap();
-        std::fs::create_dir_all(root.join("libraries")).unwrap();
-        std::fs::create_dir_all(root.join("empty")).unwrap();
-        std::os::unix::fs::symlink(root.join("empty"), root.join("libraries/d")).unwrap();
-        assert!(later.add_libraries_offline(&root).is_err());
-        std::fs::remove_file(root.join("libraries/d")).unwrap();
-        later.add_libraries_offline(&root).unwrap();
-        let later = later.load_additions(&root).unwrap();
-        assert_eq!(
-            later.additions,
-            BTreeSet::from(["c".to_owned(), "d".to_owned()])
-        );
-        let old_snapshot = ClusterState::new(&old).snapshot(1, 42);
-        assert!(ClusterState::restore(&desired, &old_snapshot).is_err());
-        let (restored, _, _) = ClusterState::restore(&later, &old_snapshot).unwrap();
-        assert!(restored.controls.contains_key("c"));
-        assert!(restored.controls.contains_key("d"));
-        assert!(ClusterState::restore(&later, &ClusterState::new(&old).snapshot(1, 43)).is_err());
-
-        let mut source = BTreeMap::new();
-        for id in ["a", "b"] {
-            source.insert(id.into(), running(&root.join("source"), id));
-        }
-        advance_directories(&mut source, 42).unwrap();
-        let bundle = root.join("bundle.db");
-        write_bundle(&bundle, &source, 42).unwrap();
-        let mut target = BTreeMap::new();
-        for id in ["a", "b", "c", "d"] {
-            target.insert(id.into(), running(&root.join("target"), id));
-        }
-        assert!(install_bundle(&bundle, &mut target, 42, &BTreeMap::new()).is_err());
-        assert!(install_bundle(&bundle, &mut target, 43, &later.addition_floors).is_err());
-        install_bundle(&bundle, &mut target, 42, &later.addition_floors).unwrap();
-        assert_eq!(target["c"].directory.as_ref().unwrap().applied_index(), 42);
-        assert_eq!(target["d"].directory.as_ref().unwrap().applied_index(), 42);
-        assert!(
-            target["c"]
-                .directory
-                .as_ref()
-                .unwrap()
-                .pools()
-                .unwrap()
-                .is_empty()
-        );
-
-        let mut changed = old.value();
-        changed["libraries"][0]["drive_serials"] = json!(["different"]);
-        let changed = LibrariesConfig::parse(&changed).unwrap();
-        assert!(changed.add_libraries_offline(&root).is_err());
-        drop(target);
-        drop(source);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn offline_drive_addition_keeps_old_control_snapshot_and_rejects_replacement() {
-        let root = std::env::temp_dir().join(format!("multi-drive-add-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        let old = config();
-        old.check_manifest(&root).unwrap();
-        let raft = rusqlite::Connection::open(root.join("raft.db")).unwrap();
-        raft.execute_batch("CREATE TABLE hardstate(id INTEGER PRIMARY KEY, data BLOB NOT NULL); CREATE TABLE entries(idx INTEGER PRIMARY KEY, data BLOB NOT NULL)")
-            .unwrap();
-        let mut hard = raft::eraftpb::HardState::new();
-        hard.set_commit(42);
-        raft.execute(
-            "INSERT INTO hardstate VALUES(1,?1)",
-            [hard.write_to_bytes().unwrap()],
-        )
-        .unwrap();
-        let mut value = old.value();
-        value["libraries"][0]["drive_serials"] = json!(["da", "da2"]);
-        let desired = LibrariesConfig::parse(&value).unwrap();
-        raft.execute("INSERT INTO entries VALUES(43,?1)", [b"pending".as_slice()])
-            .unwrap();
-        assert!(desired.add_libraries_offline(&root).is_err());
-        old.check_manifest(&root).unwrap();
-        raft.execute("DELETE FROM entries WHERE idx=43", [])
-            .unwrap();
-        drop(raft);
-        assert_eq!(desired.add_libraries_offline(&root).unwrap(), 42);
-        let expanded = desired.load_additions(&root).unwrap();
-        expanded.check_manifest(&root).unwrap();
-        assert!(expanded.additions.is_empty());
-        let snapshot = ClusterState::new(&old).snapshot(1, 42);
-        ClusterState::restore(&expanded, &snapshot).unwrap();
-        let mut replaced = expanded.value();
-        replaced["libraries"][0]["drive_serials"] = json!(["da2"]);
-        assert!(
-            LibrariesConfig::parse(&replaced)
-                .unwrap()
-                .add_libraries_offline(&root)
-                .is_err()
-        );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn explicit_offline_drive_replacement_preserves_policy_and_invalidates_old_inventory() {
-        let root =
-            std::env::temp_dir().join(format!("multi-drive-replace-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        let old = config();
-        old.check_manifest(&root).unwrap();
-        let mut value = old.value();
-        value["libraries"][0]["drive_serials"] = json!(["da2"]);
-        let desired = LibrariesConfig::parse(&value).unwrap();
-        assert!(desired.replace_drive_offline(&root, "da", "da2").is_err());
-        let raft = rusqlite::Connection::open(root.join("raft.db")).unwrap();
-        raft.execute_batch("CREATE TABLE hardstate(id INTEGER PRIMARY KEY, data BLOB NOT NULL); CREATE TABLE entries(idx INTEGER PRIMARY KEY, data BLOB NOT NULL)")
-            .unwrap();
-        let mut hard = raft::eraftpb::HardState::new();
-        hard.set_commit(42);
-        raft.execute(
-            "INSERT INTO hardstate VALUES(1,?1)",
-            [hard.write_to_bytes().unwrap()],
-        )
-        .unwrap();
-        drop(raft);
-        assert!(desired.replace_drive_offline(&root, "db", "da2").is_err());
-        let raft = rusqlite::Connection::open(root.join("raft.db")).unwrap();
-        raft.execute("INSERT INTO entries VALUES(43,?1)", [vec![1u8]])
-            .unwrap();
-        assert!(desired.replace_drive_offline(&root, "da", "da2").is_err());
-        raft.execute("DELETE FROM entries WHERE idx=43", [])
-            .unwrap();
-        drop(raft);
-        assert_eq!(
-            desired.replace_drive_offline(&root, "da", "da2").unwrap(),
-            42
-        );
-        desired.check_manifest(&root).unwrap();
-        let changed = desired.clone().load_additions(&root).unwrap();
-        assert_eq!(changed.drive_replacements.len(), 1);
-        let mut before = ClusterState::new(&old);
-        before.controls.get_mut("a").unwrap().management = json!({
-            "pools":{},"tapes":{},"drives":{"da":{"enabled":false,"role":"rg"}},
-            "tasks":{},
-            "inventory":{"round":7,"drives":[{"serial":"da","barcode":null}]}
-        });
-        let (mut restored, _, _) =
-            ClusterState::restore(&changed, &before.snapshot(1, 42)).unwrap();
-        assert_eq!(
-            restored.controls["a"].management["drives"]["da2"],
-            json!({"enabled":false,"role":"rg"})
-        );
-        assert!(
-            restored.controls["a"].management["drives"]
-                .get("da")
-                .is_none()
-        );
-        assert!(restored.controls["a"].management["inventory"].is_null());
-        assert_eq!(restored.controls["b"].management, Value::Null);
-        // 更换前日志里同一驱动的后续策略修改仍合并到新序列号。
-        restored.controls.get_mut("a").unwrap().management["drives"]["da"] =
-            json!({"enabled":true});
-        restored.reconcile_drive_replacements("a").unwrap();
-        assert_eq!(
-            restored.controls["a"].management["drives"]["da2"]["enabled"],
-            true
-        );
-        assert_eq!(
-            restored.controls["a"].management["drives"]["da2"]["role"],
-            "rg"
-        );
-        // 新一轮库存不应被旧迁移步骤清空。
-        restored.controls.get_mut("a").unwrap().management["inventory"] =
-            json!({"round":43,"drives":[{"serial":"da2","barcode":null}]});
-        restored.reconcile_drive_replacements("a").unwrap();
-        assert_eq!(restored.controls["a"].management["inventory"]["round"], 43);
-
-        let mut invalid = changed.value();
-        invalid["libraries"][0]["drive_serials"] = json!(["da2", "da3"]);
-        assert!(
-            LibrariesConfig::parse(&invalid)
-                .unwrap()
-                .replace_drive_offline(&root, "da2", "da3")
-                .is_err()
-        );
-        let mut second_value = changed.value();
-        second_value["libraries"][0]["drive_serials"] = json!(["da3"]);
-        let second = LibrariesConfig::parse(&second_value).unwrap();
-        assert_eq!(
-            second.replace_drive_offline(&root, "da2", "da3").unwrap(),
-            42
-        );
-        let second = second.load_additions(&root).unwrap();
-        assert_eq!(second.drive_replacements.len(), 2);
-        let (from_old, _, _) = ClusterState::restore(&second, &before.snapshot(1, 42)).unwrap();
-        assert_eq!(
-            from_old.controls["a"].management["drives"]["da3"]["enabled"],
-            false
-        );
-        let (from_mid, _, _) = ClusterState::restore(&second, &restored.snapshot(1, 43)).unwrap();
-        assert_eq!(
-            from_mid.controls["a"].management["drives"]["da3"]["role"],
-            "rg"
-        );
-        assert!(from_mid.controls["a"].management["inventory"].is_null());
-        let marker = root.join("libraries-addition.json");
-        let original = std::fs::read(&marker).unwrap();
-        let mut forged: Value = serde_json::from_slice(&original).unwrap();
-        forged["steps"][1]["before_index"] = json!(41);
-        std::fs::write(&marker, forged.to_string()).unwrap();
-        assert!(second.clone().load_additions(&root).is_err());
-        forged = serde_json::from_slice(&original).unwrap();
-        forged["steps"][0]["drive_replacements"] = json!({"a":{"db":"da2"}});
-        std::fs::write(&marker, forged.to_string()).unwrap();
-        assert!(second.clone().load_additions(&root).is_err());
-        std::fs::write(&marker, original).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
-    }
-    #[test]
-    fn explicit_offline_drive_removal_keeps_library_and_replays_without_removed_policy() {
-        let root =
-            std::env::temp_dir().join(format!("multi-drive-remove-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        let old = LibrariesConfig::parse(&json!({
-            "default_library":"a",
-            "libraries":[
-                {"changer_serial":"a","drive_serials":["da1","da2"]},
-                {"changer_serial":"b","drive_serials":["db"]}
-            ]
-        }))
-        .unwrap();
-        old.check_manifest(&root).unwrap();
-        let mut next_value = old.value();
-        next_value["libraries"][0]["drive_serials"] = json!(["da2"]);
-        let next = LibrariesConfig::parse(&next_value).unwrap();
-        assert!(next.remove_drive_offline(&root, "da1").is_err());
-        let raft = rusqlite::Connection::open(root.join("raft.db")).unwrap();
-        raft.execute_batch("CREATE TABLE hardstate(id INTEGER PRIMARY KEY, data BLOB NOT NULL); CREATE TABLE entries(idx INTEGER PRIMARY KEY, data BLOB NOT NULL)").unwrap();
-        let mut hard = raft::eraftpb::HardState::new();
-        hard.set_commit(42);
-        raft.execute(
-            "INSERT INTO hardstate VALUES(1,?1)",
-            [hard.write_to_bytes().unwrap()],
-        )
-        .unwrap();
-        raft.execute("INSERT INTO entries VALUES(43,?1)", [vec![1u8]])
-            .unwrap();
-        drop(raft);
-        assert!(next.remove_drive_offline(&root, "da1").is_err());
-        let raft = rusqlite::Connection::open(root.join("raft.db")).unwrap();
-        raft.execute("DELETE FROM entries WHERE idx=43", [])
-            .unwrap();
-        drop(raft);
-        assert!(next.remove_drive_offline(&root, "da2").is_err());
-        let mut illegal_value = next.value();
-        illegal_value["libraries"][0]["drive_serials"] = json!(["da2", "da3"]);
-        assert!(
-            LibrariesConfig::parse(&illegal_value)
-                .unwrap()
-                .remove_drive_offline(&root, "da1")
-                .is_err()
-        );
-        assert_eq!(next.remove_drive_offline(&root, "da1").unwrap(), 42);
-        next.check_manifest(&root).unwrap();
-        let changed = next.clone().load_additions(&root).unwrap();
-        assert_eq!(changed.drive_removals.len(), 1);
-        let mut before = ClusterState::new(&old);
-        before.controls.get_mut("a").unwrap().management = json!({
-            "pools":{},"tapes":{},"drives":{"da1":{"enabled":false},"da2":{"role":"write"}},
-            "tasks":{"1":{"id":1,"request":{"resource":"drives","action":"down","target":"da1","params":{}},"state":"queued","cancel_requested":false}},
-            "inventory":{"round":7,"drives":[{"serial":"da1"},{"serial":"da2"}]}
-        });
-        let (mut restored, _, _) =
-            ClusterState::restore(&changed, &before.snapshot(1, 42)).unwrap();
-        assert!(
-            restored.controls["a"].management["drives"]
-                .get("da1")
-                .is_none()
-        );
-        assert_eq!(
-            restored.controls["a"].management["drives"]["da2"]["role"],
-            "write"
-        );
-        assert!(restored.controls["a"].management["inventory"].is_null());
-        assert_eq!(
-            restored.controls["a"].management["tasks"]["1"]["state"],
-            "indeterminate"
-        );
-        assert!(restored.controls.contains_key("b"));
-        restored.controls.get_mut("a").unwrap().management["drives"]["da1"] =
-            json!({"enabled":true});
-        restored.reconcile_drive_replacements("a").unwrap();
-        assert!(
-            restored.controls["a"].management["drives"]
-                .get("da1")
-                .is_none()
-        );
-        restored.controls.get_mut("a").unwrap().management["inventory"] =
-            json!({"round":43,"drives":[{"serial":"da2"}]});
-        restored.reconcile_drive_replacements("a").unwrap();
-        assert_eq!(restored.controls["a"].management["inventory"]["round"], 43);
-        let mut reused = changed.value();
-        reused["libraries"][0]["drive_serials"] = json!(["da1", "da2"]);
-        assert!(
-            LibrariesConfig::parse(&reused)
-                .unwrap()
-                .add_libraries_offline(&root)
-                .is_err()
-        );
-        assert!(
-            LibrariesConfig::parse(&reused)
-                .unwrap()
-                .replace_drive_offline(&root, "da2", "da1")
-                .is_err()
-        );
-        let mut forged: Value =
-            serde_json::from_slice(&std::fs::read(root.join("libraries-addition.json")).unwrap())
-                .unwrap();
-        forged["steps"][0]["drive_removals"] = json!({"b":["db"]});
-        std::fs::write(root.join("libraries-addition.json"), forged.to_string()).unwrap();
-        assert!(changed.load_additions(&root).is_err());
-        std::fs::remove_dir_all(root).unwrap();
-    }
     #[test]
     fn scoped_wire_and_snapshots_keep_duplicate_resources_separate() {
         let cfg = config();
@@ -3537,5 +3834,805 @@ mod tests {
         );
         drop((source, target));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fdb_cluster_group_is_deterministic_and_independent_of_libraries() {
+        let g1 = fdb_cluster_group(&[3, 1, 2]);
+        let g2 = fdb_cluster_group(&[1, 2, 3, 2]);
+        assert_eq!(g1, g2);
+        assert!(g1.starts_with("fdb-cluster:"));
+        assert_ne!(g1, fdb_cluster_group(&[1, 2, 4]));
+    }
+
+    #[test]
+    fn zero_library_cluster_starts_and_dynamically_attaches_new_library_runtimes() {
+        use std::sync::Mutex;
+
+        struct MemNet(HashMap<u64, Sender<NodeInput>>);
+        impl Network for MemNet {
+            fn send(&self, msg: raft::eraftpb::Message) {
+                if let Some(tx) = self.0.get(&msg.to) {
+                    let _ = tx.send(NodeInput::Raft(Box::new(msg)));
+                }
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("multilib-dyn-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let ids = vec![1u64, 2, 3];
+        let group = fdb_cluster_group(&ids);
+        let mut txs = HashMap::new();
+        let mut rxs = HashMap::new();
+        for &id in &ids {
+            let (tx, rx) = mpsc::channel();
+            txs.insert(id, tx);
+            rxs.insert(id, rx);
+        }
+
+        let mut gateway_statuses = HashMap::new();
+        let mut handles = Vec::new();
+        for &id in &ids {
+            let dir = root.join(format!("node-{id}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = RaftStore::open(&dir.join("raft.db"), &ids).unwrap();
+            let tx = txs[&id].clone();
+            let rx = rxs.remove(&id).unwrap();
+            let gw_status = Arc::new(Mutex::new(crate::daemon::node::RaftNodeStatus::default()));
+            gateway_statuses.insert(id, gw_status.clone());
+            let (exec_tx, exec_rx) = mpsc::channel();
+            let (ev_tx, ev_rx) = mpsc::channel();
+            let files = FileService::control_only(None);
+            std::thread::spawn(move || {
+                run_gateway(Box::new(GatewayProvider), exec_rx, ev_tx, files)
+            });
+            let fwd = tx.clone();
+            std::thread::spawn(move || {
+                for ev in ev_rx {
+                    if fwd.send(NodeInput::Exec(ev)).is_err() {
+                        break;
+                    }
+                }
+            });
+            let gw_runtime = LibraryRuntime {
+                id: GATEWAY.into(),
+                group: format!("{group}:gateway"),
+                drives: 0,
+                directory_file: None,
+                exec: exec_tx,
+                status: gw_status,
+            };
+            let cfg = NodeConfig {
+                id,
+                peers: ids.clone(),
+                tick: Duration::from_millis(20),
+                election_ticks: 5,
+                heartbeat_ticks: 1,
+                status_file: None,
+                directory_file: None,
+                cooldown: Duration::from_millis(50),
+                snapshot: crate::daemon::raft_store::SnapshotPolicy {
+                    entries: 1000,
+                    bytes: 16 << 20,
+                },
+                shutdown_grace: Duration::from_secs(2),
+                drives: 0,
+                coordination: Some(CoordinationConfig {
+                    group: group.clone(),
+                    validity: Duration::from_secs(2),
+                }),
+            };
+            let net = Box::new(MemNet(txs.clone()));
+            handles.push(std::thread::spawn(move || {
+                run(
+                    cfg,
+                    LibrariesConfig::empty(),
+                    store,
+                    net,
+                    None,
+                    tx,
+                    rx,
+                    vec![gw_runtime],
+                )
+            }));
+        }
+
+        // Wait for @gateway to become executor_ready on some node (0 libraries)
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !gateway_statuses
+            .values()
+            .any(|s| s.lock().unwrap().executor_ready)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "0-library gateway did not become ready"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // Dynamically attach LIB-DYN (changer + 1 drive scope) on all 3 nodes without restarting!
+        let lib = LibraryConfig {
+            changer_serial: "LIB-DYN".into(),
+            changer_target_port: None,
+            drive_serials: vec!["DRV-DYN-1".into()],
+        };
+        let drive_scope = "LIB-DYN/drive/DRV-DYN-1".to_owned();
+        let mut changer_statuses = HashMap::new();
+        let mut drive_statuses = HashMap::new();
+        for &id in &ids {
+            let mut added = Vec::new();
+            for (scope, map) in [
+                ("LIB-DYN".to_owned(), &mut changer_statuses),
+                (drive_scope.clone(), &mut drive_statuses),
+            ] {
+                let status = Arc::new(Mutex::new(crate::daemon::node::RaftNodeStatus::default()));
+                map.insert(id, status.clone());
+                let (exec_tx, exec_rx) = mpsc::channel();
+                let (ev_tx, ev_rx) = mpsc::channel();
+                let files = FileService::control_only(None);
+                std::thread::spawn(move || {
+                    run_gateway(Box::new(GatewayProvider), exec_rx, ev_tx, files)
+                });
+                let fwd = scoped_sender(scope.clone(), txs[&id].clone()).unwrap();
+                std::thread::spawn(move || {
+                    for ev in ev_rx {
+                        if fwd.send(NodeInput::Exec(ev)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                added.push(LibraryRuntime {
+                    id: scope.clone(),
+                    group: scope,
+                    drives: 1,
+                    directory_file: None,
+                    exec: exec_tx,
+                    status,
+                });
+            }
+            let (reply_tx, reply_rx) = mpsc::channel();
+            txs[&id]
+                .send(NodeInput::AttachRuntimes {
+                    library: lib.clone(),
+                    fc_revision: 0,
+                    runtimes: added,
+                    reply: reply_tx,
+                })
+                .unwrap();
+            reply_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+        }
+
+        // Wait for both dynamically attached scopes (changer & drive) to become executor_ready!
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(changer_statuses
+            .values()
+            .any(|s| s.lock().unwrap().executor_ready)
+            && drive_statuses
+                .values()
+                .any(|s| s.lock().unwrap().executor_ready))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "dynamically attached changer/drive runtimes did not become ready"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        for tx in txs.values() {
+            let _ = tx.send(NodeInput::Shutdown);
+        }
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn reclaim_placement_uses_committed_scopes_without_a_local_library() {
+        let mut state = ClusterState::new(&LibrariesConfig::empty());
+        let mut running = BTreeMap::new();
+        let serial = "LIB-REMOTE";
+        let source = super::super::drive::scope(serial, "SOURCE").unwrap();
+        let destination = super::super::drive::scope(serial, "DESTINATION").unwrap();
+        apply_entry(
+            &mut state,
+            &mut running,
+            1,
+            &encode_command(
+                GATEWAY,
+                &Command::RegisterLibrary {
+                    changer_serial: serial.into(),
+                    changer_target_port: None,
+                    drive_serials: vec!["SOURCE".into(), "DESTINATION".into()],
+                },
+            ),
+            false,
+        )
+        .unwrap();
+        assert!(running.is_empty());
+        let (hook, requests) = mpsc::channel();
+        let now = Instant::now();
+        let mut poll = ReclaimPlacementPoll::new(now);
+        let mut pairs = BTreeMap::new();
+        let read_reply = || {
+            let LibraryHookEvent::ReadReclaimPlacement {
+                serial: requested,
+                reply,
+            } = requests.try_recv().unwrap()
+            else {
+                panic!("缺少回收布局查询");
+            };
+            assert_eq!(requested, serial);
+            reply
+        };
+        let plan = |pairs: &BTreeMap<String, (String, String)>| {
+            placement::with_reclaim_pairs(
+                BTreeMap::from([
+                    (
+                        source.clone(),
+                        placement::Library {
+                            candidates: BTreeSet::from([1, 2]),
+                            owner: Some(1),
+                        },
+                    ),
+                    (
+                        destination.clone(),
+                        placement::Library {
+                            candidates: BTreeSet::from([2, 3]),
+                            owner: Some(3),
+                        },
+                    ),
+                ]),
+                pairs.values().cloned(),
+            )
+        };
+        poll.poll(now, Some(1), &state.controls, &hook, &mut pairs);
+        read_reply()
+            .send(Ok(Some(("SOURCE".into(), "DESTINATION".into()))))
+            .unwrap();
+        poll.poll(now, Some(1), &state.controls, &hook, &mut pairs);
+        assert_eq!(
+            plan(&pairs),
+            BTreeMap::from([(source.clone(), 2), (destination.clone(), 2)])
+        );
+
+        let next = now + Duration::from_secs(1);
+        poll.poll(next, Some(1), &state.controls, &hook, &mut pairs);
+        let old_reply = read_reply();
+        for n in 0..64 {
+            apply_entry(
+                &mut state,
+                &mut running,
+                2 + n,
+                &encode_command(
+                    GATEWAY,
+                    &Command::RegisterLibrary {
+                        changer_serial: format!("AAA-{n:02}"),
+                        changer_target_port: None,
+                        drive_serials: vec!["SOURCE".into(), "DESTINATION".into()],
+                    },
+                ),
+                false,
+            )
+            .unwrap();
+        }
+        // A first-time leader has no old pairs to prioritize. The last
+        // library must not move healthy owners before its first FDB read.
+        let mut cold = ReclaimPlacementPoll::new(next);
+        let (cold_hook, _rx) = mpsc::channel();
+        let mut empty = BTreeMap::new();
+        cold.poll(next, Some(3), &state.controls, &cold_hook, &mut empty);
+        let owners = |candidates: BTreeSet<u64>| {
+            BTreeMap::from([
+                (
+                    source.clone(),
+                    placement::Library {
+                        owner: Some(1),
+                        candidates: [1, 2].into(),
+                    },
+                ),
+                (
+                    destination.clone(),
+                    placement::Library {
+                        owner: Some(1),
+                        candidates,
+                    },
+                ),
+            ])
+        };
+        let mut planner = placement::Plan::default();
+        let resolve = |mut input: BTreeMap<String, placement::Library>,
+                       planner: &mut placement::Plan| {
+            cold.preserve_unchecked_owners(&state.controls, &mut input);
+            planner.resolve(input, vec![]).clone()
+        };
+        assert_eq!(
+            resolve(owners([1, 2].into()), &mut planner),
+            BTreeMap::from([(source.clone(), 1), (destination.clone(), 1)])
+        );
+        assert_eq!(resolve(owners([2].into()), &mut planner)[&destination], 2);
+        cold.poll(next, None, &state.controls, &cold_hook, &mut empty);
+        let mut draining = owners([1, 2].into());
+        cold.preserve_unchecked_owners(&state.controls, &mut draining);
+        assert_eq!(draining[&destination].candidates, BTreeSet::from([1]));
+        let mut expired = owners([2].into());
+        cold.preserve_unchecked_owners(&state.controls, &mut expired);
+        assert_eq!(expired[&destination].candidates, BTreeSet::from([2]));
+        poll.poll(next, Some(2), &state.controls, &hook, &mut pairs);
+        assert!(
+            old_reply
+                .send(Ok(Some(("SOURCE".into(), "DESTINATION".into()))))
+                .is_err()
+        );
+        assert_eq!(plan(&pairs)[&source], 1);
+        assert_eq!(plan(&pairs)[&destination], 3);
+        // Prioritize the stale pair over the newly added libraries, and
+        // continue to avoid a migration even after the stability window.
+        read_reply().send(Ok(None)).unwrap();
+        poll.poll(
+            next + Duration::from_secs(20),
+            Some(2),
+            &state.controls,
+            &hook,
+            &mut pairs,
+        );
+        let mut fresh = ReclaimPlacementPoll::new(next);
+        let mut latest = BTreeMap::new();
+        fresh.refresh_first.insert(serial.to_owned());
+        fresh.poll(next, Some(3), &state.controls, &cold_hook, &mut latest);
+        let mut inputs = owners([1, 2].into());
+        let LibraryHookEvent::ReadReclaimPlacement { reply, .. } = _rx.try_iter().last().unwrap()
+        else {
+            panic!()
+        };
+        reply.send(Ok(None)).unwrap();
+        fresh.poll(next, Some(3), &state.controls, &cold_hook, &mut latest);
+        fresh.preserve_unchecked_owners(&state.controls, &mut inputs);
+        assert_eq!(inputs[&source].candidates.len(), 2);
+        fresh.poll(
+            next + Duration::from_secs(16),
+            Some(3),
+            &state.controls,
+            &cold_hook,
+            &mut latest,
+        );
+        assert!(!fresh.permits_move(&source, &state.controls, next + Duration::from_secs(16)));
+        // Reject failed refreshes immediately and late successful replies.
+        for (delay, answer) in [(0, Err("FDB".to_owned())), (3, Ok(None))] {
+            let now = next + Duration::from_secs(20 + delay * 3);
+            fresh.invalidate(serial);
+            fresh.poll(now, Some(3), &state.controls, &cold_hook, &mut latest);
+            let LibraryHookEvent::ReadReclaimPlacement { reply, .. } =
+                _rx.try_iter().last().unwrap()
+            else {
+                panic!()
+            };
+            reply.send(Ok(None)).unwrap();
+            fresh.poll(now, Some(3), &state.controls, &cold_hook, &mut latest);
+            assert!(fresh.permits_move(&source, &state.controls, now));
+            fresh.refresh_first.insert(serial.into());
+            let due = now + Duration::from_secs(1);
+            fresh.poll(due, Some(3), &state.controls, &cold_hook, &mut latest);
+            let LibraryHookEvent::ReadReclaimPlacement { reply, .. } =
+                _rx.try_iter().last().unwrap()
+            else {
+                panic!()
+            };
+            reply.send(answer).unwrap();
+            let returned = due + Duration::from_secs(delay);
+            fresh.poll(returned, Some(3), &state.controls, &cold_hook, &mut latest);
+            assert!(!fresh.permits_move(&source, &state.controls, returned));
+        }
+        fresh.invalidate(serial);
+        fresh.preserve_unchecked_owners(&state.controls, &mut inputs);
+        assert_eq!(inputs[&source].candidates.len(), 1);
+        assert_eq!(
+            plan(&pairs),
+            BTreeMap::from([(source, 1), (destination, 3)])
+        );
+    }
+
+    #[test]
+    fn lagging_follower_snapshot_catchup_invokes_library_reconcile_hook() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct PartitionNet {
+            txs: HashMap<u64, Sender<NodeInput>>,
+            isolate_node3: Arc<AtomicBool>,
+        }
+        impl Network for PartitionNet {
+            fn send(&self, msg: raft::eraftpb::Message) {
+                if self.isolate_node3.load(Ordering::Acquire) && (msg.to == 3 || msg.from == 3) {
+                    return;
+                }
+                if let Some(tx) = self.txs.get(&msg.to) {
+                    let _ = tx.send(NodeInput::Raft(Box::new(msg)));
+                }
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("multilib-snap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let ids = vec![1u64, 2, 3];
+        let group = fdb_cluster_group(&ids);
+        let isolate_node3 = Arc::new(AtomicBool::new(true));
+        let mut txs = HashMap::new();
+        let mut rxs = HashMap::new();
+        for &id in &ids {
+            let (tx, rx) = mpsc::channel();
+            txs.insert(id, tx);
+            rxs.insert(id, rx);
+        }
+
+        let mut gateway_statuses = HashMap::new();
+        let mut hook_rxs = HashMap::new();
+        let mut handles = Vec::new();
+        for &id in &ids {
+            let dir = root.join(format!("n{id}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = RaftStore::open(&dir.join("raft.db"), &ids).unwrap();
+            let tx = txs[&id].clone();
+            let rx = rxs.remove(&id).unwrap();
+            let gw_status = Arc::new(Mutex::new(crate::daemon::node::RaftNodeStatus::default()));
+            gateway_statuses.insert(id, gw_status.clone());
+            let (exec_tx, exec_rx) = mpsc::channel();
+            let (ev_tx, ev_rx) = mpsc::channel();
+            let gw_files = FileService::control_only(None);
+            std::thread::spawn(move || {
+                run_gateway(Box::new(GatewayProvider), exec_rx, ev_tx, gw_files)
+            });
+            let fwd = tx.clone();
+            std::thread::spawn(move || {
+                for ev in ev_rx {
+                    if fwd.send(NodeInput::Exec(ev)).is_err() {
+                        break;
+                    }
+                }
+            });
+            let gw_runtime = LibraryRuntime {
+                id: GATEWAY.into(),
+                group: format!("{group}:gateway"),
+                drives: 0,
+                directory_file: None,
+                exec: exec_tx,
+                status: gw_status,
+            };
+            let (hook_tx, hook_rx) = mpsc::channel();
+            hook_rxs.insert(id, hook_rx);
+            let cfg = NodeConfig {
+                id,
+                peers: ids.clone(),
+                tick: Duration::from_millis(20),
+                election_ticks: 5,
+                heartbeat_ticks: 1,
+                status_file: None,
+                directory_file: None,
+                cooldown: Duration::from_millis(50),
+                snapshot: super::super::raft_store::SnapshotPolicy {
+                    entries: 4,
+                    bytes: 16 << 20,
+                },
+                shutdown_grace: Duration::from_secs(2),
+                drives: 0,
+                coordination: Some(CoordinationConfig {
+                    group: group.clone(),
+                    validity: Duration::from_secs(3),
+                }),
+            };
+            let net = Box::new(PartitionNet {
+                txs: txs.clone(),
+                isolate_node3: isolate_node3.clone(),
+            });
+            handles.push(std::thread::spawn(move || {
+                run_with_library_hook(
+                    cfg,
+                    LibrariesConfig::empty(),
+                    store,
+                    net,
+                    None,
+                    tx,
+                    rx,
+                    vec![gw_runtime],
+                    Some(hook_tx),
+                )
+            }));
+        }
+
+        // Wait for quorum (nodes 1 & 2) to elect a leader while node 3 is isolated.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let leader_id = loop {
+            if let Some(leader) = [1u64, 2].iter().find_map(|id| {
+                let st = gateway_statuses[id].lock().unwrap();
+                (st.leader != 0 && st.executor_ready).then_some(st.leader)
+            }) {
+                break leader;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "quorum did not elect leader while node 3 isolated"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+
+        // Commit RegisterLibrary and enough subsequent entries to force snapshot compaction on leader.
+        for _ in 0..8 {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            txs[&leader_id]
+                .send(NodeInput::Admin {
+                    cmd: Command::RegisterLibrary {
+                        changer_serial: "LIB-SNAP".into(),
+                        changer_target_port: None,
+                        drive_serials: vec!["DRV-SNAP-1".into()],
+                    },
+                    reply: reply_tx,
+                })
+                .unwrap();
+            let reply = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                matches!(reply, AdminReply::Ok(_)),
+                "unexpected admin reply: {reply:?}"
+            );
+        }
+        // Give leader a moment to finish compacting snapshot.
+        std::thread::sleep(Duration::from_millis(150));
+
+        // Heal partition: node 3 must catch up via Raft snapshot and emit ReconcileFromSnapshot!
+        isolate_node3.store(false, Ordering::Release);
+        let hook_rx3 = hook_rxs.remove(&3).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_reconcile = false;
+        while Instant::now() < deadline {
+            match hook_rx3.recv_timeout(Duration::from_millis(100)) {
+                Ok(LibraryHookEvent::ReconcileFromSnapshot {
+                    restored_serials, ..
+                }) if restored_serials.iter().any(|s| s == "LIB-SNAP") => {
+                    saw_reconcile = true;
+                    break;
+                }
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(
+            saw_reconcile,
+            "lagging follower did not emit ReconcileFromSnapshot with LIB-SNAP after snapshot catch-up"
+        );
+
+        for tx in txs.values() {
+            let _ = tx.send(NodeInput::Shutdown);
+        }
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hot_attach_reserves_instances_in_one_commit() {
+        let mut config = LibrariesConfig::empty();
+        let cfg = NodeConfig {
+            id: 1,
+            peers: vec![1],
+            tick: Duration::from_millis(50),
+            heartbeat_ticks: 2,
+            election_ticks: 10,
+            cooldown: Duration::from_millis(50),
+            snapshot: SnapshotPolicy::default(),
+            shutdown_grace: Duration::from_secs(5),
+            coordination: Some(CoordinationConfig {
+                group: "test-group".into(),
+                validity: Duration::from_secs(5),
+            }),
+            drives: 0,
+            directory_file: None,
+            status_file: None,
+        };
+        let mut state = ClusterState::new(&config);
+        let mut running = BTreeMap::new();
+
+        let drives: Vec<_> = (0..64).map(|n| format!("D{n}")).collect();
+        let library = LibraryConfig {
+            changer_serial: "LIB".into(),
+            changer_target_port: None,
+            drive_serials: drives.clone(),
+        };
+        let (sender, _receiver) = mpsc::channel();
+        let batch = std::iter::once("LIB".to_owned())
+            .chain(drives.iter().map(|d| format!("@drive/LIB/{d}")))
+            .map(|id| LibraryRuntime {
+                id: id.clone(),
+                group: id,
+                drives: 1,
+                directory_file: None,
+                exec: sender.clone(),
+                status: Arc::new(std::sync::Mutex::new(RaftNodeStatus::default())),
+            })
+            .collect();
+        use crate::daemon::permission::{Permission, Phase};
+        let other = Permission::default();
+        let mut calls = 0;
+        let start = Instant::now();
+        assert!(other.renew(1, Phase::Serving, start + Duration::from_secs(1)));
+        attach_runtimes_batch(
+            &mut config,
+            &cfg,
+            &mut state,
+            &mut running,
+            library,
+            batch,
+            |count| {
+                assert_eq!(count, 65);
+                calls += 1;
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(1..=65)
+            },
+        )
+        .unwrap();
+        eprintln!("hot attach {:?}, {calls} durable batch", start.elapsed());
+        assert!(other.allows(1, Phase::Serving));
+        assert!(other.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(1)));
+        assert_eq!(running.len(), 65);
+        assert_eq!(calls, 1, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn attach_runtimes_batch_is_atomic_on_second_runtime_failure() {
+        let mut config = LibrariesConfig::empty();
+        let cfg = NodeConfig {
+            id: 1,
+            peers: vec![1],
+            tick: Duration::from_millis(50),
+            heartbeat_ticks: 2,
+            election_ticks: 10,
+            cooldown: Duration::from_millis(50),
+            snapshot: SnapshotPolicy::default(),
+            shutdown_grace: Duration::from_secs(5),
+            coordination: Some(CoordinationConfig {
+                group: "test-group".into(),
+                validity: Duration::from_secs(5),
+            }),
+            drives: 0,
+            directory_file: None,
+            status_file: None,
+        };
+        let mut state = ClusterState::new(&config);
+        let mut running = BTreeMap::new();
+        let lib = LibraryConfig {
+            changer_serial: "LIB-ATOMIC".into(),
+            changer_target_port: None,
+            drive_serials: vec!["DRV-A".into(), "DRV-B".into()],
+        };
+
+        // Case 1: durable batch allocation fails before staging.
+        let (tx1, _rx1) = mpsc::channel();
+        let (tx2, _rx2) = mpsc::channel();
+        let batch1 = vec![
+            LibraryRuntime {
+                id: "@drive/LIB-ATOMIC/DRV-A".into(),
+                group: "@drive/LIB-ATOMIC/DRV-A".into(),
+                drives: 1,
+                directory_file: None,
+                exec: tx1,
+                status: Arc::new(std::sync::Mutex::new(RaftNodeStatus::default())),
+            },
+            LibraryRuntime {
+                id: "LIB-ATOMIC".into(),
+                group: "LIB-ATOMIC".into(),
+                drives: 0,
+                directory_file: None,
+                exec: tx2,
+                status: Arc::new(std::sync::Mutex::new(RaftNodeStatus::default())),
+            },
+        ];
+        let err = attach_runtimes_batch(
+            &mut config,
+            &cfg,
+            &mut state,
+            &mut running,
+            lib.clone(),
+            batch1,
+            |count| {
+                assert_eq!(count, 2);
+                Err(invalid("injected next_instance failure"))
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("injected next_instance failure"));
+        assert!(
+            running.is_empty(),
+            "running must remain untouched when 2nd runtime fails"
+        );
+        assert!(
+            !state.controls.contains_key("@drive/LIB-ATOMIC/DRV-A")
+                && !state.controls.contains_key("LIB-ATOMIC"),
+            "state.controls must remain untouched on staging failure"
+        );
+        assert!(
+            config.resolve_library("LIB-ATOMIC").is_none(),
+            "config must remain untouched on staging failure"
+        );
+
+        // Case 2: Coordinator::new() fails on the 2nd runtime (dropped exec receiver).
+        let (tx1, _rx1) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        drop(rx2);
+        let batch2 = vec![
+            LibraryRuntime {
+                id: "@drive/LIB-ATOMIC/DRV-A".into(),
+                group: "@drive/LIB-ATOMIC/DRV-A".into(),
+                drives: 1,
+                directory_file: None,
+                exec: tx1,
+                status: Arc::new(std::sync::Mutex::new(RaftNodeStatus::default())),
+            },
+            LibraryRuntime {
+                id: "LIB-ATOMIC".into(),
+                group: "LIB-ATOMIC".into(),
+                drives: 0,
+                directory_file: None,
+                exec: tx2,
+                status: Arc::new(std::sync::Mutex::new(RaftNodeStatus::default())),
+            },
+        ];
+
+        let err = attach_runtimes_batch(
+            &mut config,
+            &cfg,
+            &mut state,
+            &mut running,
+            lib.clone(),
+            batch2,
+            |_| Ok(11..=12),
+        )
+        .unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert!(
+            running.is_empty(),
+            "running must remain untouched when Coordinator::new fails on 2nd runtime"
+        );
+        assert!(
+            config.resolve_library("LIB-ATOMIC").is_none(),
+            "config must remain untouched when Coordinator::new fails"
+        );
+
+        // Case 3: Duplicate runtime IDs in the same batch are rejected without partial mutation.
+        let (tx1, _rx1) = mpsc::channel();
+        let (tx2, _rx2) = mpsc::channel();
+        let batch_dup = vec![
+            LibraryRuntime {
+                id: "LIB-ATOMIC".into(),
+                group: "LIB-ATOMIC".into(),
+                drives: 0,
+                directory_file: None,
+                exec: tx1,
+                status: Arc::new(std::sync::Mutex::new(RaftNodeStatus::default())),
+            },
+            LibraryRuntime {
+                id: "LIB-ATOMIC".into(),
+                group: "LIB-ATOMIC".into(),
+                drives: 0,
+                directory_file: None,
+                exec: tx2,
+                status: Arc::new(std::sync::Mutex::new(RaftNodeStatus::default())),
+            },
+        ];
+        assert!(
+            attach_runtimes_batch(
+                &mut config,
+                &cfg,
+                &mut state,
+                &mut running,
+                lib,
+                batch_dup,
+                |_| panic!("重复作用域不应分配实例号"),
+            )
+            .is_err()
+        );
+        assert!(running.is_empty());
     }
 }

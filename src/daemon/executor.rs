@@ -16,7 +16,7 @@ use crate::error::{Result, TapeError};
 use crate::ltfs::index_projection::VolumePathRecord;
 use crate::ltfs::volume::LtfsVolume;
 use crate::scsi::device::ScsiDevice;
-use crate::scsi::inquiry::{enumerate_sg_nodes, read_unit_serial};
+use crate::scsi::inquiry::{enumerate_sg_nodes, read_unit_serial_checked, standard_inquiry};
 use crate::scsi::reservation::{self, ReservationKey, ownership_lost};
 use crate::scsi::transport::ScsiTransport;
 use crate::tape::commands::TapeDrive;
@@ -69,7 +69,7 @@ impl DeviceProvider for SgProvider {
 }
 
 impl SgProvider {
-    fn open_paths(&self, paths: Vec<std::path::PathBuf>) -> Result<Vec<ManagedDevice>> {
+    pub(crate) fn open_paths(&self, paths: Vec<std::path::PathBuf>) -> Result<Vec<ManagedDevice>> {
         let mut wanted: Vec<(String, DeviceKind)> = self
             .drive_serials
             .iter()
@@ -93,7 +93,10 @@ impl SgProvider {
             let Ok(dev) = ScsiDevice::open(p) else {
                 continue;
             };
-            let Some(serial) = read_unit_serial(&dev) else {
+            let Ok(inquiry) = standard_inquiry(&dev) else {
+                continue;
+            };
+            let Ok(serial) = read_unit_serial_checked(&dev, inquiry.peripheral_type) else {
                 continue;
             };
             if self.changer_serial.as_deref() == Some(serial.as_str()) && changer_port.is_none() {
@@ -112,6 +115,14 @@ impl SgProvider {
                 }
             }
             if let Some(i) = wanted.iter().position(|(s, _)| *s == serial) {
+                if inquiry.peripheral_type
+                    != match wanted[i].1 {
+                        DeviceKind::Changer => 8,
+                        DeviceKind::Drive => 1,
+                    }
+                {
+                    continue;
+                }
                 if wanted[i].1 == DeviceKind::Changer
                     && crate::scsi::inquiry::fc_target_port(&path)?.as_ref()
                         != changer_port.as_ref()
@@ -137,54 +148,57 @@ impl SgProvider {
     }
 }
 
-/// Offline handoff runs outside the owner's service device allowlist.
-/// Consult sysfs before opening any SG path, then still confirm VPD on the handle.
+/// 离线核验只探测 sysfs 身份匹配的路径与显式授权的候选路径。
 #[cfg(feature = "fdb")]
-pub struct OfflineSgProvider(pub SgProvider);
-
-#[cfg(feature = "fdb")]
-impl DeviceProvider for OfflineSgProvider {
-    fn open_all(&self) -> Result<Vec<ManagedDevice>> {
-        self.0.open_paths(self.selected_paths()?)
-    }
+pub struct OfflineSgProvider {
+    pub(super) spec: super::discovery::DynamicDeviceSpec,
+    candidates: Vec<std::path::PathBuf>,
+    exclusions: Vec<std::path::PathBuf>,
 }
 
 #[cfg(feature = "fdb")]
 impl OfflineSgProvider {
-    fn selected_paths(&self) -> Result<Vec<std::path::PathBuf>> {
-        let provider = &self.0;
-        let expected_port = provider
-            .changer_target_port
-            .as_deref()
-            .map(crate::scsi::inquiry::normalize_fc_target_port)
-            .transpose()?;
-        let mut selected = Vec::new();
-        for path in enumerate_sg_nodes()? {
-            let Some(serial) = crate::scsi::inquiry::sysfs_unit_serial(&path) else {
-                continue;
-            };
-            if provider.changer_serial.as_deref() == Some(serial.as_str()) {
-                if crate::scsi::inquiry::fc_target_port(&path)? == expected_port {
-                    selected.push(path);
-                }
-            } else if provider.drive_serials.contains(&serial) {
-                selected.push(path);
-            }
+    pub fn from_registration(
+        provider: &crate::managed_catalog::ManagedPhysicalLibrary,
+        candidates: Vec<std::path::PathBuf>,
+    ) -> crate::error::Result<Self> {
+        if !provider.has_complete_models() {
+            return Err(crate::error::TapeError::NotReady(
+                "离线操作缺少登记设备型号".into(),
+            ));
         }
-        Ok(selected)
+        let mut spec = super::discovery::DynamicDeviceSpec::library(
+            &provider.changer_serial,
+            provider.changer_target_port.clone(),
+            provider.drive_serials.clone(),
+        );
+        spec.registered_models = provider.device_models.clone();
+        Ok(Self {
+            spec,
+            candidates,
+            exclusions: Vec::new(),
+        })
+    }
+
+    pub fn with_identity_exclusions(mut self, paths: Vec<std::path::PathBuf>) -> Self {
+        self.exclusions = paths;
+        self
     }
 
     /// Select only a single verified local path for a scoped runtime.
     pub fn open_scoped(&self) -> Result<Box<dyn ScsiTransport + Send>> {
-        let paths = self.selected_paths()?;
-        if paths.len() != 1 {
-            return Err(TapeError::NotReady("设备缺少唯一 FC/SCSI 路径".into()));
-        }
-        let mut found = self.0.open_paths(paths)?;
+        let mut found = self.open_all()?;
         if found.len() != 1 {
             return Err(TapeError::NotReady("驱动器级运行时须绑定单一设备".into()));
         }
         Ok(found.pop().expect("已验证唯一设备").dev)
+    }
+}
+
+#[cfg(feature = "fdb")]
+impl DeviceProvider for OfflineSgProvider {
+    fn open_all(&self) -> Result<Vec<ManagedDevice>> {
+        super::discovery::open_offline_sg_scope(&self.spec, &self.candidates, &self.exclusions)
     }
 }
 
@@ -286,6 +300,10 @@ impl std::fmt::Display for ReadError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecEvent {
     #[cfg(feature = "fdb")]
+    ChangerOnline {
+        round: u64,
+    },
+    #[cfg(feature = "fdb")]
     ReclaimPlacement(Option<(String, String)>),
     Management {
         round: u64,
@@ -308,6 +326,8 @@ pub enum ExecEvent {
         round: u64,
     },
     FenceFailed {
+        /// The failed changer belongs to an automatically resumed FC admission.
+        auto_fc_resume: bool,
         round: u64,
         reason: String,
     },
@@ -395,7 +415,8 @@ pub(crate) use library_handoff::{OfflineLogicalLibraryInventory, OfflineSharedIe
 #[cfg(feature = "fdb")]
 pub use library_handoff::{
     activate_logical_library_offline, apply_shared_ie_layout_offline,
-    verify_library_acquire_offline, verify_library_release_offline,
+    logical_activation_device_scope, verify_library_acquire_offline,
+    verify_library_release_offline,
 };
 
 /// Shared catalog identity for independently fenced physical actors.
@@ -569,6 +590,16 @@ pub(in crate::daemon) fn test_inventory() -> (ElementAddressMap, Vec<ElementStat
     .into_iter()
     .map(|(element_type, address)| {
         let full = address == map.storage_start;
+        let drive_id =
+            (element_type == DataTransfer).then(|| format!("SIMDRV{:04}", address - map.dt_start));
+        let drive_identifier =
+            drive_id
+                .as_ref()
+                .map(|serial| crate::changer::element::DriveIdentifier {
+                    code_set: 2,
+                    identifier_type: 0,
+                    raw: serial.as_bytes().to_vec(),
+                });
         ElementStatus {
             address,
             element_type,
@@ -584,8 +615,8 @@ pub(in crate::daemon) fn test_inventory() -> (ElementAddressMap, Vec<ElementStat
             medium_type: Some(1),
             volume_tag: full.then(|| "TEST01L8".into()),
             source_address: None,
-            drive_id: (element_type == DataTransfer)
-                .then(|| format!("SIMDRV{:04}", address - map.dt_start)),
+            drive_id,
+            drive_identifier,
         }
     })
     .collect();

@@ -360,7 +360,7 @@ impl FdbClient {
         let mut status = self.rename_status(request).map_err(uncertain)?;
         if status.is_none() {
             let bytes = request.request().to_string();
-            match self.retry_request(
+            match self.writer_request(
                 "POST",
                 &format!("{}/requests", request.base()),
                 Some(bytes.as_bytes()),
@@ -373,7 +373,7 @@ impl FdbClient {
                     status = Some(request.verify(response.json())?)
                 }
                 Ok(response) => return Err(rejected(response)),
-                Err(_) => {}
+                Err(_) => status = self.rename_status(request).map_err(uncertain)?,
             }
         }
         loop {
@@ -418,16 +418,29 @@ impl FdbClient {
             return Ok(known);
         }
         let response = self
-            .retry_request(
+            .writer_request(
                 "DELETE",
                 &request.route(),
                 None,
                 &[("x-tapers-catalog-namespace", request.namespace())],
             )
-            .map_err(uncertain)?;
-        if response.status != 200 {
-            return Err(rejected(response));
-        }
+            .map_err(uncertain);
+        let response = match response {
+            Ok(response) if response.status == 200 => response,
+            Ok(response) => return Err(rejected(response)),
+            Err(error) => {
+                if let Some(known) = self.rename_status(&request).map_err(uncertain)?
+                    && matches!(
+                        known["status"].as_str(),
+                        Some("completed" | "cancelled" | "rejected")
+                    )
+                {
+                    saved.record_terminal(&known)?;
+                    return Ok(known);
+                }
+                return Err(error);
+            }
+        };
         let terminal = request.verify(response.json())?;
         saved.record_terminal(&terminal)?;
         Ok(terminal)
@@ -484,6 +497,49 @@ mod tests {
                 "directory":false,"group":Uuid::new_v4().to_string(),"attributes_digest":"01".repeat(32),"source_parent_attributes_digest":"02".repeat(32),
                 "destination_parent_attributes_digest":"03".repeat(32),"publication_digest":"04".repeat(32)}})
     }
+    #[test]
+    fn lost_rename_reply_queries_even_with_zero_retry_budget() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let path = root();
+        let saved = RenameJournal::create("LIB", &spec(), &path.join("op")).unwrap();
+        let request = prepared(&saved);
+        let receipt = terminal(&request);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = FdbClient::new([listener.local_addr().unwrap().to_string()])
+            .unwrap()
+            .with_timeouts(Duration::ZERO, Duration::from_secs(1));
+        let body = receipt.to_string();
+        let server = std::thread::spawn(move || {
+            for (method, reply) in [
+                ("GET", super::super::tests::response(404, "")),
+                ("POST", vec![]),
+                ("GET", super::super::tests::response(200, &body)),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with(method));
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                stream.write_all(&reply).unwrap();
+            }
+        });
+        assert_eq!(client.run_rename_request(&request).unwrap(), receipt);
+        server.join().unwrap();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn conditions_pin_both_full_parents_and_explicit_target_absence() {
         let original = spec();

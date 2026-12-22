@@ -1,0 +1,302 @@
+//! Loopback HTTP CLI 契约测试：验证 `ltfsctl library onboard` 与 `ltfsctl library onboard-status`。
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+struct CapturedRequest {
+    method: String,
+    path: String,
+    body: String,
+}
+
+fn serve_sequence(
+    responses: Vec<(u16, String)>,
+) -> (
+    String,
+    Arc<Mutex<Vec<CapturedRequest>>>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let log = captured.clone();
+    let handle = std::thread::spawn(move || {
+        for (status, body) in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("").to_owned();
+            let path = parts.next().unwrap_or("").to_owned();
+            let mut content_length = 0usize;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header == "\r\n" || header.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = header.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut req_body = vec![0u8; content_length];
+            if content_length > 0 {
+                reader.read_exact(&mut req_body).unwrap();
+            }
+            log.lock().unwrap().push(CapturedRequest {
+                method,
+                path,
+                body: String::from_utf8_lossy(&req_body).into_owned(),
+            });
+            write!(
+                stream,
+                "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    (address, captured, handle)
+}
+
+fn receipt(namespace: Uuid, phase: &str, auto_resume: bool) -> String {
+    json!({
+        "changer_serial": "IBM-01",
+        "namespace": namespace,
+        "name": "Vault",
+        "drive_serials": ["DRIVE-1"],
+        "phase": phase,
+        "auto_resume": auto_resume,
+        "reason": (phase == "blocked").then_some("等待驱动器"),
+        "updated_at_millis": 1
+    })
+    .to_string()
+}
+
+fn cli(endpoint: &str, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+        .args(["-e", endpoint, "library"])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn cli_onboards_and_retries_by_serial_with_original_namespace() {
+    let namespace = Uuid::new_v4();
+    let (address, requests, task) = serve_sequence(vec![
+        (202, receipt(namespace, "onboarding", true)),
+        (200, receipt(namespace, "online", true)),
+        (200, receipt(namespace, "online", true)),
+    ]);
+    let submitted = cli(
+        &address,
+        &[
+            "onboard",
+            "IBM-01",
+            "--name",
+            "Vault",
+            "--auto-resume",
+            "--json",
+        ],
+    );
+    let replayed = cli(&address, &["onboard", "IBM-01", "--json"]);
+    let status = cli(&address, &["onboard-status", "IBM-01", "--json"]);
+    for result in [submitted, replayed, status] {
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let value: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(value["namespace"], namespace.to_string());
+        assert!(value.get("operation").is_none());
+    }
+    task.join().unwrap();
+    let requests = requests.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|req| req.path == "/admin/libraries/IBM-01/onboarding")
+    );
+    assert_eq!(requests[0].method, "PUT");
+    assert_eq!(
+        serde_json::from_str::<Value>(&requests[0].body).unwrap(),
+        json!({"name": "Vault", "auto_resume": true})
+    );
+    assert_eq!(requests[1].body, "{}");
+    assert_eq!(requests[2].method, "GET");
+    assert!(requests[2].body.is_empty());
+}
+
+#[test]
+fn cli_reports_status_and_distinguishes_absent_route_from_absent_record() {
+    let namespace = Uuid::new_v4();
+    let (metadata, _, metadata_task) = serve_sequence(vec![(404, String::new())]);
+    let (address, requests, task) = serve_sequence(vec![
+        (200, receipt(namespace, "blocked", false)),
+        (404, json!({"error":"onboard_not_found"}).to_string()),
+    ]);
+    let output = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+        .args([
+            "-e",
+            &metadata,
+            "-e",
+            &address,
+            "library",
+            "onboard-status",
+            "IBM-01",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("等待驱动器"));
+    let missing = cli(&address, &["onboard-status", "IBM-01"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("找不到机械手 IBM-01"));
+    task.join().unwrap();
+    metadata_task.join().unwrap();
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|req| req.method == "GET")
+    );
+}
+
+#[test]
+fn cli_preserves_admission_conflict_detail() {
+    let (address, _, task) = serve_sequence(vec![(
+        409,
+        json!({"error":"onboard_conflict","detail":"原自动续跑策略冲突"}).to_string(),
+    )]);
+    let output = cli(&address, &["onboard", "IBM-01", "--auto-resume"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("原自动续跑策略冲突"));
+    task.join().unwrap();
+}
+
+#[test]
+fn cli_rejects_removed_request_file_and_requires_the_serial() {
+    for args in [
+        vec!["onboard", "IBM-01", "--request", "onboard.json"],
+        vec!["onboard-status", "--request", "onboard.json"],
+        vec!["onboard"],
+        vec!["onboard-status"],
+        vec!["onboard", "invalid/path"],
+    ] {
+        assert!(!cli("127.0.0.1:1", &args).status.success(), "{args:?}");
+    }
+}
+
+#[test]
+fn cli_rejects_global_library_for_onboard_and_status() {
+    for command in ["onboard", "onboard-status"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+            .args([
+                "-e",
+                "127.0.0.1:1",
+                "--library",
+                "OTHER",
+                "library",
+                command,
+                "IBM-01",
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--library"));
+    }
+}
+
+#[test]
+fn cli_rejects_removed_fdb_init_and_native_barrier_subcommands() {
+    for argv in [
+        &[
+            "-e",
+            "127.0.0.1:1",
+            "--library",
+            "CH-1",
+            "fdb",
+            "init",
+            "--cluster-file",
+            "/tmp/fdb.cluster",
+            "--namespace",
+            "00000000-0000-0000-0000-000000000001",
+        ][..],
+        &[
+            "-e",
+            "127.0.0.1:1",
+            "--library",
+            "CH-1",
+            "library",
+            "native-barrier",
+            "--challenge",
+            "00000000-0000-0000-0000-000000000001",
+        ][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+            .args(argv)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "legacy subcommand {argv:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn cli_validates_requested_and_effective_ports_after_rebind() {
+    let original = "0x5000a00000000001";
+    let mut body: serde_json::Value =
+        serde_json::from_str(&receipt(Uuid::new_v4(), "online", false)).unwrap();
+    body["requested_changer_target_port"] = json!(original);
+    for (port, success) in [
+        (json!(false), false),
+        (json!("0x0000000000000000"), false),
+        (json!("0x5000a00000000002"), true),
+    ] {
+        body["changer_target_port"] = port;
+        let (address, _, task) =
+            serve_sequence(vec![(200, body.to_string()), (200, body.to_string())]);
+        for args in [
+            &["onboard", "IBM-01", "--changer-target-port", original][..],
+            &["onboard-status", "IBM-01"][..],
+        ] {
+            let out = cli(&address, args);
+            assert_eq!(
+                out.status.success(),
+                success,
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        task.join().unwrap();
+    }
+}
+
+#[test]
+fn cli_rejects_blocked_without_reason() {
+    let mut response: serde_json::Value =
+        serde_json::from_str(&receipt(Uuid::new_v4(), "blocked", false)).unwrap();
+    response.as_object_mut().unwrap().remove("reason");
+    let (endpoint, _, task) = serve_sequence(vec![(200, response.to_string())]);
+    let result = cli(&endpoint, &["onboard-status", "IBM-01"]);
+    task.join().unwrap();
+    assert!(!result.status.success());
+}
