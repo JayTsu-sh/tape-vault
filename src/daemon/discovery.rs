@@ -1625,6 +1625,11 @@ struct ScopedSgTransport {
 }
 
 impl ScsiTransport for ScopedSgTransport {
+    #[cfg(feature = "fdb")]
+    fn prepare_write_buffer(&self, bytes: usize) {
+        self.inner.prepare_write_buffer(bytes);
+    }
+
     fn verified_non_fc(&self) -> bool {
         self.inner.verified_non_fc()
     }
@@ -2134,6 +2139,11 @@ struct RecordingTransport {
 
 #[cfg(any(test, feature = "onboarding-test-fixtures"))]
 impl ScsiTransport for RecordingTransport {
+    #[cfg(feature = "fdb")]
+    fn prepare_write_buffer(&self, bytes: usize) {
+        self.inner.prepare_write_buffer(bytes);
+    }
+
     fn verified_non_fc(&self) -> bool {
         self.inner.verified_non_fc()
     }

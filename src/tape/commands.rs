@@ -412,15 +412,22 @@ impl<'a> TapeDrive<'a> {
         result
     }
 
+    #[cfg(feature = "fdb")]
+    pub(crate) fn prepare_write_buffer(&self, bytes: usize) {
+        self.device.prepare_write_buffer(bytes);
+    }
+
     /// WRITE(6) FIXED=1: the transfer length is the number of complete
     /// LTFS records. Any non-GOOD or short response is an unresolved write;
     /// callers must freeze the original attempt rather than retry the batch.
     #[cfg(feature = "fdb")]
     pub(crate) fn write_fixed_batch(&self, data: &[u8]) -> Result<()> {
         let records = data.len() / BATCH_RECORD_BYTES;
-        if !data.len().is_multiple_of(BATCH_RECORD_BYTES) || records != BATCH_RECORDS {
+        if !data.len().is_multiple_of(BATCH_RECORD_BYTES)
+            || !(1..=MAX_BATCH_RECORDS).contains(&records)
+        {
             return Err(TapeError::Refused {
-                reason: "固定块 WRITE 必须提供四条完整记录".into(),
+                reason: "固定块 WRITE 必须提供 1 至 16 条完整记录".into(),
             });
         }
         let cdb = cdb::write_6(true, records as u32);

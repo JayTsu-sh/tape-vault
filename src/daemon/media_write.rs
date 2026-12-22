@@ -1547,7 +1547,12 @@ pub async fn commit_active_media_batch<'a>(
             upload.intent.expected_size,
             upload.intent.expected_digest,
         );
-        let batch_enabled = std::env::var("TAPE_RS_WRITE_BATCH_MIB").as_deref() != Ok("0");
+        let batch_cap_mib = match std::env::var("TAPE_RS_WRITE_BATCH_MIB").as_deref() {
+            Ok("0") => 0,
+            Ok("2") => 2,
+            Ok("4") => 4,
+            _ => 8,
+        };
         let digests = if upload.intent.expected_size >= upload_prefetch::PREFETCH_MIN_BYTES {
             upload_prefetch::append(spool, |mut reader| {
                 volume.append_managed_file(
@@ -1555,7 +1560,7 @@ pub async fn commit_active_media_batch<'a>(
                     &mut reader,
                     metadata.as_ref(),
                     upload.intent.expected_size,
-                    batch_enabled,
+                    batch_cap_mib,
                 )
             })?
         } else {
@@ -1564,7 +1569,7 @@ pub async fn commit_active_media_batch<'a>(
                 &mut spool,
                 metadata.as_ref(),
                 upload.intent.expected_size,
-                batch_enabled,
+                batch_cap_mib,
             )?;
             spool
                 .finish()

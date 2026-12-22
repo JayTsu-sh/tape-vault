@@ -94,12 +94,17 @@ macro_rules! forward_fc_path {
         fn opened_fc_target(&self)->Option<u64>{self.$($field)+.opened_fc_target()}
         fn pr_initiator_port(&self)->Option<u64>{self.$($field)+.pr_initiator_port()}
         fn pr_target_port(&self)->Option<$crate::scsi::transport::FcTargetPort>{self.$($field)+.pr_target_port()}
+        fn prepare_write_buffer(&self, bytes: usize) {self.$($field)+.prepare_write_buffer(bytes)}
     };
 }
 #[cfg(feature = "fdb")]
 pub(crate) use forward_fc_path;
 
 pub trait ScsiTransport {
+    /// Optional host-buffer preparation, before the next guarded CDB.
+    #[cfg(feature = "fdb")]
+    fn prepare_write_buffer(&self, _bytes: usize) {}
+
     /// 等待已绑定设备的路径核验。返回 true 时，调用方须重新核验执行许可。
     fn wait_for_device_path(&self, _permit_deadline: std::time::Instant) -> Result<bool> {
         Ok(false)
@@ -299,6 +304,11 @@ pub(crate) fn changes_session(cdb: &[u8]) -> bool {
 }
 
 impl ScsiTransport for ScsiDevice {
+    #[cfg(feature = "fdb")]
+    fn prepare_write_buffer(&self, bytes: usize) {
+        ScsiDevice::prepare_write_buffer(self, bytes)
+    }
+
     fn verified_non_fc(&self) -> bool {
         self.opened_non_fc
     }
