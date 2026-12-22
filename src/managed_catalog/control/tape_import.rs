@@ -47,6 +47,26 @@ impl TapeImportSource {
     }
 }
 
+/// A fully loaded import no longer needs mechanical-handling exclusivity for
+/// inventory observation. The original task and all data reservations remain.
+pub(super) async fn loaded_for_inventory_at(
+    tr: &Transaction,
+    route: ActiveLibraryRoute,
+    task: &Value,
+) -> Result<bool> {
+    if task["request"]["change"]["kind"] != "media-import" {
+        return Ok(false);
+    }
+    let import = TapeImport {
+        request: ManagementRequest::parse(task["request"].clone())?,
+        route,
+        refresh: None,
+        actor: MediaActor::Library,
+    };
+    native_device::require_import_gate_at(tr, &import).await?;
+    load::loaded_for_inventory_at(tr, &import).await
+}
+
 impl TapeImport {
     pub(in crate::managed_catalog) async fn require_layout_stage(
         &self,
@@ -1882,6 +1902,81 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+    async fn inventory_observation_requires_original_loaded_import() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let (serial, route, pool) = fixture(&catalog).await;
+        let import = start(&catalog, &serial, route, pool.id, 100, "RESCANL8").await;
+        let task =
+            management::read_task(&catalog.db.create_trx().unwrap(), &serial, import.request())
+                .await
+                .unwrap();
+        assert!(
+            !loaded_for_inventory_at(&catalog.db.create_trx().unwrap(), route, &task)
+                .await
+                .unwrap()
+        );
+        let plan = TapeImportLoadPlan {
+            source: 1,
+            destination: 1,
+            drive_serial: "SIMDRV0000".into(),
+            home: Some(1001),
+            eviction: None,
+        };
+        catalog
+            .prepare_tape_import_load(&import, 100, &plan)
+            .await
+            .unwrap();
+        assert!(
+            !loaded_for_inventory_at(&catalog.db.create_trx().unwrap(), route, &task)
+                .await
+                .unwrap()
+        );
+        catalog
+            .confirm_tape_import_moved(&import, 100)
+            .await
+            .unwrap();
+        assert!(
+            !loaded_for_inventory_at(&catalog.db.create_trx().unwrap(), route, &task)
+                .await
+                .unwrap()
+        );
+        catalog
+            .confirm_tape_import_loaded(&import, 100)
+            .await
+            .unwrap();
+        assert!(
+            loaded_for_inventory_at(&catalog.db.create_trx().unwrap(), route, &task)
+                .await
+                .unwrap()
+        );
+        let scan = ManagementRequest::parse(json!({"version":1,"library":serial,
+            "namespace":route.route.namespace,"epoch":1,"operation":Uuid::new_v4(),
+            "change":{"kind":"library-rescan"}}))
+        .unwrap();
+        catalog
+            .admit_management(&serial, route, 100, &scan)
+            .await
+            .unwrap();
+        assert!(matches!(
+            catalog
+                .begin_library_rescan(&serial, route, 100, &scan)
+                .await,
+            Err(CatalogError::PoolBusy)
+        ));
+        let tr = catalog.db.create_trx().unwrap();
+        tr.clear(&native_device::library_gate(route.route.namespace, &serial));
+        tr.commit().await.unwrap();
+        assert!(
+            loaded_for_inventory_at(&catalog.db.create_trx().unwrap(), route, &task)
+                .await
+                .is_err()
+        );
     }
 
     pub(super) async fn start_target(
