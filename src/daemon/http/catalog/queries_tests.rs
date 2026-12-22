@@ -696,3 +696,47 @@ async fn run_queries(cluster: &str) {
     );
     server.abort();
 }
+
+#[test]
+#[ignore = "显式隔离 FDB_TEST_CLUSTER 和回环 HTTP，不访问设备"]
+fn metadata_route_cache_miss_obeys_admin_budget() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+            let ns = Uuid::new_v4();
+            let serial = format!("MISS-{ns}");
+            catalog.onboard_test_library(&serial, ns).await.unwrap();
+            let ctx = Arc::new(Context {
+                catalog,
+                registry: http::DynamicLibraryRegistry::new_empty(),
+                discover_replica_member_routes: true,
+                owner: None,
+                upload_budget: None,
+                notify_streams: Arc::new(Semaphore::new(1)),
+                notify_requests: Arc::new(Semaphore::new(1)),
+                admin_requests: Arc::new(Semaphore::new(1)),
+            });
+            let busy = ctx.admin_requests.clone().try_acquire_owned().unwrap();
+            let app = metadata_router(ctx.clone()).layer(axum::middleware::from_fn_with_state(
+                (ctx.clone(), None),
+                refresh_metadata_only_routes_middleware,
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let path = format!("/libraries/{serial}/admin/context");
+            assert_eq!(request(&address, &path, None).await.0, 503);
+            assert!(!ctx.contains_route(&serial));
+            drop(busy);
+            assert_eq!(request(&address, &path, None).await.0, 200);
+            assert!(ctx.contains_route(&serial));
+            server.abort();
+        });
+}

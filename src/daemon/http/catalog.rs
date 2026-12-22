@@ -162,23 +162,27 @@ async fn refresh_metadata_only_routes_middleware(
     } else {
         path_library_serial(path).map(http::percent_decode)
     };
-    let _readiness_permit = if path == "/readyz" {
-        match pools::budget(&ctx) {
-            Ok(permit) => Some(permit),
-            Err(error) => return *error,
-        }
-    } else {
-        None
+    let target = scope.as_deref().or(selected.as_deref());
+    let readiness = path == "/readyz";
+    if !readiness && target.is_none_or(|serial| ctx.contains_route(serial)) {
+        return next.run(request).await;
+    }
+    let permit = match pools::budget(&ctx) {
+        Ok(permit) => permit,
+        Err(error) => return *error,
     };
-    let refresh = if let Some(serial) = scope.as_deref().or(selected.as_deref()) {
+    let refresh = if let Some(serial) = target {
         ctx.refresh_metadata_route(serial).await
-    } else if path == "/readyz" {
-        ctx.refresh_metadata_routes().await
     } else {
-        Ok(())
+        ctx.refresh_metadata_routes().await
     };
     if let Err(error) = refresh {
         return catalog_error(error);
+    }
+    // Readiness needs the permit through its handler. Other handlers acquire
+    // their own budget after the point lookup, even with a single slot.
+    if !readiness {
+        drop(permit);
     }
     next.run(request).await
 }
