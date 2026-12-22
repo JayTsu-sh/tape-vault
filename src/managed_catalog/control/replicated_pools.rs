@@ -1075,7 +1075,7 @@ mod query_tests {
         let partial = BTreeMap::from([(first.clone(), routes[first])]);
         assert!(matches!(
             catalog.admit_replicated_pool(&input, &partial).await,
-            Err(CatalogError::ReplicaRouteUnavailable)
+            Err(error) if matches!(error.domain(), CatalogError::ReplicaRouteUnavailable)
         ));
         let mut nodes = Vec::new();
         for routes in [routes, partial.clone()] {
@@ -1159,7 +1159,7 @@ mod query_tests {
             catalog
                 .resolve_replicated_pool_conflict(id, &choice, &partial)
                 .await,
-            Err(CatalogError::ReplicaRouteUnavailable)
+            Err(error) if matches!(error.domain(), CatalogError::ReplicaRouteUnavailable)
         ));
         let primary = nodes[0].0.clone();
         let fallback = nodes[1].0.clone();
