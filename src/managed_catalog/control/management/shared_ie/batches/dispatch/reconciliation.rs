@@ -120,13 +120,9 @@ async fn evidence_at(
         false,
     )
     .await?;
-    let inventory = export_pickup_inventory_at(tr, ns, serial, &binding.plan).await?;
-    if inventory
-        .medium
-        .as_ref()
-        .is_some_and(|medium| medium.identity == original_media_identity)
-        || inventory.medium.is_some() != (input.outcome == Outcome::PickedUpAndDeposited)
-    {
+    let inventory =
+        export_pickup_inventory_at(tr, ns, serial, &binding.plan, original_media_identity).await?;
+    if inventory.medium.is_some() != (input.outcome == Outcome::PickedUpAndDeposited) {
         return Err(CatalogError::Invalid("当前槽库存与所申请的取放结论不符"));
     }
     let evidence = ExportPickupEvidence {
