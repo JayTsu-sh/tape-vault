@@ -5225,6 +5225,12 @@ async fn only_visible_node_restarts_with_the_same_device_paths() {
         delay: Arc<Mutex<DelayedRegister>>,
     }
     impl ScsiTransport for DriveWithDelayedRegister {
+        fn pr_initiator_port(&self) -> Option<u64> {
+            self.drive.pr_initiator_port()
+        }
+        fn pr_target_port(&self) -> Option<tape_rs::scsi::transport::FcTargetPort> {
+            self.drive.pr_target_port()
+        }
         fn identity(&self) -> &str {
             self.drive.identity()
         }
@@ -5591,6 +5597,12 @@ async fn inventory_recovery(auto: bool) {
         registered: Arc<AtomicBool>,
     }
     impl ScsiTransport for InventoryBarcode {
+        fn pr_initiator_port(&self) -> Option<u64> {
+            self.changer.pr_initiator_port()
+        }
+        fn pr_target_port(&self) -> Option<tape_rs::scsi::transport::FcTargetPort> {
+            self.changer.pr_target_port()
+        }
         fn identity(&self) -> &str {
             self.changer.identity()
         }
@@ -7276,6 +7288,12 @@ async fn inventory_rechecks_changer_after_status() {
     };
     struct Changed(SimTransport, AtomicBool);
     impl ScsiTransport for Changed {
+        fn pr_initiator_port(&self) -> Option<u64> {
+            self.0.pr_initiator_port()
+        }
+        fn pr_target_port(&self) -> Option<tape_rs::scsi::transport::FcTargetPort> {
+            self.0.pr_target_port()
+        }
         fn identity(&self) -> &str {
             self.0.identity()
         }
