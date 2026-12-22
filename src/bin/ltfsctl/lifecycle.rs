@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use tape_rs::client::{
     Client, ClientError,
     fdb::{
-        FdbClient, IntakeCheckpoint, MoveBatchRequest, PreparedIntake, PreparedManagementRequest,
-        PreparedMoveBatch, ReturnCheckpoint, save_new_ie_checkpoint,
+        FdbClient, IntakeCheckpoint, LibraryRescanSubmission, MoveBatchRequest, PreparedIntake,
+        PreparedManagementRequest, PreparedMoveBatch, ReturnCheckpoint, save_new_ie_checkpoint,
     },
 };
 use tape_rs::management_task_id::ManagementTaskId;
@@ -123,12 +123,6 @@ pub struct Set {
     /// JSON 属性：blacklisted、online=false、offline_message
     #[arg(long)]
     patch: Option<String>,
-}
-#[derive(Args)]
-pub struct Rescan {
-    /// 原请求文件；多库新扫描时为各库请求的目录
-    #[arg(long)]
-    request: Option<PathBuf>,
 }
 enum Action {
     Assign {
@@ -1209,21 +1203,7 @@ pub fn validate(
 ) -> Result<()> {
     run(client, control, library, pool, command, Action::Validate)
 }
-pub fn rescan(
-    client: &FdbClient,
-    control: &mut Client,
-    library: Option<&str>,
-    command: Rescan,
-) -> Result<()> {
-    if let Some(path) = command.request.as_ref().filter(|path| path.is_file()) {
-        let original = PreparedManagementRequest::load(path)?;
-        if original.value()["change"]["kind"] != "library-rescan"
-            || library.is_some_and(|s| original.value()["library"] != s)
-        {
-            return Err("原扫描请求与所选库或操作不符".into());
-        }
-        return submit_all(client, vec![path.clone()], false);
-    }
+pub fn rescan(client: &FdbClient, control: &mut Client, library: Option<&str>) -> Result<()> {
     let libraries = if let Some(library) = library {
         vec![library.to_owned()]
     } else {
@@ -1243,29 +1223,32 @@ pub fn rescan(
     if libraries.is_empty() {
         return Err("没有配置可扫描的带库".into());
     }
-    let (path, directory) = paths(command.request, libraries.len())?;
-    let mut saved = Vec::new();
+    let mut results = Vec::with_capacity(libraries.len());
+    let mut failed = false;
     for library in libraries {
-        let context = client.management_context(&library)?;
-        let namespace = context["namespace"]
-            .as_str()
-            .ok_or("namespace 缺失")?
-            .parse::<Uuid>()?;
-        let original =
-            client.prepare_control(&library, namespace, json!({"kind":"library-rescan"}))?;
-        let file = if directory {
-            path.join(format!(
-                "{}.json",
-                original.value()["operation"].as_str().unwrap()
-            ))
-        } else {
-            path.clone()
+        let result = match client.rescan_library(&library) {
+            Ok(LibraryRescanSubmission::Accepted(id)) => {
+                json!({"library":library,"task_id":id.to_string()})
+            }
+            Ok(LibraryRescanSubmission::InProgress(id)) => {
+                failed = true;
+                json!({"library":library,"task_id":id.to_string(),"error":"rescan_in_progress"})
+            }
+            Err(error) => {
+                failed = true;
+                json!({"library":library,"error":error.to_string()})
+            }
         };
-        original.save_new(&file)?;
-        eprintln!("带库 {library} 的扫描原请求已保存至 {}", file.display());
-        saved.push(file);
+        results.push(result);
     }
-    submit_all(client, saved, false)
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({"requests":results}))?
+    );
+    if failed {
+        return Err("部分带库未确认创建扫描任务，请查看各库结果".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

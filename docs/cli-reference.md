@@ -74,7 +74,7 @@ install -d -m 700 /var/lib/tape-client
 | `-p, --pool SELECTOR` | 池名称或 UUID，按具体命令解释；FDB 文件操作要求 UUID |
 | `-h, --help` | 当前命令的帮助；不执行业务操作 |
 
-多库下执行池和介质管理时明确指定 `-l`。`library rescan` 省略 `-l` 会为全部已配置库各建一个任务；它不接受 `-p`。`pool create` 使用位置参数指定池名，将生成的 UUID 保存在原请求文件中，不接受 `-p`；`pool list` 也不接受 `-p`。
+多库下执行池和介质管理时明确指定 `-l`。`library rescan` 省略 `-l` 会逐库提交所有已配置库；它不接受 `-p`。`pool create` 使用位置参数指定池名，将生成的 UUID 保存在原请求文件中，不接受 `-p`；`pool list` 也不接受 `-p`。
 
 ### 输出选项
 
@@ -98,7 +98,7 @@ install -d -m 700 /var/lib/tape-client
 |---|---|
 | `library list [--jsonpp]` | 查看全部带库 |
 | `library show -l SERIAL [--jsonpp]` | 查看库身份、nodes、active_node 和库存观测 |
-| `library rescan [-l SERIAL] [--request FILE]` | 省略目标时为每个配置库创建独立的刷新任务 |
+| `library rescan [-l SERIAL]` | 省略目标时为每个配置库创建独立的刷新任务 |
 | `pool create NAME -l SERIAL [--request FILE]` | 创建库内逻辑池 |
 | `pool delete SELECTOR -l SERIAL [--request FILE]` | 删除无引用空池 |
 | `pool list -l SERIAL [--jsonpp]` | 列出库内全部池，自动续页 |
@@ -143,11 +143,11 @@ ctl library show LIBRARY_SERIAL -a active_node --json
 ### library rescan
 
 ```sh
-ctl library rescan -l LIBRARY_SERIAL --request /var/lib/tape-client/rescan.json
-ctl library rescan --request /var/lib/tape-client/all-library-rescans
+ctl library rescan -l LIBRARY_SERIAL
+ctl library rescan
 ```
 
-第一条为指定库建任务；第二条为全部库各建任务，请求路径为目录。rescan 重新读取真实设备库存并发布观测，不执行格式化，不等同于 SCSI `INITIALIZE ELEMENT STATUS`，也不导入文件命名空间。
+第一条扫描指定库，第二条逐库提交全部已配置带库。每个已受理的库返回自己的 `task_id`。同库已有排队或运行中的扫描时返回现有任务号和冲突，其他库继续提交。rescan 重新读取真实设备库存并发布观测，不执行格式化，不等同于 SCSI `INITIALIZE ELEMENT STATUS`，也不导入文件命名空间。
 
 返回任务号后按[异步任务](#异步任务与原请求恢复)查询。读取失败保留诊断，不把失败解释为空库。
 
@@ -344,7 +344,7 @@ ctl -l LIBRARY_SERIAL notify delete ops-platform --generation GENERATION_UUID --
 
 ### 受理与完成
 
-rescan、import、assign、move、unassign、validate、reclaim 先保存原请求，再持久登记任务。除默认等待结果的 move 外，客户端在受理后返回。原生任务的典型输出身份为：
+rescan 由服务端持久登记，提交结果包含任务号。import、assign、move、unassign、validate 和 reclaim 先保存原请求，再持久登记任务。除默认等待结果的 move 外，客户端在受理后返回。原生任务的典型输出身份为：
 
 ```text
 task_id: NAMESPACE_UUID:LIBRARY_SERIAL:EPOCH:OPERATION_UUID
@@ -383,7 +383,6 @@ ctl tape move --request /var/lib/tape-client/move-home.json
 ctl tape unassign --request /var/lib/tape-client/unassign.json
 ctl tape validate --request /var/lib/tape-client/validate.json
 ctl tape reclaim --request /var/lib/tape-client/reclaim.json
-ctl library rescan --request /var/lib/tape-client/rescan.json
 ctl pool create archive -l LIBRARY_SERIAL --request /var/lib/tape-client/create-pool.json
 ctl pool delete POOL_UUID -l LIBRARY_SERIAL --request /var/lib/tape-client/delete-pool.json
 ctl pool set archive mount_limit 1 -l LIBRARY_SERIAL --request /var/lib/tape-client/pool-policy.json

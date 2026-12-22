@@ -1025,17 +1025,18 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
         .insert_cartridge(SimCartridge::blank("R15AL8", 1 << 30), 0)
         .unwrap();
 
-    let (status, context) = http_request(addr, "GET", &format!("{admin}/context"), &[], None).await;
-    assert_eq!(status, 200, "{context}");
-    submit_and_wait_rescan(
+    let (status, receipt) =
+        http_request(addr, "POST", &format!("{admin}/library/rescan"), &[], None).await;
+    assert_eq!(status, 202, "{receipt}");
+    let id: tape_rs::management_task_id::ManagementTaskId =
+        receipt["task_id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(id.library, lib_a_serial);
+    assert_eq!(id.namespace, ns_a);
+    wait_for_admin_task(
         addr,
-        &admin,
+        &format!("{admin}/tasks/{}/{}", id.epoch, id.operation),
         &headers,
-        &json!({
-            "version": 1, "library": lib_a_serial, "namespace": ns_a,
-            "epoch":context["window"]["accepting"], "operation":Uuid::new_v4(),
-            "change":{"kind":"library-rescan"}
-        }),
+        Duration::from_secs(20),
     )
     .await;
     let pool = Uuid::new_v4();

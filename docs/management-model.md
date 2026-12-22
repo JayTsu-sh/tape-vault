@@ -69,7 +69,7 @@ IBM EE 命令参考用于研究业务语义、介质互操作和异常处理。�
 | tape online | 实际装带读回标签与索引，核验 FDB 原卷 head 后才解除离线 |
 | tape set | 按原归属和修订号设置 blacklisted、online=false、offline_message |
 
-省略 -l 的 rescan 为每个已配置库建立独立任务；指定 -l 只扫描该库。assign 初始化有文件的带须额外 -f/--force-format；默认拒绝覆盖。所有设备命令恢复时仅传 --request 原文件，不附加新的条码、格式化或目的位置参数。
+省略 -l 的 rescan 逐库提交所有已配置带库，指定 -l 只提交该库。每库最多保留一项排队或运行中的扫描，查询使用返回的任务号。assign 初始化有文件的带须额外 -f/--force-format；默认拒绝覆盖。需要原请求文件的设备命令在恢复时仅传 --request 原文件，不附加新的条码、格式化或目的位置参数。
 
 耗时设备命令先持久登记原任务再开始 I/O；CLI/HTTP 返回原 task_id，以 task list/show 查询阶段和终态。多盘请求逐盘持久保存结果，部分成功不能伪装成整个批次的物理原子回滚。`assign`、`import`、`unassign` 和机械 `move` 的区别及 EE 版本依据见 [生命周期研究](research/ee-management-lifecycle.md)。
 
@@ -106,7 +106,7 @@ IBM EE 命令参考用于研究业务语义、介质互操作和异常处理。�
 | GET | `/libraries/{library}/admin/tasks/{epoch}/{operation}` | 原任务状态和进度 |
 | POST | `/libraries/{library}/admin/tasks/{epoch}/{operation}/cancel` | 请求原任务安全取消 |
 
-所有带库作用域请求携带 `x-tapers-catalog-namespace: NAMESPACE_UUID`。创建池正文是固定 `version=1`、`id`、`name`、`file_limit`、`created_at_millis` 和 `policy` 的完整规范 JSON；修改、删除和导入正文采用预先准备并保存的完整管理请求。URL 与原请求的 Library、Pool、条码和操作必须一致；跨库、跨池和过期 namespace 均拒绝。metadata-readonly 不执行管理变更；owner-readonly 的文件内容只读，仍可管理池及执行显式 rescan、assign、move。其他生命周期任务及文件写入需要 owner-writable。分页游标绑定 Library、namespace 及适用的 Pool，不能跨作用域复用。
+带库作用域的管理请求携带 `x-tapers-catalog-namespace: NAMESPACE_UUID`。空正文 rescan 由服务端确定当前 namespace，客户端可以省略该请求头。创建池正文是固定 `version=1`、`id`、`name`、`file_limit`、`created_at_millis` 和 `policy` 的完整规范 JSON；修改、删除和导入正文采用预先准备并保存的完整管理请求。URL 与原请求的 Library、Pool、条码和操作必须一致；跨库、跨池和过期 namespace 均拒绝。metadata-readonly 不执行管理变更；owner-readonly 的文件内容只读，仍可管理池及执行显式 rescan、assign、move。其他生命周期任务及文件写入需要 owner-writable。分页游标绑定 Library、namespace 及适用的 Pool，不能跨作用域复用。
 
 空池删除必须同时满足目录为空、无磁带归属、无接入屏障及在途写入；损坏或状态未知时拒绝。删除仅撤销逻辑池，保留退役 UUID 约束，不隐式卸带、解除归属、擦除或格式化。
 

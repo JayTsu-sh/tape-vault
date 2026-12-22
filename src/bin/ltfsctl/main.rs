@@ -314,7 +314,7 @@ enum LibraryCmd {
         output: inventory::ShowOutput,
     },
     /// 刷新指定库的设备库存。新扫描省略 --library 时逐库扫描全部配置库
-    Rescan(lifecycle::Rescan),
+    Rescan,
     /// 将整座带库交给外部应用，保留驱动器内的磁带
     Release(LibraryHandoffArgs),
     /// 外部应用停止使用后，引用交还回执重新取得整座带库
@@ -1030,7 +1030,7 @@ fn main() {
                 )?;
             }
             Cmd::Library {
-                cmd: LibraryCmd::Rescan(command),
+                cmd: LibraryCmd::Rescan,
             } => {
                 if args.pool.is_some() {
                     return Err("library rescan 不接受 --pool".into());
@@ -1039,7 +1039,6 @@ fn main() {
                     &tape_rs::client::fdb::FdbClient::new(args.endpoints.clone())?,
                     &mut c,
                     args.library.as_deref(),
-                    command,
                 )?;
             }
             Cmd::Library {
@@ -1480,6 +1479,7 @@ mod inventory_cli_tests {
             vec!["tape", "objects", "TAPE00L8"],
             vec!["tape", "reconcile", "TAPE00L8"],
             vec!["tape", "blacklist", "TAPE00L8", "reason"],
+            vec!["library", "rescan", "--request", "original.json"],
         ] {
             let mut args = vec!["ltfsctl", "-e", "127.0.0.1:7401"];
             args.extend(old);

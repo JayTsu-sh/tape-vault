@@ -1059,7 +1059,34 @@ fn check_task(task: &Value, p: &ManagementRequestFile) -> Result<()> {
     requests::verify_task_for_request(&p.request, task)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum LibraryRescanSubmission {
+    Accepted(crate::management_task_id::ManagementTaskId),
+    InProgress(crate::management_task_id::ManagementTaskId),
+}
+
 impl FdbClient {
+    /// Submit a fresh scan unless the library already has a queued or running scan.
+    pub fn rescan_library(&self, library: &str) -> Result<LibraryRescanSubmission> {
+        use crate::management_task_id::ManagementTaskId;
+
+        let route = format!("{}/library/rescan", base(library)?);
+        let response = self.writer_request("POST", &route, None, &[])?;
+        let in_progress =
+            response.status == 409 && response.json()["error"] == "rescan_in_progress";
+        let receipt = parsed(response, &[if in_progress { 409 } else { 202 }])?;
+        let id = receipt["task_id"]
+            .as_str()
+            .and_then(|id| id.parse::<ManagementTaskId>().ok())
+            .filter(|id| id.library == library)
+            .ok_or_else(|| ClientError::Verification("扫描回执任务号无效或带库不符".into()))?;
+        Ok(if in_progress {
+            LibraryRescanSubmission::InProgress(id)
+        } else {
+            LibraryRescanSubmission::Accepted(id)
+        })
+    }
+
     pub fn management_task_by_id(
         &self,
         id: &crate::management_task_id::ManagementTaskId,

@@ -271,7 +271,12 @@ pub(super) async fn body_with_limit<T: serde::de::DeserializeOwned>(
     request: Request,
     limit: usize,
 ) -> Result<T, Box<Response>> {
-    let bytes = tokio::time::timeout(
+    let bytes = read_body(request, limit).await?;
+    serde_json::from_slice(&bytes).map_err(|_| bad("管理JSON字段无效、重复或超出类型范围"))
+}
+
+async fn read_body(request: Request, limit: usize) -> Result<axum::body::Bytes, Box<Response>> {
+    tokio::time::timeout(
         std::time::Duration::from_secs(10),
         axum::body::to_bytes(request.into_body(), limit),
     )
@@ -282,8 +287,7 @@ pub(super) async fn body_with_limit<T: serde::de::DeserializeOwned>(
             json!({"error":"body_timeout","detail":"管理请求体读取超时"}),
         )
     })?
-    .map_err(|_| bad("管理请求体读取失败或超过大小上限"))?;
-    serde_json::from_slice(&bytes).map_err(|_| bad("管理JSON字段无效、重复或超出类型范围"))
+    .map_err(|_| bad("管理请求体读取失败或超过大小上限"))
 }
 pub(super) fn canonical_id(text: &str) -> Result<Uuid, Box<Response>> {
     Uuid::parse_str(text)
@@ -544,6 +548,12 @@ pub(super) async fn rescan(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
+    use crate::managed_catalog::RescanAdmission;
+    use crate::management_task_id::ManagementTaskId;
+
+    if ctx.owner.is_none() {
+        return nodes::writer_unavailable("扫描提交需要带库 owner 服务");
+    }
     let _permit = match budget(&ctx) {
         Ok(p) => p,
         Err(_) => return nodes::writer_unavailable("管理并发已达上限"),
@@ -555,16 +565,49 @@ pub(super) async fn rescan(
         Ok(v) => v,
         Err(r) => return *r,
     };
-    if let Err(r) = namespace(request.headers(), expected) {
-        return *r;
+    let supplied_namespace = request.headers().contains_key(NAMESPACE);
+    if supplied_namespace && let Err(response) = namespace(request.headers(), expected) {
+        return *response;
     }
-    let envelope: RescanEnvelope = match body(request).await {
-        Ok(v) => v,
-        Err(r) => return *r,
+    let bytes = match read_body(request, 4096).await {
+        Ok(bytes) => bytes,
+        Err(response) => return *response,
     };
-    let intent = match crate::managed_catalog::ManagementRequest::parse(
-        serde_json::to_value(envelope).expect("validated envelope serializes"),
-    ) {
+    let simple = bytes.is_empty();
+    let value = if simple {
+        let window = match ctx
+            .catalog
+            .active_management_window(&serial, expected)
+            .await
+        {
+            Ok(window) => window,
+            Err(error) => return failure(error),
+        };
+        let id = match ManagementTaskId::new(
+            expected.route.namespace,
+            &serial,
+            window.accepting,
+            Uuid::new_v4(),
+        ) {
+            Ok(id) => id,
+            Err(error) => return invalid(error),
+        };
+        json!({"version":1,"library":serial,"namespace":id.namespace,"epoch":id.epoch,
+            "operation":id.operation,"change":{"kind":"library-rescan"}})
+    } else {
+        if !supplied_namespace {
+            return reply(
+                StatusCode::CONFLICT,
+                json!({"error":"namespace_changed","detail":"完整扫描请求须携带目录命名空间"}),
+            );
+        }
+        let envelope: RescanEnvelope = match serde_json::from_slice(&bytes) {
+            Ok(envelope) => envelope,
+            Err(_) => return invalid("管理JSON字段无效、重复或超出类型范围"),
+        };
+        serde_json::to_value(envelope).expect("validated envelope serializes")
+    };
+    let intent = match crate::managed_catalog::ManagementRequest::parse(value) {
         Ok(v) => v,
         Err(e) => return failure(e),
     };
@@ -573,9 +616,26 @@ pub(super) async fn rescan(
         .admit_changer_rescan(&serial, expected, &intent)
         .await
     {
-        Ok(task) => reply(StatusCode::ACCEPTED, task),
+        Ok(RescanAdmission::Accepted(task)) if !simple => reply(StatusCode::ACCEPTED, task),
+        Ok(RescanAdmission::Accepted(task)) => rescan_task_response(StatusCode::ACCEPTED, &task),
+        Ok(RescanAdmission::InProgress(task)) => rescan_conflict(&task),
         Err(error) => failure(error),
     }
+}
+
+pub(super) fn rescan_conflict(task: &Value) -> Response {
+    rescan_task_response(StatusCode::CONFLICT, task)
+}
+
+fn rescan_task_response(status: StatusCode, task: &Value) -> Response {
+    let id = match crate::management_task_id::ManagementTaskId::from_receipt(task) {
+        Ok(id) => id.to_string(),
+        Err(_) => return failure(CatalogError::Corrupt("扫描任务回执缺少有效任务号")),
+    };
+    if status == StatusCode::CONFLICT {
+        return reply(status, json!({"error":"rescan_in_progress","task_id":id}));
+    }
+    reply(status, json!({"task_id":id}))
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]

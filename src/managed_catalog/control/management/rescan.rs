@@ -4,6 +4,11 @@ use super::*;
 use crate::managed_catalog::drive_ownership::recall::{ready_changer_at, require_changer};
 use crate::managed_catalog::{ChangerRescanSample, DeviceClaim};
 
+pub(crate) enum RescanAdmission {
+    Accepted(Value),
+    InProgress(Value),
+}
+
 fn rescan_request(
     serial: &str,
     route: ActiveLibraryRoute,
@@ -181,7 +186,7 @@ impl ManagedCatalog {
         serial: &str,
         route: ActiveLibraryRoute,
         request: &ManagementRequest,
-    ) -> Result<Value> {
+    ) -> Result<RescanAdmission> {
         rescan_request(serial, route, request)?;
         self.db
             .run(|tr, _| async move {
@@ -208,7 +213,14 @@ impl ManagedCatalog {
                             if saved["fingerprint"] != request.fingerprint() {
                                 return Err(CatalogError::Invalid("管理请求身份已由不同参数使用"));
                             }
-                            return Ok(saved);
+                            return Ok(RescanAdmission::Accepted(saved));
+                        }
+                        // The queue entry survives the transition to running and
+                        // is cleared atomically on completion or cancellation.
+                        if let Some((_, task)) =
+                            queued_changer_task_at(&tr, ns, serial, "library-rescan").await?
+                        {
+                            return Ok(RescanAdmission::InProgress(task));
                         }
                         handoff::drive::require_admitting(&tr, ns, serial).await?;
                         if ready_changer_at(&tr, ns, serial).await?.is_none() {
@@ -219,6 +231,7 @@ impl ManagedCatalog {
                         }
                         enqueue_at(&tr, serial, request)
                             .await
+                            .map(RescanAdmission::Accepted)
                             .map_err(notifications::atomic_error)
                     }
                     .await,

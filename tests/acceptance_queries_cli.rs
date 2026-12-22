@@ -115,3 +115,66 @@ fn cluster_uses_node_discovery_and_errors_are_not_null_success() {
         "cluster HTTP failure must fail CLI"
     );
 }
+
+#[tokio::test]
+async fn all_library_rescan_continues_after_a_conflict_without_request_files() {
+    use axum::{
+        Router,
+        extract::Path,
+        http::StatusCode,
+        routing::{get, post},
+    };
+    use serde_json::{Value, json};
+
+    const A: &str = "22222222-2222-4222-8222-222222222222:A:1:33333333-3333-4333-8333-333333333333";
+    const B: &str = "22222222-2222-4222-8222-222222222222:B:1:44444444-4444-4444-8444-444444444444";
+    let router = Router::new()
+        .route(
+            "/admin/libraries",
+            get(|| async {
+                json!({"items":[{"library_serial":"A"},{"library_serial":"B"}]}).to_string()
+            }),
+        )
+        .route(
+            "/libraries/{serial}/admin/library/rescan",
+            post(
+                |Path(serial): Path<String>, body: axum::body::Bytes| async move {
+                    assert!(body.is_empty());
+                    match serial.as_str() {
+                        "A" => (
+                            StatusCode::CONFLICT,
+                            json!({"error":"rescan_in_progress","task_id":A}).to_string(),
+                        ),
+                        "B" => (StatusCode::ACCEPTED, json!({"task_id":B}).to_string()),
+                        _ => panic!("未预期的带库 {serial}"),
+                    }
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let state = std::env::temp_dir().join(format!("rescan-cli-{}", uuid::Uuid::new_v4()));
+    let state_dir = state.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+            .env("XDG_STATE_HOME", state_dir)
+            .args(["-e", &endpoint, "library", "rescan"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    server.abort();
+    assert!(!out.status.success());
+    let result: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+    assert_eq!(
+        result["requests"],
+        json!([
+            {"library":"A","error":"rescan_in_progress","task_id":A},
+            {"library":"B","task_id":B}
+        ])
+    );
+    assert!(!state.exists());
+}

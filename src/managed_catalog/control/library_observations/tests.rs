@@ -39,11 +39,19 @@ async fn setup(c: &ManagedCatalog) -> (Uuid, String, ActiveLibraryRoute) {
 }
 
 #[tokio::test]
-#[ignore = "需要隔离 FDB_TEST_CLUSTER；合成机械手声明及 FDB 巡检记录错误，不访问设备"]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用回环 HTTP 和合成机械手声明，不访问设备"]
 async fn changer_rescan_rolls_back_inventory_when_receipt_transaction_fails() {
+    use crate::client::{
+        ClientError,
+        fdb::{FdbClient, LibraryRescanSubmission},
+    };
+    use crate::daemon::http::catalog::{drive_ha_router, metadata_only_router};
+    use crate::managed_catalog::RescanAdmission;
+    use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
-    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
     let (ns, serial, route) = setup(&catalog).await;
     let tr = catalog.db.create_trx().unwrap();
     let mut active = routing::encode_active(route);
@@ -81,22 +89,75 @@ async fn changer_rescan_rolls_back_inventory_when_receipt_transaction_fails() {
         .confirm_recall_changer(&serial, route, claim)
         .await
         .unwrap();
-    let request = ManagementRequest::parse(json!({
-        "version":1,"library":serial,"namespace":ns,"epoch":1,"operation":Uuid::new_v4(),
-        "change":{"kind":"library-rescan"}
-    }))
-    .unwrap();
-    catalog
-        .admit_changer_rescan(&serial, route, &request)
-        .await
-        .unwrap();
+    let routes = BTreeMap::from([(serial.clone(), route)]);
+    let mut servers = Vec::new();
+    let mut addresses = Vec::new();
+    for router in [
+        metadata_only_router(catalog.clone(), routes.clone()),
+        drive_ha_router(
+            catalog.clone(),
+            routes.clone(),
+            Default::default(),
+            None,
+            Vec::new(),
+            Default::default(),
+        )
+        .unwrap(),
+        drive_ha_router(
+            catalog.clone(),
+            routes,
+            Default::default(),
+            None,
+            Vec::new(),
+            Default::default(),
+        )
+        .unwrap(),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        addresses.push(listener.local_addr().unwrap().to_string());
+        servers.push(tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap()
+        }));
+    }
+    let submit = |index: usize| {
+        let address = addresses[index].clone();
+        let library = serial.clone();
+        tokio::task::spawn_blocking(move || {
+            FdbClient::new([address])
+                .unwrap()
+                .with_timeouts(Duration::ZERO, Duration::from_secs(5))
+                .rescan_library(&library)
+        })
+    };
     assert!(
-        catalog
-            .begin_next_changer_rescan(&serial, route, claim)
-            .await
-            .unwrap()
-            .is_some()
+        matches!(submit(0).await.unwrap(), Err(ClientError::Rejected { status: 503, body })
+        if serde_json::from_str::<Value>(&body).unwrap()["dispatched"] == false)
     );
+    let (first, second) = tokio::join!(submit(1), submit(2));
+    let id = match (first.unwrap().unwrap(), second.unwrap().unwrap()) {
+        (LibraryRescanSubmission::Accepted(id), LibraryRescanSubmission::InProgress(existing))
+        | (LibraryRescanSubmission::InProgress(existing), LibraryRescanSubmission::Accepted(id)) => {
+            assert_eq!(id, existing);
+            id
+        }
+        _ => panic!("同库并发提交应只受理一次"),
+    };
+    let request = catalog
+        .begin_next_changer_rescan(&serial, route, claim)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.operation(), id.operation);
+    assert_eq!(
+        submit(2).await.unwrap().unwrap(),
+        LibraryRescanSubmission::InProgress(id)
+    );
+    for server in servers {
+        server.abort();
+    }
+    let mut competing = request.value().clone();
+    competing["operation"] = json!(Uuid::new_v4());
+    let competing = ManagementRequest::parse(competing).unwrap();
     let mut original = observation(&serial, claim.round);
     original["slot_layout"] = json!({"storage_start":1001,"ie_start":501});
     catalog
@@ -118,6 +179,12 @@ async fn changer_rescan_rolls_back_inventory_when_receipt_transaction_fails() {
         .unwrap_err();
     assert!(matches!(error.domain(), CatalogError::Corrupt(_)));
     assert_eq!(rows(&catalog, &keys).await, before);
+    let blocked = catalog
+        .admit_changer_rescan(&serial, route, &competing)
+        .await
+        .unwrap();
+    assert!(matches!(blocked, RescanAdmission::InProgress(task)
+        if task["operation"] == json!(request.operation()) && task["status"] == "running"));
     let tr = catalog.db.create_trx().unwrap();
     tr.clear(&monitor_key(ns, &serial));
     tr.commit().await.unwrap();
@@ -127,6 +194,38 @@ async fn changer_rescan_rolls_back_inventory_when_receipt_transaction_fails() {
         .unwrap();
     assert_eq!(receipt["status"], "succeeded");
     assert_eq!(receipt["result"]["captured_at"], changed["observed_at"]);
+    assert_eq!(
+        catalog
+            .active_library_inventory(&serial, route)
+            .await
+            .unwrap(),
+        Some(changed.clone())
+    );
+    assert!(matches!(
+        catalog.admit_changer_rescan(&serial, route, &competing).await.unwrap(),
+        RescanAdmission::Accepted(task)
+            if task["operation"] == json!(competing.operation()) && task["status"] == "queued"
+    ));
+    let next = catalog
+        .begin_next_changer_rescan(&serial, route, claim)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.operation(), competing.operation());
+    let failed = catalog
+        .complete_changer_rescan(
+            &serial,
+            route,
+            claim,
+            &next,
+            &ChangerRescanSample::Failed {
+                captured_at: "2026-11-05T00:00:30Z".into(),
+                error: "模拟库存采样失败".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed["status"], "failed");
     assert_eq!(
         catalog
             .active_library_inventory(&serial, route)
