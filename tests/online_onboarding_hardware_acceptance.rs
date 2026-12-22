@@ -33,6 +33,7 @@
 //! 环境变量：
 //! - `TAPE_RS_LAB_ONBOARD_ACCEPTANCE=1`
 //! - `TAPE_RS_LAB_KIND=physical|holo`
+//! - `TAPE_RS_LAB_FDB_CLUSTER=<上述 ltfsd 实际使用的隔离 FDB cluster 文件，必填，只读核对含隔离登记的清单>`
 //! - `TAPE_RS_LAB_ENDPOINTS=<逗号分隔的 HTTP 节点地址，如 10.10.2.71:7401,10.10.2.72:7401,10.10.2.73:7401>`
 //! - `TAPE_RS_LAB_CHANGER_SERIAL=<目标机械手序列号>`
 //! - `TAPE_RS_LAB_CHANGER_PORT=<可选，FC 多路径消歧 WWPN>`
@@ -90,6 +91,35 @@ fn require_zero_libraries(payload: &serde_json::Value) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(feature = "fdb")]
+async fn check_zero_library_start(
+    before: &serde_json::Value,
+    catalog: &tape_rs::managed_catalog::ManagedCatalog,
+) -> Result<(), String> {
+    require_zero_libraries(before)?;
+    // 活动路由会排除设备型号不完整的登记，但这些登记仍占用设备。
+    let managed = catalog
+        .list_managed_libraries()
+        .await
+        .map_err(|error| format!("核对 FDB 受管清单失败：{error}"))?;
+    if let Some(first) = managed.first() {
+        return Err(format!(
+            "零库验收要求 FDB 受管清单为空，已有带库 {}",
+            first.changer_serial
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "fdb")]
+fn boot_fdb_once() {
+    static BOOT: std::sync::Once = std::sync::Once::new();
+    BOOT.call_once(|| {
+        // FDB 网络每进程只能启动一次，供同一进程内的验收测试共用。
+        std::mem::forget(unsafe { foundationdb::boot() });
+    });
 }
 
 fn runtime_recovered(
@@ -364,7 +394,21 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
 
     // 验收前置检查必须在创建并提交纳管请求以及执行重启命令之前完成。
     let before = client.libraries().expect("查询初始 /admin/libraries 失败");
-    require_zero_libraries(&before).unwrap_or_else(|reason| panic!("{reason}"));
+    let file = std::env::var("TAPE_RS_LAB_FDB_CLUSTER")
+        .expect("须设置目标 ltfsd 使用的 TAPE_RS_LAB_FDB_CLUSTER");
+    assert!(
+        std::path::Path::new(&file).is_file(),
+        "须提供有效的隔离 FDB cluster 文件"
+    );
+    boot_fdb_once();
+    let catalog = tape_rs::managed_catalog::ManagedCatalog::open(Some(&file))
+        .expect("打开隔离 FDB 受管清单失败");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(check_zero_library_start(&before, &catalog))
+        .unwrap_or_else(|reason| panic!("{reason}"));
 
     // 2. 跨节点只读发现，确认目标候选带库可纳管
     let discovered = client
@@ -729,4 +773,51 @@ fn default_pr_checks_need_drive_evidence() {
     let error =
         validate_drive_pr(&[], &BTreeSet::from(["D1"]), &BTreeSet::new(), false).unwrap_err();
     assert!(error.contains("D1"));
+}
+
+#[cfg(all(feature = "fdb", feature = "onboarding-test-fixtures"))]
+#[tokio::test]
+#[ignore = "需要空白隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn isolated_registration_stops_zero_library_acceptance() {
+    use tape_rs::managed_catalog::{LibraryOnboardInput, ManagedCatalog};
+    use uuid::Uuid;
+    let file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    boot_fdb_once();
+    let catalog = ManagedCatalog::open(Some(&file)).unwrap();
+    let before = json!({"items":[]});
+    check_zero_library_start(&before, &catalog).await.unwrap();
+    let serial = Uuid::new_v4().to_string();
+    catalog
+        .admit_library_onboard(LibraryOnboardInput {
+            namespace: Uuid::new_v4(),
+            changer_serial: serial.clone(),
+            drive_serials: vec![format!("D-{serial}")],
+            name: None,
+            changer_target_port: None,
+            requested_changer_target_port: None,
+            auto_resume: None,
+        })
+        .await
+        .unwrap();
+    // 仅在隔离测试库内模拟旧格式登记缺失设备型号。
+    let db = foundationdb::Database::new(Some(&file)).unwrap();
+    let tr = db.create_trx().unwrap();
+    let mut key = b"tape-rs/catalog/22/\x84/L/".to_vec();
+    key.extend_from_slice(serial.as_bytes());
+    key.extend_from_slice(&[0, 0]);
+    let raw = tr.get(&key, false).await.unwrap().unwrap();
+    let mut entry: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    entry["device_models"] = json!({});
+    tr.set(&key, &serde_json::to_vec(&entry).unwrap());
+    tr.commit().await.unwrap();
+    assert!(
+        catalog
+            .list_active_managed_libraries()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(catalog.list_managed_libraries().await.unwrap().len(), 1);
+    let result = check_zero_library_start(&before, &catalog).await;
+    assert!(result.unwrap_err().contains(&serial));
 }
