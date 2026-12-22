@@ -1891,10 +1891,24 @@ fn recovery_summary_never_infers_an_empty_drive_from_a_missing_owner() {
     assert_eq!(summary, "已装卷核验完成");
 }
 
+fn current_not_ready(result: Result<()>) -> Result<Option<(u8, u8)>> {
+    match result {
+        Ok(()) => Ok(None),
+        Err(TapeError::ScsiCommand {
+            status: crate::scsi::sg_io::SCSI_STATUS_CHECK_CONDITION,
+            sense_key: 2,
+            asc,
+            ascq,
+            sense: Some(sense),
+        }) if sense.current_condition() == Some((2, asc, ascq)) => Ok(Some((asc, ascq))),
+        Err(error) => Err(error),
+    }
+}
+
 fn no_medium(device: &dyn ScsiTransport) -> Result<bool> {
     // A reset invalidates this acquisition even when the next TUR succeeds.
     let tape = TapeDrive::new(device);
-    match crate::scsi::transport::retry_unit_attention_if(
+    let result = crate::scsi::transport::retry_unit_attention_if(
         "驱动器介质探测",
         |error| {
             super::executor::operation_guard::confirmed_response(
@@ -1903,38 +1917,17 @@ fn no_medium(device: &dyn ScsiTransport) -> Result<bool> {
             )
         },
         || tape.test_unit_ready_once(),
-    ) {
-        Err(TapeError::ScsiCommand {
-            sense_key: 2,
-            asc: 0x3a,
-            ascq: 0,
-            ..
-        }) => Ok(true),
-        Err(TapeError::ScsiCommand { sense_key: 2, .. }) | Ok(_) => Ok(false),
-        Err(error) => Err(error),
-    }
+    );
+    Ok(current_not_ready(result)? == Some((0x3a, 0)))
 }
 
 fn observed_media_unthreaded(tape: &TapeDrive<'_>) -> Result<bool> {
-    match tape.test_unit_ready_once() {
-        // IBM LTO reports 04/02 with a cartridge parked for the robot.
-        // Callers use this to settle an issued UNLOAD. A MOVE also requires
-        // the changer to verify the original cartridge identity and Access.
-        Err(TapeError::ScsiCommand {
-            sense_key: 2,
-            asc: 0x04,
-            ascq: 0x02,
-            ..
-        })
-        | Err(TapeError::ScsiCommand {
-            sense_key: 2,
-            asc: 0x3a,
-            ascq: 0,
-            ..
-        }) => Ok(true),
-        Err(TapeError::ScsiCommand { sense_key: 2, .. }) | Ok(()) => Ok(false),
-        Err(error) => Err(error),
-    }
+    // IBM LTO reports 04/02 with a cartridge parked for the robot.
+    // MOVE still requires the original cartridge identity and Access.
+    Ok(matches!(
+        current_not_ready(tape.test_unit_ready_once())?,
+        Some((0x04, 0x02) | (0x3a, 0))
+    ))
 }
 
 #[cfg(test)]
