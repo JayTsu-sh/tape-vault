@@ -560,9 +560,7 @@ pub(super) async fn eligible_homes(
             .storage_start
             .checked_add(offset)
             .ok_or(CatalogError::Corrupt("原存储槽布局越界"))?;
-        if !inventory.occupied_storage.contains(&address)
-            && !inventory.unavailable_storage.contains(&address)
-        {
+        if !inventory.storage_blocked(address) {
             candidates.push(address);
         }
     }
