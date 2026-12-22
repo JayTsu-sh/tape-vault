@@ -16,7 +16,7 @@ use crate::scsi::{
 };
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicUsize, Ordering},
     mpsc::{self, Receiver},
 };
 use std::time::{Duration, Instant};
@@ -149,9 +149,20 @@ async fn snapshot_stop_preserves_same_node_quiescence_for_both_actors() {
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；模拟唯一可见驱动器恢复前的 PR IN 失败"]
 async fn first_drive_recovery_retries_on_same_node_after_pr_in_failure() {
+    drive_recovery_fault(false).await;
+}
+
+#[tokio::test]
+#[ignore = "隔离 FDB 和模拟驱动器，恢复准入后失败"]
+async fn admitted_drive_recovery_pr_error_blocks_current_claim() {
+    drive_recovery_fault(true).await;
+}
+
+async fn drive_recovery_fault(after_admission: bool) {
+    use crate::managed_catalog::{LibraryOnboardInput, LibraryOnboardOutcome, LibraryOnboardPhase};
     struct PreRecoveryPrInFailure {
         inner: SimTransport,
-        fail_next: Arc<AtomicBool>,
+        fail_next: Arc<AtomicUsize>,
     }
 
     impl ScsiTransport for PreRecoveryPrInFailure {
@@ -173,7 +184,12 @@ async fn first_drive_recovery_retries_on_same_node_after_pr_in_failure() {
 
         fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout: u32) -> Result<ScsiResult> {
             if cdb[0] == cdb::opcode::PERSISTENT_RESERVE_IN
-                && self.fail_next.swap(false, Ordering::AcqRel)
+                && self
+                    .fail_next
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                        value.checked_sub(1)
+                    })
+                    == Ok(1)
             {
                 return Err(TapeError::ScsiHost(3));
             }
@@ -192,19 +208,42 @@ async fn first_drive_recovery_retries_on_same_node_after_pr_in_failure() {
     let namespace = Uuid::new_v4();
     let serial = format!("RECOVER-PR-{namespace}");
     let drive_serial = format!("DRV-{namespace}");
-    let route = catalog
-        .onboard_test_library_with_drives(&serial, namespace, &[&drive_serial])
-        .await
-        .unwrap();
+    let route = if after_admission {
+        let LibraryOnboardOutcome::Admitted { library, route, .. } = catalog
+            .admit_library_onboard(LibraryOnboardInput {
+                changer_serial: serial.clone(),
+                namespace,
+                drive_serials: vec![drive_serial.clone()],
+                name: None,
+                changer_target_port: None,
+                requested_changer_target_port: None,
+                auto_resume: Some(false),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        catalog
+            .confirm_onboard_raft_registration(&library.to_library_config())
+            .await
+            .unwrap();
+        route
+    } else {
+        catalog
+            .onboard_test_library_with_drives(&serial, namespace, &[&drive_serial])
+            .await
+            .unwrap()
+    };
     let library = SimLibrary::with_serials(serial.clone(), vec![drive_serial.clone()], 2, 1);
     let control = DeviceCatalog {
-        catalog,
-        serial,
+        catalog: catalog.clone(),
+        serial: serial.clone(),
         route,
         storage: Default::default(),
     };
     let (events, received) = mpsc::channel();
-    let failure = Arc::new(AtomicBool::new(false));
+    let failure = Arc::new(AtomicUsize::new(0));
     let node = 2;
     let (actor, _) = drive::spawn_drive_actor(
         control,
@@ -260,7 +299,16 @@ async fn first_drive_recovery_retries_on_same_node_after_pr_in_failure() {
         );
 
         grant(Phase::Execution);
-        failure.store(round == 700, Ordering::Release);
+        failure.store(
+            if round != 700 {
+                0
+            } else if after_admission {
+                2
+            } else {
+                1
+            },
+            Ordering::Release,
+        );
         actor.exec.send(ExecRequest::Recover { round }).unwrap();
         let event = next();
         if round == 700 {
@@ -268,7 +316,18 @@ async fn first_drive_recovery_retries_on_same_node_after_pr_in_failure() {
                 matches!(event, ExecEvent::Lost { round: 700, .. }),
                 "{event:?}"
             );
-            assert!(!failure.load(Ordering::Acquire));
+            assert_eq!(failure.load(Ordering::Acquire), 0);
+            if after_admission {
+                let record = catalog
+                    .get_library_onboard_by_serial(&serial)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(record.namespace, namespace);
+                assert_eq!(record.phase, LibraryOnboardPhase::Blocked, "{record:?}");
+                assert!(record.reason.unwrap().starts_with("drive_recover_failed"));
+                break;
+            }
         } else {
             assert!(
                 matches!(event, ExecEvent::Serving { round: 701, .. }),
@@ -278,7 +337,7 @@ async fn first_drive_recovery_retries_on_same_node_after_pr_in_failure() {
     }
 
     let status = reservation::read_handoff_status(&library.drive_as(0, u32::from(node))).unwrap();
-    let key = ReservationKey::new(node, 701).0;
+    let key = ReservationKey::new(node, if after_admission { 700 } else { 701 }).0;
     assert_eq!(status.keys, [key]);
     assert_eq!(
         status.holder,
