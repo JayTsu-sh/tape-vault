@@ -1460,6 +1460,87 @@ pub(super) async fn queued_returns(
     Ok(returns)
 }
 
+// Admission needs complete, validated conflict evidence. Unlike the
+// scheduler, it cannot skip an unprovable record in the same physical library.
+async fn strict_return_sources(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    domain: Uuid,
+) -> Result<BTreeSet<u16>> {
+    let page = read_page(
+        tr,
+        &physical_key(serial, b'q', &[]),
+        None,
+        MAX_WAITING_ITEMS,
+        false,
+    )
+    .await?;
+    if page.next.is_some() {
+        return Err(CatalogError::Corrupt("共享 MOVE 等待队列超过上限"));
+    }
+    prove_return_sources(tr, ns, serial, domain, &page.items).await
+}
+
+async fn prove_return_sources(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    domain: Uuid,
+    rows: &[(Vec<u8>, Vec<u8>)],
+) -> Result<BTreeSet<u16>> {
+    let checks = futures_util::future::join_all(rows.iter().map(|(key, raw)| async {
+        let (item, _, _) = dispatch::validated_waiter(tr, ns, serial, domain, key, raw).await?;
+        Ok::<_, CatalogError>(item.handoff.map(|(address, _)| address))
+    }))
+    .await;
+    let mut sources = BTreeSet::new();
+    let mut unprovable = None;
+    for check in checks {
+        match check {
+            Ok(Some(address)) => {
+                sources.insert(address);
+            }
+            Ok(None) => {}
+            Err(error)
+                if matches!(
+                    error.domain(),
+                    CatalogError::Corrupt(_) | CatalogError::Incomplete
+                ) =>
+            {
+                unprovable.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    match unprovable {
+        Some(error) => Err(error),
+        None => Ok(sources),
+    }
+}
+
+pub(super) async fn require_batch_return_source_free(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    domain: Uuid,
+    address: u16,
+) -> Result<()> {
+    match strict_return_sources(tr, ns, serial, domain).await {
+        Ok(sources) if !sources.contains(&address) => Ok(()),
+        Ok(_) => Err(CatalogError::PoolBusy),
+        Err(error)
+            if matches!(
+                error.domain(),
+                CatalogError::Corrupt(_) | CatalogError::Incomplete
+            ) =>
+        {
+            Err(CatalogError::PoolBusy)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn queue_key(serial: &str, order: u64) -> Vec<u8> {
     physical_key(serial, b'q', &order.to_be_bytes())
 }
@@ -1496,16 +1577,109 @@ pub(super) fn batch_operation_key(serial: &str, operation: Uuid) -> Vec<u8> {
     physical_key(serial, 0x1b, operation.as_bytes())
 }
 
-async fn queue_item(
+struct Submission<'a> {
+    return_libraries: BTreeSet<&'a str>,
+    // None means that this library cannot prove its waiting source claims.
+    claimed: BTreeMap<&'a str, Option<BTreeSet<u16>>>,
+}
+
+impl<'a> Submission<'a> {
+    fn new(prepared: &'a PreparedBatch) -> Self {
+        let return_libraries = prepared
+            .items
+            .iter()
+            .filter(|item| {
+                let resolution = &item.resolution;
+                resolution.inbound.is_some()
+                    || resolution
+                        .source
+                        .as_ref()
+                        .is_some_and(|source| source.returning.is_some())
+            })
+            .filter_map(|item| {
+                item.resolution
+                    .scope
+                    .as_ref()
+                    .map(|scope| scope.library_serial.as_str())
+            })
+            .collect();
+        Self {
+            return_libraries,
+            claimed: BTreeMap::new(),
+        }
+    }
+
+    // Initialize before the first queue mutation for this library, so that
+    // every row being validated has a durable parent from an earlier batch.
+    async fn initialize(
+        &mut self,
+        tr: &Transaction,
+        ns: Uuid,
+        serial: &'a str,
+        domain: Uuid,
+        rows: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<()> {
+        if self.return_libraries.contains(serial) && !self.claimed.contains_key(serial) {
+            let sources = match prove_return_sources(tr, ns, serial, domain, rows).await {
+                Ok(sources) => Some(sources),
+                Err(error)
+                    if matches!(
+                        error.domain(),
+                        CatalogError::Corrupt(_) | CatalogError::Incomplete
+                    ) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            self.claimed.insert(serial, sources);
+        }
+        Ok(())
+    }
+}
+
+async fn queue_item<'a>(
     tr: &Transaction,
-    serial: &str,
+    ns: Uuid,
+    serial: &'a str,
     item: &QueuedItem,
     target: Option<u16>,
+    submission: &mut Submission<'a>,
 ) -> Result<BatchItemResult> {
     let prefix = physical_key(serial, b'q', &[]);
     let current = read_page(tr, &prefix, None, MAX_WAITING_ITEMS, false).await?;
     if current.items.len() >= MAX_WAITING_ITEMS {
         return Ok(BatchItemResult::reject("waiting_queue_full"));
+    }
+    submission
+        .initialize(tr, ns, serial, item.domain, &current.items)
+        .await?;
+    if let Some((address, _)) = item.handoff {
+        if submission
+            .claimed
+            .get(serial)
+            .and_then(Option::as_ref)
+            .is_none_or(|sources| sources.contains(&address))
+        {
+            return Ok(BatchItemResult::reject("source_busy"));
+        }
+        if let Err(error) = intake::waiting::require_free(tr, serial, address).await {
+            if matches!(error.domain(), CatalogError::PoolBusy) {
+                return Ok(BatchItemResult::reject("source_busy"));
+            }
+            return Err(error);
+        }
+        if intake::pending_at(tr, ns, serial)
+            .await?
+            .is_some_and(|task| task.plan.source.address == address)
+            || dispatch::dispatch_at(tr, ns, serial)
+                .await?
+                .is_some_and(|gate| {
+                    gate.returning.is_some() && gate.binding.plan.destination.address == address
+                })
+        {
+            return Ok(BatchItemResult::reject("source_busy"));
+        }
     }
     let operation = batch_operation_key(serial, item.item);
     if tr.get(&operation, false).await?.is_some()
@@ -1526,6 +1700,14 @@ async fn queue_item(
         .ok_or(CatalogError::Corrupt("共享出库等槽顺序超限"))?;
     tr.set(&sequence, &order.to_be_bytes());
     write(tr, &queue_key(serial, order), item)?;
+    if let Some((address, _)) = item.handoff {
+        submission
+            .claimed
+            .get_mut(serial)
+            .and_then(Option::as_mut)
+            .ok_or(CatalogError::Corrupt("共享收回来源证明缺失"))?
+            .insert(address);
+    }
     Ok(BatchItemResult {
         state: BatchItemState::WaitingResource,
         reason: None,
@@ -1559,13 +1741,14 @@ async fn already_there(
     })
 }
 
-async fn accept_item(
+async fn accept_item<'a>(
     tr: &Transaction,
     routes: &BTreeMap<String, ActiveLibraryRoute>,
-    prepared: &PreparedBatch,
+    prepared: &'a PreparedBatch,
     index: usize,
     proofs: &BTreeMap<String, Uuid>,
     now: i64,
+    submission: &mut Submission<'a>,
 ) -> Result<BatchItemResult> {
     let original = &prepared.items[index];
     let barcode = &prepared.request.barcodes[index];
@@ -1621,9 +1804,11 @@ async fn accept_item(
         };
         return queue_item(
             tr,
+            ns,
             serial,
             &queued,
             (!task.select_on_dispatch).then_some(task.plan.destination.address),
+            submission,
         )
         .await;
     }
@@ -1667,7 +1852,15 @@ async fn accept_item(
             batch: prepared.batch_id,
             item: original.item_id,
         };
-        let result = queue_item(tr, serial, &queued, Some(path.plan.destination.address)).await?;
+        let result = queue_item(
+            tr,
+            ns,
+            serial,
+            &queued,
+            Some(path.plan.destination.address),
+            submission,
+        )
+        .await?;
         if result.state == BatchItemState::WaitingResource {
             path.bind_mount(tr, serial).await?;
         }
@@ -1726,7 +1919,7 @@ async fn accept_item(
         batch: prepared.batch_id,
         item: original.item_id,
     };
-    queue_item(tr, serial, &queued, None).await
+    queue_item(tr, ns, serial, &queued, None, submission).await
 }
 
 impl ManagedCatalog {
@@ -1771,9 +1964,19 @@ impl ManagedCatalog {
                             }
                             let now = chrono::Utc::now().timestamp();
                             let mut items = Vec::with_capacity(prepared.items.len());
+                            let mut submission = Submission::new(&prepared);
                             for index in 0..prepared.items.len() {
                                 items.push(
-                                    accept_item(&tr, routes, &prepared, index, proofs, now).await?,
+                                    accept_item(
+                                        &tr,
+                                        routes,
+                                        &prepared,
+                                        index,
+                                        proofs,
+                                        now,
+                                        &mut submission,
+                                    )
+                                    .await?,
                                 );
                             }
                             let batch = AcceptedBatch {
@@ -3479,6 +3682,94 @@ async fn mixed_home_batch_isolates_damaged_drive_and_inbound_history() {
             }
         }
         assert!(items[2].source.is_some(), "{:?}", items[2].reason);
+        if !damage_before_prepare {
+            let mut first_batch = None;
+            for attempt in 0..2 {
+                let mut returning = request.clone();
+                returning.request_id = Uuid::new_v4();
+                returning.barcodes = vec![inbound_barcode.into()];
+                let preview = catalog
+                    .preview_move_batch(&routes, principal, &returning)
+                    .await
+                    .unwrap();
+                let prepared = catalog
+                    .prepare_move_batch(&routes, principal, &returning, &preview, &BTreeSet::new())
+                    .await
+                    .unwrap();
+                let proofs = serde_json::from_value(prepared["source_proofs"].clone()).unwrap();
+                let preview = catalog
+                    .preview_prepared_move_batch(principal, &returning)
+                    .await
+                    .unwrap();
+                let (result, _) = catalog
+                    .submit_move_batch(&routes, principal, &returning, &preview, &proofs)
+                    .await
+                    .unwrap();
+                if attempt == 0 {
+                    assert_eq!(result["items"][0]["state"], "waiting_resource", "{result}");
+                    first_batch = Some(
+                        Uuid::parse_str(
+                            result["batch_id"]
+                                .as_str()
+                                .unwrap()
+                                .strip_prefix("batch-")
+                                .unwrap(),
+                        )
+                        .unwrap(),
+                    );
+                } else {
+                    assert_eq!(result["items"][0]["state"], "rejected", "{result}");
+                    assert_eq!(result["items"][0]["reason"], "source_busy", "{result}");
+                }
+            }
+            let mut direct = items[1].inbound.as_ref().unwrap().request.clone();
+            direct.request_id = Uuid::new_v4();
+            let admission = catalog
+                .ie_intake_preview(&serial, route, domain, principal, inbound_barcode, &direct)
+                .await
+                .unwrap();
+            assert!(matches!(catalog.request_ie_intake(route, &admission).await,
+                Err(error) if matches!(error.domain(), CatalogError::PoolBusy)));
+            catalog
+                .cancel_move_batch(domain, principal, first_batch.unwrap(), None)
+                .await
+                .unwrap()
+                .unwrap();
+            let bad_queue = queue_key(&serial, 0);
+            let tr = catalog.db.create_trx().unwrap();
+            tr.set(&bad_queue, b"invalid waiting row");
+            tr.commit().await.unwrap();
+            let mut mixed = request.clone();
+            mixed.request_id = Uuid::new_v4();
+            mixed.barcodes = vec![inbound_barcode.into(), healthy_barcode.into()];
+            let preview = catalog
+                .preview_move_batch(&routes, principal, &mixed)
+                .await
+                .unwrap();
+            let prepared = catalog
+                .prepare_move_batch(&routes, principal, &mixed, &preview, &BTreeSet::new())
+                .await
+                .unwrap();
+            let proofs = serde_json::from_value(prepared["source_proofs"].clone()).unwrap();
+            let preview = catalog
+                .preview_prepared_move_batch(principal, &mixed)
+                .await
+                .unwrap();
+            let (accepted, _) = catalog
+                .submit_move_batch(&routes, principal, &mixed, &preview, &proofs)
+                .await
+                .unwrap();
+            assert_eq!(accepted["items"][0]["state"], "rejected", "{accepted}");
+            assert_eq!(accepted["items"][0]["reason"], "source_busy", "{accepted}");
+            assert_eq!(accepted["items"][1]["state"], "succeeded", "{accepted}");
+            let tr = catalog.db.create_trx().unwrap();
+            assert_eq!(
+                tr.get(&bad_queue, false).await.unwrap().as_deref(),
+                Some(b"invalid waiting row".as_slice())
+            );
+            tr.clear(&bad_queue);
+            tr.commit().await.unwrap();
+        }
         let prepared = catalog
             .prepare_move_batch(&routes, principal, &request, &preview, &BTreeSet::new())
             .await
@@ -3544,4 +3835,109 @@ async fn mixed_home_batch_isolates_damaged_drive_and_inbound_history() {
             matches!(catalog.preview_move_batch(&routes, principal, &next).await, Err(error) if matches!(error.domain(), CatalogError::Corrupt(_)))
         );
     }
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn return_admission_isolates_unprovable_queue_by_physical_library() {
+    use super::tests::physical_library_in;
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let domain = Uuid::new_v4();
+    let (bad, _, bad_ns, _, _) = physical_library_in(&catalog, domain).await;
+    let (good, _, good_ns, _, _) = physical_library_in(&catalog, domain).await;
+    let principal = Uuid::new_v4();
+    let batch = Uuid::new_v4();
+    let item = |handoff| QueuedItem {
+        domain,
+        principal,
+        batch,
+        item: Uuid::new_v4(),
+        handoff,
+    };
+    let dangling = item(None);
+    let dangling_key = queue_key(&bad, 1);
+    let tr = catalog.db.create_trx().unwrap();
+    write(&tr, &dangling_key, &dangling).unwrap();
+    tr.commit().await.unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    let mut submission = Submission {
+        return_libraries: BTreeSet::from([bad.as_str(), good.as_str()]),
+        claimed: BTreeMap::new(),
+    };
+    let first = queue_item(
+        &tr,
+        bad_ns,
+        &bad,
+        &item(Some((101, Uuid::new_v4()))),
+        None,
+        &mut submission,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.reason.as_deref(), Some("source_busy"));
+    // The unaffected library can queue an ordinary export before its first return.
+    let ordinary = queue_item(&tr, good_ns, &good, &item(None), None, &mut submission)
+        .await
+        .unwrap();
+    assert!(ordinary.state == BatchItemState::WaitingResource);
+    let first = queue_item(
+        &tr,
+        good_ns,
+        &good,
+        &item(Some((101, Uuid::new_v4()))),
+        None,
+        &mut submission,
+    )
+    .await
+    .unwrap();
+    assert!(first.state == BatchItemState::WaitingResource);
+    let duplicate = queue_item(
+        &tr,
+        good_ns,
+        &good,
+        &item(Some((101, Uuid::new_v4()))),
+        None,
+        &mut submission,
+    )
+    .await
+    .unwrap();
+    assert_eq!(duplicate.reason.as_deref(), Some("source_busy"));
+    let independent = queue_item(
+        &tr,
+        good_ns,
+        &good,
+        &item(Some((102, Uuid::new_v4()))),
+        None,
+        &mut submission,
+    )
+    .await
+    .unwrap();
+    assert!(independent.state == BatchItemState::WaitingResource);
+    assert!(
+        read::<QueuedItem>(&tr, &dangling_key)
+            .await
+            .unwrap()
+            .as_ref()
+            == Some(&dangling)
+    );
+    assert_eq!(
+        read_page(&tr, &physical_key(&bad, b'q', &[]), None, 101, false)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+    assert_eq!(
+        read_page(&tr, &physical_key(&good, b'q', &[]), None, 101, false)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        3
+    );
+    // The public batch submit writes the parent before commit; this test
+    // leaves its internal queue-only transaction uncommitted.
 }

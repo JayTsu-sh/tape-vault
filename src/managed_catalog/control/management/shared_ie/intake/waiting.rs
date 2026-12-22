@@ -306,6 +306,7 @@ pub(super) async fn enqueue(
     let id = wait.request.request_id;
     let ns = wait.namespace;
     let source = wait.source;
+    batches::require_batch_return_source_free(tr, ns, serial, wait.domain, source).await?;
     if read_page(tr, &physical_key(serial, 0x04, &[]), None, 256, false)
         .await?
         .items
