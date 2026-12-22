@@ -2395,7 +2395,7 @@ impl FcNodeEvidence {
             if missing_drive_pr(drive)
                 || !record.drive_serials.contains(&drive.serial)
                 || drive.paths.len() != 1
-                || !discover::drive_transport_ready(&drive.paths[0])
+                || !discover::path_transport_ready(&drive.paths[0])
                 || unresolved(&spec)
             {
                 continue;
@@ -2432,7 +2432,11 @@ impl FcNodeEvidence {
                 .iter()
                 .filter(|p| p.fc_target_port.as_ref() == Some(port));
             let Some(path) = paths.next() else { continue };
+            // Only reopen a path that was bindable on this node. Keep its
+            // original inventory and PR observations in the report so that
+            // verify_fc_observations still rejects missing or conflicting proof.
             if paths.next().is_some()
+                || !discover::path_transport_ready(path)
                 || unresolved(&spec)
                 || changer
                     .paths
@@ -3980,6 +3984,15 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "隔离 FDB 和模拟 FC"]
+    async fn fc_switch_checks_unbindable_changer_observation() {
+        let _network = unsafe { foundationdb::boot() };
+        for different in [true, false] {
+            exercise_split_probe(false, Some(true), SplitFault::ChangerAlias(different)).await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "隔离 FDB 和模拟 FC"]
     async fn fc_switch_isolates_failed_port_pr_in() {
         let _network = unsafe { foundationdb::boot() };
         for known in [false, true] {
@@ -4035,6 +4048,7 @@ mod tests {
 
     #[derive(Clone, Copy, PartialEq)]
     enum SplitFault {
+        ChangerAlias(bool),
         Foreign,
         None,
         Initial,
@@ -4210,7 +4224,7 @@ mod tests {
             use crate::scsi::{
                 device::ScsiResult, onboarding_test_fixture::SimTransport, transport::ScsiTransport,
             };
-            struct Alternate(SimTransport, SimTransport);
+            struct Alternate(SimTransport, SimTransport, bool);
             impl ScsiTransport for Alternate {
                 fn identity(&self) -> &str {
                     self.0.identity()
@@ -4219,7 +4233,11 @@ mod tests {
                     self.0.pr_initiator_port()
                 }
                 fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
-                    self.0.pr_target_port()
+                    let mut port = self.0.pr_target_port()?;
+                    if self.2 {
+                        port.relative_id = Some(0);
+                    }
+                    Some(port)
                 }
                 fn execute_no_data(&self, _: &[u8], _: u32) -> crate::error::Result<ScsiResult> {
                     panic!("仅取证")
@@ -4245,9 +4263,43 @@ mod tests {
                     }
                 }
             }
+            if let SplitFault::ChangerAlias(different) = fault {
+                let alias = if different {
+                    let other = SimLibrary::with_serials(serial.clone(), drives.clone(), 2, 1);
+                    other.enable_changer_pr();
+                    reservation::fence(
+                        &other.changer_as(1),
+                        DeviceClaim { node: 1, round: 11 }.reservation(),
+                    )
+                    .unwrap();
+                    other
+                } else {
+                    lib.clone()
+                };
+                alias.set_changer_pr_nexus(3, 0x5000000000000003, 2);
+                topology.attach_custom(
+                    2,
+                    "/dev/sg22",
+                    Some(serial.clone()),
+                    Some(alternate),
+                    move || {
+                        Ok(Box::new(Alternate(
+                            alias.changer_as(3),
+                            alias.changer_as(1),
+                            true,
+                        )))
+                    },
+                );
+            }
             topology.attach_custom(1, "/dev/sg12", Some(serial.clone()), Some(alternate), {
                 let lib = lib.clone();
-                move || Ok(Box::new(Alternate(lib.changer_as(2), lib.changer_as(1))))
+                move || {
+                    Ok(Box::new(Alternate(
+                        lib.changer_as(2),
+                        lib.changer_as(1),
+                        false,
+                    )))
+                }
             });
 
             topology.attach_drive(1, "/dev/sg11", &lib, 0, 1, None);
@@ -4346,7 +4398,7 @@ mod tests {
         };
         let mut local = node_config(1);
         let mut servers = Vec::new();
-        if holder_known.is_none() {
+        if holder_known.is_none() || matches!(fault, SplitFault::ChangerAlias(_)) {
             for id in [2, 3] {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 local
@@ -4409,7 +4461,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        if fault != SplitFault::None || holder_known == Some(false) {
+        if !matches!(fault, SplitFault::None | SplitFault::ChangerAlias(false))
+            || holder_known == Some(false)
+        {
             assert_eq!(current.changer_target_port.as_deref(), Some(original));
             assert_eq!(current.phase, LibraryOnboardPhase::Blocked);
             assert_eq!(
