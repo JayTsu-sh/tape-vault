@@ -527,6 +527,8 @@ impl Worker {
         file_count: u64,
         uploads: &[ActiveMediaUpload],
     ) -> std::result::Result<(), ReadError> {
+        // Only a newly verified and published write may renew this label proof.
+        active.recalled_label = None;
         let lost = |error: TapeError| ReadError::Lost(error.to_string());
         let control = &self.control;
         let intents: Vec<_> = uploads.iter().map(|upload| upload.intent.clone()).collect();
@@ -610,7 +612,17 @@ impl Worker {
                 .map_err(lost)?;
             let volume = committed.into_volume();
             let index = ActiveIndexIdentity::from(volume.committed_index_construct());
+            let label = volume.label().clone();
             active.session = volume.into_session();
+            let witness =
+                super::super::media_read::MountedReadLabel::witnessed(label, &active.device);
+            if active
+                .session
+                .as_ref()
+                .is_some_and(|session| session.matches_device(&active.device, key))
+            {
+                active.recalled_label = witness;
+            }
             Ok(index)
         }
         .await;

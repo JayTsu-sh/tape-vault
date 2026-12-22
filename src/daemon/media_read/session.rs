@@ -42,7 +42,8 @@ pub(crate) struct ReadSession {
     head: ActiveLoadedVolumeHead,
 }
 
-/// The label read during this request's guarded cold mount.
+/// A label witnessed during a guarded cold mount or a successfully
+/// published, clean write session on this exact device execution.
 pub(crate) struct MountedReadLabel {
     label: LtfsLabel,
     device: String,
@@ -565,7 +566,7 @@ impl ActiveMediaReader<'_> {
                                         if timing.is_some() {
                                             tracked.time_body_from_position();
                                         }
-                                        drive.locate(partition, block, true)?;
+                                        drive.locate_if_needed(partition, block)?;
                                     }
                                     if !window_allowed || !body_pr_window_enabled() {
                                         return writer
@@ -615,7 +616,7 @@ impl ActiveMediaReader<'_> {
                             if timing.is_some() {
                                 tracked.time_body_from_position();
                             }
-                            drive.locate(partition, block, true)?;
+                            drive.locate_if_needed(partition, block)?;
                         }
                         writer.read_records(record_size as usize, |buffer| drive.read_block(buffer))
                     },
