@@ -2002,35 +2002,62 @@ impl<'a> LtfsVolume<'a> {
             let result = self.drive.with_fixed_batches(
                 || Ok(()),
                 || {
-                    let mut buffer = crate::scsi::buffer::TransferBuffer::try_new(batch_bytes)
-                        .map_err(|_| TapeError::NotReady("无法分配批量写带缓冲区".into()))?;
-                    for _ in 0..size / batch_bytes as u64 {
-                        for record in buffer
-                            .as_mut_slice()
-                            .chunks_exact_mut(self.block_size as usize)
-                        {
-                            let block = source.next_block()?.ok_or_else(|| {
-                                TapeError::Ltfs("上传正文在固定块批次中提前结束".into())
+                    use crate::scsi::buffer::TransferBuffer;
+                    use std::sync::mpsc::sync_channel;
+
+                    let allocate = || {
+                        TransferBuffer::try_new(batch_bytes)
+                            .map_err(|_| TapeError::NotReady("无法分配批量写带缓冲区".into()))
+                    };
+                    let mut buffer = allocate()?;
+                    let mut standby = Some(allocate()?);
+                    std::thread::scope(|scope| {
+                        let (written, completed) = sync_channel::<TransferBuffer>(1);
+                        let (recycle, available) = sync_channel(2);
+                        let md5 = &mut md5;
+                        let sha256 = &mut sha256;
+                        // The digest worker owns the exact successfully written
+                        // buffer. It returns it only after hashing in tape order.
+                        let worker = std::thread::Builder::new()
+                            .name("ltfsd-write-digest".into())
+                            .spawn_scoped(scope, move || {
+                                while let Ok(buffer) = completed.recv() {
+                                    if let Some(hash) = md5.as_mut() {
+                                        hash.update(buffer.as_slice());
+                                    }
+                                    if let Some(hash) = sha256.as_mut() {
+                                        hash.update(buffer.as_slice());
+                                    }
+                                    if recycle.send(buffer).is_err() {
+                                        break;
+                                    }
+                                }
                             })?;
-                            if block.len() != record.len() {
-                                return Err(TapeError::InvalidResponse {
-                                    expected: record.len(),
-                                    actual: block.len(),
-                                });
+                        let stopped =
+                            || TapeError::Io(std::io::Error::other("写带摘要线程异常退出"));
+                        let transfer = (|| {
+                            for _ in 0..size / batch_bytes as u64 {
+                                source.fill_fixed_batch(
+                                    buffer.as_mut_slice(),
+                                    self.block_size as usize,
+                                )?;
+                                self.drive.write_fixed_batch(buffer.as_slice())?;
+                                written.send(buffer).map_err(|_| stopped())?;
+                                buffer = match standby.take() {
+                                    Some(buffer) => buffer,
+                                    None => available.recv().map_err(|_| stopped())?,
+                                };
+                                byte_count += batch_bytes as u64;
+                                cur_block += (batch_bytes / self.block_size as usize) as u64;
                             }
-                            record.copy_from_slice(block);
-                        }
-                        self.drive.write_fixed_batch(buffer.as_slice())?;
-                        if let Some(hash) = md5.as_mut() {
-                            hash.update(buffer.as_slice());
-                        }
-                        if let Some(hash) = sha256.as_mut() {
-                            hash.update(buffer.as_slice());
-                        }
-                        byte_count += batch_bytes as u64;
-                        cur_block += (batch_bytes / self.block_size as usize) as u64;
-                    }
-                    Ok(())
+                            Ok(())
+                        })();
+                        // There are only two buffers and two recycle slots.
+                        // Joining drains every successful WRITE even on error.
+                        drop(written);
+                        let hashed = worker.join().map_err(|_| stopped());
+                        transfer.and(hashed)
+                    })
                 },
             );
             // Mode rejection is a fallback only before any data was consumed.
@@ -2445,6 +2472,23 @@ impl<'a> LtfsVolume<'a> {
 
 trait BlockSource {
     fn next_block(&mut self) -> Result<Option<&[u8]>>;
+
+    #[cfg(feature = "fdb")]
+    fn fill_fixed_batch(&mut self, buffer: &mut [u8], record_bytes: usize) -> Result<()> {
+        for record in buffer.chunks_exact_mut(record_bytes) {
+            let block = self
+                .next_block()?
+                .ok_or_else(|| TapeError::Ltfs("上传正文在固定块批次中提前结束".into()))?;
+            if block.len() != record.len() {
+                return Err(TapeError::InvalidResponse {
+                    expected: record.len(),
+                    actual: block.len(),
+                });
+            }
+            record.copy_from_slice(block);
+        }
+        Ok(())
+    }
 }
 
 struct SliceBlocks<'a>(std::slice::Chunks<'a, u8>);
@@ -2473,6 +2517,14 @@ impl<R: Read> BlockSource for StreamBlocks<'_, R> {
             }
         }
         Ok((filled != 0).then_some(&buf[..filled]))
+    }
+
+    #[cfg(feature = "fdb")]
+    fn fill_fixed_batch(&mut self, buffer: &mut [u8], _record_bytes: usize) -> Result<()> {
+        // An admitted fixed batch consists entirely of full records. Read
+        // directly into the aligned device buffer, with no intermediate record copy.
+        self.reader.read_exact(buffer)?;
+        Ok(())
     }
 }
 

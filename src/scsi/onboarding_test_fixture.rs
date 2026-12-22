@@ -1912,11 +1912,15 @@ mod tests {
     #[cfg(feature = "fdb")]
     #[test]
     fn managed_write_batches_preserve_ltfs_record_boundaries_and_variable_tail() {
+        use crate::ltfs::index::{XATTR_MD5, XATTR_SHA256};
+        use crate::ltfs::volume::HashPolicy;
         use crate::ltfs::{
             mkltfs::{MkltfsOptions, mkltfs},
             volume::LtfsVolume,
         };
         use crate::tape::commands::BATCH_RECORD_BYTES;
+        use md5::{Digest, Md5};
+        use sha2::Sha256;
         let lib = SimLibrary::new(1, 2, 1);
         lib.insert_cartridge(SimCartridge::blank("T00001L8", 8 << 30), 0)
             .unwrap();
@@ -1924,6 +1928,10 @@ mod tests {
         let dev = lib.drive(0);
         mkltfs(&dev, &MkltfsOptions::default()).unwrap();
         let mut volume = LtfsVolume::mount(&dev).unwrap();
+        volume.set_hash_policy(HashPolicy {
+            md5: true,
+            sha256: true,
+        });
         let input: Vec<u8> = (0..17 * BATCH_RECORD_BYTES + 13)
             .map(|n| (n % 251) as u8)
             .collect();
@@ -1934,7 +1942,17 @@ mod tests {
                 .unwrap(),
             input.len() as u64
         );
-        let extent = volume.pending_file_node("/large").unwrap().extents[0].clone();
+        let node = volume.pending_file_node("/large").unwrap();
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(
+            node.xattr(XATTR_MD5),
+            Some(hex(&Md5::digest(&input)).as_str())
+        );
+        assert_eq!(
+            node.xattr(XATTR_SHA256),
+            Some(hex(&Sha256::digest(&input)).as_str())
+        );
+        let extent = node.extents[0].clone();
         let cartridge = lib.cartridge("T00001L8").unwrap();
         let objects = &cartridge.partitions[1].objects;
         for (at, chunk) in input.chunks(BATCH_RECORD_BYTES).enumerate() {
@@ -1956,6 +1974,61 @@ mod tests {
         actual.clear();
         volume.read_file_to_writer("/small", &mut actual).unwrap();
         assert_eq!(actual, small);
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn managed_write_digest_pipeline_drains_on_source_or_device_failure() {
+        use crate::ltfs::{
+            mkltfs::{MkltfsOptions, mkltfs},
+            volume::LtfsVolume,
+        };
+        use crate::tape::commands::{BATCH_RECORD_BYTES, BATCH_RECORDS};
+        let batch = BATCH_RECORD_BYTES * BATCH_RECORDS;
+        for device_failure in [false, true] {
+            let lib = SimLibrary::new(1, 2, 1);
+            lib.insert_cartridge(SimCartridge::blank("T00001L8", 8 << 30), 0)
+                .unwrap();
+            lib.load_into_drive("T00001L8", 0).unwrap();
+            let dev = lib.drive(0);
+            mkltfs(&dev, &MkltfsOptions::default()).unwrap();
+            let mut volume = LtfsVolume::mount(&dev).unwrap();
+            let input = vec![
+                0x5a;
+                if device_failure {
+                    4 * batch
+                } else {
+                    batch + 13
+                }
+            ];
+            if device_failure {
+                dev.inject(Fault {
+                    opcode: opcode::WRITE_6,
+                    action: FaultAction::CheckCondition {
+                        sense_key: 0x03,
+                        asc: 0x0c,
+                        ascq: 0,
+                    },
+                    after: 1,
+                    remaining: 1,
+                });
+            }
+            let before = dev.command_log().len();
+            assert!(
+                volume
+                    .append_managed_file("/failed", &mut &input[..], None, (4 * batch) as u64, true)
+                    .is_err()
+            );
+            assert!(!volume.writable());
+            assert!(volume.pending_file_node("/failed").is_none());
+            assert_eq!(
+                dev.command_log()[before..]
+                    .iter()
+                    .filter(|&&op| op == opcode::WRITE_6)
+                    .count(),
+                if device_failure { 2 } else { 1 }
+            );
+        }
     }
 
     #[cfg(feature = "fdb")]
