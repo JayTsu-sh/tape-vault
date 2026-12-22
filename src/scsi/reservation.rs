@@ -251,7 +251,7 @@ fn newer_round_holder(st: &PrStatus, key: ReservationKey) -> Option<ReservationK
 /// 接管时对单个设备执行：读现状 → 注册本轮键 → 抢占或预留 → 回读确认。
 /// 命令本身失败（传输错误、超时）以 `Err` 返回，调用方按"无法确认"处理。
 pub fn fence(dev: &dyn ScsiTransport, key: ReservationKey) -> Result<FenceOutcome> {
-    fence_inner(dev, key, FenceTarget::Any)
+    fence_inner(dev, key, FenceTarget::Any, None)
 }
 
 /// A drive-specific handover needs an actual PREEMPT AND ABORT of the
@@ -262,7 +262,17 @@ pub(crate) fn fence_expected(
     key: ReservationKey,
     prior: Option<ReservationKey>,
 ) -> Result<FenceOutcome> {
-    fence_inner(dev, key, FenceTarget::Known(prior))
+    fence_inner(dev, key, FenceTarget::Known(prior), None)
+}
+
+#[cfg(feature = "fdb")]
+pub(crate) fn resume_registered(
+    dev: &dyn ScsiTransport,
+    key: ReservationKey,
+    prior: ReservationKey,
+    local: ReservationKey,
+) -> Result<FenceOutcome> {
+    fence_inner(dev, key, FenceTarget::Known(Some(prior)), Some(local))
 }
 
 /// Rekey only after the old local executor has durably certified a clean stop.
@@ -405,13 +415,14 @@ fn fence_inner(
     dev: &dyn ScsiTransport,
     key: ReservationKey,
     target: FenceTarget,
+    local: Option<ReservationKey>,
 ) -> Result<FenceOutcome> {
     let before = match read_status(dev) {
         Ok(s) => s,
         Err(e) if is_unsupported(&e) => return Ok(FenceOutcome::Unsupported),
         Err(e) => return Err(e),
     };
-    if !target.matches(&before, None) {
+    if !target.matches(&before, local) {
         return Ok(FenceOutcome::Unconfirmed {
             reason: "原持有者与驱动器隔离意图不符".into(),
             status: Some(before),
@@ -442,7 +453,7 @@ fn fence_inner(
         // rejects a shared nexus atomically, preserving the original key.
         FenceTarget::Known(_) => SA_OUT_REGISTER,
     };
-    pr_out(dev, register, 0, 0, key.0)?;
+    pr_out(dev, register, 0, local.map_or(0, |k| k.0), key.0)?;
     // Standalone fencing can rekey the current nexus. Managed fencing must
     // still see the original holder and abort its tasks before proceeding.
     let mid = read_status(dev)?;

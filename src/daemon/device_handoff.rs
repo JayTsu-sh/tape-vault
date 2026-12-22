@@ -188,6 +188,20 @@ impl FenceTransport<'_> {
         .map_err(catalog)
     }
 
+    fn ordinary_registered(&self, registered: bool) -> Result<()> {
+        futures_executor::block_on(self.control.catalog.update_ordinary_stage(
+            &self.control.serial,
+            self.control.route,
+            self.serial,
+            self.claim,
+            self.issue,
+            !registered,
+            self.dispatch_nexus,
+            Some(registered),
+        ))
+        .map_err(catalog)
+    }
+
     fn require_dispatch_path(&self) -> Result<()> {
         match self.dispatch_nexus {
             Some(path) if path.is_bound_to(self.io)? => Ok(()),
@@ -200,11 +214,18 @@ impl FenceTransport<'_> {
         if self.registrations.is_empty() && !registered && self.dispatch_nexus.is_none() {
             return Ok(());
         }
+        let mut expected = self.registrations.clone();
+        if !registered
+            && matches!(self.mode, FenceMode::Ordinary)
+            && let Some((key, path)) = self.local_registration
+        {
+            expected.push((key.0, Some(path), false));
+        }
         verify_fc_registrations(
             self.io,
             self.claim,
             self.dispatch_nexus,
-            &self.registrations,
+            &expected,
             registered,
             !matches!(self.mode, FenceMode::Initial),
         )
@@ -385,6 +406,30 @@ impl ScsiTransport for FenceTransport<'_> {
                 if self.dispatch_nexus.is_some() {
                     self.verify_registration_paths(true)?;
                 }
+                if matches!(self.mode, FenceMode::Ordinary) {
+                    // Persist the mutation boundary before dispatch. A failed
+                    // admission cannot have reached the transport.
+                    if let Err(e) = self
+                        .ordinary_registered(false)
+                        .and_then(|_| self.require_dispatch_path())
+                    {
+                        return settle(Err(e), self.ordinary_registered(true));
+                    }
+                    return match self.io.execute_write_with_dispatch(cdb, data, timeout) {
+                        ScsiWriteDispatch::NotDispatched(e) => {
+                            settle(Err(e), self.ordinary_registered(true))
+                        }
+                        ScsiWriteDispatch::Dispatched(result)
+                            if result.as_ref().is_err_and(|e| {
+                                matches!(e, TapeError::ReservationConflict { .. })
+                                    || reservation::current_unit_attention(e)
+                            }) =>
+                        {
+                            settle(result, self.ordinary_registered(true))
+                        }
+                        ScsiWriteDispatch::Dispatched(result) => result,
+                    };
+                }
                 self.update(InitialRegistrationUpdate::Issue)?;
                 self.require_dispatch_path()?;
             }
@@ -397,11 +442,12 @@ impl ScsiTransport for FenceTransport<'_> {
         }
         if !self.issued.get() {
             // UNIT ATTENTION retries belong to this same logical dispatch.
-            let nexus = if matches!(self.mode, FenceMode::Initial) {
-                self.dispatch_nexus
-            } else {
-                None
-            };
+            let nexus =
+                if matches!(self.mode, FenceMode::Initial) || self.local_registration.is_some() {
+                    self.dispatch_nexus
+                } else {
+                    None
+                };
             if matches!(self.mode, FenceMode::Initial) && nexus.is_none() && self.io.has_fc_path() {
                 return Err(TapeError::NotReady(
                     "首次 REGISTER 缺少完整 FC 发令路径".into(),
@@ -460,6 +506,11 @@ impl ScsiTransport for FenceTransport<'_> {
                     .is_err_and(reservation::current_unit_attention),
         );
         match (&result, self.mode) {
+            (Ok(reply), FenceMode::Ordinary)
+                if registering && reply.status == 0 && reply.transferred == data.len() =>
+            {
+                self.ordinary_registered(true)?
+            }
             (Ok(reply), FenceMode::Initial)
                 if reply.status == crate::scsi::sg_io::SCSI_STATUS_GOOD =>
             {
@@ -500,7 +551,9 @@ pub(super) fn fence_with_dispatch_nexus(
         DeviceFencePlan::Existing(Some(prior)) if prior.node == claim.node => {
             FenceMode::Quiesced(prior)
         }
-        DeviceFencePlan::Existing(_) => FenceMode::Ordinary,
+        DeviceFencePlan::Existing(_) | DeviceFencePlan::ResumeRegistration { .. } => {
+            FenceMode::Ordinary
+        }
     };
     let onboard_changer_nexus = if serial == control.serial {
         let record =
@@ -527,7 +580,8 @@ pub(super) fn fence_with_dispatch_nexus(
     }
     let registrations = match &plan {
         DeviceFencePlan::Initial { registrations, .. } => registrations.clone(),
-        DeviceFencePlan::Existing(Some(prior)) => {
+        DeviceFencePlan::Existing(Some(prior))
+        | DeviceFencePlan::ResumeRegistration { prior, .. } => {
             let previous = futures_executor::block_on(control.catalog.predecessor_nexus(
                 &control.serial,
                 control.route,
@@ -547,6 +601,11 @@ pub(super) fn fence_with_dispatch_nexus(
         }
         _ => Vec::new(),
     };
+    if let DeviceFencePlan::ResumeRegistration { path, .. } = &plan
+        && *path != dispatch_nexus
+    {
+        return Err(TapeError::NotReady("接续注册必须使用原发令路径".into()));
+    }
     let transport = FenceTransport {
         io: device,
         control,
@@ -560,6 +619,11 @@ pub(super) fn fence_with_dispatch_nexus(
         registrations,
         local_registration: match &plan {
             DeviceFencePlan::Initial { local, .. } => *local,
+            DeviceFencePlan::ResumeRegistration {
+                local,
+                path: Some(path),
+                ..
+            } => Some((local.reservation(), *path)),
             _ => None,
         },
         required_scope: match &plan {
@@ -577,6 +641,14 @@ pub(super) fn fence_with_dispatch_nexus(
         ),
         (_, FenceMode::Quiesced(prior)) => {
             reservation::rekey_quiesced(&transport, prior.reservation(), next)
+        }
+        (DeviceFencePlan::ResumeRegistration { prior, local, .. }, _) => {
+            reservation::resume_registered(
+                &transport,
+                next,
+                prior.reservation(),
+                local.reservation(),
+            )
         }
         (DeviceFencePlan::Existing(prior), _) => {
             reservation::fence_expected(&transport, next, prior.map(DeviceClaim::reservation))
@@ -2877,6 +2949,7 @@ async fn paused_fence_case(case: PausePoint) {
         .begin_drive_read_recovery(&serial, route, d, a)
         .await
         .unwrap();
+
     catalog
         .confirm_idle_read_drive(&serial, route, d, a, (0, 0))
         .await
@@ -2946,6 +3019,63 @@ async fn paused_fence_case(case: PausePoint) {
         reservation::read_handoff_status(&old).unwrap().holder,
         before.holder
     );
+    if case == PausePoint::OrdinaryRegister {
+        let replay = catalog
+            .admit_library_onboard(LibraryOnboardInput {
+                namespace,
+                changer_serial: serial.clone(),
+                drive_serials: vec![d.into()],
+                name: None,
+                changer_target_port: None,
+                requested_changer_target_port: None,
+                auto_resume: Some(false),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(replay, LibraryOnboardOutcome::Resumed { .. }));
+        let observed = reservation::read_handoff_status(&old).unwrap();
+        assert_eq!(observed.keys.len(), 2);
+        for node in [2, 3] {
+            let other = DeviceClaim { node, round: 30 };
+            assert!(
+                catalog
+                    .begin_drive_read_fence(&serial, route, d, other, &observed)
+                    .await
+                    .is_err()
+            );
+        }
+        let successor = DeviceClaim { node: 1, round: 30 };
+        let mut conflict = observed.clone();
+        conflict.keys.push(123);
+        assert!(
+            catalog
+                .begin_drive_read_fence(&serial, route, d, successor, &conflict)
+                .await
+                .is_err()
+        );
+        let plan = catalog
+            .begin_drive_read_fence(&serial, route, d, successor, &observed)
+            .await
+            .unwrap();
+        assert!(fence_after_intent(&control, d, &old, successor, plan, &observed).is_err());
+        let plan = catalog
+            .begin_drive_read_fence(&serial, route, d, successor, &observed)
+            .await
+            .unwrap();
+        assert!(matches!(
+            fence_after_intent(&control, d, &next, successor, plan, &observed).unwrap(),
+            reservation::FenceOutcome::Fenced { .. }
+        ));
+        let after = reservation::read_handoff_status(&old).unwrap();
+        assert_eq!(after.keys, [successor.reservation().0]);
+        assert_eq!(
+            after.holder,
+            Some((
+                successor.reservation().0,
+                reservation::PR_TYPE_EXCLUSIVE_ACCESS
+            ))
+        );
+    }
 }
 #[tokio::test]
 #[ignore = "隔离 FDB"]

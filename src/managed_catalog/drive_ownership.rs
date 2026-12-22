@@ -170,6 +170,12 @@ fn ordinary_fence_key(ns: Uuid, serial: &str, device: &str) -> Vec<u8> {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct OrdinaryFence {
+    // Only a completed REGISTER with no outstanding follow-up may be
+    // conditionally replaced. Legacy issues are ambiguous.
+    #[serde(default)]
+    registered: bool,
+    #[serde(default)]
+    replacing: Option<(DeviceClaim, Option<FcPrNexus>)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     path: Option<FcPrNexus>,
     claim: DeviceClaim,
@@ -197,10 +203,18 @@ fn track_ordinary_fence(
 ) {
     let key = ordinary_fence_key(ns, serial, device);
     if matches!(plan, DeviceFencePlan::Existing(prior) if prior.is_none_or(|p| p.node != claim.node))
+        || matches!(plan, DeviceFencePlan::ResumeRegistration { .. })
     {
         tr.set(
             &key,
             &serde_json::to_vec(&OrdinaryFence {
+                registered: false,
+                replacing: match plan {
+                    DeviceFencePlan::ResumeRegistration { local, path, .. } => {
+                        Some((*local, *path))
+                    }
+                    _ => None,
+                },
                 claim,
                 issue: None,
                 path: None,
@@ -305,6 +319,11 @@ pub(crate) enum DeviceFencePlan {
         local: Option<(ReservationKey, FcPrNexus)>,
         prior: Option<DeviceClaim>,
         required_scope: Option<FcPrNexus>,
+    },
+    ResumeRegistration {
+        prior: DeviceClaim,
+        local: DeviceClaim,
+        path: Option<FcPrNexus>,
     },
     Existing(Option<DeviceClaim>),
 }
@@ -440,6 +459,7 @@ impl DeviceFencePlan {
     fn prior(&self) -> Option<DeviceClaim> {
         match self {
             Self::Initial { prior, .. } | Self::Existing(prior) => *prior,
+            Self::ResumeRegistration { prior, .. } => Some(*prior),
         }
     }
 }
@@ -946,6 +966,35 @@ fn initial_fence_plan(
     })
 }
 
+fn resume_registration(
+    saved: &OrdinaryFence,
+    prior: Option<DeviceClaim>,
+    successor: DeviceClaim,
+    observed: &PrStatus,
+) -> Result<Option<DeviceFencePlan>> {
+    let (local, path) = match (saved.issue, saved.registered, saved.replacing) {
+        (Some(_), true, _) => (saved.claim, saved.path),
+        (None, false, Some(old)) => old,
+        _ => return Ok(None),
+    };
+    let prior = prior.ok_or(CatalogError::OwnerFenced)?;
+    if successor.node != local.node
+        || prior.node == local.node
+        || successor.round <= local.round
+        || observed.holder != Some((prior.reservation().0, PR_TYPE_EXCLUSIVE_ACCESS))
+        || observed.keys.len() != 2
+        || !observed.keys.contains(&prior.reservation().0)
+        || !observed.keys.contains(&local.reservation().0)
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
+    Ok(Some(DeviceFencePlan::ResumeRegistration {
+        prior,
+        local,
+        path,
+    }))
+}
+
 async fn existing_fence_plan(
     tr: &Transaction,
     ns: Uuid,
@@ -960,6 +1009,13 @@ async fn existing_fence_plan(
         .get(&initial_fence_key(ns, serial, device), false)
         .await?
     else {
+        if let Some(saved) = ordinary_fence_at(tr, &ordinary_fence_key(ns, serial, device)).await?
+            && saved.claim == claim
+            && saved.issue.is_none()
+            && let Some(plan) = resume_registration(&saved, prior, claim, observed)?
+        {
+            return Ok(plan);
+        }
         return Ok(DeviceFencePlan::Existing(prior));
     };
     let attempts = decode_initial_attempts(&raw)?;
@@ -1008,6 +1064,9 @@ async fn resume_interrupted_fence(
     if let Some(saved) = ordinary_fence_at(tr, &ordinary_fence_key(ns, serial, device)).await? {
         if saved.claim != interrupted {
             return Err(CatalogError::OwnerFenced);
+        }
+        if let Some(plan) = resume_registration(&saved, prior, successor, observed)? {
+            return Ok(plan);
         }
         if saved.issue.is_some() {
             // A prior-holder-only read cannot exclude a still pending REGISTER.
@@ -1795,6 +1854,21 @@ impl ManagedCatalog {
         dispatch: bool,
         path: Option<FcPrNexus>,
     ) -> Result<()> {
+        self.update_ordinary_stage(serial, route, device, claim, issue, dispatch, path, None)
+            .await
+    }
+
+    pub(crate) async fn update_ordinary_stage(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        device: &str,
+        claim: DeviceClaim,
+        issue: Uuid,
+        dispatch: bool,
+        path: Option<FcPrNexus>,
+        registered: Option<bool>,
+    ) -> Result<()> {
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
@@ -1829,6 +1903,14 @@ impl ManagedCatalog {
                             if !fencing {
                                 return Err(CatalogError::OwnerFenced);
                             }
+                        }
+                        if let Some(registered) = registered {
+                            if attempt.issue != Some(issue) || attempt.path != path {
+                                return Err(CatalogError::OwnerFenced);
+                            }
+                            attempt.registered = registered;
+                            tr.set(&key, &serde_json::to_vec(&attempt).unwrap());
+                            return Ok(());
                         }
                         match (dispatch, attempt.issue) {
                             (true, Some(saved)) if saved == issue && attempt.path == path => {
