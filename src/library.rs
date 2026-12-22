@@ -44,6 +44,17 @@ pub(crate) fn validate_physical_serial(serial: &str) -> std::result::Result<(), 
     Ok(())
 }
 
+pub(crate) fn validate_onboard_name(name: &str) -> std::result::Result<(), &'static str> {
+    if name.is_empty()
+        || name.trim() != name
+        || name.len() > 128
+        || name.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err("带库名称不能为空、含首尾空白、控制字符或超过 128 字节");
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_onboard_scope(
     changer: &str,
     drives: &[String],

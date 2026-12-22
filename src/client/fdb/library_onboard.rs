@@ -74,6 +74,13 @@ fn verify_onboard_receipt(
             "纳管回执缺少生效 FC 目标端口".into(),
         ));
     }
+    if let Some(raw) = value.get("name") {
+        let name = raw
+            .as_str()
+            .ok_or_else(|| ClientError::Verification("纳管回执名称类型无效".into()))?;
+        crate::library::validate_onboard_name(name)
+            .map_err(|reason| ClientError::Verification(reason.into()))?;
+    }
     if options
         .name
         .as_deref()
@@ -285,6 +292,55 @@ mod tests {
         ));
         task.join().unwrap();
     }
+    #[test]
+    fn unspecified_name_still_requires_a_valid_receipt_name() {
+        for name in [
+            serde_json::json!(false),
+            Value::Null,
+            serde_json::json!(" "),
+            serde_json::json!(" A"),
+            serde_json::json!("A\nB"),
+            serde_json::json!("中".repeat(43)),
+        ] {
+            let mut body: Value = serde_json::from_str(&receipt("IBM-01", "online")).unwrap();
+            body["name"] = name;
+            for method in ["GET", "PUT"] {
+                let (endpoint, task) = server(response(200, &body.to_string()), Duration::ZERO);
+                let client = FdbClient::new([endpoint]).unwrap();
+                let result = if method == "GET" {
+                    client.onboard_library_status("IBM-01")
+                } else {
+                    client
+                        .onboard_library("IBM-01", Default::default())
+                        .map(Some)
+                };
+                assert!(
+                    matches!(result, Err(ClientError::Verification(_))),
+                    "{body}"
+                );
+                assert!(task.join().unwrap().starts_with(method.as_bytes()));
+            }
+        }
+    }
+
+    #[test]
+    fn indeterminate_put_cannot_recover_from_invalid_name() {
+        let (first, first_task) = server(
+            response(503, r#"{"error":"onboard_indeterminate"}"#),
+            Duration::ZERO,
+        );
+        let mut body: Value = serde_json::from_str(&receipt("IBM-01", "online")).unwrap();
+        body["name"] = serde_json::json!(false);
+        let (peer, task) = server(response(200, &body.to_string()), Duration::ZERO);
+        let client = FdbClient::new([first, peer]).unwrap();
+        assert!(matches!(
+            client.onboard_library("IBM-01", Default::default()),
+            Err(ClientError::Indeterminate(_))
+        ));
+        first_task.join().unwrap();
+        assert!(task.join().unwrap().starts_with(b"GET "));
+    }
+
     #[test]
     fn missing_router_sends_put_to_next_owner() {
         let (a, first) = server(response(404, ""), Duration::ZERO);
