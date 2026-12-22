@@ -727,20 +727,7 @@ async fn move_source_location_does_not_substitute_for_placement_proof() {
         round: 100,
     };
     catalog
-        .begin_recall_changer(
-            &serial,
-            route,
-            claim,
-            &crate::scsi::reservation::PrStatus {
-                generation: 0,
-                keys: Vec::new(),
-                holder: None,
-            },
-        )
-        .await
-        .unwrap();
-    catalog
-        .confirm_recall_changer(&serial, route, claim)
+        .fence_test_changer(&serial, route, claim)
         .await
         .unwrap();
     let empty = catalog.db.create_trx().unwrap();
@@ -796,20 +783,7 @@ async fn ie_placement_identity_and_generation_must_match_same_inventory() {
         round: 100,
     };
     catalog
-        .begin_recall_changer(
-            &serial,
-            route,
-            claim,
-            &crate::scsi::reservation::PrStatus {
-                generation: 0,
-                keys: Vec::new(),
-                holder: None,
-            },
-        )
-        .await
-        .unwrap();
-    catalog
-        .confirm_recall_changer(&serial, route, claim)
+        .fence_test_changer(&serial, route, claim)
         .await
         .unwrap();
     let identity = Uuid::new_v4();
