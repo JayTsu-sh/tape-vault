@@ -456,6 +456,7 @@ async fn recheck_source(
         barcode,
         &batch.prepared.request,
         scope.logical_library,
+        history::CheckMode::Execution,
     )
     .await?;
     Ok(source_change_reason(fresh.as_ref(), source))

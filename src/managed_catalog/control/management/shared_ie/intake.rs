@@ -243,7 +243,7 @@ use waiting::{Admission, ClaimPhase, Waiting};
 
 pub(super) enum SourceRequest<'a> {
     Direct(&'a IntakeRequest),
-    Batch(&'a IntakeRequest),
+    Batch(&'a IntakeRequest, history::CheckMode),
 }
 
 pub(super) fn keep_waiting(error: &CatalogError) -> bool {
@@ -297,9 +297,9 @@ async fn candidate(
     source_request: SourceRequest<'_>,
 ) -> Result<Admission> {
     let (tr, ns, serial) = view.scope();
-    let (request, select_on_dispatch) = match source_request {
-        SourceRequest::Direct(request) => (request, false),
-        SourceRequest::Batch(request) => (request, true),
+    let (request, select_on_dispatch, history_check) = match source_request {
+        SourceRequest::Direct(request) => (request, false, history::CheckMode::Execution),
+        SourceRequest::Batch(request, history_check) => (request, true, history_check),
     };
     handoff::drive::require_admitting(tr, ns, serial).await?;
     logical_libraries::require_business_scope_at(tr, ns, serial, request.logical_library).await?;
@@ -379,12 +379,16 @@ async fn candidate(
     if !inventory.data_slots.contains(&source) {
         return Err(CatalogError::Invalid("入库介质类型待核对"));
     }
-    let history_revision = history::check_identity(tr, serial, barcode, identity, false).await?;
+    let history_revision = history::check_identity(tr, serial, barcode, identity, false)
+        .await
+        .map_err(|error| history_check.classify(error))?;
     if request.version == Some(2) {
         prepare::require_original(tr, domain, principal, serial, barcode, request, source).await?;
     }
     let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
-    let known = history::intake_home(tr, ns, serial, barcode, request.logical_library).await?;
+    let known = history::intake_home(tr, ns, serial, barcode, request.logical_library)
+        .await
+        .map_err(|error| history_check.classify(error))?;
     let first_intake = known.is_none();
     if first_intake && request.handoff_generation.is_some() {
         return Err(CatalogError::Corrupt("共享收回缺少原 home 证明"));

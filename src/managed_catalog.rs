@@ -251,6 +251,8 @@ pub enum CatalogError {
     Invalid(&'static str),
     #[error("FDB 目录记录损坏: {0}")]
     Corrupt(&'static str),
+    #[error("介质历史记录损坏: {0}")]
+    DamagedHistory(&'static str),
     #[error("卷索引缓存校验失败: {0}")]
     Cache(String),
     #[error("节点计划 {phase} 失败: {source}")]

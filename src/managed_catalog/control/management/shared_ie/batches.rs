@@ -335,6 +335,7 @@ async fn resolve_move_source(
     barcode: &str,
     requested: &PrepareMoveBatch,
     logical_filter: Option<Uuid>,
+    history_check: history::CheckMode,
 ) -> Result<Option<ResolvedSource>> {
     let (tr, ns, serial) = inventory.scope();
     let layout = layout_at(tr, serial).await?;
@@ -448,15 +449,24 @@ async fn resolve_move_source(
     let Some(layout) = layout else {
         return Ok(Some(reject("no_authorized_shared_slot")));
     };
-    if original.is_none()
-        && requested.location == "ieslot"
-        && !history::export_source_matches(tr, ns, serial, barcode, logical, placement.address)
-            .await?
-    {
-        return Ok(Some(reject("home_conflict")));
+    if original.is_none() && requested.location == "ieslot" {
+        match history::export_source_matches(tr, ns, serial, barcode, logical, placement.address)
+            .await
+            .map_err(|error| history_check.classify(error))
+        {
+            Ok(true) => {}
+            Ok(false) => return Ok(Some(reject("home_conflict"))),
+            Err(error) if matches!(error.domain(), CatalogError::DamagedHistory(_)) => {
+                return Ok(Some(reject("damaged_history")));
+            }
+            Err(error) => return Err(error),
+        }
     }
     let identity_revision = if robot_only || placement.identity.is_some() {
-        match history::check_robot_identity(tr, serial, barcode, placement.identity, false).await {
+        match history::check_robot_identity(tr, serial, barcode, placement.identity, false)
+            .await
+            .map_err(|error| history_check.classify(error))
+        {
             Ok(revision) => revision,
             Err(error)
                 if matches!(
@@ -465,6 +475,9 @@ async fn resolve_move_source(
                 ) =>
             {
                 return Ok(Some(reject("identity_unverified")));
+            }
+            Err(error) if matches!(error.domain(), CatalogError::DamagedHistory(_)) => {
+                return Ok(Some(reject("damaged_history")));
             }
             Err(error) => return Err(error),
         }
@@ -482,7 +495,10 @@ async fn resolve_move_source(
         {
             return Ok(Some(reject("original_handoff_unavailable")));
         }
-        match history::intake_home(tr, ns, serial, barcode, logical).await {
+        match history::intake_home(tr, ns, serial, barcode, logical)
+            .await
+            .map_err(|error| history_check.classify(error))
+        {
             Ok(Some((address, map))) if address == home && map == plan.map => {}
             Ok(_) => return Ok(Some(reject("original_handoff_unavailable"))),
             Err(err)
@@ -492,6 +508,9 @@ async fn resolve_move_source(
                 ) =>
             {
                 return Ok(Some(reject("home_conflict")));
+            }
+            Err(err) if matches!(err.domain(), CatalogError::DamagedHistory(_)) => {
+                return Ok(Some(reject("damaged_history")));
             }
             Err(err) => return Err(err),
         }
@@ -510,11 +529,15 @@ async fn resolve_move_source(
             assignment.as_ref(),
         )
         .await
+        .map_err(|error| history_check.classify(error))
         {
             Ok(Some(_)) => {}
             Ok(None) => return Ok(Some(reject("home_unverified"))),
             Err(error) if matches!(error.domain(), CatalogError::HomeConflict) => {
                 return Ok(Some(reject("home_conflict")));
+            }
+            Err(error) if matches!(error.domain(), CatalogError::DamagedHistory(_)) => {
+                return Ok(Some(reject("damaged_history")));
             }
             Err(error) => return Err(error),
         }
@@ -582,7 +605,14 @@ async fn resolve_return(
         )));
     }
     if layout_at(tr, serial).await?.is_some_and(|l| l.robot_only) {
-        return resolve_move_source(inventory, barcode, request, logical_filter).await;
+        return resolve_move_source(
+            inventory,
+            barcode,
+            request,
+            logical_filter,
+            history::CheckMode::Admission,
+        )
+        .await;
     }
     if let Err(error) =
         intake::waiting::require_free(tr, serial, record.binding.plan.destination.address).await
@@ -611,7 +641,7 @@ async fn resolve_return(
         request.management_domain,
         principal,
         barcode,
-        intake::SourceRequest::Batch(&original),
+        intake::SourceRequest::Batch(&original, history::CheckMode::Admission),
     )
     .await
     {
@@ -619,7 +649,9 @@ async fn resolve_return(
         Err(error)
             if matches!(
                 error.domain(),
-                CatalogError::IntakeLibraryMismatch | CatalogError::HomeConflict
+                CatalogError::IntakeLibraryMismatch
+                    | CatalogError::HomeConflict
+                    | CatalogError::DamagedHistory(_)
             ) =>
         {
             let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
@@ -628,9 +660,14 @@ async fn resolve_return(
             {
                 return Ok(Some(rejection));
             }
+            let reason = if matches!(error.domain(), CatalogError::DamagedHistory(_)) {
+                "damaged_history"
+            } else {
+                "home_conflict"
+            };
             return Ok(Some(ResolvedSource::rejected_with_pool(
                 Some(scope),
-                "home_conflict",
+                reason,
                 assignment.map(|a| a.pool_id),
             )));
         }
@@ -741,11 +778,25 @@ async fn resolve(
             let mut found =
                 resolve_return(inventory, barcode, principal, request, logical_filter).await?;
             if found.is_none() {
-                found = drive_return::resolve(inventory, barcode, request, logical_filter, None)
-                    .await?;
+                found = drive_return::resolve(
+                    inventory,
+                    barcode,
+                    request,
+                    logical_filter,
+                    None,
+                    history::CheckMode::Admission,
+                )
+                .await?;
             }
             if found.is_none() {
-                found = resolve_move_source(inventory, barcode, request, logical_filter).await?;
+                found = resolve_move_source(
+                    inventory,
+                    barcode,
+                    request,
+                    logical_filter,
+                    history::CheckMode::Admission,
+                )
+                .await?;
             }
             if let Some(item) = found {
                 matches.push(item);
@@ -1548,7 +1599,8 @@ async fn accept_item(
         {
             return Ok(BatchItemResult::reject("original_handoff_unavailable"));
         }
-        let reason = match inbound_change_reason(tr, ns, task).await {
+        let reason = match inbound_change_reason(tr, ns, task, history::CheckMode::Admission).await
+        {
             Err(error) if matches!(error.domain(), CatalogError::LogicalInventoryBlocked(_)) => {
                 Some("logical_inventory_blocked")
             }
@@ -1590,7 +1642,16 @@ async fn accept_item(
             .copied()
             .ok_or(CatalogError::Incomplete)?;
         let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
-        match drive_return::check_binding(tr, ns, serial, &prepared.request, path).await? {
+        match drive_return::check_binding(
+            tr,
+            ns,
+            serial,
+            &prepared.request,
+            path,
+            history::CheckMode::Admission,
+        )
+        .await?
+        {
             drive_return::BindingCheck::Current => {}
             drive_return::BindingCheck::Missing => {
                 return Ok(BatchItemResult::reject("source_unverified"));
@@ -1639,10 +1700,13 @@ async fn accept_item(
         barcode,
         &prepared.request,
         scope.logical_library,
+        history::CheckMode::Admission,
     )
     .await?;
-    if fresh.as_ref().and_then(|item| item.reason.as_deref()) == Some("home_unverified") {
-        return Ok(BatchItemResult::reject("home_unverified"));
+    if let Some(reason @ ("home_unverified" | "damaged_history")) =
+        fresh.as_ref().and_then(|item| item.reason.as_deref())
+    {
+        return Ok(BatchItemResult::reject(reason));
     }
     if let Some(reason) = source_change_reason(fresh.as_ref(), source) {
         return Ok(BatchItemResult::reject(reason.code()));
@@ -1894,6 +1958,7 @@ async fn inbound_change_reason(
     tr: &Transaction,
     ns: Uuid,
     task: &intake::IntakeTask,
+    history_check: history::CheckMode,
 ) -> Result<Option<&'static str>> {
     if intake::waiting::snapshot(tr, ns, &task.scope.library_serial, task.plan.source.address)
         .await?
@@ -1908,7 +1973,7 @@ async fn inbound_change_reason(
         task.domain,
         task.principal,
         &task.plan.barcode,
-        intake::SourceRequest::Batch(&task.request),
+        intake::SourceRequest::Batch(&task.request, history_check),
     )
     .await
     {
@@ -1920,6 +1985,9 @@ async fn inbound_change_reason(
             ) =>
         {
             Ok(Some("home_conflict"))
+        }
+        Err(error) if matches!(error.domain(), CatalogError::DamagedHistory(_)) => {
+            Ok(Some("damaged_history"))
         }
         Err(error) if matches!(error.domain(), CatalogError::Invalid(_)) => {
             Ok(Some("original_handoff_ended"))
@@ -2308,7 +2376,14 @@ impl ManagedCatalog {
                                 saved.wait_reason(&tr, &key, pos, "source_unavailable")?;
                                 return Ok(None);
                             }
-                            match inbound_change_reason(&tr, ns, task).await {
+                            match inbound_change_reason(
+                                &tr,
+                                ns,
+                                task,
+                                history::CheckMode::Execution,
+                            )
+                            .await
+                            {
                                 Err(e) if intake::keep_waiting(&e) => {
                                     if matches!(
                                         e.domain(),
@@ -2435,6 +2510,7 @@ async fn move_resolution_keeps_scope_without_motion_proof() {
         barcode,
         &request,
         None,
+        history::CheckMode::Admission,
     )
     .await
     .unwrap()
@@ -2447,7 +2523,8 @@ async fn move_resolution_keeps_scope_without_motion_proof() {
             &MoveInventory::new(&tr, ns, &serial),
             barcode,
             &request,
-            Some(Uuid::new_v4())
+            Some(Uuid::new_v4()),
+            history::CheckMode::Admission,
         )
         .await
         .unwrap()
@@ -2553,7 +2630,7 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
         transport_start: 0,
         transport_count: 1,
         storage_start: 1001,
-        storage_count: 5,
+        storage_count: 7,
         ie_start: 101,
         ie_count: 1,
         dt_start: 1,
@@ -2606,8 +2683,10 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
             .await
             .unwrap();
     }
+    let bad_history = physical_key(&serial, b'H', b"BADL8");
+    tr.set(&bad_history, b"invalid history");
     tr.commit().await.unwrap();
-    let barcodes = ["OUTL8", "WRONGL8", "MATCHL8", "NEWL8"];
+    let barcodes = ["OUTL8", "WRONGL8", "MATCHL8", "NEWL8", "BADL8", "LATEL8"];
     let volumes = barcodes
         .iter()
         .enumerate()
@@ -2621,7 +2700,7 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
     let inventory = json!({
         "library_serial":serial,"owner":claim.node,"round":claim.round,"observed_at":at,
         "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
-        "num_of_slots":5,"num_of_ieslots":1,"slot_layout":{"storage_start":1001,"ie_start":101},
+        "num_of_slots":7,"num_of_ieslots":1,"slot_layout":{"storage_start":1001,"ie_start":101},
         "move_map":map,"volumes":volumes,"drives":[{"serial":"SIMDRV0000","address":1,"barcode":null}]
     });
     catalog
@@ -2635,6 +2714,8 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
                 (1002, [2; 24]),
                 (1003, [3; 24]),
                 (1004, [4; 24]),
+                (1005, [5; 24]),
+                (1006, [6; 24]),
             ])),
         )
         .await
@@ -2653,16 +2734,19 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
         .await
         .unwrap();
     let items = preview.resolutions(&BTreeSet::new());
-    assert_eq!(items.len(), 4);
+    assert_eq!(items.len(), 6);
     for item in &items[..2] {
         assert_eq!(item.reason.as_deref(), Some("home_conflict"));
         assert!(item.source.is_none());
         assert_eq!(item.scope.as_ref().unwrap().library_serial, serial);
     }
-    for item in &items[2..] {
+    for item in [&items[2], &items[3], &items[5]] {
         assert!(item.reason.is_none(), "{:?}", item.reason);
         assert!(item.source.is_some());
     }
+    assert_eq!(items[4].reason.as_deref(), Some("damaged_history"));
+    assert!(items[4].source.is_none());
+    assert_eq!(items[4].scope.as_ref().unwrap().library_serial, serial);
     let prepared = catalog
         .prepare_move_batch(&routes, principal, &request, &preview, &BTreeSet::new())
         .await
@@ -2685,6 +2769,8 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
     )
     .await
     .unwrap();
+    let late_history = physical_key(&serial, b'H', b"LATEL8");
+    tr.set(&late_history, b"invalid later history");
     tr.commit().await.unwrap();
     let preview = catalog
         .preview_prepared_move_batch(principal, &request)
@@ -2703,7 +2789,19 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
         accepted["items"][3]["state"], "waiting_resource",
         "{accepted}"
     );
+    for item in &accepted["items"].as_array().unwrap()[4..] {
+        assert_eq!(item["state"], "rejected", "{accepted}");
+        assert_eq!(item["reason"], "damaged_history", "{accepted}");
+    }
     let tr = catalog.db.create_trx().unwrap();
+    assert_eq!(
+        tr.get(&bad_history, false).await.unwrap().as_deref(),
+        Some(b"invalid history".as_slice())
+    );
+    assert_eq!(
+        tr.get(&late_history, false).await.unwrap().as_deref(),
+        Some(b"invalid later history".as_slice())
+    );
     let bad = queue_key(&serial, 0);
     tr.set(&bad, b"invalid waiting index");
     let foreign = queue_key(&serial, 2);
@@ -3226,6 +3324,224 @@ async fn expiry_pages_advance_past_live_waits_while_mechanical_gate_is_busy() {
                 .iter()
                 .all(|item| item.state == BatchItemState::Rejected
                     && item.reason.as_deref() == Some("queue_deadline_exceeded"))
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn mixed_home_batch_isolates_damaged_drive_and_inbound_history() {
+    use super::tests::physical_library_in;
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let domain = Uuid::new_v4();
+    for damage_before_prepare in [true, false] {
+        let (serial, _, ns, route, claim) = physical_library_in(&catalog, domain).await;
+        let principal = Uuid::new_v4();
+        let drive = format!("DRV-{serial}");
+        let drive_barcode = "DRIVEL8";
+        let inbound_barcode = "INBOUNDL8";
+        let healthy_barcode = "HEALTHYL8";
+        let drive_identity = Uuid::new_v4();
+        let inbound_identity = Uuid::new_v4();
+        let layout = Uuid::new_v4();
+        let map = catalog
+            .mounted_home_fixture(ns, &serial, &drive, drive_barcode, Uuid::new_v4(), true)
+            .await;
+        let tr = catalog.db.create_trx().unwrap();
+        write(
+            &tr,
+            &physical_key(&serial, b'l', &[]),
+            &SharedIeLayout {
+                robot_only: false,
+                generation: layout,
+                slots: BTreeSet::from([map.ie_start]),
+            },
+        )
+        .unwrap();
+        let plan = |barcode: &str, home| MovePlan {
+            version: 1,
+            barcode: barcode.into(),
+            captured_at: chrono::Utc::now().to_rfc3339(),
+            map: map.clone(),
+            source: MoveLocation {
+                address: home,
+                kind: MoveLocationKind::Storage,
+                drive_serial: None,
+            },
+            destination: MoveLocation {
+                address: map.ie_start,
+                kind: MoveLocationKind::ImportExport,
+                drive_serial: None,
+            },
+            home_address: Some(home),
+        };
+        let binding = SharedExport {
+            namespace: ns,
+            operation: Uuid::new_v4(),
+            principal,
+            logical_library: None,
+            layout,
+            plan: plan(inbound_barcode, map.storage_start + 1),
+        };
+        history::record(&tr, &serial, &binding).await.unwrap();
+        for key in reservation_keys(&serial, &binding) {
+            tr.set(&key, binding.operation.as_bytes());
+        }
+        save_export(
+            &tr,
+            &serial,
+            &ExportRecord {
+                binding,
+                station_continuity: Some([8; 24]),
+                source_placement: Some([9; 24]),
+                phase: SharedExportPhase::AwaitingPickup {
+                    command: Uuid::new_v4(),
+                },
+                awaiting_pickup_since_millis: Some(chrono::Utc::now().timestamp_millis()),
+                target_placement: Some([2; 24]),
+                media_identity: Some(inbound_identity),
+            },
+        )
+        .unwrap();
+        let mut healthy = plan(healthy_barcode, map.storage_start + 2);
+        std::mem::swap(&mut healthy.source, &mut healthy.destination);
+        history::record_first_intake(&tr, ns, &serial, None, Uuid::new_v4(), &healthy)
+            .await
+            .unwrap();
+        tr.commit().await.unwrap();
+        let inventory = json!({
+            "library_serial":serial,"owner":claim.node,"round":claim.round,
+            "observed_at":chrono::Utc::now().to_rfc3339(),
+            "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
+            "num_of_slots":map.storage_count,"num_of_ieslots":map.ie_count,
+            "slot_layout":{"storage_start":map.storage_start,"ie_start":map.ie_start},
+            "move_map":map,
+            "volumes":[
+                {"barcode":drive_barcode,"address":map.dt_start,"element_type":4,"medium_type":1,
+                 "source_address":null,"home_slot":null,"media_identity":drive_identity},
+                {"barcode":inbound_barcode,"address":map.ie_start,"element_type":3,"medium_type":1,
+                 "source_address":null,"home_slot":null,"media_identity":inbound_identity},
+                {"barcode":healthy_barcode,"address":map.storage_start+2,"element_type":2,"medium_type":1,
+                 "source_address":null,"home_slot":3,"media_identity":Uuid::new_v4()}
+            ],
+            "drives":[{"serial":drive,"address":map.dt_start,"barcode":drive_barcode}]
+        });
+        catalog
+            .record_changer_inventory_sample(
+                &serial,
+                route,
+                claim,
+                &inventory,
+                Some(&BTreeMap::from([
+                    (map.dt_start, [1; 24]),
+                    (map.ie_start, [2; 24]),
+                    (map.storage_start + 2, [3; 24]),
+                ])),
+            )
+            .await
+            .unwrap();
+        let request = PrepareMoveBatch {
+            management_domain: domain,
+            request_id: Uuid::new_v4(),
+            library: Some(serial.clone()),
+            barcodes: [drive_barcode, inbound_barcode, healthy_barcode]
+                .map(str::to_owned)
+                .to_vec(),
+            location: "homeslot".into(),
+            pool: None,
+        };
+        let routes = BTreeMap::from([(serial.clone(), route)]);
+        let drive_history = physical_key(&serial, 0x01, drive_barcode.as_bytes());
+        let inbound_history = physical_key(&serial, b'H', inbound_barcode.as_bytes());
+        let damage = |tr: &Transaction| {
+            tr.set(&drive_history, b"invalid identity");
+            tr.set(&inbound_history, b"invalid history");
+        };
+        if damage_before_prepare {
+            let tr = catalog.db.create_trx().unwrap();
+            damage(&tr);
+            tr.commit().await.unwrap();
+        }
+        let preview = catalog
+            .preview_move_batch(&routes, principal, &request)
+            .await
+            .unwrap();
+        let items = preview.resolutions(&BTreeSet::new());
+        for item in &items[..2] {
+            assert_eq!(item.scope.as_ref().unwrap().library_serial, serial);
+            if damage_before_prepare {
+                assert_eq!(item.reason.as_deref(), Some("damaged_history"));
+                assert!(item.drive.is_none() && item.inbound.is_none());
+            } else {
+                assert!(item.reason.is_none(), "{:?}", item.reason);
+            }
+        }
+        assert!(items[2].source.is_some(), "{:?}", items[2].reason);
+        let prepared = catalog
+            .prepare_move_batch(&routes, principal, &request, &preview, &BTreeSet::new())
+            .await
+            .unwrap();
+        let proofs = serde_json::from_value(prepared["source_proofs"].clone()).unwrap();
+        if !damage_before_prepare {
+            let tr = catalog.db.create_trx().unwrap();
+            damage(&tr);
+            tr.commit().await.unwrap();
+            let tr = catalog.db.create_trx().unwrap();
+            assert!(matches!(
+                drive_return::check_binding(&tr, ns, &serial, &request, items[0].drive.as_ref().unwrap(), history::CheckMode::Execution).await,
+                Err(error) if matches!(error.domain(), CatalogError::Corrupt(_))
+            ));
+            assert!(matches!(
+                inbound_change_reason(&tr, ns, items[1].inbound.as_ref().unwrap(), history::CheckMode::Execution).await,
+                Err(error) if matches!(error.domain(), CatalogError::Corrupt(_))
+            ));
+        }
+        let preview = catalog
+            .preview_prepared_move_batch(principal, &request)
+            .await
+            .unwrap();
+        let (accepted, replay) = catalog
+            .submit_move_batch(&routes, principal, &request, &preview, &proofs)
+            .await
+            .unwrap();
+        assert!(!replay);
+        for item in &accepted["items"].as_array().unwrap()[..2] {
+            assert_eq!(item["state"], "rejected", "{accepted}");
+            assert_eq!(item["reason"], "damaged_history", "{accepted}");
+        }
+        assert_eq!(accepted["items"][2]["state"], "succeeded", "{accepted}");
+        let tr = catalog.db.create_trx().unwrap();
+        assert_eq!(
+            tr.get(&drive_history, false).await.unwrap().as_deref(),
+            Some(b"invalid identity".as_slice())
+        );
+        assert_eq!(
+            tr.get(&inbound_history, false).await.unwrap().as_deref(),
+            Some(b"invalid history".as_slice())
+        );
+        assert!(
+            read_page(&tr, &physical_key(&serial, b'q', &[]), None, 101, false)
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        assert!(
+            tr.get(&native_device::library_gate(ns, &serial), false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(tr);
+        let tr = catalog.db.create_trx().unwrap();
+        tr.set(&physical_key(&serial, b'l', &[]), b"invalid layout");
+        tr.commit().await.unwrap();
+        let mut next = request.clone();
+        next.request_id = Uuid::new_v4();
+        assert!(
+            matches!(catalog.preview_move_batch(&routes, principal, &next).await, Err(error) if matches!(error.domain(), CatalogError::Corrupt(_)))
         );
     }
 }

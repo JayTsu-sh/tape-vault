@@ -545,6 +545,7 @@ pub(super) async fn resolve(
     request: &PrepareMoveBatch,
     logical_filter: Option<Uuid>,
     prepared_home: Option<u16>,
+    history_check: history::CheckMode,
 ) -> Result<Option<ResolvedSource>> {
     let (tr, ns, serial) = inventory.scope();
     let Some(observation) = inventory.drive_observation(barcode).await? else {
@@ -595,10 +596,16 @@ pub(super) async fn resolve(
         return Ok(Some(reject("source_unverified")));
     };
     let history_revision =
-        match history::check_identity(tr, serial, barcode, mount.media_identity, false).await {
+        match history::check_identity(tr, serial, barcode, mount.media_identity, false)
+            .await
+            .map_err(|error| history_check.classify(error))
+        {
             Ok(revision) => revision,
             Err(error) if matches!(error.domain(), CatalogError::Invalid(_)) => {
                 return Ok(Some(reject("identity_unverified")));
+            }
+            Err(error) if matches!(error.domain(), CatalogError::DamagedHistory(_)) => {
+                return Ok(Some(reject("damaged_history")));
             }
             Err(error) => return Err(error),
         };
@@ -615,11 +622,15 @@ pub(super) async fn resolve(
         assignment.as_ref(),
     )
     .await
+    .map_err(|error| history_check.classify(error))
     {
         Ok(Some(home)) => home,
         Ok(None) => return Ok(Some(reject("home_unverified"))),
         Err(error) if matches!(error.domain(), CatalogError::HomeConflict) => {
             return Ok(Some(reject("home_conflict")));
+        }
+        Err(error) if matches!(error.domain(), CatalogError::DamagedHistory(_)) => {
+            return Ok(Some(reject("damaged_history")));
         }
         Err(error) => return Err(error),
     };
@@ -707,6 +718,7 @@ pub(super) async fn check_binding(
     serial: &str,
     request: &PrepareMoveBatch,
     path: &DriveReturn,
+    history_check: history::CheckMode,
 ) -> Result<BindingCheck> {
     if ns != path.namespace {
         return Ok(BindingCheck::Rejected("source_proof_stale".into()));
@@ -717,6 +729,7 @@ pub(super) async fn check_binding(
         request,
         path.logical_library,
         Some(path.plan.destination.address),
+        history_check,
     )
     .await?;
     // The FDB read version is stable, but inventory freshness uses wall time.
@@ -933,8 +946,15 @@ impl ManagedCatalog {
                         let reason = if chrono::Utc::now().timestamp() >= saved.queue_deadline {
                             Some("queue_deadline_exceeded".into())
                         } else {
-                            match check_binding(&tr, ns, serial, &saved.prepared.request, path)
-                                .await?
+                            match check_binding(
+                                &tr,
+                                ns,
+                                serial,
+                                &saved.prepared.request,
+                                path,
+                                history::CheckMode::Execution,
+                            )
+                            .await?
                             {
                                 BindingCheck::Missing => return Ok(false),
                                 BindingCheck::Current
@@ -1068,6 +1088,7 @@ async fn drive_resolution_uses_current_mount_and_rechecks_each_attempt() {
         &request,
         None,
         None,
+        history::CheckMode::Admission,
     )
     .await
     .unwrap()
@@ -1079,6 +1100,7 @@ async fn drive_resolution_uses_current_mount_and_rechecks_each_attempt() {
         &request,
         None,
         Some(map.storage_start),
+        history::CheckMode::Execution,
     )
     .await
     .unwrap()
@@ -1100,6 +1122,7 @@ async fn drive_resolution_uses_current_mount_and_rechecks_each_attempt() {
         &request,
         None,
         Some(map.storage_start),
+        history::CheckMode::Execution,
     )
     .await
     .unwrap()
@@ -1115,6 +1138,7 @@ async fn drive_resolution_uses_current_mount_and_rechecks_each_attempt() {
         &request,
         None,
         Some(map.storage_start),
+        history::CheckMode::Execution,
     )
     .await
     .unwrap()

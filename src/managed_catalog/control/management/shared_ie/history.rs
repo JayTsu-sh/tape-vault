@@ -5,6 +5,25 @@ mod review;
 pub(crate) use review::HistoryReview;
 pub(super) use review::{confirmed_label_identity, revision};
 
+// A newly admitted item can be refused before it owns any resource. An
+// existing task must preserve its original evidence if history cannot be read.
+#[derive(Clone, Copy)]
+pub(super) enum CheckMode {
+    Admission,
+    Execution,
+}
+
+impl CheckMode {
+    pub(super) fn classify(self, error: CatalogError) -> CatalogError {
+        match (self, error) {
+            (Self::Admission, CatalogError::Corrupt(reason)) => {
+                CatalogError::DamagedHistory(reason)
+            }
+            (_, error) => error,
+        }
+    }
+}
+
 fn identity_key(identity: Uuid) -> Vec<u8> {
     [PREFIX, b"shared-ie/identity/1/", identity.as_bytes()].concat()
 }
