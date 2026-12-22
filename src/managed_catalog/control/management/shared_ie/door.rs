@@ -400,11 +400,17 @@ async fn plan(
             if known.pickup_command.is_some()
                 || export_at_address(tr, serial, address).await?.is_some()
                 || deposit_at(tr, serial, address).await?.is_some()
-                || library_observations::current_ie_generation_at(tr, ns, serial, address, None)
-                    .await?
-                    .is_some_and(|now| Some(now) == known.empty_generation())
             {
                 return Err(CatalogError::Invalid("原取空证明尚未失效或仍有交接占用"));
+            }
+            // Missing current evidence cannot invalidate an existing proof.
+            let current =
+                library_observations::current_ie_generation_at(tr, ns, serial, address, None)
+                    .await?;
+            if let Some(previous) = known.empty_generation()
+                && current.is_none_or(|now| now == previous)
+            {
+                return Err(CatalogError::Invalid("未确认原空槽证明失效"));
             }
             previous_inspection = Some(Box::new(known.clone()));
         }
@@ -1595,4 +1601,109 @@ impl ManagedCatalog {
             })
             .await?
     }
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn repeated_empty_inspection_requires_changed_generation_when_prior_proof_exists() {
+    use super::tests::new_physical_library;
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (serial, domain, ns, route, claim) = new_physical_library(&catalog).await;
+    let principal = Uuid::new_v4();
+    let layout = Uuid::new_v4();
+    let case = Uuid::new_v4();
+    let address = 101;
+    let old = [7; 24];
+    let mut quarantine = Quarantine {
+        case,
+        layout,
+        address,
+        removal: Some(Uuid::new_v4()),
+        removal_proof: None,
+        pickup_command: None,
+        anomalous: true,
+        inspected_empty: Some(old),
+    };
+    let tr = catalog.db.create_trx().unwrap();
+    write(
+        &tr,
+        &physical_key(&serial, b'l', &[]),
+        &SharedIeLayout {
+            robot_only: false,
+            generation: layout,
+            slots: BTreeSet::from([address]),
+        },
+    )
+    .unwrap();
+    write(&tr, &case_key(&serial, case), &address).unwrap();
+    write(&tr, &quarantine_key(&serial, address), &quarantine).unwrap();
+    tr.commit().await.unwrap();
+    let request = DoorRequest {
+        request_id: Uuid::new_v4(),
+        export: None,
+        handoff_generation: None,
+        case: Some(case),
+    };
+    let mut sample = json!({"library_serial":serial,"owner":claim.node,"round":claim.round,
+        "observed_at":chrono::Utc::now().to_rfc3339(),
+        "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
+        "num_of_slots":5,"num_of_ieslots":1,"slot_layout":{"storage_start":1001,"ie_start":101},
+        "move_map":{"transport_start":0,"transport_count":1,"storage_start":1001,"storage_count":5,"ie_start":101,"ie_count":1,"dt_start":1,"dt_count":1},
+        "volumes":[],"drives":[{"serial":"SIMDRV0000","address":1,"barcode":null}]});
+    // Missing and unchanged evidence must both reject. A changed, current
+    // empty generation permits reinspection, but is rechecked at admission.
+    for generation in [None, Some(old), Some([8; 24])] {
+        sample["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+        let placements = generation.map(|token| BTreeMap::from([(address, token)]));
+        catalog
+            .record_changer_inventory_sample(&serial, route, claim, &sample, placements.as_ref())
+            .await
+            .unwrap();
+        let result = catalog
+            .door_request_preview(domain, &serial, route, principal, &request)
+            .await;
+        if generation == Some([8; 24]) {
+            let preview = result.unwrap();
+            assert!(preview.previous_inspection.is_some());
+            sample["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+            catalog
+                .record_changer_inventory_sample(&serial, route, claim, &sample, None)
+                .await
+                .unwrap();
+            let error = catalog.request_ie_door(route, &preview).await.unwrap_err();
+            assert!(
+                matches!(error.domain(), CatalogError::Invalid(_)),
+                "{error:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(CatalogError::Invalid(_))),
+                "generation {generation:?}, error {:?}",
+                result.as_ref().err()
+            );
+        }
+    }
+    // If the old case never obtained an empty generation, it may be
+    // reinspected under the original case without manufacturing evidence.
+    quarantine.inspected_empty = None;
+    let tr = catalog.db.create_trx().unwrap();
+    write(&tr, &quarantine_key(&serial, address), &quarantine).unwrap();
+    tr.commit().await.unwrap();
+    assert!(
+        catalog
+            .door_request_preview(domain, &serial, route, principal, &request)
+            .await
+            .unwrap()
+            .previous_inspection
+            .is_some()
+    );
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(
+        original(&tr, domain, ns, &serial, request.request_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
