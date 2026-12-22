@@ -1266,7 +1266,15 @@ async fn replicate_onboard_record(
             Ok(record) => onboard_receipt(&record),
             Err(err) => {
                 warn!("无法更新带库 {} 的纳管回执：{err}", library.changer_serial);
-                onboard_receipt(&record)
+                reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({
+                        "error":"onboard_indeterminate",
+                        "changer_serial":record.changer_serial,
+                        "namespace":record.namespace,
+                        "detail":format!("{structured}，无法确认纳管阻塞状态：{err}，请按序列号查询原回执")
+                    }),
+                )
             }
         };
     }
@@ -3821,6 +3829,52 @@ mod tests {
     use crate::daemon::http::discover::{
         CandidateDevicePr, CandidateLibrary, CandidateNodeVisibility,
     };
+
+    #[tokio::test]
+    #[ignore = "隔离 FDB"]
+    async fn replication_failure_without_durable_status_is_indeterminate() {
+        let _network = unsafe { foundationdb::boot() };
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+        let topology = crate::daemon::discovery::SimTopology::new();
+        let discover = DiscoverConfig::new(
+            1,
+            Default::default(),
+            Arc::new(topology.discovery_for(1)),
+            Arc::new(BTreeSet::new),
+        );
+        let mut config = OnboardConfig::new(catalog, discover, mpsc::channel().0);
+        config.replicate_timeout = Duration::ZERO;
+        let serial = format!("NO-RECEIPT-{}", Uuid::new_v4());
+        let library = LibraryConfig {
+            changer_serial: serial.clone(),
+            changer_target_port: None,
+            drive_serials: vec![format!("D-{serial}")],
+        };
+        // No row in this isolated catalog: the conditional write cannot
+        // establish a current receipt after the replication timeout.
+        let record = LibraryOnboardRecord {
+            changer_serial: serial,
+            namespace: Uuid::new_v4(),
+            name: None,
+            changer_target_port: None,
+            requested_changer_target_port: None,
+            drive_serials: library.drive_serials.clone(),
+            phase: LibraryOnboardPhase::Onboarding,
+            auto_resume: false,
+            reason: None,
+            updated_at_millis: 1,
+        };
+        let response = replicate_onboard_record(&config, &library, record.clone()).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "onboard_indeterminate");
+        assert_eq!(body["namespace"], record.namespace.to_string());
+        assert_eq!(body["changer_serial"], record.changer_serial);
+    }
 
     fn clear_pr(serial: &str, kind: &str) -> CandidateDevicePr {
         CandidateDevicePr {
