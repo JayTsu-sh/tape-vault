@@ -15,7 +15,6 @@ const SCHEMA_VERSION: u8 = 2;
 const CERT_LIMIT: usize = 16_384;
 const ONBOARD_FROZEN_INDEX: u64 = 1;
 const ONBOARD_INITIAL_OWNER_EPOCH: u64 = 2;
-const MAX_NAME_LEN: usize = 128;
 const MAX_REASON_LEN: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -587,17 +586,8 @@ fn validate_library_name(name: Option<&str>) -> Result<Option<String>> {
     let Some(name) = name else {
         return Ok(None);
     };
-    let trimmed = name.trim();
-    if trimmed.is_empty()
-        || trimmed != name
-        || trimmed.len() > MAX_NAME_LEN
-        || trimmed.bytes().any(|b| b == 0 || b.is_ascii_control())
-    {
-        return Err(CatalogError::Invalid(
-            "带库名称不能为空、含首尾空白、控制字符或超过 128 字节",
-        ));
-    }
-    Ok(Some(trimmed.to_owned()))
+    crate::library::validate_onboard_name(name).map_err(CatalogError::Invalid)?;
+    Ok(Some(name.to_owned()))
 }
 
 pub(crate) fn validate_onboard_serial(serial: &str) -> Result<()> {

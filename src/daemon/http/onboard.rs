@@ -966,14 +966,7 @@ fn validate_basic_request(
     crate::managed_catalog::validate_onboard_serial(changer_serial)
         .map_err(|error| error.to_string())?;
     if let Some(name) = req.name.as_deref() {
-        let trimmed = name.trim();
-        if trimmed.is_empty()
-            || trimmed != name
-            || trimmed.len() > 128
-            || trimmed.bytes().any(|b| b == 0 || b.is_ascii_control())
-        {
-            return Err("带库名称不能为空、含首尾空白、控制字符或超过 128 字节".into());
-        }
+        crate::library::validate_onboard_name(name)?;
     }
     let port = req
         .changer_target_port
@@ -1594,7 +1587,7 @@ fn validate_attachment_scope(
 
 /// 启动阶段按库隔离挂载所有 FDB 受管带库：
 /// 若某台带库（例如处于 `blocked` 状态或已 `online` 但本机设备锁暂被占用）的设备锁或执行器拉起失败，
-/// 保留其 FDB 权威记录、在仍未上线时记录 `blocked` 原因，绝不启动无锁执行器
+/// 保留 FDB 权威记录，节点本机故障仅在本机重试，绝不启动无锁执行器
 /// 或注册到 `DynamicLibraryRegistry`，同时将其记录在 `skipped_libraries` 交由后台挂载器重试，
 /// 让其他健康带库与控制面正常启动服务。
 pub fn attach_startup_libraries(
