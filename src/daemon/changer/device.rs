@@ -22,7 +22,7 @@ impl Worker {
         let catalog = &control.catalog;
         let claim = active.claim;
         let task = catalog
-            .next_changer_device_task(&control.serial, control.route, claim)
+            .next_changer_device_task(&control.serial, control.route, claim, &self.drives)
             .await;
         let Some(task) = (match task {
             Err(error)
@@ -166,6 +166,12 @@ impl Worker {
                         )
                         .await
                         .map_err(super::catalog)?;
+                } else {
+                    drop(_activity);
+                    if !self.poll_rescan(active, permit).await? {
+                        self.refresh_inventory(active, permit).await?;
+                    }
+                    return Ok(true);
                 }
             }
             "load-issued" if placed => {

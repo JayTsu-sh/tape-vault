@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 mod drive;
+pub(super) use drive::next_parallel_task_at;
 pub(in crate::managed_catalog) mod load;
 mod refresh;
 mod target;
@@ -2090,7 +2091,7 @@ mod tests {
             .await
             .unwrap();
         let retained =
-            native_device::loaded_import_task_at(&tr, route, &serial, &plan.drive_serial)
+            native_device::loaded_device_task_at(&tr, route, &serial, &plan.drive_serial)
                 .await
                 .unwrap()
                 .unwrap();
@@ -2123,7 +2124,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
         let tr = catalog.db.create_trx().unwrap();
         assert!(
-            native_device::loaded_import_task_at(&tr, route, &serial, &plan.drive_serial)
+            native_device::loaded_device_task_at(&tr, route, &serial, &plan.drive_serial)
                 .await
                 .unwrap()
                 .is_none()

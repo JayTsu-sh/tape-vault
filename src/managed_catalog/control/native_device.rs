@@ -86,54 +86,88 @@ pub(super) fn mechanical_token(request: &ManagementRequest) -> Vec<u8> {
     )
 }
 // The library gate continues to fence other mechanical protocols. Once an
-// ordinary import has confirmed LOAD, its original token is also retained by
-// the selected drive; the library gate can point to another import.
-fn loaded_import_prefix(ns: Uuid, serial: &str) -> Vec<u8> {
+// import has confirmed LOAD, or a validation has confirmed its placement,
+// the original token is also retained by the selected drive. The library gate
+// can then point to another independent device task.
+fn loaded_task_prefix(ns: Uuid, serial: &str) -> Vec<u8> {
     let mut out = domain(ns, b'd');
     append_component(&mut out, serial.as_bytes());
     out
 }
 
-pub(super) fn loaded_import_key(ns: Uuid, serial: &str, drive: &str) -> Vec<u8> {
-    let mut out = loaded_import_prefix(ns, serial);
+pub(super) fn loaded_task_key(ns: Uuid, serial: &str, drive: &str) -> Vec<u8> {
+    let mut out = loaded_task_prefix(ns, serial);
     append_component(&mut out, drive.as_bytes());
     out
 }
 
-pub(super) async fn loaded_import_task_at(
+fn parallel_task_kind(kind: &str) -> bool {
+    matches!(kind, "media-import" | "media-validate" | "media-online")
+}
+
+async fn loaded_task_drive_at(
+    tr: &Transaction,
+    route: ActiveLibraryRoute,
+    task: &Value,
+) -> Result<Option<String>> {
+    match task["request"]["change"]["kind"].as_str() {
+        Some("media-import") => tape_import::loaded_import_drive_at(tr, route, task).await,
+        Some("media-validate" | "media-online") => {
+            let task = NativeDeviceTask {
+                request: ManagementRequest::parse(task["request"].clone())?,
+                route,
+                actor: MediaActor::Library,
+            };
+            let raw = tr
+                .get(&task.journal(), false)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            let state: Value = serde_json::from_slice(&raw)
+                .map_err(|_| CatalogError::Corrupt("设备检查点 JSON"))?;
+            if encoded(&state) != raw.as_ref() {
+                return Err(CatalogError::Corrupt("设备任务检查点编码不规范"));
+            }
+            validate_state(&state, &task)?;
+            if !matches!(state["phase"].as_str(), Some("loaded" | "verified")) {
+                return Ok(None);
+            }
+            require_plan_scope(tr, &task, &state["plan"]).await?;
+            Ok(state["plan"]["drive_serial"].as_str().map(str::to_owned))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(super) async fn loaded_device_task_at(
     tr: &Transaction,
     route: ActiveLibraryRoute,
     serial: &str,
     drive: &str,
 ) -> Result<Option<Value>> {
     let ns = route.route.namespace;
-    let Some(raw) = tr.get(&loaded_import_key(ns, serial, drive), false).await? else {
+    let Some(raw) = tr.get(&loaded_task_key(ns, serial, drive), false).await? else {
         return Ok(None);
     };
     let task = management::moves::task_for_mechanical_token(tr, ns, serial, &raw).await?;
-    if tape_import::loaded_import_drive_at(tr, route, &task)
-        .await?
-        .as_deref()
-        != Some(drive)
-    {
-        return Err(CatalogError::Corrupt("导入驱动器预约与原装带记录不符"));
+    if loaded_task_drive_at(tr, route, &task).await?.as_deref() != Some(drive) {
+        return Err(CatalogError::Corrupt("设备任务驱动器预约与原装带记录不符"));
     }
     Ok(Some(task))
 }
 
-pub(super) async fn registered_loaded_import_at(
+pub(super) async fn registered_loaded_task_at(
     tr: &Transaction,
     route: ActiveLibraryRoute,
     task: &Value,
 ) -> Result<bool> {
-    let Some(drive) = tape_import::loaded_import_drive_at(tr, route, task).await? else {
+    let Some(drive) = loaded_task_drive_at(tr, route, task).await? else {
         return Ok(false);
     };
     let request = ManagementRequest::parse(task["request"].clone())?;
     let serial = request.value()["library"]
         .as_str()
         .expect("validated library");
-    let Some(registered) = loaded_import_task_at(tr, route, serial, &drive).await? else {
+    let Some(registered) = loaded_device_task_at(tr, route, serial, &drive).await? else {
         return Ok(false);
     };
     if registered["fingerprint"] != task["fingerprint"]
@@ -149,14 +183,23 @@ pub(super) async fn register_loaded_import_at(
     import: &TapeImport,
     drive: &str,
 ) -> Result<()> {
-    let request = import.request();
+    register_loaded_task_at(tr, import.request(), drive).await
+}
+
+async fn register_loaded_task_at(
+    tr: &Transaction,
+    request: &ManagementRequest,
+    drive: &str,
+) -> Result<()> {
     let ns = request.namespace();
-    let serial = import.serial();
+    let serial = request.value()["library"]
+        .as_str()
+        .expect("validated library");
     let token = mechanical_token(request);
     if tr.get(&library_gate(ns, serial), false).await?.as_deref() != Some(token.as_slice()) {
         return Err(CatalogError::Corrupt("装带确认时原机械屏障不符"));
     }
-    let key = loaded_import_key(ns, serial, drive);
+    let key = loaded_task_key(ns, serial, drive);
     if tr.get(&key, false).await?.is_some() {
         return Err(CatalogError::PoolBusy);
     }
@@ -165,48 +208,75 @@ pub(super) async fn register_loaded_import_at(
 }
 
 pub(super) async fn require_import_gate_at(tr: &Transaction, import: &TapeImport) -> Result<()> {
-    let request = import.request();
+    let drive = tape_import::load::loaded_drive_at(tr, import).await?;
+    require_loaded_task_gate_at(tr, import.request(), drive.as_deref()).await
+}
+
+async fn require_loaded_task_gate_at(
+    tr: &Transaction,
+    request: &ManagementRequest,
+    drive: Option<&str>,
+) -> Result<()> {
     let ns = request.namespace();
-    let serial = import.serial();
+    let serial = request.value()["library"]
+        .as_str()
+        .expect("validated library");
     let token = mechanical_token(request);
     let gate = tr.get(&library_gate(ns, serial), false).await?;
     if gate.as_deref() == Some(token.as_slice()) {
         return Ok(());
     }
     if let Some(gate) = gate
-        && let Some(drive) = tape_import::load::loaded_drive_at(tr, import).await?
+        && let Some(drive) = drive
         && tr
-            .get(&loaded_import_key(ns, serial, &drive), false)
+            .get(&loaded_task_key(ns, serial, drive), false)
             .await?
             .as_deref()
             == Some(token.as_slice())
     {
         let current = management::moves::task_for_mechanical_token(tr, ns, serial, &gate).await?;
-        if current["request"]["change"]["kind"] == "media-import" {
+        if current["request"]["change"]["kind"]
+            .as_str()
+            .is_some_and(parallel_task_kind)
+        {
             return Ok(());
         }
     }
     Err(CatalogError::Corrupt(
-        "介质导入原任务库或驱动器屏障缺失或身份不符",
+        "介质任务原库或驱动器屏障缺失或身份不符",
     ))
 }
 
 pub(super) async fn acquire_import_gate_at(tr: &Transaction, import: &TapeImport) -> Result<()> {
-    let request = import.request();
+    let parallel = import.changer_actor()
+        && selected_pool::original_tape_at(tr, import.request())
+            .await?
+            .is_none();
+    require_device_gate_available_at(tr, import.request(), import.route(), parallel).await?;
+    tr.set(
+        &library_gate(import.request().namespace(), import.serial()),
+        &mechanical_token(import.request()),
+    );
+    Ok(())
+}
+
+async fn require_device_gate_available_at(
+    tr: &Transaction,
+    request: &ManagementRequest,
+    route: ActiveLibraryRoute,
+    parallel: bool,
+) -> Result<()> {
     let ns = request.namespace();
-    let serial = import.serial();
+    let serial = request.value()["library"]
+        .as_str()
+        .expect("validated library");
     match require_library_available(tr, ns, serial).await {
         Ok(()) => {}
-        Err(CatalogError::PoolBusy)
-            if import.changer_actor()
-                && selected_pool::original_tape_at(tr, request)
-                    .await?
-                    .is_none() =>
-        {
+        Err(CatalogError::PoolBusy) if parallel => {
             let current = management::moves::pending_at(tr, ns, serial)
                 .await?
                 .ok_or(CatalogError::PoolBusy)?;
-            if !registered_loaded_import_at(tr, import.route(), &current).await? {
+            if !registered_loaded_task_at(tr, route, &current).await? {
                 return Err(CatalogError::PoolBusy);
             }
             management::exclusion::require_available_at(tr, ns, serial).await?;
@@ -224,25 +294,36 @@ pub(super) async fn acquire_import_gate_at(tr: &Transaction, import: &TapeImport
         }
         Err(error) => return Err(error),
     }
-    tr.set(&library_gate(ns, serial), &mechanical_token(request));
     Ok(())
 }
 
 pub(super) async fn clear_import_gate_at(tr: &Transaction, import: &TapeImport) -> Result<()> {
-    let ns = import.request().namespace();
-    let serial = import.serial();
-    let token = mechanical_token(import.request());
+    let drive = tape_import::load::loaded_drive_at(tr, import).await?;
+    clear_device_gate_at(tr, import.request(), import.route(), drive.as_deref()).await
+}
+
+async fn clear_device_gate_at(
+    tr: &Transaction,
+    request: &ManagementRequest,
+    route: ActiveLibraryRoute,
+    drive: Option<&str>,
+) -> Result<()> {
+    let ns = request.namespace();
+    let serial = request.value()["library"]
+        .as_str()
+        .expect("validated library");
+    let token = mechanical_token(request);
     let key = library_gate(ns, serial);
     let existing = tr
         .get(&key, false)
         .await?
-        .ok_or(CatalogError::Corrupt("导入原库屏障缺失"))?;
+        .ok_or(CatalogError::Corrupt("介质任务原库屏障缺失"))?;
     let mut registered = false;
-    if let Some(drive) = tape_import::load::loaded_drive_at(tr, import).await? {
-        let drive_key = loaded_import_key(ns, serial, &drive);
+    if let Some(drive) = drive {
+        let drive_key = loaded_task_key(ns, serial, drive);
         if let Some(raw) = tr.get(&drive_key, false).await? {
             if raw.as_ref() != token.as_slice() {
-                return Err(CatalogError::Corrupt("待释放导入驱动器预约不符"));
+                return Err(CatalogError::Corrupt("待释放驱动器预约不符"));
             }
             tr.clear(&drive_key);
             registered = true;
@@ -254,17 +335,17 @@ pub(super) async fn clear_import_gate_at(tr: &Transaction, import: &TapeImport) 
         }
         return Ok(());
     }
-    let prefix = loaded_import_prefix(ns, serial);
+    let prefix = loaded_task_prefix(ns, serial);
     let page = read_page(tr, &prefix, None, 100, false).await?;
     if page.next.is_some() {
-        return Err(CatalogError::Corrupt("导入驱动器预约超过队列上限"));
+        return Err(CatalogError::Corrupt("驱动器预约超过队列上限"));
     }
     if let Some((next_key, raw)) = page.items.into_iter().next() {
         let drive = String::from_utf8(decode_name(&next_key[prefix.len()..])?)
-            .map_err(|_| CatalogError::Corrupt("导入驱动器序列号编码"))?;
-        loaded_import_task_at(tr, import.route(), serial, &drive)
+            .map_err(|_| CatalogError::Corrupt("驱动器序列号编码"))?;
+        loaded_device_task_at(tr, route, serial, &drive)
             .await?
-            .ok_or(CatalogError::Corrupt("继任导入驱动器预约缺失"))?;
+            .ok_or(CatalogError::Corrupt("继任驱动器预约缺失"))?;
         tr.set(&key, &raw);
     } else {
         tr.clear(&key);
@@ -633,6 +714,18 @@ fn validate_observation(task: &NativeDeviceTask, value: &Value, phase: &str) -> 
     }
     Ok(())
 }
+fn validation_drive<'a>(request: &ManagementRequest, state: &'a Value) -> Option<&'a str> {
+    if matches!(
+        request.value()["change"]["kind"].as_str(),
+        Some("media-validate" | "media-online")
+    ) && matches!(state["phase"].as_str(), Some("loaded" | "verified"))
+    {
+        state["plan"]["drive_serial"].as_str()
+    } else {
+        None
+    }
+}
+
 async fn read_state(tr: &Transaction, task: &NativeDeviceTask, owner: u64) -> Result<Value> {
     drive::require_task_authority(tr, task, owner).await?;
     let receipt = management::read_task(tr, task.serial(), &task.request).await?;
@@ -643,9 +736,6 @@ async fn read_state(tr: &Transaction, task: &NativeDeviceTask, owner: u64) -> Re
         management::exclusion::LibraryTaskClaim::for_request(&task.request)?
             .require_owned(tr)
             .await?;
-    }
-    if tr.get(&task.gate(), false).await?.as_deref() != Some(task.token().as_slice()) {
-        return Err(CatalogError::Corrupt("设备任务维护屏障缺失或身份不符"));
     }
     if let Some(key) = task.pool_gate()
         && tr.get(&key, false).await?.as_deref() != Some(task.token().as_slice())
@@ -663,6 +753,7 @@ async fn read_state(tr: &Transaction, task: &NativeDeviceTask, owner: u64) -> Re
         return Err(CatalogError::Corrupt("设备任务检查点编码不规范"));
     }
     validate_state(&value, task)?;
+    require_loaded_task_gate_at(tr, &task.request, validation_drive(&task.request, &value)).await?;
     if let MediaActor::Drive { serial, .. } = &task.actor
         && value["plan"]["drive_serial"].as_str() != Some(serial)
     {
@@ -1111,7 +1202,14 @@ impl ManagedCatalog {
                         };
                         if starting {
                             let ns = task.request.namespace();
-                            require_library_available(&tr, ns, serial).await?;
+                            require_device_gate_available_at(
+                                &tr,
+                                &task.request,
+                                route,
+                                matches!(task.actor, MediaActor::Changer(_))
+                                    && parallel_task_kind(task.kind()),
+                            )
+                            .await?;
                             if exclusion.is_some() {
                                 management::exclusion::require_available_at(&tr, ns, serial)
                                     .await?;
@@ -1174,11 +1272,6 @@ impl ManagedCatalog {
                                 return Err(CatalogError::Corrupt("接任设备任务原池屏障不符"));
                             }
                             // Read identity without accepting the predecessor as runtime owner.
-                            if tr.get(&task.gate(), false).await?.as_deref()
-                                != Some(task.token().as_slice())
-                            {
-                                return Err(CatalogError::Corrupt("接任设备任务屏障不符"));
-                            }
                             let raw = tr
                                 .get(&task.journal(), false)
                                 .await?
@@ -1186,6 +1279,12 @@ impl ManagedCatalog {
                             let value: Value = serde_json::from_slice(&raw)
                                 .map_err(|_| CatalogError::Corrupt("接任设备检查点 JSON"))?;
                             validate_state(&value, &task)?;
+                            require_loaded_task_gate_at(
+                                &tr,
+                                &task.request,
+                                validation_drive(&task.request, &value),
+                            )
+                            .await?;
                             if old_owner != owner && !value["plan"].is_null() {
                                 require_plan_scope(&tr, &task, &value["plan"]).await?;
                             }
@@ -1332,6 +1431,12 @@ impl ManagedCatalog {
                             .cloned()
                             .unwrap_or(Value::Null);
                         validate_state(&value, task)?;
+                        if next_phase == "loaded"
+                            && matches!(task.actor, MediaActor::Changer(_))
+                            && let Some(drive) = validation_drive(&task.request, &value)
+                        {
+                            register_loaded_task_at(&tr, &task.request, drive).await?;
+                        }
 
                         tr.set(&task.journal(), &encoded(&value));
                         Ok(value)
@@ -1565,9 +1670,15 @@ impl ManagedCatalog {
                         if failure.is_none() && !cancelled && task.kind() == "media-move" {
                             record_home_at(&tr, task, &state);
                         }
+                        clear_device_gate_at(
+                            &tr,
+                            &task.request,
+                            task.route,
+                            validation_drive(&task.request, &state),
+                        )
+                        .await?;
                         management::write_task(&tr, &task.request, &receipt).await?;
                         management::clear_queued(&tr, &task.request);
-                        tr.clear(&task.gate());
                         if let Some(key) = task.pool_gate() {
                             tr.clear(&key);
                         }
@@ -1645,12 +1756,13 @@ pub(super) async fn inventory_task(
         .ok_or(CatalogError::Corrupt("设备维护屏障操作"))?;
     let (request, task) = management::task_for_identity(tr, serial, ns, epoch, operation).await?;
     if raw.as_ref() != mechanical_token(&request).as_slice()
-        || tr.get(&library_gate(ns, serial), false).await?.as_deref() != Some(raw.as_ref())
         || gate["fingerprint"] != request.fingerprint()
         || request.value()["change"]["pool"] != pool.to_string()
     {
         return Err(CatalogError::Corrupt("设备维护屏障请求不符"));
     }
+    let state = task_progress(tr, &task).await?;
+    require_loaded_task_gate_at(tr, &request, validation_drive(&request, &state)).await?;
     if request.value()["change"]["barcode"] != barcode {
         return Ok(None);
     }
@@ -1965,6 +2077,188 @@ mod tests {
         p["close_may_write"] = json!(true);
         validate_plan(&assigned, &p).unwrap();
     }
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+    async fn parallel_validation_keeps_original_drive_and_pool_until_terminal() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let (serial, route, first_pool) = fixture(&catalog).await;
+        let ns = route.route.namespace;
+        let second_pool = PoolRecord {
+            id: Uuid::new_v4(),
+            name: "second".into(),
+            ..first_pool.clone()
+        };
+        catalog
+            .create_active_pool(&serial, route, 100, &second_pool)
+            .await
+            .unwrap();
+        let mut requests = Vec::new();
+        for (pool, barcode) in [(first_pool.id, "CHECK0L8"), (second_pool.id, "CHECK1L8")] {
+            let volume = Uuid::new_v4();
+            let proof = empty_source(volume);
+            let seed = request(
+                &serial,
+                ns,
+                json!({"kind":"media-import","pool":pool,"barcode":barcode,"volume":volume,"path":"/","merge_tapes":true}),
+            );
+            catalog
+                .admit_management(&serial, route, 100, &seed)
+                .await
+                .unwrap();
+            let import = catalog
+                .start_library_tape_import(&serial, route, 100, 1, seed.operation())
+                .await
+                .unwrap()
+                .unwrap();
+            catalog
+                .bind_tape_import_source(&import, 100, &proof)
+                .await
+                .unwrap();
+            catalog
+                .begin_tape_import_projection(&import, 100)
+                .await
+                .unwrap();
+            catalog
+                .finish_tape_import(&import, 100, &proof)
+                .await
+                .unwrap();
+            let validation = request(
+                &serial,
+                ns,
+                json!({"kind":"media-validate","pool":pool,"barcode":barcode,"volume":volume,"revision":1}),
+            );
+            catalog
+                .admit_management(&serial, route, 100, &validation)
+                .await
+                .unwrap();
+            requests.push((validation, barcode, volume));
+        }
+        let (first, barcode, volume) = &requests[0];
+        let first_task = catalog
+            .start_native_device_task(&serial, route, 100, 1, first.operation())
+            .await
+            .unwrap()
+            .unwrap();
+        let first_plan = plan(Some(barcode), Some(*volume), true);
+        catalog
+            .checkpoint_native_device_task(&first_task, 100, "ready", "planned", &first_plan, None)
+            .await
+            .unwrap();
+        catalog
+            .checkpoint_native_device_task(
+                &first_task,
+                100,
+                "planned",
+                "load-issued",
+                &first_plan,
+                None,
+            )
+            .await
+            .unwrap();
+        catalog
+            .checkpoint_native_device_task(
+                &first_task,
+                100,
+                "load-issued",
+                "loaded",
+                &first_plan,
+                None,
+            )
+            .await
+            .unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        register_loaded_task_at(&tr, first, "SIMDRIVE")
+            .await
+            .unwrap();
+        // Model admission by the drive-HA changer on the legacy fixture.
+        let (second, second_barcode, second_volume) = &requests[1];
+        require_device_gate_available_at(&tr, second, route, true)
+            .await
+            .unwrap();
+        let second_task = NativeDeviceTask {
+            request: second.clone(),
+            route,
+            actor: MediaActor::Library,
+        };
+        tr.set(&second_task.gate(), &second_task.token());
+        tr.set(&second_task.pool_gate().unwrap(), &second_task.token());
+        let mut state = new_state(&second_task);
+        let mut second_plan = plan(Some(second_barcode), Some(*second_volume), true);
+        second_plan["drive_serial"] = json!("SIMDRIVE2");
+        second_plan["destination"] = json!(101);
+        state["phase"] = json!("loaded");
+        state["plan"] = second_plan;
+        validate_state(&state, &second_task).unwrap();
+        tr.set(&second_task.journal(), &encoded(&state));
+        let mut receipt = management::read_task(&tr, &serial, second).await.unwrap();
+        receipt["status"] = json!("running");
+        receipt["owner_epoch"] = json!(100);
+        management::write_task(&tr, second, &receipt).await.unwrap();
+        register_loaded_task_at(&tr, second, "SIMDRIVE2")
+            .await
+            .unwrap();
+        tr.commit().await.unwrap();
+        assert_eq!(
+            catalog
+                .native_device_status(&first_task, 100)
+                .await
+                .unwrap()["phase"],
+            "loaded"
+        );
+        assert_eq!(
+            catalog
+                .native_device_status(&second_task, 100)
+                .await
+                .unwrap()["phase"],
+            "loaded"
+        );
+        for (task, req, drive) in [
+            (&second_task, second, "SIMDRIVE2"),
+            (&first_task, first, "SIMDRIVE"),
+        ] {
+            catalog
+                .cancel_management(&serial, route, 100, 1, req.operation())
+                .await
+                .unwrap();
+            assert_eq!(
+                catalog
+                    .finish_native_device_task(task, 100, &json!({}), None)
+                    .await
+                    .unwrap()["status"],
+                "cancelled"
+            );
+            let tr = catalog.db.create_trx().unwrap();
+            assert!(
+                loaded_device_task_at(&tr, route, &serial, drive)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            if drive == "SIMDRIVE2" {
+                assert_eq!(
+                    tr.get(&first_task.gate(), false)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .as_ref(),
+                    first_task.token()
+                );
+                assert_eq!(
+                    tr.get(&first_task.pool_gate().unwrap(), false)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .as_ref(),
+                    first_task.token()
+                );
+            } else {
+                assert!(tr.get(&first_task.gate(), false).await.unwrap().is_none());
+            }
+        }
+    }
+
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；验证同步取消查询，不访问实际设备"]
     async fn blocking_cancellation_probe_needs_no_tokio_reactor_and_checks_current_authority() {

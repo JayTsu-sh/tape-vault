@@ -435,7 +435,7 @@ impl ManagedCatalog {
                             return Ok(progress(saved));
                         }
                         let request = import.request();
-                        if native_device::loaded_import_task_at(
+                        if native_device::loaded_device_task_at(
                             &tr,
                             import.route(),
                             import.serial(),
