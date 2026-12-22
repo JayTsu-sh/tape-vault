@@ -37,19 +37,36 @@ fn observe(counter: &AtomicU64, since: Instant) {
     counter.fetch_add(since.elapsed().as_micros() as u64, Relaxed);
 }
 
-fn buffer_bytes(whole: bool, length: u64) -> usize {
-    static WHOLE_BATCH: OnceLock<usize> = OnceLock::new();
+fn batch_bytes_for_length(whole: bool, length: u64, configured: Option<usize>) -> usize {
     let chunk = RANGE_CHUNK_BYTES as usize;
     if !whole || length < 4 * RANGE_CHUNK_BYTES {
         return chunk;
     }
-    *WHOLE_BATCH.get_or_init(
-        || match std::env::var("TAPE_RS_WHOLE_READ_BATCH_MIB").as_deref() {
-            Ok("8") => MAX_BATCH_CHUNKS * chunk,
-            Ok("4") => 2 * chunk,
-            _ => chunk,
-        },
-    )
+    configured.unwrap_or_else(|| {
+        // At least four batches of useful work amortize larger aligned
+        // buffers. Range reads retain their existing two MiB bound.
+        if length >= (4 * MAX_BATCH_CHUNKS * chunk) as u64 {
+            MAX_BATCH_CHUNKS * chunk
+        } else if length >= (8 * chunk) as u64 {
+            2 * chunk
+        } else {
+            chunk
+        }
+    })
+}
+
+fn buffer_bytes(whole: bool, length: u64) -> usize {
+    static WHOLE_BATCH: OnceLock<Option<usize>> = OnceLock::new();
+    let chunk = RANGE_CHUNK_BYTES as usize;
+    let configured = *WHOLE_BATCH.get_or_init(|| {
+        match std::env::var("TAPE_RS_WHOLE_READ_BATCH_MIB").as_deref() {
+            Ok("8") => Some(MAX_BATCH_CHUNKS * chunk),
+            Ok("4") => Some(2 * chunk),
+            Ok("2") => Some(chunk),
+            _ => None,
+        }
+    });
+    batch_bytes_for_length(whole, length, configured)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -424,15 +441,23 @@ impl<'a> StreamReadOptions<'a> {
         prepared: Option<Vec<TransferBuffer>>,
         timing: Option<&'a Arc<StreamReadTiming>>,
     ) -> Self {
-        static PARALLEL_HASH: OnceLock<bool> = OnceLock::new();
+        static PARALLEL_HASH: OnceLock<Option<bool>> = OnceLock::new();
         Self {
             prepared,
             timing,
             batch_bytes: buffer_bytes(whole_length.is_some(), whole_length.unwrap_or_default()),
-            parallel_hash: whole_length.is_some_and(|len| len > RANGE_CHUNK_BYTES)
-                && *PARALLEL_HASH.get_or_init(|| {
-                    std::env::var("TAPE_RS_WHOLE_READ_PARALLEL_SHA256").as_deref() == Ok("1")
-                }),
+            parallel_hash: whole_length.is_some_and(|len| {
+                len > RANGE_CHUNK_BYTES
+                    && PARALLEL_HASH
+                        .get_or_init(|| {
+                            match std::env::var("TAPE_RS_WHOLE_READ_PARALLEL_SHA256").as_deref() {
+                                Ok("0") => Some(false),
+                                Ok("1") => Some(true),
+                                _ => None,
+                            }
+                        })
+                        .unwrap_or(len >= 16 * RANGE_CHUNK_BYTES)
+            }),
         }
     }
 }
@@ -774,6 +799,17 @@ mod tests {
     use super::*;
     use http_body_util::BodyExt;
     use tokio::sync::Semaphore;
+
+    #[test]
+    fn whole_read_batch_size_tracks_object_length_and_explicit_configuration() {
+        let m = 1 << 20;
+        assert_eq!(batch_bytes_for_length(true, 1 << 20, None), 2 * m);
+        assert_eq!(batch_bytes_for_length(true, 8 << 20, None), 2 * m);
+        assert_eq!(batch_bytes_for_length(true, 16 << 20, None), 4 * m);
+        assert_eq!(batch_bytes_for_length(true, 2 << 30, None), 8 * m);
+        assert_eq!(batch_bytes_for_length(false, 2 << 30, None), 2 * m);
+        assert_eq!(batch_bytes_for_length(true, 2 << 30, Some(2 * m)), 2 * m);
+    }
 
     #[tokio::test]
     async fn full_response_pipe_cannot_keep_device_busy_for_the_next_range() {
