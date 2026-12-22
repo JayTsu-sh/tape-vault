@@ -68,7 +68,51 @@ fn feasible_pairs<'a>(
         assigned.insert(dest);
         feasible.push((source, dest, common));
     }
-    feasible.sort_by_key(|(_, _, common)| common.len());
+    if feasible.len() > 1 {
+        // Order the provisional plan and large searches by the number of
+        // equally good local choices, including pinned siblings and owners.
+        let mut fixed = BTreeMap::<(&str, u64), usize>::new();
+        for (scope, row) in rows {
+            if !assigned.contains(scope)
+                && row.candidates.len() == 1
+                && let Some((lib, _)) = drive_scope_parts(scope)
+            {
+                *fixed
+                    .entry((lib, *row.candidates.first().unwrap()))
+                    .or_default() += 1;
+            }
+        }
+        for (a, b, common) in &feasible {
+            if common.len() == 1 {
+                for scope in [a, b] {
+                    if let Some((lib, _)) = drive_scope_parts(scope) {
+                        *fixed.entry((lib, *common.first().unwrap())).or_default() += 1;
+                    }
+                }
+            }
+        }
+        feasible.sort_by_cached_key(|(a, b, common)| {
+            let mut best = (usize::MAX, usize::MAX);
+            let mut choices = 0;
+            for &node in common {
+                let mut cost = (0, 0);
+                for scope in [*a, *b] {
+                    if let Some((lib, _)) = drive_scope_parts(scope) {
+                        cost.0 += fixed.get(&(lib, node)).copied().unwrap_or_default();
+                    }
+                    cost.1 += usize::from(rows[scope].owner != Some(node));
+                }
+                if cost < best {
+                    best = cost;
+                    choices = 0;
+                }
+                if cost == best {
+                    choices += 1;
+                }
+            }
+            (choices, common.len(), *a, *b)
+        });
+    }
     feasible
 }
 
@@ -541,24 +585,53 @@ fn match_scopes(
         }
     }
     while augment(&mut graph, 0, sink).is_some() {}
-    // A joint optimum is already available. For each common node, reroute
-    // only the two constrained units of flow. Residual paths can adjust
-    // flexible siblings anywhere, regardless of the number of changers.
-    for (source, destination) in pairs {
-        let [a, b] =
-            [source, destination].map(|id| scopes.binary_search_by_key(&id, |row| row.0).unwrap());
+    // Compare joint constraints, not split siblings. Bound the Cartesian
+    // product; above the budget pin scarce pairs first. Keep only the best
+    // and current trial alongside the original residual graph.
+    const MAX_COMBINATIONS: usize = 64;
+    let choices: Vec<_> = pairs
+        .iter()
+        .map(|(source, destination)| {
+            let drives = [source, destination]
+                .map(|id| scopes.binary_search_by_key(&id, |row| row.0).unwrap());
+            scopes[drives[0]]
+                .1
+                .candidates
+                .iter()
+                .map(|node| {
+                    drives.map(|i| {
+                        let target = first_library_node
+                            + library_nodes
+                                .binary_search(&(scopes[i].2.unwrap(), *node))
+                                .unwrap();
+                        (1 + i, target)
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let combinations = choices
+        .iter()
+        .fold(1usize, |n, options| n.saturating_mul(options.len()));
+    let width = if combinations <= MAX_COMBINATIONS {
+        choices.len().max(1)
+    } else {
+        1
+    };
+    for group in choices.chunks(width) {
         let mut best = None;
-        for node in &scopes[a].1.candidates {
+        for mut variant in 0..group.iter().map(Vec::len).product::<usize>() {
             let mut trial = graph.clone();
             let mut delta = [0; 3];
-            for i in [a, b] {
-                let serial = scopes[i].2.unwrap();
-                let target =
-                    first_library_node + library_nodes.binary_search(&(serial, *node)).unwrap();
-                let cost = pin_drive(&mut trial, 1 + i, target);
-                for k in 0..3 {
-                    delta[k] += cost[k];
+            // Mixed radix enumeration, most significant pair first in ties.
+            for options in group.iter().rev() {
+                for (drive, target) in options[variant % options.len()] {
+                    let cost = pin_drive(&mut trial, drive, target);
+                    for k in 0..3 {
+                        delta[k] += cost[k];
+                    }
                 }
+                variant /= options.len();
             }
             if best.as_ref().is_none_or(|(cost, _)| delta < *cost) {
                 best = Some((delta, trial));
@@ -676,6 +749,73 @@ fn augment(graph: &mut [Vec<Edge>], start: usize, sink: usize) -> Option<Cost> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn equally_flexible_pairs_compare_joint_load_without_splitting_the_second_pair() {
+        let (a, b, c, d) = ("@drive/A/0", "@drive/A/1", "@drive/B/0", "@drive/B/1");
+        let rows = libraries(&[
+            (a, &[1, 2], Some(1)),
+            (b, &[1, 2], Some(2)),
+            (c, &[1, 3], Some(1)),
+            (d, &[1, 3], Some(3)),
+            ("@drive/C/0", &[2], Some(2)),
+            ("@drive/C/1", &[3], Some(3)),
+            ("@drive/C/2", &[3], Some(3)),
+            ("@drive/C/3", &[3], Some(3)),
+        ]);
+        // Both choices for A tie if B can split. Joint loads are 2/3/3,
+        // compared with 4/1/3 when A takes node 1 first.
+        let targets = with_reclaim_pairs(rows, [(a.into(), b.into()), (c.into(), d.into())]);
+        assert_eq!([a, b, c, d].map(|id| targets[id]), [2, 2, 1, 1]);
+    }
+
+    #[test]
+    fn flexible_pair_accounts_for_other_library_spread_in_either_order() {
+        let (a, b, c, d) = ("@drive/A/0", "@drive/A/1", "@drive/B/0", "@drive/B/1");
+        let rows = libraries(&[
+            (a, &[1, 2], Some(1)),
+            (b, &[1, 2], Some(2)),
+            (c, &[1, 2], Some(1)),
+            (d, &[1, 2], Some(2)),
+            ("@drive/B/2", &[2], Some(2)),
+            ("@drive/C/0", &[1], Some(1)),
+        ]);
+        let mut pairs = [(a.to_owned(), b.to_owned()), (c.to_owned(), d.to_owned())];
+        for _ in 0..2 {
+            let staged = provisional(&rows, &pairs);
+            assert_eq!([a, b, c, d].map(|id| staged[id]), [2, 2, 1, 1]);
+            let targets = with_reclaim_pairs(rows.clone(), pairs.clone());
+            assert_eq!(
+                [a, b, c, d].map(|id| targets[id]),
+                [2, 2, 1, 1],
+                "{pairs:?}"
+            );
+            pairs.reverse();
+        }
+    }
+    #[test]
+    fn flexible_pair_accounts_for_other_pairs_healthy_owner_in_either_order() {
+        let (a, b, c, d) = ("@drive/A/0", "@drive/A/1", "@drive/B/0", "@drive/B/1");
+        for owner in [None, Some(3)] {
+            let rows = libraries(&[
+                (a, &[1, 2], Some(1)),
+                (b, &[1, 2], Some(2)),
+                (c, &[1, 2], Some(1)),
+                (d, &[1, 2], owner),
+            ]);
+            let mut pairs = [(a.to_owned(), b.to_owned()), (c.to_owned(), d.to_owned())];
+            for _ in 0..2 {
+                let staged = provisional(&rows, &pairs);
+                assert_eq!([a, b, c, d].map(|id| staged[id]), [2, 2, 1, 1]);
+                let targets = with_reclaim_pairs(rows.clone(), pairs.clone());
+                assert_eq!(
+                    [a, b, c, d].map(|id| targets[id]),
+                    [2, 2, 1, 1],
+                    "{pairs:?} {owner:?}"
+                );
+                pairs.reverse();
+            }
+        }
+    }
     #[test]
     fn flexible_pair_accounts_for_another_pairs_only_common_node_in_either_order() {
         let (a, b, c, d) = ("@drive/A/0", "@drive/A/1", "@drive/B/0", "@drive/B/1");
