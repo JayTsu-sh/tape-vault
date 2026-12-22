@@ -563,7 +563,7 @@ impl ActiveMediaReader<'_> {
                                     output.check_live()?;
                                     if whole {
                                         if timing.is_some() {
-                                            tracked.time_body_from_locate();
+                                            tracked.time_body_from_position();
                                         }
                                         drive.locate(partition, block, true)?;
                                     }
@@ -613,7 +613,7 @@ impl ActiveMediaReader<'_> {
                         if whole && !batched {
                             output.check_live()?;
                             if timing.is_some() {
-                                tracked.time_body_from_locate();
+                                tracked.time_body_from_position();
                             }
                             drive.locate(partition, block, true)?;
                         }
@@ -634,11 +634,12 @@ impl ActiveMediaReader<'_> {
                 if let Some(timing) = timing {
                     let tape = tracked.body_read_timing();
                     log::info!(
-                        "正文流水线计时 path={:?} ok={} bytes={} body_us={} last_read_to_log_us={} first_read_us={} read_calls={} requested_bytes={} read_transport_us={} read_gap_us={} gap_pr_us={} buffer_wait_us={} buffer_empty={} chunk_hash_us={} whole_hash_us={} send_us={} buffer_hold_us={}",
+                        "正文流水线计时 path={:?} ok={} bytes={} body_us={} read_command_span_us={} last_read_to_log_us={} first_read_us={} read_calls={} requested_bytes={} read_transport_us={} read_gap_us={} gap_pr_us={} buffer_wait_us={} buffer_empty={} chunk_hash_us={} whole_hash_us={} send_us={} buffer_hold_us={}",
                         plan.path(),
                         bytes.is_ok(),
                         plan.length(),
                         tape.elapsed().as_micros(),
+                        tape.command_span().as_micros(),
                         tape.since_last_read().as_micros(),
                         tape.first_read_delay.as_micros(),
                         tape.calls,
