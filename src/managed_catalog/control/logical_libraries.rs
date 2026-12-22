@@ -307,40 +307,59 @@ pub(in crate::managed_catalog) async fn transfer_ie_slots_to_shared(
     addresses: impl Iterator<Item = u16>,
 ) -> Result<()> {
     let prefix = at(ns, serial, b'r');
-    let mut released = BTreeMap::<Uuid, BTreeSet<u16>>::new();
-    for address in addresses {
+    // The shared layout is bounded at 256 addresses. Keep the point reads
+    // conflict-protected in one transaction, but fetch them concurrently.
+    let rows = futures_util::future::try_join_all(addresses.map(|address| {
         let key = slot_key(&prefix, b'i', address);
-        if let Some(raw) = tr.get(&key, false).await? {
+        async move {
+            let raw = tr.get(&key, false).await?;
+            Ok::<_, CatalogError>((address, key, raw))
+        }
+    }))
+    .await?;
+    let mut released = BTreeMap::<Uuid, BTreeSet<u16>>::new();
+    let mut cleared = Vec::new();
+    for (address, key, raw) in rows {
+        if let Some(raw) = raw {
             released
                 .entry(uuid_from(&raw)?)
                 .or_default()
                 .insert(address);
-            tr.clear(&key);
+            cleared.push(key);
         }
     }
-    for (library, slots) in released {
-        let key = by_id(at(ns, serial, b'l'), library);
-        let raw = tr
-            .get(&key, false)
-            .await?
-            .ok_or(CatalogError::Corrupt("共享 I/E 原独占库不存在"))?;
-        let mut record = decode(library, &raw)?;
-        if slots
-            .iter()
-            .any(|address| !record.resources.ie_slots.contains(address))
-        {
-            return Err(CatalogError::Corrupt("共享 I/E 原独占索引不符"));
-        }
-        record
-            .resources
-            .ie_slots
-            .retain(|address| !slots.contains(address));
-        record.normalize_stored().map_err(CatalogError::Invalid)?;
-        let revision = revision_at(tr, ns, serial, library)
-            .await?
-            .checked_add(1)
-            .ok_or(CatalogError::Invalid("逻辑带库修订号超限"))?;
-        let encoded = serde_json::to_vec(&record).expect("logical library serializes");
+    let changes = futures_util::future::try_join_all(released.into_iter().map(
+        |(library, slots)| async move {
+            let key = by_id(at(ns, serial, b'l'), library);
+            let raw = tr
+                .get(&key, false)
+                .await?
+                .ok_or(CatalogError::Corrupt("共享 I/E 原独占库不存在"))?;
+            let mut record = decode(library, &raw)?;
+            if slots
+                .iter()
+                .any(|address| !record.resources.ie_slots.contains(address))
+            {
+                return Err(CatalogError::Corrupt("共享 I/E 原独占索引不符"));
+            }
+            record
+                .resources
+                .ie_slots
+                .retain(|address| !slots.contains(address));
+            record.normalize_stored().map_err(CatalogError::Invalid)?;
+            let revision = revision_at(tr, ns, serial, library)
+                .await?
+                .checked_add(1)
+                .ok_or(CatalogError::Invalid("逻辑带库修订号超限"))?;
+            let encoded = serde_json::to_vec(&record).expect("logical library serializes");
+            Ok::<_, CatalogError>((key, encoded, library, revision))
+        },
+    ))
+    .await?;
+    for key in cleared {
+        tr.clear(&key);
+    }
+    for (key, encoded, library, revision) in changes {
         tr.set(&key, &encoded);
         tr.set(
             &by_id(at(ns, serial, b'v'), library),
@@ -1979,6 +1998,98 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER"]
+    async fn shared_ie_transfer_preserves_other_resources_and_all_revisions() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let ns = Uuid::new_v4();
+        let serial = format!("LOGICAL-{ns}");
+        let prefix = at(ns, &serial, b'r');
+        let tr = catalog.db.create_trx().unwrap();
+        let mut owners = Vec::new();
+        for address in 101..=356 {
+            let id = Uuid::new_v4();
+            let mut ie_slots = vec![address];
+            if address == 101 {
+                ie_slots.push(400);
+            }
+            seed_logical_definition_fixture(
+                &tr,
+                ns,
+                &serial,
+                CreateLogicalLibrary {
+                    version: 1,
+                    id,
+                    name: format!("library-{address}"),
+                    resources: LogicalLibraryResources {
+                        drives: Vec::new(),
+                        storage_slots: vec![1000 + address],
+                        ie_slots,
+                    },
+                },
+            );
+            owners.push(id);
+        }
+        tr.commit().await.unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        // A corrupt reverse index must be rejected before any resource or
+        // revision is changed, even when the caller retains this transaction.
+        let last = slot_key(&prefix, b'i', 356);
+        tr.set(&last, owners[0].as_bytes());
+        let error = transfer_ie_slots_to_shared(&tr, ns, &serial, 101..=356)
+            .await
+            .unwrap_err();
+        assert!(matches!(error.domain(), CatalogError::Corrupt(_)));
+        let rows = definitions_at(&tr, ns, &serial).await.unwrap();
+        assert_eq!(rows.len(), 256);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.resources.ie_slots.len())
+                .sum::<usize>(),
+            257
+        );
+        let first = slot_key(&prefix, b'i', 101);
+        assert_eq!(
+            tr.get(&first, false).await.unwrap().as_deref(),
+            Some(owners[0].as_bytes().as_slice())
+        );
+        assert_eq!(revision_at(&tr, ns, &serial, owners[0]).await.unwrap(), 1);
+        tr.set(&last, owners[255].as_bytes());
+        transfer_ie_slots_to_shared(&tr, ns, &serial, 101..=356)
+            .await
+            .unwrap();
+        tr.commit().await.unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        let rows = definitions_at(&tr, ns, &serial).await.unwrap();
+        for row in rows {
+            let address = row.resources.storage_slots[0] - 1000;
+            assert_eq!(row.id, owners[usize::from(address - 101)]);
+            assert_eq!(
+                row.resources.ie_slots,
+                if address == 101 { vec![400] } else { vec![] }
+            );
+        }
+        let revisions = read_page(&tr, &at(ns, &serial, b'v'), None, 256, false)
+            .await
+            .unwrap();
+        assert_eq!(revisions.items.len(), 256);
+        assert!(
+            revisions
+                .items
+                .iter()
+                .all(|(_, value)| value == &2u64.to_be_bytes())
+        );
+        let mut ie_prefix = prefix.clone();
+        ie_prefix.push(b'i');
+        let remaining = read_page(&tr, &ie_prefix, None, 256, false).await.unwrap();
+        assert_eq!(
+            remaining.items,
+            vec![(slot_key(&prefix, b'i', 400), owners[0].as_bytes().to_vec())]
         );
     }
 }

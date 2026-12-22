@@ -1625,6 +1625,7 @@ dependencies = [
  "env_logger",
  "foundationdb",
  "futures-executor",
+ "futures-util",
  "http-body-util",
  "httpdate",
  "hyper",
