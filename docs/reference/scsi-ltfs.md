@@ -51,6 +51,8 @@ On the real TS4300 we see: Transport `0x0000×1`, Drives `0x0001×2`, I/E `0x006
 
 ### Transport seam
 
+逐设备机械手发现以配置的 FC 目标 WWPN 和设备类型缩小候选范围。缺少 Linux `vpd_pg80` 时，运行时通过只读 VPD 0x80 核验候选身份。同一 WWPN 上序列号不同的 LUN 不参与原设备的路径唯一性判断。仍有候选身份无法确认或有多条真实匹配路径时，拒绝打开受管设备。设备发现沿用现有 FC 绑定和 PR 围栏。
+
 [ScsiTransport](../../src/scsi/transport.rs) 定义命令传输接口。[ScsiDevice](../../src/scsi/device.rs) 通过 SG_IO 执行实际命令。固定应答测试只能核对预设的命令与结果，不能证明硬件行为。
 
 ### Sense flags and UNIT ATTENTION

@@ -3841,6 +3841,73 @@ mod tests {
         assert!(devices[0].name.contains("/dev/sg1"));
     }
 
+    #[test]
+    fn scoped_changer_resolves_same_port_luns_before_checking_uniqueness() {
+        let port = "0x500308c4431f5001";
+        let spec = DynamicDeviceSpec::changer("CHANGER-A", Some(port.into()));
+        let expected = SimLibrary::with_serials("CHANGER-A", vec!["DRIVE-A".into()], 1, 1);
+        let unrelated = SimLibrary::with_serials("CHANGER-B", vec!["DRIVE-B".into()], 1, 1);
+        let paths = ["/dev/sg1", "/dev/sg2", "/dev/sg3"].map(PathBuf::from);
+        let identity = |path: &Path| SgPathIdentity {
+            peripheral_type: Some(PERIPHERAL_TYPE_CHANGER),
+            wwpn: Ok(Some(
+                if path == paths[2] {
+                    "0x500308c4431f5002"
+                } else {
+                    port
+                }
+                .into(),
+            )),
+            ..test_tape_identity(path)
+        };
+        let snapshot = |hints: &mut SgSerialHints| {
+            hints
+                .scoped_snapshot(|| None, || Ok(paths.to_vec()), |path| Ok(identity(path)))
+                .unwrap()
+        };
+
+        for (second, duplicate) in [(&unrelated, false), (&expected, true)] {
+            let mut hints = SgSerialHints::default();
+            let mut pending = Vec::new();
+            assert!(
+                snapshot(&mut hints)
+                    .select_with_resolver(&spec, |paths| pending = paths)
+                    .is_err()
+            );
+            assert_eq!(
+                pending.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+                [&paths[0], &paths[1]]
+            );
+
+            for (path, identity) in pending {
+                let changer = if path == paths[0] { &expected } else { second };
+                let serial = read_unit_serial(&changer.changer_as(1)).unwrap();
+                hints.remember(path, identity, Some(serial));
+            }
+            let mut targets = snapshot(&mut hints).select(&spec).unwrap();
+            for target in &mut targets {
+                let changer = expected.changer_as(1);
+                target.open = Box::new(move || Ok(Box::new(changer)));
+            }
+            let devices = open_targets(targets, &spec, None);
+            if duplicate {
+                let error = devices.err().unwrap().to_string();
+                assert!(
+                    error.contains("2 个路径") && error.contains(port),
+                    "{error}"
+                );
+            } else {
+                let devices = devices.unwrap();
+                assert!(devices[0].name.contains("/dev/sg1"));
+                let device = single_scoped_device(devices).unwrap();
+                assert_eq!(
+                    read_unit_serial(device.as_ref()).as_deref(),
+                    Some("CHANGER-A")
+                );
+            }
+        }
+    }
+
     fn test_tape_identity(path: &Path) -> SgPathIdentity {
         SgPathIdentity {
             device: path.to_owned(),
