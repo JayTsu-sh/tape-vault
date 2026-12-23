@@ -594,6 +594,7 @@ async fn dispatch_bucket_request(
     if let Some(Bucket {
         serial: Some(serial),
         pool,
+        logical_library,
         ..
     }) = &scope
     {
@@ -629,7 +630,7 @@ async fn dispatch_bucket_request(
             return write::delete_on_drive(&s, serial, *pool, &path, req).await;
         }
         let path = format!("/{pool}{path}");
-        return dispatch_loaded(&mut s, serial, *pool, &path, req, permit).await;
+        return dispatch_loaded(&mut s, serial, *pool, *logical_library, &path, req, permit).await;
     }
     let ctx = s.gateway.clone();
     let status = ctx.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -942,12 +943,20 @@ async fn list(
 }
 
 async fn metadata(s: &FdbS3, serial: &str, pool: Uuid, path: &str) -> S3Result<ResolvedPath> {
-    match s
+    let resolved = s
         .catalog
         .resolve_active_metadata_for_route(serial, path.as_bytes(), s.routes[serial])
         .await
-        .map_err(catalog_error)?
-    {
+        .map_err(catalog_error)?;
+    object_metadata(resolved, serial, pool)
+}
+
+fn object_metadata(
+    resolved: Option<ResolvedPath>,
+    serial: &str,
+    pool: Uuid,
+) -> S3Result<ResolvedPath> {
+    match resolved {
         Some(value @ ResolvedPath::File { .. }) => {
             let ResolvedPath::File {
                 ref placement,
@@ -1095,13 +1104,54 @@ async fn dispatch_loaded(
     s: &mut FdbS3,
     serial: &str,
     pool: Uuid,
+    logical_library: Option<Uuid>,
     path: &str,
     mut request: Request,
     permit: OwnedSemaphorePermit,
 ) -> S3Result<Response> {
     use crate::daemon::media_read::range::PreparedWholeRead;
     const EXPECTED: &str = "x-tapers-loaded-drive-round";
-    let before = metadata(s, serial, pool, path).await?;
+    let head_only = request.method() == "HEAD";
+    let (before, loaded) = if head_only {
+        (metadata(s, serial, pool, path).await?, Ok(None))
+    } else {
+        s.refresh_devices(Some(serial));
+        let names: Vec<_> = s
+            .loaded_drives
+            .iter()
+            .filter(|drive| drive.library == serial)
+            .map(|drive| drive.drive.as_str())
+            .collect();
+        let route = s.routes[serial];
+        let headers = request.headers();
+        let (resolved, loaded) = s
+            .catalog
+            .admit_loaded_object_read(
+                serial,
+                path.as_bytes(),
+                route,
+                logical_library,
+                &names,
+                |resolved| {
+                    let ResolvedPath::File {
+                        id,
+                        head,
+                        object_metadata,
+                        ..
+                    } = resolved
+                    else {
+                        return false;
+                    };
+                    let etag = tag(route.route.namespace, *id, head.version);
+                    let modified = object_metadata.as_ref().and_then(|meta| meta.modified);
+                    parse_get(headers, &etag, modified, head.size, false)
+                        .is_ok_and(|parsed| parsed.status == 200 && parsed.bounds != Some(Err(())))
+                },
+            )
+            .await
+            .map_err(catalog_error)?;
+        (object_metadata(resolved, serial, pool)?, loaded)
+    };
     let ResolvedPath::File {
         id,
         head,
@@ -1112,7 +1162,6 @@ async fn dispatch_loaded(
     else {
         unreachable!()
     };
-    let head_only = request.method() == "HEAD";
     let etag = tag(s.routes[serial].route.namespace, *id, head.version);
     let modified = object_metadata.as_ref().and_then(|meta| meta.modified);
     let parsed = parse_get(request.headers(), &etag, modified, head.size, head_only)?;
@@ -1131,38 +1180,41 @@ async fn dispatch_loaded(
         )
         .await;
     }
-    s.refresh_devices(Some(serial));
     let cold = s.recalls.contains(serial)
         && request.method() == axum::http::Method::GET
         && !request.headers().contains_key("x-tapers-forwarded");
-    let ((drive, owner), prepared) =
-        if let Some(target) = loaded_target(s, serial, copy.volume_id).await? {
-            (target, None)
-        } else if cold {
-            let namespace = s.routes[serial].route.namespace;
-            s.catalog
-                .require_cold_read_layout(namespace, *id, head)
+    let ((drive, owner), prepared) = if let Some(owner) = loaded.map_err(catalog_error)? {
+        let drive = s
+            .loaded_drives
+            .iter()
+            .find(|drive| drive.library == serial && drive.drive == owner.drive)
+            .ok_or_else(|| unavailable("目标驱动器执行器尚未就绪"))?;
+        ((drive, owner), None)
+    } else if cold {
+        let namespace = s.routes[serial].route.namespace;
+        s.catalog
+            .require_cold_read_layout(namespace, *id, head)
+            .await
+            .map_err(catalog_error)?;
+        let prepare = async {
+            if parsed.bounds.is_some() {
+                return None;
+            }
+            let (binding, checksums) = s
+                .catalog
+                .prefetch_whole_checksums(namespace, *id, head)
                 .await
-                .map_err(catalog_error)?;
-            let prepare = async {
-                if parsed.bounds.is_some() {
-                    return None;
-                }
-                let (binding, checksums) = s
-                    .catalog
-                    .prefetch_whole_checksums(namespace, *id, head)
-                    .await
-                    .ok()??;
-                PreparedWholeRead::new(binding, checksums, head.size).ok()
-            };
-            let (target, prepared) = tokio::join!(
-                wait_for_recall(s, serial, pool, copy.volume_id, None),
-                tokio::time::timeout(std::time::Duration::from_secs(1), prepare),
-            );
-            (target?, prepared.ok().flatten())
-        } else {
-            return Err(unavailable("目标卷尚未在可用驱动器中装载"));
+                .ok()??;
+            PreparedWholeRead::new(binding, checksums, head.size).ok()
         };
+        let (target, prepared) = tokio::join!(
+            wait_for_recall(s, serial, pool, copy.volume_id, None),
+            tokio::time::timeout(std::time::Duration::from_secs(1), prepare),
+        );
+        (target?, prepared.ok().flatten())
+    } else {
+        return Err(unavailable("目标卷尚未在可用驱动器中装载"));
+    };
     let local = ready_drive_node(drive, &owner)?;
     let expected = owner.claim.round.to_string();
     if request.headers().contains_key("x-tapers-forwarded")

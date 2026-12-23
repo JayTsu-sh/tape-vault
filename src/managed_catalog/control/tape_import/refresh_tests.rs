@@ -499,6 +499,7 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
     let namespace = Uuid::new_v4();
     let serial = format!("QUEUE-{namespace}");
     let drive = format!("DRV-{namespace}");
+    let other_drive = format!("DRV-{namespace}-other");
     let route = c
         .init_test_whole_library_route(&serial, namespace)
         .await
@@ -589,7 +590,7 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
         volume,
     };
     let tr = c.db.create_trx().unwrap();
-    let mut devices = vec![serial.clone(), drive.clone()];
+    let mut devices = vec![serial.clone(), drive.clone(), other_drive.clone()];
     devices.sort();
     crate::managed_catalog::control::management::handoff::drive::publish_native_activation_at(
         &tr, namespace, &serial, &devices,
@@ -630,6 +631,85 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
         };
         requests.push((path.as_str(), (id, head.version), head.size));
     }
+    let drive_names = [drive.as_str(), other_drive.as_str()];
+    let admit_route = || {
+        c.admit_loaded_object_read(
+            &serial,
+            paths[0].as_bytes(),
+            route,
+            None,
+            &drive_names,
+            |_| true,
+        )
+    };
+    let expected_metadata = c
+        .resolve_active_metadata_for_route(&serial, paths[0].as_bytes(), route)
+        .await
+        .unwrap();
+    let mut selected_policy = management::prefix(namespace, b'd');
+    append_component(&mut selected_policy, drive.as_bytes());
+    let mut unrelated_policy = management::prefix(namespace, b'd');
+    append_component(&mut unrelated_policy, other_drive.as_bytes());
+    let (metadata, loaded) = c
+        .admit_loaded_object_read(
+            &serial,
+            paths[0].as_bytes(),
+            route,
+            None,
+            &["invalid drive"],
+            |_| false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(metadata, expected_metadata);
+    assert!(loaded.unwrap().is_none());
+    let tr = c.db.create_trx().unwrap();
+    tr.set(
+        &unrelated_policy,
+        br#"{"enabled":false,"revision":1,"role":"m"}"#,
+    );
+    tr.commit().await.unwrap();
+    let (metadata, loaded) = admit_route().await.unwrap();
+    assert_eq!(metadata, expected_metadata);
+    assert_eq!(loaded.unwrap().as_ref(), Some(&owner));
+    let tr = c.db.create_trx().unwrap();
+    tr.set(
+        &selected_policy,
+        br#"{"enabled":true,"revision":1,"role":"m"}"#,
+    );
+    tr.commit().await.unwrap();
+    let (metadata, loaded) = admit_route().await.unwrap();
+    assert_eq!(metadata, expected_metadata);
+    assert!(matches!(loaded, Err(CatalogError::OwnerFenced)));
+    let tr = c.db.create_trx().unwrap();
+    tr.clear(&selected_policy);
+    let other_key = owner_key(namespace, &serial, &other_drive);
+    store(
+        &tr,
+        &other_key,
+        Record {
+            claim: DeviceClaim {
+                node: 2,
+                round: 102,
+            },
+            phase: Phase::Reading { volume },
+            densities: 1,
+            write_densities: 1,
+            write_after_unix_ms: None,
+            recall_mount: None,
+            identity_wait: false,
+        },
+    )
+    .unwrap();
+    tr.commit().await.unwrap();
+    assert!(matches!(
+        admit_route().await.unwrap().1,
+        Err(CatalogError::Corrupt("目标卷出现多台驱动器绑定"))
+    ));
+    let tr = c.db.create_trx().unwrap();
+    tr.clear(&unrelated_policy);
+    tr.clear(&other_key);
+    tr.commit().await.unwrap();
     c.require_drive_read_owner(&serial, route, &owner)
         .await
         .unwrap();
@@ -969,6 +1049,76 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
             .is_err()
     );
     assert!(c.read_range_checksums(binding, 0, spec.size).await.is_err());
+    // Reuse the published test objects under an actual logical-library
+    // definition, then move only the synthetic loaded owner between drives.
+    use crate::logical_library::{CreateLogicalLibrary, LogicalLibraryResources};
+    use crate::managed_catalog::control::logical_libraries::{
+        pool_binding_key, pool_membership_key, seed_logical_definition_fixture,
+    };
+    c.enable_logical_business_fixture(&serial).await.unwrap();
+    let logical = Uuid::new_v4();
+    let tr = c.db.create_trx().unwrap();
+    seed_logical_definition_fixture(
+        &tr,
+        namespace,
+        &serial,
+        CreateLogicalLibrary {
+            version: 1,
+            id: logical,
+            name: "s3-route-snapshot".into(),
+            resources: LogicalLibraryResources {
+                drives: vec![drive.clone()],
+                storage_slots: vec![1001],
+                ie_slots: vec![],
+            },
+        },
+    );
+    tr.set(
+        &pool_binding_key(namespace, &serial, pool.id),
+        logical.as_bytes(),
+    );
+    tr.set(
+        &pool_membership_key(namespace, &serial, logical, pool.id),
+        &[],
+    );
+    tr.commit().await.unwrap();
+    assert!(admit_route().await.is_err());
+    let scoped = || {
+        c.admit_loaded_object_read(
+            &serial,
+            paths[0].as_bytes(),
+            route,
+            Some(logical),
+            &drive_names,
+            |_| true,
+        )
+    };
+    let (metadata, loaded) = scoped().await.unwrap();
+    assert!(metadata.is_some());
+    assert_eq!(loaded.unwrap().as_ref(), Some(&owner));
+    let tr = c.db.create_trx().unwrap();
+    tr.clear(&owner_key(namespace, &serial, &drive));
+    store(
+        &tr,
+        &other_key,
+        Record {
+            claim: DeviceClaim {
+                node: 2,
+                round: 103,
+            },
+            phase: Phase::Reading { volume },
+            densities: 1,
+            write_densities: 1,
+            write_after_unix_ms: None,
+            recall_mount: None,
+            identity_wait: false,
+        },
+    )
+    .unwrap();
+    tr.commit().await.unwrap();
+    let (same_metadata, loaded) = scoped().await.unwrap();
+    assert_eq!(same_metadata, metadata);
+    assert!(matches!(loaded, Err(CatalogError::OwnerFenced)));
     std::fs::remove_dir_all(root).unwrap();
 }
 

@@ -384,12 +384,7 @@ pub(super) fn path_components(path: &[u8]) -> Result<Vec<&[u8]>> {
     Ok(components)
 }
 
-async fn require_pool_path_at(
-    tr: &Transaction,
-    namespace: Uuid,
-    serial: &str,
-    components: &[&[u8]],
-) -> Result<Uuid> {
+fn path_pool(components: &[&[u8]]) -> Result<Uuid> {
     let pool = components
         .first()
         .and_then(|name| std::str::from_utf8(name).ok())
@@ -399,6 +394,16 @@ async fn require_pool_path_at(
     if pool.to_string().as_bytes() != components[0] {
         return Err(CatalogError::Invalid("池 UUID 路径格式不规范"));
     }
+    Ok(pool)
+}
+
+async fn require_pool_path_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    serial: &str,
+    components: &[&[u8]],
+) -> Result<Uuid> {
+    let pool = path_pool(components)?;
     let (library, readable) = tokio::join!(
         control::require_pool_library(tr, namespace, pool, serial),
         control::tape_import::require_app_pool_readable(tr, namespace, pool),
@@ -993,8 +998,89 @@ impl ManagedCatalog {
         let tr = self.db.create_trx()?;
         let namespace =
             routing::require_expected_active_namespace(&tr, serial, Some(expected)).await?;
-        let pool = require_pool_path_at(&tr, namespace, serial, &components).await?;
-        let resolved = resolve_read_path_at(&tr, namespace, components, false).await?;
+        Self::active_metadata_at(&tr, namespace, serial, components).await
+    }
+
+    /// Obtain ordinary GET metadata and, when present, its qualified loaded
+    /// owner from the same snapshot. Responses without a body skip drive
+    /// admission.
+    pub(crate) async fn admit_loaded_object_read(
+        &self,
+        serial: &str,
+        path: &[u8],
+        route: ActiveLibraryRoute,
+        logical_library: Option<Uuid>,
+        drives: &[&str],
+        needs_drive: impl FnOnce(&ResolvedPath) -> bool,
+    ) -> Result<(Option<ResolvedPath>, Result<Option<DriveReadOwner>>)> {
+        control::validate_physical_serial(serial)?;
+        let components = path_components(path)?;
+        let pool = path_pool(&components)?;
+        let tr = self.db.create_trx()?;
+        let namespace =
+            routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        let ((), metadata) = tokio::try_join!(
+            control::logical_libraries::require_business_pool_scope_at(
+                &tr,
+                namespace,
+                serial,
+                pool,
+                logical_library
+            ),
+            Self::active_metadata_at(&tr, namespace, serial, components),
+        )?;
+        if drives.is_empty() || !metadata.as_ref().is_some_and(needs_drive) {
+            return Ok((metadata, Ok(None)));
+        }
+        let loaded = async {
+            let Some(ResolvedPath::File {
+                copy, placement, ..
+            }) = &metadata
+            else {
+                return Ok(None);
+            };
+            for drive in drives {
+                control::validate_physical_serial(drive)?;
+            }
+            drive_ownership::require_readable_at(&tr, namespace, serial).await?;
+            let mut matching = Self::loaded_read_owners_at(&tr, namespace, serial, drives)
+                .await?
+                .into_iter()
+                .flatten()
+                .filter(|owner| owner.volume == copy.volume_id);
+            let Some(owner) = matching.next() else {
+                return Ok(None);
+            };
+            if matching.next().is_some() {
+                return Err(CatalogError::Corrupt("目标卷出现多台驱动器绑定"));
+            }
+            if placement.namespace != namespace {
+                return Err(CatalogError::Corrupt("已装载卷的副本不属于当前命名空间"));
+            }
+            tokio::try_join!(
+                drive_ownership::require_read_role(&tr, namespace, &owner.drive),
+                drive_ownership::require_pool_read_drive_at(
+                    &tr,
+                    namespace,
+                    serial,
+                    placement.pool_id,
+                    &owner.drive
+                )
+            )?;
+            Ok(Some(owner))
+        }
+        .await;
+        Ok((metadata, loaded))
+    }
+
+    async fn active_metadata_at(
+        tr: &Transaction,
+        namespace: Uuid,
+        serial: &str,
+        components: Vec<&[u8]>,
+    ) -> Result<Option<ResolvedPath>> {
+        let pool = require_pool_path_at(tr, namespace, serial, &components).await?;
+        let resolved = resolve_read_path_at(tr, namespace, components, false).await?;
         if let Some(ResolvedPath::File { placement, .. }) = &resolved
             && (placement.pool_id != pool || placement.library_serial != serial)
         {

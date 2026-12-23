@@ -1547,9 +1547,15 @@ pub(super) async fn read_namespace(
     serial: &str,
     route: ActiveLibraryRoute,
 ) -> Result<Uuid> {
-    let ns = inflight_namespace(tr, serial, route).await?;
-    control::management::moves::require_readable_at(tr, ns, serial).await?;
+    control::validate_physical_serial(serial)?;
+    let ns = routing::require_expected_active_namespace(tr, serial, Some(route)).await?;
+    require_readable_at(tr, ns, serial).await?;
     Ok(ns)
+}
+
+pub(super) async fn require_readable_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<()> {
+    require_inflight_at(tr, ns, serial).await?;
+    control::management::moves::require_readable_at(tr, ns, serial).await
 }
 
 pub(super) async fn drive_namespace(
@@ -1642,13 +1648,18 @@ async fn inflight_namespace(
 ) -> Result<Uuid> {
     control::validate_physical_serial(serial)?;
     let ns = routing::require_expected_active_namespace(tr, serial, Some(route)).await?;
-    if !control::management::handoff::drive::allow_inflight(tr, ns, serial).await? {
-        return Err(CatalogError::OwnerFenced);
-    }
+    require_inflight_at(tr, ns, serial).await?;
     Ok(ns)
 }
 
-async fn require_read_role(tr: &Transaction, ns: Uuid, drive: &str) -> Result<()> {
+async fn require_inflight_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<()> {
+    if !control::management::handoff::drive::allow_inflight(tr, ns, serial).await? {
+        return Err(CatalogError::OwnerFenced);
+    }
+    Ok(())
+}
+
+pub(super) async fn require_read_role(tr: &Transaction, ns: Uuid, drive: &str) -> Result<()> {
     let policy = control::management::extensions::settings(tr, ns, drive).await?;
     if policy["enabled"] != true
         || !policy["role"]
@@ -1675,9 +1686,19 @@ pub(super) async fn require_volume(
     if placement.namespace != ns || placement.library_serial != serial {
         return Err(CatalogError::Invalid("驱动器装载卷不属于当前带库"));
     }
-    if control::logical_libraries::pool_resources_at(tr, ns, serial, placement.pool_id)
+    require_pool_read_drive_at(tr, ns, serial, placement.pool_id, &owner.drive).await
+}
+
+pub(super) async fn require_pool_read_drive_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    pool: Uuid,
+    drive: &str,
+) -> Result<()> {
+    if control::logical_libraries::pool_resources_at(tr, ns, serial, pool)
         .await?
-        .is_some_and(|resources| !resources.drives.contains(&owner.drive))
+        .is_some_and(|resources| !resources.drives.iter().any(|member| member == drive))
     {
         return Err(CatalogError::OwnerFenced);
     }
@@ -2640,12 +2661,21 @@ impl ManagedCatalog {
         }
         let tr = self.db.create_trx()?;
         let ns = read_namespace(&tr, serial, route).await?;
+        Self::loaded_read_owners_at(&tr, ns, serial, drives).await
+    }
+
+    pub(super) async fn loaded_read_owners_at(
+        tr: &Transaction,
+        ns: Uuid,
+        serial: &str,
+        drives: &[&str],
+    ) -> Result<Vec<Option<DriveReadOwner>>> {
         let mut owners = Vec::with_capacity(drives.len());
         for group in drives.chunks(8) {
             for owner in futures_util::future::join_all(
                 group
                     .iter()
-                    .map(|drive| Self::active_drive_read_owner_at(&tr, ns, serial, drive)),
+                    .map(|drive| Self::active_drive_read_owner_at(tr, ns, serial, drive)),
             )
             .await
             {

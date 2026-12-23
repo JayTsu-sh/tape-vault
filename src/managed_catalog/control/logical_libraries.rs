@@ -671,6 +671,20 @@ pub(in crate::managed_catalog) async fn pool_resources_at(
     Ok(Some(decode(id, &raw)?.resources))
 }
 
+pub(in crate::managed_catalog) async fn require_business_pool_scope_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    pool: Uuid,
+    logical: Option<Uuid>,
+) -> Result<()> {
+    require_business_scope_at(tr, ns, serial, logical).await?;
+    if pool_library_at(tr, ns, serial, pool).await? != logical {
+        return Err(CatalogError::Invalid("池不属于请求的逻辑带库范围"));
+    }
+    Ok(())
+}
+
 pub(in crate::managed_catalog) fn note_mechanical_observation_stale(
     tr: &Transaction,
     ns: Uuid,
@@ -1153,10 +1167,7 @@ impl ManagedCatalog {
     ) -> Result<()> {
         let tr = self.db.create_trx()?;
         let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
-        require_business_scope_at(&tr, ns, serial, logical).await?;
-        if pool_library_at(&tr, ns, serial, pool).await? != logical {
-            return Err(CatalogError::Invalid("池不属于请求的逻辑带库范围"));
-        }
+        require_business_pool_scope_at(&tr, ns, serial, pool, logical).await?;
         require_pool_library(&tr, ns, pool, serial).await
     }
     pub(crate) async fn create_logical_library(
