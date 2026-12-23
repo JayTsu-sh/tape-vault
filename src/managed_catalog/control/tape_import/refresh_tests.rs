@@ -699,6 +699,26 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
     assert_eq!(plans[1].extents().next().unwrap().unwrap().start_block, 116);
     let mut stale = owner.clone();
     stale.claim.round += 1;
+    let (closing_source, closing_head) = c
+        .closing_loaded_read_snapshot(&serial, paths[0].as_bytes(), "QUEUE1L8", route, &owner)
+        .await
+        .unwrap();
+    let closing_source = closing_source.unwrap();
+    let closing_head = closing_head.unwrap();
+    assert_eq!(closing_source.metadata().id, requests[0].1.0);
+    assert_eq!(closing_head.index, closing_source.source);
+    let missing_path = pool_catalog_path(pool.id, b"/not-published").unwrap();
+    let (missing_source, same_head) = c
+        .closing_loaded_read_snapshot(&serial, &missing_path, "QUEUE1L8", route, &owner)
+        .await
+        .unwrap();
+    assert!(missing_source.is_none());
+    assert_eq!(same_head, Some(closing_head));
+    assert!(matches!(
+        c.closing_loaded_read_snapshot(&serial, paths[0].as_bytes(), "QUEUE1L8", route, &stale)
+            .await,
+        Err(CatalogError::OwnerFenced)
+    ));
     assert!(
         c.queued_read_plans(&serial, route, &stale, pool.id, &requests, 1 << 20)
             .await
@@ -910,6 +930,12 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
         settled
     );
     assert_eq!(settled.generation, current.generation + 1);
+    let (retained_source, new_head) = c
+        .closing_loaded_read_snapshot(&serial, paths[0].as_bytes(), "QUEUE1L8", route, &owner)
+        .await
+        .unwrap();
+    assert_eq!(retained_source.unwrap().source, closing_source.source);
+    assert_eq!(new_head.unwrap().index, settled);
     let tr = c.db.create_trx().unwrap();
     assert!(tr.get(&key, false).await.unwrap().is_none());
     assert!(

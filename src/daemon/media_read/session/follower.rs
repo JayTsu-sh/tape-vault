@@ -36,7 +36,8 @@ pub(super) enum ReadState {
 }
 
 pub(super) struct Follower<'a> {
-    target: ReadTarget<'a>,
+    path: &'a [u8],
+    object: (Uuid, u64),
     source: ActiveReadSource,
     checksums: RangeChecksums,
     lease: Option<ReadLease>,
@@ -90,7 +91,6 @@ impl<'a> Follower<'a> {
             .drive_ha_admitting(reader.serial, reader.route)
             .await
             .ok()?;
-        let target = ReadTarget::LoadedDrive(path.as_bytes(), owner, Some(*object));
         let source = reader
             .catalog
             .resolve_active_read_source_for_drive(
@@ -161,7 +161,8 @@ impl<'a> Follower<'a> {
             return None;
         }
         Some(Self {
-            target,
+            path: path.as_bytes(),
+            object: *object,
             source,
             checksums,
             lease: None,
@@ -263,20 +264,15 @@ impl<'a> Follower<'a> {
             self.output.wait_to_complete()?;
             guard.verify_proof()?;
             let epoch = reader.device.session_epoch();
-            let fresh = self.target.resolve(&qualified).await?;
-            let head = reader
-                .catalog
-                .active_loaded_volume_head_with_fence(
-                    reader.serial,
-                    &self.source.placement().barcode,
-                    reader.route,
-                    ReadCatalogFence::Drive(owner),
+            qualified
+                .verify_closing_loaded_whole_read(
+                    owner,
+                    self.path,
+                    self.object,
+                    &self.source,
+                    session.head,
                 )
-                .await
-                .map_err(|error| TapeError::Catalog(error.to_string()))?;
-            if fresh.as_ref() != Some(&self.source) || head != Some(session.head) {
-                return Err(TapeError::Catalog("连续读对象或卷头变化".into()));
-            }
+                .await?;
             finish_vcr(
                 Mam::with_partition(&guard, 0).read_vcr_from_attribute_list()?,
                 &session.vcr,

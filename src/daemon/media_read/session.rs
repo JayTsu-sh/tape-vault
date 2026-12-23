@@ -185,6 +185,41 @@ enum SessionBody {
 }
 
 impl ActiveMediaReader<'_> {
+    async fn verify_closing_loaded_whole_read(
+        &self,
+        owner: &DriveReadOwner,
+        path: &[u8],
+        expected_object: (Uuid, u64),
+        source: &ActiveReadSource,
+        head: ActiveLoadedVolumeHead,
+    ) -> Result<()> {
+        if owner.claim.reservation() != self.key {
+            return Err(TapeError::NotReady("驱动器读取不属于本轮执行许可".into()));
+        }
+        let (current, current_head) = self
+            .catalog
+            .closing_loaded_read_snapshot(
+                self.serial,
+                path,
+                &source.placement().barcode,
+                self.route,
+                owner,
+            )
+            .await
+            .map_err(|error| TapeError::Catalog(error.to_string()))?;
+        self.check_device_owner()?;
+        if let Some(metadata) = current.as_ref().map(ActiveReadSource::metadata)
+            && (metadata.id, metadata.head.version) != expected_object
+        {
+            return Err(TapeError::ReadIntegrity("读带期间对象版本已变化"));
+        }
+        if current.as_ref() != Some(source) || current_head != Some(head) {
+            return Err(TapeError::Catalog("顺序读期间原文件或卷头改变".into()));
+        }
+        log::debug!("整对象同版本目录核验通过 file={}", expected_object.0);
+        Ok(())
+    }
+
     pub(super) fn start_loaded_read_lease(
         &self,
         owner: &DriveReadOwner,
@@ -922,19 +957,31 @@ impl ActiveMediaReader<'_> {
         // All expected position changes have ended. The final catalog and
         // reservation checks must preserve the device observations just proved.
         let finished_epoch = self.device.session_epoch();
-        let final_source = target.resolve(&body_reader).await?;
-        let final_head = self
-            .catalog
-            .active_loaded_volume_head_with_fence(
-                self.serial,
-                &source.placement().barcode,
-                self.route,
-                fence,
+        if let ReadTarget::LoadedDrive(path, owner, Some(object)) = target
+            && whole_digest.is_some()
+            && !matches!(
+                source.copy().origin,
+                crate::managed_catalog::CopyOrigin::DeferredBody { .. }
             )
-            .await
-            .map_err(|e| TapeError::Catalog(e.to_string()))?;
-        if final_source.as_ref() != Some(&source) || final_head != Some(head) {
-            return Err(TapeError::Catalog("顺序读期间原文件或卷头改变".into()));
+        {
+            body_reader
+                .verify_closing_loaded_whole_read(owner, path, object, &source, head)
+                .await?;
+        } else {
+            let final_source = target.resolve(&body_reader).await?;
+            let final_head = self
+                .catalog
+                .active_loaded_volume_head_with_fence(
+                    self.serial,
+                    &source.placement().barcode,
+                    self.route,
+                    fence,
+                )
+                .await
+                .map_err(|e| TapeError::Catalog(e.to_string()))?;
+            if final_source.as_ref() != Some(&source) || final_head != Some(head) {
+                return Err(TapeError::Catalog("顺序读期间原文件或卷头改变".into()));
+            }
         }
         if !omit_vcr {
             let mam = Mam::with_partition(&checked, 0);

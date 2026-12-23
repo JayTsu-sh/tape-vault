@@ -775,8 +775,68 @@ impl ManagedCatalog {
         } else {
             routing::require_active_namespace(&tr, serial).await?
         };
-        require_pool_path_at(&tr, namespace, serial, &components).await?;
-        let Some(resolved) = resolve_read_path_at(&tr, namespace, components, true).await? else {
+        let source = Self::active_read_source_at(
+            &tr,
+            namespace,
+            serial,
+            path,
+            components,
+            owner.map(|(_, fence)| fence),
+        )
+        .await?;
+        drop(tr);
+        self.hydrate_read_source(namespace, source).await
+    }
+
+    /// Read the current source, volume head and drive fence from one snapshot.
+    pub(crate) async fn closing_loaded_read_snapshot(
+        &self,
+        serial: &str,
+        path: &[u8],
+        barcode: &str,
+        route: ActiveLibraryRoute,
+        owner: &DriveReadOwner,
+    ) -> Result<(Option<ActiveReadSource>, Option<ActiveLoadedVolumeHead>)> {
+        control::validate_physical_serial(serial)?;
+        let components = path_components(path)?;
+        let tr = self.db.create_trx()?;
+        let fence = ReadCatalogFence::Drive(owner);
+        let namespace = fence.namespace(&tr, serial, route).await?;
+        let (source, head) = tokio::try_join!(
+            Self::active_read_source_at(&tr, namespace, serial, path, components, Some(fence)),
+            Self::loaded_volume_head_at(&tr, serial, barcode, namespace, fence),
+        )?;
+        drop(tr);
+        // Immutable attribute blobs are verified against the reference
+        // selected by the snapshot before comparing the resulting source.
+        Ok((self.hydrate_read_source(namespace, source).await?, head))
+    }
+
+    async fn hydrate_read_source(
+        &self,
+        namespace: Uuid,
+        source: Option<ActiveReadSource>,
+    ) -> Result<Option<ActiveReadSource>> {
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        let resolved = self
+            .hydrate_resolved(namespace, Some(source.resolved))
+            .await?
+            .expect("resolved path");
+        Ok(Some(ActiveReadSource { resolved, ..source }))
+    }
+
+    async fn active_read_source_at(
+        tr: &Transaction,
+        namespace: Uuid,
+        serial: &str,
+        path: &[u8],
+        components: Vec<&[u8]>,
+        fence: Option<ReadCatalogFence<'_>>,
+    ) -> Result<Option<ActiveReadSource>> {
+        require_pool_path_at(tr, namespace, serial, &components).await?;
+        let Some(resolved) = resolve_read_path_at(tr, namespace, components, true).await? else {
             return Ok(None);
         };
         let ResolvedPath::File {
@@ -797,16 +857,10 @@ impl ManagedCatalog {
         if placement.library_serial != serial {
             return Err(CatalogError::Corrupt("活动文件副本与带库路由不一致"));
         }
-        if let Some((_, fence)) = owner {
+        if let Some(fence) = fence {
             fence.require_volume(copy.volume_id)?;
         }
-        let source = read_source_at(&tr, serial, path, resolved).await?;
-        drop(tr);
-        let resolved = self
-            .hydrate_resolved(namespace, Some(source.resolved))
-            .await?
-            .expect("resolved path");
-        Ok(Some(ActiveReadSource { resolved, ..source }))
+        read_source_at(tr, serial, path, resolved).await.map(Some)
     }
 
     /// Finish only the original published SDK overlay. Its actual saved page
