@@ -377,6 +377,11 @@ impl IndexDebt {
         evidence: &DurableBodyEvidence,
         tr: &Transaction,
         attributes: &NodeAttributes,
+        takeover: Option<(
+            ActiveLibraryRoute,
+            u64,
+            crate::scsi::reservation::ReservationKey,
+        )>,
     ) -> Result<PublishOutcome> {
         let source = DeferredBodySource::from_evidence(evidence, self)?;
         let (initial_binding, _) = body_layouts::CopyLayoutBinding::from_deferred(&source)?;
@@ -494,7 +499,11 @@ impl IndexDebt {
             .await?;
             return Ok(PublishOutcome::AlreadyApplied(copy.version));
         }
-        if evidence.store_at(tr).await? {
+        if let Some((route, epoch, reservation)) = takeover {
+            evidence
+                .require_recovered_registration_at(tr, route, epoch, reservation)
+                .await?;
+        } else if evidence.store_at(tr).await? {
             return Err(CatalogError::Corrupt("延迟正文发布前缺少原持久化证明配对"));
         }
         let (saved, permit) = matching_at(tr, receipt)
@@ -645,8 +654,7 @@ impl ManagedCatalog {
     /// Execute the original physical barrier, retain the device attempt and
     /// durably register the exact proof/debt/digests in one FDB transaction.
     /// Any error retains the local protected state for recovery.
-    #[cfg(test)]
-    pub(in crate::managed_catalog) async fn register_deferred_body(
+    pub(crate) async fn register_deferred_body(
         &self,
         written: VerifiedBodyAppend<'_>,
         volume: &mut LtfsVolume<'_>,
@@ -654,6 +662,13 @@ impl ManagedCatalog {
     ) -> crate::error::Result<()> {
         let (admission, receipt) = written.parts();
         let reservation = admission.reservation;
+        #[cfg(not(test))]
+        if !volume.supports_deferred_execution() {
+            volume.retain_deferred_body_attempt(reservation);
+            return Err(crate::error::TapeError::Refused {
+                reason: "延迟正文真实设备需要多数派逐命令执行许可".into(),
+            });
+        }
         if !admission.is_deferred() {
             volume.retain_deferred_body_attempt(reservation);
             return Err(crate::error::TapeError::ReadIntegrity(
@@ -698,14 +713,49 @@ impl ManagedCatalog {
     // Experimental only: caller has already obtained and registered original
     // durability proof and debt. Commit errors are returned so the same
     // intent can retry; a domain failure never commits a staged transaction.
-    pub(in crate::managed_catalog) async fn publish_registered_deferred_body(
+    pub(crate) async fn publish_registered_deferred_body(
         &self,
         intent: &ActiveFileIntent,
+    ) -> Result<PublishOutcome> {
+        self.publish_deferred_body_inner(intent, None).await
+    }
+
+    pub(super) async fn publish_recovered_deferred_body(
+        &self,
+        intent: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: crate::scsi::reservation::ReservationKey,
+        recovered: &DurableBodyEvidence,
+        recovered_debt: &IndexDebt,
+    ) -> Result<PublishOutcome> {
+        self.publish_deferred_body_inner(
+            intent,
+            Some((route, epoch, reservation, recovered, recovered_debt)),
+        )
+        .await
+    }
+
+    async fn publish_deferred_body_inner(
+        &self,
+        intent: &ActiveFileIntent,
+        takeover: Option<(
+            ActiveLibraryRoute,
+            u64,
+            crate::scsi::reservation::ReservationKey,
+            &DurableBodyEvidence,
+            &IndexDebt,
+        )>,
     ) -> Result<PublishOutcome> {
         let tr = self.db.create_trx()?;
         let (evidence, debt) = IndexDebt::load_at(&tr, intent)
             .await?
             .ok_or(CatalogError::Incomplete)?;
+        if let Some((_, _, _, recovered, recovered_debt)) = takeover {
+            if evidence.encode() != recovered.encode() || debt != *recovered_debt {
+                return Err(CatalogError::Corrupt("延迟正文恢复发布原证明或欠账改变"));
+            }
+        }
         let attributes = NodeAttributes::from_file(&debt.file)?;
         drop(tr);
         self.upload_attributes(intent.namespace, &attributes)
@@ -717,7 +767,14 @@ impl ManagedCatalog {
         if current_evidence.encode() != evidence.encode() || current_debt != debt {
             return Err(CatalogError::Corrupt("延迟正文发布前原证明或欠账改变"));
         }
-        let outcome = debt.publish_single_at(&evidence, &tr, &attributes).await?;
+        let outcome = debt
+            .publish_single_at(
+                &evidence,
+                &tr,
+                &attributes,
+                takeover.map(|(route, epoch, reservation, _, _)| (route, epoch, reservation)),
+            )
+            .await?;
         if matches!(
             outcome,
             PublishOutcome::Applied(_) | PublishOutcome::AlreadyApplied(_)

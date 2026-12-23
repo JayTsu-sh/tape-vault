@@ -9,6 +9,8 @@ use uuid::Uuid;
 
 mod attribute_objects;
 mod body_layouts;
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) use body_layouts::DeferredUploadDigests;
 pub(crate) use body_layouts::{
     BodyLayout, CommittedLayoutSource, CopyLayoutBinding, RANGE_CHUNK_BYTES, RangeChecksumBuilder,
     RangeChecksums, UploadChunkDigests, VerifiedExistingCopyLayout,

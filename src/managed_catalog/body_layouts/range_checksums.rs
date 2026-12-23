@@ -103,7 +103,7 @@ fn require_deferred_page(binding: &CopyLayoutBinding, page: u32, bytes: &[u8]) -
 }
 
 #[cfg(any(test, feature = "hardware-fault-tests"))]
-pub(in crate::managed_catalog) struct VerifiedDeferredDigests {
+pub(crate) struct VerifiedDeferredDigests {
     size: u64,
     whole: [u8; 32],
     hashes: Vec<[u8; 32]>,
@@ -111,13 +111,13 @@ pub(in crate::managed_catalog) struct VerifiedDeferredDigests {
 
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 impl VerifiedDeferredDigests {
-    pub(in crate::managed_catalog) fn size(&self) -> u64 {
+    pub(crate) fn size(&self) -> u64 {
         self.size
     }
-    pub(in crate::managed_catalog) fn whole(&self) -> [u8; 32] {
+    pub(crate) fn whole(&self) -> [u8; 32] {
         self.whole
     }
-    pub(in crate::managed_catalog) fn hashes(&self) -> &[[u8; 32]] {
+    pub(crate) fn hashes(&self) -> &[[u8; 32]] {
         &self.hashes
     }
 }
@@ -125,7 +125,7 @@ impl VerifiedDeferredDigests {
 /// The experimental write consumes the same stream used for the actual tape
 /// append. The independent whole SHA ties every range digest to that body.
 #[cfg(any(test, feature = "hardware-fault-tests"))]
-pub(in crate::managed_catalog) struct DeferredUploadDigests<R> {
+pub(crate) struct DeferredUploadDigests<R> {
     chunks: UploadChunkDigests<R>,
     whole: Sha256,
     expected: [u8; 32],
@@ -133,11 +133,7 @@ pub(in crate::managed_catalog) struct DeferredUploadDigests<R> {
 
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 impl<R: Read> DeferredUploadDigests<R> {
-    pub(in crate::managed_catalog) fn new(
-        reader: R,
-        size: u64,
-        digest: ContentDigest,
-    ) -> Result<Self> {
+    pub(crate) fn new(reader: R, size: u64, digest: ContentDigest) -> Result<Self> {
         let ContentDigest::Sha256(expected) = digest else {
             return Err(CatalogError::Invalid("延迟正文要求整文件 SHA-256"));
         };
@@ -150,7 +146,7 @@ impl<R: Read> DeferredUploadDigests<R> {
             expected,
         })
     }
-    pub(in crate::managed_catalog) fn finish(self) -> Result<VerifiedDeferredDigests> {
+    pub(crate) fn finish(self) -> Result<VerifiedDeferredDigests> {
         let size = self.chunks.length;
         let hashes = self.chunks.finish()?;
         if <[u8; 32]>::from(self.whole.finalize()) != self.expected

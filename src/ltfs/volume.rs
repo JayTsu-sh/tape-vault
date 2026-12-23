@@ -1162,9 +1162,14 @@ impl<'a> LtfsVolume<'a> {
         self.freeze_after_commit_failure("body_confirmation", error);
     }
 
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    pub(crate) fn supports_deferred_execution(&self) -> bool {
+        self.device.execution_guard().is_some()
+    }
+
     /// Retain the deferred attempt locally until a specialized remount can
     /// recover its original body or checkpoint, including on an unknown reply.
-    #[cfg(all(feature = "fdb", test))]
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
     pub(crate) fn retain_deferred_body_attempt(
         &mut self,
         reservation: crate::scsi::reservation::ReservationKey,
@@ -1192,9 +1197,15 @@ impl<'a> LtfsVolume<'a> {
                 reason: "正文屏障必须覆盖当前待提交正文".into(),
             });
         }
+        let exact_position = || {
+            if self.reservation_guard != Some(reservation) || self.p1_write_head != end_block {
+                return Err(TapeError::ReadIntegrity("原延迟正文实际末块或预留不同"));
+            }
+            crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+            self.drive.deferred_position(1, end_block)
+        };
         let result = (|| {
-            self.require_body_append_end(reservation, end_block)
-                .map_err(|error| ("body_position", error))?;
+            exact_position().map_err(|error| ("body_position", error))?;
             let response = self
                 .device
                 .execute_no_data(&crate::scsi::cdb::write_filemarks(0), 60_000)
@@ -1221,8 +1232,7 @@ impl<'a> LtfsVolume<'a> {
             response
                 .require_good()
                 .map_err(|error| ("body_barrier", error))?;
-            self.require_body_append_end(reservation, end_block)
-                .map_err(|error| ("body_position_after", error))?;
+            exact_position().map_err(|error| ("body_position_after", error))?;
             Ok(())
         })();
         self.finish_commit(result)

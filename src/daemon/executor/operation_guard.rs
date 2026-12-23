@@ -163,6 +163,19 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
             preflight(cdb)?;
         }
         let result = operation();
+        let result = match result {
+            Ok(value) if self.latch_unit_attention && value.sense.sense_key == 6 => {
+                Err(TapeError::ScsiCommand {
+                    status: value.status,
+                    sense_key: value.sense.sense_key,
+                    asc: value.sense.asc,
+                    ascq: value.sense.ascq,
+                    sense: Some(Box::new(value.sense)),
+                })
+            }
+            result => result,
+        };
+
         if let Err(error) = &result
             && (!confirmed_response(cdb, error)
                 || self.latch_unit_attention
