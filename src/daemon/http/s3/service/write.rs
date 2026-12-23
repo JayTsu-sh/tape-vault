@@ -1123,7 +1123,8 @@ mod tests {
             if !valid {
                 payload[0] ^= 1;
             }
-            let input = match direct_request(request(&sha_hex, payload), data.len() as u64).unwrap()
+            let input = match direct_request(request(&sha_hex, payload.clone()), data.len() as u64)
+                .unwrap()
             {
                 Ok(input) => input,
                 Err(_) => panic!("direct input was not selected"),
@@ -1150,9 +1151,11 @@ mod tests {
             } else {
                 assert_eq!(pumped.unwrap_err().status, 400);
                 assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
-                assert!(
-                    bytes.is_empty() || bytes.len() == crate::tape::commands::BATCH_RECORD_BYTES
-                );
+                // The blocking reader can observe cancellation between two
+                // reads of the first record. The unverified final record stays
+                // withheld even when a prefix has reached the consumer.
+                assert!(bytes.len() <= crate::tape::commands::BATCH_RECORD_BYTES);
+                assert!(payload.starts_with(&bytes));
             }
         }
         let req = axum::http::Request::builder()
