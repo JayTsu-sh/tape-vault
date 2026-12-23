@@ -1688,7 +1688,7 @@ impl Worker {
                     round,
                     epoch,
                     intent,
-                    file,
+                    body,
                     reply,
                 } => {
                     if !self.writable {
@@ -1709,7 +1709,7 @@ impl Worker {
                             Some((old_round, old_epoch, volume))
                                 if (old_round, old_epoch) == (round, epoch) =>
                             {
-                                self.defer_upload(&intent, volume)
+                                self.defer_upload(&intent, volume, &body)
                             }
                             _ => ReadError::Busy("写驱的目标或许可已改变".into()),
                         };
@@ -1722,7 +1722,7 @@ impl Worker {
                             .filter(|(prior, _)| *prior == epoch)
                             .map_or_else(
                                 || ReadError::Busy("写驱的目标或许可已改变".into()),
-                                |(_, volume)| self.defer_upload(&intent, volume),
+                                |(_, volume)| self.defer_upload(&intent, volume, &body),
                             );
                         let _ = reply.send(Err(result));
                         continue;
@@ -1731,7 +1731,7 @@ impl Worker {
                     let writes = collect_for(
                         QueuedWrite {
                             request: *intent,
-                            file,
+                            body,
                             reply,
                         },
                         &requests,

@@ -278,7 +278,7 @@ pub(in crate::daemon) fn commit_reclaim_media_checkpoint<'a>(
                 &[PublishOutcome::Registered],
             )?;
             io.confirm_reserved(&upload.intent)?;
-            let mut spool = BufReader::new(File::open(&upload.spool)?);
+            let mut spool = BufReader::new(upload.source.open_spool()?);
             volume.append_replacement_file(path, &mut spool, metadata)?;
             let prepared = prepare_active_file(&volume, path, &upload.intent)
                 .map_err(|e| catalog_error("回收组实际正文收据", e))?;

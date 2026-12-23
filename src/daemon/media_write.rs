@@ -56,7 +56,43 @@ mod s4_gate;
 #[derive(Debug)]
 pub struct ActiveMediaUpload {
     pub intent: ActiveFileIntent,
-    pub spool: PathBuf,
+    pub source: UploadSource,
+}
+
+#[derive(Debug)]
+pub enum UploadSource {
+    Spool(PathBuf),
+    Direct(crate::daemon::executor::write_queue::DirectBody),
+}
+
+impl From<PathBuf> for UploadSource {
+    fn from(path: PathBuf) -> Self {
+        Self::Spool(path)
+    }
+}
+
+impl UploadSource {
+    pub(in crate::daemon) fn is_direct(&self) -> bool {
+        match self {
+            Self::Spool(_) => false,
+            Self::Direct(_) => true,
+        }
+    }
+
+    fn open_spool(&self) -> std::io::Result<File> {
+        match self {
+            Self::Spool(path) => File::open(path),
+            Self::Direct(_) => Err(std::io::Error::other("直接上传不能进入普通暂存路径")),
+        }
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    fn open_body(&self) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        match self {
+            Self::Spool(path) => Ok(Box::new(BufReader::new(File::open(path)?))),
+            Self::Direct(body) => body.open(),
+        }
+    }
 }
 
 pub struct ActiveMediaRecovered<'a> {
@@ -1577,7 +1613,7 @@ pub(in crate::daemon) async fn append_deferred_active_file(
             .map_err(|e| catalog_error("延迟正文原范围", e))?;
     // Validate the supported digest stream before reserving and writing media.
     let mut reader = crate::managed_catalog::DeferredUploadDigests::new(
-        BufReader::new(File::open(&upload.spool)?),
+        upload.source.open_body()?,
         intent.expected_size,
         intent.expected_digest,
     )
@@ -1596,6 +1632,12 @@ pub(in crate::daemon) async fn append_deferred_active_file(
         Ok("4") => 4,
         _ => 8,
     };
+    if upload.source.is_direct() {
+        volume.set_hash_policy(crate::ltfs::volume::HashPolicy {
+            md5: true,
+            sha256: true,
+        });
+    }
     volume.append_managed_file(
         path,
         &mut reader,
@@ -1763,7 +1805,7 @@ async fn commit_active_media_batch_in<'a>(
             &[PublishOutcome::Registered],
         )?;
         let mut spool = UploadChunkDigests::new(
-            BufReader::new(File::open(&upload.spool)?),
+            BufReader::new(upload.source.open_spool()?),
             upload.intent.expected_size,
             upload.intent.expected_digest,
         );
@@ -2190,11 +2232,11 @@ mod sealed_full_audit_tests {
         let mut uploads = [
             ActiveMediaUpload {
                 intent: intent.clone(),
-                spool: PathBuf::new(),
+                source: PathBuf::new().into(),
             },
             ActiveMediaUpload {
                 intent: other,
-                spool: PathBuf::new(),
+                source: PathBuf::new().into(),
             },
         ];
         let batch = Uuid::new_v4();
