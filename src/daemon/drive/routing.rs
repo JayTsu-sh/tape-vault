@@ -24,19 +24,20 @@ impl<'a> DriveRouting<'a, '_> {
         &self,
         volume: Uuid,
     ) -> Result<Option<(&'a DriveHandle, DriveReadOwner)>, DriveAccessError> {
-        let mut target = None;
-        for drive in self
+        let drives: Vec<_> = self
             .drives
             .iter()
             .filter(|drive| drive.library == self.serial)
-        {
-            let Some(owner) = self
-                .catalog
-                .active_drive_read_owner(self.serial, self.route, &drive.drive)
-                .await
-                .map_err(DriveAccessError::Catalog)?
-                .filter(|owner| owner.volume == volume)
-            else {
+            .collect();
+        let names: Vec<_> = drives.iter().map(|drive| drive.drive.as_str()).collect();
+        let owners = self
+            .catalog
+            .loaded_read_owners(self.serial, self.route, &names)
+            .await
+            .map_err(DriveAccessError::Catalog)?;
+        let mut target = None;
+        for (drive, owner) in drives.into_iter().zip(owners) {
+            let Some(owner) = owner.filter(|owner| owner.volume == volume) else {
                 continue;
             };
             if target.replace((drive, owner)).is_some() {
