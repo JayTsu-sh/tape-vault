@@ -946,9 +946,27 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；真实 FDB 与模拟介质执行完整实验延迟索引链路"]
-async fn deferred_body_execution_publishes_before_full_and_settles_original() {
+fn deferred_body_execution_publishes_before_full_and_settles_original() {
+    // Run the combined media paths with the same bounded stack as a drive
+    // actor. The large debug futures include real FDB operations and LTFS state.
+    std::thread::Builder::new()
+        .name("deferred-body-integration".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(Box::pin(run_deferred_body_execution()))
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn run_deferred_body_execution() {
     use crate::ltfs::{
         mkltfs::{MkltfsOptions, mkltfs, reset_ltfs_at},
         volume::LtfsVolume,
