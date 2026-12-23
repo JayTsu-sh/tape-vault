@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""真实带库 S3 性能采样。只执行指定轮次，不自动重试、覆盖或删除对象。"""
+import argparse
+import csv
+import hashlib
+import http.client
+import json
+import multiprocessing as mp
+import os
+from pathlib import Path
+import re
+import shutil
+import statistics
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+import uuid
+
+MIB = 1 << 20
+# 总 GiB、对象数、对应写入组。R-03 为同对象 16 个区间。
+CASES = {
+    "W-01": (2, 1, None), "W-02": (2, 16, None),
+    "R-01": (2, 1, "W-01"), "R-02": (2, 16, "W-02"),
+    "R-03": (2, 1, "W-01"),
+}
+BASE = {"W-02": "W-01", "R-02": "R-01"}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def save(path, data):
+    with path.open("x", encoding="utf8") as out:
+        json.dump(data, out, ensure_ascii=False, indent=2)
+
+
+def load(path):
+    return json.loads(path.read_text(encoding="utf8"))
+
+
+def blocks(stream, size):
+    while size:
+        chunk = stream.read(min(MIB, size))
+        require(chunk, "正文提前结束")
+        size -= len(chunk)
+        yield chunk
+
+
+def prepare(root, size):
+    root.mkdir(parents=True, exist_ok=False)
+    whole = hashlib.sha256()
+    parts = []
+    with (root / "source.bin").open("xb") as out:
+        for _ in range(16):
+            digest = hashlib.sha256()
+            left = size // 16
+            while left:
+                data = os.urandom(min(MIB, left))
+                out.write(data)
+                whole.update(data)
+                digest.update(data)
+                left -= len(data)
+            parts.append(digest.hexdigest())
+    save(root / "manifest.json", dict(size=size, sha256=whole.hexdigest(), parts=parts))
+
+
+def worker(job, gate, start, folder, timeout):
+    result = dict(job)
+    try:
+        url = urlsplit(job["endpoint"])
+        cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+        conn = cls(url.hostname, url.port, timeout=timeout)
+        writing = job["case"].startswith("W")
+        length = job["length"]
+        headers = {}
+        if writing:
+            headers.update({"If-None-Match": "*", "Content-Length": str(length),
+                            "x-amz-content-sha256": job["sha256"]})
+        else:
+            headers["If-Match"] = job["etag"]
+        if job["case"] == "R-03":
+            lo = job["offset"]
+            hi = lo + length - 1
+            headers["Range"] = f"bytes={lo}-{hi}"
+        with open(job["file"], "rb" if writing else "xb") as stream:
+            if writing:
+                stream.seek(job["offset"])
+            gate.wait(120)
+            require(start.wait(120), "未收到启动信号")
+            result["begin_ns"] = time.monotonic_ns()
+            result["utc_ns"] = time.time_ns()
+            conn.request("PUT" if writing else "GET", job["path"],
+                         blocks(stream, length) if writing else None, headers)
+            response = conn.getresponse()
+            result.update(status=response.status, request_id=response.getheader("x-amz-request-id"),
+                          etag=response.getheader("ETag"))
+            require(response.status == (206 if "Range" in headers else 200),
+                    f"HTTP {response.status}")
+            require(result["etag"] and (writing or result["etag"] == job["etag"]), "ETag 不符")
+            if "Range" in headers:
+                cr = response.getheader("Content-Range")
+                result["content_range"] = cr
+                require(cr == f"bytes {lo}-{hi}/{length * 16}", "Content-Range 不符")
+            if writing:
+                response.read()
+            else:
+                for data in blocks(response, length):
+                    stream.write(data)
+                require(not response.read(1), "响应过长")
+                stream.flush()
+            result["end_ns"] = time.monotonic_ns()
+            result["finish_utc_ns"] = time.time_ns()
+            conn.close()
+    except Exception as exc:
+        result["error"] = repr(exc)
+        gate.abort()
+    finally:
+        save(folder / f"worker-{job['index']:02}.json", result)
+
+
+def launch(jobs, folder, timeout):
+    ctx = mp.get_context("spawn")
+    gate = ctx.Barrier(len(jobs) + 1)
+    start = ctx.Event()
+    children = []
+    try:
+        for job in jobs:
+            proc = ctx.Process(target=worker, args=(job, gate, start, folder, timeout))
+            proc.start()
+            children.append(proc)
+        gate.wait(120)
+        t0 = time.monotonic_ns()
+        start.set()
+        for proc in children:
+            proc.join()
+        require(all(p.exitcode == 0 for p in children), "子进程异常退出")
+    finally:
+        gate.abort()
+        for proc in children:
+            proc.join()
+    return t0, [load(folder / f"worker-{j['index']:02}.json") for j in jobs]
+
+
+def run(root, case, label, endpoint, bucket, timeout, write=False, source=None):
+    url = urlsplit(endpoint)
+    require(url.scheme in ("http", "https") and url.hostname and url.username is None
+            and not url.query and not url.fragment and url.path in ("", "/"), "需要匿名 S3 根地址")
+    endpoint = endpoint.rstrip("/")
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", bucket), "桶名无效")
+    require(re.fullmatch(r"[a-zA-Z0-9_-]+", label), "轮次名无效")
+    manifest = load(root / "manifest.json")
+    size = manifest["size"]
+    gib, objects, parent = CASES[case]
+    require(size == gib * 1024 * MIB, "数据集大小与用例不符")
+    count = 16 if case == "R-03" else objects
+    length = size // count
+    if parent:
+        require(source and not write and re.fullmatch(r"[a-zA-Z0-9_-]+", source), "请指定来源轮次")
+        prev = load(root / f"{parent}-{source}" / "result.json")
+        require(prev["ok"] and prev["case"] == parent and prev["bucket"] == bucket
+                and prev["endpoint"] == endpoint and prev["sha256"] == manifest["sha256"],
+                "写入来源不匹配")
+        require(shutil.disk_usage(root).free > size, "下载空间不足")
+    else:
+        require(write and not source, "写入需要 --allow-write，且不能指定来源")
+        require((root / "source.bin").stat().st_size == size, "源文件长度异常")
+    folder = root / f"{case}-{label}"
+    folder.mkdir()
+    prefix = "perf-" + uuid.uuid4().hex
+    result = dict(case=case, label=label, source=source, endpoint=endpoint, bucket=bucket,
+                  size=size, sha256=manifest["sha256"], ok=False)
+    with tempfile.TemporaryDirectory(dir=folder) as temp:
+        jobs = []
+        for i in range(count):
+            old = prev["workers"][i % objects] if parent else None
+            jobs.append(dict(index=i, case=case, endpoint=endpoint, length=length, offset=i * length,
+                             sha256=manifest["sha256"] if count == 1 else manifest["parts"][i],
+                             path=old["path"] if old else f"/{bucket}/{prefix}-{i:02}.bin",
+                             etag=old["etag"] if old else None,
+                             file=str(Path(temp) / str(i) if parent else root / "source.bin")))
+        save(folder / "plan.json", dict(result, jobs=jobs))
+        try:
+            t0, workers = launch(jobs, folder, timeout)
+            result.update(start_ns=t0, workers=workers)
+            require(not any("error" in w for w in workers), "存在失败请求，查看 worker 文件")
+            elapsed = (max(w["end_ns"] for w in workers) - t0) / 1e9
+            result.update(seconds=elapsed, client_mib_s=size / MIB / elapsed,
+                          overlap=max(w["begin_ns"] for w in workers) < min(w["end_ns"] for w in workers))
+            if parent:
+                whole = hashlib.sha256()
+                for job in jobs:
+                    digest = hashlib.sha256()
+                    with open(job["file"], "rb") as stream:
+                        for data in blocks(stream, length):
+                            digest.update(data)
+                            whole.update(data)
+                    require(digest.hexdigest() == job["sha256"], f"分段校验失败 {job['index']}")
+                require(whole.hexdigest() == manifest["sha256"], "完整正文校验失败")
+            result["ok"] = True
+        except Exception as exc:
+            result["error"] = repr(exc)
+            raise
+        finally:
+            save(folder / "result.json", result)
+    print(folder, round(result["client_mib_s"], 2), "MiB/s，客户端采样完成，待核对设备及业务证据")
+
+
+def report(root):
+    samples = []
+    for folder in sorted(root.iterdir()):
+        if not (folder / "plan.json").exists():
+            continue
+        done = (folder / "result.json").exists()
+        info = load(folder / ("result.json" if done else "plan.json"))
+        if info["case"] in CASES:
+            samples.append((folder, info))
+    verified = {(BASE_READ[r["case"]], r["source"], r["endpoint"], r["bucket"], r["sha256"])
+                for _, r in samples if r["ok"] and r["case"] in BASE_READ}
+    rows = []
+    for folder, r in samples:
+        case = r["case"]
+        row = dict(case=case, label=r["label"], source=r["source"], endpoint=r["endpoint"],
+                   bucket=r["bucket"], client_mib_s=r.get("client_mib_s"), device_mib_s=None,
+                   business_mib_s=None, evidence="", state="失败或未完成")
+        rows.append(row)
+        if not r["ok"]:
+            continue
+        if not r["overlap"]:
+            row["state"] = "未命中并发"
+            continue
+        if case.startswith("W") and (case, r["label"], r["endpoint"], r["bucket"], r["sha256"]) not in verified:
+            row["state"] = "待完整读回"
+            continue
+        evidence = folder / "evidence.json"
+        row["state"] = "待补证"
+        if evidence.exists():
+            proof = load(evidence)
+            row["evidence"] = proof["reference"]
+            require(row["evidence"] and proof.get("confirmed") is True, f"{folder} 证据未确认")
+            for metric in ("device", "business"):
+                if metric in proof:
+                    begin, end = proof[metric]
+                    require(type(begin) is int and type(end) is int and 0 <= begin < end,
+                            f"{folder} 的时间戳无效")
+                    row[metric + "_mib_s"] = r["size"] / MIB * 1e9 / (end - begin)
+            if row["device_mib_s"] and row["business_mib_s"]:
+                row["state"] = "证据已登记"
+    require(rows, "没有样本")
+    with (root / "samples.csv").open("w", encoding="utf-8-sig", newline="") as out:
+        writer = csv.DictWriter(out, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    stats = {}
+    for case in CASES:
+        series = [r for r in rows if r["case"] == case and r["label"] != "warmup"]
+        if not series:
+            continue
+        same = len({(r["endpoint"], r["bucket"]) for r in series}) == 1
+        group = stats[case] = {"rounds": len(series), "same_target": same}
+        for key in ("client_mib_s", "device_mib_s", "business_mib_s"):
+            values = [r[key] for r in series if r[key] and r["state"] in ("待补证", "证据已登记")]
+            if same and len(values) == len(series):
+                group[key] = dict(mean=statistics.mean(values), median=statistics.median(values))
+    for case, base in BASE.items():
+        a, b = stats.get(case, {}), stats.get(base, {})
+        targets = {(r["label"], r["endpoint"], r["bucket"]) for r in rows if r["case"] == case}
+        baseline = {(r["label"], r["endpoint"], r["bucket"]) for r in rows if r["case"] == base}
+        if (targets == baseline and a.get("rounds", 0) >= 5
+                and "business_mib_s" in a and "business_mib_s" in b):
+            a["business_ratio"] = a["business_mib_s"]["median"] / b["business_mib_s"]["median"]
+    (root / "summary.json").write_text(json.dumps(stats, indent=2), encoding="utf8")
+    print(root / "samples.csv", root / "summary.json")
+
+
+BASE_READ = {case: vals[2] for case, vals in CASES.items() if vals[2] and case != "R-03"}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    prep = sub.add_parser("prepare", help="创建一份不可压缩特征的随机源文件")
+    prep.add_argument("root", type=Path)
+    prep.add_argument("--gib", type=int, choices=(2,), default=2)
+    sample = sub.add_parser("run", help="执行一个用例的一轮")
+    sample.add_argument("root", type=Path)
+    sample.add_argument("case", choices=CASES)
+    sample.add_argument("label")
+    sample.add_argument("--endpoint", required=True)
+    sample.add_argument("--bucket", required=True)
+    sample.add_argument("--source", help="读取时指定对应写入轮次")
+    sample.add_argument("--timeout", type=int, default=3600, help="套接字单次等待秒数")
+    sample.add_argument("--allow-write", dest="write", action="store_true")
+    sub.add_parser("report", help="输出轮次明细与统计").add_argument("root", type=Path)
+    args = vars(parser.parse_args())
+    action = args.pop("action")
+    if action == "prepare":
+        prepare(args["root"], args["gib"] * 1024 * MIB)
+    elif action == "run":
+        run(**args)
+    else:
+        report(**args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        sys.exit(f"执行未完成，保留原记录并先核对操作结果。{exc!r}")

@@ -23,7 +23,7 @@
 |范围与授权|核对主机、VIP、S3 端口、部署提交、驱动器序列号、带库、条码、卷 UUID、原槽、池 UUID、桶名及分配关系。确认是获准追加的测试卷，已告知写带占用空间、读取会定位走带。无授权时仅准备本地原件。|
 |设备|A 已装入 D1，驱动就绪，执行权、PR 和库存正常。无回收、故障注入或竞争业务。多驱环境按日志核实没有 D2 分流。手动关闭额外驱动、格式化、清 PR、删除原对象均不在步骤内。|
 |容量|预热 1 次加正式测试 5 轮，两条写入用例各执行 6 次，合计 **24 GiB 正文**，另留索引、文件标记和收尾空间。容量不足时停止，不以跨卷数据补齐。|
-|客户端|Python 3.10+，标准库，无需安装 SDK。固定同一客户端、网络与本地高速磁盘，记录 CPU、内存、网络带宽、磁盘读写基线。原件占 2 GiB，逐条执行时另需最多 2 GiB 临时下载空间及日志余量。|
+|客户端|Python 3.9+，标准库，无需安装 SDK。固定同一客户端、网络与本地高速磁盘，记录 CPU、内存、网络带宽、磁盘读写基线。原件占 2 GiB，逐条执行时另需最多 2 GiB 临时下载空间及日志余量。|
 |对照条件|登记型号、固件、介质代际、原生非压缩标称读写速率及规格出处、压缩、块模式、校验、池策略、初始位置、冷热状态、库存及 FDB 健康。写入按新键追加，记录真实追加点、索引代次和文件布局。|
 |采集|先确认可按对象键、ETag、时间、执行节点、卷及请求身份关联业务日志与设备命令。每对开始结束时间必须来自同一可比时钟。记录节点偏差，不把不同主机的单调时钟相减。无证据的指标单列 BLOCKED。|
 
@@ -40,6 +40,25 @@
 吞吐量（MiB/s）= 总有效字节 ÷ 1,048,576 ÷ 整组窗口秒数。并发使用首尾的实际跨度，不累加各进程速率或只汇总 ioctl 耗时。额外保存磁带就绪到首次读写的时间，以解释定位和排队开销。
 
 **证据限制**　客户端脚本不直接访问 /dev/sg*。服务端“正文流水线计时”启用时可核对 read_calls、first_read_us、read_transport_us、read_gap_us。包含 [#191](https://github.com/JayTsu-sh/tape-vault/pull/191) 的版本还可用 read_command_span_us 辅助核对单次读取，body_us 含首读前等待。多个读请求要还原共同时间线。写入须从执行端跟踪分清正文、索引和文件标记。未确认有统一的写入起止日志。缺少正文首尾、业务统一释放或最终成功时间时，留空对应指标，禁止用 PUT 耗时、累计命令时间、分散请求的最早接收时间替代。服务端无法按统一规则释放时，仍可测客户端并发，不能宣称 PERF-03/04 达标。
+
+## 工具版本与离线自检
+
+使用与本文件同一 Git 提交中的 [采样脚本](../../tools/tape_performance.py) 和 [软件测试](../../tools/test_tape_performance.py)。检出完整仓库，保留 tools 相对路径。在仓库根目录记录提交号和脚本校验值。缺文件、脚本与提交不一致、解释器版本不足或测试失败时暂停采样。自检仅使用本机回环 HTTP 和小型临时数据，无需访问带库。
+
+```bash
+(
+  set -eu
+  git rev-parse HEAD
+  git ls-files --error-unmatch tools/tape_performance.py tools/test_tape_performance.py
+  git diff --exit-code HEAD -- tools/tape_performance.py tools/test_tape_performance.py
+  sha256sum tools/tape_performance.py tools/test_tape_performance.py
+  python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))'
+  python3 -B tools/tape_performance.py --help
+  python3 -B -m unittest -v tools.test_tape_performance
+)
+```
+
+确认退出码为 0 后再继续。prepare 创建全新目录，run 每次只处理一个用例的一轮，report 读取同目录结果。写入必须显式授权并传入 --allow-write，读取只传 --source 引用原写入轮次。
 
 ## 执行命令
 
@@ -200,4 +219,3 @@ python3 "$TOOL" report "$DATASET"
 |PERF-R-03| | | | | |NOT RUN|
 
 结束时复核卷位置、可用容量、残留任务和所有原回执。保存源清单、现场配置、CSV、JSON 和日志。截图可选。不得为复原容量擅自执行擦除、格式化、回收或删除。
-

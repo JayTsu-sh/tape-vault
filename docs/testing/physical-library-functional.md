@@ -1,24 +1,32 @@
 # 真实带库功能测试用例（单驱与多驱）
 
-**116 条用例，P0 共 78 条，P1 共 38 条。全部待评审、未执行。**  
-基线为 [main · e00f094c](https://github.com/JayTsu-sh/tape-vault/commit/e00f094c399e0602fd7dd7aadbb658de0c589153)。验证已交付的日常功能、输入拒绝、数据一致性和设备调度。使用真实带库与固定服务入口。排除高可用切换、故障注入、模拟设备、未交付接口和性能达标评定。
+**119 条用例，P0 共 79 条，P1 共 40 条。全部待评审、未执行。**
+基线为 [main · 3245b5ec](https://github.com/JayTsu-sh/tape-vault/commit/3245b5ec396f2ed429dda041dac8685c5a34cd9e)。验证已交付的日常功能、输入拒绝、数据一致性和设备调度。使用真实带库与固定服务入口。排除高可用切换、故障注入、模拟设备、未交付接口和性能达标评定。
+
+### 主线增量验收（从 e00f094c 到 3245b5ec）
+
+以下检查随原场景留证，未命中前置时单列阻塞。按[ADR 0009](../adr/0009-managed-put-deferred-ltfs-index.md)，#216 的延迟索引方案仍待实施验收。当前 PUT 仍核对现行 DP 索引、S4、FDB 发布及原回执，不以正文写完作为成功。
+
+- #192～194 随 FT-LTFS-01 对已稳定的导入执行库存刷新。双驱时分别用独立卷并行导入、校验或上线，按任务、设备时间线与原件证明无关资源能推进，同卷冲突仍互斥。
+- #195～208 随 FT-LIB-02、FT-MOVE-02～05 核对不可用归槽目标、陈旧或冲突库存、独占 I/E 来源及共享槽预约。保留原有效库存和拒绝证据，禁止用错误地址移动。共享流程见[独立分支](#ie-checks)。
+- #209～215 随 FT-S3-02、04、FT-IO-01～04 按拓扑核对整读、写批、摘要和写预约原始正文范围。按对象对齐首尾字节、长度、版本和最终摘要，区分准备与传输开销。[性能册](physical-library-performance.md)另计吞吐，离线分析不代替实带测量。
 
 ### 版本与资源准入
 
-按 [main · e00f094c](https://github.com/JayTsu-sh/tape-vault/tree/e00f094c399e0602fd7dd7aadbb658de0c589153) 核对。先核实三节点构建和测试客户端，记录实际提交、功能开关与补丁。现场构建不一致时单列结果，不得记为本版通过。
+按 [main · 3245b5ec](https://github.com/JayTsu-sh/tape-vault/tree/3245b5ec396f2ed429dda041dac8685c5a34cd9e) 核对。先核实三节点构建和测试客户端，记录实际提交、功能开关与补丁。现场构建不一致时单列结果，不得记为本版通过。
 
 - **新部署**由 FDB 保存受管设备范围。允许空库启动。先做[在线发现与整库纳管](#ft-onb-01)，确认 `online` 后再分配逻辑库资源。新库没有自动创建的默认逻辑库。保存物理库序列号、namespace、逻辑库 UUID、池 UUID、桶名及条码映射，按实际分配范围执行。
 - **既有环境**先查 `ltfsctl -e "$EP" library onboard-status "$LIB"`。若只有旧 Active 路由而无纳管记录，保留原目录与版本，停止新版接入。禁止通过清库、重复纳管、重置预留或格式化绕过。旧版启动参数 `--libraries-config`、空目录屏障及 `fdb init` 不作为新版准备步骤。
 - **现行状态**首次上线的回执不保证当前设备可用。逐次检查设备执行者、库存采样时间和实际位置。逻辑库分配要求完整有效库存；失效时在空闲窗口执行 `library rescan`，跟踪原任务终态后再判定。跨池切换同步更新逻辑库、池、桶及对象版本。
 
-依据见 [在线纳管决策](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0008-online-library-discovery-and-onboarding.md)、[逻辑库资源边界](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/reference/logical-libraries.md) 和 [FDB 手册](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/foundationdb.md)。本地工作树若未同步，以本文标明的远端提交为准。
+依据见 [在线纳管决策](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0008-online-library-discovery-and-onboarding.md)、[逻辑库资源边界](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/reference/logical-libraries.md) 和 [FDB 手册](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/foundationdb.md)。本地工作树若未同步，以本文标明的远端提交为准。
 
 ## 按驱动数量选用例
 
 |物理环境|通用|仅单驱|双驱及以上|候选合计|
 |---|---:|---:|---:|---:|
-|真实单驱|100|5|—|105|
-|双驱及以上|100|—|11|111|
+|真实单驱|103|5|—|108|
+|双驱及以上|103|—|11|114|
 
 两行共用通用项，不能相加。按物理驱动序列号计数，多路径去重。三节点集群与驱动数量分别记录。条件专项仍须满足对应前置条件，候选数不代表现场可执行数。拓扑不符记 N/A，缺少资源、授权或时序证据记 BLOCKED。每种拓扑各用一份执行副本，逐项填写实际结果与恢复证据。
 
@@ -30,7 +38,7 @@
 
 1. **先核实资源**。新部署先做 FT-ONB-01、06，按条件做 02、12、13 的拒绝验证，再共用 03 的首次提交核验 07、14，最后做 04、08～10，按 FT-LOG-03 划分资源后再建池。已上线环境只读确认原纳管回执，跳过首次纳管。基础通路为 FT-LIB-01/02 → FT-POOL-01 → FT-TAPE-01 → FT-FILE-01 → FT-S3-02/03/04 → FT-TAPE-06。新建池为空，读写前切到已备好的测试池；只有专门批准初始化时才用 FT-TAPE-03 为新池准备卷。
 2. **再看关键边界**。FT-FILE-02 覆盖保护、FT-S3-10/11 切片、FT-MOVE-01/02 出入库、FT-IO-01 单驱让驱。请重点确认现场能否提供卷位置、设备时间线和独立源文件。
-3. **按现场选专项**。逻辑库、独占或共享 I/E、单驱或双驱、多副本、FUSE、通知各按实际部署选取。各模块独立准备数据，删除、解绑、取消、回收最后安排。共享 I/E 仅查状态，当前实机站锁及在位代次证据不足以验收受控取放。
+3. **按现场选专项**。逻辑库、独占或共享 I/E、单驱或双驱、多副本、FUSE、通知各按实际部署选取。各模块独立准备数据，删除、解绑、取消、回收最后安排。共享 I/E 从 FT-MOVE-05 只读检查开始，按[共享槽条件专项](#ie-checks)判定可执行范围。
 4. **优先级与准入分开**。P0 影响核心使用或数据安全，P1 补充兼容及边界。优先级为本稿建议。用例不代表执行许可。请在具体编号下批注保留、调整、延期或删除及原因。
 
 ## 用例索引
@@ -47,11 +55,14 @@
 |[FT-ONB-08](#ft-onb-08)|P1|通用 · 专项|跨节点重复提交相同纳管参数|
 |[FT-ONB-09](#ft-onb-09)|P0|通用 · 专项|首次上线后的资源初态|
 |[FT-ONB-10](#ft-onb-10)|P0|通用 · 专项|新库首次建池与业务闭环|
-|[FT-ONB-11](#ft-onb-11)|P0|通用 · 专项|已受理纳管阻塞后的恢复|
+|[FT-ONB-11](#ft-onb-11)|P0|通用 · 专项|默认纳管受阻后按原参数手动恢复|
 |[FT-ONB-12](#ft-onb-12)|P0|双驱及以上 · 专项|仅第二驱动存在外部注册时拒绝整库纳管|
 |[FT-ONB-13](#ft-onb-13)|P0|双驱及以上 · 专项|仅第二驱动装带时拒绝整库纳管|
 |[FT-ONB-14](#ft-onb-14)|P0|双驱及以上 · 专项|多驱动全量登记与路径去重|
 |[FT-ONB-15](#ft-onb-15)|P1|通用 · 专项|旧 Active 路由缺少纳管记录时停止接入|
+|[FT-ONB-16](#ft-onb-16)|P0|通用 · 专项|首次启用自动续跑后解除纳管阻塞|
+|[FT-ONB-17](#ft-onb-17)|P1|通用 · 专项|默认阻塞期间只读查询不触发恢复|
+|[FT-ONB-18](#ft-onb-18)|P1|通用 · 专项|默认阻塞期间拒绝改变原纳管选项|
 |[FT-HOF-01](#ft-hof-01)|P0|通用 · 专项|空驱整库交还|
 |[FT-HOF-02](#ft-hof-02)|P0|通用 · 专项|装载卷原位交还|
 |[FT-HOF-03](#ft-hof-03)|P0|通用 · 专项|写入进行中拒绝交还|
@@ -219,7 +230,7 @@ sha256sum "$V1" "$V2" "$BIG" > originals.sha256
 
 ## 在线发现与整库纳管
 
-新库只提交一次首次纳管。已有纳管记录的环境不得为复现首次登记而删除原目录。首次上线故障单独使用[HA 第 07 阶段](physical-library-ha.md#stage-07)的隔离候选。
+同一个新库只做一次首次登记。默认分支与自动续跑分支使用不同的隔离候选，恢复同一登记时按原参数重提。已有纳管记录的环境不得为复现首次登记而删除原目录。首次上线故障单独使用[HA 第 07 阶段](physical-library-ha.md#stage-07)的隔离候选。
 
 MGMT 是含协议和端口的管理地址。WWPN、NAME 和 OTHER_NAME 分别为控制端口、首次登记名和冲突对照名。只有候选整库可受管时才允许提交。编号用于追踪，执行次序见前文。先独立完成拒绝分支，再在合规空驱环境上线。
 
@@ -270,8 +281,8 @@ MGMT 是含协议和端口的管理地址。WWPN、NAME 和 OTHER_NAME 分别为
 |角色与位置|管理客户端、执行节点与库面板|
 |前置条件|独立新库已批准纳管全部设备。全部驱动空闲且无带，机械手和驱动均无 PR 注册或持有者；WWPN 为已核验控制端口，NAME 为测试库名|
 |步骤 1|执行 `ctl library discover --json`，核对完整驱动集合和槽位<br>**预期**　每个设备至少有一个在线节点可见；已排除身份冲突与未核实的预留。|
-|步骤 2|执行 `ctl library onboard "$LIB" --name "$NAME" --changer-target-port "$WWPN"`<br>**预期**　保存服务端目录 UUID。HTTP 202 表示已受理或阻塞，只有 online 表示首次上线完成。|
-|步骤 3|用 `ctl library onboard-status "$LIB"` 查进度；用 `curl -i "$MGMT/readyz?library=$LIB"` 对照已挂载范围<br>**预期**　首次上线前该范围不可就绪，返回 503；若直接上线，未观察的过渡阶段单列。blocked 时保留原因并停下。|
+|步骤 2|执行 `ctl library onboard "$LIB" --name "$NAME" --changer-target-port "$WWPN"`<br>**预期**　本轮不传 `--auto-resume`，核对 auto_resume=false，保存服务端目录 UUID、原参数及完整驱动集合。HTTP 202 表示已受理或阻塞，只有 online 表示首次上线完成。|
+|步骤 3|用 `ctl library onboard-status "$LIB"` 查进度；用 `curl -i "$MGMT/readyz?library=$LIB"` 对照已挂载范围<br>**预期**　首次上线前该范围不可就绪，返回 503；若直接上线，未观察的过渡阶段单列。进入 blocked 后记录原因，暂停业务，按 FT-ONB-11 手动恢复。|
 |步骤 4|上线后查 `tv library show --json`、`tv drive list` 和 `tv logical-library list --namespace "$NS"`<br>**预期**　Raft 登记、完整新鲜库存和全部设备就绪证据一致，资源初始未划分，无默认逻辑库，进程未重启。|
 |取证与收尾|记录 PID、范围与回执，保留新库供后续使用，不以重建目录作为清理。|
 |分环境记录|单驱 ____　双驱及以上 ____　轮次 / 证据 / 问题单 ____|
@@ -406,21 +417,22 @@ MGMT 是含协议和端口的管理地址。WWPN、NAME 和 OTHER_NAME 分别为
 
 <a id="ft-onb-11"></a>
 
-### FT-ONB-11　已受理纳管阻塞后的恢复
+### FT-ONB-11　默认纳管受阻后按原参数手动恢复
 
 |字段|测试内容|
 |---|---|
-|优先级 / 准入|P0 · 仅限授权隔离窗口|
-|适用环境|通用 · 条件专项，仅限已有对应状态的隔离样本|
-|角色与位置|管理客户端、节点日志、带库面板，涉及业务时另开独立客户端|
-|前置条件|已有持久目录且状态为 blocked，具备可恢复的原设备路径，排除预检拒绝|
-|步骤 1|记录状态、原因、目录 UUID 和原设备集合<br>**预期**　能定位受阻设备或核验轮次|
-|步骤 2|由责任人恢复原路径或消除已确认的阻塞，按原序列号查询<br>**预期**　原登记继续对账，未新建目录|
-|步骤 3|跟踪至 online 并复核 Raft 回执、90 秒内有效库存和同轮完整就绪证明<br>**预期**　证据齐全才放行业务，缺项保留诊断|
-|取证与收尾|保存候选、回执和设备对照表。保留原目录，异常时停止资源分配，禁止清库重做。|
+|优先级 / 准入|P0 · 授权隔离窗口|
+|适用环境|通用 · 条件专项，须证明已受理后进入 blocked|
+|角色与位置|管理客户端、设备执行节点、独立观察端|
+|前置条件|FT-ONB-03 已持久登记且 auto_resume=false。确认实际进入 blocked，预检拒绝和普通 onboarding 等待均不适用。可先完成 FT-ONB-17、18。|
+|步骤 1|保存原始 PUT、序列号、NAME、WWPN、目录 UUID、完整驱动集合、受阻原因及原 PR 轮次<br>**预期**　能区分已知故障和未结清的设备命令，后者先按原路径核实，不抢占。|
+|步骤 2|请责任人恢复原路径，执行 `ctl library onboard-status "$LIB"`，核对期间无其他 PUT<br>**预期**　即使路径恢复，查询也不触发续跑，原登记保持 blocked。|
+|步骤 3|核实原操作安全后执行 `ctl library onboard "$LIB" --name "$NAME" --changer-target-port "$WWPN"`，再次查询原序列号<br>**预期**　相同参数的 PUT 触发续跑。202 仅表示处理中或仍受阻，不能据此判成功。|
+|步骤 4|查至 online，核对原目录 UUID、设备范围、Raft 回执、当前有效完整库存与同轮全部设备的就绪证明<br>**预期**　身份和范围不变，无重复登记或盲目重发。仍受阻时保存新诊断，禁止连续提交。|
+|取证与收尾|保存请求、状态时间线、设备证明及最终目录身份。撤销本轮故障，原尝试未结清时保持隔离。|
 |分环境记录|单驱 ____　双驱及以上 ____　轮次 / 证据 / 问题单 ____|
-|实际结果|待填　时间、操作身份、各步骤实测与日志位置|
-|结论与评审意见|NOT RUN　评审人 ____　意见 ____|
+|实际结果|时间、操作身份、逐步观测及恢复状态 ____|
+|结论与评审意见|NOT RUN　复核人 ____　意见 ____|
 
 <a id="ft-onb-12"></a>
 
@@ -494,11 +506,66 @@ MGMT 是含协议和端口的管理地址。WWPN、NAME 和 OTHER_NAME 分别为
 |实际结果|待填　时间、操作身份、各步骤实测与日志位置|
 |结论与评审意见|NOT RUN　评审人 ____　意见 ____|
 
+<a id="ft-onb-16"></a>
+
+### FT-ONB-16　首次启用自动续跑后解除纳管阻塞
+
+|字段|测试内容|
+|---|---|
+|优先级 / 准入|P0 · 授权隔离窗口|
+|适用环境|通用 · 条件专项，须证明已受理后进入 blocked|
+|角色与位置|管理客户端、设备执行节点、独立观察端|
+|前置条件|另备符合 FT-ONB-03 的新库及已批准的可恢复故障窗口。不得修改原默认登记的选项。|
+|步骤 1|首次执行 `ctl library onboard "$LIB" --name "$NAME" --changer-target-port "$WWPN" --auto-resume`，记录原 UUID、序列号、参数和完整设备集<br>**预期**　原记录的 auto_resume=true。|
+|步骤 2|在持久登记后、首次上线前按隔离预案使原设备短时不可用，查询 `ctl library onboard-status "$LIB"`<br>**预期**　证实 blocked，保存原因与退避时间。未命中该阶段记 BLOCKED，已上线的库禁止重纳。|
+|步骤 3|恢复设备条件，仅查询，不再 PUT。按原设备核查退避、PR 与执行日志<br>**预期**　到期自动重试，退避从 500 ms 起逐步翻倍，最长 8 秒。该值并非机械操作或上线总时限。|
+|步骤 4|核对原登记至 online 的时间线及 FT-ONB-11 步骤 4 的全部证明<br>**预期**　原目录 UUID 和设备集合未变。若靠人工 PUT 才推进，本轮不能证明自动恢复。|
+|取证与收尾|保存请求、状态时间线、设备证明及最终目录身份。撤销本轮故障，原尝试未结清时保持隔离。|
+|分环境记录|单驱 ____　双驱及以上 ____　轮次 / 证据 / 问题单 ____|
+|实际结果|时间、操作身份、逐步观测及恢复状态 ____|
+|结论与评审意见|NOT RUN　复核人 ____　意见 ____|
+
+<a id="ft-onb-17"></a>
+
+### FT-ONB-17　默认阻塞期间只读查询不触发恢复
+
+|字段|测试内容|
+|---|---|
+|优先级 / 准入|P1 · 授权隔离窗口|
+|适用环境|通用 · 条件专项，须证明已受理后进入 blocked|
+|角色与位置|管理客户端、设备执行节点、独立观察端|
+|前置条件|沿用 FT-ONB-11 的默认登记，阻塞条件已消除，尚未重新 PUT，隔离其他管理写入。|
+|步骤 1|记录当前状态、目录 UUID、设备范围和执行日志基线<br>**预期**　目标仍为 blocked，未误选自动续跑样本。|
+|步骤 2|从两个管理节点交替执行 `ctl library onboard-status "$LIB"`，覆盖至少两个调度周期，保存请求审计<br>**预期**　GET 能读到同一登记，未触发纳管续跑、额外 PR 或新目录。|
+|步骤 3|核对无 PUT 后转 FT-ONB-11 步骤 3，若还需验证冲突先做 FT-ONB-18<br>**预期**　查询期间维持暂停，恢复动作有独立时间戳。|
+|取证与收尾|保存请求、状态时间线、设备证明及最终目录身份。撤销本轮故障，原尝试未结清时保持隔离。|
+|分环境记录|单驱 ____　双驱及以上 ____　轮次 / 证据 / 问题单 ____|
+|实际结果|时间、操作身份、逐步观测及恢复状态 ____|
+|结论与评审意见|NOT RUN　复核人 ____　意见 ____|
+
+<a id="ft-onb-18"></a>
+
+### FT-ONB-18　默认阻塞期间拒绝改变原纳管选项
+
+|字段|测试内容|
+|---|---|
+|优先级 / 准入|P1 · 授权隔离窗口|
+|适用环境|通用 · 条件专项，须证明已受理后进入 blocked|
+|角色与位置|管理客户端、设备执行节点、独立观察端|
+|前置条件|默认登记已 blocked，原 NAME 和 WWPN 可查，OTHER_NAME 为不同的有效名称。|
+|步骤 1|保存 `ctl library onboard-status "$LIB"` 和原路由快照<br>**预期**　原目录和设备范围可追溯。|
+|步骤 2|分别只改一项。先提交 `ctl library onboard "$LIB" --name "$OTHER_NAME" --changer-target-port "$WWPN"`，再用原名原端口附加 `--auto-resume`<br>**预期**　两次均为 409 onboard_conflict，不改变注册选项，不放行受阻操作。|
+|步骤 3|复查原 UUID、范围、名称、自动续跑值及 PR，再按 FT-ONB-11 恢复<br>**预期**　原登记不变。只对同一序列号用兼容参数续跑。|
+|取证与收尾|保存请求、状态时间线、设备证明及最终目录身份。撤销本轮故障，原尝试未结清时保持隔离。|
+|分环境记录|单驱 ____　双驱及以上 ____　轮次 / 证据 / 问题单 ____|
+|实际结果|时间、操作身份、逐步观测及恢复状态 ____|
+|结论与评审意见|NOT RUN　复核人 ____　意见 ____|
+
 <a id="handoff"></a>
 
 ## 物理带库交还与重新取得
 
-[设备交还契约](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/reference/library-handoff.md) · [故障用例](physical-library-ha.md#stage-07)
+[设备交还契约](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/reference/library-handoff.md) · [故障用例](physical-library-ha.md#stage-07)
 
 **操作边界**　仅在整库独占窗口执行，先验证恢复通道。交还停止集群对整库设备的普通接管，保留目录。驱动内卷留在原位。单卷归槽见 FT-LTFS-02，逻辑资源释放见 FT-LOG-05～07。禁止重新 onboard、手动清 PR 或让第三方凭 released 读写。完整索引同步屏障未纳入现版验收。
 
@@ -1520,6 +1587,29 @@ hof_acquire(){ tv library acquire --namespace "${NS:?}" --operation "${RELOAD:?}
 |实际结果|待填　环境 / 时间 / 逐步实测 / 证据位置 / 异常单号|
 |结论与评审意见|NOT RUN　评审人 ____　意见 ____|
 
+
+<a id="ie-checks"></a>
+
+### 共享 I/E 条件专项（FT-MOVE-05 的独立分支）
+
+按[网关契约](../reference/shared-ie-gateway.md)及实际构建核对认证入口、管理域、授权范围和布局。先用 FT-MOVE-05 保存槽表。下表按分支留证，不新增主表计数，只读通过不能代表搬带或门操作通过。版本未交付的接口记 N/A 并注明版本。应支持但缺少网关、隔离资源或证据记 BLOCKED。只有已授权且前置完整时才操作，发生越权或重复 MOVE 记 FAIL。
+
+**机械往返**仅使用获准的离线测试卷和专用空槽。robot_only 只做存储槽与共享槽之间的认证批次，不直接从驱动器出库。**受控取放**另需独立站锁、连续在位代次、门周期和实物身份。仅有条码或 Full 位不能放行。现行 SG_IO 无相应证明时停止该分支，不人工开门或直接发 SCSI 命令绕过。驱动器归槽另需装载代次和卷 UUID，不能用共享槽收回代替。
+
+|分支|准备和操作|逐项预期与证据|
+|---|---|---|
+|FT-IE-01 映射|逐个比对库面板地址与共享槽表，核实布局代次和可用方向，再读一次|同一物理槽不重复计入独占资源，读取不改变预约或触发机械动作。|
+|FT-IE-02 预约|两个获准逻辑库分用 A、B 两卷，分别提交指向可用共享范围的出库批次，保存原请求文件|批次、项目、逻辑库和源卷绑定正确，目标不能重复分配。按原批次核对实际槽位。|
+|FT-IE-03 冲突|仅一个共享空槽可用，A 已预约且尚未移动，B 再请求同一资源|B 不得抢占或发令至该槽。区分排队和拒绝，原预约不变。恢复资源后查 B 原请求。|
+|FT-IE-04 暂存与归槽|用认证入口按原卷执行 `tape move BARCODE -L ieslot`，确认到位后不取带，再用独立受管请求执行 `tape move BARCODE -L homeslot`|出库后释放存储源并保留交接。收回使用有效目标槽，固定目标失效时不得悄然换槽。核对两次 MOVE、条码、归属及最终库存。|
+|FT-IE-05 受控取走|另备已确认到位的交接，按其原代次申请 `tape pickup`，仅在授权门周期取出指定卷，关闭后盘点|取走证明与站锁、原交接和门周期一致。邻槽变化不得误结清，证据冲突需隔离。|
+|FT-IE-06 受控放入|对获准空槽申请 `tape deposit`，按授权放入已知卷并关门盘点|记录新放入代次、槽、条码及实物身份，旧交接不能复用。保留放入记录供入库。|
+|FT-IE-07 等待|受控放入后目标逻辑库没有合规空槽，执行 `tape intake` 并保存请求文件|原认领为 waiting_resource，目标为空，源槽被独占，保留 queue_order、归属和期限，不长占机械手。|
+|FT-IE-08 恢复|在等待期限内按受管流程提供合规空槽，查询原操作。另轮核对原归属已失效的样本|身份未变时仅原认领推进一次，目标与库存吻合。归属失效时终止原认领，不可重绑新卷继续。|
+|FT-IE-09 取消与过期|分两轮，等槽时用原文件执行 `tape intake --request FILE --cancel`，另一轮等待原 900 秒期限。已选定目标时单独验证取消冲突|核对 cancelled 或 expired，原放入仍可追踪，无迟到搬带。已选目标时取消返回 409 且不释放在途资源。|
+|FT-IE-10 幂等|仅在原操作已结清后，用同一管理域、主体、请求文件和参数重查或重放。按原 ID 回查|身份、回执和物理位置一致，无第二次移动或开门。结果不明仅查询，不发起新操作。|
+
+每个分支分别记录环境、操作与批次 ID、原文件、前后库存、CDB 数量、门周期、结论及恢复人。收尾先查清所有在途操作，再在授权范围内收回原卷、复核站锁和预约。未结清时隔离对应槽位，转[HA 专项](physical-library-ha.md#ie-recovery)。
 
 ## 已有卷与索引
 
@@ -2800,18 +2890,18 @@ tv -p "${P:?}" tape reclaim --logical-library "${LL:?}" "${BC:?}" --yes -u --req
 
 ## 评审依据（固定版本）
 
-- [docs/reference/ltfsctl.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/reference/ltfsctl.md)
-- [docs/reference/logical-libraries.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/reference/logical-libraries.md)
-- [docs/reference/shared-ie-gateway.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/reference/shared-ie-gateway.md)
-- [docs/fdb-pool-management.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/fdb-pool-management.md)
-- [docs/fdb-tape-move.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/fdb-tape-move.md)
-- [docs/foundationdb.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/foundationdb.md)
-- [docs/file-client.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/file-client.md)
-- [docs/s3.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/s3.md)
-- [docs/fdb-notifications.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/fdb-notifications.md)
-- [docs/native-reclaim.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/native-reclaim.md)
-- [src/managed_catalog/drive_ownership/recall.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/managed_catalog/drive_ownership/recall.rs)
-- [src/daemon/http/s3/service.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/http/s3/service.rs)
+- [docs/reference/ltfsctl.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/reference/ltfsctl.md)
+- [docs/reference/logical-libraries.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/reference/logical-libraries.md)
+- [docs/reference/shared-ie-gateway.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/reference/shared-ie-gateway.md)
+- [docs/fdb-pool-management.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/fdb-pool-management.md)
+- [docs/fdb-tape-move.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/fdb-tape-move.md)
+- [docs/foundationdb.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/foundationdb.md)
+- [docs/file-client.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/file-client.md)
+- [docs/s3.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/s3.md)
+- [docs/fdb-notifications.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/fdb-notifications.md)
+- [docs/native-reclaim.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/native-reclaim.md)
+- [src/managed_catalog/drive_ownership/recall.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/managed_catalog/drive_ownership/recall.rs)
+- [src/daemon/http/s3/service.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/http/s3/service.rs)
 
 
 <a id="quantum"></a>

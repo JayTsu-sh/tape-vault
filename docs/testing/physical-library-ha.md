@@ -2,21 +2,29 @@
 
 **103 项（P0 78 项，P1 25 项），均未执行。**
 
-[main · e00f094c](https://github.com/JayTsu-sh/tape-vault/tree/e00f094c399e0602fd7dd7aadbb658de0c589153) ｜ [现场信息](#setup) ｜ [安全与判定](#rules) ｜ [采证方法](#evidence) ｜ [验收汇总](#report)
+[main · 3245b5ec](https://github.com/JayTsu-sh/tape-vault/tree/3245b5ec396f2ed429dda041dac8685c5a34cd9e) ｜ [现场信息](#setup) ｜ [安全与判定](#rules) ｜ [采证方法](#evidence) ｜ [验收汇总](#report)
 
 适用于三投票节点、独立客户端、一台真实物理带库（以 TS4300 为例）、至少一台 LTO 驱动器、机械手及 FC。使用现场实际地址、序列号与设备路径。本文档只包含本轮已交付功能及必要前置检查，保留原编号，空号不补测。
 
 **记录方式**　每个用例独立填写结果。日志、命令输出或文字说明均可，截图可选。文字建议写清时间、执行位置、对象或设备、实际动作及观测值。若一项有多个分支，分别记录结果。没有执行的步骤不能写成通过。
 
+### 主线增量验收（从 e00f094c 到 3245b5ec）
+
+以下检查随原场景留证，未命中前置时单列阻塞。按[ADR 0009](../adr/0009-managed-put-deferred-ltfs-index.md)，#216 的延迟索引方案仍待实施验收。当前 PUT 仍核对现行 DP 索引、S4、FDB 发布及原回执，不以正文写完作为成功。
+
+- #192～197 在库存刷新或归槽前切换执行者，核对旧观测不能覆盖新库存，失效目标不能继续发令。双驱时另核实未受影响卷仍可独立推进。
+- #198～208 见[共享 I/E 故障分支](#ie-recovery)。增加到期、原归属、原目标与迟到回执检查，不能仅凭空槽判定操作完成。
+- #209～215 随 HA-WRITE-06、07、20 和 HA-READ-01 保留写预约、原始正文范围、摘要和回执。按原版本核对恢复，禁止重复发布、扩大正文范围或把部分传输记为成功。
+
 ### 版本与资源准入
 
-按 [main · e00f094c](https://github.com/JayTsu-sh/tape-vault/tree/e00f094c399e0602fd7dd7aadbb658de0c589153) 核对。先核实三节点构建和测试客户端，记录实际提交、功能开关与补丁。现场构建不一致时单列结果，不得记为本版通过。
+按 [main · 3245b5ec](https://github.com/JayTsu-sh/tape-vault/tree/3245b5ec396f2ed429dda041dac8685c5a34cd9e) 核对。先核实三节点构建和测试客户端，记录实际提交、功能开关与补丁。现场构建不一致时单列结果，不得记为本版通过。
 
 - **新部署**由 FDB 保存受管设备范围。允许空库启动。先做[在线发现与整库纳管](physical-library-functional.md#ft-onb-01)，确认 `online` 后再分配逻辑库资源。新库没有自动创建的默认逻辑库。保存物理库序列号、namespace、逻辑库 UUID、池 UUID、桶名及条码映射，按实际分配范围执行。
 - **既有环境**先查 `ltfsctl -e "$EP" library onboard-status "$LIB"`。若只有旧 Active 路由而无纳管记录，保留原目录与版本，停止新版接入。禁止通过清库、重复纳管、重置预留或格式化绕过。旧版启动参数 `--libraries-config`、空目录屏障及 `fdb init` 不作为新版准备步骤。
 - **现行状态**首次上线的回执不保证当前设备可用。逐次检查设备执行者、库存采样时间和实际位置。逻辑库分配要求完整有效库存；失效时在空闲窗口执行 `library rescan`，跟踪原任务终态后再判定。跨池切换同步更新逻辑库、池、桶及对象版本。
 
-依据见 [在线纳管决策](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0008-online-library-discovery-and-onboarding.md)、[逻辑库资源边界](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/reference/logical-libraries.md) 和 [FDB 手册](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/foundationdb.md)。本地工作树若未同步，以本文标明的远端提交为准。
+依据见 [在线纳管决策](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0008-online-library-discovery-and-onboarding.md)、[逻辑库资源边界](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/reference/logical-libraries.md) 和 [FDB 手册](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/foundationdb.md)。本地工作树若未同步，以本文标明的远端提交为准。
 
 **HA 测试范围**　首次纳管故障使用独立新库，先做物理身份和隔离检查，不要求已有受管路由。其余故障以完成上线与资源分配的测试库为起点。单驱仅执行通用项，D1 指唯一驱动。凡要求 D2 持续业务或独立故障域均须真实双驱。单驱让驱及驻留见[功能册](physical-library-functional.md#ft-io-04)。
 
@@ -418,7 +426,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [foundationdb.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/foundationdb.md) |
+| **参考依据** | [foundationdb.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/foundationdb.md) |
 
 [返回本阶段](#stage-01) · [命令索引](#evidence)
 
@@ -451,7 +459,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [foundationdb.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/foundationdb.md) |
+| **参考依据** | [foundationdb.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/foundationdb.md) |
 
 [返回本阶段](#stage-01) · [命令索引](#evidence)
 
@@ -484,7 +492,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [foundationdb.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/foundationdb.md) |
+| **参考依据** | [foundationdb.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/foundationdb.md) |
 
 [返回本阶段](#stage-01) · [命令索引](#evidence)
 
@@ -517,7 +525,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [foundationdb.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/foundationdb.md) |
+| **参考依据** | [foundationdb.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/foundationdb.md) |
 
 [返回本阶段](#stage-01) · [命令索引](#evidence)
 
@@ -550,7 +558,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0006-managed-tape-read-layout-admission.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0006-managed-tape-read-layout-admission.md) · [foundationdb.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/foundationdb.md) |
+| **参考依据** | [0006-managed-tape-read-layout-admission.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0006-managed-tape-read-layout-admission.md) · [foundationdb.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/foundationdb.md) |
 
 [返回本阶段](#stage-01) · [命令索引](#evidence)
 
@@ -599,7 +607,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0006-managed-tape-read-layout-admission.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0006-managed-tape-read-layout-admission.md) · [foundationdb.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/foundationdb.md) |
+| **参考依据** | [0006-managed-tape-read-layout-admission.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0006-managed-tape-read-layout-admission.md) · [foundationdb.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/foundationdb.md) |
 
 [返回本阶段](#stage-02) · [命令索引](#evidence)
 
@@ -632,7 +640,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [foundationdb.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/foundationdb.md) |
+| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [foundationdb.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/foundationdb.md) |
 
 [返回本阶段](#stage-02) · [命令索引](#evidence)
 
@@ -665,7 +673,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0006-managed-tape-read-layout-admission.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0006-managed-tape-read-layout-admission.md) |
+| **参考依据** | [0006-managed-tape-read-layout-admission.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0006-managed-tape-read-layout-admission.md) |
 
 [返回本阶段](#stage-02) · [命令索引](#evidence)
 
@@ -715,7 +723,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [service.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/http/s3/service.rs) |
+| **参考依据** | [service.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/http/s3/service.rs) |
 
 [返回本阶段](#stage-02) · [命令索引](#evidence)
 
@@ -749,7 +757,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [foundationdb.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/foundationdb.md) |
+| **参考依据** | [foundationdb.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/foundationdb.md) |
 
 [返回本阶段](#stage-02) · [命令索引](#evidence)
 
@@ -800,7 +808,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs) |
+| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs) |
 
 [返回本阶段](#stage-03) · [命令索引](#evidence)
 
@@ -835,7 +843,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs) |
+| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs) |
 
 [返回本阶段](#stage-03) · [命令索引](#evidence)
 
@@ -869,7 +877,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [coordinator.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/coordinator.rs) |
+| **参考依据** | [coordinator.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/coordinator.rs) |
 
 [返回本阶段](#stage-03) · [命令索引](#evidence)
 
@@ -903,7 +911,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [coordinator.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/coordinator.rs) |
+| **参考依据** | [coordinator.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/coordinator.rs) |
 
 [返回本阶段](#stage-03) · [命令索引](#evidence)
 
@@ -937,7 +945,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [drive.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/drive.rs) |
+| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [drive.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/drive.rs) |
 
 [返回本阶段](#stage-03) · [命令索引](#evidence)
 
@@ -971,7 +979,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [reservation.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/scsi/reservation.rs) |
+| **参考依据** | [reservation.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/scsi/reservation.rs) |
 
 [返回本阶段](#stage-03) · [命令索引](#evidence)
 
@@ -1005,7 +1013,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [session.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/media_read/session.rs) |
+| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [session.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/media_read/session.rs) |
 
 [返回本阶段](#stage-03) · [命令索引](#evidence)
 
@@ -1041,7 +1049,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0006-managed-tape-read-layout-admission.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0006-managed-tape-read-layout-admission.md) · [service.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/http/s3/service.rs) |
+| **参考依据** | [0006-managed-tape-read-layout-admission.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0006-managed-tape-read-layout-admission.md) · [service.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/http/s3/service.rs) |
 
 [返回本阶段](#stage-03) · [命令索引](#evidence)
 
@@ -1129,7 +1137,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs) |
+| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1163,7 +1171,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs) |
+| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1197,7 +1205,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs) |
+| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1232,7 +1240,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs) |
+| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1266,7 +1274,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs) |
+| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1300,7 +1308,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs) |
+| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1334,7 +1342,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs) |
+| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1368,7 +1376,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs) |
+| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1402,7 +1410,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [coordinator.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/coordinator.rs) |
+| **参考依据** | [coordinator.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/coordinator.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1436,7 +1444,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [coordinator.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/coordinator.rs) |
+| **参考依据** | [coordinator.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/coordinator.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1470,7 +1478,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [coordinator.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/coordinator.rs) |
+| **参考依据** | [coordinator.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/coordinator.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1504,7 +1512,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [coordinator.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/coordinator.rs) |
+| **参考依据** | [coordinator.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/coordinator.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1538,7 +1546,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [coordinator.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/coordinator.rs) |
+| **参考依据** | [coordinator.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/coordinator.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1572,7 +1580,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [drive.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/drive.rs) |
+| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [drive.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/drive.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1609,7 +1617,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [drive.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/drive.rs) |
+| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [drive.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/drive.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1643,7 +1651,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [drive.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/drive.rs) |
+| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [drive.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/drive.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1677,7 +1685,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [drive.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/drive.rs) |
+| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [drive.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/drive.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1711,7 +1719,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [drive.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/drive.rs) |
+| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [drive.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/drive.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1745,7 +1753,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [drive.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/drive.rs) |
+| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [drive.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/drive.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1779,7 +1787,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [drive.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/drive.rs) |
+| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [drive.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/drive.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1813,7 +1821,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [drive.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/drive.rs) |
+| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [drive.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/drive.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1847,7 +1855,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [reservation.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/scsi/reservation.rs) |
+| **参考依据** | [reservation.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/scsi/reservation.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1881,7 +1889,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [reservation.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/scsi/reservation.rs) |
+| **参考依据** | [reservation.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/scsi/reservation.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1915,7 +1923,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [session.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/media_read/session.rs) |
+| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [session.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/media_read/session.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1949,7 +1957,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [session.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/media_read/session.rs) |
+| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [session.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/media_read/session.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -1983,7 +1991,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [session.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/media_read/session.rs) |
+| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [session.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/media_read/session.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -2017,7 +2025,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [session.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/media_read/session.rs) |
+| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [session.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/media_read/session.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -2051,7 +2059,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/s3.md) · [writing.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/drive/writing.rs) |
+| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/s3.md) · [writing.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/drive/writing.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -2085,7 +2093,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/s3.md) · [writing.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/drive/writing.rs) |
+| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/s3.md) · [writing.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/drive/writing.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -2119,7 +2127,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [writing.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/drive/writing.rs) |
+| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [writing.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/drive/writing.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -2153,7 +2161,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/s3.md) · [writing.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/drive/writing.rs) |
+| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/s3.md) · [writing.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/drive/writing.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -2187,7 +2195,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [writing.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/drive/writing.rs) |
+| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [writing.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/drive/writing.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -2221,7 +2229,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [recall.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/managed_catalog/drive_ownership/recall.rs) |
+| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [recall.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/managed_catalog/drive_ownership/recall.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -2255,7 +2263,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [recall.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/managed_catalog/drive_ownership/recall.rs) |
+| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [recall.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/managed_catalog/drive_ownership/recall.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -2289,7 +2297,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0006-managed-tape-read-layout-admission.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0006-managed-tape-read-layout-admission.md) · [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/s3.md) |
+| **参考依据** | [0006-managed-tape-read-layout-admission.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0006-managed-tape-read-layout-admission.md) · [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/s3.md) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -2323,7 +2331,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) |
+| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -2357,7 +2365,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0006-managed-tape-read-layout-admission.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0006-managed-tape-read-layout-admission.md) |
+| **参考依据** | [0006-managed-tape-read-layout-admission.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0006-managed-tape-read-layout-admission.md) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -2392,7 +2400,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0004-physical-and-replicated-pools.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0004-physical-and-replicated-pools.md) · [0006-managed-tape-read-layout-admission.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0006-managed-tape-read-layout-admission.md) |
+| **参考依据** | [0004-physical-and-replicated-pools.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0004-physical-and-replicated-pools.md) · [0006-managed-tape-read-layout-admission.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0006-managed-tape-read-layout-admission.md) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -2426,7 +2434,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) |
+| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -2460,7 +2468,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) |
+| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -2494,7 +2502,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [range.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/media_read/range.rs) |
+| **参考依据** | [range.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/media_read/range.rs) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -2528,7 +2536,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/s3.md) |
+| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/s3.md) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -2562,7 +2570,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/s3.md) |
+| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/s3.md) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -2596,7 +2604,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/s3.md) |
+| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/s3.md) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -2630,7 +2638,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/s3.md) |
+| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/s3.md) |
 
 [返回本阶段](#stage-04) · [命令索引](#evidence)
 
@@ -2692,7 +2700,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs#L885) · [http-vip.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/http-vip.md) |
+| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs#L885) · [http-vip.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/http-vip.md) |
 
 [返回本阶段](#stage-05) · [命令索引](#evidence)
 
@@ -2727,7 +2735,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/vip.rs) |
+| **参考依据** | [vip.rs#L885](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs#L885) · [vip.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/vip.rs) |
 
 [返回本阶段](#stage-05) · [命令索引](#evidence)
 
@@ -2761,7 +2769,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [coordinator.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/coordinator.rs) |
+| **参考依据** | [coordinator.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/coordinator.rs) |
 
 [返回本阶段](#stage-05) · [命令索引](#evidence)
 
@@ -2796,7 +2804,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [coordinator.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/coordinator.rs) |
+| **参考依据** | [coordinator.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/coordinator.rs) |
 
 [返回本阶段](#stage-05) · [命令索引](#evidence)
 
@@ -2830,7 +2838,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [coordinator.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/coordinator.rs) |
+| **参考依据** | [coordinator.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/coordinator.rs) |
 
 [返回本阶段](#stage-05) · [命令索引](#evidence)
 
@@ -2864,7 +2872,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [drive.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/drive.rs) |
+| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [drive.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/drive.rs) |
 
 [返回本阶段](#stage-05) · [命令索引](#evidence)
 
@@ -2898,7 +2906,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/s3.md) · [writing.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/drive/writing.rs) |
+| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/s3.md) · [writing.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/drive/writing.rs) |
 
 [返回本阶段](#stage-05) · [命令索引](#evidence)
 
@@ -2932,7 +2940,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) |
+| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) |
 
 [返回本阶段](#stage-05) · [命令索引](#evidence)
 
@@ -2966,7 +2974,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) |
+| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) |
 
 [返回本阶段](#stage-05) · [命令索引](#evidence)
 
@@ -3000,7 +3008,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) |
+| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) |
 
 [返回本阶段](#stage-05) · [命令索引](#evidence)
 
@@ -3034,7 +3042,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) |
+| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) |
 
 [返回本阶段](#stage-05) · [命令索引](#evidence)
 
@@ -3068,7 +3076,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) |
+| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) |
 
 [返回本阶段](#stage-05) · [命令索引](#evidence)
 
@@ -3102,7 +3110,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) |
+| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) |
 
 [返回本阶段](#stage-05) · [命令索引](#evidence)
 
@@ -3136,7 +3144,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) |
+| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) |
 
 [返回本阶段](#stage-05) · [命令索引](#evidence)
 
@@ -3170,7 +3178,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) |
+| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) |
 
 [返回本阶段](#stage-05) · [命令索引](#evidence)
 
@@ -3204,7 +3212,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) |
+| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) |
 
 [返回本阶段](#stage-05) · [命令索引](#evidence)
 
@@ -3238,7 +3246,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) |
+| **参考依据** | [0005-drive-level-ha.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) |
 
 [返回本阶段](#stage-05) · [命令索引](#evidence)
 
@@ -3273,7 +3281,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/s3.md) |
+| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/s3.md) |
 
 [返回本阶段](#stage-05) · [命令索引](#evidence)
 
@@ -3326,7 +3334,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [writing.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/daemon/drive/writing.rs) |
+| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [writing.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/daemon/drive/writing.rs) |
 
 [返回本阶段](#stage-06) · [命令索引](#evidence)
 
@@ -3360,7 +3368,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/s3.md) |
+| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/s3.md) |
 
 [返回本阶段](#stage-06) · [命令索引](#evidence)
 
@@ -3394,7 +3402,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [recall.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/managed_catalog/drive_ownership/recall.rs) |
+| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [recall.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/managed_catalog/drive_ownership/recall.rs) |
 
 [返回本阶段](#stage-06) · [命令索引](#evidence)
 
@@ -3428,7 +3436,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [recall.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/managed_catalog/drive_ownership/recall.rs) |
+| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [recall.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/managed_catalog/drive_ownership/recall.rs) |
 
 [返回本阶段](#stage-06) · [命令索引](#evidence)
 
@@ -3462,7 +3470,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [recall.rs](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/src/managed_catalog/drive_ownership/recall.rs) |
+| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [recall.rs](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/src/managed_catalog/drive_ownership/recall.rs) |
 
 [返回本阶段](#stage-06) · [命令索引](#evidence)
 
@@ -3496,7 +3504,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) |
+| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) |
 
 [返回本阶段](#stage-06) · [命令索引](#evidence)
 
@@ -3530,7 +3538,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) · [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/s3.md) |
+| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) · [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/s3.md) |
 
 [返回本阶段](#stage-06) · [命令索引](#evidence)
 
@@ -3564,7 +3572,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/adr/0005-drive-level-ha.md) |
+| **参考依据** | [逐驱动器 HA](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0005-drive-level-ha.md) |
 
 [返回本阶段](#stage-06) · [命令索引](#evidence)
 
@@ -3598,7 +3606,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/s3.md) |
+| **参考依据** | [s3.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/s3.md) |
 
 [返回本阶段](#stage-06) · [命令索引](#evidence)
 
@@ -3633,7 +3641,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | **实际测试结果** | 观测值、与预期的差异、恢复复核　________ |
 | **测试结论** | `NOT RUN`　可选 PASS / FAIL / BLOCKED / N/A |
 | **关联缺陷与备注** | ________ |
-| **参考依据** | [library-handoff.md](https://github.com/JayTsu-sh/tape-vault/blob/e00f094c399e0602fd7dd7aadbb658de0c589153/docs/reference/library-handoff.md) |
+| **参考依据** | [library-handoff.md](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/reference/library-handoff.md) |
 
 [返回本阶段](#stage-06) · [命令索引](#evidence)
 
@@ -3660,6 +3668,22 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 | [HA-HOF-07](#ha-hof-07) | P0 | 通用 · 交还或加载期间 FDB 暂不可用 |
 | [HA-HOF-08](#ha-hof-08) | P0 | 通用 · 交还和重新取得期间 VIP 与服务资格 |
 
+<a id="onb-recovery"></a>
+
+### HA-ONB-01～04 共用恢复判定
+
+01～03 各用独立新候选分两轮，默认轮按 [FT-ONB-03](physical-library-functional.md#ft-onb-03) 首次提交，自动轮首次附加 `--auto-resume`。04 记录实际首次选项。故障前保存原序列号、参数、目录 UUID、机械手及驱动器集合。注入后先在稳定端执行 `ctl library onboard-status "$LIB"`，只读查询不触发恢复。逐轮记录状态和命令序列。
+
+|实际状态|消除故障后的动作与验收|
+|---|---|
+|onboarding|允许新执行者继续原意图，跟踪原记录。不得为了验证暂停而强制重提。|
+|blocked，默认 false|先证实只查仍暂停。按 [FT-ONB-11](physical-library-functional.md#ft-onb-11) 使用原序列号及原参数 PUT，再跟踪上线。|
+|blocked，首次 true|按 [FT-ONB-16](physical-library-functional.md#ft-onb-16) 只观察退避和自动推进，不能用人工 PUT 代替自动恢复。|
+|online|核实 Raft、完整有效库存、同轮逐设备就绪及当前执行权。原 UUID 和设备集合必须一致。|
+|无记录或未知|只在明确 onboard_not_found 时判断未登记，未命中已受理窗口记 BLOCKED。连接错误或 PR 效果未知时保留原身份先查证，禁止创建新尝试。|
+
+未进入 blocked 时只判实际命中的接续路径，不能给暂停恢复分支记 PASS。
+
 <a id="ha-onb-01"></a>
 
 ### HA-ONB-01　受理节点退出后跨节点查询
@@ -3672,7 +3696,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 |前置条件|选非 Leader 的管理节点，独立备用管理端可用|
 |步骤 1|经该节点按功能册 FT-ONB-03 提交并记录已受理证据<br>**预期**　目录 UUID 已持久化，尚未 online|
 |步骤 2|按批准预案停止该节点服务，从另一节点查原序列号<br>**预期**　原身份仍可查，未生成第二套设备路由|
-|步骤 3|恢复原进程，逐节点核对上线证明<br>**预期**　同一目录完成登记，未重复预留|
+|步骤 3|恢复原进程，按[共用恢复判定](#onb-recovery)处理实际状态，再逐节点核对上线证明<br>**预期**　同一目录完成登记，未重复预留|
 |取证与收尾|恢复本轮服务、路径或代理，保存状态序列、目录、Term 和设备证据。除只读发现外均按原登记核验，禁止清库重试。|
 |分环境记录|单驱 ____　双驱及以上 ____　轮次 / 证据 / 问题单 ____|
 |实际结果|待填　时间、操作身份、各步骤实测与日志位置|
@@ -3690,7 +3714,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 |前置条件|受理端与 Leader 分离，允许单节点切换|
 |步骤 1|记录 Term、设备范围并在受理后定位待确认登记<br>**预期**　尚无完整 Raft 回执|
 |步骤 2|按 HA-RAFT-01 切换 Leader<br>**预期**　新 Term 接续原登记，无第二个目录或部分上线|
-|步骤 3|恢复旧节点，核对原设备与同轮就绪证明<br>**预期**　完整确认后才 online|
+|步骤 3|恢复旧节点，核对新 Leader 保留原 auto_resume，按[共用恢复判定](#onb-recovery)执行并核验原设备及同轮证明<br>**预期**　完整确认后才 online|
 |取证与收尾|恢复本轮服务、路径或代理，保存状态序列、目录、Term 和设备证据。除只读发现外均按原登记核验，禁止清库重试。|
 |分环境记录|单驱 ____　双驱及以上 ____　轮次 / 证据 / 问题单 ____|
 |实际结果|待填　时间、操作身份、各步骤实测与日志位置|
@@ -3708,7 +3732,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 |前置条件|可以观察 FDB 登记和设备核验之间的窗口|
 |步骤 1|记录目录、空根、路由及尚缺证明的执行节点<br>**预期**　意图已提交，未达到上线条件|
 |步骤 2|按进程故障预案只停止该执行服务并查状态<br>**预期**　缺证明期间不能仅凭旧库存 online|
-|步骤 3|恢复执行服务，核查原范围及新鲜完整库存<br>**预期**　原意图完成，未遗留第二套绑定|
+|步骤 3|恢复执行服务，按[共用恢复判定](#onb-recovery)区分等待、手动和自动续跑，核查原范围及新鲜完整库存<br>**预期**　原意图完成，未遗留第二套绑定|
 |取证与收尾|恢复本轮服务、路径或代理，保存状态序列、目录、Term 和设备证据。除只读发现外均按原登记核验，禁止清库重试。|
 |分环境记录|单驱 ____　双驱及以上 ____　轮次 / 证据 / 问题单 ____|
 |实际结果|待填　时间、操作身份、各步骤实测与日志位置|
@@ -3726,7 +3750,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 |前置条件|独立管理代理可仅阻断返回，服务端可观测受理|
 |步骤 1|经代理提交并在确认受理后丢弃该响应<br>**预期**　客户端结果未知，设备服务未停|
 |步骤 2|从另一端查 onboard-status 并关联服务端 UUID<br>**预期**　识别原意图，超时不等同于未受理|
-|步骤 3|恢复代理，按原序列号和完整参数重试并核对目录<br>**预期**　同一 UUID、同一范围，无重复登记|
+|步骤 3|恢复代理，按[共用恢复判定](#onb-recovery)处理原登记，在线后按相同序列号和参数验证幂等并核对目录<br>**预期**　同一 UUID、同一范围，无重复登记|
 |取证与收尾|恢复本轮服务、路径或代理，保存状态序列、目录、Term 和设备证据。除只读发现外均按原登记核验，禁止清库重试。|
 |分环境记录|单驱 ____　双驱及以上 ____　轮次 / 证据 / 问题单 ____|
 |实际结果|待填　时间、操作身份、各步骤实测与日志位置|
@@ -3877,6 +3901,23 @@ ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE"
 |结论与评审意见|NOT RUN　评审人 ____　意见 ____|
 
 
+
+<a id="ie-recovery"></a>
+
+### 共享 I/E 故障恢复专项（第 07 阶段补充观察，不重复计数）
+
+按[共享槽准入与操作](physical-library-functional.md#ie-checks)区分机械和受控布局。单独记录各分支，不用普通搬带成功代替。未交付记 N/A，站锁、在位代次、原门周期或指定注入窗口缺失记 BLOCKED。仅隔离测试环境，预先安排恢复人和带外通道。每轮一次故障，禁止强制解锁、清理认领或重发未知 MOVE。
+
+|分支|注入点与动作|恢复与判定|
+|---|---|---|
+|HA-IE-01 预约后失权|保存原批次和预约，在 MOVE 意图提交前按 HA-CHG-01 停原执行者|新执行者先核对授权、布局和原预约。旧端失权后不发令，原卷至多移动一次。|
+|HA-IE-02 MOVE 回执未知|按 HA-CHG-04 只阻断结果返回，面板确认实物已移动|查原批次项 outcome_unconfirmed 或单盘 moving，若已收敛则取历史时间线。缺证据不重复 MOVE，原命令结清后才释放资源。|
+|HA-IE-03 等槽换主|FT-IE-07 已 waiting_resource，保存原放入代次、归属、排队号和期限，按 HA-RAFT-01 换主|原队列与期限保留。在期限内开放目标，核验同一认领只搬一次。超期不得重置时钟补执行。|
+|HA-IE-04 门周期中断|仅有独立门控证明和现场监护时，在受控取放已登记后中断管理服务，保留门控制器记录|先确保现场安全，恢复后关联原锁和门周期。证明缺失时保持隔离，不自动再次开门或确认取走。|
+|HA-IE-05 服务重启|在等槽阶段按 HA-RAFT-17 停启应用，保留 FDB。分别在期限内与跨过期限恢复|查询原认领。未到期沿用原绑定，已到期先结清 expired，保留放入历史，无迟到 MOVE。|
+|HA-IE-06 在位代次变化|用已获批的独立历史样本或受控门周期证明代次变化，再恢复旧操作的核验|即使条码相同也不沿用旧证明，不越权取放或错误释放新预约，按原案件核对隔离及诊断。|
+
+每轮记录故障前后执行权、授权、布局、条码、原任务、命令计数、回执、站锁、位置与证据路径。撤销注入并逐项核对，结果未知保持隔离并记录负责人。
 
 <a id="report"></a>
 
