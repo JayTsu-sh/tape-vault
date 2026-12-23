@@ -1,0 +1,380 @@
+//! Experimental immutable Full checkpoint plan for one published original body.
+use super::debt::IndexDebt;
+use super::*;
+use crate::ltfs::volume::{
+    CommittedIndexConstruct, DeferredCheckpointDescription, PreparedDeferredCheckpoint,
+};
+use crate::scsi::reservation::ReservationKey;
+
+const SUBTYPE: u8 = 13;
+const DOMAIN: &[u8] = b"tape-rs/deferred-full-checkpoint/2";
+
+/// Minted only after the original exact checkpoint plan has durably been
+/// registered in FDB under the current drive authority. The hardware claim
+/// is local to this attempt and may change during takeover; the constructs
+/// and time in the immutable plan cannot change.
+pub(crate) struct SealedDeferredCheckpoint {
+    prepared: PreparedDeferredCheckpoint,
+}
+
+impl SealedDeferredCheckpoint {
+    pub(crate) fn prepared(&self) -> &PreparedDeferredCheckpoint {
+        &self.prepared
+    }
+}
+
+fn key_for(intent: &ActiveFileIntent) -> Vec<u8> {
+    record_key_for(intent, SUBTYPE)
+}
+
+fn validate_plan(
+    evidence: &DurableBodyEvidence,
+    debt: &IndexDebt,
+    plan: &DeferredCheckpointDescription,
+) -> Result<()> {
+    let original = &evidence.admission;
+    let source = DeferredBodySource::from_evidence(evidence, debt)?;
+    if plan.source_proof != source.proof
+        || plan.after_view != debt.after_view
+        || ActiveIndexIdentity::from(plan.base) != original.index
+        || plan.dp.volume_uuid != original.index.volume_uuid
+        || plan.dp.incremental
+        || plan.dp.sha256 == [0; 32]
+        || plan.ip_sha256 == [0; 32]
+        || plan.body_end != original.end_block
+        || plan.dp.location.partition != original.partition
+        || original.end_block.checked_add(1) != Some(plan.dp.location.start_block)
+        || original.index.generation.checked_add(1) != Some(plan.dp.generation)
+    {
+        return Err(CatalogError::Invalid("原延迟索引检查点物理构造不同"));
+    }
+    crate::ltfs::index::MetadataChange {
+        modify_time: Some(plan.update_time.clone()),
+        ..Default::default()
+    }
+    .validate()
+    .map_err(|_| CatalogError::Invalid("原延迟索引检查点时间无效"))?;
+    Ok(())
+}
+
+fn encode(
+    evidence: &DurableBodyEvidence,
+    debt: &IndexDebt,
+    plan: &DeferredCheckpointDescription,
+) -> Result<Vec<u8>> {
+    validate_plan(evidence, debt, plan)?;
+    let source = DeferredBodySource::from_evidence(evidence, debt)?;
+    let mut payload = vec![2];
+    payload.extend_from_slice(&source.proof);
+    active_volume::encode_index(&mut payload, plan.base.into());
+    active_volume::encode_index(&mut payload, plan.dp.into());
+    payload.extend_from_slice(&plan.ip_sha256);
+    payload.extend_from_slice(&plan.body_end.to_be_bytes());
+    payload.extend_from_slice(plan.update_time.as_bytes());
+    payload.extend_from_slice(&plan.after_view);
+    let mut hash = Sha256::new();
+    hash.update(DOMAIN);
+    hash.update(key_for(&evidence.admission.original));
+    hash.update(&payload);
+    let mut raw = hash.finalize().to_vec();
+    raw.extend_from_slice(&payload);
+    Ok(raw)
+}
+
+fn committed(identity: ActiveIndexIdentity) -> CommittedIndexConstruct {
+    CommittedIndexConstruct {
+        volume_uuid: identity.volume_uuid,
+        generation: identity.generation,
+        location: identity.location,
+        sha256: identity.sha256,
+        incremental: identity.incremental,
+    }
+}
+
+fn decode(
+    evidence: &DurableBodyEvidence,
+    debt: &IndexDebt,
+    raw: &[u8],
+) -> Result<DeferredCheckpointDescription> {
+    let corrupt = || CatalogError::Corrupt("原延迟索引检查点计划无效");
+    // 32-byte digest + version + source proof + two 50-byte identities +
+    // IP digest + ending block + canonical 30-byte LTFS UTC timestamp.
+    if raw.len() != 267 || raw[32] != 2 {
+        return Err(corrupt());
+    }
+    let volume = evidence.receipt.volume_id;
+    let plan = DeferredCheckpointDescription {
+        base: committed(active_volume::decode_index(volume, &raw[65..115])?),
+        dp: committed(active_volume::decode_index(volume, &raw[115..165])?),
+        ip_sha256: raw[165..197].try_into().expect("fixed IP digest"),
+        body_end: read_u64(&raw[197..205]),
+        update_time: std::str::from_utf8(&raw[205..235])
+            .map_err(|_| corrupt())?
+            .to_owned(),
+        source_proof: raw[33..65].try_into().expect("fixed source proof"),
+        after_view: raw[235..267].try_into().expect("fixed recovered view"),
+    };
+    if encode(evidence, debt, &plan)? != raw {
+        return Err(corrupt());
+    }
+    Ok(plan)
+}
+
+async fn require_at(
+    tr: &Transaction,
+    evidence: &DurableBodyEvidence,
+    debt: &IndexDebt,
+    route: ActiveLibraryRoute,
+    writer_epoch: u64,
+    reservation: ReservationKey,
+) -> Result<()> {
+    let intent = &evidence.admission.original;
+    let ns = volume_write_binding::require_deferred_checkpoint_writer_at(
+        tr,
+        &intent.library_serial,
+        route,
+        writer_epoch,
+        intent.volume_id,
+        reservation,
+    )
+    .await?;
+    let (scan, current) =
+        active_volume::observed_at(tr, &intent.library_serial, intent.volume_id).await?;
+    if ns != intent.namespace
+        || scan.id != intent.volume_scan_id
+        || current != evidence.admission.index
+    {
+        return Err(CatalogError::Invalid("原延迟索引检查点当前 FDB 基线不同"));
+    }
+    let (saved, _) = matching_at(tr, &evidence.receipt)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    if saved != *intent
+        || !claims_match(tr, intent).await?
+        || tr.get(&volume_key(intent), false).await?.as_deref() != Some(intent.namespace.as_bytes())
+    {
+        return Err(CatalogError::Corrupt("原延迟索引检查点预约或卷范围缺失"));
+    }
+    require_available(tr, intent, Some(&evidence.admission), true).await?;
+    let source = DeferredBodySource::from_evidence(evidence, debt)?;
+    let copy = source.copy()?;
+    if tr
+        .get(
+            &child_key(ns, source.receipt.parent, &source.receipt.name),
+            false,
+        )
+        .await?
+        .as_deref()
+        != Some(source.receipt.file_id.as_bytes())
+    {
+        return Err(CatalogError::Corrupt("原延迟索引检查点目录边不同"));
+    }
+    let raw_head = tr
+        .get(&head_key(ns, source.receipt.file_id), false)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    if decode_head(&raw_head)?
+        != (FileHead {
+            version: copy.version,
+            size: copy.size,
+            copy_id: source.receipt.copy_id,
+        })
+    {
+        return Err(CatalogError::Corrupt("原延迟索引检查点 head 不同"));
+    }
+    let raw_copy = tr
+        .get(
+            &copy_key(ns, source.receipt.file_id, source.receipt.copy_id),
+            false,
+        )
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    if decode_copy(&raw_copy)? != copy {
+        return Err(CatalogError::Corrupt("原延迟索引检查点副本不同"));
+    }
+    lookup::deferred_serving_source_at(
+        tr,
+        ns,
+        source.receipt.file_id,
+        source.receipt.copy_id,
+        &copy,
+    )
+    .await?;
+    let binding = body_layouts::binding_at(tr, ns, source.receipt.file_id, source.receipt.copy_id)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    if !binding.matches_deferred(&source)?
+        || !body_layouts::has_required_copy_at(
+            tr,
+            ns,
+            source.receipt.file_id,
+            source.receipt.copy_id,
+        )
+        .await?
+    {
+        return Err(CatalogError::Corrupt("原延迟索引检查点缺少原正文布局"));
+    }
+    let digests = body_layouts::load_deferred_digests_at(tr, &binding).await?;
+    debt.require_digest_root(evidence, &digests)?;
+    Ok(())
+}
+
+impl ManagedCatalog {
+    async fn seal_deferred_full_checkpoint(
+        &self,
+        intent: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        prepared: &PreparedDeferredCheckpoint,
+    ) -> Result<SealedDeferredCheckpoint> {
+        let tr = self.db.create_trx()?;
+        let (evidence, debt) = IndexDebt::load_at(&tr, intent)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        require_at(
+            &tr,
+            &evidence,
+            &debt,
+            route,
+            writer_epoch,
+            prepared.reservation(),
+        )
+        .await?;
+        let key = key_for(intent);
+        let raw = encode(&evidence, &debt, prepared.description())?;
+        if let Some(saved) = tr.get(&key, false).await? {
+            let original = decode(&evidence, &debt, &saved)?;
+            if original != *prepared.description() {
+                return Err(CatalogError::Corrupt("原延迟索引检查点计划不可替换"));
+            }
+        } else {
+            tr.set(&key, &raw);
+        }
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(SealedDeferredCheckpoint {
+            prepared: prepared.clone(),
+        })
+    }
+
+    async fn load_deferred_full_checkpoint(
+        &self,
+        intent: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        reservation: ReservationKey,
+    ) -> Result<Option<DeferredCheckpointDescription>> {
+        let tr = self.db.create_trx()?;
+        let (evidence, debt) = IndexDebt::load_at(&tr, intent)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        require_at(&tr, &evidence, &debt, route, writer_epoch, reservation).await?;
+        tr.get(&key_for(intent), false)
+            .await?
+            .map(|raw| decode(&evidence, &debt, &raw))
+            .transpose()
+    }
+}
+
+#[cfg(test)]
+impl ManagedCatalog {
+    pub(in crate::managed_catalog) async fn fixture_seal_deferred_full_checkpoint(
+        &self,
+        intent: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        reservation: ReservationKey,
+    ) -> Result<()> {
+        let tr = self.db.create_trx()?;
+        let (evidence, debt) = IndexDebt::load_at(&tr, intent)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let original = &evidence.admission;
+        let source = DeferredBodySource::from_evidence(&evidence, &debt)?;
+        let description = DeferredCheckpointDescription {
+            base: committed(original.index),
+            dp: CommittedIndexConstruct {
+                volume_uuid: intent.volume_id,
+                generation: original.index.generation + 1,
+                location: crate::ltfs::index::IndexLocation {
+                    partition: original.partition,
+                    start_block: original.end_block + 1,
+                },
+                sha256: [0x41; 32],
+                incremental: false,
+            },
+            ip_sha256: [0x42; 32],
+            body_end: original.end_block,
+            update_time: "2026-12-16T00:00:00.000000000Z".into(),
+            source_proof: source.proof,
+            after_view: debt.after_view,
+        };
+        let plan =
+            PreparedDeferredCheckpoint::fixture_from_description(description.clone(), reservation);
+        assert!(
+            self.load_deferred_full_checkpoint(intent, route, writer_epoch, reservation)
+                .await?
+                .is_none()
+        );
+        // Delete each authoritative logical publication edge independently;
+        // the exact original Q and DP1 alone cannot authorize the plan.
+        for key in [
+            child_key(intent.namespace, intent.parent, &intent.name),
+            head_key(intent.namespace, intent.file_id),
+        ] {
+            let tr = self.db.create_trx()?;
+            let saved = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
+            tr.clear(&key);
+            tr.commit().await.map_err(foundationdb::FdbError::from)?;
+            assert!(
+                self.seal_deferred_full_checkpoint(intent, route, writer_epoch, &plan)
+                    .await
+                    .is_err()
+            );
+            let tr = self.db.create_trx()?;
+            tr.set(&key, &saved);
+            tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        }
+        let mut wrong_view = description.clone();
+        wrong_view.after_view[0] ^= 1;
+        let wrong_view =
+            PreparedDeferredCheckpoint::fixture_from_description(wrong_view, reservation);
+        assert!(
+            self.seal_deferred_full_checkpoint(intent, route, writer_epoch, &wrong_view)
+                .await
+                .is_err()
+        );
+        let sealed = self
+            .seal_deferred_full_checkpoint(intent, route, writer_epoch, &plan)
+            .await?;
+        assert_eq!(sealed.prepared(), &plan);
+        assert_eq!(
+            self.load_deferred_full_checkpoint(intent, route, writer_epoch, reservation)
+                .await?,
+            Some(description.clone())
+        );
+        let mut changed = description.clone();
+        changed.dp.sha256[0] ^= 1;
+        let changed = PreparedDeferredCheckpoint::fixture_from_description(changed, reservation);
+        assert!(
+            self.seal_deferred_full_checkpoint(intent, route, writer_epoch, &changed)
+                .await
+                .is_err()
+        );
+        let wrong = PreparedDeferredCheckpoint::fixture_from_description(
+            description,
+            ReservationKey(reservation.0 ^ 1),
+        );
+        assert!(
+            self.seal_deferred_full_checkpoint(intent, route, writer_epoch, &wrong)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            self.seal_deferred_full_checkpoint(intent, route, writer_epoch, &plan)
+                .await?
+                .prepared(),
+            &plan
+        );
+        Ok(())
+    }
+}

@@ -3,7 +3,10 @@
 //! deferred directory publication are implemented together.
 use super::*;
 
+mod checkpoint;
 mod debt;
+pub(crate) use checkpoint::SealedDeferredCheckpoint;
+pub(crate) use debt::DeferredBodyRecovery;
 const SUBTYPE: u8 = 11;
 const DOMAIN: &[u8] = b"tape-rs/durable-body-proof/1";
 

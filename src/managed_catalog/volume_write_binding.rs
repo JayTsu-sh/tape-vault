@@ -153,6 +153,31 @@ pub(super) async fn require_body_reservation_at(
     Ok(())
 }
 
+/// The deferred recovery checkpoint is allowed to settle an interrupted
+/// writer while it is still in recovering state, but must match the exact
+/// current loaded drive claim and reservation.
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(super) async fn require_deferred_checkpoint_writer_at(
+    tr: &Transaction,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    volume: Uuid,
+    reservation: crate::scsi::reservation::ReservationKey,
+) -> Result<Uuid> {
+    let namespace = require_for_route(tr, serial, route, epoch, volume).await?;
+    if !is_drive_epoch(epoch)
+        || !writer_at(tr, namespace, volume)
+            .await?
+            .is_some_and(|writer| {
+                writer.epoch == epoch && writer.claim.reservation() == reservation
+            })
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
+    Ok(namespace)
+}
+
 pub(super) async fn volume_has_writer(tr: &Transaction, ns: Uuid, volume: Uuid) -> Result<bool> {
     Ok(writer_at(tr, ns, volume).await?.is_some())
 }

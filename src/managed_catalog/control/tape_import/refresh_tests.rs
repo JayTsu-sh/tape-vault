@@ -847,6 +847,9 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
     c.fixture_toggle_deferred_digest_page(&intent)
         .await
         .unwrap();
+    c.fixture_seal_deferred_full_checkpoint(&intent, route, epoch, owner.claim.reservation())
+        .await
+        .unwrap();
     let source = c
         .resolve_active_read_source_for_drive(&serial, &path, route, &owner)
         .await

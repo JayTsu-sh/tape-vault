@@ -128,6 +128,8 @@ pub use library_registry::{
 mod requests;
 mod reservation;
 pub(crate) use reservation::BodyAppendAdmission;
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) use reservation::{DeferredBodyRecovery, SealedDeferredCheckpoint};
 mod retired_nodes;
 mod upload;
 pub use upload::ActiveUploadSpec;

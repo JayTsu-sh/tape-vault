@@ -5,13 +5,14 @@ use super::*;
 use crate::ltfs::index::{DirectoryNode, FileNode, LtfsIndex};
 
 const SUBTYPE: u8 = 12;
-const DOMAIN: &[u8] = b"tape-rs/deferred-index-debt/2";
+const DOMAIN: &[u8] = b"tape-rs/deferred-index-debt/3";
 const MAX_VALUE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct IndexDebt {
     base_view: [u8; 32],
+    pub(super) after_view: [u8; 32],
     digest_root: [u8; 32],
     digest_count: u32,
     pub(super) digest_pages: Vec<[u8; 32]>,
@@ -20,6 +21,45 @@ pub(super) struct IndexDebt {
     // Complete directory metadata along the exact path, without children.
     parents: Vec<DirectoryNode>,
     file: FileNode,
+}
+
+/// Recovery input for the exact original proof and replayed directory. Its
+/// constructor is private to the verified deferred debt path.
+pub(crate) struct DeferredBodyRecovery {
+    physical_base: ActiveIndexIdentity,
+    working: LtfsIndex,
+    extent: Extent,
+    end_block: u64,
+    digest: [u8; 32],
+    source_proof: [u8; 32],
+    after_view: [u8; 32],
+}
+
+impl DeferredBodyRecovery {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        ActiveIndexIdentity,
+        LtfsIndex,
+        Extent,
+        u64,
+        [u8; 32],
+        [u8; 32],
+        [u8; 32],
+    ) {
+        (
+            self.physical_base,
+            self.working,
+            self.extent,
+            self.end_block,
+            self.digest,
+            self.source_proof,
+            self.after_view,
+        )
+    }
+    pub(crate) fn fingerprint_view(index: &LtfsIndex) -> crate::error::Result<[u8; 32]> {
+        view_fingerprint(index).map_err(|error| crate::error::TapeError::Catalog(error.to_string()))
+    }
 }
 
 impl IndexDebt {
@@ -93,6 +133,7 @@ impl IndexDebt {
             digest_count: digests.hashes().len() as u32,
             digest_pages: body_layouts::deferred_digest_page_fingerprints(digests.hashes()),
             base_view: view_fingerprint(base)?,
+            after_view: view_fingerprint(staged)?,
             before_uid: base.highest_file_uid,
             after_uid: staged.highest_file_uid,
             parents,
@@ -221,7 +262,38 @@ impl IndexDebt {
         }
         directory.files.push(self.file.clone());
         view.highest_file_uid = self.after_uid;
+        if view_fingerprint(&view)? != self.after_view {
+            return Err(CatalogError::Corrupt("索引欠账原恢复目录指纹不同"));
+        }
         Ok(view)
+    }
+
+    fn recovery_input(
+        &self,
+        evidence: &DurableBodyEvidence,
+        volume: &mut LtfsVolume<'_>,
+    ) -> crate::error::Result<DeferredBodyRecovery> {
+        let physical_base =
+            ActiveIndexIdentity::from(volume.verified_deferred_recovery_index_construct()?);
+        let working = self
+            .replay(evidence, physical_base, volume.index())
+            .map_err(|error| crate::error::TapeError::Catalog(error.to_string()))?;
+        let ContentDigest::Sha256(digest) = evidence.receipt.content_digest else {
+            return Err(crate::error::TapeError::ReadIntegrity(
+                "延迟正文恢复缺少原 SHA-256",
+            ));
+        };
+        let source = DeferredBodySource::from_evidence(evidence, self)
+            .map_err(|error| crate::error::TapeError::Catalog(error.to_string()))?;
+        Ok(DeferredBodyRecovery {
+            physical_base,
+            working,
+            extent: self.file.extents[0].clone(),
+            end_block: evidence.admission.end_block,
+            digest,
+            source_proof: source.proof,
+            after_view: self.after_view,
+        })
     }
 
     // Read the immutable pair at a single transaction read version. A caller
@@ -282,7 +354,7 @@ impl IndexDebt {
         Ok(inserted)
     }
 
-    fn require_digest_root(
+    pub(super) fn require_digest_root(
         &self,
         evidence: &DurableBodyEvidence,
         digests: &[[u8; 32]],
@@ -482,14 +554,14 @@ impl IndexDebt {
         hash.update(evidence.encode());
         hash.update(&payload);
         let mut value = hash.finalize().to_vec();
-        value.push(2);
+        value.push(3);
         value.extend_from_slice(&payload);
         Ok(value)
     }
 
     fn decode(evidence: &DurableBodyEvidence, value: &[u8]) -> Result<Self> {
         let corrupt = || CatalogError::Corrupt("索引欠账记录无效");
-        if !(34..=MAX_VALUE_BYTES).contains(&value.len()) || value[32] != 2 {
+        if !(34..=MAX_VALUE_BYTES).contains(&value.len()) || value[32] != 3 {
             return Err(corrupt());
         }
         let debt: Self = serde_json::from_slice(&value[33..]).map_err(|_| corrupt())?;
@@ -962,5 +1034,274 @@ mod tests {
         library.power_cut();
         let cartridge = library.cartridge("D00003L8").unwrap();
         assert!(cartridge.partitions[1].flushed < admission.end_block as usize);
+    }
+
+    #[test]
+    fn power_cut_recovery_reuses_exact_original_body_and_writes_full_checkpoint() {
+        use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Case {
+            Success,
+            ReadFault,
+            ExtraTail,
+            LongRecord,
+            BadPlan,
+            BadPrepare,
+            ChangedView,
+            VcrUa,
+            VciUa,
+            MountUa,
+        }
+        for case in [
+            Case::Success,
+            Case::ReadFault,
+            Case::ExtraTail,
+            Case::LongRecord,
+            Case::BadPlan,
+            Case::BadPrepare,
+            Case::ChangedView,
+            Case::VcrUa,
+            Case::VciUa,
+            Case::MountUa,
+        ] {
+            let library = SimLibrary::new(1, 2, 1);
+            library
+                .insert_cartridge(SimCartridge::blank("D00004L8", 8 << 30), 0)
+                .unwrap();
+            library.load_into_drive("D00004L8", 0).unwrap();
+            let device = library.drive(0);
+            mkltfs(&device, &MkltfsOptions::default()).unwrap();
+            let reservation = ReservationKey::new(1, 1);
+            fence(&device, reservation).unwrap();
+            let mut volume = LtfsVolume::mount(&device).unwrap();
+            volume.set_reservation_guard(Some(reservation));
+            let start = volume.body_append_start().unwrap();
+            let (mut intent, route, _) = super::super::super::tests::original();
+            let data = vec![0x5a; 8 << 20];
+            intent.parent_path = b"/recovered/objects".to_vec();
+            intent.volume_id = start.index.volume_uuid;
+            intent.volume_generation = start.index.generation + 1;
+            intent.expected_size = data.len() as u64;
+            intent.expected_digest = ContentDigest::Sha256(Sha256::digest(&data).into());
+            let path = intent.ltfs_path().unwrap();
+            let admission =
+                BodyAppendAdmission::new(route, Uuid::new_v4(), &start, &intent).unwrap();
+            let mut reader = body_layouts::DeferredUploadDigests::new(
+                &data[..],
+                intent.expected_size,
+                intent.expected_digest,
+            )
+            .unwrap();
+            volume
+                .append_managed_file(&path, &mut reader, None, intent.expected_size, 8)
+                .unwrap();
+            let digests = reader.finish().unwrap();
+            let prepared =
+                crate::managed_catalog::prepare_active_file(&volume, &path, &intent).unwrap();
+            let written = admission
+                .require_written(&volume, &path, &prepared.receipt)
+                .unwrap();
+            let (evidence, debt) = IndexDebt::confirm(written, &mut volume, &digests).unwrap();
+            let proof = evidence.encode();
+            let debt_bytes = debt.encode(&evidence).unwrap();
+            drop(volume);
+            library.power_cut();
+            // A different current device holder must reconstruct the original
+            // proof and logical directory from immutable recorded bytes.
+            let takeover = ReservationKey::new(2, 1);
+            fence(&device, takeover).unwrap();
+            if case == Case::ExtraTail {
+                let drive = crate::tape::commands::TapeDrive::new(&device);
+                drive.locate_eod(1).unwrap();
+                assert_eq!(
+                    drive
+                        .write_block(&vec![0x7f; start.block_size as usize])
+                        .unwrap(),
+                    start.block_size as usize
+                );
+                drive.write_filemark(0).unwrap();
+            }
+            if case == Case::LongRecord {
+                assert!(library.with_cartridge_mut("D00004L8", |cart| {
+                    let crate::scsi::onboarding_test_fixture::LogicalObject::Record(bytes) =
+                        &mut cart.partitions[1].objects[admission.start_block as usize]
+                    else {
+                        panic!("expected original data record")
+                    };
+                    bytes.extend_from_slice(&[0x7f; 16]);
+                }));
+            }
+            if case == Case::MountUa {
+                device.inject(Fault {
+                    opcode: crate::scsi::cdb::opcode::LOCATE_16,
+                    action: FaultAction::CheckCondition {
+                        sense_key: 6,
+                        asc: 0x29,
+                        ascq: 0,
+                    },
+                    after: 0,
+                    remaining: 1,
+                });
+                assert!(LtfsVolume::mount_for_deferred_recovery(&device, takeover).is_err());
+                let volume = LtfsVolume::mount(&device).unwrap();
+                assert_eq!(volume.committed_index_construct(), start.index);
+                continue;
+            }
+            let mut volume = LtfsVolume::mount_for_deferred_recovery(&device, takeover).unwrap();
+            assert_eq!(volume.committed_index_construct(), start.index);
+            let evidence = DurableBodyEvidence::decode(&intent, &proof).unwrap();
+            let debt = IndexDebt::decode(&evidence, &debt_bytes).unwrap();
+            let recovered = debt.recovery_input(&evidence, &mut volume).unwrap();
+            if case == Case::ReadFault {
+                device.inject(Fault {
+                    opcode: crate::scsi::cdb::opcode::READ_6,
+                    action: FaultAction::CheckCondition {
+                        sense_key: 3,
+                        asc: 0x11,
+                        ascq: 0,
+                    },
+                    after: 0,
+                    remaining: 1,
+                });
+            }
+            if matches!(case, Case::ReadFault | Case::ExtraTail | Case::LongRecord) {
+                assert!(volume.restore_deferred_body(recovered).is_err());
+                assert_eq!(volume.committed_index_construct(), start.index);
+                assert!(volume.append_bytes("/must-not-write", b"bad").is_err());
+                assert!(
+                    volume
+                        .close_tail(crate::ltfs::volume::TailPolicy::Discard)
+                        .is_err()
+                );
+                assert!(volume.unmount().is_err());
+                continue;
+            }
+            volume.restore_deferred_body(recovered).unwrap();
+            assert!(!volume.writable());
+            assert!(volume.append_bytes("/must-not-write", b"bad").is_err());
+            assert!(volume.sync().is_err());
+            assert!(volume.sync_batch().is_err());
+            assert!(volume.commit().is_err());
+            assert!(volume.commit_incremental().is_err());
+            assert!(
+                volume
+                    .close_tail(crate::ltfs::volume::TailPolicy::Discard)
+                    .is_err()
+            );
+            if matches!(case, Case::BadPrepare | Case::ChangedView) {
+                if case == Case::ChangedView {
+                    volume.fixture_corrupt_deferred_working_view();
+                }
+                let time = if case == Case::BadPrepare {
+                    "invalid"
+                } else {
+                    "2026-12-16T00:00:00.000000000Z"
+                };
+                assert!(
+                    volume
+                        .prepare_deferred_full_checkpoint(time.into())
+                        .is_err()
+                );
+                assert!(
+                    volume
+                        .prepare_deferred_full_checkpoint("2026-12-16T00:00:00.000000000Z".into())
+                        .is_err()
+                );
+                assert!(volume.unmount().is_err());
+                let volume = LtfsVolume::mount(&device).unwrap();
+                assert_eq!(volume.committed_index_construct(), start.index);
+                assert_eq!(volume.recovery().dp.eod, admission.end_block);
+                continue;
+            }
+            assert_eq!(volume.committed_index_construct(), start.index);
+            assert_eq!(volume.staged_index().find_file(&path).unwrap(), &debt.file);
+            let mut plan = volume
+                .prepare_deferred_full_checkpoint("2026-12-16T00:00:00.000000000Z".into())
+                .unwrap();
+            if case == Case::BadPlan {
+                plan.fixture_corrupt_dp();
+                assert!(
+                    volume
+                        .fixture_commit_prepared_deferred_checkpoint(&plan)
+                        .is_err()
+                );
+                drop(volume);
+                library.power_cut();
+                let volume = LtfsVolume::mount(&device).unwrap();
+                assert_eq!(volume.committed_index_construct(), start.index);
+                assert_eq!(volume.recovery().dp.eod, admission.end_block);
+                continue;
+            }
+            if matches!(case, Case::VcrUa | Case::VciUa) {
+                let opcode = if case == Case::VcrUa {
+                    crate::scsi::cdb::opcode::READ_ATTRIBUTE
+                } else {
+                    crate::scsi::cdb::opcode::WRITE_ATTRIBUTE
+                };
+                let before = library.cartridge("D00004L8").unwrap();
+                device.inject(Fault {
+                    opcode,
+                    action: FaultAction::CheckCondition {
+                        sense_key: 6,
+                        asc: 0x29,
+                        ascq: 0,
+                    },
+                    after: 0,
+                    remaining: 1,
+                });
+                let error = volume
+                    .fixture_commit_prepared_deferred_checkpoint(&plan)
+                    .unwrap_err();
+                assert!(
+                    matches!(error, crate::error::TapeError::CommitFailed { ref stage, .. } if stage == "vci")
+                );
+                assert!(!volume.writable());
+                assert_eq!(volume.committed_index_construct(), start.index);
+                let after = library.cartridge("D00004L8").unwrap();
+                for partition in [0, 1] {
+                    let key = (partition, crate::ltfs::mam::ATTR_VCI);
+                    assert_eq!(after.mam.get(&key), before.mam.get(&key));
+                }
+                assert!(volume.unmount().is_err());
+                let recovered = LtfsVolume::mount(&device).unwrap();
+                assert_eq!(recovered.committed_index_construct(), plan.dp);
+                continue;
+            }
+            volume
+                .fixture_commit_prepared_deferred_checkpoint(&plan)
+                .unwrap();
+            assert_eq!(volume.committed_index_construct(), plan.dp);
+            assert_eq!(volume.index().generation, start.index.generation + 1);
+            assert!(!volume.index().incremental);
+            assert!(!volume.needs_checkpoint());
+            assert!(volume.commit().is_err());
+            assert!(volume.sync_batch().is_err());
+            assert!(volume.unmount().is_err());
+            library.power_cut();
+            let mut volume = LtfsVolume::mount_for_deferred_recovery(&device, takeover).unwrap();
+            assert!(!volume.writable());
+            assert!(volume.append_bytes("/must-not-write", b"bad").is_err());
+            assert!(volume.sync().is_err());
+            assert_eq!(volume.index().find_file(&path).unwrap(), &debt.file);
+            assert_eq!(volume.index().generation, start.index.generation + 1);
+            assert!(!volume.needs_checkpoint());
+            assert_eq!(
+                volume
+                    .recovery()
+                    .ip
+                    .last_index
+                    .as_ref()
+                    .unwrap()
+                    .construct_sha256,
+                plan.ip_sha256
+            );
+            let mut actual = Vec::new();
+            assert_eq!(
+                volume.read_file_to_writer(&path, &mut actual).unwrap(),
+                intent.expected_size
+            );
+            assert_eq!(actual, data);
+            assert!(volume.into_session().is_none());
+        }
     }
 }
