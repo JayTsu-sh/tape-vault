@@ -936,7 +936,9 @@ impl Worker {
         let result = async {
             let mut volume = match active.session.take().filter(|session| {
                 #[cfg(feature = "hardware-fault-tests")]
-                if deferred && !session.matches_deferred_device(&checked, key) {
+                if session.is_clean_deferred() != deferred
+                    || (deferred && !session.matches_deferred_device(&checked, key))
+                {
                     return false;
                 }
                 session.matches_device(&checked, key)

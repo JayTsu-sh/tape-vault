@@ -363,6 +363,11 @@ impl VolumeSession {
     }
 
     #[cfg(feature = "hardware-fault-tests")]
+    pub(crate) fn is_clean_deferred(&self) -> bool {
+        self.deferred_witness.is_some()
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
     pub(crate) fn matches_deferred_device(
         &self,
         device: &dyn crate::scsi::transport::ScsiTransport,
