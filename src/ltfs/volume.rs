@@ -279,6 +279,8 @@ pub struct LtfsVolume<'a> {
 pub(crate) struct VolumeSession {
     identity: String,
     epoch: u64,
+    #[cfg(feature = "hardware-fault-tests")]
+    deferred_witness: Option<(Option<[u8; 32]>, (u64, usize))>,
     label: LtfsLabel,
     /// 工作索引：包含尚未提交的追加。
     working: LtfsIndex,
@@ -358,6 +360,42 @@ impl VolumeSession {
         self.identity == device.identity()
             && self.reservation_guard == Some(key)
             && device.session_epoch() == Some(self.epoch)
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(crate) fn matches_deferred_device(
+        &self,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        key: crate::scsi::reservation::ReservationKey,
+    ) -> bool {
+        self.matches_device(device, key)
+            && device.execution_guard().is_some_and(|guard| {
+                self.deferred_witness == Some((device.medium_change_token(), guard))
+            })
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(crate) fn resume_deferred<'a>(
+        self,
+        device: &'a dyn crate::scsi::transport::ScsiTransport,
+        key: crate::scsi::reservation::ReservationKey,
+    ) -> Result<LtfsVolume<'a>> {
+        if !self.matches_deferred_device(device, key) {
+            return Err(TapeError::ReadIntegrity("连续延迟索引会话资格已改变"));
+        }
+        let epoch = device.session_epoch();
+        let medium = device.medium_change_token();
+        let guard = device.execution_guard();
+        let volume = self.resume_with_guard(device, key, true)?;
+        volume.drive.deferred_position(1, volume.p1_write_head)?;
+        crate::scsi::reservation::verify_holder_without_ua_retry(device, key)?;
+        if epoch != device.session_epoch()
+            || medium != device.medium_change_token()
+            || guard != device.execution_guard()
+        {
+            return Err(TapeError::ReadIntegrity("连续延迟索引会话核验期间资格改变"));
+        }
+        Ok(volume)
     }
 
     #[cfg(feature = "fdb")]
@@ -785,10 +823,23 @@ impl<'a> LtfsVolume<'a> {
         self.into_session_state()
     }
 
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(crate) fn into_clean_deferred_session(self) -> Option<VolumeSession> {
+        let witness = (
+            self.device.medium_change_token(),
+            self.device.execution_guard()?,
+        );
+        let mut session = self.into_session()?;
+        session.deferred_witness = Some(witness);
+        Some(session)
+    }
+
     fn into_session_state(self) -> Option<VolumeSession> {
         Some(VolumeSession {
             identity: self.device.identity().to_owned(),
             epoch: self.device.session_epoch()?,
+            #[cfg(feature = "hardware-fault-tests")]
+            deferred_witness: None,
             label: self.label,
             working: self.working,
             index: self.index,
@@ -2360,6 +2411,51 @@ impl<'a> LtfsVolume<'a> {
         {
             return Err(TapeError::ReadIntegrity("延迟索引连续提交执行状态改变"));
         }
+        // The final DP position and exact constructs have been proven under
+        // the same execution guard. Preserve the current evidence for the
+        // next append instead of retaining the stale mount report.
+        self.recovery.dp.eod = self.p1_write_head;
+        self.recovery.dp.last_index = Some(recovery::IndexCandidate {
+            start_block: description.dp.location.start_block,
+            end_block: self.p1_write_head - 1,
+            construct_sha256: description.dp.sha256,
+            index: self.index.clone(),
+        });
+        self.recovery.dp.tail = recovery::TailKind::Complete;
+        self.recovery.dp.hint_used = false;
+        self.recovery.dp.back_steps = 0;
+        self.recovery.dp.budget_exhausted = false;
+        self.recovery.dp.notes.clear();
+        if description.updates_ip() {
+            let mut ip = self.index.clone();
+            ip.self_location = IndexLocation {
+                partition: self.label.index_partition,
+                start_block: P0_INDEX_BLOCK,
+            };
+            ip.previous_incremental_location = None;
+            ip.previous_location = Some(description.dp.location);
+            let bytes = ip.to_xml()?;
+            let end = P0_INDEX_BLOCK + bytes.len().div_ceil(self.block_size as usize) as u64;
+            self.recovery.ip.eod = end + 1;
+            self.recovery.ip.last_index = Some(recovery::IndexCandidate {
+                start_block: P0_INDEX_BLOCK,
+                end_block: end,
+                construct_sha256: description.ip_sha256,
+                index: ip,
+            });
+            self.recovery.ip.tail = recovery::TailKind::Complete;
+            self.recovery.ip.hint_used = false;
+            self.recovery.ip.back_steps = 0;
+            self.recovery.ip.budget_exhausted = false;
+            self.recovery.ip.notes.clear();
+        }
+        self.recovery.history_checked = false;
+        self.recovery.chain_depth = self.incremental_depth;
+        self.recovery.incremental_depth = self.incremental_depth;
+        self.recovery.chain_truncated_by_budget = false;
+        self.recovery.ip_debt = !description.updates_ip();
+        self.recovery.append_position = Some(self.p1_write_head);
+        self.recovery.notes.clear();
         let mut file_count = 0;
         self.index.walk_files(|_, _| file_count += 1);
         let state = self

@@ -1329,6 +1329,16 @@ async fn run_deferred_body_execution() {
             .await;
             let commands = device.command_log();
             assert!(!commands[before..].contains(&crate::scsi::cdb::opcode::READ_6));
+            let continuous_report = if hot_fault {
+                None
+            } else {
+                assert!(volume.writable());
+                assert_eq!(
+                    volume.recovery().append_position,
+                    Some(volume.append_position())
+                );
+                Some(volume.recovery().clone())
+            };
             drop(volume);
             let settled = if hot_fault {
                 assert!(result.is_err());
@@ -1420,6 +1430,23 @@ async fn run_deferred_body_execution() {
                 ActiveIndexIdentity::from(mounted.committed_index_construct()),
                 settled
             );
+            if let Some(report) = continuous_report {
+                let recovered = mounted.recovery();
+                for (warm, cold) in [(&report.dp, &recovered.dp), (&report.ip, &recovered.ip)] {
+                    assert_eq!(warm.eod, cold.eod);
+                    assert_eq!(warm.tail, cold.tail);
+                    let warm = warm.last_index.as_ref().unwrap();
+                    let cold = cold.last_index.as_ref().unwrap();
+                    assert_eq!(warm.start_block, cold.start_block);
+                    assert_eq!(warm.end_block, cold.end_block);
+                    assert_eq!(warm.construct_sha256, cold.construct_sha256);
+                    assert_eq!(warm.index.generation, cold.index.generation);
+                    assert_eq!(warm.index.self_location, cold.index.self_location);
+                }
+                assert_eq!(report.incremental_depth, recovered.incremental_depth);
+                assert_eq!(report.ip_debt, recovered.ip_debt);
+                assert_eq!(report.append_position, recovered.append_position);
+            }
             let mut actual = Vec::new();
             mounted.read_file_to_writer(&path, &mut actual).unwrap();
             assert_eq!(actual, data);

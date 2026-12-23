@@ -619,8 +619,7 @@ impl ManagedCatalog {
             .settle_deferred_checkpoint(intent, route, writer_epoch, &receipt)
             .await
             .map_err(catalog)?;
-        // Do not pass the old recovery report into the ordinary session cache.
-        // The next ordinary mount uses the now current VCI/Full pair.
+        volume.finish_deferred_checkpoint(&settled)?;
         Ok(settled.description().dp.into())
     }
 
