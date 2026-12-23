@@ -59,9 +59,39 @@ impl DeferredBodyRecovery {
     }
 }
 
+/// Ordered immutable per-file proof/debt records share one physical
+/// checkpoint. The original source identifiers remain independent for GET.
+pub(super) fn ordered_source_proof(
+    members: &[(&DurableBodyEvidence, &IndexDebt)],
+) -> Result<[u8; 32]> {
+    super::super::validate_ordered_group(
+        &members
+            .iter()
+            .map(|(evidence, _)| &evidence.admission)
+            .collect::<Vec<_>>(),
+    )?;
+    let mut prior = None;
+    let mut group_hash = Sha256::new();
+    group_hash.update(b"tape-rs/deferred-body-group/1");
+    group_hash.update(members[0].0.admission.batch.as_bytes());
+    let mut proof = [0; 32];
+    for (evidence, debt) in members {
+        if prior.is_some_and(|(view, uid)| view != debt.base_view || uid != debt.before_uid) {
+            return Err(CatalogError::Invalid("延迟正文组目录欠账链不连续"));
+        }
+        proof = DeferredBodySource::from_evidence(evidence, debt)?.proof;
+        group_hash.update(proof);
+        prior = Some((debt.after_view, debt.after_uid));
+    }
+    if members.len() > 1 {
+        proof = group_hash.finalize().into();
+    }
+    Ok(proof)
+}
+
 /// Validate the original physical membership and replay the directory changes
 /// in append order. Every member remains bound to its own receipt and digest.
-fn recover_ordered_members(
+pub(super) fn recover_ordered_members(
     members: &[(&DurableBodyEvidence, &IndexDebt)],
     volume: &mut LtfsVolume<'_>,
 ) -> crate::error::Result<DeferredBodyRecovery> {
@@ -70,9 +100,10 @@ fn recover_ordered_members(
         .first()
         .ok_or_else(|| map_error(CatalogError::Incomplete))?;
     let original = &first.admission;
+    let source_proof = ordered_source_proof(members).map_err(map_error)?;
     let physical_base =
         ActiveIndexIdentity::from(volume.verified_deferred_recovery_index_construct()?);
-    if members.len() > 128 || physical_base != original.index {
+    if physical_base != original.index {
         return Err(map_error(CatalogError::Invalid(
             "原延迟正文组基线或文件数不同",
         )));
@@ -80,36 +111,9 @@ fn recover_ordered_members(
     let mut working = volume.index().clone();
     let mut bodies = Vec::with_capacity(members.len());
     let mut end_block = original.start_block;
-    let mut group_hash = Sha256::new();
-    group_hash.update(b"tape-rs/deferred-body-group/1");
-    group_hash.update(original.batch.as_bytes());
-    let mut original_ids = std::collections::HashSet::new();
-    let mut file_ids = std::collections::HashSet::new();
-    let mut source_proof = [0; 32];
     let mut after_view = [0; 32];
     for (evidence, debt) in members {
         let member = &evidence.admission;
-        let intent = &member.original;
-        if member.batch != original.batch
-            || member.route != original.route
-            || member.index != original.index
-            || member.reservation != original.reservation
-            || member.partition != original.partition
-            || member.block_size != original.block_size
-            || member.start_block != end_block
-            || intent.namespace != original.original.namespace
-            || intent.library_serial != original.original.library_serial
-            || intent.volume_scan_id != original.original.volume_scan_id
-            || intent.pool_id != original.original.pool_id
-            || intent.owner_epoch != original.original.owner_epoch
-            || (members.len() > 1 && !member.is_deferred())
-            || !original_ids.insert((intent.request_epoch, intent.operation_id))
-            || !file_ids.insert(intent.file_id)
-        {
-            return Err(map_error(CatalogError::Invalid(
-                "原延迟正文组成员、范围或执行身份不同",
-            )));
-        }
         working = debt
             .replay(evidence, physical_base, &working)
             .map_err(map_error)?;
@@ -118,15 +122,9 @@ fn recover_ordered_members(
                 "延迟正文恢复缺少原 SHA-256",
             ));
         };
-        let source = DeferredBodySource::from_evidence(evidence, debt).map_err(map_error)?;
-        group_hash.update(source.proof);
-        source_proof = source.proof;
         after_view = debt.after_view;
         bodies.push((debt.file.extents[0].clone(), digest));
         end_block = member.end_block;
-    }
-    if members.len() > 1 {
-        source_proof = group_hash.finalize().into();
     }
     Ok(DeferredBodyRecovery {
         physical_base,
@@ -706,6 +704,178 @@ fn key_for(intent: &ActiveFileIntent) -> Vec<u8> {
     super::record_key_for(intent, SUBTYPE)
 }
 
+pub(crate) struct PreparedDeferredMember {
+    evidence: DurableBodyEvidence,
+    debt: IndexDebt,
+    digests: body_layouts::VerifiedDeferredDigests,
+}
+
+impl PreparedDeferredMember {
+    pub(crate) fn capture(
+        written: VerifiedBodyAppend<'_>,
+        volume: &LtfsVolume<'_>,
+        previous_view: &LtfsIndex,
+        digests: body_layouts::VerifiedDeferredDigests,
+    ) -> crate::error::Result<Self> {
+        let (admission, receipt) = written.parts();
+        admission.require_written(
+            volume,
+            &admission
+                .original
+                .ltfs_path()
+                .map_err(|error| crate::error::TapeError::Catalog(error.to_string()))?,
+            receipt,
+        )?;
+        let evidence = DurableBodyEvidence {
+            admission: admission.clone(),
+            receipt: receipt.clone(),
+        };
+        let debt = IndexDebt::capture(
+            &evidence,
+            volume.committed_index_construct().into(),
+            previous_view,
+            volume.staged_index(),
+            &digests,
+        )
+        .map_err(|error| crate::error::TapeError::Catalog(error.to_string()))?;
+        debt.encode(&evidence)
+            .map_err(|error| crate::error::TapeError::Catalog(error.to_string()))?;
+        Ok(Self {
+            evidence,
+            debt,
+            digests,
+        })
+    }
+}
+
+const GROUP_SUBTYPE: u8 = 14;
+const GROUP_DOMAIN: &[u8] = b"tape-rs/deferred-body-members/1";
+
+fn group_key(leader: &ActiveFileIntent) -> Vec<u8> {
+    super::record_key_for(leader, GROUP_SUBTYPE)
+}
+
+fn encode_group_manifest(members: &[(&DurableBodyEvidence, &IndexDebt)]) -> Result<Vec<u8>> {
+    let aggregate = ordered_source_proof(members)?;
+    let leader = &members[0].0.admission.original;
+    let mut payload = vec![1];
+    payload.extend_from_slice(&(members.len() as u16).to_be_bytes());
+    payload.extend_from_slice(&aggregate);
+    for (evidence, debt) in members {
+        let intent = &evidence.admission.original;
+        payload.extend_from_slice(&intent.request_epoch.to_be_bytes());
+        payload.extend_from_slice(intent.operation_id.as_bytes());
+        payload.extend_from_slice(&DeferredBodySource::from_evidence(evidence, debt)?.proof);
+    }
+    let mut raw = Sha256::new()
+        .chain_update(GROUP_DOMAIN)
+        .chain_update(group_key(leader))
+        .chain_update(&payload)
+        .finalize()
+        .to_vec();
+    raw.extend_from_slice(&payload);
+    Ok(raw)
+}
+
+async fn store_group_manifest(
+    tr: &Transaction,
+    members: &[(&DurableBodyEvidence, &IndexDebt)],
+) -> Result<()> {
+    let key = group_key(&members[0].0.admission.original);
+    let encoded = encode_group_manifest(members)?;
+    if tr.get(&key, false).await?.is_some() {
+        return Err(CatalogError::Corrupt("原延迟正文组不可重复封存"));
+    }
+    tr.set(&key, &encoded);
+    Ok(())
+}
+
+pub(super) async fn load_ordered_group(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+) -> Result<Option<Vec<(DurableBodyEvidence, IndexDebt)>>> {
+    let Some(manifest) = tr.get(&group_key(leader), false).await? else {
+        return Ok(IndexDebt::load_at(tr, leader)
+            .await?
+            .map(|member| vec![member]));
+    };
+    let corrupt = || CatalogError::Corrupt("原延迟正文组清单无效");
+    if manifest.len() < 67 || manifest[32] != 1 {
+        return Err(corrupt());
+    }
+    let count =
+        u16::from_be_bytes(manifest[33..35].try_into().expect("fixed group header")) as usize;
+    if count == 0
+        || count > super::super::MAX_DEFERRED_GROUP_FILES
+        || manifest.len() != 67 + 56 * count
+    {
+        return Err(corrupt());
+    }
+    let mut group = Vec::with_capacity(count);
+    for member in manifest[67..].chunks_exact(56) {
+        let epoch = read_u64(member);
+        let operation = uuid_from(&member[8..24])?;
+        let proof_key = super::record_key_for_identity(
+            leader.namespace,
+            leader.volume_id,
+            epoch,
+            operation,
+            super::SUBTYPE,
+        );
+        let debt_key = super::record_key_for_identity(
+            leader.namespace,
+            leader.volume_id,
+            epoch,
+            operation,
+            SUBTYPE,
+        );
+        let (proof, debt) =
+            futures_util::try_join!(tr.get(&proof_key, false), tr.get(&debt_key, false))?;
+        let proof = DurableBodyEvidence::decode_for_key(
+            leader.namespace,
+            leader.volume_id,
+            epoch,
+            operation,
+            &proof.ok_or(CatalogError::Incomplete)?,
+        )?;
+        let debt = IndexDebt::decode(&proof, &debt.ok_or(CatalogError::Incomplete)?)?;
+        if DeferredBodySource::from_evidence(&proof, &debt)?
+            .proof
+            .as_slice()
+            != &member[24..56]
+        {
+            return Err(corrupt());
+        }
+        group.push((proof, debt));
+    }
+    let refs = group
+        .iter()
+        .map(|(evidence, debt)| (evidence, debt))
+        .collect::<Vec<_>>();
+    if group[0].0.admission.original != *leader
+        || encode_group_manifest(&refs)?.as_slice() != manifest.as_ref()
+    {
+        return Err(corrupt());
+    }
+    Ok(Some(group))
+}
+
+pub(super) fn require_same_group(
+    expected: &[(DurableBodyEvidence, IndexDebt)],
+    current: &[(DurableBodyEvidence, IndexDebt)],
+) -> Result<()> {
+    if expected.len() != current.len()
+        || expected.iter().zip(current).any(
+            |((left_proof, left_debt), (right_proof, right_debt))| {
+                left_proof.encode() != right_proof.encode() || left_debt != right_debt
+            },
+        )
+    {
+        return Err(CatalogError::Corrupt("原延迟正文组证明或欠账改变"));
+    }
+    Ok(())
+}
+
 impl ManagedCatalog {
     /// Execute the original physical barrier, retain the device attempt and
     /// durably register the exact proof/debt/digests in one FDB transaction.
@@ -780,6 +950,175 @@ impl ManagedCatalog {
             source.proof,
             debt.after_view,
         )
+    }
+
+    /// Complete one physical body barrier and register every original member
+    /// and the immutable ordered manifest in the same transaction.
+    pub(crate) async fn register_deferred_group(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        members: &[PreparedDeferredMember],
+    ) -> crate::error::Result<()> {
+        let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
+        let first = members
+            .first()
+            .ok_or_else(|| catalog(CatalogError::Incomplete))?;
+        let reservation = first.evidence.admission.reservation;
+        let result = async {
+            #[cfg(not(test))]
+            if !volume.supports_deferred_execution() {
+                return Err(crate::error::TapeError::Refused {
+                    reason: "延迟正文组缺少多数派逐命令执行许可".into(),
+                });
+            }
+            let refs = members
+                .iter()
+                .map(|member| (&member.evidence, &member.debt))
+                .collect::<Vec<_>>();
+            let proof = ordered_source_proof(&refs).map_err(catalog)?;
+            let last = members.last().expect("nonempty group");
+            let base = first.evidence.admission.index;
+            let end = last.evidence.admission.end_block;
+            if !first.evidence.admission.is_deferred()
+                || base != volume.committed_index_construct().into()
+                || first.debt.base_view != view_fingerprint(volume.index()).map_err(catalog)?
+                || last.debt.after_view
+                    != view_fingerprint(volume.staged_index()).map_err(catalog)?
+                || volume.append_position() != end
+            {
+                return Err(crate::error::TapeError::ReadIntegrity(
+                    "延迟正文组与实际工作目录或末块不同",
+                ));
+            }
+            let admissions = refs
+                .iter()
+                .map(|(evidence, _)| &evidence.admission)
+                .collect::<Vec<_>>();
+            let mut debt_bytes = 0usize;
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            super::super::require_exact_group_at(&tr, &admissions)
+                .await
+                .map_err(catalog)?;
+            for member in members {
+                member
+                    .evidence
+                    .require_registration_at(&tr)
+                    .await
+                    .map_err(catalog)?;
+                if IndexDebt::load_at(&tr, &member.evidence.admission.original)
+                    .await
+                    .map_err(catalog)?
+                    .is_some()
+                {
+                    return Err(catalog(CatalogError::Invalid("原正文组已有持久证明")));
+                }
+                debt_bytes = debt_bytes
+                    .checked_add(member.debt.encode(&member.evidence).map_err(catalog)?.len())
+                    .ok_or_else(|| catalog(CatalogError::Invalid("正文组欠账预算溢出")))?;
+            }
+            if debt_bytes > 4 << 20 {
+                return Err(catalog(CatalogError::Invalid("正文组欠账超出事务预算")));
+            }
+            drop(tr);
+            volume.persist_original_body_append(reservation, end)?;
+            volume.retain_deferred_body_attempt(reservation);
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            super::super::require_exact_group_at(&tr, &admissions)
+                .await
+                .map_err(catalog)?;
+            for member in members {
+                member
+                    .debt
+                    .store_at(&member.evidence, &tr, member.digests.hashes())
+                    .await
+                    .map_err(catalog)?;
+            }
+            store_group_manifest(&tr, &refs).await.map_err(catalog)?;
+            tr.commit()
+                .await
+                .map_err(foundationdb::FdbError::from)
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            volume.activate_registered_deferred_body(
+                reservation,
+                crate::ltfs::volume::CommittedIndexConstruct {
+                    volume_uuid: base.volume_uuid,
+                    generation: base.generation,
+                    location: base.location,
+                    sha256: base.sha256,
+                    incremental: base.incremental,
+                },
+                end,
+                proof,
+                last.debt.after_view,
+            )
+        }
+        .await;
+        if result.is_err() {
+            volume.retain_deferred_body_attempt(reservation);
+        }
+        result
+    }
+
+    pub(crate) async fn publish_deferred_group(
+        &self,
+        leader: &ActiveFileIntent,
+    ) -> Result<Vec<PublishOutcome>> {
+        let tr = self.db.create_trx()?;
+        let members = load_ordered_group(&tr, leader)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        drop(tr);
+        self.publish_ordered_group_inner(leader, &members, None)
+            .await
+    }
+
+    pub(super) async fn publish_ordered_group_inner(
+        &self,
+        leader: &ActiveFileIntent,
+        members: &[(DurableBodyEvidence, IndexDebt)],
+        takeover: Option<(
+            ActiveLibraryRoute,
+            u64,
+            crate::scsi::reservation::ReservationKey,
+        )>,
+    ) -> Result<Vec<PublishOutcome>> {
+        let mut attrs = Vec::with_capacity(members.len());
+        for (_, debt) in members {
+            let value = NodeAttributes::from_file(&debt.file)?;
+            self.upload_attributes(leader.namespace, &value).await?;
+            attrs.push(value);
+        }
+        let tr = self.db.create_trx()?;
+        let current = load_ordered_group(&tr, leader)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        require_same_group(members, &current)?;
+        let mut outcomes = Vec::with_capacity(members.len());
+        for ((evidence, debt), attributes) in members.iter().zip(attrs) {
+            let outcome = debt
+                .publish_single_at(evidence, &tr, &attributes, takeover)
+                .await?;
+            if !matches!(
+                outcome,
+                PublishOutcome::Applied(_) | PublishOutcome::AlreadyApplied(_)
+            ) {
+                return Err(CatalogError::Incomplete);
+            }
+            outcomes.push(outcome);
+        }
+        // All member publications share one FDB transaction; a failure cannot
+        // expose a prefix of the group.
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(outcomes)
     }
 
     // Experimental only: caller has already obtained and registered original

@@ -233,7 +233,7 @@ impl DurableBodyEvidence {
     }
 }
 
-fn key_for(intent: &ActiveFileIntent) -> Vec<u8> {
+pub(super) fn key_for(intent: &ActiveFileIntent) -> Vec<u8> {
     record_key_for(intent, SUBTYPE)
 }
 
