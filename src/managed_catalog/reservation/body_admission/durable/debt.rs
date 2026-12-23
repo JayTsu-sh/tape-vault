@@ -28,9 +28,8 @@ pub(super) struct IndexDebt {
 pub(crate) struct DeferredBodyRecovery {
     physical_base: ActiveIndexIdentity,
     working: LtfsIndex,
-    extent: Extent,
+    bodies: Vec<(Extent, [u8; 32])>,
     end_block: u64,
-    digest: [u8; 32],
     source_proof: [u8; 32],
     after_view: [u8; 32],
 }
@@ -41,18 +40,16 @@ impl DeferredBodyRecovery {
     ) -> (
         ActiveIndexIdentity,
         LtfsIndex,
-        Extent,
+        Vec<(Extent, [u8; 32])>,
         u64,
-        [u8; 32],
         [u8; 32],
         [u8; 32],
     ) {
         (
             self.physical_base,
             self.working,
-            self.extent,
+            self.bodies,
             self.end_block,
-            self.digest,
             self.source_proof,
             self.after_view,
         )
@@ -288,9 +285,8 @@ impl IndexDebt {
         Ok(DeferredBodyRecovery {
             physical_base,
             working,
-            extent: self.file.extents[0].clone(),
+            bodies: vec![(self.file.extents[0].clone(), digest)],
             end_block: evidence.admission.end_block,
-            digest,
             source_proof: source.proof,
             after_view: self.after_view,
         })
@@ -1160,6 +1156,99 @@ mod tests {
         library.power_cut();
         let cartridge = library.cartridge("D00003L8").unwrap();
         assert!(cartridge.partitions[1].flushed < admission.end_block as usize);
+    }
+
+    #[test]
+    fn ordered_body_recovery_requires_complete_tail_and_each_member_digest() {
+        use crate::scsi::cdb::opcode;
+        for case in 0..6 {
+            let library = SimLibrary::new(1, 2, 1);
+            library
+                .insert_cartridge(SimCartridge::blank("D00006L8", 8 << 30), 0)
+                .unwrap();
+            library.load_into_drive("D00006L8", 0).unwrap();
+            let device = library.drive(0);
+            mkltfs(&device, &MkltfsOptions::default()).unwrap();
+            let reservation = ReservationKey::new(1, 1);
+            fence(&device, reservation).unwrap();
+            let mut volume = LtfsVolume::mount(&device).unwrap();
+            volume.set_reservation_guard(Some(reservation));
+            let start = volume.body_append_start().unwrap();
+            let mut bodies = Vec::new();
+            for (path, pattern, records) in [("/first", 0x12, 2), ("/second", 0x34, 3)] {
+                let data = vec![pattern; start.block_size as usize * records];
+                volume.append_bytes(path, &data).unwrap();
+                let extent = volume.staged_index().find_file(path).unwrap().extents[0].clone();
+                bodies.push((extent, Sha256::digest(&data).into()));
+            }
+            let end_block = volume.append_position();
+            let working = volume.staged_index().clone();
+            let after_view = view_fingerprint(&working).unwrap();
+            volume
+                .persist_original_body_append(reservation, end_block)
+                .unwrap();
+            drop(volume);
+            library.power_cut();
+            let takeover = ReservationKey::new(2, 1);
+            fence(&device, takeover).unwrap();
+            let mut volume = LtfsVolume::mount_for_deferred_recovery(&device, takeover).unwrap();
+            match case {
+                1 => bodies[1].0.start_block += 1,
+                2 => bodies[1].0.start_block -= 1,
+                3 => bodies[1].1 = [0x56; 32],
+                4 => bodies.swap(0, 1),
+                5 => {
+                    bodies.pop();
+                }
+                _ => {}
+            }
+            let before = device.command_log().len();
+            let result = volume.restore_deferred_body(DeferredBodyRecovery {
+                physical_base: start.index.into(),
+                working,
+                bodies,
+                end_block,
+                source_proof: [0x89; 32],
+                after_view,
+            });
+            let log = device.command_log();
+            let commands = &log[before..];
+            assert!(!commands.contains(&opcode::WRITE_6));
+            if case == 0 {
+                assert!(result.is_ok(), "{result:?}");
+                assert_eq!(
+                    commands
+                        .iter()
+                        .filter(|&&cmd| cmd == opcode::READ_6)
+                        .count(),
+                    5
+                );
+                assert_eq!(
+                    commands
+                        .iter()
+                        .filter(|&&cmd| cmd == opcode::WRITE_FILEMARKS_6)
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    volume.staged_index().find_file("/first").unwrap().length,
+                    2 * u64::from(start.block_size)
+                );
+                assert_eq!(
+                    volume.staged_index().find_file("/second").unwrap().length,
+                    3 * u64::from(start.block_size)
+                );
+            } else {
+                assert!(result.is_err());
+                assert!(!commands.contains(&opcode::WRITE_FILEMARKS_6));
+                if case != 3 {
+                    assert!(!commands.contains(&opcode::READ_6));
+                    assert!(!commands.contains(&opcode::LOCATE_16));
+                }
+                assert!(volume.append_bytes("/forbidden", b"bad").is_err());
+                assert!(volume.unmount().is_err());
+            }
+        }
     }
 
     #[test]
