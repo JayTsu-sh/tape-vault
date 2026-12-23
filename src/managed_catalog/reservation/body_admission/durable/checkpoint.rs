@@ -3,6 +3,7 @@ use super::debt::IndexDebt;
 use super::*;
 use crate::ltfs::volume::{
     CommittedIndexConstruct, DeferredCheckpointDescription, PreparedDeferredCheckpoint,
+    VerifiedDeferredCheckpoint,
 };
 use crate::scsi::reservation::ReservationKey;
 
@@ -20,6 +21,56 @@ pub(crate) struct SealedDeferredCheckpoint {
 impl SealedDeferredCheckpoint {
     pub(crate) fn prepared(&self) -> &PreparedDeferredCheckpoint {
         &self.prepared
+    }
+}
+
+/// A previously sealed immutable description reauthorized for the current
+/// holder to verify an already completed physical checkpoint after lost reply.
+pub(crate) struct RecordedDeferredCheckpoint {
+    description: DeferredCheckpointDescription,
+    reservation: ReservationKey,
+}
+impl RecordedDeferredCheckpoint {
+    pub(crate) fn description(&self) -> &DeferredCheckpointDescription {
+        &self.description
+    }
+    pub(crate) fn reservation(&self) -> ReservationKey {
+        self.reservation
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        description: DeferredCheckpointDescription,
+        reservation: ReservationKey,
+    ) -> Self {
+        Self {
+            description,
+            reservation,
+        }
+    }
+}
+
+/// Minted only after FDB observed the exact physically verified checkpoint,
+/// recorded its permanent history and settled the original Q atomically.
+pub(crate) struct SettledDeferredCheckpoint {
+    description: DeferredCheckpointDescription,
+    reservation: ReservationKey,
+}
+impl SettledDeferredCheckpoint {
+    pub(crate) fn description(&self) -> &DeferredCheckpointDescription {
+        &self.description
+    }
+    pub(crate) fn reservation(&self) -> ReservationKey {
+        self.reservation
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        description: DeferredCheckpointDescription,
+        reservation: ReservationKey,
+    ) -> Self {
+        Self {
+            description,
+            reservation,
+        }
     }
 }
 
@@ -156,6 +207,15 @@ async fn require_at(
         return Err(CatalogError::Corrupt("原延迟索引检查点预约或卷范围缺失"));
     }
     require_available(tr, intent, Some(&evidence.admission), true).await?;
+    require_published_at(tr, evidence, debt, ns).await
+}
+
+async fn require_published_at(
+    tr: &Transaction,
+    evidence: &DurableBodyEvidence,
+    debt: &IndexDebt,
+    ns: Uuid,
+) -> Result<()> {
     let source = DeferredBodySource::from_evidence(evidence, debt)?;
     let copy = source.copy()?;
     if tr
@@ -275,6 +335,205 @@ impl ManagedCatalog {
     }
 }
 
+pub(in crate::managed_catalog) async fn require_history_plan_at(
+    tr: &Transaction,
+    history: &active_volume::DeferredCheckpointHistory,
+) -> Result<()> {
+    let key = record_key_for_identity(
+        history.namespace,
+        history.index.volume_uuid,
+        history.request_epoch,
+        history.operation,
+        SUBTYPE,
+    );
+    let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
+    if raw.len() != 267
+        || raw[32] != 2
+        || <[u8; 32]>::from(Sha256::digest(&raw)) != history.plan_sha
+        || raw[33..65] != history.source_proof
+        || raw[165..197] != history.ip_sha
+        || active_volume::decode_index(history.index.volume_uuid, &raw[115..165])? != history.index
+    {
+        return Err(CatalogError::Corrupt("延迟索引历史未绑定原封存检查点"));
+    }
+    Ok(())
+}
+
+fn completion_history(
+    evidence: &DurableBodyEvidence,
+    debt: &IndexDebt,
+    description: &DeferredCheckpointDescription,
+    raw_plan: &[u8],
+    file_count: u64,
+) -> Result<active_volume::DeferredCheckpointHistory> {
+    let source = DeferredBodySource::from_evidence(evidence, debt)?;
+    let receipt = &source.receipt;
+    Ok(active_volume::DeferredCheckpointHistory {
+        operation: receipt.operation_id,
+        namespace: receipt.namespace,
+        request_epoch: receipt.request_epoch,
+        scan: receipt.volume_scan_id,
+        source_proof: source.proof,
+        plan_sha: Sha256::digest(raw_plan).into(),
+        ip_sha: description.ip_sha256,
+        index: description.dp.into(),
+        file_count,
+    })
+}
+
+async fn require_completed_at(
+    tr: &Transaction,
+    evidence: &DurableBodyEvidence,
+    debt: &IndexDebt,
+    description: &DeferredCheckpointDescription,
+    raw: &[u8],
+    route: ActiveLibraryRoute,
+    writer_epoch: u64,
+    reservation: ReservationKey,
+) -> Result<Option<active_volume::DeferredCheckpointHistory>> {
+    let Some(history) =
+        active_volume::deferred_checkpoint_history_at(tr, description.dp.into()).await?
+    else {
+        return Ok(None);
+    };
+    let intent = &evidence.admission.original;
+    let ns = volume_write_binding::require_deferred_checkpoint_writer_at(
+        tr,
+        &intent.library_serial,
+        route,
+        writer_epoch,
+        intent.volume_id,
+        reservation,
+    )
+    .await?;
+    let (scan, current) =
+        active_volume::observed_at(tr, &intent.library_serial, intent.volume_id).await?;
+    let expected = completion_history(evidence, debt, description, raw, history.file_count)?;
+    if history != expected
+        || ns != intent.namespace
+        || scan.id != intent.volume_scan_id
+        || current != history.index
+        || matching_at(tr, &evidence.receipt).await?.is_some()
+        || tr.get(&volume_key(intent), false).await?.is_some()
+        || tr.get(&path_key(intent), false).await?.is_some()
+        || tr.get(&file_key(intent), false).await?.is_some()
+    {
+        return Err(CatalogError::Corrupt(
+            "已结清延迟索引与原检查点或预约状态不同",
+        ));
+    }
+    if active_volume::recovery_active(tr, intent.volume_id).await? {
+        return Err(CatalogError::Corrupt("已结清延迟索引仍存在活动恢复"));
+    }
+    require_available(tr, intent, None, true).await?;
+    require_published_at(tr, evidence, debt, ns).await?;
+    Ok(Some(history))
+}
+
+impl ManagedCatalog {
+    async fn claim_recorded_deferred_checkpoint(
+        &self,
+        intent: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        reservation: ReservationKey,
+    ) -> Result<RecordedDeferredCheckpoint> {
+        let tr = self.db.create_trx()?;
+        let (evidence, debt) = IndexDebt::load_at(&tr, intent)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let raw = tr
+            .get(&key_for(intent), false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let description = decode(&evidence, &debt, &raw)?;
+        if require_completed_at(
+            &tr,
+            &evidence,
+            &debt,
+            &description,
+            &raw,
+            route,
+            writer_epoch,
+            reservation,
+        )
+        .await?
+        .is_none()
+        {
+            require_at(&tr, &evidence, &debt, route, writer_epoch, reservation).await?;
+        }
+        Ok(RecordedDeferredCheckpoint {
+            description,
+            reservation,
+        })
+    }
+
+    async fn settle_deferred_checkpoint(
+        &self,
+        intent: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        receipt: &VerifiedDeferredCheckpoint,
+    ) -> Result<SettledDeferredCheckpoint> {
+        let tr = self.db.create_trx()?;
+        let (evidence, debt) = IndexDebt::load_at(&tr, intent)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let raw = tr
+            .get(&key_for(intent), false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let description = decode(&evidence, &debt, &raw)?;
+        if description != *receipt.description() {
+            return Err(CatalogError::Corrupt("实际延迟索引检查点与原封存计划不同"));
+        }
+        let reservation = receipt.reservation();
+        let history =
+            completion_history(&evidence, &debt, &description, &raw, receipt.file_count())?;
+        if let Some(existing) = require_completed_at(
+            &tr,
+            &evidence,
+            &debt,
+            &description,
+            &raw,
+            route,
+            writer_epoch,
+            reservation,
+        )
+        .await?
+        {
+            if existing != history {
+                return Err(CatalogError::Corrupt("原延迟索引物理结清结果不同"));
+            }
+        } else {
+            require_at(&tr, &evidence, &debt, route, writer_epoch, reservation).await?;
+            let (original, permit) = matching_at(&tr, &evidence.receipt)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            if original != *intent {
+                return Err(CatalogError::Corrupt("延迟索引结清原预约不同"));
+            }
+            let release = maintenance::release(&tr, intent.namespace, permit).await?;
+            active_volume::record_deferred_checkpoint_at(
+                &tr,
+                &intent.library_serial,
+                description.base.into(),
+                &history,
+            )
+            .await?;
+            // Exact original intent/claims/range are retired only after the
+            // observed physical checkpoint and history have been staged.
+            release.apply(&tr);
+            super::super::super::clear(&tr, intent);
+        }
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(SettledDeferredCheckpoint {
+            description,
+            reservation,
+        })
+    }
+}
+
 #[cfg(test)]
 impl ManagedCatalog {
     pub(in crate::managed_catalog) async fn fixture_seal_deferred_full_checkpoint(
@@ -376,5 +635,82 @@ impl ManagedCatalog {
             &plan
         );
         Ok(())
+    }
+
+    pub(in crate::managed_catalog) async fn fixture_settle_deferred_checkpoint(
+        &self,
+        intent: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        reservation: ReservationKey,
+    ) -> Result<ActiveIndexIdentity> {
+        let recorded = self
+            .claim_recorded_deferred_checkpoint(intent, route, writer_epoch, reservation)
+            .await?;
+        let tr = self.db.create_trx()?;
+        let count =
+            active_volume::file_count_at(&tr, &intent.library_serial, intent.volume_id).await? + 1;
+        let receipt =
+            VerifiedDeferredCheckpoint::fixture(recorded.description().clone(), reservation, count);
+        let mut changed = recorded.description().clone();
+        changed.ip_sha256[0] ^= 1;
+        let wrong = VerifiedDeferredCheckpoint::fixture(changed, reservation, count);
+        assert!(
+            self.settle_deferred_checkpoint(intent, route, writer_epoch, &wrong)
+                .await
+                .is_err()
+        );
+        let settled = self
+            .settle_deferred_checkpoint(intent, route, writer_epoch, &receipt)
+            .await?;
+        assert_eq!(settled.description(), recorded.description());
+        assert_eq!(
+            self.settle_deferred_checkpoint(intent, route, writer_epoch, &receipt)
+                .await?
+                .description(),
+            recorded.description()
+        );
+        let tr = self.db.create_trx()?;
+        let (evidence, debt) = IndexDebt::load_at(&tr, intent)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let source = DeferredBodySource::from_evidence(&evidence, &debt)?;
+        let binding = body_layouts::binding_at(
+            &tr,
+            intent.namespace,
+            intent.file_id,
+            source.receipt.copy_id,
+        )
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+        let digest_key = body_layouts::fixture_range_key(&binding, 0)?;
+        let page = tr
+            .get(&digest_key, false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        tr.clear(&digest_key);
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        assert!(
+            self.settle_deferred_checkpoint(intent, route, writer_epoch, &receipt)
+                .await
+                .is_err()
+        );
+        let tr = self.db.create_trx()?;
+        tr.set(&digest_key, &page);
+        super::super::store(&tr, &evidence.admission);
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        assert!(
+            self.settle_deferred_checkpoint(intent, route, writer_epoch, &receipt)
+                .await
+                .is_err()
+        );
+        let tr = self.db.create_trx()?;
+        super::super::clear(&tr, intent);
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        let recovered = self
+            .claim_recorded_deferred_checkpoint(intent, route, writer_epoch, reservation)
+            .await?;
+        assert_eq!(recovered.description(), recorded.description());
+        Ok(recorded.description().dp.into())
     }
 }

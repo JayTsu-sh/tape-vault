@@ -157,6 +157,7 @@ pub(super) enum IndexKind {
     NodeRenameDiscard(Uuid),
     ReclaimMetadata(Uuid),
     ReclaimRecovery(Uuid),
+    DeferredCheckpoint(Uuid),
 }
 
 fn encode_history(kind: IndexKind, index: ActiveIndexIdentity) -> Vec<u8> {
@@ -170,6 +171,7 @@ fn encode_history(kind: IndexKind, index: ActiveIndexIdentity) -> Vec<u8> {
         IndexKind::NodeRenameDiscard(id) => (6, id),
         IndexKind::ReclaimMetadata(id) => (7, id),
         IndexKind::ReclaimRecovery(id) => (8, id),
+        IndexKind::DeferredCheckpoint(id) => (9, id),
     };
     out.push(tag);
     out.extend_from_slice(id.as_bytes());
@@ -178,7 +180,10 @@ fn encode_history(kind: IndexKind, index: ActiveIndexIdentity) -> Vec<u8> {
 }
 
 fn decode_history(volume: Uuid, bytes: &[u8]) -> Result<(IndexKind, ActiveIndexIdentity)> {
-    if bytes.len() != HISTORY_LEN || !matches!(bytes[0], 1..=8) {
+    if bytes.len() != HISTORY_LEN
+        || (!matches!(bytes[0], 1..=8)
+            && !(bytes[0] == 9 && cfg!(any(test, feature = "hardware-fault-tests"))))
+    {
         return Err(CatalogError::Corrupt("活动卷历史批次版本或长度"));
     }
     let id = uuid_from(&bytes[1..17])?;
@@ -194,6 +199,7 @@ fn decode_history(volume: Uuid, bytes: &[u8]) -> Result<(IndexKind, ActiveIndexI
         6 => IndexKind::NodeRenameDiscard(id),
         7 => IndexKind::ReclaimMetadata(id),
         8 => IndexKind::ReclaimRecovery(id),
+        9 => IndexKind::DeferredCheckpoint(id),
         _ => unreachable!("validated tag"),
     };
     Ok((kind, decode_index(volume, &bytes[17..])?))
@@ -230,6 +236,10 @@ pub(super) async fn history_at(
     }
     if let IndexKind::ReclaimRecovery(attempt) = kind {
         control::require_reclaim_metadata_resolution_at(tr, serial, attempt, index).await?;
+    }
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    if let IndexKind::DeferredCheckpoint(operation) = kind {
+        require_deferred_checkpoint_history_at(tr, index, operation).await?;
     }
     Ok((kind, index))
 }
@@ -382,6 +392,171 @@ fn encode_file_count(index: ActiveIndexIdentity, count: u64) -> Vec<u8> {
     .concat()
 }
 
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+fn deferred_completed_key(index: ActiveIndexIdentity) -> Vec<u8> {
+    let mut key = generation_key(index.volume_uuid, index.generation);
+    key.push(b'd');
+    key
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DeferredCheckpointHistory {
+    pub operation: Uuid,
+    pub namespace: Uuid,
+    pub request_epoch: u64,
+    pub scan: Uuid,
+    pub source_proof: [u8; 32],
+    pub plan_sha: [u8; 32],
+    pub ip_sha: [u8; 32],
+    pub index: ActiveIndexIdentity,
+    pub file_count: u64,
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+impl DeferredCheckpointHistory {
+    fn encode(&self) -> Result<Vec<u8>> {
+        use sha2::{Digest, Sha256};
+        if self.operation.is_nil()
+            || self.namespace.is_nil()
+            || self.scan.is_nil()
+            || self.request_epoch == 0
+            || self.file_count == 0
+            || self.source_proof == [0; 32]
+            || self.plan_sha == [0; 32]
+            || self.ip_sha == [0; 32]
+            || self.index.incremental
+            || !valid_index(self.index.volume_uuid, self.index)
+        {
+            return Err(CatalogError::Invalid("延迟索引检查点原结清记录无效"));
+        }
+        let mut payload = vec![1];
+        payload.extend_from_slice(self.operation.as_bytes());
+        payload.extend_from_slice(self.namespace.as_bytes());
+        payload.extend_from_slice(&self.request_epoch.to_be_bytes());
+        payload.extend_from_slice(self.scan.as_bytes());
+        payload.extend_from_slice(&self.source_proof);
+        payload.extend_from_slice(&self.plan_sha);
+        payload.extend_from_slice(&self.ip_sha);
+        encode_index(&mut payload, self.index);
+        payload.extend_from_slice(&self.file_count.to_be_bytes());
+        let mut raw = Sha256::new()
+            .chain_update(b"tape-rs/deferred-checkpoint-complete/1")
+            .chain_update(deferred_completed_key(self.index))
+            .chain_update(&payload)
+            .finalize()
+            .to_vec();
+        raw.extend_from_slice(&payload);
+        Ok(raw)
+    }
+    fn decode(index: ActiveIndexIdentity, raw: &[u8]) -> Result<Self> {
+        let corrupt = || CatalogError::Corrupt("延迟索引检查点结清记录无效");
+        if raw.len() != 243 || raw[32] != 1 {
+            return Err(corrupt());
+        }
+        let history = Self {
+            operation: uuid_from(&raw[33..49])?,
+            namespace: uuid_from(&raw[49..65])?,
+            request_epoch: read_u64(&raw[65..73]),
+            scan: uuid_from(&raw[73..89])?,
+            source_proof: raw[89..121].try_into().expect("fixed source proof"),
+            plan_sha: raw[121..153].try_into().expect("fixed plan hash"),
+            ip_sha: raw[153..185].try_into().expect("fixed IP hash"),
+            index: decode_index(index.volume_uuid, &raw[185..235])?,
+            file_count: read_u64(&raw[235..243]),
+        };
+        if history.index != index || history.encode()? != raw {
+            return Err(corrupt());
+        }
+        Ok(history)
+    }
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(super) async fn deferred_checkpoint_history_at(
+    tr: &Transaction,
+    index: ActiveIndexIdentity,
+) -> Result<Option<DeferredCheckpointHistory>> {
+    tr.get(&deferred_completed_key(index), false)
+        .await?
+        .map(|raw| DeferredCheckpointHistory::decode(index, &raw))
+        .transpose()
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+async fn require_deferred_checkpoint_history_at(
+    tr: &Transaction,
+    index: ActiveIndexIdentity,
+    operation: Uuid,
+) -> Result<()> {
+    let history = deferred_checkpoint_history_at(tr, index)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    if history.operation != operation
+        || stored_file_count_at(tr, index).await? != Some(history.file_count)
+    {
+        return Err(CatalogError::Corrupt("延迟索引历史与原结清记录不同"));
+    }
+    reservation::require_history_plan_at(tr, &history).await?;
+    Ok(())
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(super) async fn record_deferred_checkpoint_at(
+    tr: &Transaction,
+    serial: &str,
+    previous: ActiveIndexIdentity,
+    history: &DeferredCheckpointHistory,
+) -> Result<()> {
+    let (scan, current) = observed_at(tr, serial, previous.volume_uuid).await?;
+    if current != previous
+        || scan.id != history.scan
+        || history.index.volume_uuid != previous.volume_uuid
+        || previous.generation.checked_add(1) != Some(history.index.generation)
+        || previous.location.partition != history.index.location.partition
+        || previous.location.start_block >= history.index.location.start_block
+        || recovery_active(tr, previous.volume_uuid).await?
+        || file_count_at(tr, serial, previous.volume_uuid)
+            .await?
+            .checked_add(1)
+            != Some(history.file_count)
+    {
+        return Err(CatalogError::Invalid("延迟索引结清基线、代次或文件数不同"));
+    }
+    if tr
+        .get(
+            &generation_key(history.index.volume_uuid, history.index.generation),
+            false,
+        )
+        .await?
+        .is_some()
+        || stored_file_count_at(tr, history.index).await?.is_some()
+        || deferred_checkpoint_history_at(tr, history.index)
+            .await?
+            .is_some()
+    {
+        return Err(CatalogError::Corrupt("延迟索引目标历史已被占用"));
+    }
+    let raw = history.encode()?;
+    tr.set(&deferred_completed_key(history.index), &raw);
+    tr.set(
+        &file_count_key(history.index.volume_uuid, history.index.generation),
+        &encode_file_count(history.index, history.file_count),
+    );
+    tr.set(
+        &observed_key(previous.volume_uuid),
+        &encode_record(previous, history.index),
+    );
+    tr.set(
+        &generation_key(history.index.volume_uuid, history.index.generation),
+        &encode_history(
+            IndexKind::DeferredCheckpoint(history.operation),
+            history.index,
+        ),
+    );
+    Ok(())
+}
+
 /// The caller already checked the Active route and owner in this transaction.
 /// Return None for a receipt bound to an obsolete import scan or placement.
 pub(super) async fn request_current_index(
@@ -460,7 +635,8 @@ pub(super) async fn observed_copy_index_at(
                 IndexKind::FileBatch(_)
                 | IndexKind::NodeMutation(_)
                 | IndexKind::NodeRename(_)
-                | IndexKind::ReclaimMetadata(_),
+                | IndexKind::ReclaimMetadata(_)
+                | IndexKind::DeferredCheckpoint(_),
                 index,
             )) => Some(index),
             Some((IndexKind::ReclaimRecovery(attempt), index)) => {

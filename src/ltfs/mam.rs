@@ -485,6 +485,16 @@ impl<'a> Mam<'a> {
         self.write_attribute(&attr)
     }
 
+    pub(crate) fn read_vci_deferred(&self) -> Result<Option<VolumeCoherencyInfo>> {
+        let Some(attribute) = self.read_attribute_from_mode(ATTR_VCI, ATTR_VCI, true)? else {
+            return Ok(None);
+        };
+        if attribute.format != AttributeFormat::Binary as u8 {
+            return Err(TapeError::Ltfs("VCI 原属性不是二进制格式".into()));
+        }
+        Ok(Some(VolumeCoherencyInfo::decode(&attribute.value)?))
+    }
+
     pub(crate) fn write_vci_deferred(&self, vci: &VolumeCoherencyInfo) -> Result<()> {
         let attr = MamAttribute {
             id: ATTR_VCI,

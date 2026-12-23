@@ -191,6 +191,38 @@ impl<'a> TapeDrive<'a> {
         )
     }
 
+    /// Read an index record or a positively identified current filemark.
+    pub(crate) fn deferred_read_index_record(&self, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() || buf.len() > SCSI_6_TRANSFER_MAX {
+            return Err(TapeError::ReadIntegrity("延迟索引记录长度无效"));
+        }
+        let result =
+            self.device
+                .execute_read(&cdb::read_6(false, buf.len() as u32), buf, 120_000)?;
+        let sense = &result.sense;
+        if result.status == 2 && !sense.eom {
+            if sense.filemark
+                && !sense.ili
+                && matches!(sense.current_condition(), Some((0, 0, 0 | 1)))
+                && result.transferred <= buf.len()
+            {
+                return Ok(0);
+            }
+            if sense.ili
+                && !sense.filemark
+                && sense.current_condition() == Some((0, 0, 0))
+                && let Some(info) = sense.information
+                && info > 0
+                && (info as usize) < buf.len()
+                && result.transferred == buf.len() - info as usize
+            {
+                return Ok(result.transferred);
+            }
+        }
+        strict_deferred_transfer(result, buf.len())?;
+        Ok(buf.len())
+    }
+
     pub(crate) fn deferred_write_record(&self, bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() || bytes.len() > SCSI_6_TRANSFER_MAX {
             return Err(TapeError::ReadIntegrity("延迟索引记录长度无效"));

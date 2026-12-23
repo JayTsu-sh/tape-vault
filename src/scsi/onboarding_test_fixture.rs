@@ -2226,6 +2226,23 @@ mod tests {
     }
 
     #[test]
+    fn deferred_index_record_rejects_truncated_overlong_record() {
+        let (_lib, dev) = one_drive();
+        let drive = crate::tape::commands::TapeDrive::new(&dev);
+        drive.write_filemark(1).unwrap();
+        drive.write_block(b"abc").unwrap();
+        drive.write_block(b"123456789").unwrap();
+        drive.write_filemark(1).unwrap();
+        dev.execute_no_data(&cdb::rewind(), 0).unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(drive.deferred_read_index_record(&mut buf).unwrap(), 0);
+        assert_eq!(drive.deferred_read_index_record(&mut buf).unwrap(), 3);
+        assert_eq!(&buf[..3], b"abc");
+        assert!(drive.deferred_read_index_record(&mut buf).is_err());
+        assert_eq!(drive.deferred_read_index_record(&mut buf).unwrap(), 0);
+    }
+
+    #[test]
     fn write_read_filemark_and_eod() {
         let (_lib, dev) = one_drive();
         dev.execute_write(&cdb::write_6(false, 3), b"abc", 0)
