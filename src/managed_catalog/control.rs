@@ -3458,6 +3458,73 @@ pub(super) mod tests {
                 && copy.ltfs_file_uid == receipt.ltfs_file_uid
                 && found == placement
         ));
+        let pool_name = pool.id.to_string();
+        let components = vec![pool_name.as_bytes(), receipt.name.as_slice()];
+        let tr = catalog.db.create_trx().unwrap();
+        let expected =
+            lookup::resolve_active_path_at_mode(&tr, namespace, components.clone(), true)
+                .await
+                .unwrap();
+        assert!(matches!(expected, Some(ResolvedPath::File { .. })));
+        assert_eq!(
+            lookup::resolve_read_path_at(&tr, namespace, components.clone(), true)
+                .await
+                .unwrap(),
+            expected
+        );
+        drop(tr);
+
+        // A corrupted speculative leaf under an absent pool root cannot
+        // change the authoritative result for that path.
+        let tr = catalog.db.create_trx().unwrap();
+        tr.clear(&child_key(namespace, Uuid::nil(), pool_name.as_bytes()));
+        tr.set(&child_key(namespace, pool_root, &receipt.name), b"broken");
+        assert_eq!(
+            lookup::resolve_read_path_at(&tr, namespace, components.clone(), true)
+                .await
+                .unwrap(),
+            None
+        );
+        drop(tr);
+
+        // A valid noncanonical root must use its actual inode, even if
+        // the leaf under the deterministic hint is corrupt.
+        let tr = catalog.db.create_trx().unwrap();
+        let alternate = Uuid::new_v4();
+        let root_node = tr
+            .get(&node_key(namespace, pool_root), true)
+            .await
+            .unwrap()
+            .unwrap();
+        let body_node = tr
+            .get(&node_key(namespace, receipt.file_id), true)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut body_node = decode_node(&body_node).unwrap();
+        body_node.parent = alternate;
+        tr.set(&node_key(namespace, alternate), &root_node);
+        tr.set(
+            &child_key(namespace, Uuid::nil(), pool_name.as_bytes()),
+            alternate.as_bytes(),
+        );
+        tr.set(
+            &node_key(namespace, receipt.file_id),
+            &encode_node(&body_node),
+        );
+        tr.set(
+            &child_key(namespace, alternate, &receipt.name),
+            receipt.file_id.as_bytes(),
+        );
+        tr.set(&child_key(namespace, pool_root, &receipt.name), b"broken");
+        assert_eq!(
+            lookup::resolve_read_path_at(&tr, namespace, components, true)
+                .await
+                .unwrap(),
+            expected
+        );
+        drop(tr);
+
         let Some(ResolvedPath::File { copy, .. }) =
             catalog.resolve_path(namespace, &path).await.unwrap()
         else {

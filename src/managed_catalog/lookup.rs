@@ -393,8 +393,12 @@ async fn require_pool_path_at(
     if pool.to_string().as_bytes() != components[0] {
         return Err(CatalogError::Invalid("池 UUID 路径格式不规范"));
     }
-    control::require_pool_library(tr, namespace, pool, serial).await?;
-    control::tape_import::require_app_pool_readable(tr, namespace, pool).await?;
+    let (library, readable) = tokio::join!(
+        control::require_pool_library(tr, namespace, pool, serial),
+        control::tape_import::require_app_pool_readable(tr, namespace, pool),
+    );
+    library?;
+    readable?;
     Ok(pool)
 }
 
@@ -588,7 +592,7 @@ impl ManagedCatalog {
             routing::require_active_namespace(&tr, serial).await?
         };
         require_pool_path_at(&tr, namespace, serial, &components).await?;
-        let Some(resolved) = resolve_active_path_at(&tr, namespace, components).await? else {
+        let Some(resolved) = resolve_read_path_at(&tr, namespace, components, true).await? else {
             return Ok(None);
         };
         let ResolvedPath::File {
@@ -752,7 +756,7 @@ impl ManagedCatalog {
         let namespace =
             routing::require_expected_active_namespace(&tr, serial, Some(expected)).await?;
         let pool = require_pool_path_at(&tr, namespace, serial, &components).await?;
-        let resolved = resolve_active_path_at_mode(&tr, namespace, components, false).await?;
+        let resolved = resolve_read_path_at(&tr, namespace, components, false).await?;
         if let Some(ResolvedPath::File { placement, .. }) = &resolved
             && (placement.pool_id != pool || placement.library_serial != serial)
         {
@@ -779,7 +783,7 @@ impl ManagedCatalog {
         let namespace =
             routing::require_expected_active_namespace(&tr, serial, Some(expected)).await?;
         let pool = require_pool_path_at(&tr, namespace, serial, &components).await?;
-        let resolved = resolve_active_path_at(&tr, namespace, components).await?;
+        let resolved = resolve_read_path_at(&tr, namespace, components, true).await?;
         if let Some(ResolvedPath::File { placement, .. }) = &resolved
             && (placement.pool_id != pool || placement.library_serial != serial)
         {
@@ -816,7 +820,7 @@ impl ManagedCatalog {
         if expected.is_some() {
             require_pool_path_at(&tr, namespace, serial, &components).await?;
         }
-        let resolved = resolve_active_path_at(&tr, namespace, components).await?;
+        let resolved = resolve_read_path_at(&tr, namespace, components, true).await?;
         drop(tr);
         self.hydrate_resolved(namespace, resolved).await
     }
@@ -979,6 +983,53 @@ fn plan_read(
         physical,
         attributes,
     })
+}
+
+// The deterministic pool root supplies speculative lookup keys only. The
+// live directory edge, inode and directory head still decide which leaf
+// result is admissible in the same read version.
+pub(super) async fn resolve_read_path_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    components: Vec<&[u8]>,
+    load_attributes: bool,
+) -> Result<Option<ResolvedPath>> {
+    if let [pool_name, name] = components.as_slice()
+        && let Ok(pool) = Uuid::try_parse_ascii(pool_name)
+    {
+        let hint = import_materialize::import_inode(namespace, pool, "/");
+        let (parent, leaf) = tokio::join!(
+            resolve_path_at_mode(tr, namespace, vec![*pool_name], true, false),
+            resolve_read_child_at(tr, namespace, hint, name, load_attributes),
+        );
+        return match parent? {
+            Some(ResolvedPath::Directory { id, .. }) if id == hint => leaf,
+            Some(ResolvedPath::Directory { id, .. }) => {
+                resolve_read_child_at(tr, namespace, id, name, load_attributes).await
+            }
+            Some(ResolvedPath::File { .. }) => Err(CatalogError::Invalid("路径中间分量不是目录")),
+            None => Ok(None),
+        };
+    }
+    resolve_active_path_at_mode(tr, namespace, components, load_attributes).await
+}
+
+async fn resolve_read_child_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    parent: Uuid,
+    name: &[u8],
+    load_attributes: bool,
+) -> Result<Option<ResolvedPath>> {
+    if let Some(candidate) =
+        published_target_at(tr, namespace, parent, name, load_attributes).await?
+    {
+        return Ok(Some(candidate));
+    }
+    let Some((id, node)) = path_child_at(tr, namespace, parent, name, true).await? else {
+        return Ok(None);
+    };
+    resolve_node_at(tr, namespace, id, node, true, load_attributes).await
 }
 
 pub(super) async fn resolve_active_path_at(
@@ -1441,30 +1492,56 @@ pub(super) async fn resolve_path_at_mode(
         if node.kind != NodeKind::Directory {
             return Err(CatalogError::Invalid("路径中间分量不是目录"));
         }
-        let Some(child) = tr
-            .get(&child_key(namespace, id, component), snapshot)
-            .await?
+        let Some((child_id, child_node)) =
+            path_child_at(tr, namespace, id, component, snapshot).await?
         else {
-            if requests::prefix_has_rows(tr, &unavailable_volume_prefix(namespace)).await? {
-                return Err(CatalogError::Incomplete);
-            }
             return Ok(None);
         };
-        let child_id = uuid_from(&child)?;
-        if child_id.is_nil() {
-            return Err(CatalogError::Corrupt("目录项指向根节点"));
-        }
-        let raw = tr
-            .get(&node_key(namespace, child_id), snapshot)
-            .await?
-            .ok_or(CatalogError::Corrupt("目录项指向缺失 inode"))?;
-        let child_node = decode_node(&raw)?;
-        if child_node.parent != id || child_node.name != component {
-            return Err(CatalogError::Corrupt("目录项与 inode 不一致"));
-        }
         id = child_id;
         node = child_node;
     }
+    resolve_node_at(tr, namespace, id, node, snapshot, load_attributes).await
+}
+
+async fn path_child_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    parent: Uuid,
+    name: &[u8],
+    snapshot: bool,
+) -> Result<Option<(Uuid, Node)>> {
+    let Some(child) = tr
+        .get(&child_key(namespace, parent, name), snapshot)
+        .await?
+    else {
+        if requests::prefix_has_rows(tr, &unavailable_volume_prefix(namespace)).await? {
+            return Err(CatalogError::Incomplete);
+        }
+        return Ok(None);
+    };
+    let child_id = uuid_from(&child)?;
+    if child_id.is_nil() {
+        return Err(CatalogError::Corrupt("目录项指向根节点"));
+    }
+    let raw = tr
+        .get(&node_key(namespace, child_id), snapshot)
+        .await?
+        .ok_or(CatalogError::Corrupt("目录项指向缺失 inode"))?;
+    let child_node = decode_node(&raw)?;
+    if child_node.parent != parent || child_node.name != name {
+        return Err(CatalogError::Corrupt("目录项与 inode 不一致"));
+    }
+    Ok(Some((child_id, child_node)))
+}
+
+async fn resolve_node_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    id: Uuid,
+    node: Node,
+    snapshot: bool,
+    load_attributes: bool,
+) -> Result<Option<ResolvedPath>> {
     let _ = load_attributes;
     if node.kind == NodeKind::Directory {
         if tr.get(&head_key(namespace, id), snapshot).await?.is_some() {
