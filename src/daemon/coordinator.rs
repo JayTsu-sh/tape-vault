@@ -215,6 +215,10 @@ impl Coordinator {
         self.scope = Some(scope);
     }
 
+    pub(super) fn set_activity_waker(&self, wake: Sender<super::net::NodeInput>) {
+        self.permission.set_activity_waker(wake);
+    }
+
     pub(super) fn placement_input(&self, ctl: &ControlState) -> placement::Library {
         let now = Instant::now();
         placement::Library {
