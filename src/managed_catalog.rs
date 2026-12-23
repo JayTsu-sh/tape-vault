@@ -132,9 +132,11 @@ mod requests;
 mod reservation;
 pub(crate) use reservation::BodyAppendAdmission;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) use reservation::MAX_DEFERRED_GROUP_FILES;
+#[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(crate) use reservation::{
-    DeferredBodyRecovery, RecordedDeferredCheckpoint, SealedDeferredCheckpoint,
-    SettledDeferredCheckpoint,
+    DeferredBodyRecovery, PreparedDeferredMember, RecordedDeferredCheckpoint,
+    SealedDeferredCheckpoint, SettledDeferredCheckpoint,
 };
 mod retired_nodes;
 mod upload;

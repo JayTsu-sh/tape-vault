@@ -1535,31 +1535,32 @@ pub(in crate::daemon) fn deferred_put_name_selected(volume: Uuid, name: &[u8]) -
 /// Single aligned new-file path. The returned identity is the unchanged
 /// physical base; the logical success has already been confirmed in FDB.
 #[cfg(feature = "hardware-fault-tests")]
-pub(in crate::daemon) async fn append_deferred_active_file(
+pub(in crate::daemon) async fn append_deferred_active_group(
     catalog: &ManagedCatalog,
     mut volume: LtfsVolume<'_>,
     route: ActiveLibraryRoute,
-    upload: &ActiveMediaUpload,
+    uploads: &[ActiveMediaUpload],
     max_attributes_bytes: usize,
 ) -> Result<(
     ActiveIndexIdentity,
     Option<Box<crate::ltfs::volume::DeferredVolumeSession>>,
 )> {
-    let intent = &upload.intent;
-    if !deferred_put_selected(intent) || !volume.supports_deferred_execution() {
+    let intent = &uploads
+        .first()
+        .ok_or_else(|| TapeError::Catalog("延迟正文组为空".into()))?
+        .intent;
+    if uploads
+        .iter()
+        .any(|upload| !deferred_put_selected(&upload.intent))
+        || !volume.supports_deferred_execution()
+    {
         return Err(TapeError::Refused {
             reason: "延迟正文未取得实验卷及当前执行许可".into(),
         });
     }
     let previous = ActiveIndexIdentity::from(volume.verified_committed_index_construct()?);
     let batch = Uuid::new_v4();
-    let paths = paths_for_batch(
-        intent.volume_id,
-        previous.generation,
-        batch,
-        std::slice::from_ref(upload),
-    )?;
-    let path = &paths[0];
+    let paths = paths_for_batch(intent.volume_id, previous.generation, batch, uploads)?;
     if catalog
         .observed_active_volume_index(&intent.library_serial, intent.volume_id)
         .await
@@ -1568,10 +1569,12 @@ pub(in crate::daemon) async fn append_deferred_active_file(
     {
         return Err(TapeError::Catalog("延迟正文原卷物理索引不同".into()));
     }
-    catalog
-        .check_active_upload_intent_gate(route, intent)
-        .await
-        .map_err(|e| catalog_error("延迟正文池准入", e))?;
+    for upload in uploads {
+        catalog
+            .check_active_upload_intent_gate(route, &upload.intent)
+            .await
+            .map_err(|e| catalog_error("延迟正文池准入", e))?;
+    }
     require_media_io(
         catalog,
         &intent.library_serial,
@@ -1598,98 +1601,129 @@ pub(in crate::daemon) async fn append_deferred_active_file(
         .await
         .map_err(|e| catalog_error("延迟正文文件数", e))?;
     if count != index_file_count(volume.index())
-        || count >= policy.file_limit
-        || volume.index().find_file(path).is_some()
+        || count
+            .checked_add(uploads.len() as u64)
+            .is_none_or(|total| total > policy.file_limit)
+        || paths
+            .iter()
+            .any(|path| volume.index().find_file(path).is_some())
     {
         return Err(TapeError::Refused {
             reason: "延迟正文现有目录或文件数不满足准入".into(),
         });
     }
-    catalog
-        .check_s3_volume_parents(intent, volume.index())
-        .await
-        .map_err(|e| catalog_error("延迟正文父目录", e))?;
-    let metadata = capture_replacement_metadata(
-        catalog,
-        route,
-        std::slice::from_ref(upload),
-        max_attributes_bytes,
-    )
-    .await?;
-    let start = volume.body_append_start()?;
-    let admission = BodyAppendAdmission::new_deferred(route, batch, &start, intent)
-        .map_err(|e| catalog_error("延迟正文原范围", e))?;
-    // Validate the supported digest stream before reserving and writing media.
-    let mut reader = crate::managed_catalog::DeferredUploadDigests::new(
-        upload.source.open_body()?,
-        intent.expected_size,
-        intent.expected_digest,
-    )
-    .map_err(|e| catalog_error("延迟正文摘要", e))?;
-    upload.source.require_live()?;
-    expect_outcome(
-        "延迟正文原预约",
+    for upload in uploads {
         catalog
-            .reserve_active_body_file(intent, &admission)
+            .check_s3_volume_parents(&upload.intent, volume.index())
             .await
-            .map_err(|e| catalog_error("延迟正文原预约", e))?,
-        &[PublishOutcome::Registered],
-    )?;
+            .map_err(|e| catalog_error("延迟正文父目录", e))?;
+    }
+    let metadata =
+        capture_replacement_metadata(catalog, route, uploads, max_attributes_bytes).await?;
+    for ((upload, path), attributes) in uploads.iter().zip(&paths).zip(&metadata) {
+        crate::managed_catalog::PreparedDeferredMember::require_budget(
+            &volume,
+            path,
+            attributes.as_ref(),
+            upload.intent.expected_size,
+        )?;
+    }
+    let mut start = volume.body_append_start()?;
+    let reservation = start.reservation;
+    let mut admissions = Vec::with_capacity(uploads.len());
+    let mut readers = Vec::with_capacity(uploads.len());
+    for upload in uploads {
+        let intent = &upload.intent;
+        let admission = BodyAppendAdmission::new_deferred_group(route, batch, &start, intent)
+            .map_err(|e| catalog_error("延迟正文原范围", e))?;
+        start.block = admission.end_block();
+        admissions.push(admission);
+        // Open and validate all sources before any original group reservation.
+        readers.push(
+            crate::managed_catalog::DeferredUploadDigests::new(
+                upload.source.open_body()?,
+                intent.expected_size,
+                intent.expected_digest,
+            )
+            .map_err(|e| catalog_error("延迟正文摘要", e))?,
+        );
+    }
+    for upload in uploads {
+        upload.source.require_live()?;
+    }
+    catalog
+        .reserve_active_deferred_group(&admissions)
+        .await
+        .map_err(|e| catalog_error("延迟正文组原预约", e))?;
     let cap = match std::env::var("TAPE_RS_WRITE_BATCH_MIB").as_deref() {
         Ok("0") => 0,
         Ok("2") => 2,
         Ok("4") => 4,
         _ => 8,
     };
-    if upload.source.is_direct() {
-        volume.set_hash_policy(crate::ltfs::volume::HashPolicy {
-            md5: true,
-            sha256: true,
-        });
-    }
-    volume.append_deferred_managed_file(
-        path,
-        &mut reader,
-        metadata[0].as_ref(),
-        intent.expected_size,
-        cap,
-        start.reservation,
-    )?;
-    let digests = match reader.finish() {
-        Ok(digests) => digests,
-        Err(error) => {
-            volume.retain_deferred_body_attempt(start.reservation);
-            return Err(catalog_error("延迟正文摘要确认", error));
+    let result = async {
+        let mut previous_view = volume.index().clone();
+        let mut members = Vec::with_capacity(uploads.len());
+        for (i, mut reader) in readers.into_iter().enumerate() {
+            let upload = &uploads[i];
+            let intent = &upload.intent;
+            let path = &paths[i];
+            if upload.source.is_direct() {
+                volume.set_hash_policy(crate::ltfs::volume::HashPolicy {
+                    md5: true,
+                    sha256: true,
+                });
+            }
+            upload.source.require_live()?;
+            volume.append_deferred_managed_file(
+                path,
+                &mut reader,
+                metadata[i].as_ref(),
+                intent.expected_size,
+                cap,
+                reservation,
+            )?;
+            let digests = reader
+                .finish()
+                .map_err(|e| catalog_error("延迟正文摘要确认", e))?;
+            let prepared = prepare_active_file(&volume, path, intent)
+                .map_err(|e| catalog_error("延迟正文物理收据", e))?;
+            let written = admissions[i].require_written(&volume, path, &prepared.receipt)?;
+            members.push(crate::managed_catalog::PreparedDeferredMember::capture(
+                written,
+                &volume,
+                &previous_view,
+                digests,
+            )?);
+            previous_view = volume.staged_index().clone();
         }
-    };
-    let prepared = match prepare_active_file(&volume, path, intent) {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            volume.retain_deferred_body_attempt(start.reservation);
-            return Err(catalog_error("延迟正文物理收据", error));
-        }
-    };
-    let written = match admission.require_written(&volume, path, &prepared.receipt) {
-        Ok(written) => written,
-        Err(error) => {
-            volume.retain_deferred_body_attempt(start.reservation);
-            return Err(error);
-        }
-    };
-    catalog
-        .register_deferred_body(written, &mut volume, &digests)
-        .await?;
-    expect_outcome(
-        "延迟正文 FDB 发布",
         catalog
-            .publish_registered_deferred_body(intent)
+            .register_deferred_group(&mut volume, &members)
+            .await?;
+        let outcomes = catalog
+            .publish_deferred_group(intent)
             .await
-            .map_err(|e| catalog_error("延迟正文发布", e))?,
-        &[
-            PublishOutcome::Applied(1),
-            PublishOutcome::AlreadyApplied(1),
-        ],
-    )?;
+            .map_err(|e| catalog_error("延迟正文组 FDB 发布", e))?;
+        if outcomes.len() != uploads.len() {
+            return Err(TapeError::Catalog("延迟正文组发布成员数不同".into()));
+        }
+        for outcome in outcomes {
+            expect_outcome(
+                "延迟正文 FDB 发布",
+                outcome,
+                &[
+                    PublishOutcome::Applied(1),
+                    PublishOutcome::AlreadyApplied(1),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        volume.retain_deferred_body_attempt(reservation);
+        return Err(error);
+    }
     Ok((previous, volume.into_deferred_session().map(Box::new)))
 }
 

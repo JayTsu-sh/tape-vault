@@ -1937,13 +1937,20 @@ impl<'a> LtfsVolume<'a> {
         &mut self,
         plan: crate::managed_catalog::DeferredBodyRecovery,
     ) -> Result<()> {
-        let (baseline, working, extent, end, digest, source_proof, after_view) = plan.into_parts();
+        let (baseline, working, bodies, end, source_proof, after_view) = plan.into_parts();
         let refuse = || TapeError::RecoveryRestricted {
             reason: "延迟正文恢复的原物理基线或卷尾不同".into(),
         };
+        let (_, _, medium_before) = self.deferred_mount.ok_or_else(refuse)?;
+        let execution_guard = self.device.execution_guard();
         let current = crate::managed_catalog::ActiveIndexIdentity::from(
             self.verified_deferred_recovery_index_construct()?,
         );
+        if self.device.medium_change_token() != medium_before
+            || self.device.execution_guard() != execution_guard
+        {
+            return Err(refuse());
+        }
         let key = self.reservation_guard.ok_or_else(refuse)?;
         let last = self.recovery.dp.last_index.as_ref().ok_or_else(refuse)?;
         if self.deferred_recovery.is_some()
@@ -1959,22 +1966,34 @@ impl<'a> LtfsVolume<'a> {
                 .volume_lock_state
                 .as_deref()
                 .is_some_and(|value| value != "unlocked")
-            || extent.partition != self.label.data_partition
-            || extent.byte_offset != 0
-            || extent.file_offset != 0
-            || extent.byte_count == 0
-            || !extent.byte_count.is_multiple_of(u64::from(self.block_size))
-            || last.end_block.checked_add(1) != Some(extent.start_block)
-            || extent
-                .start_block
-                .checked_add(extent.byte_count / u64::from(self.block_size))
-                != Some(end)
             || self.recovery.dp.eod != end
             || self.p1_write_head != end
             || working.volume_uuid != self.index.volume_uuid
             || working.generation != self.index.generation
             || working.self_location != self.index.self_location
         {
+            return Err(refuse());
+        }
+        // The recovered members must exactly cover the entire original
+        // unindexed tail in physical append order. Check all geometry before
+        // issuing a positioning or data operation.
+        let start = last.end_block.checked_add(1).ok_or_else(refuse)?;
+        let mut next = start;
+        for (extent, _) in &bodies {
+            if extent.partition != self.label.data_partition
+                || extent.byte_offset != 0
+                || extent.file_offset != 0
+                || extent.byte_count == 0
+                || !extent.byte_count.is_multiple_of(u64::from(self.block_size))
+                || extent.start_block != next
+            {
+                return Err(refuse());
+            }
+            next = next
+                .checked_add(extent.byte_count / u64::from(self.block_size))
+                .ok_or_else(refuse)?;
+        }
+        if bodies.is_empty() || next != end {
             return Err(refuse());
         }
         let mut ip_data = false;
@@ -1990,26 +2009,45 @@ impl<'a> LtfsVolume<'a> {
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, key)?;
         self.drive.deferred_locate(1, None)?;
         self.drive.deferred_position(1, end)?;
-        self.drive.deferred_locate(1, Some(extent.start_block))?;
-        self.drive.deferred_position(1, extent.start_block)?;
-        let mut hash = Sha256::new();
+        self.drive.deferred_locate(1, Some(start))?;
+        self.drive.deferred_position(1, start)?;
         let mut buffer = crate::scsi::buffer::TransferBuffer::new(self.block_size as usize);
-        for block in extent.start_block..end {
-            self.drive.deferred_read_record(buffer.as_mut_slice())?;
-            self.drive.deferred_position(1, block + 1)?;
-            hash.update(buffer.as_slice());
-        }
-        if <[u8; 32]>::from(hash.finalize()) != digest {
-            return Err(TapeError::ReadIntegrity(
-                "延迟正文恢复读回与原 SHA-256 不符",
-            ));
+        for (extent, digest) in bodies {
+            let mut hash = Sha256::new();
+            let member_end = extent.start_block + extent.byte_count / u64::from(self.block_size);
+            for block in extent.start_block..member_end {
+                self.drive.deferred_read_record(buffer.as_mut_slice())?;
+                self.drive.deferred_position(1, block + 1)?;
+                hash.update(buffer.as_slice());
+            }
+            if <[u8; 32]>::from(hash.finalize()) != digest {
+                return Err(TapeError::ReadIntegrity(
+                    "延迟正文恢复读回与原 SHA-256 不符",
+                ));
+            }
         }
         self.drive.deferred_locate(1, None)?;
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, key)?;
         self.drive.deferred_position(1, end)?;
+        if self.device.medium_change_token() != medium_before
+            || self.device.execution_guard() != execution_guard
+        {
+            return Err(TapeError::ReadIntegrity(
+                "延迟正文恢复读取期间介质或许可改变",
+            ));
+        }
         self.drive.deferred_body_barrier()?;
+        // The known successful WFM0 may advance the device evidence.
+        let medium_token = self.device.medium_change_token();
+        let device_epoch = self.device.session_epoch();
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, key)?;
         self.drive.deferred_position(1, end)?;
+        if self.device.medium_change_token() != medium_token
+            || self.device.session_epoch() != device_epoch
+            || self.device.execution_guard() != execution_guard
+        {
+            return Err(TapeError::ReadIntegrity("延迟正文恢复屏障后介质或许可改变"));
+        }
         self.working = working;
         self.writable = true;
         self.restricted_reason = None;
@@ -2018,11 +2056,11 @@ impl<'a> LtfsVolume<'a> {
             source_proof,
             after_view,
             reservation: key,
-            device_epoch: self.device.session_epoch(),
-            medium_token: self.device.medium_change_token(),
+            device_epoch,
+            medium_token,
             physical_done: false,
             continuous: false,
-            execution_guard: self.device.execution_guard(),
+            execution_guard,
         });
         Ok(())
     }

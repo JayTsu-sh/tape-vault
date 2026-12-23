@@ -11,7 +11,8 @@ pub(crate) use checkpoint::{
 pub(in crate::managed_catalog) use checkpoint::{
     require_deferred_maintenance_history_at, require_history_plan_at,
 };
-pub(crate) use debt::DeferredBodyRecovery;
+pub(super) use debt::group_key;
+pub(crate) use debt::{DeferredBodyRecovery, PreparedDeferredMember};
 const SUBTYPE: u8 = 11;
 const DOMAIN: &[u8] = b"tape-rs/durable-body-proof/1";
 
@@ -233,7 +234,7 @@ impl DurableBodyEvidence {
     }
 }
 
-fn key_for(intent: &ActiveFileIntent) -> Vec<u8> {
+pub(super) fn key_for(intent: &ActiveFileIntent) -> Vec<u8> {
     record_key_for(intent, SUBTYPE)
 }
 

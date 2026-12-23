@@ -979,14 +979,16 @@ async fn run_deferred_body_execution() {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let c = ManagedCatalog::open(Some(&cluster)).unwrap();
-    for (lost_authority, lost_publication, hot, aged_ip, hot_fault, partial_abort) in [
-        (true, false, false, false, false, false),
-        (false, false, false, false, false, false),
-        (false, true, false, false, false, false),
-        (false, false, true, false, false, false),
-        (false, false, true, true, false, false),
-        (false, false, true, false, true, false),
-        (false, false, false, false, false, true),
+    for (lost_authority, lost_publication, hot, aged_ip, hot_fault, partial_abort, group) in [
+        (true, false, false, false, false, false, false),
+        (false, false, false, false, false, false, false),
+        (false, true, false, false, false, false, false),
+        (false, false, true, false, false, false, false),
+        (false, false, true, true, false, false, false),
+        (false, false, true, false, true, false, false),
+        (false, false, false, false, false, true, false),
+        (false, false, true, false, false, false, true),
+        (false, true, false, false, false, false, true),
     ] {
         let (serial, route, pool) = fixture(&c).await;
         let namespace = route.route.namespace;
@@ -1086,6 +1088,230 @@ async fn run_deferred_body_execution() {
         c.record_drive_write_space(&serial, route, epoch, base.into(), 8 << 30)
             .await
             .unwrap();
+        if group {
+            let batch = Uuid::new_v4();
+            let mut start = volume.body_append_start().unwrap();
+            let mut sources = Vec::new();
+            let mut intents = Vec::new();
+            let mut admissions = Vec::new();
+            let member_count = if hot {
+                crate::managed_catalog::MAX_DEFERRED_GROUP_FILES
+            } else {
+                3
+            };
+            for member in 0..member_count {
+                let data = vec![0x40 + member as u8; (member % 2 + 1) * start.block_size as usize];
+                let spec = ActiveUploadSpec {
+                    pool_id: pool.id,
+                    path: format!("/group-{member}").into_bytes(),
+                    operation_id: Uuid::new_v4(),
+                    expected_version: None,
+                    size: data.len() as u64,
+                    digest: ContentDigest::Sha256(Sha256::digest(&data).into()),
+                };
+                let intent = c
+                    .prepare_active_upload(&serial, route, epoch, barcode, &spec)
+                    .await
+                    .unwrap();
+                let admission = crate::managed_catalog::BodyAppendAdmission::new_deferred_group(
+                    route, batch, &start, &intent,
+                )
+                .unwrap();
+                start.block = admission.end_block();
+                sources.push(data);
+                intents.push(intent);
+                admissions.push(admission);
+            }
+            // The second member fails at actual logical reservation, after the
+            // first was staged in the same transaction. No prefix may commit.
+            let mut conflict = intents[1].clone();
+            conflict.parent = Uuid::new_v4();
+            let mut conflict_start = volume.body_append_start().unwrap();
+            conflict_start.block = admissions[0].end_block();
+            let conflicting = crate::managed_catalog::BodyAppendAdmission::new_deferred_group(
+                route,
+                batch,
+                &conflict_start,
+                &conflict,
+            )
+            .unwrap();
+            let first = admissions[0].clone();
+            assert!(
+                c.reserve_active_deferred_group(&[first, conflicting])
+                    .await
+                    .is_err()
+            );
+            assert!(
+                c.pending_deferred_body(&serial, route, epoch, volume_id, reservation)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            c.reserve_active_deferred_group(&admissions).await.unwrap();
+            assert!(
+                c.reserve_active_deferred_group(&admissions[..1])
+                    .await
+                    .is_err()
+            );
+            c.reserve_active_deferred_group(&admissions).await.unwrap();
+            assert_eq!(
+                c.pending_deferred_body(&serial, route, epoch, volume_id, reservation)
+                    .await
+                    .unwrap(),
+                Some(intents[0].clone())
+            );
+            let before = device.command_log().len();
+            let mut previous = volume.index().clone();
+            let mut members = Vec::new();
+            for ((source, intent), admission) in sources.iter().zip(&intents).zip(&admissions) {
+                let path = intent.ltfs_path().unwrap();
+                let mut reader = crate::managed_catalog::DeferredUploadDigests::new(
+                    &source[..],
+                    intent.expected_size,
+                    intent.expected_digest,
+                )
+                .unwrap();
+                volume
+                    .append_deferred_managed_file(
+                        &path,
+                        &mut reader,
+                        None,
+                        intent.expected_size,
+                        8,
+                        reservation,
+                    )
+                    .unwrap();
+                let digests = reader.finish().unwrap();
+                let prepared =
+                    crate::managed_catalog::prepare_active_file(&volume, &path, intent).unwrap();
+                let written = admission
+                    .require_written(&volume, &path, &prepared.receipt)
+                    .unwrap();
+                members.push(
+                    crate::managed_catalog::PreparedDeferredMember::capture(
+                        written, &volume, &previous, digests,
+                    )
+                    .unwrap(),
+                );
+                previous = volume.staged_index().clone();
+            }
+            c.register_deferred_group(&mut volume, &members)
+                .await
+                .unwrap();
+            assert!(c.reserve_active_deferred_group(&admissions).await.is_err());
+            assert_eq!(
+                device.command_log()[before..]
+                    .iter()
+                    .filter(|&&opcode| opcode == crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                c.observed_active_volume_index(&serial, volume_id)
+                    .await
+                    .unwrap(),
+                base.into()
+            );
+            let settled = if hot {
+                let conflict = child_key(namespace, intents[1].parent, &intents[1].name);
+                let tr = c.db.create_trx().unwrap();
+                tr.set(&conflict, Uuid::new_v4().as_bytes());
+                tr.commit().await.unwrap();
+                assert!(c.publish_deferred_group(&intents[0]).await.is_err());
+                assert!(
+                    c.active_upload_result(&intents[0].request(), route)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                let tr = c.db.create_trx().unwrap();
+                tr.clear(&conflict);
+                tr.commit().await.unwrap();
+                assert_eq!(
+                    c.publish_deferred_group(&intents[0]).await.unwrap(),
+                    vec![PublishOutcome::Applied(1); member_count]
+                );
+                for intent in &intents {
+                    assert_eq!(
+                        c.active_upload_result(&intent.request(), route)
+                            .await
+                            .unwrap(),
+                        Some(PublishOutcome::AlreadyApplied(1))
+                    );
+                }
+                let session = volume.into_deferred_session().unwrap();
+                let mut volume = session.resume(&device, reservation).unwrap();
+                let before = device.command_log().len();
+                let (settled, _) = Box::pin(c.checkpoint_continuous_deferred_body(
+                    &intents[0],
+                    route,
+                    epoch,
+                    reservation,
+                    &mut volume,
+                ))
+                .await
+                .unwrap();
+                assert!(
+                    !device.command_log()[before..].contains(&crate::scsi::cdb::opcode::READ_6)
+                );
+                settled
+            } else {
+                drop(volume);
+                library.power_cut();
+                fence(&device, reservation).unwrap();
+                let original = library.cartridge(barcode).unwrap();
+                let settled = Box::pin(c.checkpoint_published_deferred_body(
+                    &intents[0],
+                    route,
+                    epoch,
+                    reservation,
+                    &device,
+                ))
+                .await
+                .unwrap();
+                let actual = library.cartridge(barcode).unwrap();
+                assert_eq!(
+                    actual.partitions[1].objects[..original.partitions[1].objects.len()],
+                    original.partitions[1].objects
+                );
+                settled
+            };
+            assert_eq!(settled.generation, base.generation + 1);
+            assert_eq!(
+                c.observed_active_volume_index(&serial, volume_id)
+                    .await
+                    .unwrap(),
+                settled
+            );
+            assert_eq!(
+                c.active_volume_file_count(&serial, route, epoch, volume_id)
+                    .await
+                    .unwrap(),
+                member_count as u64
+            );
+            assert!(
+                c.pending_deferred_body(&serial, route, epoch, volume_id, reservation)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let mounted = LtfsVolume::mount(&device).unwrap();
+            for (source, intent) in sources.iter().zip(&intents) {
+                assert_eq!(
+                    c.active_upload_result(&intent.request(), route)
+                        .await
+                        .unwrap(),
+                    Some(PublishOutcome::AlreadyApplied(1))
+                );
+                let mut actual = Vec::new();
+                mounted
+                    .read_file_to_writer(&intent.ltfs_path().unwrap(), &mut actual)
+                    .unwrap();
+                assert_eq!(actual, *source);
+            }
+            std::fs::remove_dir_all(root).unwrap();
+            continue;
+        }
         let data = vec![0x5a; 8 << 20];
         let spec = ActiveUploadSpec {
             pool_id: pool.id,

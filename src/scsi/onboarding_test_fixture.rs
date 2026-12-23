@@ -257,6 +257,8 @@ impl LibState {
 /// 故障注入动作。
 #[derive(Debug, Clone)]
 pub enum FaultAction {
+    /// Shared medium evidence changes while the original read succeeds.
+    InvalidateMediumEvidence,
     /// 返回 CHECK CONDITION 与指定 sense。
     CheckCondition { sense_key: u8, asc: u8, ascq: u8 },
     /// 返回 `TapeError::ScsiHost`。
@@ -701,33 +703,40 @@ impl SimTransport {
             lock(&self.lib).move_commands += 1;
         }
         if let Some(action) = self.take_fault(op) {
-            if changes_content(cdb, data_in)
-                || matches!(
-                    &action,
-                    FaultAction::HostError(_)
-                        | FaultAction::Busy
-                        | FaultAction::CheckCondition { sense_key: 6, .. }
-                )
-            {
+            if matches!(&action, FaultAction::InvalidateMediumEvidence) {
                 lock(&self.lib).invalidate_change_evidence();
+            } else {
+                if changes_content(cdb, data_in)
+                    || matches!(
+                        &action,
+                        FaultAction::HostError(_)
+                            | FaultAction::Busy
+                            | FaultAction::CheckCondition { sense_key: 6, .. }
+                    )
+                {
+                    lock(&self.lib).invalidate_change_evidence();
+                }
+                return match action {
+                    FaultAction::CheckCondition {
+                        sense_key,
+                        asc,
+                        ascq,
+                    } => finish_command(
+                        0x02,
+                        SenseInfo::from_bytes(&sense_bytes(sense_key, asc, ascq)),
+                        0,
+                        0,
+                        &self.identity,
+                    ),
+                    FaultAction::InvalidateMediumEvidence => {
+                        unreachable!("handled before fault return")
+                    }
+                    FaultAction::HostError(h) => Err(TapeError::ScsiHost(h)),
+                    FaultAction::Busy => Err(TapeError::Busy {
+                        device: self.identity.clone(),
+                    }),
+                };
             }
-            return match action {
-                FaultAction::CheckCondition {
-                    sense_key,
-                    asc,
-                    ascq,
-                } => finish_command(
-                    0x02,
-                    SenseInfo::from_bytes(&sense_bytes(sense_key, asc, ascq)),
-                    0,
-                    0,
-                    &self.identity,
-                ),
-                FaultAction::HostError(h) => Err(TapeError::ScsiHost(h)),
-                FaultAction::Busy => Err(TapeError::Busy {
-                    device: self.identity.clone(),
-                }),
-            };
         }
         let mut st = lock(&self.lib);
         let outcome = match self.target {
