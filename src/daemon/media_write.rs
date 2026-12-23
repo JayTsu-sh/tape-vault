@@ -27,9 +27,10 @@ use crate::managed_catalog::{
     ActiveBatchOutcome, ActiveBatchPhase, ActiveCompactionOutcome, ActiveFileIntent,
     ActiveFinalizationOutcome, ActiveIndexIdentity, ActiveIndexOutcome, ActiveLibraryRoute,
     ActiveMaterializationOutcome, ActiveOwnerOutcome, ActivePreparationOutcome,
-    ActivePublicationOutcome, ActiveRecoveryOutcome, CommitReceipt, CommittedLayoutSource,
-    ContentDigest, ManagedCatalog, PreparedActiveFile, PublishOutcome, ResolvedPath,
-    UploadChunkDigests, pool_catalog_path, prepare_active_file, prepare_committed_active_file,
+    ActivePublicationOutcome, ActiveRecoveryOutcome, BodyAppendAdmission, CommitReceipt,
+    CommittedLayoutSource, ContentDigest, ManagedCatalog, PreparedActiveFile, PublishOutcome,
+    ResolvedPath, UploadChunkDigests, pool_catalog_path, prepare_active_file,
+    prepare_committed_active_file,
 };
 use crate::scsi::reservation::ReservationKey;
 
@@ -1447,10 +1448,49 @@ async fn capture_replacement_metadata(
 /// before appending; each reservation rechecks the original inode/version.
 pub async fn commit_active_media_batch<'a>(
     catalog: &ManagedCatalog,
+    volume: LtfsVolume<'a>,
+    batch_id: Uuid,
+    uploads: &[ActiveMediaUpload],
+    max_attributes_bytes: usize,
+) -> Result<ActiveMediaCommit<'a>> {
+    commit_active_media_batch_in(
+        catalog,
+        volume,
+        batch_id,
+        uploads,
+        max_attributes_bytes,
+        false,
+    )
+    .await
+}
+
+/// Ordinary drive owners use the durable body range for eligible single-file
+/// appends. Reclaim destinations retain their distinct admission protocol.
+pub(in crate::daemon) async fn commit_active_drive_media_batch<'a>(
+    catalog: &ManagedCatalog,
+    volume: LtfsVolume<'a>,
+    batch_id: Uuid,
+    uploads: &[ActiveMediaUpload],
+    max_attributes_bytes: usize,
+) -> Result<ActiveMediaCommit<'a>> {
+    commit_active_media_batch_in(
+        catalog,
+        volume,
+        batch_id,
+        uploads,
+        max_attributes_bytes,
+        true,
+    )
+    .await
+}
+
+async fn commit_active_media_batch_in<'a>(
+    catalog: &ManagedCatalog,
     mut volume: LtfsVolume<'a>,
     batch_id: Uuid,
     uploads: &[ActiveMediaUpload],
     max_attributes_bytes: usize,
+    allow_body_admission: bool,
 ) -> Result<ActiveMediaCommit<'a>> {
     if max_attributes_bytes == 0 {
         return Err(TapeError::Catalog("覆盖属性字节预算必须大于零".into()));
@@ -1534,12 +1574,30 @@ pub async fn commit_active_media_batch<'a>(
         capture_replacement_metadata(catalog, route, uploads, max_attributes_bytes).await?;
     let mut files = Vec::with_capacity(uploads.len());
     for ((upload, path), metadata) in uploads.iter().zip(&physical_paths).zip(replacements) {
+        let body = if allow_body_admission
+            && uploads.len() == 1
+            && volume.block_size() as usize == crate::tape::commands::BATCH_RECORD_BYTES
+            && BodyAppendAdmission::eligible(&upload.intent)
+        {
+            Some(
+                BodyAppendAdmission::new(
+                    route,
+                    batch_id,
+                    &volume.body_append_start()?,
+                    &upload.intent,
+                )
+                .map_err(|error| catalog_error("正文原范围准入", error))?,
+            )
+        } else {
+            None
+        };
+        let reserved = match &body {
+            Some(body) => catalog.reserve_active_body_file(&upload.intent, body).await,
+            None => catalog.reserve_active_file(&upload.intent).await,
+        };
         expect_outcome(
             "写前预约",
-            catalog
-                .reserve_active_file(&upload.intent)
-                .await
-                .map_err(|error| pool_gate_error("写前预约", pool_id, error))?,
+            reserved.map_err(|error| pool_gate_error("写前预约", pool_id, error))?,
             &[PublishOutcome::Registered],
         )?;
         let mut spool = UploadChunkDigests::new(
@@ -1577,12 +1635,20 @@ pub async fn commit_active_media_batch<'a>(
         };
         let prepared = prepare_active_file(&volume, path, &upload.intent)
             .map_err(|error| catalog_error("核对物理收据", error))?;
+        let completed = match &body {
+            Some(body) => {
+                let proof = body.require_written(&volume, path, &prepared.receipt)?;
+                catalog.complete_active_body_file(proof, &digests).await
+            }
+            None => {
+                catalog
+                    .complete_active_file_with_digests(&prepared.receipt, &digests)
+                    .await
+            }
+        };
         expect_outcome(
             "升级物理收据",
-            catalog
-                .complete_active_file_with_digests(&prepared.receipt, &digests)
-                .await
-                .map_err(|error| catalog_error("升级物理收据", error))?,
+            completed.map_err(|error| catalog_error("升级物理收据", error))?,
             &[PublishOutcome::Registered],
         )?;
         files.push(prepared);

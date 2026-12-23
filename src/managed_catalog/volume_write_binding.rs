@@ -132,6 +132,27 @@ pub(super) async fn next_epoch_at(tr: &Transaction, ns: Uuid) -> Result<(Vec<u8>
     Ok((key, next))
 }
 
+/// The physical reservation recorded at body admission must be the exact
+/// claim of the current, recovered volume writer.
+pub(super) async fn require_body_reservation_at(
+    tr: &Transaction,
+    intent: &ActiveFileIntent,
+    reservation: crate::scsi::reservation::ReservationKey,
+) -> Result<()> {
+    if !is_drive_epoch(intent.owner_epoch)
+        || !writer_at(tr, intent.namespace, intent.volume_id)
+            .await?
+            .is_some_and(|writer| {
+                writer.epoch == intent.owner_epoch
+                    && !writer.recovering
+                    && writer.claim.reservation() == reservation
+            })
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
+    Ok(())
+}
+
 pub(super) async fn volume_has_writer(tr: &Transaction, ns: Uuid, volume: Uuid) -> Result<bool> {
     Ok(writer_at(tr, ns, volume).await?.is_some())
 }

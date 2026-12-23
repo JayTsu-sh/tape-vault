@@ -114,6 +114,17 @@ impl CommittedIndexConstruct {
     }
 }
 
+/// Original position and current hardware reservation for a clean append.
+#[cfg(feature = "fdb")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BodyBatchStart {
+    pub index: CommittedIndexConstruct,
+    pub partition: char,
+    pub block_size: u32,
+    pub block: u64,
+    pub reservation: crate::scsi::reservation::ReservationKey,
+}
+
 pub struct LtfsVolume<'a> {
     device: &'a dyn crate::scsi::transport::ScsiTransport,
     drive: TapeDrive<'a>,
@@ -843,6 +854,39 @@ impl<'a> LtfsVolume<'a> {
     #[cfg(feature = "fdb")]
     pub(crate) fn staged_index(&self) -> &LtfsIndex {
         &self.working
+    }
+
+    /// Original clean append position under the current PR.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn body_append_start(&mut self) -> Result<BodyBatchStart> {
+        let index = self.verified_committed_index_construct()?;
+        let reservation = self.reservation_guard.expect("verified guarded volume");
+        crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+        Ok(BodyBatchStart {
+            index,
+            partition: self.label.data_partition,
+            block_size: self.block_size,
+            block: self.p1_write_head,
+            reservation,
+        })
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) fn append_position(&self) -> u64 {
+        self.p1_write_head
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) fn require_body_append_end(
+        &self,
+        reservation: crate::scsi::reservation::ReservationKey,
+        end_block: u64,
+    ) -> Result<()> {
+        if self.reservation_guard != Some(reservation) || self.p1_write_head != end_block {
+            return Err(TapeError::NotReady("正文实际末块或预留身份不符".into()));
+        }
+        crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+        self.drive.require_exact_position(1, end_block)
     }
 
     /// S4 index identity from the last successful sync or a verified mount.
