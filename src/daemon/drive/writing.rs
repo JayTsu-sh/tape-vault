@@ -813,6 +813,11 @@ impl Worker {
                         request,
                         control.storage.download_bytes,
                     )?;
+                } else {
+                    write
+                        .body
+                        .prime_direct()
+                        .map_err(|error| ReadError::Failed(error.to_string()))?;
                 }
                 self.prepare_intent(epoch, request, barcode, pool)
                     .await

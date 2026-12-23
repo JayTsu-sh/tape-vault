@@ -87,6 +87,14 @@ impl UploadSource {
     }
 
     #[cfg(feature = "hardware-fault-tests")]
+    fn require_live(&self) -> std::io::Result<()> {
+        match self {
+            Self::Spool(_) => Ok(()),
+            Self::Direct(body) => body.require_live(),
+        }
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
     fn open_body(&self) -> std::io::Result<Box<dyn std::io::Read + Send>> {
         match self {
             Self::Spool(path) => Ok(Box::new(BufReader::new(File::open(path)?))),
@@ -1618,6 +1626,7 @@ pub(in crate::daemon) async fn append_deferred_active_file(
         intent.expected_digest,
     )
     .map_err(|e| catalog_error("延迟正文摘要", e))?;
+    upload.source.require_live()?;
     expect_outcome(
         "延迟正文原预约",
         catalog

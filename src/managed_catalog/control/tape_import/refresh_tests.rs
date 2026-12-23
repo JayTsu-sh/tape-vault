@@ -979,13 +979,14 @@ async fn run_deferred_body_execution() {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let c = ManagedCatalog::open(Some(&cluster)).unwrap();
-    for (lost_authority, lost_publication, hot, aged_ip, hot_fault) in [
-        (true, false, false, false, false),
-        (false, false, false, false, false),
-        (false, true, false, false, false),
-        (false, false, true, false, false),
-        (false, false, true, true, false),
-        (false, false, true, false, true),
+    for (lost_authority, lost_publication, hot, aged_ip, hot_fault, partial_abort) in [
+        (true, false, false, false, false, false),
+        (false, false, false, false, false, false),
+        (false, true, false, false, false, false),
+        (false, false, true, false, false, false),
+        (false, false, true, true, false, false),
+        (false, false, true, false, true, false),
+        (false, false, false, false, false, true),
     ] {
         let (serial, route, pool) = fixture(&c).await;
         let namespace = route.route.namespace;
@@ -1097,6 +1098,44 @@ async fn run_deferred_body_execution() {
             .prepare_active_upload(&serial, route, epoch, barcode, &spec)
             .await
             .unwrap();
+        let before = device.command_log();
+        assert!(crate::daemon::executor::fixture_cancelled_direct_prime().is_err());
+        assert_eq!(before, device.command_log());
+        assert!(
+            c.pending_deferred_body(&serial, route, epoch, volume_id, reservation)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let abort_after_write: Option<Box<dyn Fn() -> bool + Send>> = if partial_abort {
+            let library = library.clone();
+            let original_blocks = library.cartridge(barcode).unwrap().partitions[1]
+                .objects
+                .len();
+            Some(Box::new(move || {
+                library.cartridge(barcode).unwrap().partitions[1]
+                    .objects
+                    .len()
+                    > original_blocks
+            }))
+        } else {
+            None
+        };
+        let (source, producer) =
+            crate::daemon::executor::fixture_direct_reader(data.clone(), abort_after_write);
+        let metadata =
+            crate::ltfs::volume::FileMetadata::replacement(vec![crate::ltfs::index::Xattr {
+                key: "tapers.s3.headers".into(),
+                value: "eyJ4LWFtei1tZXRhLXRlc3QiOiJkaXJlY3QifQ==".into(),
+                base64: true,
+            }]);
+        c.remember_s3_upload_metadata(route, epoch, &intent.request(), &metadata)
+            .await
+            .unwrap();
+        volume.set_hash_policy(crate::ltfs::volume::HashPolicy {
+            md5: true,
+            sha256: true,
+        });
         let start = volume.body_append_start().unwrap();
         let admission =
             BodyAppendAdmission::new_deferred(route, Uuid::new_v4(), &start, &intent).unwrap();
@@ -1127,15 +1166,64 @@ async fn run_deferred_body_execution() {
         }
         let path = intent.ltfs_path().unwrap();
         let mut reader = crate::managed_catalog::body_layouts::DeferredUploadDigests::new(
-            &data[..],
+            source,
             spec.size,
             spec.digest,
         )
         .unwrap();
-        volume
-            .append_managed_file(&path, &mut reader, None, spec.size, 8)
-            .unwrap();
+        let before_append = device.command_log().len();
+        let append = volume.append_managed_file(
+            &path,
+            &mut reader,
+            Some(&metadata),
+            spec.size,
+            if partial_abort { 0 } else { 8 },
+        );
+        if partial_abort {
+            assert!(append.is_err());
+            producer.join().unwrap();
+            assert!(
+                device.command_log()[before_append..].contains(&crate::scsi::cdb::opcode::WRITE_6)
+            );
+            assert_eq!(
+                c.pending_deferred_body(&serial, route, epoch, volume_id, reservation)
+                    .await
+                    .unwrap(),
+                Some(intent.clone())
+            );
+            assert!(c.publish_registered_deferred_body(&intent).await.is_err());
+            assert_eq!(
+                c.observed_active_volume_index(&serial, volume_id)
+                    .await
+                    .unwrap(),
+                base.into()
+            );
+            assert!(volume.sync().is_err());
+            std::fs::remove_dir_all(root).unwrap();
+            continue;
+        }
+        append.unwrap();
         let digests = reader.finish().unwrap();
+        producer.join().unwrap();
+        assert!(
+            volume
+                .staged_index()
+                .find_file(&path)
+                .unwrap()
+                .xattrs
+                .iter()
+                .any(|attr| attr.key == crate::ltfs::index::XATTR_MD5
+                    && attr.value == format!("{:x}", md5::Md5::digest(&data)))
+        );
+        assert!(
+            volume
+                .staged_index()
+                .find_file(&path)
+                .unwrap()
+                .xattrs
+                .iter()
+                .any(|attr| attr == &metadata.xattrs[0])
+        );
         let prepared =
             crate::managed_catalog::prepare_active_file(&volume, &path, &intent).unwrap();
         let ordinary_proof = admission

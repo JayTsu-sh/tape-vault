@@ -3,6 +3,8 @@
 use super::*;
 use crate::managed_catalog::ActiveFileRequest;
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug)]
 pub enum WriteBody {
@@ -24,6 +26,13 @@ impl WriteBody {
         }
     }
 
+    pub(in crate::daemon) fn prime_direct(&self) -> std::io::Result<()> {
+        match self {
+            Self::File(_) => Ok(()),
+            Self::Stream(body) => body.prime(),
+        }
+    }
+
     pub(in crate::daemon) fn media_source(&self) -> crate::daemon::media_write::UploadSource {
         use crate::daemon::media_write::UploadSource;
         match self {
@@ -34,24 +43,70 @@ impl WriteBody {
         }
     }
 
-    pub(in crate::daemon) fn stream() -> (Self, tokio::sync::mpsc::Sender<Option<Vec<u8>>>) {
+    pub(in crate::daemon) fn stream() -> (Self, DirectSender) {
         let (sender, receiver) = tokio::sync::mpsc::channel(2);
+        let cancelled = Arc::new(AtomicBool::new(false));
         let reader = DirectReader {
             receiver,
             block: std::io::Cursor::new(Vec::new()),
             eof: false,
+            cancelled: cancelled.clone(),
         };
         (
-            Self::Stream(DirectBody(std::sync::Arc::new(std::sync::Mutex::new(
-                Some(reader),
-            )))),
-            sender,
+            Self::Stream(DirectBody {
+                reader: Arc::new(Mutex::new(Some(reader))),
+                cancelled: cancelled.clone(),
+            }),
+            DirectSender {
+                sender,
+                cancelled,
+                verified: false,
+            },
         )
     }
 }
 
+pub(in crate::daemon) struct DirectSender {
+    sender: tokio::sync::mpsc::Sender<Option<Vec<u8>>>,
+    cancelled: Arc<AtomicBool>,
+    verified: bool,
+}
+
+impl DirectSender {
+    pub(in crate::daemon) async fn send_record(&self, record: Vec<u8>) -> std::io::Result<()> {
+        if record.len() != crate::tape::commands::BATCH_RECORD_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "直接上传正文记录长度无效",
+            ));
+        }
+        self.sender.send(Some(record)).await.map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "直接上传消费者已停止")
+        })
+    }
+
+    pub(in crate::daemon) async fn finish(mut self) -> std::io::Result<()> {
+        self.sender.send(None).await.map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "直接上传消费者已停止")
+        })?;
+        self.verified = true;
+        Ok(())
+    }
+}
+
+impl Drop for DirectSender {
+    fn drop(&mut self) {
+        if !self.verified {
+            self.cancelled.store(true, Ordering::Release);
+        }
+    }
+}
+
 #[derive(Clone)]
-pub struct DirectBody(std::sync::Arc<std::sync::Mutex<Option<DirectReader>>>);
+pub struct DirectBody {
+    reader: Arc<Mutex<Option<DirectReader>>>,
+    cancelled: Arc<AtomicBool>,
+}
 
 impl std::fmt::Debug for DirectBody {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -60,8 +115,43 @@ impl std::fmt::Debug for DirectBody {
 }
 
 impl DirectBody {
+    pub(in crate::daemon) fn require_live(&self) -> std::io::Result<()> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "直接上传已取消",
+            ));
+        }
+        Ok(())
+    }
+
+    /// No original media reservation may be created for an empty or already
+    /// cancelled stream. Retain exactly one complete record for the writer.
+    pub(in crate::daemon) fn prime(&self) -> std::io::Result<()> {
+        self.require_live()?;
+        let mut slot = self.reader.lock().unwrap_or_else(|err| err.into_inner());
+        let reader = slot
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("直接上传正文只能消费一次"))?;
+        if reader.block.get_ref().is_empty() {
+            match futures_executor::block_on(reader.receiver.recv()) {
+                Some(Some(record)) if record.len() == crate::tape::commands::BATCH_RECORD_BYTES => {
+                    reader.block = std::io::Cursor::new(record)
+                }
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "直接上传首记录未完整接收",
+                    ));
+                }
+            }
+        }
+        self.require_live()
+    }
+
     pub(in crate::daemon) fn open(&self) -> std::io::Result<Box<dyn std::io::Read + Send>> {
-        self.0
+        self.prime()?;
+        self.reader
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .take()
@@ -74,6 +164,7 @@ struct DirectReader {
     receiver: tokio::sync::mpsc::Receiver<Option<Vec<u8>>>,
     block: std::io::Cursor<Vec<u8>>,
     eof: bool,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl std::io::Read for DirectReader {
@@ -82,6 +173,12 @@ impl std::io::Read for DirectReader {
             return Ok(0);
         }
         loop {
+            if self.cancelled.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "直接上传已取消",
+                ));
+            }
             let read = self.block.read(buffer)?;
             if read != 0 {
                 return Ok(read);
@@ -247,6 +344,42 @@ mod tests {
             reply: value.reply,
         })
         .unwrap();
+    }
+
+    #[test]
+    fn cancelled_direct_input_is_rejected_before_media_admission() {
+        let (body, sender) = WriteBody::stream();
+        drop(sender);
+        assert_eq!(
+            body.prime_direct().unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        let (body, sender) = WriteBody::stream();
+        futures_executor::block_on(
+            sender.send_record(vec![1; crate::tape::commands::BATCH_RECORD_BYTES]),
+        )
+        .unwrap();
+        drop(sender);
+        assert_eq!(
+            body.prime_direct().unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        let (body, sender) = WriteBody::stream();
+        futures_executor::block_on(async {
+            sender
+                .send_record(vec![2; crate::tape::commands::BATCH_RECORD_BYTES])
+                .await
+                .unwrap();
+            sender.finish().await.unwrap();
+        });
+        body.prime_direct().unwrap();
+        let crate::daemon::media_write::UploadSource::Direct(body) = body.media_source() else {
+            panic!("direct body")
+        };
+        let mut reader = body.open().unwrap();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut bytes).unwrap();
+        assert_eq!(bytes, vec![2; crate::tape::commands::BATCH_RECORD_BYTES]);
     }
 
     #[test]

@@ -423,7 +423,10 @@ fn direct_request(req: Request, max_bytes: u64) -> S3Result<Result<DirectUpload,
 }
 
 impl DirectUpload {
-    async fn pump(mut self, sender: tokio::sync::mpsc::Sender<Option<Vec<u8>>>) -> S3Result<()> {
+    async fn pump(
+        mut self,
+        sender: crate::daemon::executor::write_queue::DirectSender,
+    ) -> S3Result<()> {
         const BLOCK: usize = crate::tape::commands::BATCH_RECORD_BYTES;
         let mut block = Vec::with_capacity(BLOCK);
         let mut remaining = self.headers.length;
@@ -454,7 +457,7 @@ impl DirectUpload {
                 // are verified, including excess bytes after Content-Length.
                 if block.len() == BLOCK && (remaining != 0 || !rest.is_empty()) {
                     sender
-                        .send(Some(block))
+                        .send_record(block)
                         .await
                         .map_err(|_| unavailable("写驱已停止接收正文"))?;
                     block = Vec::with_capacity(BLOCK);
@@ -480,12 +483,12 @@ impl DirectUpload {
         }
         if !block.is_empty() {
             sender
-                .send(Some(block))
+                .send_record(block)
                 .await
                 .map_err(|_| unavailable("写驱已停止接收正文"))?;
         }
         sender
-            .send(None)
+            .finish()
             .await
             .map_err(|_| unavailable("写驱已停止接收正文"))?;
         Ok(())
@@ -901,10 +904,33 @@ pub(super) async fn put(
     } else {
         (Ok(()), writer.await)
     };
-    let result = result.map_err(|err| unavailable(err.to_string()))?;
+    let original_status = format!(
+        "{}:{}:{}",
+        intent.namespace, intent.request_epoch, intent.operation_id
+    );
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            return Ok(upload_failure_response(
+                input,
+                &ReadError::Lost(error.to_string()),
+                "结果未确认",
+                &original_status,
+                original_wire,
+            ));
+        }
+    };
     let version = match result {
         Ok(version) => {
-            input?;
+            if input.is_err() {
+                return Ok(upload_failure_response(
+                    input,
+                    &ReadError::Lost("写带回执已返回但正文终态未确认".into()),
+                    "结果未确认",
+                    &original_status,
+                    original_wire,
+                ));
+            }
             if let Some(spool) = &mut spool {
                 spool.settled();
             }
@@ -933,14 +959,13 @@ pub(super) async fn put(
                 }
                 outcome = "写带前已拒绝";
             }
-            let error = match input {
-                Err(error) if (400..500).contains(&error.status) => error,
-                _ => unavailable(format!(
-                    "原上传 {}:{}:{} {outcome}：{err}",
-                    intent.namespace, intent.request_epoch, intent.operation_id
-                )),
-            };
-            return Ok(with_upload_identity(error.response(false), original_wire));
+            return Ok(upload_failure_response(
+                input,
+                &err,
+                outcome,
+                &original_status,
+                original_wire,
+            ));
         }
     };
     if let Some(((prefix, _, _), (_, dirs))) = nested.as_ref().zip(plan) {
@@ -959,6 +984,27 @@ pub(super) async fn put(
             .insert(name, value.parse().expect("digest"));
     }
     Ok(with_upload_identity(response, original_wire))
+}
+
+fn upload_failure_response(
+    input: S3Result<()>,
+    error: &ReadError,
+    outcome: &str,
+    identity: &str,
+    wire: String,
+) -> Response {
+    let failure = match input {
+        Err(mut failure) if (400..500).contains(&failure.status) => {
+            if matches!(error, ReadError::Lost(_)) {
+                failure
+                    .message
+                    .push_str(&format!("。原上传 {identity} 结果未确认，原尝试待恢复"));
+            }
+            failure
+        }
+        _ => unavailable(format!("原上传 {identity} {outcome}：{error}")),
+    };
+    with_upload_identity(failure.response(false), wire)
 }
 
 fn with_upload_identity(mut response: Response, encoded: String) -> Response {
@@ -1000,6 +1046,24 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn direct_unknown_result_retains_original_identity_even_on_bad_digest() {
+        let response = upload_failure_response(
+            Err(S3Error::new(400, "BadDigest", "invalid body")),
+            &ReadError::Lost("device stopped".into()),
+            "结果未确认",
+            "namespace:1:operation",
+            "original-wire".into(),
+        );
+        assert_eq!(response.status(), 400);
+        assert_eq!(response.headers()["x-tapers-fdb-write"], "original-wire");
+        let body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let message = std::str::from_utf8(&body).unwrap();
+        assert!(message.contains("namespace:1:operation") && message.contains("结果未确认"));
+    }
+
+    #[tokio::test]
     async fn direct_body_requires_matching_sha_and_verified_eof() {
         use crate::daemon::executor::write_queue::WriteBody;
         use std::io::Read;
@@ -1031,9 +1095,11 @@ mod tests {
                 panic!("direct input")
             };
             let reader = tokio::task::spawn_blocking(move || {
-                let mut reader = body.open().unwrap();
                 let mut bytes = Vec::new();
-                let result = reader.read_to_end(&mut bytes);
+                let result = match body.open() {
+                    Ok(mut reader) => reader.read_to_end(&mut bytes),
+                    Err(error) => Err(error),
+                };
                 assert!(body.open().is_err());
                 (result, bytes)
             });
@@ -1046,7 +1112,9 @@ mod tests {
             } else {
                 assert_eq!(pumped.unwrap_err().status, 400);
                 assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
-                assert_eq!(bytes.len(), crate::tape::commands::BATCH_RECORD_BYTES);
+                assert!(
+                    bytes.is_empty() || bytes.len() == crate::tape::commands::BATCH_RECORD_BYTES
+                );
             }
         }
         let req = axum::http::Request::builder()
