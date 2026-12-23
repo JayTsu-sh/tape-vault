@@ -2,7 +2,7 @@
 use super::*;
 use crate::daemon::executor::{
     operation_guard::Guard,
-    write_queue::{QueuedWrite, WriteBody},
+    write_queue::{QueuedWrite, RollingWriteQueue, WriteBody},
 };
 use crate::daemon::media_write::{
     ActiveMediaUpload, commit_active_drive_media_batch, publish_active_media_batch,
@@ -28,6 +28,19 @@ fn deferred_request_selected(volume: uuid::Uuid, request: &ActiveFileRequest) ->
             request.expected_digest,
             crate::managed_catalog::ContentDigest::Sha256(_)
         )
+}
+
+fn observe_original_reservations(seen: &mut [bool], observed: Vec<bool>) -> Result<()> {
+    if seen.len() != observed.len() {
+        return Err(unavailable("原写带尝试数量已改变"));
+    }
+    for (prior, current) in seen.iter_mut().zip(observed) {
+        if *prior && !current {
+            return Err(unavailable("原写带尝试已改变"));
+        }
+        *prior |= current;
+    }
+    Ok(())
 }
 
 impl Worker {
@@ -382,6 +395,7 @@ impl Worker {
                     body: file.into(),
                     reply,
                 }],
+                None,
             )
             .await
         {
@@ -398,6 +412,7 @@ impl Worker {
         active: &mut ActiveDrive,
         permit: &Permission,
         writes: Vec<QueuedWrite>,
+        mut rolling: Option<&mut RollingWriteQueue<'_>>,
     ) -> Option<String> {
         let mut pending = VecDeque::from(writes);
         while let Some(first) = pending.pop_front() {
@@ -498,7 +513,12 @@ impl Worker {
                     group.push(pending.pop_front().expect("front exists"));
                 }
             }
-            let result = Box::pin(self.write_group(active, permit, &group)).await;
+            let next = if pending.is_empty() {
+                rolling.as_deref_mut()
+            } else {
+                None
+            };
+            let result = Box::pin(self.write_group(active, permit, &mut group, next)).await;
             match result {
                 Ok(versions) => {
                     for (write, version) in group.into_iter().zip(versions) {
@@ -751,7 +771,8 @@ impl Worker {
         &self,
         active: &mut ActiveDrive,
         permit: &Permission,
-        writes: &[QueuedWrite],
+        writes: &mut Vec<QueuedWrite>,
+        rolling: Option<&mut RollingWriteQueue<'_>>,
     ) -> std::result::Result<Vec<std::result::Result<u64, ReadError>>, ReadError> {
         let lost = |error: TapeError| ReadError::Lost(error.to_string());
         let control = &self.control;
@@ -788,7 +809,8 @@ impl Worker {
             .barcode
             .as_deref()
             .or_else(|| placement.as_ref().map(|p| p.barcode.as_str()))
-            .ok_or_else(|| ReadError::Failed("上传未固定目标卷".into()))?;
+            .ok_or_else(|| ReadError::Failed("上传未固定目标卷".into()))?
+            .to_owned();
         let pool = first
             .pool_id
             .ok_or_else(|| ReadError::Failed("上传未指定目标池".into()))?;
@@ -797,7 +819,7 @@ impl Worker {
             .map_err(lost)?;
         let head = control
             .catalog
-            .active_loaded_volume_head(&control.serial, barcode, control.route, epoch)
+            .active_loaded_volume_head(&control.serial, &barcode, control.route, epoch)
             .await
             .map_err(catalog)
             .map_err(lost)?
@@ -856,7 +878,7 @@ impl Worker {
                         .prime_direct()
                         .map_err(|error| ReadError::Failed(error.to_string()))?;
                 }
-                self.prepare_intent(epoch, request, barcode, pool)
+                self.prepare_intent(epoch, request, &barcode, pool)
                     .await
                     .map(Ok)
             }
@@ -877,9 +899,21 @@ impl Worker {
         if uploads.is_empty() {
             return Ok(results);
         }
-        Box::pin(self.commit_group(active, permit, head, file_count, &uploads)).await?;
-        for (index, upload) in positions.into_iter().zip(uploads) {
-            let request = upload.intent.request();
+        let mut late = Vec::new();
+        Box::pin(self.commit_group(
+            active, permit, head, file_count, &uploads, &barcode, slots, writes, &mut late, rolling,
+        ))
+        .await?;
+        results.resize(
+            writes.len(),
+            Err(ReadError::Busy("原滚动上传未获发布结果".into())),
+        );
+        for (index, intent) in positions
+            .into_iter()
+            .zip(uploads.into_iter().map(|upload| upload.intent))
+            .chain(late)
+        {
+            let request = intent.request();
             let outcome = control
                 .catalog
                 .active_upload_result(&request, control.route)
@@ -901,6 +935,11 @@ impl Worker {
         head: ActiveLoadedVolumeHead,
         file_count: u64,
         uploads: &[ActiveMediaUpload],
+        barcode: &str,
+        slots: u64,
+        writes: &mut Vec<QueuedWrite>,
+        late: &mut Vec<(usize, ActiveFileIntent)>,
+        mut rolling: Option<&mut RollingWriteQueue<'_>>,
     ) -> std::result::Result<(), ReadError> {
         // Only a newly verified and published write may renew this label proof.
         active.recalled_label = None;
@@ -910,6 +949,7 @@ impl Worker {
         let epoch = intents[0].owner_epoch;
         let key = active.claim.reservation();
         let seen = std::cell::RefCell::new(vec![false; intents.len()]);
+        let intents = std::cell::RefCell::new(intents);
         let fdb_checks = std::cell::Cell::new(0u64);
         let fdb_time = std::cell::Cell::new(std::time::Duration::ZERO);
         let pr_checks = std::cell::Cell::new(0u64);
@@ -922,6 +962,7 @@ impl Worker {
             for upload in uploads {
                 if !crate::daemon::media_write::deferred_put_selected(&upload.intent)
                     || !crate::managed_catalog::BodyAppendAdmission::eligible(&upload.intent)
+                    || upload.intent.expected_size > crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
                     || !upload
                         .intent
                         .expected_size
@@ -947,17 +988,12 @@ impl Worker {
                 &control.serial,
                 control.route,
                 epoch,
-                &intents,
+                &intents.borrow(),
             ));
             fdb_checks.set(fdb_checks.get() + 1);
             fdb_time.set(fdb_time.get() + begin.elapsed());
             let observed = observed.map_err(catalog)?;
-            for (prior, current) in seen.borrow_mut().iter_mut().zip(observed) {
-                if *prior && !current {
-                    return Err(unavailable("原写带尝试已改变"));
-                }
-                *prior |= current;
-            }
+            observe_original_reservations(&mut seen.borrow_mut(), observed)?;
             let begin = std::time::Instant::now();
             let holder = if deferred {
                 reservation::verify_holder_without_ua_retry(&active.device, key)
@@ -1035,14 +1071,159 @@ impl Worker {
             #[cfg(feature = "hardware-fault-tests")]
             if deferred && volume.block_size() as usize == crate::tape::commands::BATCH_RECORD_BYTES
             {
+                let max_attributes = usize::try_from(control.storage.index_bytes)
+                    .map_err(|error| ReadError::Failed(error.to_string()))?;
+                let can_roll = rolling.is_some()
+                    && writes[0].request.parent_path.as_slice() == b"/"
+                    && writes.iter().all(|write| write.body.file().is_some());
+                let mut next = |volume: &LtfsVolume<'_>,
+                                batch: uuid::Uuid,
+                                start: &crate::ltfs::volume::BodyBatchStart,
+                                admissions: &[crate::managed_catalog::BodyAppendAdmission],
+                                remaining_attributes: usize|
+                 -> Result<
+                    Option<crate::daemon::media_write::PreparedRollingUpload>,
+                > {
+                    let Some(queue) = rolling.as_deref_mut() else {
+                        return Ok(None);
+                    };
+                    if admissions.len() as u64 >= slots {
+                        return Ok(None);
+                    }
+                    let bytes = intents
+                        .borrow()
+                        .iter()
+                        .try_fold(0u64, |sum, intent| sum.checked_add(intent.expected_size))
+                        .ok_or_else(|| unavailable("滚动正文组字节溢出"))?;
+                    let Some((_, closing_remaining)) = crate::daemon::scheduling::write_budget(
+                        &capacity,
+                        file_count
+                            .saturating_add(admissions.len() as u64)
+                            .saturating_add(1),
+                    ) else {
+                        return Ok(None);
+                    };
+                    let Some(write) = queue.take_ready(writes, |request| {
+                        request.parent_path.as_slice() == b"/"
+                            && deferred_request_selected(head.volume_id, request)
+                            && bytes
+                                .checked_add(request.expected_size)
+                                .is_some_and(|total| {
+                                    total <= remaining.min(closing_remaining)
+                                        && total <= crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
+                                })
+                    }) else {
+                        return Ok(None);
+                    };
+                    let preparation = futures_executor::block_on(async {
+                        if let Some(outcome) = control
+                            .catalog
+                            .active_upload_result(&write.request, control.route)
+                            .await
+                            .map_err(catalog)
+                            .map_err(lost)?
+                        {
+                            return match outcome {
+                                PublishOutcome::AlreadyApplied(version) => Ok(Err(version)),
+                                _ => Err(ReadError::Failed(format!("原上传已结清：{outcome:?}"))),
+                            };
+                        }
+                        let file = write.body.file().expect("rolling staged body");
+                        crate::daemon::executor::writing::verify_spool(
+                            file,
+                            &write.request,
+                            control.storage.download_bytes,
+                        )?;
+                        self.prepare_intent(epoch, &write.request, barcode, head.pool_id)
+                            .await
+                            .map(Ok)
+                    });
+                    let intent = match preparation {
+                        Ok(Ok(intent)) => intent,
+                        Ok(Err(version)) => {
+                            let _ = write.reply.send(Ok(version));
+                            return Ok(None);
+                        }
+                        Err(ReadError::Lost(reason)) => {
+                            writes.push(write);
+                            return Err(unavailable(reason));
+                        }
+                        Err(error) => {
+                            let _ = write.reply.send(Err(error));
+                            return Ok(None);
+                        }
+                    };
+                    let upload = ActiveMediaUpload {
+                        intent: intent.clone(),
+                        source: write.body.media_source(),
+                    };
+                    let prepared = match futures_executor::block_on(
+                        crate::daemon::media_write::prepare_rolling_upload(
+                            &control.catalog,
+                            volume,
+                            control.route,
+                            batch,
+                            start,
+                            &upload,
+                            remaining_attributes,
+                        ),
+                    ) {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            let _ = write.reply.send(Err(ReadError::Failed(error.to_string())));
+                            return Ok(None);
+                        }
+                    };
+                    match futures_executor::block_on(
+                        control
+                            .catalog
+                            .extend_active_deferred_group(admissions, &prepared.admission),
+                    ) {
+                        Ok(PublishOutcome::Registered) => {}
+                        Ok(PublishOutcome::AlreadyApplied(version)) => {
+                            let _ = write.reply.send(Ok(version));
+                            return Ok(None);
+                        }
+                        Ok(outcome) => {
+                            let error = if matches!(
+                                outcome,
+                                PublishOutcome::AdmissionLimited | PublishOutcome::BatchClaimed
+                            ) {
+                                ReadError::Busy(format!("滚动正文准入拒绝：{outcome:?}"))
+                            } else {
+                                ReadError::Failed(format!("滚动正文准入拒绝：{outcome:?}"))
+                            };
+                            let _ = write.reply.send(Err(error));
+                            return Ok(None);
+                        }
+                        Err(error) => {
+                            writes.push(write);
+                            return Err(catalog(error));
+                        }
+                    }
+                    let index = writes.len();
+                    writes.push(write);
+                    intents.borrow_mut().push(intent.clone());
+                    seen.borrow_mut().push(true);
+                    late.push((index, intent));
+                    log::info!(
+                        "滚动正文加入原批次 volume={} files={}",
+                        head.volume_id,
+                        admissions.len() + 1
+                    );
+                    Ok(Some(prepared))
+                };
                 let (index, session) =
                     Box::pin(crate::daemon::media_write::append_deferred_active_group(
                         &control.catalog,
                         volume,
                         control.route,
                         uploads,
-                        usize::try_from(control.storage.index_bytes)
-                            .map_err(|error| ReadError::Failed(error.to_string()))?,
+                        max_attributes,
+                        can_roll.then_some(
+                            &mut next as &mut crate::daemon::media_write::RollingDeferredInput<'_>,
+                        ),
+                        || seen.borrow_mut().fill(true),
                     ))
                     .await
                     .map_err(lost)?;
@@ -1081,12 +1262,13 @@ impl Worker {
             Ok(index)
         }
         .await;
+        let final_intents = intents.borrow();
         log::info!(
             "写入守护计时 device={} volume={} files={} bytes={} ok={} elapsed_us={} fdb_checks={} fdb_us={} pr_checks={} pr_us={}",
             active.device.identity(),
-            intents[0].volume_id,
-            intents.len(),
-            intents.iter().fold(0u64, |total, intent| total
+            final_intents[0].volume_id,
+            final_intents.len(),
+            final_intents.iter().fold(0u64, |total, intent| total
                 .saturating_add(intent.expected_size)),
             result.is_ok(),
             started.elapsed().as_micros(),
@@ -1095,10 +1277,26 @@ impl Worker {
             pr_checks.get(),
             pr_time.get().as_micros(),
         );
+        drop(final_intents);
         if let Some(owner) = &active.owner {
             self.note_tape_io(owner, permit, &tracked, result.as_ref().ok().copied())
                 .await;
         }
         result.map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod write_authority_tests {
+    use super::observe_original_reservations;
+
+    #[test]
+    fn acknowledged_original_reservation_must_exist_on_first_device_command() {
+        assert!(observe_original_reservations(&mut [true, true], vec![true, false]).is_err());
+        assert!(observe_original_reservations(&mut [true], vec![]).is_err());
+        let mut seen = [false, false];
+        observe_original_reservations(&mut seen, vec![true, true]).unwrap();
+        assert_eq!(seen, [true, true]);
+        assert!(observe_original_reservations(&mut seen, vec![false, true]).is_err());
     }
 }

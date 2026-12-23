@@ -802,6 +802,13 @@ impl PreparedDeferredMember {
     }
 }
 
+pub(in crate::managed_catalog::reservation::body_admission) async fn member_evidence_exists(
+    tr: &Transaction,
+    intent: &ActiveFileIntent,
+) -> Result<bool> {
+    Ok(IndexDebt::load_at(tr, intent).await?.is_some())
+}
+
 const GROUP_SUBTYPE: u8 = 15;
 const GROUP_DOMAIN: &[u8] = b"tape-rs/deferred-body-members/1";
 
@@ -1319,6 +1326,22 @@ impl ManagedCatalog {
             .to_vec();
         bytes[0] ^= 1;
         tr.set(&key, &bytes);
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(())
+    }
+
+    pub(in crate::managed_catalog) async fn fixture_set_orphan_group_debt(
+        &self,
+        intent: &ActiveFileIntent,
+        present: bool,
+    ) -> Result<()> {
+        let tr = self.db.create_trx()?;
+        let key = key_for(intent);
+        if present {
+            tr.set(&key, b"orphan debt");
+        } else {
+            tr.clear(&key);
+        }
         tr.commit().await.map_err(foundationdb::FdbError::from)?;
         Ok(())
     }

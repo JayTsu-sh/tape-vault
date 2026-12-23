@@ -788,6 +788,68 @@ impl ManagedCatalog {
         Ok(())
     }
 
+    /// Extend only an exact open original group at a file boundary. A lost
+    /// extension response retains the original group; callers must not write
+    /// the new member without the successful reservation result.
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    pub(crate) async fn extend_active_deferred_group(
+        &self,
+        previous: &[BodyAppendAdmission],
+        next: &BodyAppendAdmission,
+    ) -> Result<PublishOutcome> {
+        let mut expected = previous.iter().collect::<Vec<_>>();
+        let tr = self.db.create_trx()?;
+        // Failure to prove the existing open original group is fatal to the
+        // current physical attempt. The new member has not been admitted.
+        body_admission::require_open_group_at(&tr, &expected).await?;
+        expected.push(next);
+        if !next.is_grouped() || body_admission::validate_ordered_group(&expected).is_err() {
+            return Ok(PublishOutcome::OperationConflict);
+        }
+        let intent = next.original();
+        validate_active_file_intent(intent)?;
+        let outcome = match Self::reserve_active_file_at(
+            &tr,
+            intent,
+            control::reclaim::ReclaimProtocolContext::Single,
+            Some(next),
+            true,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(CatalogError::PoolBusy) => return Ok(PublishOutcome::AdmissionLimited),
+            Err(CatalogError::Invalid(_)) => return Ok(PublishOutcome::OperationConflict),
+            Err(error) => return Err(error),
+        };
+        match outcome {
+            PublishOutcome::Registered => {}
+            PublishOutcome::AlreadyApplied(_)
+            | PublishOutcome::AdmissionLimited
+            | PublishOutcome::RequestExpired
+            | PublishOutcome::RequestEpochClosed
+            | PublishOutcome::RequestCancelled
+            | PublishOutcome::NameConflict
+            | PublishOutcome::VersionConflict
+            | PublishOutcome::OperationConflict
+            | PublishOutcome::BatchClaimed
+            | PublishOutcome::MissingParent => return Ok(outcome),
+            _ => return Err(CatalogError::PoolBusy),
+        }
+        body_admission::require_exact_group_at(&tr, &expected).await?;
+        match tr.commit().await {
+            Ok(_) => Ok(PublishOutcome::Registered),
+            Err(error) => {
+                let error = foundationdb::FdbError::from(error);
+                if error.is_retryable_not_committed() {
+                    return Ok(PublishOutcome::AdmissionLimited);
+                }
+                // An uncertain commit must preserve the original group for recovery.
+                Err(error.into())
+            }
+        }
+    }
+
     pub(crate) async fn reserve_reclaim_group_file(
         &self,
         intent: &ActiveFileIntent,

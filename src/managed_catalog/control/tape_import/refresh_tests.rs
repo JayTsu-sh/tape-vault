@@ -1147,13 +1147,18 @@ async fn run_deferred_body_execution() {
                     .unwrap()
                     .is_none()
             );
-            c.reserve_active_deferred_group(&admissions).await.unwrap();
+            let initial = if hot { 3 } else { member_count };
+            c.reserve_active_deferred_group(&admissions[..initial])
+                .await
+                .unwrap();
             assert!(
                 c.reserve_active_deferred_group(&admissions[..1])
                     .await
                     .is_err()
             );
-            c.reserve_active_deferred_group(&admissions).await.unwrap();
+            c.reserve_active_deferred_group(&admissions[..initial])
+                .await
+                .unwrap();
             assert_eq!(
                 c.pending_deferred_body(&serial, route, epoch, volume_id, reservation)
                     .await
@@ -1163,7 +1168,18 @@ async fn run_deferred_body_execution() {
             let before = device.command_log().len();
             let mut previous = volume.index().clone();
             let mut members = Vec::new();
-            for ((source, intent), admission) in sources.iter().zip(&intents).zip(&admissions) {
+            for (member, ((source, intent), admission)) in
+                sources.iter().zip(&intents).zip(&admissions).enumerate()
+            {
+                if member >= initial {
+                    assert_eq!(volume.append_position(), admissions[member - 1].end_block());
+                    assert_eq!(
+                        c.extend_active_deferred_group(&admissions[..member], admission)
+                            .await
+                            .unwrap(),
+                        PublishOutcome::Registered
+                    );
+                }
                 let path = intent.ltfs_path().unwrap();
                 let mut reader = crate::managed_catalog::DeferredUploadDigests::new(
                     &source[..],
@@ -1195,10 +1211,69 @@ async fn run_deferred_body_execution() {
                 );
                 previous = volume.staged_index().clone();
             }
+            if !hot {
+                // A definite late member conflict must not prevent the
+                // original three bodies from sharing their durability barrier.
+                let mut rejected = intents[0].clone();
+                rejected.operation_id = Uuid::new_v4();
+                rejected.file_id = Uuid::new_v4();
+                rejected.parent = Uuid::new_v4();
+                rejected.name = b"rejected-late".to_vec();
+                let admission = crate::managed_catalog::BodyAppendAdmission::new_deferred_group(
+                    route, batch, &start, &rejected,
+                )
+                .unwrap();
+                c.fixture_set_orphan_group_debt(&intents[0], true)
+                    .await
+                    .unwrap();
+                assert!(
+                    c.extend_active_deferred_group(&admissions, &admission)
+                        .await
+                        .is_err()
+                );
+                c.fixture_set_orphan_group_debt(&intents[0], false)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    c.extend_active_deferred_group(&admissions, &admission)
+                        .await
+                        .unwrap(),
+                    PublishOutcome::MissingParent
+                );
+                assert!(
+                    c.active_file_attempt(&rejected.request(), route)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
             c.register_deferred_group(&mut volume, &members)
                 .await
                 .unwrap();
             assert!(c.reserve_active_deferred_group(&admissions).await.is_err());
+            assert!(
+                c.extend_active_deferred_group(
+                    &admissions[..admissions.len() - 1],
+                    admissions.last().unwrap()
+                )
+                .await
+                .is_err()
+            );
+            if !hot {
+                let mut late = intents[0].clone();
+                late.operation_id = Uuid::new_v4();
+                late.file_id = Uuid::new_v4();
+                late.name = b"forbidden-after-proof".to_vec();
+                let admission = crate::managed_catalog::BodyAppendAdmission::new_deferred_group(
+                    route, batch, &start, &late,
+                )
+                .unwrap();
+                assert!(
+                    c.extend_active_deferred_group(&admissions, &admission)
+                        .await
+                        .is_err()
+                );
+            }
             assert_eq!(
                 device.command_log()[before..]
                     .iter()
