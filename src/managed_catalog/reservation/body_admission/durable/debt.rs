@@ -59,6 +59,85 @@ impl DeferredBodyRecovery {
     }
 }
 
+/// Validate the original physical membership and replay the directory changes
+/// in append order. Every member remains bound to its own receipt and digest.
+fn recover_ordered_members(
+    members: &[(&DurableBodyEvidence, &IndexDebt)],
+    volume: &mut LtfsVolume<'_>,
+) -> crate::error::Result<DeferredBodyRecovery> {
+    let map_error = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
+    let (first, _) = members
+        .first()
+        .ok_or_else(|| map_error(CatalogError::Incomplete))?;
+    let original = &first.admission;
+    let physical_base =
+        ActiveIndexIdentity::from(volume.verified_deferred_recovery_index_construct()?);
+    if members.len() > 128 || physical_base != original.index {
+        return Err(map_error(CatalogError::Invalid(
+            "原延迟正文组基线或文件数不同",
+        )));
+    }
+    let mut working = volume.index().clone();
+    let mut bodies = Vec::with_capacity(members.len());
+    let mut end_block = original.start_block;
+    let mut group_hash = Sha256::new();
+    group_hash.update(b"tape-rs/deferred-body-group/1");
+    group_hash.update(original.batch.as_bytes());
+    let mut original_ids = std::collections::HashSet::new();
+    let mut file_ids = std::collections::HashSet::new();
+    let mut source_proof = [0; 32];
+    let mut after_view = [0; 32];
+    for (evidence, debt) in members {
+        let member = &evidence.admission;
+        let intent = &member.original;
+        if member.batch != original.batch
+            || member.route != original.route
+            || member.index != original.index
+            || member.reservation != original.reservation
+            || member.partition != original.partition
+            || member.block_size != original.block_size
+            || member.start_block != end_block
+            || intent.namespace != original.original.namespace
+            || intent.library_serial != original.original.library_serial
+            || intent.volume_scan_id != original.original.volume_scan_id
+            || intent.pool_id != original.original.pool_id
+            || intent.owner_epoch != original.original.owner_epoch
+            || (members.len() > 1 && !member.is_deferred())
+            || !original_ids.insert((intent.request_epoch, intent.operation_id))
+            || !file_ids.insert(intent.file_id)
+        {
+            return Err(map_error(CatalogError::Invalid(
+                "原延迟正文组成员、范围或执行身份不同",
+            )));
+        }
+        working = debt
+            .replay(evidence, physical_base, &working)
+            .map_err(map_error)?;
+        let ContentDigest::Sha256(digest) = evidence.receipt.content_digest else {
+            return Err(crate::error::TapeError::ReadIntegrity(
+                "延迟正文恢复缺少原 SHA-256",
+            ));
+        };
+        let source = DeferredBodySource::from_evidence(evidence, debt).map_err(map_error)?;
+        group_hash.update(source.proof);
+        source_proof = source.proof;
+        after_view = debt.after_view;
+        bodies.push((debt.file.extents[0].clone(), digest));
+        end_block = member.end_block;
+    }
+    if members.len() > 1 {
+        source_proof = group_hash.finalize().into();
+    }
+    Ok(DeferredBodyRecovery {
+        physical_base,
+        working,
+        bodies,
+        end_block,
+        source_proof,
+        after_view,
+    })
+}
+
 impl IndexDebt {
     fn confirm(
         written: VerifiedBodyAppend<'_>,
@@ -270,26 +349,7 @@ impl IndexDebt {
         evidence: &DurableBodyEvidence,
         volume: &mut LtfsVolume<'_>,
     ) -> crate::error::Result<DeferredBodyRecovery> {
-        let physical_base =
-            ActiveIndexIdentity::from(volume.verified_deferred_recovery_index_construct()?);
-        let working = self
-            .replay(evidence, physical_base, volume.index())
-            .map_err(|error| crate::error::TapeError::Catalog(error.to_string()))?;
-        let ContentDigest::Sha256(digest) = evidence.receipt.content_digest else {
-            return Err(crate::error::TapeError::ReadIntegrity(
-                "延迟正文恢复缺少原 SHA-256",
-            ));
-        };
-        let source = DeferredBodySource::from_evidence(evidence, self)
-            .map_err(|error| crate::error::TapeError::Catalog(error.to_string()))?;
-        Ok(DeferredBodyRecovery {
-            physical_base,
-            working,
-            bodies: vec![(self.file.extents[0].clone(), digest)],
-            end_block: evidence.admission.end_block,
-            source_proof: source.proof,
-            after_view: self.after_view,
-        })
+        recover_ordered_members(&[(evidence, self)], volume)
     }
 
     // Read the immutable pair at a single transaction read version. A caller
@@ -1156,6 +1216,95 @@ mod tests {
         library.power_cut();
         let cartridge = library.cartridge("D00003L8").unwrap();
         assert!(cartridge.partitions[1].flushed < admission.end_block as usize);
+    }
+
+    #[test]
+    fn ordered_debt_group_replays_original_receipts_and_directory_mutations() {
+        let library = SimLibrary::new(1, 2, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("D00007L8", 8 << 30), 0)
+            .unwrap();
+        library.load_into_drive("D00007L8", 0).unwrap();
+        let device = library.drive(0);
+        mkltfs(&device, &MkltfsOptions::default()).unwrap();
+        let reservation = ReservationKey::new(1, 1);
+        fence(&device, reservation).unwrap();
+        let mut volume = LtfsVolume::mount(&device).unwrap();
+        volume.set_reservation_guard(Some(reservation));
+        let mut start = volume.body_append_start().unwrap();
+        let batch = Uuid::new_v4();
+        let (mut intent, route, _) = super::super::super::tests::original();
+        intent.volume_id = start.index.volume_uuid;
+        intent.volume_generation = start.index.generation + 1;
+        let mut members = Vec::new();
+        let mut base = volume.index().clone();
+        for (name, pattern, records) in [("first", 0x12, 2), ("second", 0x34, 3)] {
+            let data = vec![pattern; start.block_size as usize * records];
+            intent.file_id = Uuid::new_v4();
+            intent.operation_id = Uuid::new_v4();
+            intent.name = name.as_bytes().to_vec();
+            intent.expected_size = data.len() as u64;
+            intent.expected_digest = ContentDigest::Sha256(Sha256::digest(&data).into());
+            let path = intent.ltfs_path().unwrap();
+            let admission =
+                BodyAppendAdmission::new_deferred(route, batch, &start, &intent).unwrap();
+            let mut reader = body_layouts::DeferredUploadDigests::new(
+                &data[..],
+                intent.expected_size,
+                intent.expected_digest,
+            )
+            .unwrap();
+            volume
+                .append_managed_file(&path, &mut reader, None, intent.expected_size, 8)
+                .unwrap();
+            let digests = reader.finish().unwrap();
+            let prepared =
+                crate::managed_catalog::prepare_active_file(&volume, &path, &intent).unwrap();
+            admission
+                .require_written(&volume, &path, &prepared.receipt)
+                .unwrap();
+            let evidence = DurableBodyEvidence {
+                admission,
+                receipt: prepared.receipt,
+            };
+            let debt = IndexDebt::capture(
+                &evidence,
+                start.index.into(),
+                &base,
+                volume.staged_index(),
+                &digests,
+            )
+            .unwrap();
+            base = volume.staged_index().clone();
+            start.block = evidence.admission.end_block;
+            members.push((evidence, debt));
+        }
+        volume
+            .persist_original_body_append(reservation, start.block)
+            .unwrap();
+        drop(volume);
+        library.power_cut();
+        let takeover = ReservationKey::new(2, 1);
+        fence(&device, takeover).unwrap();
+        let mut volume = LtfsVolume::mount_for_deferred_recovery(&device, takeover).unwrap();
+        let ordered = members
+            .iter()
+            .map(|(proof, debt)| (proof, debt))
+            .collect::<Vec<_>>();
+        let reversed = [ordered[1], ordered[0]];
+        assert!(recover_ordered_members(&reversed, &mut volume).is_err());
+        assert!(recover_ordered_members(&[ordered[0], ordered[0]], &mut volume).is_err());
+        let plan = recover_ordered_members(&ordered, &mut volume).unwrap();
+        assert_eq!(plan.working, base);
+        assert_eq!(plan.bodies.len(), 2);
+        assert_ne!(
+            plan.source_proof,
+            DeferredBodySource::from_evidence(ordered[0].0, ordered[0].1)
+                .unwrap()
+                .proof
+        );
+        volume.restore_deferred_body(plan).unwrap();
+        assert_eq!(volume.staged_index(), &base);
     }
 
     #[test]
