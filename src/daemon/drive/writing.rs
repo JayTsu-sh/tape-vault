@@ -367,7 +367,7 @@ impl Worker {
                     #[cfg(feature = "hardware-fault-tests")]
                     if deferred_single {
                         if let Err(error) =
-                            self.checkpoint_deferred_after_reply(active, permit).await
+                            Box::pin(self.checkpoint_deferred_after_reply(active, permit)).await
                         {
                             for write in pending {
                                 let result = active.owner.as_ref().map_or_else(
@@ -438,19 +438,39 @@ impl Worker {
             reservation::verify_holder_without_ua_retry(&active.device, key)
         });
         let started = std::time::Instant::now();
-        let settled = control
-            .catalog
-            .checkpoint_published_deferred_body(&intent, control.route, epoch, key, &checked)
-            .await?;
+        let session = active
+            .deferred_session
+            .take()
+            .filter(|session| session.matches_device(&checked, key));
+        let continuous = session.is_some();
+        let settled = if let Some(session) = session {
+            let mut volume = session.resume(&checked, key)?;
+            control
+                .catalog
+                .checkpoint_continuous_deferred_body(
+                    &intent,
+                    control.route,
+                    epoch,
+                    key,
+                    &mut volume,
+                )
+                .await?
+        } else {
+            control
+                .catalog
+                .checkpoint_published_deferred_body(&intent, control.route, epoch, key, &checked)
+                .await?
+        };
         checked.verify_proof()?;
         active.session = None;
         active.recalled_label = None;
         self.note_tape_io(owner, permit, &tracked, Some(settled))
             .await;
         log::info!(
-            "延迟索引后台结清 volume={} generation={} elapsed_us={}",
+            "延迟索引后台结清 volume={} generation={} continuous={} elapsed_us={}",
             owner.volume,
             settled.generation,
+            continuous,
             started.elapsed().as_micros()
         );
         Ok(())
@@ -623,8 +643,7 @@ impl Worker {
         if uploads.is_empty() {
             return Ok(results);
         }
-        self.commit_group(active, permit, head, file_count, &uploads)
-            .await?;
+        Box::pin(self.commit_group(active, permit, head, file_count, &uploads)).await?;
         for (index, upload) in positions.into_iter().zip(uploads) {
             let request = upload.intent.request();
             let outcome = control
@@ -764,16 +783,19 @@ impl Worker {
                 && let [upload] = uploads
                 && volume.block_size() as usize == crate::tape::commands::BATCH_RECORD_BYTES
             {
-                return crate::daemon::media_write::append_deferred_active_file(
-                    &control.catalog,
-                    volume,
-                    control.route,
-                    upload,
-                    usize::try_from(control.storage.index_bytes)
-                        .map_err(|error| ReadError::Failed(error.to_string()))?,
-                )
-                .await
-                .map_err(lost);
+                let (index, session) =
+                    Box::pin(crate::daemon::media_write::append_deferred_active_file(
+                        &control.catalog,
+                        volume,
+                        control.route,
+                        upload,
+                        usize::try_from(control.storage.index_bytes)
+                            .map_err(|error| ReadError::Failed(error.to_string()))?,
+                    ))
+                    .await
+                    .map_err(lost)?;
+                active.deferred_session = session;
+                return Ok(index);
             }
             let committed = commit_active_drive_media_batch(
                 &control.catalog,
