@@ -573,7 +573,8 @@ pub(super) async fn put(
         None
     };
     let operation = Uuid::new_v4();
-    let mut spool = DriveSpool::create(owner.context.files.spool_dir(), operation)
+    let scratch = owner.context.files.spool_dir();
+    let spool = DriveSpool::create(scratch, operation)
         .map_err(|error| unavailable(format!("写入暂存不可用：{error}")))?;
     let StagedUpload {
         file,
@@ -600,6 +601,16 @@ pub(super) async fn put(
     }
     let owner = owner.activate(s, serial).await?;
     owner.check(s, serial).await?;
+    // Preserve the verified body before writing any FDB record for this
+    // upload, including a private parent-directory plan.
+    let scratch = scratch.to_path_buf();
+    let (file, mut spool) = tokio::task::spawn_blocking(move || {
+        let spool = spool.promote_received(&scratch, operation, &file)?;
+        std::io::Result::Ok((file, spool))
+    })
+    .await
+    .map_err(|error| unavailable(error.to_string()))?
+    .map_err(|error| unavailable(format!("保存原上传暂存失败：{error}")))?;
     let spec = ActiveUploadSpec {
         pool_id: pool,
         path: path.as_bytes().to_vec(),
@@ -689,7 +700,7 @@ pub(super) async fn put(
     let original_wire = http::upload::encode_intent(&request).map_err(invalid)?;
     let to_save = request.clone();
     let (file, mut spool) = tokio::task::spawn_blocking(move || {
-        spool.seal(&file, &to_save)?;
+        spool.seal(&to_save)?;
         std::io::Result::Ok((file, spool))
     })
     .await

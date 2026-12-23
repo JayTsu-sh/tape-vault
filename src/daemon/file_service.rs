@@ -86,6 +86,8 @@ impl FileService {
     ) -> std::io::Result<Arc<Self>> {
         let _ = std::fs::remove_dir_all(&spool_dir);
         std::fs::create_dir_all(&spool_dir)?;
+        #[cfg(feature = "fdb")]
+        super::drive_upload_spool::reset_intake(&spool_dir)?;
         Ok(Arc::new(Self {
             spool_dir: Some(spool_dir),
             permission: Mutex::new(None),
