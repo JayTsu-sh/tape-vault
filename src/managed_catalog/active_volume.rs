@@ -1095,7 +1095,17 @@ impl ManagedCatalog {
         control::validate_physical_serial(serial)?;
         let tr = self.db.create_trx()?;
         let namespace = fence.namespace(&tr, serial, route).await?;
-        let Some(assignment) = Self::verified_assignment(&tr, serial, barcode).await? else {
+        Self::loaded_volume_head_at(&tr, serial, barcode, namespace, fence).await
+    }
+
+    pub(super) async fn loaded_volume_head_at(
+        tr: &Transaction,
+        serial: &str,
+        barcode: &str,
+        namespace: Uuid,
+        fence: ReadCatalogFence<'_>,
+    ) -> Result<Option<ActiveLoadedVolumeHead>> {
+        let Some(assignment) = Self::verified_assignment(tr, serial, barcode).await? else {
             return Ok(None);
         };
         if assignment.namespace != namespace {
@@ -1116,13 +1126,13 @@ impl ManagedCatalog {
                 // A successful assign has a bound physical identity but no
                 // imported baseline yet. It must not prevent other tapes or
                 // management jobs from recovering on an owner takeover.
-                control::verified_placement(&tr, volume_id)
+                control::verified_placement(tr, volume_id)
                     .await?
                     .ok_or(CatalogError::Corrupt("未导入卷缺少分配放置证明"))?;
                 return Ok(None);
             }
         }
-        let (_, index) = observed_at(&tr, serial, volume_id).await?;
+        let (_, index) = observed_at(tr, serial, volume_id).await?;
         Ok(Some(ActiveLoadedVolumeHead {
             volume_id,
             pool_id: assignment.pool_id,
