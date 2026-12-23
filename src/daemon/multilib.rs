@@ -1798,6 +1798,22 @@ pub fn run_with_library_hook(
             }
             Some(NodeInput::Raft(m)) => {
                 if scope == GATEWAY {
+                    if node.raft.state == StateRole::Leader
+                        && let Some((scope, check)) =
+                            super::coordinator::BusyDriveCheck::from_read_index(&m, cfg.id)
+                        && let Some((scheduler, control)) = running
+                            .get_mut(scope)
+                            .map(|r| &mut r.coordinator)
+                            .or_else(|| remote_schedulers.get_mut(scope))
+                            .zip(state.controls.get(scope))
+                    {
+                        scheduler.observe_busy_drive_check(
+                            check,
+                            control,
+                            node.raft.term,
+                            Instant::now(),
+                        );
+                    }
                     let _ = node.step(*m);
                 }
             }
