@@ -29,6 +29,63 @@ fn body_pr_window_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("TAPE_RS_WHOLE_READ_PR_WINDOW").as_deref() == Ok("4"))
 }
 
+struct VcrStart {
+    value: Option<bytes::Bytes>,
+    retain_previous: bool,
+    list: bool,
+}
+
+fn start_vcr(
+    anchor: Option<&[u8]>,
+    omit: bool,
+    probe_list: bool,
+    mut read_list: impl FnMut() -> Result<Option<bytes::Bytes>>,
+    read_direct: impl FnOnce() -> Result<Option<bytes::Bytes>>,
+    same_epoch: impl FnOnce() -> bool,
+) -> Result<VcrStart> {
+    if let Some(anchor) = anchor {
+        if omit {
+            return Ok(VcrStart {
+                value: Some(bytes::Bytes::copy_from_slice(anchor)),
+                retain_previous: true,
+                list: false,
+            });
+        }
+        let fresh = read_list()?
+            .filter(|value| same_epoch() && vcr_is_valid(value) && vcr_matches(anchor, value));
+        if fresh.is_some() {
+            return Ok(VcrStart {
+                value: fresh,
+                retain_previous: true,
+                list: true,
+            });
+        }
+        return Ok(VcrStart {
+            value: read_direct()?,
+            retain_previous: false,
+            list: false,
+        });
+    }
+    // Probe before the direct query arms the next-write VCR update.
+    let listed = if probe_list { read_list()? } else { None };
+    let direct = read_direct()?;
+    let list = listed
+        .as_ref()
+        .zip(direct.as_ref())
+        .is_some_and(|(list, anchor)| vcr_is_valid(list) && vcr_matches(list, anchor));
+    Ok(VcrStart {
+        value: direct,
+        retain_previous: true,
+        list,
+    })
+}
+
+fn finish_vcr(value: Option<bytes::Bytes>, anchor: &[u8]) -> Result<bytes::Bytes> {
+    value
+        .filter(|value| vcr_is_valid(value) && vcr_matches(value, anchor))
+        .ok_or_else(|| TapeError::Catalog("顺序读期间介质 VCR 改变或不可确认".into()))
+}
+
 pub(crate) struct ReadSession {
     device: String,
     route: ActiveLibraryRoute,
@@ -37,6 +94,7 @@ pub(crate) struct ReadSession {
     epoch: u64,
     medium_change: Option<[u8; 32]>,
     last_range: Option<RangeRequest>,
+    whole_list_anchor: bool,
     vcr: Vec<u8>,
     label: LtfsLabel,
     head: ActiveLoadedVolumeHead,
@@ -324,54 +382,41 @@ impl ActiveMediaReader<'_> {
         }
         self.check_device_owner()?;
         let previous = previous.filter(|_| self.device.session_epoch() == epoch);
-        // The direct query arms IBM's VCR update on the next write. An
-        // adjacent range can compare a fresh list value to that same anchor.
-        let continuation = previous.as_ref().filter(|session| {
+        // The direct query arms IBM's VCR update on the next write.
+        // A successful, list-verified whole GET can also anchor the next
+        // whole GET on the same verified device execution and volume head.
+        let range_continuation = previous.as_ref().is_some_and(|session| {
             range.is_some_and(|(next, _)| {
                 session.last_range.is_some_and(|last| next.continues(last))
             })
         });
+        let whole_continuation = whole_digest.is_some()
+            && !empty
+            && previous
+                .as_ref()
+                .is_some_and(|session| session.whole_list_anchor);
+        let continuation = previous
+            .as_ref()
+            .filter(|_| range_continuation || whole_continuation);
         let mam = Mam::with_partition(self.device, 0);
-        let adjacent = continuation.is_some();
-        let omit_vcr = adjacent && medium_change.is_some();
-        let (vcr, previous, list_vcr) = match continuation {
-            Some(session) if omit_vcr => (
-                Some(bytes::Bytes::copy_from_slice(&session.vcr)),
-                previous,
-                false,
-            ),
-            Some(session) => {
-                let fresh = mam.read_vcr_from_attribute_list()?.filter(|v| {
-                    self.device.session_epoch() == epoch
-                        && vcr_is_valid(v)
-                        && vcr_matches(&session.vcr, v)
-                });
-                if fresh.is_some() {
-                    (fresh, previous, true)
-                } else {
-                    (mam.read_vcr()?, None, false)
-                }
-            }
-            None => {
-                // Probe before streaming, then arm the direct VCR anchor.
-                // The first range must already close with a list query: its
-                // closing command is on the next range's critical path.
-                let listed = if medium_change.is_none()
-                    && range
-                        .is_some_and(|(request, _)| request.end.is_multiple_of(RANGE_CHUNK_BYTES))
-                {
-                    mam.read_vcr_from_attribute_list()?
-                } else {
-                    None
-                };
-                let direct = mam.read_vcr()?;
-                let list_vcr = listed
-                    .as_ref()
-                    .zip(direct.as_ref())
-                    .is_some_and(|(list, anchor)| vcr_is_valid(list) && vcr_matches(list, anchor));
-                (direct, previous, list_vcr)
-            }
-        };
+        let reusing_anchor = continuation.is_some();
+        // The cross-object path must perform fresh VCR list checks.
+        let omit_vcr = range_continuation && medium_change.is_some();
+        let probe_list = medium_change.is_none()
+            && range.is_some_and(|(request, _)| request.end.is_multiple_of(RANGE_CHUNK_BYTES));
+        let VcrStart {
+            value: vcr,
+            retain_previous,
+            list: list_vcr,
+        } = start_vcr(
+            continuation.map(|session| session.vcr.as_slice()),
+            omit_vcr,
+            probe_list,
+            || mam.read_vcr_from_attribute_list(),
+            || mam.read_vcr(),
+            || self.device.session_epoch() == epoch,
+        )?;
+        let previous = previous.filter(|_| retain_previous);
         self.check_readable_for(authority).await?;
         let Some(vcr) = vcr.filter(|v| vcr_is_valid(v)) else {
             drop(previous);
@@ -381,7 +426,7 @@ impl ActiveMediaReader<'_> {
         };
         let reusable =
             previous.filter(|s| self.device.session_epoch() == epoch && vcr_matches(&s.vcr, &vcr));
-        if adjacent && (omit_vcr || list_vcr) && reusable.is_none() {
+        if reusing_anchor && (omit_vcr || list_vcr) && reusable.is_none() {
             return Err(TapeError::NotReady("顺序续读准备期间设备代次改变".into()));
         }
         let same_session_medium = reusable
@@ -409,6 +454,7 @@ impl ActiveMediaReader<'_> {
                     epoch: 0,
                     medium_change,
                     last_range: None,
+                    whole_list_anchor: false,
                     vcr: vcr.to_vec(),
                     label,
                     head,
@@ -744,13 +790,14 @@ impl ActiveMediaReader<'_> {
         }
         if !omit_vcr {
             let mam = Mam::with_partition(&checked, 0);
-            let after_vcr = if list_vcr {
-                mam.read_vcr_from_attribute_list()?
-            } else {
-                mam.read_vcr()?
-            }
-            .filter(|v| vcr_is_valid(v) && vcr_matches(v, &vcr))
-            .ok_or_else(|| TapeError::Catalog("顺序读期间介质 VCR 改变或不可确认".into()))?;
+            let after_vcr = finish_vcr(
+                if list_vcr {
+                    mam.read_vcr_from_attribute_list()?
+                } else {
+                    mam.read_vcr()?
+                },
+                &vcr,
+            )?;
             if !list_vcr {
                 session.vcr = after_vcr.to_vec();
             }
@@ -774,6 +821,10 @@ impl ActiveMediaReader<'_> {
             } else {
                 None
             };
+        session.whole_list_anchor = whole_digest.is_some()
+            && !empty
+            && list_vcr
+            && plan.length().is_multiple_of(RANGE_CHUNK_BYTES);
         if let Some(collector) = collector
             && let Err(error) = self
                 .catalog
@@ -798,5 +849,127 @@ impl ActiveMediaReader<'_> {
         }
         *saved = Some(session);
         Ok(Some(body))
+    }
+}
+
+#[cfg(test)]
+mod vcr_tests {
+    use super::*;
+    use bytes::Bytes;
+    use std::cell::RefCell;
+
+    #[test]
+    fn direct_anchor_then_list_only_whole_read() {
+        let trace = RefCell::new(Vec::new());
+        let anchor = Bytes::from_static(&[0, 0, 0, 7]);
+        let first = start_vcr(
+            None,
+            false,
+            true,
+            || {
+                trace.borrow_mut().push("list");
+                Ok(Some(anchor.clone()))
+            },
+            || {
+                trace.borrow_mut().push("direct");
+                Ok(Some(anchor.clone()))
+            },
+            || true,
+        )
+        .unwrap();
+        assert_eq!(*trace.borrow(), ["list", "direct"]);
+        assert!(first.list);
+        assert_eq!(
+            finish_vcr(Some(anchor.clone()), first.value.as_ref().unwrap()).unwrap(),
+            anchor
+        );
+        trace.borrow_mut().clear();
+        let next = start_vcr(
+            first.value.as_deref(),
+            false,
+            true,
+            || {
+                trace.borrow_mut().push("list");
+                Ok(Some(anchor.clone()))
+            },
+            || panic!("verified continuation must use list"),
+            || true,
+        )
+        .unwrap();
+        assert!(next.retain_previous && next.list);
+        assert_eq!(*trace.borrow(), ["list"]);
+        assert_eq!(
+            finish_vcr(Some(anchor.clone()), next.value.as_ref().unwrap()).unwrap(),
+            anchor
+        );
+        assert!(finish_vcr(Some(Bytes::from_static(&[8])), &anchor).is_err());
+        assert!(finish_vcr(None, &anchor).is_err());
+    }
+
+    #[test]
+    fn invalid_list_or_epoch_requires_direct_anchor_and_drops_session() {
+        let anchor = [7];
+        for (listed, epoch) in [
+            (None, true),
+            (Some(Bytes::from_static(&[8])), true),
+            (Some(Bytes::from_static(&[0])), true),
+            (Some(Bytes::from_static(&[7])), false),
+        ] {
+            let trace = RefCell::new(Vec::new());
+            let next = start_vcr(
+                Some(&anchor),
+                false,
+                true,
+                || {
+                    trace.borrow_mut().push("list");
+                    Ok(listed.clone())
+                },
+                || {
+                    trace.borrow_mut().push("direct");
+                    Ok(Some(Bytes::from_static(&[9])))
+                },
+                || epoch,
+            )
+            .unwrap();
+            assert_eq!(*trace.borrow(), ["list", "direct"]);
+            assert!(!next.retain_previous && !next.list);
+            assert_eq!(next.value.as_deref(), Some(&[9][..]));
+        }
+        assert!(
+            start_vcr(
+                Some(&anchor),
+                false,
+                true,
+                || Err(TapeError::NotReady("device reset".into())),
+                || panic!("transport error must propagate"),
+                || true,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn no_anchor_or_shared_range_uses_existing_modes() {
+        let direct = start_vcr(
+            None,
+            false,
+            false,
+            || panic!("no list probe"),
+            || Ok(Some(Bytes::from_static(&[7]))),
+            || true,
+        )
+        .unwrap();
+        assert!(!direct.list);
+        let shared_range = start_vcr(
+            Some(&[7]),
+            true,
+            false,
+            || panic!("same-file shared medium range omits list"),
+            || panic!("same-file shared medium range omits direct"),
+            || true,
+        )
+        .unwrap();
+        assert!(shared_range.retain_previous && !shared_range.list);
+        assert_eq!(shared_range.value.as_deref(), Some(&[7][..]));
     }
 }
