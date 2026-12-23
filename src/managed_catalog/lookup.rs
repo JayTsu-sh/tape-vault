@@ -577,6 +577,89 @@ impl ManagedCatalog {
         .await
     }
 
+    /// Physical order hints for a bounded prefix of pending whole GETs.
+    /// Resolve the objects at one catalog version. Each executor still
+    /// performs ordinary admission and verifies its own current body plan.
+    pub(crate) async fn queued_read_plans(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: &DriveReadOwner,
+        pool: Uuid,
+        requests: &[(&str, (Uuid, u64), u64)],
+        maximum_bytes: u64,
+    ) -> Option<Vec<VerifiedPhysicalPlan>> {
+        if requests.is_empty() || requests.len() > QUEUED_READ_WINDOW {
+            return None;
+        }
+        let tr = self.db.create_trx().ok()?;
+        let namespace = drive_ownership::require_at(&tr, serial, route, owner)
+            .await
+            .ok()?;
+        let sources =
+            futures_util::future::join_all(requests.iter().map(|&(path, object, length)| {
+                let tr = &tr;
+                async move {
+                    let components = path_components(path.as_bytes()).ok()?;
+                    if require_pool_path_at(tr, namespace, serial, &components)
+                        .await
+                        .ok()?
+                        != pool
+                    {
+                        return None;
+                    }
+                    let resolved = resolve_read_path_at(tr, namespace, components, false)
+                        .await
+                        .ok()??;
+                    let ResolvedPath::File {
+                        id,
+                        ref head,
+                        ref copy,
+                        ref placement,
+                        ..
+                    } = resolved
+                    else {
+                        return None;
+                    };
+                    if (id, head.version) != object
+                        || head.size != length
+                        || copy.volume_id != owner.volume
+                        || placement.pool_id != pool
+                        || placement.library_serial != serial
+                        || copy.media.is_some()
+                        || !matches!(copy.content_digest, ContentDigest::Sha256(_))
+                    {
+                        return None;
+                    }
+                    let source = read_source_at(tr, serial, path.as_bytes(), resolved)
+                        .await
+                        .ok()?;
+                    if source.needs_marker_upgrade() {
+                        return None;
+                    }
+                    body_layouts::require_copy_not_quarantined_at(tr, source.layout_binding()?)
+                        .await
+                        .ok()?;
+                    Some(source)
+                }
+            }))
+            .await
+            .into_iter()
+            .collect::<Option<Vec<_>>>()?;
+        drop(tr);
+        // Plans are derived from exact immutable bindings in the snapshot.
+        // No plan or authority is retained by the executor after sorting.
+        futures_util::future::join_all(sources.iter().map(|source| async {
+            source
+                .prepare_inline_body_plan(self, maximum_bytes)
+                .await
+                .ok()?
+        }))
+        .await
+        .into_iter()
+        .collect()
+    }
+
     async fn resolve_active_read_source_at(
         &self,
         serial: &str,

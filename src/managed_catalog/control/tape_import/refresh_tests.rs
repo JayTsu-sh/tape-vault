@@ -485,3 +485,243 @@ async fn assigned_refresh_multiple_pages_resume_under_original_source_and_reques
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB；验证已排队整对象的布局提示与原归属，不操作设备"]
+async fn queued_read_plans_require_current_identity_and_exact_layout() {
+    use crate::ltfs::index::{XATTR_SHA256, Xattr};
+    use crate::managed_catalog::drive_ownership::{
+        DriveReadOwner, Phase, Record, owner_key, store,
+    };
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let c = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let namespace = Uuid::new_v4();
+    let serial = format!("QUEUE-{namespace}");
+    let drive = format!("DRV-{namespace}");
+    let route = c
+        .init_test_whole_library_route(&serial, namespace)
+        .await
+        .unwrap();
+    let changer = DeviceClaim {
+        node: 1,
+        round: 100,
+    };
+    c.claim_active_owner_epoch(&serial, changer.round)
+        .await
+        .unwrap();
+    let pool = PoolRecord {
+        id: Uuid::new_v4(),
+        library_serial: serial.clone(),
+        name: "queue".into(),
+        file_limit: 200_000,
+        created_at_millis: management::now(),
+        policy: PoolPolicy::default(),
+        revision: 1,
+    };
+    c.create_active_pool(&serial, route, changer.round, &pool)
+        .await
+        .unwrap();
+    let volume = Uuid::new_v4();
+    let root = std::env::temp_dir().join(format!("queue-plans-{namespace}"));
+    std::fs::create_dir(&root).unwrap();
+    let mut index = LtfsIndex::empty(volume, "queue-test".into(), 'b');
+    index.self_location.start_block = 50;
+    let length = 8_u64 << 20;
+    for (name, uid, start) in [("a", 2, 100), ("b", 3, 116)] {
+        let mut file = FileNode {
+            name: name.into(),
+            length,
+            meta: index.root.meta.clone(),
+            extents: vec![Extent {
+                partition: 'b',
+                start_block: start,
+                byte_offset: 0,
+                byte_count: length,
+                file_offset: 0,
+            }],
+            xattrs: vec![Xattr {
+                key: XATTR_SHA256.into(),
+                value: "11".repeat(32),
+                base64: false,
+            }],
+            ..Default::default()
+        };
+        file.meta.file_uid = uid;
+        index.root.files.push(file);
+    }
+    index.highest_file_uid = 3;
+    let xml = index.to_xml().unwrap();
+    let expected = ExpectedIndex {
+        volume_uuid: volume,
+        generation: index.generation,
+        location: index.self_location,
+        sha256: Sha256::digest(&xml).into(),
+    };
+    let path = root.join("index.sqlite");
+    ImportSpool::build(&xml[..], &path, expected).unwrap();
+    let spool = ImportSpool::open(&path, expected).unwrap();
+    let proof = TapeImportSource {
+        identity: spool.identity().clone(),
+        files: 2,
+        paths: spool.candidate_stats().entries,
+    };
+    let import = start_target(
+        &c,
+        &serial,
+        route,
+        pool.id,
+        changer.round,
+        "QUEUE1L8",
+        ("/", true),
+    )
+    .await;
+    project(&c, &import, changer.round, &spool, &proof).await;
+    c.finish_tape_import(&import, changer.round, &proof)
+        .await
+        .unwrap();
+    let owner = DriveReadOwner {
+        drive: drive.clone(),
+        claim: DeviceClaim {
+            node: 1,
+            round: 101,
+        },
+        volume,
+    };
+    let tr = c.db.create_trx().unwrap();
+    let mut devices = vec![serial.clone(), drive.clone()];
+    devices.sort();
+    crate::managed_catalog::control::management::handoff::drive::publish_native_activation_at(
+        &tr, namespace, &serial, &devices,
+    )
+    .unwrap();
+    let mut active = routing::encode_active(route);
+    active[0] = routing::DRIVE_ROUTE_VERSION;
+    tr.set(&routing::active_key(&serial), &active);
+    store(
+        &tr,
+        &owner_key(namespace, &serial, &drive),
+        Record {
+            claim: owner.claim,
+            phase: Phase::Reading { volume },
+            densities: 1,
+            write_densities: 1,
+            write_after_unix_ms: None,
+            recall_mount: None,
+            identity_wait: false,
+        },
+    )
+    .unwrap();
+    tr.commit().await.unwrap();
+    let paths: Vec<_> = ["/a", "/b"]
+        .iter()
+        .map(|name| {
+            String::from_utf8(pool_catalog_path(pool.id, name.as_bytes()).unwrap()).unwrap()
+        })
+        .collect();
+    let mut requests = Vec::new();
+    for path in &paths {
+        let Some(ResolvedPath::File { id, head, .. }) = c
+            .resolve_active_metadata_for_route(&serial, path.as_bytes(), route)
+            .await
+            .unwrap()
+        else {
+            panic!("imported file missing");
+        };
+        requests.push((path.as_str(), (id, head.version), head.size));
+    }
+    c.require_drive_read_owner(&serial, route, &owner)
+        .await
+        .unwrap();
+    // Native imported objects are deliberately ineligible. Build an exact
+    // synthetic legacy managed copy binding on the same immutable body.
+    assert!(
+        c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20)
+            .await
+            .is_none()
+    );
+    for (i, &(path, _, _)) in requests.iter().enumerate() {
+        let Some(ResolvedPath::File { id, head, copy, .. }) = c
+            .resolve_active_metadata_for_route(&serial, path.as_bytes(), route)
+            .await
+            .unwrap()
+        else {
+            panic!("fixture source missing");
+        };
+        assert!(copy.media.is_some());
+        let receipt = CommitReceipt {
+            namespace,
+            parent: import_materialize::import_inode(namespace, pool.id, "/"),
+            name: if i == 0 { b"a".to_vec() } else { b"b".to_vec() },
+            file_id: id,
+            expected_version: (head.version > 1).then_some(head.version - 1),
+            operation_id: Uuid::new_v4(),
+            request_epoch: 1,
+            copy_id: head.copy_id,
+            library_serial: serial.clone(),
+            pool_id: Some(pool.id),
+            owner_epoch: owner.claim.round,
+            volume_id: copy.volume_id,
+            volume_generation: copy.volume_generation,
+            volume_scan_id: copy.volume_scan_id,
+            ltfs_file_uid: copy.ltfs_file_uid,
+            size: copy.size,
+            content_digest: copy.content_digest,
+            metadata_digest: None,
+        };
+        c.fixture_install_queued_layout(
+            receipt,
+            ActiveIndexIdentity {
+                volume_uuid: expected.volume_uuid,
+                generation: expected.generation,
+                incremental: false,
+                location: expected.location,
+                sha256: expected.sha256,
+            },
+            if i == 0 { "/a".into() } else { "/b".into() },
+            Extent {
+                partition: 'b',
+                start_block: 100 + 16 * i as u64,
+                file_offset: 0,
+                byte_offset: 0,
+                byte_count: length,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let plans = c
+        .queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(plans.len(), 2);
+    assert_eq!(plans[0].extents().next().unwrap().unwrap().start_block, 100);
+    assert_eq!(plans[1].extents().next().unwrap().unwrap().start_block, 116);
+    let mut stale = owner.clone();
+    stale.claim.round += 1;
+    assert!(
+        c.queued_read_plans(&serial, route, &stale, pool.id, &requests, 1 << 20)
+            .await
+            .is_none()
+    );
+    let mut wrong = requests.clone();
+    wrong[0].1.1 += 1;
+    assert!(
+        c.queued_read_plans(&serial, route, &owner, pool.id, &wrong, 1 << 20)
+            .await
+            .is_none()
+    );
+    wrong = requests.clone();
+    wrong[0].2 -= 1;
+    assert!(
+        c.queued_read_plans(&serial, route, &owner, pool.id, &wrong, 1 << 20)
+            .await
+            .is_none()
+    );
+    assert!(
+        c.queued_read_plans(&serial, route, &owner, Uuid::new_v4(), &requests, 1 << 20)
+            .await
+            .is_none()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
