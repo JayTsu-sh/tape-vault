@@ -898,6 +898,29 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
     );
     let tr = c.db.create_trx().unwrap();
     assert!(tr.get(&key, false).await.unwrap().is_some());
+    drop(tr);
+    let settled = c
+        .fixture_settle_deferred_checkpoint(&intent, route, epoch, owner.claim.reservation())
+        .await
+        .unwrap();
+    assert_eq!(
+        c.observed_active_volume_index(&serial, volume)
+            .await
+            .unwrap(),
+        settled
+    );
+    assert_eq!(settled.generation, current.generation + 1);
+    let tr = c.db.create_trx().unwrap();
+    assert!(tr.get(&key, false).await.unwrap().is_none());
+    assert!(
+        c.resolve_active_read_source_for_drive(&serial, &path, route, &owner)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    c.require_current_read_copy(&serial, route, &owner, binding)
+        .await
+        .unwrap();
     c.fixture_remove_deferred_digest_page(&intent)
         .await
         .unwrap();

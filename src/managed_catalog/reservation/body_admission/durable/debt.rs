@@ -1051,6 +1051,7 @@ mod tests {
             VcrUa,
             VciUa,
             MountUa,
+            IpLag,
         }
         for case in [
             Case::Success,
@@ -1063,6 +1064,7 @@ mod tests {
             Case::VcrUa,
             Case::VciUa,
             Case::MountUa,
+            Case::IpLag,
         ] {
             let library = SimLibrary::new(1, 2, 1);
             library
@@ -1232,6 +1234,49 @@ mod tests {
                 assert_eq!(volume.recovery().dp.eod, admission.end_block);
                 continue;
             }
+            if case == Case::IpLag {
+                device.inject(Fault {
+                    opcode: crate::scsi::cdb::opcode::LOCATE_16,
+                    action: FaultAction::CheckCondition {
+                        sense_key: 3,
+                        asc: 0x11,
+                        ascq: 0,
+                    },
+                    after: 1,
+                    remaining: 1,
+                });
+                let error = volume
+                    .fixture_commit_prepared_deferred_checkpoint(&plan)
+                    .unwrap_err();
+                assert!(
+                    matches!(error, crate::error::TapeError::CommitFailed { ref stage, .. } if stage == "index_partition")
+                );
+                assert!(volume.unmount().is_err());
+                let before = library.cartridge("D00004L8").unwrap();
+                let mut volume =
+                    LtfsVolume::mount_for_deferred_recovery(&device, takeover).unwrap();
+                let recorded = crate::managed_catalog::RecordedDeferredCheckpoint::fixture(
+                    plan.description().clone(),
+                    takeover,
+                );
+                let receipt = volume
+                    .recover_completed_deferred_checkpoint(&recorded)
+                    .unwrap();
+                assert_eq!(receipt.description(), plan.description());
+                assert_eq!(receipt.file_count(), 1);
+                assert_eq!(
+                    library.cartridge("D00004L8").unwrap().partitions[1].objects,
+                    before.partitions[1].objects
+                );
+                assert!(!volume.writable());
+                let settled = crate::managed_catalog::SettledDeferredCheckpoint::fixture(
+                    plan.description().clone(),
+                    takeover,
+                );
+                volume.finish_deferred_checkpoint(&settled).unwrap();
+                assert!(volume.writable());
+                continue;
+            }
             if matches!(case, Case::VcrUa | Case::VciUa) {
                 let opcode = if case == Case::VcrUa {
                     crate::scsi::cdb::opcode::READ_ATTRIBUTE
@@ -1263,8 +1308,29 @@ mod tests {
                     assert_eq!(after.mam.get(&key), before.mam.get(&key));
                 }
                 assert!(volume.unmount().is_err());
-                let recovered = LtfsVolume::mount(&device).unwrap();
+                let before = library.cartridge("D00004L8").unwrap();
+                let mut recovered =
+                    LtfsVolume::mount_for_deferred_recovery(&device, takeover).unwrap();
                 assert_eq!(recovered.committed_index_construct(), plan.dp);
+                let recorded = crate::managed_catalog::RecordedDeferredCheckpoint::fixture(
+                    plan.description().clone(),
+                    takeover,
+                );
+                let receipt = recovered
+                    .recover_completed_deferred_checkpoint(&recorded)
+                    .unwrap();
+                assert_eq!(receipt.description(), plan.description());
+                assert_eq!(
+                    library.cartridge("D00004L8").unwrap().partitions[1].objects,
+                    before.partitions[1].objects
+                );
+                assert!(!recovered.writable());
+                let settled = crate::managed_catalog::SettledDeferredCheckpoint::fixture(
+                    plan.description().clone(),
+                    takeover,
+                );
+                recovered.finish_deferred_checkpoint(&settled).unwrap();
+                assert!(recovered.writable());
                 continue;
             }
             volume
@@ -1301,7 +1367,49 @@ mod tests {
                 intent.expected_size
             );
             assert_eq!(actual, data);
-            assert!(volume.into_session().is_none());
+            // A matching readable pair is insufficient when the recovery barrier fails.
+            device.inject(Fault {
+                opcode: crate::scsi::cdb::opcode::WRITE_FILEMARKS_6,
+                action: FaultAction::CheckCondition {
+                    sense_key: 3,
+                    asc: 0x0c,
+                    ascq: 0,
+                },
+                after: 0,
+                remaining: 1,
+            });
+            assert!(
+                volume
+                    .fixture_verify_deferred_full_checkpoint(plan.description(), takeover)
+                    .is_err()
+            );
+            assert!(!volume.writable());
+            let recorded = crate::managed_catalog::RecordedDeferredCheckpoint::fixture(
+                plan.description().clone(),
+                takeover,
+            );
+            let mut ordinary = LtfsVolume::mount(&device).unwrap();
+            ordinary.set_reservation_guard(Some(takeover));
+            assert!(
+                ordinary
+                    .recover_completed_deferred_checkpoint(&recorded)
+                    .is_err()
+            );
+            drop(ordinary);
+            volume = LtfsVolume::mount_for_deferred_recovery(&device, takeover).unwrap();
+            let receipt = volume
+                .fixture_verify_deferred_full_checkpoint(plan.description(), takeover)
+                .unwrap();
+            assert_eq!(receipt.description(), plan.description());
+            assert_eq!(receipt.file_count(), 1);
+            assert!(!volume.writable());
+            let settled = crate::managed_catalog::SettledDeferredCheckpoint::fixture(
+                plan.description().clone(),
+                takeover,
+            );
+            volume.finish_deferred_checkpoint(&settled).unwrap();
+            assert!(volume.writable());
+            assert!(volume.into_session().is_some());
         }
     }
 }

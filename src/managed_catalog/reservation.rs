@@ -11,7 +11,12 @@ mod body_admission;
 pub(crate) use body_admission::BodyAppendAdmission;
 use body_admission::VerifiedBodyAppend;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
-pub(crate) use body_admission::{DeferredBodyRecovery, SealedDeferredCheckpoint};
+pub(in crate::managed_catalog) use body_admission::require_history_plan_at;
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) use body_admission::{
+    DeferredBodyRecovery, RecordedDeferredCheckpoint, SealedDeferredCheckpoint,
+    SettledDeferredCheckpoint,
+};
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(in crate::managed_catalog) use body_admission::{DeferredBodySource, deferred_body_source_at};
 

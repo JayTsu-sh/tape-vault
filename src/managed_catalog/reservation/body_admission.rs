@@ -10,7 +10,12 @@ const SUBTYPE: u8 = 10;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 mod durable;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
-pub(crate) use durable::{DeferredBodyRecovery, SealedDeferredCheckpoint};
+pub(in crate::managed_catalog) use durable::require_history_plan_at;
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) use durable::{
+    DeferredBodyRecovery, RecordedDeferredCheckpoint, SealedDeferredCheckpoint,
+    SettledDeferredCheckpoint,
+};
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(in crate::managed_catalog) use durable::{DeferredBodySource, deferred_body_source_at};
 
