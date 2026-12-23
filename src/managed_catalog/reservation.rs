@@ -19,7 +19,9 @@ pub(crate) use body_admission::{
     SealedDeferredCheckpoint, SettledDeferredCheckpoint,
 };
 #[cfg(any(test, feature = "hardware-fault-tests"))]
-pub(in crate::managed_catalog) use body_admission::{DeferredBodySource, deferred_body_source_at};
+pub(in crate::managed_catalog) use body_admission::{
+    DeferredBodySource, confirmed_deferred_member_at, deferred_body_source_at,
+};
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(in crate::managed_catalog) use body_admission::{
     require_deferred_maintenance_history_at, require_history_plan_at,
@@ -985,8 +987,32 @@ impl ManagedCatalog {
                 let pool = intent
                     .pool_id
                     .ok_or(CatalogError::Invalid("延迟索引缺少原物理池"))?;
-                control::fs_node_tasks::require_pool_writable_in(tr, intent.namespace, pool, true)
+                #[cfg(any(test, feature = "hardware-fault-tests"))]
+                let replica = control::replicated_pools::archive::authorize_deferred_member(
+                    tr, intent, false,
+                )
+                .await?;
+                #[cfg(not(any(test, feature = "hardware-fault-tests")))]
+                let replica = false;
+                if replica {
+                    control::tape_import::require_pool_readable(tr, intent.namespace, pool).await?;
+                    control::fs_node_tasks::require_pool_mutation_barriers_in(
+                        tr,
+                        intent.namespace,
+                        pool,
+                        true,
+                    )
                     .await?;
+                    control::reclaim::require_pool_write_at(tr, intent.namespace, pool).await?;
+                } else {
+                    control::fs_node_tasks::require_pool_writable_in(
+                        tr,
+                        intent.namespace,
+                        pool,
+                        true,
+                    )
+                    .await?;
+                }
                 if sealed_reclaim.is_some()
                     || s3_upload::parents::for_receipt(tr, &stub).await?.is_some()
                     || tr

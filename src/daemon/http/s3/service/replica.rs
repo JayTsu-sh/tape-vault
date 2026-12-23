@@ -268,6 +268,8 @@ async fn put(
 
 // The verifier has rejected the body before exposing the final record to
 // either member, or the untouched fallback has failed before dispatch.
+// A direct member may already have a partial original attempt. The catalog
+// must confirm cancellation, including all such attempts, before returning 400.
 async fn cancel_rejected_upload(s: &FdbS3, pool: Uuid, operation: Uuid, error: S3Error) -> S3Error {
     match s
         .catalog

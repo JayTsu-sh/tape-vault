@@ -243,10 +243,26 @@ pub(super) async fn stream_members(
     let (left_tx, left_body) = member_stream();
     let (right_tx, right_body) = member_stream();
     let length = input.length();
-    let left_req =
+    let mut left_req =
         replica::member_request_with_body(parent, archive, first.pool, length, left_body);
-    let right_req =
+    let mut right_req =
         replica::member_request_with_body(parent, archive, second.pool, length, right_body);
+    #[cfg(feature = "hardware-fault-tests")]
+    {
+        let name = format!(".tapers-replica-{parent}-{archive}");
+        if [left.owner.volume, right.owner.volume]
+            .into_iter()
+            .all(|volume| {
+                crate::daemon::media_write::deferred_put_name_selected(volume, name.as_bytes())
+            })
+        {
+            for request in [&mut left_req, &mut right_req] {
+                request
+                    .headers_mut()
+                    .insert(member_http::DIRECT, "1".parse().expect("direct marker"));
+            }
+        }
+    }
     let pump = fanout_records(input, left_tx, right_tx);
     let timed_out = complete_fanout(
         s.gateway.wait_timeout,

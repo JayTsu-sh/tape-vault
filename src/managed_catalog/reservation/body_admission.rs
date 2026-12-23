@@ -15,7 +15,9 @@ pub(crate) use durable::{
     SealedDeferredCheckpoint, SettledDeferredCheckpoint,
 };
 #[cfg(any(test, feature = "hardware-fault-tests"))]
-pub(in crate::managed_catalog) use durable::{DeferredBodySource, deferred_body_source_at};
+pub(in crate::managed_catalog) use durable::{
+    DeferredBodySource, confirmed_deferred_member_at, deferred_body_source_at,
+};
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(in crate::managed_catalog) use durable::{
     require_deferred_maintenance_history_at, require_history_plan_at,

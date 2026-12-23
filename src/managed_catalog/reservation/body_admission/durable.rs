@@ -371,6 +371,136 @@ impl DeferredBodySource {
     }
 }
 
+/// A terminal deferred member may still have its index-settlement reservation.
+/// Verify that the live reservation is now backed by the exact durable body,
+/// published copy, immutable proof and complete authenticated digest pages.
+pub(in crate::managed_catalog) async fn confirmed_deferred_member_at(
+    tr: &Transaction,
+    request: &ActiveFileRequest,
+    receipt: &CommitReceipt,
+    attempt: Option<&ActiveFileIntent>,
+) -> Result<()> {
+    let key = record_key_for_identity(
+        receipt.namespace,
+        receipt.volume_id,
+        receipt.request_epoch,
+        receipt.operation_id,
+        SUBTYPE,
+    );
+    let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
+    let evidence = DurableBodyEvidence::decode_for_key(
+        receipt.namespace,
+        receipt.volume_id,
+        receipt.request_epoch,
+        receipt.operation_id,
+        &raw,
+    )?;
+    let original = &evidence.admission.original;
+    if evidence.receipt != *receipt
+        || original.request() != *request
+        || !evidence.admission.is_deferred()
+    {
+        return Err(CatalogError::Corrupt("原副本延迟正文证明或请求不同"));
+    }
+    let (_, debt) = debt::IndexDebt::load_at(tr, original)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let group = if let Some(attempt) = attempt {
+        if original != attempt
+            || !claims_match(tr, original).await?
+            || tr.get(&volume_key(original), false).await?.as_deref()
+                != Some(original.namespace.as_bytes())
+        {
+            return Err(CatalogError::Corrupt("原副本延迟正文预约不同"));
+        }
+        require_available(tr, original, Some(&evidence.admission), true).await?;
+        if evidence.admission.is_grouped() {
+            let admitted = deferred_group_rows(tr, original).await?;
+            let leader = &admitted.first().ok_or(CatalogError::Incomplete)?.original;
+            let group = debt::load_ordered_group(tr, leader)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            require_exact_group_at(
+                tr,
+                &group
+                    .iter()
+                    .map(|(proof, _)| &proof.admission)
+                    .collect::<Vec<_>>(),
+            )
+            .await?;
+            group
+        } else {
+            debt::load_ordered_group(tr, original)
+                .await?
+                .ok_or(CatalogError::Incomplete)?
+        }
+    } else {
+        // Settlement atomically removes the live original Q and records the
+        // corresponding exact DP history and immutable sealed plan.
+        let index = active_volume::observed_copy_index_at(
+            tr,
+            &receipt.library_serial,
+            receipt.volume_id,
+            receipt.volume_generation,
+        )
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+        let history = active_volume::deferred_checkpoint_history_at(tr, index)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        if history.namespace != receipt.namespace || history.scan != receipt.volume_scan_id {
+            return Err(CatalogError::Corrupt("原副本延迟检查点历史身份不同"));
+        }
+        checkpoint::require_history_plan_at(tr, &history).await?;
+        let leader_key = record_key_for_identity(
+            receipt.namespace,
+            receipt.volume_id,
+            history.request_epoch,
+            history.operation,
+            SUBTYPE,
+        );
+        let leader_raw = tr
+            .get(&leader_key, false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let leader = DurableBodyEvidence::decode_for_key(
+            receipt.namespace,
+            receipt.volume_id,
+            history.request_epoch,
+            history.operation,
+            &leader_raw,
+        )?;
+        let group = debt::load_ordered_group(tr, &leader.admission.original)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let refs = group
+            .iter()
+            .map(|(proof, debt)| (proof, debt))
+            .collect::<Vec<_>>();
+        if debt::ordered_source_proof(&refs)? != history.source_proof {
+            return Err(CatalogError::Corrupt("原副本延迟检查点成员证明不同"));
+        }
+        for (proof, _) in &group {
+            let member = &proof.admission.original;
+            if matching_at(tr, &proof.receipt).await?.is_some()
+                || tr.get(&volume_key(member), false).await?.is_some()
+                || tr.get(&path_key(member), false).await?.is_some()
+                || tr.get(&file_key(member), false).await?.is_some()
+            {
+                return Err(CatalogError::Corrupt("已结清副本组仍有原预约"));
+            }
+        }
+        group
+    };
+    if !group
+        .iter()
+        .any(|(member, _)| member.encode() == evidence.encode())
+    {
+        return Err(CatalogError::Corrupt("原副本延迟正文组缺少成员"));
+    }
+    checkpoint::require_published_at(tr, &evidence, &debt, receipt.namespace).await
+}
+
 pub(in crate::managed_catalog) async fn deferred_body_source_at(
     tr: &Transaction,
     namespace: Uuid,
