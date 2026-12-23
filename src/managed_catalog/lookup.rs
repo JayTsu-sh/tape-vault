@@ -215,6 +215,9 @@ impl ActiveReadSource {
         &self,
         captured: &crate::ltfs::recovery::CapturedIndexSource,
     ) -> Result<(String, crate::ltfs::index::FileNode)> {
+        if matches!(self.copy().origin, CopyOrigin::DeferredBody { .. }) {
+            return Err(CatalogError::Incomplete);
+        }
         if ActiveIndexIdentity::from(captured.construct()) != self.source
             || self.baseline.as_ref().is_some_and(|identity| {
                 captured
@@ -339,6 +342,9 @@ impl ActiveReadSource {
     }
 
     pub fn plan_read(self, cache_path: &Path) -> Result<ResolvedActiveRead> {
+        if matches!(self.copy().origin, CopyOrigin::DeferredBody { .. }) {
+            return Err(CatalogError::Incomplete);
+        }
         let expected = ExpectedIndex {
             volume_uuid: self.source.volume_uuid,
             generation: self.source.generation,
@@ -451,6 +457,87 @@ pub(super) async fn require_serving_copy_at(
     Ok(placement)
 }
 
+// Experimental ordinary read source. Management paths still require the
+// current physical-index copy contract until the deferred checkpoint and
+// compatibility gates are implemented.
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(super) async fn deferred_serving_source_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    file: Uuid,
+    copy_id: Uuid,
+    copy: &PhysicalCopy,
+) -> Result<(
+    VolumePlacement,
+    reservation::DeferredBodySource,
+    Option<crate::ltfs::recovery::IndexSourceIdentity>,
+)> {
+    let (ready, placement, deferred) = tokio::join!(
+        require_ready_volume_with_serial(tr, copy.volume_id, None),
+        control::verified_placement(tr, copy.volume_id),
+        reservation::deferred_body_source_at(tr, namespace, file, copy_id, copy),
+    );
+    let (scan, serial) = ready?;
+    let placement = placement?.ok_or(CatalogError::Incomplete)?;
+    let deferred = deferred?;
+    if placement.namespace != namespace
+        || placement.library_serial != serial
+        || deferred.receipt.library_serial != serial
+        || deferred.receipt.pool_id != Some(placement.pool_id)
+        || routing::require_active_namespace(tr, &serial).await? != namespace
+        || copy.volume_scan_id != scan.id
+        || deferred.baseline.generation < scan.generation
+    {
+        return Err(CatalogError::Corrupt("延迟正文来源卷、扫描或活动路由不同"));
+    }
+    let (index, baseline) = if deferred.baseline.generation == scan.generation {
+        let identity = index_evidence::require_identity(tr, copy.volume_id, scan).await?;
+        (ActiveIndexIdentity::from(identity.head()), Some(identity))
+    } else {
+        let index = active_volume::observed_copy_index_at(
+            tr,
+            &serial,
+            copy.volume_id,
+            deferred.baseline.generation,
+        )
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+        (index, None)
+    };
+    if index != deferred.baseline {
+        return Err(CatalogError::Corrupt("延迟正文来源的原物理基线不同"));
+    }
+    let raw_node = tr
+        .get(&node_key(namespace, file), false)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let node = decode_node(&raw_node)?;
+    let raw_reverse = tr
+        .get(
+            &volume_key(
+                copy.volume_id,
+                copy.volume_scan_id,
+                namespace,
+                file,
+                copy_id,
+            ),
+            false,
+        )
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let mut expected_reverse = copy.version.to_be_bytes().to_vec();
+    expected_reverse.extend_from_slice(&receipt_fingerprint(&deferred.receipt));
+    if node.kind != NodeKind::File
+        || node.parent != deferred.receipt.parent
+        || node.name != deferred.receipt.name
+        || node.attributes.as_ref().map(NodeAttributes::digest) != deferred.receipt.metadata_digest
+        || raw_reverse.as_ref() != expected_reverse
+    {
+        return Err(CatalogError::Corrupt("延迟正文原发布 inode 或卷倒排不同"));
+    }
+    Ok((placement, deferred, baseline))
+}
+
 impl ManagedCatalog {
     async fn hydrate_resolved(
         &self,
@@ -487,6 +574,9 @@ impl ManagedCatalog {
         let ResolvedPath::File { ref copy, .. } = resolved else {
             return Err(CatalogError::Invalid("目录不能作为普通文件读取"));
         };
+        if matches!(copy.origin, CopyOrigin::DeferredBody { .. }) {
+            return Err(CatalogError::Incomplete);
+        }
         let scan = VolumeScan {
             generation: copy.volume_generation,
             id: copy.volume_scan_id,
@@ -535,14 +625,25 @@ impl ManagedCatalog {
         cache_path: &Path,
         owner: Option<(ActiveLibraryRoute, u64)>,
     ) -> Result<Option<ResolvedActiveRead>> {
-        self.resolve_active_read_source_at(
-            serial,
-            path,
-            owner.map(|(route, round)| (route, ReadCatalogFence::Library(round))),
-        )
-        .await?
-        .map(|source| source.plan_read(cache_path))
-        .transpose()
+        let Some(source) = self
+            .resolve_active_read_source_at(
+                serial,
+                path,
+                owner.map(|(route, round)| (route, ReadCatalogFence::Library(round))),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        #[cfg(any(test, feature = "hardware-fault-tests"))]
+        if matches!(source.copy().origin, CopyOrigin::DeferredBody { .. }) {
+            let layout = source
+                .body_layout(self, body_layouts::MAX_READ_LAYOUT_BYTES)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            return source.plan_from_layout(&layout).map(Some);
+        }
+        source.plan_read(cache_path).map(Some)
     }
 
     /// Resolve the published file and exact index source before a local cache
@@ -1658,6 +1759,15 @@ async fn resolve_node_at(
             "文件 head 与物理副本版本或长度不一致",
         ));
     }
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    let placement = if matches!(copy.origin, CopyOrigin::DeferredBody { .. }) {
+        deferred_serving_source_at(tr, namespace, id, head.copy_id, &copy)
+            .await?
+            .0
+    } else {
+        require_serving_copy_at(tr, namespace, &copy).await?
+    };
+    #[cfg(not(any(test, feature = "hardware-fault-tests")))]
     let placement = require_serving_copy_at(tr, namespace, &copy).await?;
     let scan = VolumeScan {
         generation: copy.volume_generation,
@@ -1727,6 +1837,47 @@ pub(super) async fn read_source_core_at(
     };
     if placement.library_serial != serial || copy.media.as_ref().is_some_and(|m| m.native_symlink) {
         return Err(CatalogError::Invalid("读取来源带库不符或为原生符号链接"));
+    }
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    if matches!(copy.origin, CopyOrigin::DeferredBody { .. }) {
+        if ledger.is_some() {
+            return Err(CatalogError::Invalid("延迟正文欠账尚不支持保留账本读取"));
+        }
+        let (actual_placement, deferred, baseline) =
+            deferred_serving_source_at(tr, placement.namespace, id, head.copy_id, copy).await?;
+        let binding = body_layouts::binding_at(tr, placement.namespace, id, head.copy_id)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let raw = tr
+            .get(&copy_key(placement.namespace, id, head.copy_id), false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        if actual_placement != *placement
+            || decode_copy(&raw)? != **copy
+            || !body_layouts::has_required_copy_at(tr, placement.namespace, id, head.copy_id)
+                .await?
+            || !binding.matches_copy(
+                placement.namespace,
+                id,
+                head.copy_id,
+                copy,
+                deferred.baseline,
+            )
+            || !binding.matches_deferred(&deferred)?
+        {
+            return Err(CatalogError::Corrupt("延迟正文发布副本或必需布局不同"));
+        }
+        return Ok(ActiveReadSource {
+            resolved,
+            path: path.to_vec(),
+            layout: Some(binding),
+            marker_upgrade: false,
+            snapshot: None,
+            location: body_layouts::BindingLocation::Ordinary,
+            ledger: None,
+            source: deferred.baseline,
+            baseline,
+        });
     }
     let baseline = require_volume_ready(tr, copy.volume_id, None).await?;
     if copy.volume_scan_id != baseline.id || copy.volume_generation < baseline.generation {

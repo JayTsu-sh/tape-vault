@@ -579,6 +579,7 @@ pub struct PhysicalCopy {
     /// The original content source; metadata management preserves it.
     pub origin: CopyOrigin,
     pub volume_id: Uuid,
+    /// Physical source generation; zero for an explicitly deferred body proof.
     pub volume_generation: u64,
     pub volume_scan_id: Uuid,
     pub ltfs_file_uid: u64,

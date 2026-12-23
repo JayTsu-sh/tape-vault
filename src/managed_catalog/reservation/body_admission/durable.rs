@@ -68,6 +68,26 @@ impl DurableBodyEvidence {
     }
 
     fn decode(intent: &ActiveFileIntent, raw: &[u8]) -> Result<Self> {
+        let evidence = Self::decode_for_key(
+            intent.namespace,
+            intent.volume_id,
+            intent.request_epoch,
+            intent.operation_id,
+            raw,
+        )?;
+        if evidence.admission.original != *intent {
+            return Err(CatalogError::Corrupt("正文持久化证明原预约不同"));
+        }
+        Ok(evidence)
+    }
+
+    fn decode_for_key(
+        namespace: Uuid,
+        volume: Uuid,
+        request_epoch: u64,
+        operation: Uuid,
+        raw: &[u8],
+    ) -> Result<Self> {
         let corrupt = || CatalogError::Corrupt("正文持久化证明记录无效");
         if !(37 + 33..=37 + 169 + 8192 + 8192).contains(&raw.len()) || raw[32] != 1 {
             return Err(corrupt());
@@ -77,19 +97,11 @@ impl DurableBodyEvidence {
             .checked_add(len)
             .filter(|end| *end < raw.len())
             .ok_or_else(corrupt)?;
-        let admission = BodyAppendAdmission::decode(
-            &raw[37..end],
-            intent.namespace,
-            intent.request_epoch,
-            intent.operation_id,
-        )?;
-        let receipt = requests::decode_intent(
-            &raw[end..],
-            intent.namespace,
-            intent.request_epoch,
-            intent.operation_id,
-        )?;
-        if admission.original != *intent
+        let admission =
+            BodyAppendAdmission::decode(&raw[37..end], namespace, request_epoch, operation)?;
+        let receipt = requests::decode_intent(&raw[end..], namespace, request_epoch, operation)?;
+        let intent = &admission.original;
+        if intent.volume_id != volume
             || !matches_receipt(intent, &receipt)
             || receipt.owner_epoch != intent.owner_epoch
             || !intent
@@ -179,13 +191,180 @@ fn key_for(intent: &ActiveFileIntent) -> Vec<u8> {
 }
 
 fn record_key_for(intent: &ActiveFileIntent, subtype: u8) -> Vec<u8> {
+    record_key_for_identity(
+        intent.namespace,
+        intent.volume_id,
+        intent.request_epoch,
+        intent.operation_id,
+        subtype,
+    )
+}
+
+fn record_key_for_identity(
+    namespace: Uuid,
+    volume: Uuid,
+    request_epoch: u64,
+    operation: Uuid,
+    subtype: u8,
+) -> Vec<u8> {
     let mut key = key(BODY_LAYOUT_KIND);
-    key.extend_from_slice(intent.namespace.as_bytes());
+    key.extend_from_slice(namespace.as_bytes());
     key.push(subtype);
-    key.extend_from_slice(intent.volume_id.as_bytes());
-    key.extend_from_slice(&intent.request_epoch.to_be_bytes());
-    key.extend_from_slice(intent.operation_id.as_bytes());
+    key.extend_from_slice(volume.as_bytes());
+    key.extend_from_slice(&request_epoch.to_be_bytes());
+    key.extend_from_slice(operation.as_bytes());
     key
+}
+
+/// Stable source for a deferred copy, reconstructed from the original
+/// immutable proof and exact bound directory record. The physical source is
+/// the verified pre-append index baseline; the file did not come from it.
+#[derive(Clone, Debug)]
+pub(in crate::managed_catalog) struct DeferredBodySource {
+    pub(in crate::managed_catalog) receipt: CommitReceipt,
+    pub(in crate::managed_catalog) baseline: ActiveIndexIdentity,
+    pub(in crate::managed_catalog) path: String,
+    pub(in crate::managed_catalog) block_size: u32,
+    pub(in crate::managed_catalog) extent: Extent,
+    pub(in crate::managed_catalog) proof: [u8; 32],
+    pub(in crate::managed_catalog) digest_pages: Vec<[u8; 32]>,
+}
+
+impl DeferredBodySource {
+    fn from_evidence(evidence: &DurableBodyEvidence, debt: &debt::IndexDebt) -> Result<Self> {
+        let admission = &evidence.admission;
+        Ok(Self {
+            receipt: evidence.receipt.clone(),
+            baseline: admission.index,
+            path: admission.original.ltfs_path()?,
+            block_size: admission.block_size,
+            extent: Extent {
+                partition: admission.partition,
+                start_block: admission.start_block,
+                byte_offset: 0,
+                byte_count: admission.original.expected_size,
+                file_offset: 0,
+            },
+            digest_pages: debt.digest_pages.clone(),
+            proof: Sha256::new()
+                .chain_update(b"tape-rs/deferred-body-source/1")
+                .chain_update(evidence.encode())
+                .chain_update(debt.encode(evidence)?)
+                .finalize()
+                .into(),
+        })
+    }
+
+    pub(in crate::managed_catalog) fn origin(&self) -> CopyOrigin {
+        CopyOrigin::DeferredBody {
+            request_epoch: self.receipt.request_epoch,
+            operation: self.receipt.operation_id,
+            proof: self.proof,
+        }
+    }
+
+    pub(in crate::managed_catalog) fn copy(&self) -> Result<PhysicalCopy> {
+        let receipt = &self.receipt;
+        let copy = PhysicalCopy {
+            version: receipt
+                .expected_version
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or(CatalogError::Invalid("延迟正文文件版本溢出"))?,
+            origin: self.origin(),
+            volume_id: receipt.volume_id,
+            volume_generation: 0,
+            volume_scan_id: receipt.volume_scan_id,
+            ltfs_file_uid: receipt.ltfs_file_uid,
+            size: receipt.size,
+            content_digest: receipt.content_digest,
+            media: None,
+        };
+        copy_records::encode_physical_copy(&copy)?;
+        Ok(copy)
+    }
+
+    fn publication_key(&self) -> Vec<u8> {
+        record_key_for_identity(
+            self.receipt.namespace,
+            self.receipt.volume_id,
+            self.receipt.request_epoch,
+            self.receipt.operation_id,
+            14,
+        )
+    }
+
+    fn publication_value(&self) -> Result<Vec<u8>> {
+        let mut value = b"DP1".to_vec();
+        value.extend_from_slice(self.receipt.file_id.as_bytes());
+        value.extend_from_slice(self.receipt.copy_id.as_bytes());
+        value.extend_from_slice(&receipt_fingerprint(&self.receipt));
+        value.extend_from_slice(&copy_records::encode_physical_copy(&self.copy()?)?);
+        Ok(value)
+    }
+
+    /// This permanent marker is installed only in the same transaction as
+    /// the logical file head, immutable copy/layout and successful PUT receipt.
+    /// It remains the source authority after request-window compaction.
+    pub(in crate::managed_catalog) async fn register_publication_at(
+        &self,
+        tr: &Transaction,
+    ) -> Result<()> {
+        let key = self.publication_key();
+        let value = self.publication_value()?;
+        if let Some(saved) = tr.get(&key, false).await? {
+            if saved.as_ref() != value {
+                return Err(CatalogError::Corrupt("延迟正文原发布记录不可替换"));
+            }
+        } else {
+            tr.set(&key, &value);
+        }
+        Ok(())
+    }
+}
+
+pub(in crate::managed_catalog) async fn deferred_body_source_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    file: Uuid,
+    copy_id: Uuid,
+    copy: &PhysicalCopy,
+) -> Result<DeferredBodySource> {
+    let CopyOrigin::DeferredBody {
+        request_epoch,
+        operation,
+        proof,
+    } = copy.origin
+    else {
+        return Err(CatalogError::Invalid("副本不是延迟正文来源"));
+    };
+    let key = record_key_for_identity(namespace, copy.volume_id, request_epoch, operation, SUBTYPE);
+    let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
+    let evidence = DurableBodyEvidence::decode_for_key(
+        namespace,
+        copy.volume_id,
+        request_epoch,
+        operation,
+        &raw,
+    )?;
+    let (_, saved_debt) = debt::IndexDebt::load_at(tr, &evidence.admission.original)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    saved_debt.validate(&evidence)?;
+    let source = DeferredBodySource::from_evidence(&evidence, &saved_debt)?;
+    if source.proof != proof
+        || source.receipt.file_id != file
+        || source.receipt.copy_id != copy_id
+        || source.copy()? != *copy
+    {
+        return Err(CatalogError::Corrupt("延迟正文副本与原持久化证明不同"));
+    }
+    if tr.get(&source.publication_key(), false).await?.as_deref()
+        != Some(source.publication_value()?.as_slice())
+    {
+        return Err(CatalogError::Corrupt("延迟正文副本缺少原发布记录"));
+    }
+    Ok(source)
 }
 
 #[cfg(test)]

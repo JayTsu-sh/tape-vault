@@ -186,6 +186,16 @@ impl<'a> ReadTarget<'a> {
                 .map(|read| Some(read.into_source())),
         };
         let result = result.map_err(|error| TapeError::Catalog(error.to_string()))?;
+        if result.as_ref().is_some_and(|source| {
+            matches!(
+                source.copy().origin,
+                crate::managed_catalog::CopyOrigin::DeferredBody { .. }
+            )
+        }) {
+            return Err(TapeError::Refused {
+                reason: "延迟正文真实设备恢复及检查点协议尚未启用".into(),
+            });
+        }
         if let Self::LoadedDrive(_, _, Some(expected)) = self
             && let Some(source) = &result
             && (source.metadata().id, source.metadata().head.version) != expected
