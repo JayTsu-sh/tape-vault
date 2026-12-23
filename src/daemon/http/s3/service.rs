@@ -1,5 +1,5 @@
 //! Anonymous S3 over the Active FDB catalog; writes require an explicit writable owner.
-use super::{bucket_name, logical_bucket_name};
+use super::{RequestLimit, bucket_name, logical_bucket_name};
 use crate::daemon::drive::{DriveAccessError, DriveHandle, DriveRouting};
 use crate::daemon::executor::{ExecRequest, ReadError};
 use crate::daemon::http::{self, download};
@@ -53,7 +53,7 @@ struct FdbS3 {
     dynamic_routes: bool,
     gateway: Arc<RuntimeContext>,
     peers: HashMap<u64, String>,
-    requests: Arc<Semaphore>,
+    requests: Arc<RequestLimit>,
     parent_writes: Arc<write::ParentWrites>,
     storage: crate::daemon::media_read::ReadStorageBudget,
     member_requests: Arc<Semaphore>,
@@ -190,6 +190,7 @@ fn build_router(
         drive_writes,
         storage,
         false,
+        Arc::default(),
     )
 }
 
@@ -203,6 +204,7 @@ fn build_router_with_registry(
     drive_writes: bool,
     storage: crate::daemon::media_read::ReadStorageBudget,
     dynamic_routes: bool,
+    requests: Arc<RequestLimit>,
 ) -> Router {
     let routes = if dynamic_routes {
         Arc::default()
@@ -224,7 +226,7 @@ fn build_router_with_registry(
         dynamic_routes,
         gateway,
         peers,
-        requests: Arc::new(Semaphore::new(8)),
+        requests,
         parent_writes: Default::default(),
         storage,
         member_requests: Arc::new(Semaphore::new(32)),
@@ -245,7 +247,15 @@ pub fn drive_ha_router_with_registry(
     storage: crate::daemon::media_read::ReadStorageBudget,
 ) -> Router {
     build_router_with_registry(
-        catalog, registry, gateway, peers, writable, writable, storage, true,
+        catalog,
+        registry,
+        gateway,
+        peers,
+        writable,
+        writable,
+        storage,
+        true,
+        Arc::default(),
     )
 }
 
@@ -259,8 +269,33 @@ pub fn serve_with_drive_ha_registry(
     writable: bool,
     storage: crate::daemon::media_read::ReadStorageBudget,
 ) -> std::io::Result<()> {
-    let router =
-        drive_ha_router_with_registry(catalog, registry, gateway, peers, writable, storage);
+    serve_with_drive_ha_registry_limited(
+        listen,
+        catalog,
+        registry,
+        gateway,
+        peers,
+        writable,
+        storage,
+        Arc::default(),
+    )
+}
+
+/// Starts the dynamic registry listener with its own configurable request budget.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_with_drive_ha_registry_limited(
+    listen: &str,
+    catalog: Arc<ManagedCatalog>,
+    registry: http::DynamicLibraryRegistry,
+    gateway: Arc<RuntimeContext>,
+    peers: HashMap<u64, String>,
+    writable: bool,
+    storage: crate::daemon::media_read::ReadStorageBudget,
+    requests: Arc<RequestLimit>,
+) -> std::io::Result<()> {
+    let router = build_router_with_registry(
+        catalog, registry, gateway, peers, writable, writable, storage, true, requests,
+    );
     http::serve_s3_router(listen, router)
 }
 
@@ -521,9 +556,8 @@ async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
     let key = key.to_owned();
     let permit = s
         .requests
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| S3Error::new(503, "SlowDown", "S3 并发请求已达上限"))?;
+        .acquire()
+        .ok_or_else(|| S3Error::new(503, "SlowDown", "S3 并发请求已达上限"))?;
     dispatch_bucket_request(s, req, q, bucket, key, permit).await
 }
 
@@ -1783,7 +1817,11 @@ mod tests {
             peers: Default::default(),
             writable: false,
             drive_writes: false,
-            requests: Arc::new(Semaphore::new(1)),
+            requests: {
+                let limit = Arc::new(RequestLimit::default());
+                limit.set(1).unwrap();
+                limit
+            },
             parent_writes: Default::default(),
             storage: Default::default(),
             member_requests: Arc::new(Semaphore::new(1)),
@@ -1846,7 +1884,7 @@ mod tests {
                 dispatch(State(unattached.clone()), head()).await.status(),
                 200
             );
-            let permit = unattached.requests.clone().try_acquire_owned().unwrap();
+            let permit = unattached.requests.acquire().unwrap();
             assert_eq!(dispatch(State(unattached), head()).await.status(), 503);
             drop(permit);
             S3_DEVICE_SNAPSHOTS.with(|count| assert_eq!(count.get(), 0));
@@ -1861,7 +1899,7 @@ mod tests {
                 .uri(format!("/{bucket}"))
                 .body(Body::empty())
                 .unwrap();
-            let permit = state.requests.clone().try_acquire_owned().unwrap();
+            let permit = state.requests.acquire().unwrap();
             dispatch_bucket_request(state, request, q, bucket.clone(), String::new(), permit).await
         };
         for (method, query) in [("HEAD", ""), ("GET", "location")] {

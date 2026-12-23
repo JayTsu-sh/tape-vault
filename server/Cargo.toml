@@ -12,6 +12,7 @@ nix.workspace = true
 log.workspace = true
 env_logger.workspace = true
 serde_json.workspace = true
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 sha2.workspace = true
 tokio.workspace = true
 uuid.workspace = true

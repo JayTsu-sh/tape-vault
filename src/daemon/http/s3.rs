@@ -17,11 +17,15 @@ pub fn logical_bucket_name(library: &str, logical: uuid::Uuid, pool: uuid::Uuid)
 }
 
 #[cfg(feature = "fdb")]
+mod limit;
+#[cfg(feature = "fdb")]
+pub use limit::RequestLimit;
+#[cfg(feature = "fdb")]
 mod service;
 #[cfg(feature = "fdb")]
 pub use service::{
     drive_ha_router_with_registry, drive_recall_router, drive_write_router, loaded_drive_router,
-    serve_with_drive_ha, serve_with_drive_ha_registry,
+    serve_with_drive_ha, serve_with_drive_ha_registry, serve_with_drive_ha_registry_limited,
 };
 
 #[cfg(test)]

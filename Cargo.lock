@@ -1674,6 +1674,7 @@ dependencies = [
  "sha2",
  "tape-rs",
  "tokio",
+ "toml_edit",
  "uuid",
 ]
 

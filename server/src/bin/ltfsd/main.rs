@@ -18,6 +18,7 @@ use tape_rs::daemon::raft_store::RaftStore;
 use tape_rs::daemon::runtime::RuntimeContext;
 use tape_rs::daemon::vip::{HttpVip, VipConfig};
 
+mod config;
 mod libraries;
 use libraries::{ControlOnlyMode, DriveService, LibraryMode, run_libraries};
 
@@ -195,6 +196,17 @@ struct Args {
     #[arg(long, requires_all = ["client_listen", "s3_access_mode"])]
     #[arg(requires = "fdb_s3")]
     s3_listen: Option<String>,
+    /// 本节点 S3 在途请求上限（1 到 256，默认 8）
+    #[arg(long, requires = "s3_listen", value_parser = clap::value_parser!(u16).range(1..=256))]
+    s3_max_inflight: Option<u16>,
+    /// 节点动态配置文件，每秒检查一次，支持 s3-max-inflight
+    #[arg(
+        long,
+        requires = "s3_listen",
+        conflicts_with = "s3_max_inflight",
+        value_name = "PATH"
+    )]
+    config: Option<PathBuf>,
     /// 各节点 S3 端口，主机取自 --peer；须与各节点 --s3-listen 的端口一致
     #[arg(long, default_value_t = 7402)]
     s3_port: u16,
