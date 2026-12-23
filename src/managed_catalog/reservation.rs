@@ -1135,22 +1135,24 @@ impl ManagedCatalog {
                                 2
                             };
                             let reverse_value = encode_version(&intent, permit, version);
-                            if let Some(old) = tr.get(&key, false).await? {
+                            let existing = tr.get(&key, false).await?;
+                            if let Some(old) = &existing {
                                 if tr.get(&reverse_key, false).await?.as_deref()
                                     != Some(reverse_value.as_slice())
                                 {
                                     return Err(CatalogError::Corrupt("活动升级收据卷倒排缺失"));
                                 }
-                                if requests::matching_permit(&old, &receipt)? != Some(permit) {
+                                if requests::matching_permit(old, &receipt)? != Some(permit) {
                                     return Ok(PublishOutcome::OperationConflict);
                                 }
-                            } else {
-                                tr.set(&key, &requests::encode_intent(&receipt, permit));
-                                tr.set(&reverse_key, &reverse_value);
                             }
                             if !digests.is_empty() {
                                 body_layouts::store_upload_digests_at(&tr, &receipt, digests)
                                     .await?;
+                            }
+                            if existing.is_none() {
+                                tr.set(&key, &requests::encode_intent(&receipt, permit));
+                                tr.set(&reverse_key, &reverse_value);
                             }
                             Ok(PublishOutcome::Registered)
                         }
