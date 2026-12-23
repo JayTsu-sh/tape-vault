@@ -138,7 +138,13 @@ impl MountedReadLabel {
 pub(crate) struct FollowingRead<'a> {
     pub(crate) request: &'a mut Option<ExecRequest>,
     pub(crate) late_arrivals: Option<&'a Receiver<ExecRequest>>,
-    pub(crate) outcome: &'a mut Option<std::result::Result<(), ReadError>>,
+    pub(crate) outcome: &'a mut Option<std::result::Result<FollowerDelivery, ReadError>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FollowerDelivery {
+    Complete,
+    ReceiverClosed,
 }
 
 fn sample_following_request<'a>(
@@ -1039,7 +1045,7 @@ impl ActiveMediaReader<'_> {
         if let (Some((_, output)), Some(last)) = (range, last_frame) {
             lease.publish_frame(|| {
                 body_reader.check_device_permission()?;
-                Ok(output.finish(last)?)
+                Ok(output.try_send_verified(last)?)
             })?;
         }
         if let Some(successor) = successor
@@ -1051,7 +1057,7 @@ impl ActiveMediaReader<'_> {
                     verify_command(check, false)
                 })
                 .await;
-            let success = outcome.is_ok();
+            let success = matches!(outcome, Ok(FollowerDelivery::Complete));
             *following_outcome = Some(outcome);
             if !success {
                 return Ok(Some(body));

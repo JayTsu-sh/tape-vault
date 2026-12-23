@@ -216,6 +216,10 @@ impl RangeOutput {
         Ok(())
     }
 
+    pub(super) fn receiver_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
+
     // This is the only sender after the verifier exits. Claim room for the
     // final frame before proving the read, so a slow client cannot postpone
     // its publication beyond the final authorization checks.
@@ -231,10 +235,10 @@ impl RangeOutput {
         }))
     }
 
-    pub(super) fn finish(&self, last: Bytes) -> io::Result<()> {
+    pub(super) fn try_send_verified(&self, bytes: Bytes) -> io::Result<()> {
         self.check_live()?;
         self.sender
-            .try_send(RangeFrame::Data(last))
+            .try_send(RangeFrame::Data(bytes))
             .map_err(|_| disconnected())
     }
 

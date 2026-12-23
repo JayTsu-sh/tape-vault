@@ -1854,7 +1854,7 @@ impl Worker {
                                 unreachable!("verified adjacent request left the FIFO");
                             };
                             match outcome {
-                                Ok(()) => None,
+                                Ok(_) => None,
                                 Err(error) => {
                                     // Once a separate physical follower has failed,
                                     // retain no reusable device proof from this turn.
