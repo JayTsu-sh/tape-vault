@@ -10,8 +10,6 @@ use sha2::{Digest, Sha256};
 mod body_admission;
 pub(crate) use body_admission::BodyAppendAdmission;
 use body_admission::VerifiedBodyAppend;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
-pub(in crate::managed_catalog) use body_admission::require_history_plan_at;
 pub(in crate::managed_catalog) use body_admission::require_no_deferred_at;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(crate) use body_admission::{
@@ -20,6 +18,10 @@ pub(crate) use body_admission::{
 };
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(in crate::managed_catalog) use body_admission::{DeferredBodySource, deferred_body_source_at};
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(in crate::managed_catalog) use body_admission::{
+    require_deferred_maintenance_history_at, require_history_plan_at,
+};
 
 fn reservation_key(intent: &ActiveFileIntent) -> Vec<u8> {
     let mut out = requests::epoch_prefix(b'0', intent.namespace, intent.request_epoch);
@@ -867,6 +869,13 @@ impl ManagedCatalog {
                             {
                                 return Ok(PublishOutcome::BatchClaimed);
                             }
+                            if !body.is_some_and(BodyAppendAdmission::is_deferred)
+                                && active_volume::deferred_ip_debt_at(&tr, intent.volume_id)
+                                    .await?
+                                    .is_some()
+                            {
+                                return Ok(PublishOutcome::VolumeNotReady);
+                            }
                             body_admission::require_available(
                                 &tr,
                                 &intent,
@@ -877,7 +886,7 @@ impl ManagedCatalog {
                             if let Some(body) = body {
                                 body.require_current(&tr, &intent, current).await?;
                                 if body.is_deferred() {
-                                    control::node_attempts::require_no_pending_at(
+                                    control::node_attempts::require_no_node_pending_at(
                                         &tr,
                                         intent.volume_id,
                                     )

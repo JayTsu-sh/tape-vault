@@ -89,8 +89,42 @@ fn recovery_key(volume: Uuid) -> Vec<u8> {
     out
 }
 
-pub(super) async fn recovery_active(tr: &Transaction, volume: Uuid) -> Result<bool> {
+pub(super) async fn ordinary_recovery_active(tr: &Transaction, volume: Uuid) -> Result<bool> {
     Ok(tr.get(&recovery_key(volume), false).await?.is_some())
+}
+
+pub(super) async fn recovery_active(tr: &Transaction, volume: Uuid) -> Result<bool> {
+    Ok(ordinary_recovery_active(tr, volume).await?
+        || tr
+            .get(&deferred_maintenance_key(volume), false)
+            .await?
+            .is_some())
+}
+
+fn deferred_ip_debt_key(volume: Uuid) -> Vec<u8> {
+    let mut key = observed_key(volume);
+    key.push(b'i');
+    key
+}
+
+pub(super) fn deferred_maintenance_key(volume: Uuid) -> Vec<u8> {
+    let mut key = observed_key(volume);
+    key.push(b'm');
+    key
+}
+
+pub(super) async fn deferred_ip_debt_at(
+    tr: &Transaction,
+    volume: Uuid,
+) -> Result<Option<ActiveIndexIdentity>> {
+    let Some(raw) = tr.get(&deferred_ip_debt_key(volume), false).await? else {
+        return Ok(None);
+    };
+    let index = decode_index(volume, &raw)?;
+    if !index.incremental {
+        return Err(CatalogError::Corrupt("周期 IP 欠账索引不是增量"));
+    }
+    Ok(Some(index))
 }
 
 fn observed_key(volume: Uuid) -> Vec<u8> {
@@ -158,6 +192,7 @@ pub(super) enum IndexKind {
     ReclaimMetadata(Uuid),
     ReclaimRecovery(Uuid),
     DeferredCheckpoint(Uuid),
+    DeferredMaintenance(Uuid),
 }
 
 fn encode_history(kind: IndexKind, index: ActiveIndexIdentity) -> Vec<u8> {
@@ -172,6 +207,7 @@ fn encode_history(kind: IndexKind, index: ActiveIndexIdentity) -> Vec<u8> {
         IndexKind::ReclaimMetadata(id) => (7, id),
         IndexKind::ReclaimRecovery(id) => (8, id),
         IndexKind::DeferredCheckpoint(id) => (9, id),
+        IndexKind::DeferredMaintenance(id) => (10, id),
     };
     out.push(tag);
     out.extend_from_slice(id.as_bytes());
@@ -182,7 +218,7 @@ fn encode_history(kind: IndexKind, index: ActiveIndexIdentity) -> Vec<u8> {
 fn decode_history(volume: Uuid, bytes: &[u8]) -> Result<(IndexKind, ActiveIndexIdentity)> {
     if bytes.len() != HISTORY_LEN
         || (!matches!(bytes[0], 1..=8)
-            && !(bytes[0] == 9 && cfg!(any(test, feature = "hardware-fault-tests"))))
+            && !(matches!(bytes[0], 9 | 10) && cfg!(any(test, feature = "hardware-fault-tests"))))
     {
         return Err(CatalogError::Corrupt("活动卷历史批次版本或长度"));
     }
@@ -200,6 +236,7 @@ fn decode_history(volume: Uuid, bytes: &[u8]) -> Result<(IndexKind, ActiveIndexI
         7 => IndexKind::ReclaimMetadata(id),
         8 => IndexKind::ReclaimRecovery(id),
         9 => IndexKind::DeferredCheckpoint(id),
+        10 => IndexKind::DeferredMaintenance(id),
         _ => unreachable!("validated tag"),
     };
     Ok((kind, decode_index(volume, &bytes[17..])?))
@@ -240,6 +277,10 @@ pub(super) async fn history_at(
     #[cfg(any(test, feature = "hardware-fault-tests"))]
     if let IndexKind::DeferredCheckpoint(operation) = kind {
         require_deferred_checkpoint_history_at(tr, index, operation).await?;
+    }
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    if let IndexKind::DeferredMaintenance(operation) = kind {
+        reservation::require_deferred_maintenance_history_at(tr, index, operation).await?;
     }
     Ok((kind, index))
 }
@@ -515,6 +556,9 @@ pub(super) async fn record_deferred_checkpoint_at(
         || previous.location.partition != history.index.location.partition
         || previous.location.start_block >= history.index.location.start_block
         || recovery_active(tr, previous.volume_uuid).await?
+        || deferred_ip_debt_at(tr, previous.volume_uuid)
+            .await?
+            .is_some_and(|debt| debt != previous)
         || file_count_at(tr, serial, previous.volume_uuid)
             .await?
             .checked_add(1)
@@ -537,6 +581,13 @@ pub(super) async fn record_deferred_checkpoint_at(
         return Err(CatalogError::Corrupt("延迟索引目标历史已被占用"));
     }
     let raw = history.encode()?;
+    if history.index.incremental {
+        let mut debt = Vec::new();
+        encode_index(&mut debt, history.index);
+        tr.set(&deferred_ip_debt_key(history.index.volume_uuid), &debt);
+    } else {
+        tr.clear(&deferred_ip_debt_key(history.index.volume_uuid));
+    }
     tr.set(&deferred_completed_key(history.index), &raw);
     tr.set(
         &file_count_key(history.index.volume_uuid, history.index.generation),
@@ -553,6 +604,77 @@ pub(super) async fn record_deferred_checkpoint_at(
             history.index,
         ),
     );
+    Ok(())
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(super) fn deferred_maintenance_history_key(index: ActiveIndexIdentity) -> Vec<u8> {
+    let mut key = generation_key(index.volume_uuid, index.generation);
+    key.push(b'm');
+    key
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(super) async fn record_deferred_maintenance_at(
+    tr: &Transaction,
+    serial: &str,
+    previous: ActiveIndexIdentity,
+    current: ActiveIndexIdentity,
+    operation: Uuid,
+    scan_id: Uuid,
+    file_count: u64,
+    raw: &[u8],
+) -> Result<()> {
+    let (scan, observed) = observed_at(tr, serial, previous.volume_uuid).await?;
+    if observed != previous
+        || scan.id != scan_id
+        || deferred_ip_debt_at(tr, previous.volume_uuid).await? != Some(previous)
+        || tr
+            .get(&deferred_maintenance_key(previous.volume_uuid), false)
+            .await?
+            .as_deref()
+            != Some(raw)
+        || tr
+            .get(&recovery_key(previous.volume_uuid), false)
+            .await?
+            .is_some()
+        || !previous.incremental
+        || current.incremental
+        || current.volume_uuid != previous.volume_uuid
+        || current.location.partition != previous.location.partition
+        || current.location.start_block <= previous.location.start_block
+        || previous.generation.checked_add(1) != Some(current.generation)
+        || file_count_at(tr, serial, current.volume_uuid).await? != file_count
+        || tr
+            .get(
+                &generation_key(current.volume_uuid, current.generation),
+                false,
+            )
+            .await?
+            .is_some()
+        || stored_file_count_at(tr, current).await?.is_some()
+        || tr
+            .get(&deferred_maintenance_history_key(current), false)
+            .await?
+            .is_some()
+    {
+        return Err(CatalogError::Incomplete);
+    }
+    tr.set(&deferred_maintenance_history_key(current), raw);
+    tr.set(
+        &file_count_key(current.volume_uuid, current.generation),
+        &encode_file_count(current, file_count),
+    );
+    tr.set(
+        &observed_key(current.volume_uuid),
+        &encode_record(previous, current),
+    );
+    tr.set(
+        &generation_key(current.volume_uuid, current.generation),
+        &encode_history(IndexKind::DeferredMaintenance(operation), current),
+    );
+    tr.clear(&deferred_ip_debt_key(current.volume_uuid));
+    tr.clear(&deferred_maintenance_key(current.volume_uuid));
     Ok(())
 }
 

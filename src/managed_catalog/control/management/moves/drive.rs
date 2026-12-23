@@ -212,7 +212,7 @@ pub(in crate::managed_catalog::control::management) async fn require_prepare_at(
             .is_some()
     {
         let (_, index) = active_volume::observed_at(tr, serial, volume).await?;
-        volume_write_binding::require_settled_eviction(tr, serial, volume, index)
+        volume_write_binding::require_eviction_preflight(tr, serial, volume, index)
             .await
             .map_err(|err| match err {
                 CatalogError::Incomplete => CatalogError::PoolBusy,

@@ -5,9 +5,11 @@ use super::*;
 
 mod checkpoint;
 mod debt;
-pub(in crate::managed_catalog) use checkpoint::require_history_plan_at;
 pub(crate) use checkpoint::{
     RecordedDeferredCheckpoint, SealedDeferredCheckpoint, SettledDeferredCheckpoint,
+};
+pub(in crate::managed_catalog) use checkpoint::{
+    require_deferred_maintenance_history_at, require_history_plan_at,
 };
 pub(crate) use debt::DeferredBodyRecovery;
 const SUBTYPE: u8 = 11;

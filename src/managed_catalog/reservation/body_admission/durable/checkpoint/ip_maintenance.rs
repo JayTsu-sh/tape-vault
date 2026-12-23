@@ -1,0 +1,426 @@
+//! A volume's settled incremental debt is cleared by a separately sealed
+//! Full DP and IP checkpoint. There is no new body or file-count change.
+use super::*;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MaintenancePlan {
+    operation: Uuid,
+    namespace: Uuid,
+    scan: Uuid,
+    file_count: u64,
+    description: DeferredCheckpointDescription,
+}
+
+impl MaintenancePlan {
+    fn encode(&self) -> Result<Vec<u8>> {
+        let plan = &self.description;
+        if self.operation.is_nil()
+            || self.namespace.is_nil()
+            || self.scan.is_nil()
+            || self.file_count == 0
+            || !plan.base.incremental
+            || plan.dp.incremental
+            || plan.incremental_proof.is_some()
+            || !plan.updates_ip()
+            || plan.base.volume_uuid != plan.dp.volume_uuid
+            || plan.base.location.partition != plan.dp.location.partition
+            || plan.base.location.start_block >= plan.body_end
+            || plan.body_end.checked_add(1) != Some(plan.dp.location.start_block)
+            || plan.base.generation.checked_add(1) != Some(plan.dp.generation)
+            || plan.dp.sha256 == [0; 32]
+            || plan.source_proof == [0; 32]
+            || plan.after_view == [0; 32]
+            || plan.update_time.len() != 30
+        {
+            return Err(CatalogError::Invalid("周期 Full 检查点原计划无效"));
+        }
+        crate::ltfs::index::MetadataChange {
+            modify_time: Some(plan.update_time.clone()),
+            ..Default::default()
+        }
+        .validate()
+        .map_err(|_| CatalogError::Invalid("周期 Full 检查点时间无效"))?;
+        let mut payload = vec![1];
+        payload.extend_from_slice(self.operation.as_bytes());
+        payload.extend_from_slice(self.namespace.as_bytes());
+        payload.extend_from_slice(self.scan.as_bytes());
+        payload.extend_from_slice(&self.file_count.to_be_bytes());
+        active_volume::encode_index(&mut payload, plan.base.into());
+        active_volume::encode_index(&mut payload, plan.dp.into());
+        payload.extend_from_slice(&plan.ip_sha256);
+        payload.extend_from_slice(&plan.body_end.to_be_bytes());
+        payload.extend_from_slice(plan.update_time.as_bytes());
+        payload.extend_from_slice(&plan.source_proof);
+        payload.extend_from_slice(&plan.after_view);
+        let mut raw = Sha256::new()
+            .chain_update(b"tape-rs/deferred-ip-maintenance/1")
+            .chain_update(plan.base.volume_uuid.as_bytes())
+            .chain_update(&payload)
+            .finalize()
+            .to_vec();
+        raw.extend_from_slice(&payload);
+        Ok(raw)
+    }
+
+    fn decode(volume: Uuid, raw: &[u8]) -> Result<Self> {
+        let corrupt = || CatalogError::Corrupt("周期 Full 检查点原计划损坏");
+        if raw.len() != 323 || raw[32] != 1 {
+            return Err(corrupt());
+        }
+        let plan = Self {
+            operation: uuid_from(&raw[33..49])?,
+            namespace: uuid_from(&raw[49..65])?,
+            scan: uuid_from(&raw[65..81])?,
+            file_count: read_u64(&raw[81..89]),
+            description: DeferredCheckpointDescription {
+                base: committed(active_volume::decode_index(volume, &raw[89..139])?),
+                dp: committed(active_volume::decode_index(volume, &raw[139..189])?),
+                ip_sha256: raw[189..221].try_into().expect("fixed IP digest"),
+                incremental_proof: None,
+                body_end: read_u64(&raw[221..229]),
+                update_time: std::str::from_utf8(&raw[229..259])
+                    .map_err(|_| corrupt())?
+                    .to_owned(),
+                source_proof: raw[259..291].try_into().expect("fixed source digest"),
+                after_view: raw[291..323].try_into().expect("fixed view digest"),
+            },
+        };
+        if plan.encode()? != raw {
+            return Err(corrupt());
+        }
+        Ok(plan)
+    }
+}
+
+async fn original_at(
+    tr: &Transaction,
+    base: ActiveIndexIdentity,
+) -> Result<(
+    active_volume::DeferredCheckpointHistory,
+    DeferredIncrementalProof,
+)> {
+    let history = active_volume::deferred_checkpoint_history_at(tr, base)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let raw = read_history_plan_at(tr, &history).await?;
+    if !base.incremental || raw[32] != 3 {
+        return Err(CatalogError::Corrupt("周期 IP 欠账缺少原增量检查点证明"));
+    }
+    let proof = DeferredIncrementalProof {
+        retained_ip: committed(active_volume::decode_index(
+            base.volume_uuid,
+            &raw[267..317],
+        )?),
+        materialized_sha256: raw[317..349].try_into().expect("fixed materialized digest"),
+        ip_update_time: std::str::from_utf8(&raw[349..379])
+            .map_err(|_| CatalogError::Corrupt("原 IP 时间损坏"))?
+            .to_owned(),
+    };
+    Ok((history, proof))
+}
+
+pub(in crate::managed_catalog) async fn require_deferred_maintenance_history_at(
+    tr: &Transaction,
+    index: ActiveIndexIdentity,
+    operation: Uuid,
+) -> Result<()> {
+    let raw = tr
+        .get(
+            &active_volume::deferred_maintenance_history_key(index),
+            false,
+        )
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let plan = MaintenancePlan::decode(index.volume_uuid, &raw)?;
+    let (original, proof) = original_at(tr, plan.description.base.into()).await?;
+    if plan.operation != operation
+        || ActiveIndexIdentity::from(plan.description.dp) != index
+        || plan.namespace != original.namespace
+        || plan.scan != original.scan
+        || plan.file_count != original.file_count
+        || plan.description.source_proof != original.plan_sha
+        || plan.description.after_view != proof.materialized_sha256
+        || active_volume::stored_file_count_at(tr, index).await? != Some(plan.file_count)
+    {
+        return Err(CatalogError::Corrupt(
+            "周期 Full 历史未绑定原增量和维护计划",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Context {
+    namespace: Uuid,
+    scan: Uuid,
+    base: ActiveIndexIdentity,
+    file_count: u64,
+    source_proof: [u8; 32],
+    original: DeferredIncrementalProof,
+    stored: Option<MaintenancePlan>,
+}
+
+async fn context_at(
+    tr: &Transaction,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    volume: Uuid,
+    reservation: ReservationKey,
+) -> Result<Option<Context>> {
+    let namespace = volume_write_binding::require_deferred_checkpoint_writer_at(
+        tr,
+        serial,
+        route,
+        epoch,
+        volume,
+        reservation,
+    )
+    .await?;
+    let pending = tr
+        .get(&active_volume::deferred_maintenance_key(volume), false)
+        .await?;
+    let Some(base) = active_volume::deferred_ip_debt_at(tr, volume).await? else {
+        if pending.is_some() {
+            return Err(CatalogError::Corrupt("周期 Full 计划缺少原 IP 欠账"));
+        }
+        return Ok(None);
+    };
+    let (scan, observed) = active_volume::observed_at(tr, serial, volume).await?;
+    let (history, original) = original_at(tr, base).await?;
+    let stored = pending
+        .as_ref()
+        .map(|raw| MaintenancePlan::decode(volume, raw))
+        .transpose()?;
+    if observed != base
+        || history.namespace != namespace
+        || history.scan != scan.id
+        || active_volume::file_count_at(tr, serial, volume).await? != history.file_count
+    {
+        return Err(CatalogError::Corrupt("周期 Full 欠账与当前卷不同"));
+    }
+    if stored.as_ref().is_some_and(|plan| {
+        plan.namespace != namespace
+            || plan.scan != scan.id
+            || plan.file_count != history.file_count
+            || ActiveIndexIdentity::from(plan.description.base) != base
+            || plan.description.source_proof != history.plan_sha
+            || plan.description.after_view != original.materialized_sha256
+    }) {
+        return Err(CatalogError::Corrupt("周期 Full 封存计划与原欠账不同"));
+    }
+    Ok(Some(Context {
+        namespace,
+        scan: scan.id,
+        base,
+        file_count: history.file_count,
+        source_proof: history.plan_sha,
+        original,
+        stored,
+    }))
+}
+
+async fn require_quiet(tr: &Transaction, context: &Context) -> Result<()> {
+    let volume = context.base.volume_uuid;
+    control::node_attempts::require_no_node_pending_at(tr, volume).await?;
+    if active_volume::ordinary_recovery_active(tr, volume).await? {
+        return Err(CatalogError::PoolBusy);
+    }
+    let next = context
+        .base
+        .generation
+        .checked_add(1)
+        .ok_or(CatalogError::Invalid("卷代次溢出"))?;
+    for generation in [context.base.generation, next] {
+        if !super::super::super::super::volume_reservations_empty(tr, volume, generation).await?
+            || tr
+                .get(&active_batch::batch_key(volume, generation), false)
+                .await?
+                .is_some()
+            || tr
+                .get(&active_batch::prepared_batch_key(volume, generation), false)
+                .await?
+                .is_some()
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+    }
+    // The original admission's volume range must be empty as well.
+    let prefix = super::super::super::volume_prefix_for(context.namespace, volume);
+    if !read_page(tr, &prefix, None, 1, false)
+        .await?
+        .items
+        .is_empty()
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    Ok(())
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn deferred_ip_maintenance_due(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        volume: Uuid,
+        reservation: ReservationKey,
+        force: bool,
+    ) -> Result<bool> {
+        let tr = self.db.create_trx()?;
+        let Some(context) = context_at(&tr, serial, route, epoch, volume, reservation).await?
+        else {
+            return Ok(false);
+        };
+        let ip_time = chrono::DateTime::parse_from_rfc3339(&context.original.ip_update_time)
+            .map_err(|_| CatalogError::Corrupt("原 IP 时间损坏"))?;
+        let age = chrono::Utc::now()
+            .signed_duration_since(ip_time)
+            .num_seconds();
+        Ok(force || context.stored.is_some() || !(0..300).contains(&age))
+    }
+
+    pub(crate) async fn checkpoint_deferred_ip_maintenance(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        volume_id: Uuid,
+        reservation: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+    ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
+        #[cfg(not(test))]
+        if device.execution_guard().is_none() {
+            return Err(crate::error::TapeError::Refused {
+                reason: "周期 Full 检查点需要逐命令执行许可".into(),
+            });
+        }
+        let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
+        let context = {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            let Some(context) = context_at(&tr, serial, route, epoch, volume_id, reservation)
+                .await
+                .map_err(catalog)?
+            else {
+                return Ok(None);
+            };
+            require_quiet(&tr, &context).await.map_err(catalog)?;
+            context
+        };
+        let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
+        let current = volume.verified_deferred_recovery_index_construct()?;
+        let (plan, receipt) = if let Some(plan) = context
+            .stored
+            .as_ref()
+            .filter(|plan| plan.description.dp == current)
+        {
+            let recorded = RecordedDeferredCheckpoint {
+                description: plan.description.clone(),
+                reservation,
+            };
+            let receipt = volume.recover_completed_deferred_checkpoint(&recorded)?;
+            (plan.clone(), receipt)
+        } else {
+            let time = context
+                .stored
+                .as_ref()
+                .map(|plan| plan.description.update_time.clone())
+                .unwrap_or_else(crate::ltfs::label::ltfs_time_now);
+            let prepared = volume.prepare_deferred_ip_maintenance(
+                committed(context.base),
+                &context.original,
+                context.source_proof,
+                time,
+            )?;
+            let plan = MaintenancePlan {
+                operation: context
+                    .stored
+                    .as_ref()
+                    .map(|plan| plan.operation)
+                    .unwrap_or_else(Uuid::new_v4),
+                namespace: context.namespace,
+                scan: context.scan,
+                file_count: context.file_count,
+                description: prepared.description().clone(),
+            };
+            let raw = plan.encode().map_err(catalog)?;
+            {
+                let tr = self
+                    .db
+                    .create_trx()
+                    .map_err(CatalogError::from)
+                    .map_err(catalog)?;
+                let fresh = context_at(&tr, serial, route, epoch, volume_id, reservation)
+                    .await
+                    .map_err(catalog)?;
+                if fresh.as_ref() != Some(&context)
+                    || context
+                        .stored
+                        .as_ref()
+                        .is_some_and(|stored| stored != &plan)
+                {
+                    return Err(catalog(CatalogError::Incomplete));
+                }
+                require_quiet(&tr, &context).await.map_err(catalog)?;
+                tr.set(&active_volume::deferred_maintenance_key(volume_id), &raw);
+                tr.commit()
+                    .await
+                    .map_err(foundationdb::FdbError::from)
+                    .map_err(CatalogError::from)
+                    .map_err(catalog)?;
+            }
+            let sealed = SealedDeferredCheckpoint { prepared };
+            let receipt = volume.commit_sealed_deferred_checkpoint(&sealed)?;
+            (plan, receipt)
+        };
+        if receipt.description() != &plan.description
+            || receipt.reservation() != reservation
+            || receipt.file_count() != plan.file_count
+        {
+            return Err(catalog(CatalogError::Corrupt("周期 Full 实际检查点不同")));
+        }
+        let raw = plan.encode().map_err(catalog)?;
+        let settled = {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            let fresh = context_at(&tr, serial, route, epoch, volume_id, reservation)
+                .await
+                .map_err(catalog)?;
+            let fresh = fresh.ok_or_else(|| catalog(CatalogError::Incomplete))?;
+            if fresh.stored.as_ref() != Some(&plan) {
+                return Err(catalog(CatalogError::Incomplete));
+            }
+            require_quiet(&tr, &fresh).await.map_err(catalog)?;
+            active_volume::record_deferred_maintenance_at(
+                &tr,
+                serial,
+                plan.description.base.into(),
+                plan.description.dp.into(),
+                plan.operation,
+                plan.scan,
+                plan.file_count,
+                &raw,
+            )
+            .await
+            .map_err(catalog)?;
+            tr.commit()
+                .await
+                .map_err(foundationdb::FdbError::from)
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            SettledDeferredCheckpoint {
+                description: plan.description,
+                reservation,
+            }
+        };
+        volume.finish_deferred_checkpoint(&settled)?;
+        Ok(Some(settled.description().dp.into()))
+    }
+}

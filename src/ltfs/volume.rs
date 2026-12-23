@@ -131,6 +131,7 @@ pub(crate) struct DeferredCheckpointDescription {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DeferredIncrementalProof {
     pub retained_ip: CommittedIndexConstruct,
+    pub ip_update_time: String,
     pub materialized_sha256: [u8; 32],
 }
 
@@ -1952,6 +1953,68 @@ impl<'a> LtfsVolume<'a> {
     }
 
     #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    pub(crate) fn prepare_deferred_ip_maintenance(
+        &mut self,
+        base: CommittedIndexConstruct,
+        original: &DeferredIncrementalProof,
+        source_proof: [u8; 32],
+        update_time: String,
+    ) -> Result<PreparedDeferredCheckpoint> {
+        let current = self.verified_deferred_recovery_index_construct()?;
+        if current != base
+            || !base.incremental
+            || self.dirty
+            || !self.writable
+            || !self.recovery.append_ok
+            || self.recovery.dp.tail != recovery::TailKind::Complete
+            || self.recovery.dp.eod != self.p1_write_head
+            || self.retained_deferred_ip() != Some(original.retained_ip)
+            || crate::managed_catalog::DeferredBodyRecovery::fingerprint_view(&self.index)?
+                != original.materialized_sha256
+            || self.deferred_recovery.is_some()
+        {
+            return Err(TapeError::ReadIntegrity(
+                "周期 Full 检查点原 DP/IP 或完整目录不同",
+            ));
+        }
+        let reservation = self
+            .reservation_guard
+            .ok_or(TapeError::ReadIntegrity("周期 Full 检查点缺少 PR"))?;
+        let medium_token = self.device.medium_change_token();
+        let dp = self
+            .recovery
+            .dp
+            .last_index
+            .as_ref()
+            .ok_or(TapeError::ReadIntegrity("周期 Full 检查点缺少原 DP"))?;
+        let ip = self
+            .recovery
+            .ip
+            .last_index
+            .as_ref()
+            .ok_or(TapeError::ReadIntegrity("周期 Full 检查点缺少原 IP"))?;
+        self.verify_deferred_index_records(1, dp, reservation)?;
+        self.verify_deferred_index_records(0, ip, reservation)?;
+        self.drive.deferred_locate(1, None)?;
+        self.drive.deferred_position(1, self.p1_write_head)?;
+        if medium_token != self.device.medium_change_token() {
+            return Err(TapeError::ReadIntegrity("周期 Full 检查点原介质改变"));
+        }
+        self.dirty = true;
+        self.deferred_recovery = Some(DeferredRecoveryState {
+            source_proof,
+            after_view: original.materialized_sha256,
+            reservation,
+            device_epoch: self.device.session_epoch(),
+            medium_token,
+            physical_done: false,
+            continuous: false,
+            execution_guard: self.device.execution_guard(),
+        });
+        self.prepare_deferred_full_checkpoint(update_time)
+    }
+
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
     pub(crate) fn prepare_deferred_full_checkpoint(
         &mut self,
         update_time: String,
@@ -2096,6 +2159,15 @@ impl<'a> LtfsVolume<'a> {
                 retained_ip: self
                     .retained_deferred_ip()
                     .ok_or(TapeError::ReadIntegrity("延迟增量索引缺少原 IP Full"))?,
+                ip_update_time: self
+                    .recovery
+                    .ip
+                    .last_index
+                    .as_ref()
+                    .expect("retained IP verified")
+                    .index
+                    .update_time
+                    .clone(),
                 materialized_sha256:
                     crate::managed_catalog::DeferredBodyRecovery::fingerprint_view(&target)?,
             })

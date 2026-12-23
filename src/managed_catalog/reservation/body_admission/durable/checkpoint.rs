@@ -7,6 +7,9 @@ use crate::ltfs::volume::{
 };
 use crate::scsi::reservation::ReservationKey;
 
+mod ip_maintenance;
+pub(in crate::managed_catalog) use ip_maintenance::require_deferred_maintenance_history_at;
+
 const SUBTYPE: u8 = 13;
 const DOMAIN: &[u8] = b"tape-rs/deferred-full-checkpoint/2";
 
@@ -110,6 +113,8 @@ fn validate_plan(
             || ip.location.start_block == 0
             || ip.sha256 == [0; 32]
             || proof.materialized_sha256 == [0; 32]
+            || proof.ip_update_time.len() != 30
+            || chrono::DateTime::parse_from_rfc3339(&proof.ip_update_time).is_err()
         {
             return Err(CatalogError::Invalid("延迟增量检查点原 IP 或物化证明不同"));
         }
@@ -141,6 +146,7 @@ fn encode(
     if let Some(proof) = &plan.incremental_proof {
         active_volume::encode_index(&mut payload, proof.retained_ip.into());
         payload.extend_from_slice(&proof.materialized_sha256);
+        payload.extend_from_slice(proof.ip_update_time.as_bytes());
     }
     let mut hash = Sha256::new();
     hash.update(DOMAIN);
@@ -162,7 +168,7 @@ fn committed(identity: ActiveIndexIdentity) -> CommittedIndexConstruct {
 }
 
 fn valid_plan_encoding(raw: &[u8]) -> bool {
-    matches!((raw.len(), raw.get(32)), (267, Some(2)) | (349, Some(3)))
+    matches!((raw.len(), raw.get(32)), (267, Some(2)) | (379, Some(3)))
 }
 
 fn decode(
@@ -185,6 +191,9 @@ fn decode(
             Some(DeferredIncrementalProof {
                 retained_ip: committed(active_volume::decode_index(volume, &raw[267..317])?),
                 materialized_sha256: raw[317..349].try_into().expect("fixed materialized digest"),
+                ip_update_time: std::str::from_utf8(&raw[349..379])
+                    .map_err(|_| corrupt())?
+                    .to_owned(),
             })
         } else {
             None
@@ -366,10 +375,10 @@ impl ManagedCatalog {
     }
 }
 
-pub(in crate::managed_catalog) async fn require_history_plan_at(
+async fn read_history_plan_at(
     tr: &Transaction,
     history: &active_volume::DeferredCheckpointHistory,
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     let key = record_key_for_identity(
         history.namespace,
         history.index.volume_uuid,
@@ -387,7 +396,14 @@ pub(in crate::managed_catalog) async fn require_history_plan_at(
     {
         return Err(CatalogError::Corrupt("延迟索引历史未绑定原封存检查点"));
     }
-    Ok(())
+    Ok(raw.to_vec())
+}
+
+pub(in crate::managed_catalog) async fn require_history_plan_at(
+    tr: &Transaction,
+    history: &active_volume::DeferredCheckpointHistory,
+) -> Result<()> {
+    read_history_plan_at(tr, history).await.map(|_| ())
 }
 
 fn completion_history(

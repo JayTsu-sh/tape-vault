@@ -961,12 +961,13 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let c = ManagedCatalog::open(Some(&cluster)).unwrap();
-    for (lost_authority, lost_publication, hot, aged_ip) in [
-        (true, false, false, false),
-        (false, false, false, false),
-        (false, true, false, false),
-        (false, false, true, false),
-        (false, false, true, true),
+    for (lost_authority, lost_publication, hot, aged_ip, hot_fault) in [
+        (true, false, false, false, false),
+        (false, false, false, false, false),
+        (false, true, false, false, false),
+        (false, false, true, false, false),
+        (false, false, true, true, false),
+        (false, false, true, false, true),
     ] {
         let (serial, route, pool) = fixture(&c).await;
         let namespace = route.route.namespace;
@@ -1195,7 +1196,19 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
             let session = volume.into_deferred_session().unwrap();
             let before = device.command_log().len();
             let mut volume = session.resume(&device, reservation).unwrap();
-            let settled = c
+            if hot_fault {
+                device.inject(crate::scsi::onboarding_test_fixture::Fault {
+                    opcode: crate::scsi::cdb::opcode::WRITE_ATTRIBUTE,
+                    action: crate::scsi::onboarding_test_fixture::FaultAction::CheckCondition {
+                        sense_key: 6,
+                        asc: 0x29,
+                        ascq: 0,
+                    },
+                    after: 0,
+                    remaining: 1,
+                });
+            }
+            let result = c
                 .checkpoint_continuous_deferred_body(
                     &intent,
                     route,
@@ -1203,8 +1216,31 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
                     reservation,
                     &mut volume,
                 )
-                .await
-                .unwrap();
+                .await;
+            let commands = device.command_log();
+            assert!(!commands[before..].contains(&crate::scsi::cdb::opcode::READ_6));
+            drop(volume);
+            let settled = if hot_fault {
+                assert!(result.is_err());
+                assert_eq!(
+                    c.observed_active_volume_index(&serial, volume_id)
+                        .await
+                        .unwrap(),
+                    base.into()
+                );
+                let written = library.cartridge(barcode).unwrap();
+                let settled = c
+                    .checkpoint_published_deferred_body(&intent, route, epoch, reservation, &device)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    library.cartridge(barcode).unwrap().partitions[1].objects,
+                    written.partitions[1].objects
+                );
+                settled
+            } else {
+                result.unwrap()
+            };
             assert_eq!(settled.generation, base.generation + 1);
             assert_eq!(settled.incremental, !aged_ip);
             assert_eq!(
@@ -1212,16 +1248,42 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
                     == old_ip.partitions[0].objects,
                 !aged_ip
             );
-            let commands = device.command_log();
-            assert!(!commands[before..].contains(&crate::scsi::cdb::opcode::READ_6));
             assert_eq!(
                 c.observed_active_volume_index(&serial, volume_id)
                     .await
                     .unwrap(),
                 settled
             );
-            drop(volume);
             let after = library.cartridge(barcode).unwrap();
+            if settled.incremental && !hot_fault {
+                for (partition, block) in [
+                    (0, after.partitions[0].objects.len() - 2),
+                    (1, base.location.start_block as usize),
+                ] {
+                    assert!(library.with_cartridge_mut(barcode, |cart| {
+                        let LogicalObject::Record(raw) =
+                            &mut cart.partitions[partition].objects[block]
+                        else {
+                            panic!("原索引记录")
+                        };
+                        let mut index = crate::ltfs::index::LtfsIndex::parse(raw).unwrap();
+                        index.comment = Some("valid XML but altered original index".into());
+                        *raw = index.to_xml().unwrap().to_vec();
+                    }));
+                    assert!(
+                        c.checkpoint_published_deferred_body(
+                            &intent,
+                            route,
+                            epoch,
+                            reservation,
+                            &device
+                        )
+                        .await
+                        .is_err()
+                    );
+                    assert!(library.with_cartridge_mut(barcode, |cart| *cart = after.clone()));
+                }
+            }
             assert_eq!(
                 c.checkpoint_published_deferred_body(&intent, route, epoch, reservation, &device)
                     .await
@@ -1240,6 +1302,133 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
             let mut actual = Vec::new();
             mounted.read_file_to_writer(&path, &mut actual).unwrap();
             assert_eq!(actual, data);
+            drop(mounted);
+            if settled.incremental {
+                let before_count = {
+                    let tr = c.db.create_trx().unwrap();
+                    assert!(
+                        crate::managed_catalog::reservation::require_no_deferred_at(
+                            &tr, namespace, volume_id
+                        )
+                        .await
+                        .is_err()
+                    );
+                    active_volume::file_count_at(&tr, &serial, volume_id)
+                        .await
+                        .unwrap()
+                };
+                assert!(
+                    !c.deferred_ip_maintenance_due(
+                        &serial,
+                        route,
+                        epoch,
+                        volume_id,
+                        reservation,
+                        false
+                    )
+                    .await
+                    .unwrap()
+                );
+                assert!(
+                    c.deferred_ip_maintenance_due(
+                        &serial,
+                        route,
+                        epoch,
+                        volume_id,
+                        reservation,
+                        true
+                    )
+                    .await
+                    .unwrap()
+                );
+                device.inject(crate::scsi::onboarding_test_fixture::Fault {
+                    opcode: crate::scsi::cdb::opcode::WRITE_ATTRIBUTE,
+                    action: crate::scsi::onboarding_test_fixture::FaultAction::CheckCondition {
+                        sense_key: 6,
+                        asc: 0x29,
+                        ascq: 0,
+                    },
+                    after: 0,
+                    remaining: 1,
+                });
+                assert!(
+                    c.checkpoint_deferred_ip_maintenance(
+                        &serial,
+                        route,
+                        epoch,
+                        volume_id,
+                        reservation,
+                        &device
+                    )
+                    .await
+                    .is_err()
+                );
+                assert_eq!(
+                    c.observed_active_volume_index(&serial, volume_id)
+                        .await
+                        .unwrap(),
+                    settled
+                );
+                let written = library.cartridge(barcode).unwrap();
+                let full = c
+                    .checkpoint_deferred_ip_maintenance(
+                        &serial,
+                        route,
+                        epoch,
+                        volume_id,
+                        reservation,
+                        &device,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(full.generation, settled.generation + 1);
+                assert!(!full.incremental);
+                assert_eq!(
+                    c.observed_active_volume_index(&serial, volume_id)
+                        .await
+                        .unwrap(),
+                    full
+                );
+                assert_eq!(
+                    library.cartridge(barcode).unwrap().partitions[1].objects,
+                    written.partitions[1].objects
+                );
+                assert!(
+                    !c.deferred_ip_maintenance_due(
+                        &serial,
+                        route,
+                        epoch,
+                        volume_id,
+                        reservation,
+                        true
+                    )
+                    .await
+                    .unwrap()
+                );
+                let tr = c.db.create_trx().unwrap();
+                assert_eq!(
+                    active_volume::file_count_at(&tr, &serial, volume_id)
+                        .await
+                        .unwrap(),
+                    before_count
+                );
+                crate::managed_catalog::reservation::require_no_deferred_at(
+                    &tr, namespace, volume_id,
+                )
+                .await
+                .unwrap();
+                drop(tr);
+                let mounted = LtfsVolume::mount(&device).unwrap();
+                assert_eq!(
+                    ActiveIndexIdentity::from(mounted.committed_index_construct()),
+                    full
+                );
+                assert!(!mounted.needs_checkpoint());
+                let mut actual = Vec::new();
+                mounted.read_file_to_writer(&path, &mut actual).unwrap();
+                assert_eq!(actual, data);
+            }
             std::fs::remove_dir_all(root).unwrap();
             continue;
         }

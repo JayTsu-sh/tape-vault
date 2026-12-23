@@ -1255,6 +1255,8 @@ impl Worker {
         let mut pending_reads = std::collections::VecDeque::new();
         let mut stopped_writer = None;
         let mut last_spool_sweep = Instant::now();
+        #[cfg(feature = "hardware-fault-tests")]
+        let mut last_ip_maintenance = Instant::now();
         let mut node_cursor = None;
         let mut last_release_check = Instant::now();
         let mut spools = super::drive_upload_spool::SpoolSweep::default();
@@ -1349,6 +1351,30 @@ impl Worker {
                             continue;
                         }
                         log::debug!("驱动器 {} 冷读检查未完成：{error}", self.drive);
+                    }
+                    #[cfg(feature = "hardware-fault-tests")]
+                    if self.writable && last_ip_maintenance.elapsed() >= Duration::from_secs(5) {
+                        last_ip_maintenance = Instant::now();
+                        if let Some((drive, permit)) = active.as_mut().zip(permission.as_deref())
+                            && !drive.reclaim_borrowed()
+                            && permit.allows(drive.claim.round, Phase::Serving)
+                            && let Err(error) = runtime.block_on(Box::pin(
+                                self.checkpoint_ip_maintenance_if_due(drive, permit, false),
+                            ))
+                        {
+                            if reservation::ownership_lost(&error) {
+                                let round = drive.claim.round;
+                                permit.close(round);
+                                runtime.block_on(self.clear_onboard_proof(drive));
+                                active = None;
+                                self.event(ExecEvent::Lost {
+                                    round,
+                                    reason: error.to_string(),
+                                });
+                                continue;
+                            }
+                            log::debug!("驱动器 {} 周期 IP 检查点等待：{error}", self.drive);
+                        }
                     }
                     if self.writable && last_spool_sweep.elapsed() >= Duration::from_secs(1) {
                         last_spool_sweep = Instant::now();

@@ -56,7 +56,25 @@ impl Worker {
                 return Err(unavailable("原延迟索引卷未启用当前实验执行"));
             }
             #[cfg(feature = "hardware-fault-tests")]
-            let strict = deferred.is_some();
+            let ip_maintenance = deferred.is_none()
+                && control
+                    .catalog
+                    .deferred_ip_maintenance_due(
+                        &control.serial,
+                        control.route,
+                        epoch,
+                        owner.volume,
+                        active.claim.reservation(),
+                        true,
+                    )
+                    .await
+                    .map_err(catalog)?;
+            #[cfg(feature = "hardware-fault-tests")]
+            if ip_maintenance && !crate::daemon::media_write::deferred_put_enabled(owner.volume) {
+                return Err(unavailable("原周期 IP 欠账卷未启用当前实验执行"));
+            }
+            #[cfg(feature = "hardware-fault-tests")]
+            let strict = deferred.is_some() || ip_maintenance;
             #[cfg(not(feature = "hardware-fault-tests"))]
             let strict = false;
             let authority = || {
@@ -96,6 +114,19 @@ impl Worker {
                 active.session = volume.into_session();
                 active.writer = Some(epoch);
                 return Ok(());
+            }
+            #[cfg(feature = "hardware-fault-tests")]
+            if ip_maintenance {
+                Box::pin(control.catalog.checkpoint_deferred_ip_maintenance(
+                    &control.serial,
+                    control.route,
+                    epoch,
+                    owner.volume,
+                    active.claim.reservation(),
+                    &checked,
+                ))
+                .await?;
+                checked.verify_proof()?;
             }
             let mut volume = LtfsVolume::mount(&checked)?;
             volume.set_reservation_guard(Some(active.claim.reservation()));
@@ -145,6 +176,40 @@ impl Worker {
     ) -> Result<ActiveIndexIdentity> {
         let control = &self.control;
         let key = active.claim.reservation();
+        #[cfg(feature = "hardware-fault-tests")]
+        if control
+            .catalog
+            .deferred_ip_maintenance_due(&control.serial, control.route, epoch, id, key, true)
+            .await
+            .map_err(catalog)?
+        {
+            if !crate::daemon::media_write::deferred_put_enabled(id) {
+                return Err(unavailable("原周期 IP 欠账卷未启用当前实验执行"));
+            }
+            let checked = Guard::new_bracketed_read(&active.device, || {
+                futures_executor::block_on(control.catalog.require_volume_writer(
+                    &control.serial,
+                    control.route,
+                    epoch,
+                    id,
+                ))
+                .map_err(catalog)?;
+                reservation::verify_holder_without_ua_retry(&active.device, key)
+            });
+            if let Some(index) = Box::pin(control.catalog.checkpoint_deferred_ip_maintenance(
+                &control.serial,
+                control.route,
+                epoch,
+                id,
+                key,
+                &checked,
+            ))
+            .await?
+            {
+                checked.verify_proof()?;
+                return Ok(index);
+            }
+        }
         let checked = Guard::new(&active.device, || {
             futures_executor::block_on(control.catalog.require_volume_writer(
                 &control.serial,
@@ -342,6 +407,37 @@ impl Worker {
                 }
                 return None;
             }
+            #[cfg(feature = "hardware-fault-tests")]
+            if let Some((_, volume)) = before
+                && (!crate::daemon::media_write::deferred_put_name_selected(
+                    volume,
+                    &first.request.name,
+                ) || first.request.expected_version.is_some()
+                    || first.request.expected_size == 0
+                    || !first
+                        .request
+                        .expected_size
+                        .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
+                    || !matches!(
+                        first.request.expected_digest,
+                        crate::managed_catalog::ContentDigest::Sha256(_)
+                    )
+                    || self
+                        .control
+                        .catalog
+                        .has_s3_upload_parents(&first.request)
+                        .await
+                        .unwrap_or(true))
+                && let Err(error) =
+                    Box::pin(self.checkpoint_ip_maintenance_if_due(active, permit, true)).await
+            {
+                for write in std::iter::once(first).chain(pending) {
+                    let _ = write
+                        .reply
+                        .send(Err(self.defer_upload(&write.request, volume)));
+                }
+                return Some(error.to_string());
+            }
             let mut group = vec![first];
             // Implicit S3 parent plans use the single-object checkpoint.
             #[cfg(feature = "hardware-fault-tests")]
@@ -398,6 +494,83 @@ impl Worker {
             }
         }
         None
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(super) async fn checkpoint_ip_maintenance_if_due(
+        &self,
+        active: &mut ActiveDrive,
+        permit: &Permission,
+        force: bool,
+    ) -> Result<()> {
+        let (Some(epoch), Some(owner)) = (active.writer, active.owner.clone()) else {
+            return Ok(());
+        };
+        if !crate::daemon::media_write::deferred_put_enabled(owner.volume) {
+            return Ok(());
+        }
+        let control = &self.control;
+        let key = active.claim.reservation();
+        if !control
+            .catalog
+            .deferred_ip_maintenance_due(
+                &control.serial,
+                control.route,
+                epoch,
+                owner.volume,
+                key,
+                force,
+            )
+            .await
+            .map_err(catalog)?
+        {
+            return Ok(());
+        }
+        self.require_current_mount(active).await?;
+        if active.writer != Some(epoch) || active.owner.as_ref() != Some(&owner) {
+            return Err(unavailable("周期 IP 检查点原会话已改变"));
+        }
+        let _activity = permit.begin_device_activity(active.claim.round)?;
+        let tracked = crate::daemon::executor::monitor::Tracked::new(
+            &active.device,
+            "deferred-ip-maintenance",
+        );
+        let checked = Guard::new_bracketed_read(&tracked, || {
+            futures_executor::block_on(control.catalog.require_volume_writer(
+                &control.serial,
+                control.route,
+                epoch,
+                owner.volume,
+            ))
+            .map_err(catalog)?;
+            reservation::verify_holder_without_ua_retry(&active.device, key)
+        });
+        let started = std::time::Instant::now();
+        if let Some(index) = Box::pin(control.catalog.checkpoint_deferred_ip_maintenance(
+            &control.serial,
+            control.route,
+            epoch,
+            owner.volume,
+            key,
+            &checked,
+        ))
+        .await?
+        {
+            checked.verify_proof()?;
+            active.session = None;
+            active.read_session = None;
+            active.recalled_label = None;
+            self.note_tape_io(&owner, permit, &tracked, Some(index))
+                .await;
+            log::info!(
+                "周期 Full/IP 检查点结清 volume={} generation={} force={} elapsed_us={}",
+                owner.volume,
+                index.generation,
+                force,
+                started.elapsed().as_micros()
+            );
+        }
+        Ok(())
     }
 
     #[cfg(feature = "hardware-fault-tests")]
