@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 mod read_waiters;
+mod turns;
 use read_waiters::ReadWaiters;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1463,6 +1464,13 @@ impl ManagedCatalog {
         if !timing.valid(request.write.is_none()) {
             return Err(CatalogError::Invalid("冷读等待预算无效"));
         }
+        // A live reader can win more than one turn. A fresh recall UUID
+        // prevents an old admission from matching a new scheduling turn.
+        let recall_id = if request.write.is_some() {
+            request.id
+        } else {
+            Uuid::new_v4()
+        };
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
@@ -1478,8 +1486,16 @@ impl ManagedCatalog {
                                 ReadWaiters::new(ns, serial, recall.id)
                                     .renew(&tr, request.id)
                                     .await?;
+                            } else if request.write.is_none()
+                                && recall.write.is_none()
+                                && (recall.pool, recall.volume) != (request.pool, request.volume)
+                            {
+                                turns::wait(&tr, ns, serial, request).await?;
                             }
                             return Ok(Some(recall));
+                        }
+                        if !turns::may_start(&tr, ns, serial, request).await? {
+                            return Ok(None);
                         }
                         if let Some((drive, _)) =
                             request.write.as_ref().and_then(|w| w.resume.as_ref())
@@ -1563,7 +1579,7 @@ impl ManagedCatalog {
                             return Err(CatalogError::Invalid(RECALL_REJECTED));
                         }
                         let recall = DriveRecall {
-                            id: request.id,
+                            id: recall_id,
                             volume: request.volume,
                             pool: request.pool,
                             expires_unix_ms: None,
@@ -1578,6 +1594,7 @@ impl ManagedCatalog {
                         require_target(&tr, ns, serial, &recall).await?;
                         control::native_device::require_library_available(&tr, ns, serial).await?;
                         write(&tr, &recall_key(ns, serial), &recall)?;
+                        turns::started(&tr, ns, serial, request).await?;
                         if recall.write.is_none() {
                             let waiters = ReadWaiters::new(ns, serial, recall.id);
                             waiters.track(&tr);
@@ -1643,7 +1660,10 @@ impl ManagedCatalog {
                         } else {
                             None
                         };
-                        if !has_live_waiters.unwrap_or(!expired) {
+                        if expired || has_live_waiters == Some(false) {
+                            if expired && check_read_waiters {
+                                turns::yield_to_move(&tr, ns, serial).await?;
+                            }
                             clear_recall(&tr, ns, serial, &saved);
                             return Ok(None);
                         }

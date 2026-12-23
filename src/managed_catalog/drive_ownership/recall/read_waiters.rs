@@ -314,6 +314,37 @@ mod tests {
                 .is_none()
         );
 
+        // A scheduling timeout can yield even with an active reader, but
+        // must conflict with a command admitted against exactly that turn.
+        recall.id = Uuid::new_v4();
+        let tr = catalog.db.create_trx().unwrap();
+        write(&tr, &recall_key(ns, &serial), &recall).unwrap();
+        let waiters = ReadWaiters::new(ns, &serial, recall.id);
+        waiters.track(&tr);
+        waiters.renew(&tr, first).await.unwrap();
+        tr.commit().await.unwrap();
+        let admission = catalog.db.create_trx().unwrap();
+        assert_eq!(
+            pending(&admission, ns, &serial).await.unwrap(),
+            Some(recall.clone())
+        );
+        admitted.id = recall.id;
+        write(&admission, &recall_key(ns, &serial), &admitted).unwrap();
+        assert!(
+            catalog
+                .update_drive_recall_wait(
+                    &serial,
+                    route,
+                    claim,
+                    recall.clone(),
+                    Duration::from_secs(601),
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(admission.commit().await.is_err());
+
         // Conversely, the last waiter must preserve already-admitted MOVE.
         recall = admitted;
         recall.id = Uuid::new_v4();
@@ -323,6 +354,19 @@ mod tests {
         waiters.track(&tr);
         waiters.renew(&tr, first).await.unwrap();
         tr.commit().await.unwrap();
+        assert_eq!(
+            catalog
+                .update_drive_recall_wait(
+                    &serial,
+                    route,
+                    claim,
+                    recall.clone(),
+                    Duration::from_secs(601),
+                )
+                .await
+                .unwrap(),
+            Some(recall.clone())
+        );
         catalog
             .release_read_recall_waiter(&serial, route, recall.id, first)
             .await

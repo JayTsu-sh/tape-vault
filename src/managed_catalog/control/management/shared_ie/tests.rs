@@ -105,7 +105,7 @@ async fn recall_eviction_requires_original_home_through_admission() {
     catalog
         .pooled_drive_fixture(ns, &serial, None, pool, old, true)
         .await;
-    let recall = catalog
+    let (recall, waiter) = catalog
         .request_recall_fixture(&serial, route, pool, Uuid::new_v4())
         .await;
     let select = async |home, map: &crate::changer::element::ElementAddressMap| {
@@ -171,6 +171,19 @@ async fn recall_eviction_requires_original_home_through_admission() {
         .cancel_unstarted_recall(&serial, route, recall.id)
         .await
         .unwrap();
+    assert_eq!(
+        catalog
+            .pending_drive_recall(&serial, route)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        recall.id
+    );
+    catalog
+        .release_read_recall_waiter(&serial, route, recall.id, waiter)
+        .await
+        .unwrap();
     assert!(
         catalog
             .pending_drive_recall(&serial, route)
@@ -178,6 +191,114 @@ async fn recall_eviction_requires_original_home_through_admission() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER"]
+async fn recall_turn_yields_to_another_volume_and_a_queued_move() {
+    use crate::managed_catalog::RecallRequest;
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (serial, _, ns, route, claim) = new_physical_library(&catalog).await;
+    let (old, a, b, pool) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    catalog
+        .mounted_home_fixture(ns, &serial, "T001L8", old, true)
+        .await;
+    catalog
+        .pooled_drive_fixture(ns, &serial, None, pool, old, true)
+        .await;
+    let (original, first) = catalog
+        .request_recall_fixture(&serial, route, pool, a)
+        .await;
+    let tr = catalog.db.create_trx().unwrap();
+    ManagedCatalog::install_recall_target(&tr, &serial, ns, pool, b, "T003L8");
+    tr.commit().await.unwrap();
+
+    let request = |volume| RecallRequest {
+        id: Uuid::new_v4(),
+        volume,
+        pool,
+        timeout: Duration::from_secs(120),
+        yield_after: None,
+        write: None,
+    };
+    let a_follower = request(a);
+    let b_reader = request(b);
+    let poll = async |r: &RecallRequest| {
+        catalog
+            .request_drive_recall(&serial, route, r, &["SIMDRV0000"])
+            .await
+            .unwrap()
+    };
+    assert_eq!(poll(&a_follower).await.as_ref(), Some(&original));
+    catalog
+        .release_read_recall_waiter(&serial, route, original.id, first)
+        .await
+        .unwrap();
+    assert_eq!(poll(&b_reader).await.as_ref(), Some(&original));
+
+    let update = async |recall: &crate::managed_catalog::DriveRecall, elapsed| {
+        catalog
+            .update_drive_recall_wait(&serial, route, claim, recall.clone(), elapsed)
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        update(&original, Duration::from_secs(119)).await.as_ref(),
+        Some(&original)
+    );
+    assert!(update(&original, Duration::from_secs(120)).await.is_none());
+    assert!(
+        poll(&a_follower).await.is_none(),
+        "原卷不得在先到的异卷前取得下一轮"
+    );
+    let b_turn = poll(&b_reader).await.unwrap();
+    assert_eq!(b_turn.volume, b);
+    assert_ne!(b_turn.id, original.id);
+    catalog
+        .release_read_recall_waiter(&serial, route, b_turn.id, b_reader.id)
+        .await
+        .unwrap();
+
+    let a_turn = poll(&a_follower).await.unwrap();
+    assert_eq!(a_turn.volume, a);
+    assert_ne!(a_turn.id, original.id);
+    let move_request = ManagementRequest::parse(json!({
+        "version":1,"library":serial,"namespace":ns,"epoch":1,"operation":Uuid::new_v4(),
+        "change":{"kind":"media-move","pool":pool,"volume":old,"revision":1,
+                  "barcode":"T001L8","destination":"homeslot"}
+    }))
+    .unwrap();
+    let queued = catalog
+        .admit_changer_move(&serial, route, &move_request)
+        .await
+        .unwrap();
+    assert_eq!(queued["status"], "queued");
+    assert!(
+        catalog
+            .next_changer_move(&serial, route, claim)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(poll(&a_follower).await.as_ref(), Some(&a_turn));
+    assert!(update(&a_turn, Duration::from_secs(120)).await.is_none());
+    assert!(
+        poll(&a_follower).await.is_none(),
+        "已排队的显式 MOVE 应先获得准入机会"
+    );
+    let next = catalog
+        .next_changer_move(&serial, route, claim)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.request.operation(), move_request.operation());
 }
 
 #[tokio::test]
@@ -344,9 +465,9 @@ impl ManagedCatalog {
         ns: Uuid,
         pool: Uuid,
         volume: Uuid,
+        target: &str,
     ) {
         use crate::managed_catalog::{VolumePlacement, control::*};
-        let target = "T002L8";
         tr.set(
             &namespace_assignment_key(ns, pool, serial, target),
             &encode_namespace_assignment(serial, target),
@@ -374,7 +495,7 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         pool: Uuid,
         volume: Uuid,
-    ) -> crate::managed_catalog::DriveRecall {
+    ) -> (crate::managed_catalog::DriveRecall, Uuid) {
         use crate::managed_catalog::{RecallRequest, drive_ownership};
         let catalog = self;
         let ns = route.route.namespace;
@@ -384,14 +505,15 @@ impl ManagedCatalog {
         let mut owner = drive_ownership::current(&tr, &key).await.unwrap().unwrap();
         owner.densities = 1;
         drive_ownership::store(&tr, &key, owner).unwrap();
-        Self::install_recall_target(&tr, serial, ns, pool, volume);
+        Self::install_recall_target(&tr, serial, ns, pool, volume, "T002L8");
         tr.commit().await.unwrap();
-        catalog
+        let waiter = Uuid::new_v4();
+        let recall = catalog
             .request_drive_recall(
                 serial,
                 route,
                 &RecallRequest {
-                    id: Uuid::new_v4(),
+                    id: waiter,
                     volume,
                     pool,
                     timeout: Duration::from_secs(120),
@@ -402,7 +524,8 @@ impl ManagedCatalog {
             )
             .await
             .unwrap()
-            .unwrap()
+            .unwrap();
+        (recall, waiter)
     }
 
     pub(crate) async fn drive_policy_fixture(&self, serial: &str, online: bool, blacklisted: bool) {
