@@ -1739,7 +1739,7 @@ mod tests {
             (IndexKind::NodeRenameDiscard(batch_id), current)
         );
         let mut invalid = renamed.clone();
-        invalid[0] = 9;
+        invalid[0] = u8::MAX;
         assert!(decode_history(volume, &invalid).is_err());
         invalid = renamed;
         invalid[1..17].fill(0);
