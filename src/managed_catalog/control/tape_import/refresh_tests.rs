@@ -1489,6 +1489,19 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
                 )
                 .await
                 .unwrap();
+                let marker = active_volume::deferred_maintenance_key(volume_id);
+                tr.set(&marker, b"orphaned test marker");
+                assert!(
+                    management::handoff::require_loaded_deferred_ip_drained_at(
+                        &tr,
+                        namespace,
+                        &serial,
+                        std::slice::from_ref(&drive)
+                    )
+                    .await
+                    .is_err()
+                );
+                tr.clear(&marker);
                 drop(tr);
                 let mounted = LtfsVolume::mount(&device).unwrap();
                 assert_eq!(
