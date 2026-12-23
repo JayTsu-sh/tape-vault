@@ -202,6 +202,7 @@ pub use import_spool::{
 };
 pub use index_evidence::{ImportSourceBinding, LocalVolumeSources, SourceOutcome};
 pub use lookup::{ActiveReadSource, ReadMetadata, ResolvedActiveRead, ResolvedPath, ResolvedRead};
+pub(crate) const QUEUED_READ_WINDOW: usize = 8;
 pub use maintenance::{
     HistoryReference, MaintenanceBlocker, MaintenanceDiagnosis, MaintenanceStatus, PendingRequestId,
 };

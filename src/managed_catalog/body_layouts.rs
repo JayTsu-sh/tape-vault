@@ -1722,6 +1722,40 @@ impl ManagedCatalog {
     }
 
     #[cfg(test)]
+    pub(super) async fn fixture_install_queued_layout(
+        &self,
+        receipt: CommitReceipt,
+        source: ActiveIndexIdentity,
+        path: String,
+        extent: Extent,
+    ) -> Result<()> {
+        let layout = BodyLayout {
+            volume: receipt.volume_id,
+            uid: receipt.ltfs_file_uid,
+            length: receipt.size,
+            block_size: crate::tape::commands::BATCH_RECORD_BYTES as u32,
+            partitions: ['a', 'b'],
+            extents: Cow::Owned(vec![extent]),
+        };
+        let verified = VerifiedCommittedBodyLayout {
+            receipt,
+            source,
+            path,
+            layout,
+        };
+        let binding = self
+            .stage_test_body_layout(Uuid::new_v4(), &verified)
+            .await?;
+        let tr = self.db.create_trx()?;
+        tr.set(
+            &copy_key(binding.namespace, binding.file, binding.copy),
+            &encode_copy(&verified.receipt, binding.version),
+        );
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     async fn stage_test_body_layout(
         &self,
         batch: Uuid,

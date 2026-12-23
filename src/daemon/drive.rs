@@ -34,6 +34,7 @@ mod move_source;
 mod nodes;
 #[cfg(test)]
 pub(crate) mod offline_return;
+mod ordered;
 mod reclaim;
 pub use reclaim::BorrowedReclaimDrive;
 pub use reclaim::spawn_local_reclaim;
@@ -1244,6 +1245,7 @@ impl Worker {
         let mut active: Option<ActiveDrive> = None;
         let mut shutdown = None;
         let mut deferred = None;
+        let mut pending_reads = std::collections::VecDeque::new();
         let mut stopped_writer = None;
         let mut last_spool_sweep = Instant::now();
         let mut node_cursor = None;
@@ -1291,8 +1293,10 @@ impl Worker {
                     _ => {}
                 }
             }
-            let incoming = deferred
-                .take()
+            let from_read_prefix = !pending_reads.is_empty();
+            let incoming = pending_reads
+                .pop_front()
+                .or_else(|| deferred.take())
                 .map(Ok)
                 .unwrap_or_else(|| requests.recv_timeout(Duration::from_millis(250)));
             let request = match incoming {
@@ -1406,6 +1410,21 @@ impl Worker {
                     continue;
                 }
             };
+            if !from_read_prefix
+                && let Some((drive, permit)) = active.as_ref().zip(permission.as_deref())
+                && !drive.reclaim_borrowed()
+                && permit.allows(drive.claim.round, Phase::Serving)
+                && let Some(owner) = drive.owner.as_ref()
+            {
+                runtime.block_on(ordered::collect(
+                    &self.control,
+                    &request,
+                    owner,
+                    &requests,
+                    &mut pending_reads,
+                    &mut deferred,
+                ));
+            }
             match request {
                 ExecRequest::AttachPermission { permission: permit } if permission.is_none() => {
                     self.files.set_permission(permit.clone());
