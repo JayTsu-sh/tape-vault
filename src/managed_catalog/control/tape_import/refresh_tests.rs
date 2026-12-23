@@ -979,16 +979,24 @@ async fn run_deferred_body_execution() {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let c = ManagedCatalog::open(Some(&cluster)).unwrap();
-    for (lost_authority, lost_publication, hot, aged_ip, hot_fault, partial_abort, group) in [
-        (true, false, false, false, false, false, false),
-        (false, false, false, false, false, false, false),
-        (false, true, false, false, false, false, false),
-        (false, false, true, false, false, false, false),
-        (false, false, true, true, false, false, false),
-        (false, false, true, false, true, false, false),
-        (false, false, false, false, false, true, false),
-        (false, false, true, false, false, false, true),
-        (false, true, false, false, false, false, true),
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RegistrationFault {
+        None,
+        LostAuthority,
+        CatalogUnavailable,
+    }
+    use RegistrationFault::{CatalogUnavailable, LostAuthority, None as NoFault};
+    for (registration_fault, lost_publication, hot, aged_ip, hot_fault, partial_abort, group) in [
+        (LostAuthority, false, false, false, false, false, false),
+        (CatalogUnavailable, false, false, false, false, false, false),
+        (NoFault, false, false, false, false, false, false),
+        (NoFault, true, false, false, false, false, false),
+        (NoFault, false, true, false, false, false, false),
+        (NoFault, false, true, true, false, false, false),
+        (NoFault, false, true, false, true, false, false),
+        (NoFault, false, false, false, false, true, false),
+        (NoFault, false, true, false, false, false, true),
+        (NoFault, true, false, false, false, false, true),
     ] {
         let (serial, route, pool) = fixture(&c).await;
         let namespace = route.route.namespace;
@@ -1302,10 +1310,18 @@ async fn run_deferred_body_execution() {
                 let tr = c.db.create_trx().unwrap();
                 tr.clear(&conflict);
                 tr.commit().await.unwrap();
+                let before_publication = device.command_log();
                 assert_eq!(
                     c.publish_deferred_group(&intents[0]).await.unwrap(),
                     vec![PublishOutcome::Applied(1); member_count]
                 );
+                // The transaction committed but its upload reply was lost.
+                // Replay publication using the original group and reservations.
+                assert_eq!(
+                    c.publish_deferred_group(&intents[0]).await.unwrap(),
+                    vec![PublishOutcome::AlreadyApplied(1); member_count]
+                );
+                assert_eq!(device.command_log(), before_publication);
                 for intent in &intents {
                     assert_eq!(
                         c.active_upload_result(&intent.request(), route)
@@ -1439,14 +1455,26 @@ async fn run_deferred_body_execution() {
             sha256: true,
         });
         let start = volume.body_append_start().unwrap();
-        let admission =
-            BodyAppendAdmission::new_deferred(route, Uuid::new_v4(), &start, &intent).unwrap();
-        assert_eq!(
-            c.reserve_active_body_file(&intent, &admission)
+        let batch = Uuid::new_v4();
+        let admission = if registration_fault == CatalogUnavailable {
+            // The runtime admits direct bodies as a group of one.
+            let admission =
+                BodyAppendAdmission::new_deferred_group(route, batch, &start, &intent).unwrap();
+            c.reserve_active_deferred_group(std::slice::from_ref(&admission))
                 .await
-                .unwrap(),
-            PublishOutcome::Registered
-        );
+                .unwrap();
+            admission
+        } else {
+            let admission =
+                BodyAppendAdmission::new_deferred(route, batch, &start, &intent).unwrap();
+            assert_eq!(
+                c.reserve_active_body_file(&intent, &admission)
+                    .await
+                    .unwrap(),
+                PublishOutcome::Registered
+            );
+            admission
+        };
         // Durable protocol selection exists before the first body WRITE.
         // Both the generic empty-tail recovery fence and ordinary cancellation
         // must refuse it even before any durable evidence is available.
@@ -1578,7 +1606,63 @@ async fn run_deferred_body_execution() {
         let written = admission
             .require_written(&volume, &path, &prepared.receipt)
             .unwrap();
-        if lost_authority {
+        if registration_fault == CatalogUnavailable {
+            let member = crate::managed_catalog::PreparedDeferredMember::capture(
+                written,
+                &volume,
+                volume.index(),
+                digests,
+            )
+            .unwrap();
+            // Reserve a loopback port with no FDB server. Only the registration
+            // client takes this route, so the original reservation remains
+            // available to the verifier without pausing a shared FDB process.
+            let unreachable = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let cluster_file = root.join("unavailable.cluster");
+            std::fs::write(
+                &cluster_file,
+                format!(
+                    "unavailable:{}@{}\n",
+                    Uuid::new_v4().simple(),
+                    unreachable.local_addr().unwrap()
+                ),
+            )
+            .unwrap();
+            let unavailable = ManagedCatalog::open(cluster_file.to_str()).unwrap();
+            unavailable
+                .db
+                .set_option(foundationdb::options::DatabaseOption::TransactionTimeout(
+                    1000,
+                ))
+                .unwrap();
+            let before = device.command_log();
+            assert!(before[before_append..].contains(&crate::scsi::cdb::opcode::WRITE_6));
+            assert!(matches!(
+                unavailable
+                    .register_deferred_group(&mut volume, &[member])
+                    .await,
+                Err(crate::error::TapeError::Catalog(_))
+            ));
+            assert!(volume.sync().is_err());
+            assert!(volume.unmount().is_err());
+            assert_eq!(device.command_log(), before);
+            assert_eq!(
+                c.pending_deferred_body(&serial, route, epoch, volume_id, reservation)
+                    .await
+                    .unwrap(),
+                Some(intent.clone())
+            );
+            assert!(
+                c.active_upload_result(&intent.request(), route)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(c.publish_deferred_group(&intent).await.is_err());
+            std::fs::remove_dir_all(root).unwrap();
+            continue;
+        }
+        if registration_fault == LostAuthority {
             let mut key = requests::epoch_prefix(b'0', intent.namespace, intent.request_epoch);
             key.extend_from_slice(intent.operation_id.as_bytes());
             let tr = c.db.create_trx().unwrap();
