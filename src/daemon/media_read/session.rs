@@ -15,6 +15,7 @@ use std::sync::{Arc, OnceLock};
 
 mod lease;
 pub(super) use lease::ReadLease;
+mod follower;
 mod whole;
 
 const _: () = assert!(RANGE_CHUNK_BYTES as usize == BATCH_RECORD_BYTES * BATCH_RECORDS);
@@ -127,6 +128,11 @@ impl MountedReadLabel {
     }
 }
 
+pub(crate) struct FollowingRead<'a> {
+    pub(crate) request: &'a crate::daemon::executor::ExecRequest,
+    pub(crate) outcome: &'a mut Option<std::result::Result<(), crate::daemon::executor::ReadError>>,
+}
+
 enum SessionBody {
     File(File),
     Streamed,
@@ -172,7 +178,7 @@ impl ActiveMediaReader<'_> {
     ) -> Result<Option<File>> {
         let target = ReadTarget::LoadedDrive(path, owner, object);
         match self
-            .read_session(target, pool, spool_dir, session, None, None)
+            .read_session(target, pool, spool_dir, session, None, None, None)
             .await?
         {
             Some(SessionBody::File(file)) => Ok(Some(file)),
@@ -192,6 +198,7 @@ impl ActiveMediaReader<'_> {
         session: (&mut Option<ReadSession>, Option<MountedReadLabel>),
         stream: (StreamReadRequest, &RangeOutput),
         prepared: Option<PreparedWholeRead>,
+        following: Option<FollowingRead<'_>>,
     ) -> Result<bool> {
         use crate::daemon::executor::LoadedRead;
         let (target, pool) = match target {
@@ -204,7 +211,15 @@ impl ActiveMediaReader<'_> {
             }
         };
         match self
-            .read_session(target, pool, spool_dir, session, Some(stream), prepared)
+            .read_session(
+                target,
+                pool,
+                spool_dir,
+                session,
+                Some(stream),
+                prepared,
+                following,
+            )
             .await?
         {
             Some(SessionBody::Streamed) => Ok(true),
@@ -221,6 +236,7 @@ impl ActiveMediaReader<'_> {
         (saved, mounted_label): (&mut Option<ReadSession>, Option<MountedReadLabel>),
         stream: Option<(StreamReadRequest, &RangeOutput)>,
         prepared: Option<PreparedWholeRead>,
+        mut following: Option<FollowingRead<'_>>,
     ) -> Result<Option<SessionBody>> {
         if let Some((_, output)) = stream {
             output.check_live()?;
@@ -504,7 +520,9 @@ impl ActiveMediaReader<'_> {
             body_reader.check_device_permission()
         };
         let bracketed_read = Cell::new(false);
-        let checked = Guard::new(&tracked, || {
+        let follower_fault = follower::SharedFault::default();
+        let verify_command = |check_local: &dyn Fn() -> Result<()>, bracketed: bool| {
+            follower_fault.check()?;
             reject_error()?;
             check_local()?;
             let round = body_reader.key.round();
@@ -520,7 +538,7 @@ impl ActiveMediaReader<'_> {
             if path_rechecked {
                 check_local()?;
             }
-            if path_rechecked || !bracketed_read.get() {
+            if path_rechecked || !bracketed {
                 let start = measure.then(Instant::now);
                 reservation.verify(body_reader.device, body_reader.key, check_local)?;
                 check_local()?;
@@ -529,6 +547,9 @@ impl ActiveMediaReader<'_> {
                 }
             }
             reject_error()
+        };
+        let checked = Guard::new(&tracked, || {
+            verify_command(&check_local, bracketed_read.get())
         });
         if range.is_some()
             && medium_change.is_some()
@@ -539,6 +560,7 @@ impl ActiveMediaReader<'_> {
             ));
         }
         let mut collector = None;
+        let mut successor = None;
         let (body, last_frame) = match (range, expected, file) {
             (Some((_, output)), None, None) if empty => {
                 output.check_live()?;
@@ -574,9 +596,29 @@ impl ActiveMediaReader<'_> {
                     extent.partition,
                     [session.label.index_partition, session.label.data_partition],
                 )?;
+                if list_vcr
+                    && whole_digest.is_some()
+                    && matches!(target, ReadTarget::LoadedDrive(_, _, Some(_)))
+                    && start == 0
+                    && end == follower::LENGTH
+                    && plan.length() == follower::LENGTH
+                    && record_size == BATCH_RECORD_BYTES as u64
+                    && extent.partition == session.label.data_partition
+                    && let Some(next) = block.checked_add(end / record_size)
+                    && let Some(following) = following.as_ref()
+                {
+                    successor = tokio::time::timeout(
+                        Duration::from_millis(50),
+                        follower::Follower::prepare(self, following.request, owner, &session, next),
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                }
                 let drive = TapeDrive::new(&checked);
                 let stream_body_started = Instant::now();
                 let used_prefetch = prepared_buffers.is_some();
+                let mut head_timing = None;
                 let timing = measure.then(|| Arc::new(StreamReadTiming::default()));
                 let bytes = RangeWriter::stream_with_digest(
                     request,
@@ -614,30 +656,56 @@ impl ActiveMediaReader<'_> {
                                         }
                                         drive.locate_if_needed(partition, block)?;
                                     }
-                                    if !window_allowed || !body_pr_window_enabled() {
-                                        return writer
-                                            .read_batches(|buffer| drive.read_fixed_batch(buffer));
-                                    }
-                                    checked.verify_proof()?;
-                                    let mut verified_at = Instant::now();
-                                    let mut batches = 0;
-                                    let short_at = writer.read_batches(|buffer| {
-                                        if batches >= BODY_PR_WINDOW_BATCHES
-                                            || verified_at.elapsed() >= BODY_PR_WINDOW_TIME
+                                    let short_at = if !window_allowed || !body_pr_window_enabled() {
+                                        writer
+                                            .read_batches(|buffer| drive.read_fixed_batch(buffer))?
+                                    } else {
+                                        checked.verify_proof()?;
+                                        let mut verified_at = Instant::now();
+                                        let mut batches = 0;
+                                        let short_at = writer.read_batches(|buffer| {
+                                            if batches >= BODY_PR_WINDOW_BATCHES
+                                                || verified_at.elapsed() >= BODY_PR_WINDOW_TIME
+                                            {
+                                                checked.verify_proof()?;
+                                                verified_at = Instant::now();
+                                                batches = 0;
+                                            }
+                                            batches += 1;
+                                            // A failed READ must also block mode restoration.
+                                            bracketed_read.set(true);
+                                            let result = drive.read_fixed_batch(buffer);
+                                            bracketed_read.set(false);
+                                            result
+                                        })?;
+                                        checked.verify_proof()?;
+                                        short_at
+                                    };
+                                    if short_at.is_none()
+                                        && let Some(successor) = &mut successor
+                                    {
+                                        head_timing = Some(tracked.body_read_timing());
+                                        let read = follower_fault.observe(successor.read(
+                                            &body_reader,
+                                            owner,
+                                            &tracked,
+                                            partition,
+                                            batch_end,
+                                            &vcr,
+                                            check_local,
+                                            |check| verify_command(check, false),
+                                        ));
+                                        if let Err(error) = &read
+                                            && let Some(following) = following.as_mut()
                                         {
-                                            checked.verify_proof()?;
-                                            verified_at = Instant::now();
-                                            batches = 0;
+                                            *following.outcome = Some(Err(
+                                                crate::daemon::executor::ReadError::Lost(
+                                                    error.to_string(),
+                                                ),
+                                            ));
                                         }
-                                        batches += 1;
-                                        // Use the same guard as MODE SELECT and the tail. A failed
-                                        // READ must also block the block-mode restoration CDB.
-                                        bracketed_read.set(true);
-                                        let result = drive.read_fixed_batch(buffer);
-                                        bracketed_read.set(false);
-                                        result
-                                    })?;
-                                    checked.verify_proof()?;
+                                        read?;
+                                    }
                                     Ok(short_at)
                                 },
                             )? {
@@ -650,8 +718,24 @@ impl ActiveMediaReader<'_> {
                                         "短记录回退后的带位不符".into(),
                                     ));
                                 }
-                            } else if !drive.position_matches(partition, batch_end)? {
-                                return Err(TapeError::NotReady("固定块批读后的带位不符".into()));
+                            } else {
+                                let expected = match successor.as_ref() {
+                                    Some(next) if next.state == follower::ReadState::Complete => {
+                                        next.end
+                                    }
+                                    Some(next) if next.state == follower::ReadState::Short => {
+                                        // Short successor READ cannot publish any bytes. Restore
+                                        // the original head end and leave its request in FIFO.
+                                        drive.locate(partition, batch_end, true)?;
+                                        batch_end
+                                    }
+                                    _ => batch_end,
+                                };
+                                if !drive.position_matches(partition, expected)? {
+                                    return Err(TapeError::NotReady(
+                                        "固定块批读后的带位不符".into(),
+                                    ));
+                                }
                             }
                             true
                         } else {
@@ -679,7 +763,7 @@ impl ActiveMediaReader<'_> {
                     );
                 }
                 if let Some(timing) = timing {
-                    let tape = tracked.body_read_timing();
+                    let tape = head_timing.unwrap_or_else(|| tracked.body_read_timing());
                     log::info!(
                         "正文流水线计时 path={:?} ok={} bytes={} body_us={} read_command_span_us={} last_read_to_log_us={} first_read_us={} read_calls={} requested_bytes={} read_transport_us={} read_gap_us={} gap_pr_us={} buffer_wait_us={} buffer_empty={} chunk_hash_us={} whole_hash_us={} send_us={} buffer_hold_us={}",
                         plan.path(),
@@ -846,6 +930,21 @@ impl ActiveMediaReader<'_> {
                 body_reader.check_device_permission()?;
                 Ok(output.finish(last)?)
             })?;
+        }
+        if let Some(successor) = successor
+            && successor.state == follower::ReadState::Complete
+            && let Some(following) = following.as_mut()
+        {
+            let outcome = successor
+                .deliver(&body_reader, &session, owner, &tracked, |check| {
+                    verify_command(check, false)
+                })
+                .await;
+            let success = outcome.is_ok();
+            *following.outcome = Some(outcome);
+            if !success {
+                return Ok(Some(body));
+            }
         }
         *saved = Some(session);
         Ok(Some(body))

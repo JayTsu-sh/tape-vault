@@ -36,7 +36,7 @@ pub use crate::local_read_storage::ReadStorageBudget;
 use crate::local_read_storage::{download_file, reclaim_cache_space, retry_after_space_reclaim};
 
 mod session;
-pub(crate) use session::{MountedReadLabel, ReadSession};
+pub(crate) use session::{FollowingRead, MountedReadLabel, ReadSession};
 pub(crate) mod range;
 mod raw_reclaim;
 mod reclaim_session;

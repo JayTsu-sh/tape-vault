@@ -1683,6 +1683,7 @@ impl Worker {
                     prepared,
                     output,
                 } => {
+                    let mut following_outcome = None;
                     let result = (|| {
                         output
                             .check_live()
@@ -1712,15 +1713,27 @@ impl Worker {
                                     (&mut saved, label),
                                     (request, &output),
                                     prepared.map(|value| *value),
+                                    pending_reads.front().map(|request| {
+                                        super::media_read::FollowingRead {
+                                            request,
+                                            outcome: &mut following_outcome,
+                                        }
+                                    }),
                                 )
                                 .await;
-                            self.note_catalog_read(
-                                &expected,
-                                permit,
-                                &tracked,
-                                matches!(result, Ok(true)),
-                            )
-                            .await;
+                            // A follower fault invalidates both command guards.
+                            // Do not issue a fresh monitoring CDB on that path.
+                            if !matches!(following_outcome, Some(Err(_)))
+                                || matches!(result, Ok(true))
+                            {
+                                self.note_catalog_read(
+                                    &expected,
+                                    permit,
+                                    &tracked,
+                                    matches!(result, Ok(true)),
+                                )
+                                .await;
+                            }
                             result
                         });
                         drive.read_session = saved;
@@ -1735,7 +1748,31 @@ impl Worker {
                             _ => ReadError::Lost(error.to_string()),
                         })
                     })();
-                    if let Err(ReadError::Lost(reason)) = &result
+                    let following_loss = match following_outcome {
+                        Some(outcome) => {
+                            let Some(ExecRequest::FdbStreamLoaded { output, .. }) =
+                                pending_reads.pop_front()
+                            else {
+                                unreachable!("verified adjacent request left the FIFO");
+                            };
+                            match outcome {
+                                Ok(()) => None,
+                                Err(error) => {
+                                    // Once a separate physical follower has failed,
+                                    // retain no reusable device proof from this turn.
+                                    let loss = error.to_string();
+                                    output.complete(Err(error));
+                                    Some(loss)
+                                }
+                            }
+                        }
+                        None => None,
+                    };
+                    let lost_reason = match &result {
+                        Err(ReadError::Lost(reason)) => Some(reason.clone()),
+                        _ => following_loss,
+                    };
+                    if let Some(reason) = lost_reason
                         && let Some(drive) = active.take()
                     {
                         let round = drive.claim.round;

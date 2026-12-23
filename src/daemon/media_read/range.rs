@@ -55,7 +55,7 @@ fn batch_bytes_for_length(whole: bool, length: u64, configured: Option<usize>) -
     })
 }
 
-fn buffer_bytes(whole: bool, length: u64) -> usize {
+pub(super) fn buffer_bytes(whole: bool, length: u64) -> usize {
     static WHOLE_BATCH: OnceLock<Option<usize>> = OnceLock::new();
     let chunk = RANGE_CHUNK_BYTES as usize;
     let configured = *WHOLE_BATCH.get_or_init(|| {
