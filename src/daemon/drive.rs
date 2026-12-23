@@ -1780,6 +1780,8 @@ impl Worker {
                     prepared,
                     output,
                 } => {
+                    let mut following_request = pending_reads.pop_front();
+                    let late_arrivals = deferred.is_none().then_some(&requests);
                     let mut following_outcome = None;
                     let result = (|| {
                         output
@@ -1810,11 +1812,10 @@ impl Worker {
                                     (&mut saved, label),
                                     (request, &output),
                                     prepared.map(|value| *value),
-                                    pending_reads.front().map(|request| {
-                                        super::media_read::FollowingRead {
-                                            request,
-                                            outcome: &mut following_outcome,
-                                        }
+                                    Some(super::media_read::FollowingRead {
+                                        request: &mut following_request,
+                                        late_arrivals,
+                                        outcome: &mut following_outcome,
                                     }),
                                 )
                                 .await;
@@ -1848,7 +1849,7 @@ impl Worker {
                     let following_loss = match following_outcome {
                         Some(outcome) => {
                             let Some(ExecRequest::FdbStreamLoaded { output, .. }) =
-                                pending_reads.pop_front()
+                                following_request
                             else {
                                 unreachable!("verified adjacent request left the FIFO");
                             };
@@ -1863,7 +1864,12 @@ impl Worker {
                                 }
                             }
                         }
-                        None => None,
+                        None => {
+                            if let Some(request) = following_request {
+                                pending_reads.push_front(request);
+                            }
+                            None
+                        }
                     };
                     let lost_reason = match &result {
                         Err(ReadError::Lost(reason)) => Some(reason.clone()),
