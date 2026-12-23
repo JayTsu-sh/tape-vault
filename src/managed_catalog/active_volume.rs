@@ -574,6 +574,7 @@ pub(super) async fn record_deferred_checkpoint_at(
     serial: &str,
     previous: ActiveIndexIdentity,
     history: &DeferredCheckpointHistory,
+    member_count: u64,
 ) -> Result<()> {
     let (scan, current) = observed_at(tr, serial, previous.volume_uuid).await?;
     if current != previous
@@ -586,9 +587,10 @@ pub(super) async fn record_deferred_checkpoint_at(
         || deferred_ip_debt_at(tr, previous.volume_uuid)
             .await?
             .is_some_and(|debt| debt != previous)
+        || member_count == 0
         || file_count_at(tr, serial, previous.volume_uuid)
             .await?
-            .checked_add(1)
+            .checked_add(member_count)
             != Some(history.file_count)
     {
         return Err(CatalogError::Invalid("延迟索引结清基线、代次或文件数不同"));

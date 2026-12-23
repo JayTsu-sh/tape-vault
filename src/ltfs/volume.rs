@@ -1944,6 +1944,8 @@ impl<'a> LtfsVolume<'a> {
         let current = crate::managed_catalog::ActiveIndexIdentity::from(
             self.verified_deferred_recovery_index_construct()?,
         );
+        let medium_before = self.device.medium_change_token();
+        let execution_guard = self.device.execution_guard();
         let key = self.reservation_guard.ok_or_else(refuse)?;
         let last = self.recovery.dp.last_index.as_ref().ok_or_else(refuse)?;
         if self.deferred_recovery.is_some()
@@ -2022,9 +2024,25 @@ impl<'a> LtfsVolume<'a> {
         self.drive.deferred_locate(1, None)?;
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, key)?;
         self.drive.deferred_position(1, end)?;
+        if self.device.medium_change_token() != medium_before
+            || self.device.execution_guard() != execution_guard
+        {
+            return Err(TapeError::ReadIntegrity(
+                "延迟正文恢复读取期间介质或许可改变",
+            ));
+        }
         self.drive.deferred_body_barrier()?;
+        // The known successful WFM0 may advance the device evidence.
+        let medium_token = self.device.medium_change_token();
+        let device_epoch = self.device.session_epoch();
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, key)?;
         self.drive.deferred_position(1, end)?;
+        if self.device.medium_change_token() != medium_token
+            || self.device.session_epoch() != device_epoch
+            || self.device.execution_guard() != execution_guard
+        {
+            return Err(TapeError::ReadIntegrity("延迟正文恢复屏障后介质或许可改变"));
+        }
         self.working = working;
         self.writable = true;
         self.restricted_reason = None;
@@ -2033,11 +2051,11 @@ impl<'a> LtfsVolume<'a> {
             source_proof,
             after_view,
             reservation: key,
-            device_epoch: self.device.session_epoch(),
-            medium_token: self.device.medium_change_token(),
+            device_epoch,
+            medium_token,
             physical_done: false,
             continuous: false,
-            execution_guard: self.device.execution_guard(),
+            execution_guard,
         });
         Ok(())
     }

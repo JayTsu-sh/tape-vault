@@ -15,6 +15,21 @@ use crate::managed_catalog::{
 };
 use std::collections::VecDeque;
 
+#[cfg(feature = "hardware-fault-tests")]
+fn deferred_request_selected(volume: uuid::Uuid, request: &ActiveFileRequest) -> bool {
+    crate::daemon::media_write::deferred_put_name_selected(volume, &request.name)
+        && request.expected_version.is_none()
+        && request.expected_size != 0
+        && request
+            .expected_size
+            .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
+        && request.expected_size <= crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
+        && matches!(
+            request.expected_digest,
+            crate::managed_catalog::ContentDigest::Sha256(_)
+        )
+}
+
 impl Worker {
     pub(super) async fn recover_writer(
         &self,
@@ -417,19 +432,7 @@ impl Worker {
             }
             #[cfg(feature = "hardware-fault-tests")]
             if let Some((_, volume)) = before
-                && (!crate::daemon::media_write::deferred_put_name_selected(
-                    volume,
-                    &first.request.name,
-                ) || first.request.expected_version.is_some()
-                    || first.request.expected_size == 0
-                    || !first
-                        .request
-                        .expected_size
-                        .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
-                    || !matches!(
-                        first.request.expected_digest,
-                        crate::managed_catalog::ContentDigest::Sha256(_)
-                    )
+                && (!deferred_request_selected(volume, &first.request)
                     || self
                         .control
                         .catalog
@@ -457,6 +460,36 @@ impl Worker {
             });
             #[cfg(not(feature = "hardware-fault-tests"))]
             let deferred_single = false;
+            #[cfg(feature = "hardware-fault-tests")]
+            if deferred_single && group[0].request.parent_path.as_slice() == b"/" {
+                let volume = active.owner.as_ref().expect("selected volume").volume;
+                if deferred_request_selected(volume, &group[0].request) {
+                    let mut bytes = group[0].request.expected_size;
+                    while group.len() < crate::managed_catalog::MAX_DEFERRED_GROUP_FILES {
+                        let Some(next) = pending.front() else {
+                            break;
+                        };
+                        if next.request.parent_path.as_slice() != b"/"
+                            || !deferred_request_selected(volume, &next.request)
+                            || bytes
+                                .checked_add(next.request.expected_size)
+                                .is_none_or(|total| {
+                                    total > crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
+                                })
+                            || self
+                                .control
+                                .catalog
+                                .has_s3_upload_parents(&next.request)
+                                .await
+                                .unwrap_or(true)
+                        {
+                            break;
+                        }
+                        bytes += next.request.expected_size;
+                        group.push(pending.pop_front().expect("front exists"));
+                    }
+                }
+            }
             if !deferred_single && group[0].request.parent_path.as_slice() == b"/" {
                 while pending
                     .front()
@@ -884,21 +917,27 @@ impl Worker {
         let started = std::time::Instant::now();
         let tracked = crate::daemon::executor::monitor::Tracked::new(&active.device, "write");
         #[cfg(feature = "hardware-fault-tests")]
-        let deferred = if let [upload] = uploads {
-            crate::daemon::media_write::deferred_put_selected(&upload.intent)
-                && crate::managed_catalog::BodyAppendAdmission::eligible(&upload.intent)
-                && upload
-                    .intent
-                    .expected_size
-                    .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
-                && !control
-                    .catalog
-                    .has_s3_upload_parents(&upload.intent.request())
-                    .await
-                    .map_err(catalog)
-                    .map_err(lost)?
-        } else {
-            false
+        let deferred = {
+            let mut selected = true;
+            for upload in uploads {
+                if !crate::daemon::media_write::deferred_put_selected(&upload.intent)
+                    || !crate::managed_catalog::BodyAppendAdmission::eligible(&upload.intent)
+                    || !upload
+                        .intent
+                        .expected_size
+                        .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
+                    || control
+                        .catalog
+                        .has_s3_upload_parents(&upload.intent.request())
+                        .await
+                        .map_err(catalog)
+                        .map_err(lost)?
+                {
+                    selected = false;
+                    break;
+                }
+            }
+            selected
         };
         #[cfg(not(feature = "hardware-fault-tests"))]
         let deferred = false;
@@ -994,16 +1033,14 @@ impl Worker {
                 .map_err(catalog)
                 .map_err(lost)?;
             #[cfg(feature = "hardware-fault-tests")]
-            if deferred
-                && let [upload] = uploads
-                && volume.block_size() as usize == crate::tape::commands::BATCH_RECORD_BYTES
+            if deferred && volume.block_size() as usize == crate::tape::commands::BATCH_RECORD_BYTES
             {
                 let (index, session) =
-                    Box::pin(crate::daemon::media_write::append_deferred_active_file(
+                    Box::pin(crate::daemon::media_write::append_deferred_active_group(
                         &control.catalog,
                         volume,
                         control.route,
-                        upload,
+                        uploads,
                         usize::try_from(control.storage.index_bytes)
                             .map_err(|error| ReadError::Failed(error.to_string()))?,
                     ))

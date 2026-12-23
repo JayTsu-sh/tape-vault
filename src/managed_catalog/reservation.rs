@@ -9,12 +9,14 @@ use sha2::{Digest, Sha256};
 
 mod body_admission;
 pub(crate) use body_admission::BodyAppendAdmission;
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) use body_admission::MAX_DEFERRED_GROUP_FILES;
 use body_admission::VerifiedBodyAppend;
 pub(in crate::managed_catalog) use body_admission::require_no_deferred_at;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(crate) use body_admission::{
-    DeferredBodyRecovery, RecordedDeferredCheckpoint, SealedDeferredCheckpoint,
-    SettledDeferredCheckpoint,
+    DeferredBodyRecovery, PreparedDeferredMember, RecordedDeferredCheckpoint,
+    SealedDeferredCheckpoint, SettledDeferredCheckpoint,
 };
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(in crate::managed_catalog) use body_admission::{DeferredBodySource, deferred_body_source_at};
@@ -743,6 +745,10 @@ impl ManagedCatalog {
         intent: &ActiveFileIntent,
         admission: &BodyAppendAdmission,
     ) -> Result<PublishOutcome> {
+        #[cfg(not(test))]
+        if admission.is_deferred() {
+            return Err(CatalogError::Invalid("延迟正文必须使用完整原组预约"));
+        }
         self.reserve_active_file_in(
             intent,
             control::reclaim::ReclaimProtocolContext::Single,
@@ -756,17 +762,20 @@ impl ManagedCatalog {
         &self,
         members: &[BodyAppendAdmission],
     ) -> Result<()> {
-        body_admission::validate_ordered_group(&members.iter().collect::<Vec<_>>())?;
+        let expected = members.iter().collect::<Vec<_>>();
+        body_admission::validate_ordered_group(&expected)?;
         let tr = self.db.create_trx()?;
+        body_admission::require_initial_group_at(&tr, &expected).await?;
         for member in members {
             let intent = member.original();
             validate_active_file_intent(intent)?;
-            if !member.is_deferred()
+            if !member.is_grouped()
                 || Self::reserve_active_file_at(
                     &tr,
                     intent,
                     control::reclaim::ReclaimProtocolContext::Single,
                     Some(member),
+                    true,
                 )
                 .await?
                     != PublishOutcome::Registered
@@ -774,6 +783,7 @@ impl ManagedCatalog {
                 return Err(CatalogError::PoolBusy);
             }
         }
+        body_admission::require_exact_group_at(&tr, &expected).await?;
         tr.commit().await.map_err(foundationdb::FdbError::from)?;
         Ok(())
     }
@@ -804,7 +814,7 @@ impl ManagedCatalog {
                 let intent = intent.clone();
                 async move {
                     requests::retry_result(
-                        Self::reserve_active_file_at(&tr, &intent, context, body).await,
+                        Self::reserve_active_file_at(&tr, &intent, context, body, false).await,
                     )
                 }
             })
@@ -816,6 +826,7 @@ impl ManagedCatalog {
         intent: &ActiveFileIntent,
         context: control::reclaim::ReclaimProtocolContext<'_>,
         body: Option<&BodyAppendAdmission>,
+        group_verified: bool,
     ) -> Result<PublishOutcome> {
         if !volume_write_binding::require_volume_owner(
             tr,
@@ -902,7 +913,9 @@ impl ManagedCatalog {
         {
             return Ok(PublishOutcome::VolumeNotReady);
         }
-        body_admission::require_available(tr, intent, body, existing.is_some()).await?;
+        if !group_verified {
+            body_admission::require_available(tr, intent, body, existing.is_some()).await?;
+        }
         if let Some(body) = body {
             body.require_current(tr, intent, current).await?;
             if body.is_deferred() {
@@ -938,9 +951,9 @@ impl ManagedCatalog {
                 }
             }
 
-            if existing.is_none() {
+            if existing.is_none() && !group_verified {
                 #[cfg(any(test, feature = "hardware-fault-tests"))]
-                let available = if body.is_deferred() {
+                let available = if body.is_grouped() {
                     body_admission::group_reservations_match(tr, intent).await?
                 } else {
                     volume_reservations_empty(tr, intent.volume_id, intent.volume_generation)

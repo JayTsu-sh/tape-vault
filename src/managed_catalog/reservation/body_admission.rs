@@ -11,8 +11,8 @@ const SUBTYPE: u8 = 10;
 mod durable;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(crate) use durable::{
-    DeferredBodyRecovery, RecordedDeferredCheckpoint, SealedDeferredCheckpoint,
-    SettledDeferredCheckpoint,
+    DeferredBodyRecovery, PreparedDeferredMember, RecordedDeferredCheckpoint,
+    SealedDeferredCheckpoint, SettledDeferredCheckpoint,
 };
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(in crate::managed_catalog) use durable::{DeferredBodySource, deferred_body_source_at};
@@ -33,6 +33,7 @@ pub(crate) struct BodyAppendAdmission {
     reservation: crate::scsi::reservation::ReservationKey,
     original: ActiveFileIntent,
     deferred_index: bool,
+    grouped: bool,
 }
 
 /// A successful guarded append whose exact original range and receipt match.
@@ -93,6 +94,7 @@ impl BodyAppendAdmission {
             reservation: start.reservation,
             original: intent.clone(),
             deferred_index: false,
+            grouped: false,
         })
     }
 
@@ -116,8 +118,32 @@ impl BodyAppendAdmission {
         Ok(admission)
     }
 
+    /// Group admission requires an immutable membership manifest, even when
+    /// only one body is ready. Legacy singleton source proof remains readable.
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    pub(crate) fn new_deferred_group(
+        route: ActiveLibraryRoute,
+        batch: Uuid,
+        start: &BodyBatchStart,
+        intent: &ActiveFileIntent,
+    ) -> Result<Self> {
+        let mut admission = Self::new_deferred(route, batch, start, intent)?;
+        admission.grouped = true;
+        Ok(admission)
+    }
+
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    pub(super) fn is_grouped(&self) -> bool {
+        self.grouped
+    }
+
     pub(super) fn is_deferred(&self) -> bool {
         self.deferred_index
+    }
+
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    pub(crate) fn end_block(&self) -> u64 {
+        self.end_block
     }
 
     #[cfg(any(test, feature = "hardware-fault-tests"))]
@@ -126,7 +152,13 @@ impl BodyAppendAdmission {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut value = vec![if self.deferred_index { 2 } else { 1 }];
+        let mut value = vec![if self.grouped {
+            3
+        } else if self.deferred_index {
+            2
+        } else {
+            1
+        }];
         value.extend_from_slice(self.batch.as_bytes());
         value.extend_from_slice(&routing::encode_active(self.route));
         active_volume::encode_index(&mut value, self.index);
@@ -157,7 +189,7 @@ impl BodyAppendAdmission {
         let corrupt = || CatalogError::Corrupt("原正文准入记录身份或范围");
         let payload_end = match bytes.first() {
             Some(1) => bytes.len(),
-            Some(2) => bytes.len().checked_sub(32).ok_or_else(corrupt)?,
+            Some(2 | 3) => bytes.len().checked_sub(32).ok_or_else(corrupt)?,
             _ => return Err(corrupt()),
         };
         if !(HEADER + 33..=HEADER + 8192).contains(&payload_end) {
@@ -194,6 +226,8 @@ impl BodyAppendAdmission {
             1 => Self::new(route, batch, &start, &original),
             #[cfg(any(test, feature = "hardware-fault-tests"))]
             2 => Self::new_deferred(route, batch, &start, &original),
+            #[cfg(any(test, feature = "hardware-fault-tests"))]
+            3 => Self::new_deferred_group(route, batch, &start, &original),
             _ => return Err(corrupt()),
         }
         .map_err(|_| corrupt())?;
@@ -270,7 +304,7 @@ impl BodyAppendAdmission {
 }
 
 #[cfg(any(test, feature = "hardware-fault-tests"))]
-const MAX_DEFERRED_GROUP_FILES: usize = 128;
+pub(crate) const MAX_DEFERRED_GROUP_FILES: usize = 16;
 
 /// Validate the common physical group and exact consecutive member ranges.
 #[cfg(any(test, feature = "hardware-fault-tests"))]
@@ -300,7 +334,9 @@ pub(super) fn validate_ordered_group(members: &[&BodyAppendAdmission]) -> Result
             || intent.volume_scan_id != original.original.volume_scan_id
             || intent.pool_id != original.original.pool_id
             || intent.owner_epoch != original.original.owner_epoch
-            || (members.len() > 1 && !member.is_deferred())
+            || member.grouped != original.grouped
+            || member.deferred_index != original.deferred_index
+            || (members.len() > 1 && !member.is_grouped())
             || !original_ids.insert((intent.request_epoch, intent.operation_id))
             || !file_ids.insert(intent.file_id)
             || !paths.insert((intent.parent, intent.name.as_slice()))
@@ -448,7 +484,7 @@ async fn deferred_group_rows(
         let epoch = read_u64(&key[prefix.len()..]);
         let operation = uuid_from(&key[prefix.len() + 8..])?;
         let admission = BodyAppendAdmission::decode(&value, intent.namespace, epoch, operation)?;
-        if !admission.is_deferred() || admission.original.volume_id != intent.volume_id {
+        if !admission.is_grouped() || admission.original.volume_id != intent.volume_id {
             return Err(CatalogError::PoolBusy);
         }
         group.push(admission);
@@ -473,12 +509,30 @@ fn admission_group_matches(
 }
 
 #[cfg(any(test, feature = "hardware-fault-tests"))]
-async fn require_exact_group_at(tr: &Transaction, expected: &[&BodyAppendAdmission]) -> Result<()> {
+pub(super) async fn require_exact_group_at(
+    tr: &Transaction,
+    expected: &[&BodyAppendAdmission],
+) -> Result<()> {
     validate_ordered_group(expected)?;
     let leader = &expected[0].original;
     let actual = deferred_group_rows(tr, leader).await?;
     if !admission_group_matches(&actual, expected) || !group_reservations_match(tr, leader).await? {
         return Err(CatalogError::Corrupt("原延迟正文组预约成员不同"));
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(super) async fn require_initial_group_at(
+    tr: &Transaction,
+    expected: &[&BodyAppendAdmission],
+) -> Result<()> {
+    validate_ordered_group(expected)?;
+    let actual = deferred_group_rows(tr, &expected[0].original).await?;
+    if (!actual.is_empty() && !admission_group_matches(&actual, expected))
+        || !group_reservations_match(tr, &expected[0].original).await?
+    {
+        return Err(CatalogError::PoolBusy);
     }
     Ok(())
 }
@@ -541,7 +595,7 @@ pub(super) async fn require_available(
     replay: bool,
 ) -> Result<()> {
     #[cfg(any(test, feature = "hardware-fault-tests"))]
-    if let Some(candidate) = admission.filter(|candidate| candidate.is_deferred()) {
+    if let Some(candidate) = admission.filter(|candidate| candidate.is_grouped()) {
         let group = deferred_group_rows(tr, intent).await?;
         if replay {
             return group
@@ -801,14 +855,14 @@ mod tests {
         let (mut intent, route, mut start) = original();
         intent.expected_size = u64::from(start.block_size);
         let batch = Uuid::new_v4();
-        let first = BodyAppendAdmission::new_deferred(route, batch, &start, &intent).unwrap();
+        let first = BodyAppendAdmission::new_deferred_group(route, batch, &start, &intent).unwrap();
         start.block = first.end_block;
         let mut second_intent = intent.clone();
         second_intent.operation_id = Uuid::new_v4();
         second_intent.file_id = Uuid::new_v4();
         second_intent.name = b"second".to_vec();
         let second =
-            BodyAppendAdmission::new_deferred(route, batch, &start, &second_intent).unwrap();
+            BodyAppendAdmission::new_deferred_group(route, batch, &start, &second_intent).unwrap();
         let tr = catalog.db.create_trx().unwrap();
         require_available(&tr, &intent, Some(&first), false)
             .await
@@ -836,14 +890,16 @@ mod tests {
         third_intent.file_id = Uuid::new_v4();
         third_intent.name = b"third".to_vec();
         start.block = second.end_block;
-        let other = BodyAppendAdmission::new_deferred(route, Uuid::new_v4(), &start, &third_intent)
-            .unwrap();
+        let other =
+            BodyAppendAdmission::new_deferred_group(route, Uuid::new_v4(), &start, &third_intent)
+                .unwrap();
         assert!(
             require_available(&tr, &third_intent, Some(&other), false)
                 .await
                 .is_err()
         );
-        let third = BodyAppendAdmission::new_deferred(route, batch, &start, &third_intent).unwrap();
+        let third =
+            BodyAppendAdmission::new_deferred_group(route, batch, &start, &third_intent).unwrap();
         require_available(&tr, &third_intent, Some(&third), false)
             .await
             .unwrap();

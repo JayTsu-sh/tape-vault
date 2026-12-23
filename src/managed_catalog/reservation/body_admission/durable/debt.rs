@@ -137,6 +137,7 @@ pub(super) fn recover_ordered_members(
 }
 
 impl IndexDebt {
+    #[cfg(test)]
     fn confirm(
         written: VerifiedBodyAppend<'_>,
         volume: &mut LtfsVolume<'_>,
@@ -342,6 +343,7 @@ impl IndexDebt {
         Ok(view)
     }
 
+    #[cfg(test)]
     pub(super) fn recovery_input(
         &self,
         evidence: &DurableBodyEvidence,
@@ -711,6 +713,58 @@ pub(crate) struct PreparedDeferredMember {
 }
 
 impl PreparedDeferredMember {
+    /// Bound variable metadata before reserving any original range. JSON
+    /// encoding of a byte digest takes at most 129 bytes, and the fixed
+    /// framing allowance covers the new UID, timestamps, extents and hashes.
+    pub(crate) fn require_budget(
+        volume: &LtfsVolume<'_>,
+        path: &str,
+        metadata: Option<&crate::ltfs::volume::FileMetadata>,
+        size: u64,
+    ) -> crate::error::Result<()> {
+        let invalid = || crate::error::TapeError::Refused {
+            reason: "延迟正文成员欠账元数据超出写前预算".into(),
+        };
+        let (parent, name) = path.rsplit_once('/').ok_or_else(invalid)?;
+        let mut bytes = 8192usize
+            .saturating_add(name.len().saturating_mul(6))
+            .saturating_add(
+                body_layouts::deferred_digest_page_count(size)
+                    .ok_or_else(invalid)?
+                    .saturating_mul(130),
+            );
+        let mut directory = Some(&volume.index().root);
+        for component in
+            std::iter::once("").chain(parent.split('/').filter(|part| !part.is_empty()))
+        {
+            if !component.is_empty() {
+                directory = directory
+                    .and_then(|node| node.subdirs.iter().find(|child| child.name == component));
+            }
+            let shell_bytes = if let Some(node) = directory {
+                serde_json::to_vec(&directory_shell(node))
+                    .map_err(|_| invalid())?
+                    .len()
+            } else {
+                // A newly created parent has default metadata, but its
+                // escaped name may consume up to six bytes per input byte.
+                2048usize.saturating_add(component.len().saturating_mul(6))
+            };
+            bytes = bytes.saturating_add(shell_bytes);
+        }
+        if let Some(metadata) = metadata {
+            bytes = bytes.saturating_add(
+                serde_json::to_vec(&(&metadata.meta, &metadata.xattrs))
+                    .map_err(|_| invalid())?
+                    .len(),
+            );
+        }
+        if bytes > MAX_VALUE_BYTES {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     pub(crate) fn capture(
         written: VerifiedBodyAppend<'_>,
         volume: &LtfsVolume<'_>,
@@ -748,7 +802,7 @@ impl PreparedDeferredMember {
     }
 }
 
-const GROUP_SUBTYPE: u8 = 14;
+const GROUP_SUBTYPE: u8 = 15;
 const GROUP_DOMAIN: &[u8] = b"tape-rs/deferred-body-members/1";
 
 fn group_key(leader: &ActiveFileIntent) -> Vec<u8> {
@@ -795,9 +849,14 @@ pub(super) async fn load_ordered_group(
     leader: &ActiveFileIntent,
 ) -> Result<Option<Vec<(DurableBodyEvidence, IndexDebt)>>> {
     let Some(manifest) = tr.get(&group_key(leader), false).await? else {
-        return Ok(IndexDebt::load_at(tr, leader)
-            .await?
-            .map(|member| vec![member]));
+        let member = IndexDebt::load_at(tr, leader).await?;
+        if member
+            .as_ref()
+            .is_some_and(|(proof, _)| proof.admission.is_grouped())
+        {
+            return Err(CatalogError::Corrupt("原延迟正文组缺少不可变成员清单"));
+        }
+        return Ok(member.map(|member| vec![member]));
     };
     let corrupt = || CatalogError::Corrupt("原延迟正文组清单无效");
     if manifest.len() < 67 || manifest[32] != 1 {
@@ -852,7 +911,8 @@ pub(super) async fn load_ordered_group(
         .iter()
         .map(|(evidence, debt)| (evidence, debt))
         .collect::<Vec<_>>();
-    if group[0].0.admission.original != *leader
+    if !group[0].0.admission.is_grouped()
+        || group[0].0.admission.original != *leader
         || encode_group_manifest(&refs)?.as_slice() != manifest.as_ref()
     {
         return Err(corrupt());
@@ -880,6 +940,7 @@ impl ManagedCatalog {
     /// Execute the original physical barrier, retain the device attempt and
     /// durably register the exact proof/debt/digests in one FDB transaction.
     /// Any error retains the local protected state for recovery.
+    #[cfg(test)]
     pub(crate) async fn register_deferred_body(
         &self,
         written: VerifiedBodyAppend<'_>,
@@ -979,7 +1040,7 @@ impl ManagedCatalog {
             let last = members.last().expect("nonempty group");
             let base = first.evidence.admission.index;
             let end = last.evidence.admission.end_block;
-            if !first.evidence.admission.is_deferred()
+            if !first.evidence.admission.is_grouped()
                 || base != volume.committed_index_construct().into()
                 || first.debt.base_view != view_fingerprint(volume.index()).map_err(catalog)?
                 || last.debt.after_view
@@ -1102,6 +1163,26 @@ impl ManagedCatalog {
             .await?
             .ok_or(CatalogError::Incomplete)?;
         require_same_group(members, &current)?;
+        let mut published = 0;
+        for (evidence, debt) in members {
+            let source = DeferredBodySource::from_evidence(evidence, debt)?;
+            if tr.get(&source.publication_key(), false).await?.is_some() {
+                published += 1;
+            }
+        }
+        if published != 0 && published != members.len() {
+            return Err(CatalogError::Corrupt("原延迟正文组仅发布部分成员"));
+        }
+        if published == 0 && members[0].0.admission.is_grouped() {
+            super::super::require_exact_group_at(
+                &tr,
+                &members
+                    .iter()
+                    .map(|(evidence, _)| &evidence.admission)
+                    .collect::<Vec<_>>(),
+            )
+            .await?;
+        }
         let mut outcomes = Vec::with_capacity(members.len());
         for ((evidence, debt), attributes) in members.iter().zip(attrs) {
             let outcome = debt
@@ -1121,78 +1202,16 @@ impl ManagedCatalog {
         Ok(outcomes)
     }
 
-    // Experimental only: caller has already obtained and registered original
-    // durability proof and debt. Commit errors are returned so the same
-    // intent can retry; a domain failure never commits a staged transaction.
+    #[cfg(test)]
     pub(crate) async fn publish_registered_deferred_body(
         &self,
         intent: &ActiveFileIntent,
     ) -> Result<PublishOutcome> {
-        self.publish_deferred_body_inner(intent, None).await
-    }
-
-    pub(super) async fn publish_recovered_deferred_body(
-        &self,
-        intent: &ActiveFileIntent,
-        route: ActiveLibraryRoute,
-        epoch: u64,
-        reservation: crate::scsi::reservation::ReservationKey,
-        recovered: &DurableBodyEvidence,
-        recovered_debt: &IndexDebt,
-    ) -> Result<PublishOutcome> {
-        self.publish_deferred_body_inner(
-            intent,
-            Some((route, epoch, reservation, recovered, recovered_debt)),
-        )
-        .await
-    }
-
-    async fn publish_deferred_body_inner(
-        &self,
-        intent: &ActiveFileIntent,
-        takeover: Option<(
-            ActiveLibraryRoute,
-            u64,
-            crate::scsi::reservation::ReservationKey,
-            &DurableBodyEvidence,
-            &IndexDebt,
-        )>,
-    ) -> Result<PublishOutcome> {
-        let tr = self.db.create_trx()?;
-        let (evidence, debt) = IndexDebt::load_at(&tr, intent)
-            .await?
-            .ok_or(CatalogError::Incomplete)?;
-        if let Some((_, _, _, recovered, recovered_debt)) = takeover {
-            if evidence.encode() != recovered.encode() || debt != *recovered_debt {
-                return Err(CatalogError::Corrupt("延迟正文恢复发布原证明或欠账改变"));
-            }
+        let mut results = self.publish_deferred_group(intent).await?;
+        if results.len() != 1 {
+            return Err(CatalogError::Corrupt("单文件测试原发布成员数不同"));
         }
-        let attributes = NodeAttributes::from_file(&debt.file)?;
-        drop(tr);
-        self.upload_attributes(intent.namespace, &attributes)
-            .await?;
-        let tr = self.db.create_trx()?;
-        let (current_evidence, current_debt) = IndexDebt::load_at(&tr, intent)
-            .await?
-            .ok_or(CatalogError::Incomplete)?;
-        if current_evidence.encode() != evidence.encode() || current_debt != debt {
-            return Err(CatalogError::Corrupt("延迟正文发布前原证明或欠账改变"));
-        }
-        let outcome = debt
-            .publish_single_at(
-                &evidence,
-                &tr,
-                &attributes,
-                takeover.map(|(route, epoch, reservation, _, _)| (route, epoch, reservation)),
-            )
-            .await?;
-        if matches!(
-            outcome,
-            PublishOutcome::Applied(_) | PublishOutcome::AlreadyApplied(_)
-        ) {
-            tr.commit().await.map_err(foundationdb::FdbError::from)?;
-        }
-        Ok(outcome)
+        Ok(results.remove(0))
     }
 }
 
@@ -1558,6 +1577,31 @@ mod tests {
     }
 
     #[test]
+    fn group_metadata_budget_refuses_oversized_member_before_any_media_command() {
+        let library = SimLibrary::new(1, 2, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("D00008L8", 8 << 30), 0)
+            .unwrap();
+        library.load_into_drive("D00008L8", 0).unwrap();
+        let device = library.drive(0);
+        mkltfs(&device, &MkltfsOptions::default()).unwrap();
+        let volume = LtfsVolume::mount(&device).unwrap();
+        let metadata =
+            crate::ltfs::volume::FileMetadata::replacement(vec![crate::ltfs::index::Xattr {
+                key: "oversized".into(),
+                value: "x".repeat(MAX_VALUE_BYTES),
+                base64: false,
+            }]);
+        let before = device.command_log().len();
+        assert!(PreparedDeferredMember::require_budget(&volume, "/normal", None, 1 << 20).is_ok());
+        assert!(
+            PreparedDeferredMember::require_budget(&volume, "/large", Some(&metadata), 1 << 20)
+                .is_err()
+        );
+        assert_eq!(device.command_log().len(), before);
+    }
+
+    #[test]
     fn ordered_debt_group_replays_original_receipts_and_directory_mutations() {
         let library = SimLibrary::new(1, 2, 1);
         library
@@ -1586,7 +1630,7 @@ mod tests {
             intent.expected_digest = ContentDigest::Sha256(Sha256::digest(&data).into());
             let path = intent.ltfs_path().unwrap();
             let admission =
-                BodyAppendAdmission::new_deferred(route, batch, &start, &intent).unwrap();
+                BodyAppendAdmission::new_deferred_group(route, batch, &start, &intent).unwrap();
             let mut reader = body_layouts::DeferredUploadDigests::new(
                 &data[..],
                 intent.expected_size,
@@ -1649,7 +1693,7 @@ mod tests {
     #[test]
     fn ordered_body_recovery_requires_complete_tail_and_each_member_digest() {
         use crate::scsi::cdb::opcode;
-        for case in 0..6 {
+        for case in 0..7 {
             let library = SimLibrary::new(1, 2, 1);
             library
                 .insert_cartridge(SimCartridge::blank("D00006L8", 8 << 30), 0)
@@ -1690,6 +1734,15 @@ mod tests {
                 }
                 _ => {}
             }
+            if case == 6 {
+                device.inject(crate::scsi::onboarding_test_fixture::Fault {
+                    opcode: opcode::READ_6,
+                    action:
+                        crate::scsi::onboarding_test_fixture::FaultAction::InvalidateMediumEvidence,
+                    after: 2,
+                    remaining: 1,
+                });
+            }
             let before = device.command_log().len();
             let result = volume.restore_deferred_body(DeferredBodyRecovery {
                 physical_base: start.index.into(),
@@ -1729,7 +1782,7 @@ mod tests {
             } else {
                 assert!(result.is_err());
                 assert!(!commands.contains(&opcode::WRITE_FILEMARKS_6));
-                if case != 3 {
+                if !matches!(case, 3 | 6) {
                     assert!(!commands.contains(&opcode::READ_6));
                     assert!(!commands.contains(&opcode::LOCATE_16));
                 }
