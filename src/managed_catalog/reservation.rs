@@ -11,6 +11,8 @@ mod body_admission;
 pub(crate) use body_admission::BodyAppendAdmission;
 use body_admission::VerifiedBodyAppend;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) use body_admission::{DeferredBodyRecovery, SealedDeferredCheckpoint};
+#[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(in crate::managed_catalog) use body_admission::{DeferredBodySource, deferred_body_source_at};
 
 fn reservation_key(intent: &ActiveFileIntent) -> Vec<u8> {
