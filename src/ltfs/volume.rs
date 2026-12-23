@@ -2755,6 +2755,7 @@ impl<'a> LtfsVolume<'a> {
         }
         observed.repair_deferred_checkpoint_vci(description, reservation)?;
         let medium = self.device.medium_change_token();
+        observed.verify_deferred_index_records(0, ip, reservation)?;
         observed.verify_deferred_index_records(1, dp, reservation)?;
         let epoch = self.device.session_epoch();
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;

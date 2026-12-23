@@ -101,6 +101,11 @@ pub(super) async fn recovery_active(tr: &Transaction, volume: Uuid) -> Result<bo
             .is_some())
 }
 
+#[cfg(test)]
+pub(super) fn fixture_deferred_ip_debt_key(volume: Uuid) -> Vec<u8> {
+    deferred_ip_debt_key(volume)
+}
+
 fn deferred_ip_debt_key(volume: Uuid) -> Vec<u8> {
     let mut key = observed_key(volume);
     key.push(b'i');
@@ -117,14 +122,36 @@ pub(super) async fn deferred_ip_debt_at(
     tr: &Transaction,
     volume: Uuid,
 ) -> Result<Option<ActiveIndexIdentity>> {
-    let Some(raw) = tr.get(&deferred_ip_debt_key(volume), false).await? else {
-        return Ok(None);
+    let (debt, observed) = tokio::join!(
+        tr.get(&deferred_ip_debt_key(volume), false),
+        tr.get(&observed_key(volume), false),
+    );
+    let debt = debt?
+        .as_deref()
+        .map(|raw| decode_index(volume, raw))
+        .transpose()?;
+    let observed = observed?
+        .as_deref()
+        .map(|raw| decode_record(volume, raw))
+        .transpose()?
+        .map(|(_, current)| current);
+    let expected = if let Some(current) = observed.filter(|index| index.incremental) {
+        let raw = tr
+            .get(&generation_key(volume, current.generation), false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let (kind, index) = decode_history(volume, &raw)?;
+        if index != current {
+            return Err(CatalogError::Corrupt("周期 IP 欠账索引历史不同"));
+        }
+        matches!(kind, IndexKind::DeferredCheckpoint(_)).then_some(current)
+    } else {
+        None
     };
-    let index = decode_index(volume, &raw)?;
-    if !index.incremental {
-        return Err(CatalogError::Corrupt("周期 IP 欠账索引不是增量"));
+    if expected != debt {
+        return Err(CatalogError::Corrupt("周期 IP 欠账与当前增量历史不同"));
     }
-    Ok(Some(index))
+    Ok(debt)
 }
 
 fn observed_key(volume: Uuid) -> Vec<u8> {

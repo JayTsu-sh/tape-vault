@@ -186,6 +186,7 @@ async fn context_at(
         }
         return Ok(None);
     };
+    control::management::handoff::drive::require_unsealed(tr, namespace, serial).await?;
     let (scan, observed) = active_volume::observed_at(tr, serial, volume).await?;
     let (history, original) = original_at(tr, base).await?;
     let stored = pending
@@ -318,6 +319,20 @@ impl ManagedCatalog {
             .as_ref()
             .filter(|plan| plan.description.dp == current)
         {
+            {
+                let tr = self
+                    .db
+                    .create_trx()
+                    .map_err(CatalogError::from)
+                    .map_err(catalog)?;
+                let fresh = context_at(&tr, serial, route, epoch, volume_id, reservation)
+                    .await
+                    .map_err(catalog)?;
+                if fresh.as_ref() != Some(&context) {
+                    return Err(catalog(CatalogError::Incomplete));
+                }
+                require_quiet(&tr, &context).await.map_err(catalog)?;
+            }
             let recorded = RecordedDeferredCheckpoint {
                 description: plan.description.clone(),
                 reservation,

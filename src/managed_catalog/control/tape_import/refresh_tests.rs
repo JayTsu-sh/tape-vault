@@ -1208,15 +1208,14 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
                     remaining: 1,
                 });
             }
-            let result = c
-                .checkpoint_continuous_deferred_body(
-                    &intent,
-                    route,
-                    epoch,
-                    reservation,
-                    &mut volume,
-                )
-                .await;
+            let result = Box::pin(c.checkpoint_continuous_deferred_body(
+                &intent,
+                route,
+                epoch,
+                reservation,
+                &mut volume,
+            ))
+            .await;
             let commands = device.command_log();
             assert!(!commands[before..].contains(&crate::scsi::cdb::opcode::READ_6));
             drop(volume);
@@ -1229,10 +1228,15 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
                     base.into()
                 );
                 let written = library.cartridge(barcode).unwrap();
-                let settled = c
-                    .checkpoint_published_deferred_body(&intent, route, epoch, reservation, &device)
-                    .await
-                    .unwrap();
+                let settled = Box::pin(c.checkpoint_published_deferred_body(
+                    &intent,
+                    route,
+                    epoch,
+                    reservation,
+                    &device,
+                ))
+                .await
+                .unwrap();
                 assert_eq!(
                     library.cartridge(barcode).unwrap().partitions[1].objects,
                     written.partitions[1].objects
@@ -1271,13 +1275,13 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
                         *raw = index.to_xml().unwrap().to_vec();
                     }));
                     assert!(
-                        c.checkpoint_published_deferred_body(
+                        Box::pin(c.checkpoint_published_deferred_body(
                             &intent,
                             route,
                             epoch,
                             reservation,
                             &device
-                        )
+                        ))
                         .await
                         .is_err()
                     );
@@ -1285,9 +1289,15 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
                 }
             }
             assert_eq!(
-                c.checkpoint_published_deferred_body(&intent, route, epoch, reservation, &device)
-                    .await
-                    .unwrap(),
+                Box::pin(c.checkpoint_published_deferred_body(
+                    &intent,
+                    route,
+                    epoch,
+                    reservation,
+                    &device
+                ))
+                .await
+                .unwrap(),
                 settled
             );
             let replayed = library.cartridge(barcode).unwrap();
@@ -1304,6 +1314,45 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
             assert_eq!(actual, data);
             drop(mounted);
             if settled.incremental {
+                let debt_key = active_volume::fixture_deferred_ip_debt_key(volume_id);
+                let tr = c.db.create_trx().unwrap();
+                let saved = tr.get(&debt_key, false).await.unwrap().unwrap().to_vec();
+                tr.clear(&debt_key);
+                tr.commit().await.unwrap();
+                let tr = c.db.create_trx().unwrap();
+                assert!(
+                    active_volume::deferred_ip_debt_at(&tr, volume_id)
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    crate::managed_catalog::reservation::require_no_deferred_at(
+                        &tr, namespace, volume_id
+                    )
+                    .await
+                    .is_err()
+                );
+                assert!(
+                    volume_write_binding::require_settled_eviction(
+                        &tr, &serial, volume_id, settled
+                    )
+                    .await
+                    .is_err()
+                );
+                assert!(
+                    c.deferred_ip_maintenance_due(
+                        &serial,
+                        route,
+                        epoch,
+                        volume_id,
+                        reservation,
+                        true
+                    )
+                    .await
+                    .is_err()
+                );
+                tr.set(&debt_key, &saved);
+                tr.commit().await.unwrap();
                 let before_count = {
                     let tr = c.db.create_trx().unwrap();
                     assert!(
@@ -1312,6 +1361,21 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
                         )
                         .await
                         .is_err()
+                    );
+                    assert!(
+                        management::handoff::require_loaded_deferred_ip_drained_at(
+                            &tr,
+                            namespace,
+                            &serial,
+                            std::slice::from_ref(&drive)
+                        )
+                        .await
+                        .is_err()
+                    );
+                    assert!(
+                        native_device::require_volume_quiescent_at(&tr, namespace, volume_id)
+                            .await
+                            .is_err()
                     );
                     active_volume::file_count_at(&tr, &serial, volume_id)
                         .await
@@ -1352,14 +1416,14 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
                     remaining: 1,
                 });
                 assert!(
-                    c.checkpoint_deferred_ip_maintenance(
+                    Box::pin(c.checkpoint_deferred_ip_maintenance(
                         &serial,
                         route,
                         epoch,
                         volume_id,
                         reservation,
                         &device
-                    )
+                    ))
                     .await
                     .is_err()
                 );
@@ -1370,18 +1434,17 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
                     settled
                 );
                 let written = library.cartridge(barcode).unwrap();
-                let full = c
-                    .checkpoint_deferred_ip_maintenance(
-                        &serial,
-                        route,
-                        epoch,
-                        volume_id,
-                        reservation,
-                        &device,
-                    )
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let full = Box::pin(c.checkpoint_deferred_ip_maintenance(
+                    &serial,
+                    route,
+                    epoch,
+                    volume_id,
+                    reservation,
+                    &device,
+                ))
+                .await
+                .unwrap()
+                .unwrap();
                 assert_eq!(full.generation, settled.generation + 1);
                 assert!(!full.incremental);
                 assert_eq!(
@@ -1415,6 +1478,14 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
                 );
                 crate::managed_catalog::reservation::require_no_deferred_at(
                     &tr, namespace, volume_id,
+                )
+                .await
+                .unwrap();
+                management::handoff::require_loaded_deferred_ip_drained_at(
+                    &tr,
+                    namespace,
+                    &serial,
+                    std::slice::from_ref(&drive),
                 )
                 .await
                 .unwrap();
@@ -1535,9 +1606,15 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
             .unwrap();
         assert_ne!(next_epoch, epoch);
         assert!(
-            c.checkpoint_published_deferred_body(&intent, route, epoch, reservation, &device)
-                .await
-                .is_err()
+            Box::pin(c.checkpoint_published_deferred_body(
+                &intent,
+                route,
+                epoch,
+                reservation,
+                &device
+            ))
+            .await
+            .is_err()
         );
         let reservation = takeover.claim.reservation();
         fence(&device, reservation).unwrap();
@@ -1555,9 +1632,15 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
             remaining: 1,
         });
         assert!(
-            c.checkpoint_published_deferred_body(&intent, route, epoch, reservation, &device)
-                .await
-                .is_err()
+            Box::pin(c.checkpoint_published_deferred_body(
+                &intent,
+                route,
+                epoch,
+                reservation,
+                &device
+            ))
+            .await
+            .is_err()
         );
         assert_eq!(
             c.observed_active_volume_index(&serial, volume_id)
@@ -1572,10 +1655,15 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
             Some(PublishOutcome::AlreadyApplied(1))
         );
         let original_dp = library.cartridge(barcode).unwrap();
-        let settled = c
-            .checkpoint_published_deferred_body(&intent, route, epoch, reservation, &device)
-            .await
-            .unwrap();
+        let settled = Box::pin(c.checkpoint_published_deferred_body(
+            &intent,
+            route,
+            epoch,
+            reservation,
+            &device,
+        ))
+        .await
+        .unwrap();
         assert_eq!(settled.generation, base.generation + 1);
         assert_eq!(
             library.cartridge(barcode).unwrap().partitions[1].objects,
@@ -1583,9 +1671,15 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
         );
         let after = library.cartridge(barcode).unwrap();
         assert_eq!(
-            c.checkpoint_published_deferred_body(&intent, route, epoch, reservation, &device)
-                .await
-                .unwrap(),
+            Box::pin(c.checkpoint_published_deferred_body(
+                &intent,
+                route,
+                epoch,
+                reservation,
+                &device
+            ))
+            .await
+            .unwrap(),
             settled
         );
         assert_eq!(

@@ -1267,6 +1267,38 @@ impl Worker {
                     .is_none_or(|drive| !drive.reclaim_borrowed())
             {
                 last_release_check = Instant::now();
+                #[cfg(feature = "hardware-fault-tests")]
+                if let Some((drive, permit)) = active.as_mut().zip(permission.as_deref())
+                    && drive.owner.as_ref().is_some_and(|owner| {
+                        crate::daemon::media_write::deferred_put_enabled(owner.volume)
+                    })
+                    && drive.writer.is_some()
+                    && permit.allows(drive.claim.round, Phase::Serving)
+                    && runtime
+                        .block_on(
+                            self.control
+                                .catalog
+                                .drive_ha_releasing(&self.control.serial, self.control.route),
+                        )
+                        .unwrap_or(false)
+                    && let Err(error) = runtime.block_on(Box::pin(
+                        self.checkpoint_ip_maintenance_if_due(drive, permit, true, || true),
+                    ))
+                {
+                    if reservation::ownership_lost(&error) {
+                        let round = drive.claim.round;
+                        permit.close(round);
+                        runtime.block_on(self.clear_onboard_proof(drive));
+                        active = None;
+                        self.event(ExecEvent::Lost {
+                            round,
+                            reason: error.to_string(),
+                        });
+                    } else {
+                        log::debug!("驱动器 {} 交还前 IP 检查点等待：{error}", self.drive);
+                    }
+                    continue;
+                }
                 let held = active
                     .as_ref()
                     .zip(permission.as_deref())
@@ -1359,7 +1391,16 @@ impl Worker {
                             && !drive.reclaim_borrowed()
                             && permit.allows(drive.claim.round, Phase::Serving)
                             && let Err(error) = runtime.block_on(Box::pin(
-                                self.checkpoint_ip_maintenance_if_due(drive, permit, false),
+                                self.checkpoint_ip_maintenance_if_due(drive, permit, false, || {
+                                    match requests.try_recv() {
+                                        Ok(request) => {
+                                            deferred = Some(request);
+                                            false
+                                        }
+                                        Err(mpsc::TryRecvError::Empty) => true,
+                                        Err(mpsc::TryRecvError::Disconnected) => false,
+                                    }
+                                }),
                             ))
                         {
                             if reservation::ownership_lost(&error) {
@@ -1375,6 +1416,9 @@ impl Worker {
                             }
                             log::debug!("驱动器 {} 周期 IP 检查点等待：{error}", self.drive);
                         }
+                    }
+                    if deferred.is_some() {
+                        continue;
                     }
                     if self.writable && last_spool_sweep.elapsed() >= Duration::from_secs(1) {
                         last_spool_sweep = Instant::now();

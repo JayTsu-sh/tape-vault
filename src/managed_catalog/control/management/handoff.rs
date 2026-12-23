@@ -167,6 +167,31 @@ async fn require_protected_route(tr: &Transaction, serial: &str) -> Result<()> {
     Ok(())
 }
 
+/// Upload Q settlement can leave an IP checkpoint debt. Every loaded volume
+/// must settle it before the library release can seal its PR drain.
+pub(in crate::managed_catalog) async fn require_loaded_deferred_ip_drained_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    devices: &[String],
+) -> Result<()> {
+    for device in devices {
+        if device == serial {
+            continue;
+        }
+        let record =
+            drive_ownership::current(tr, &drive_ownership::owner_key(ns, serial, device)).await?;
+        if let Some(volume) = record.and_then(|record| record.loaded_volume())
+            && active_volume::deferred_ip_debt_at(tr, volume)
+                .await?
+                .is_some()
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::managed_catalog) async fn require_drained_at(
     tr: &Transaction,
     ns: Uuid,
@@ -190,6 +215,13 @@ pub(in crate::managed_catalog) async fn require_drained_at(
     };
     if let Some(release) = release {
         shared_ie::require_handoff_manifest_at(tr, ns, serial, release).await?;
+        require_loaded_deferred_ip_drained_at(
+            tr,
+            ns,
+            serial,
+            &drive::devices_at(tr, ns, serial).await?,
+        )
+        .await?;
     } else {
         blocking.extend(shared_ie::blocking_exports_at(tr, serial).await?);
         blocking.extend(shared_ie::blocking_deposits_at(tr, serial).await?);

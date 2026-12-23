@@ -952,6 +952,9 @@ async fn require_volume_claims_at(
     }
     if requests::prefix_has_rows(tr, &active_batch::reverse_claim_prefix_for(volume)).await?
         || active_volume::recovery_active(tr, volume).await?
+        || active_volume::deferred_ip_debt_at(tr, volume)
+            .await?
+            .is_some()
         || tr
             .get(&reconcile_volume_key(volume), false)
             .await?

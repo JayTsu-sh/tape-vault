@@ -429,7 +429,8 @@ impl Worker {
                         .await
                         .unwrap_or(true))
                 && let Err(error) =
-                    Box::pin(self.checkpoint_ip_maintenance_if_due(active, permit, true)).await
+                    Box::pin(self.checkpoint_ip_maintenance_if_due(active, permit, true, || true))
+                        .await
             {
                 for write in std::iter::once(first).chain(pending) {
                     let _ = write
@@ -502,6 +503,7 @@ impl Worker {
         active: &mut ActiveDrive,
         permit: &Permission,
         force: bool,
+        admit: impl FnOnce() -> bool,
     ) -> Result<()> {
         let (Some(epoch), Some(owner)) = (active.writer, active.owner.clone()) else {
             return Ok(());
@@ -523,6 +525,7 @@ impl Worker {
             )
             .await
             .map_err(catalog)?
+            || !admit()
         {
             return Ok(());
         }
@@ -531,6 +534,9 @@ impl Worker {
             return Err(unavailable("周期 IP 检查点原会话已改变"));
         }
         let _activity = permit.begin_device_activity(active.claim.round)?;
+        active.session = None;
+        active.read_session = None;
+        active.recalled_label = None;
         let tracked = crate::daemon::executor::monitor::Tracked::new(
             &active.device,
             "deferred-ip-maintenance",
@@ -557,9 +563,6 @@ impl Worker {
         .await?
         {
             checked.verify_proof()?;
-            active.session = None;
-            active.read_session = None;
-            active.recalled_label = None;
             self.note_tape_io(&owner, permit, &tracked, Some(index))
                 .await;
             log::info!(
