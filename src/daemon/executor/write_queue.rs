@@ -134,7 +134,7 @@ impl DirectBody {
             .as_mut()
             .ok_or_else(|| std::io::Error::other("直接上传正文只能消费一次"))?;
         if reader.block.get_ref().is_empty() {
-            match futures_executor::block_on(reader.receiver.recv()) {
+            match futures_executor::block_on(tokio::task::unconstrained(reader.receiver.recv())) {
                 Some(Some(record)) if record.len() == crate::tape::commands::BATCH_RECORD_BYTES => {
                     reader.block = std::io::Cursor::new(record)
                 }
@@ -183,7 +183,10 @@ impl std::io::Read for DirectReader {
             if read != 0 {
                 return Ok(read);
             }
-            match futures_executor::block_on(self.receiver.recv()) {
+            // The drive actor runs synchronous tape I/O within a Tokio
+            // runtime. A cooperative yield here would require that runtime
+            // to poll again while this blocking reader still holds it.
+            match futures_executor::block_on(tokio::task::unconstrained(self.receiver.recv())) {
                 Some(Some(bytes)) => self.block = std::io::Cursor::new(bytes),
                 Some(None) => {
                     self.eof = true;
@@ -344,6 +347,49 @@ mod tests {
             reply: value.reply,
         })
         .unwrap();
+    }
+
+    #[test]
+    fn direct_reader_crosses_tokio_cooperative_budget() {
+        use std::io::Read;
+        let (body, sender) = WriteBody::stream();
+        let WriteBody::Stream(body) = body else {
+            unreachable!()
+        };
+        let producer = std::thread::spawn(move || {
+            futures_executor::block_on(async {
+                for record in 0..260 {
+                    sender
+                        .send_record(vec![
+                            record as u8;
+                            crate::tape::commands::BATCH_RECORD_BYTES
+                        ])
+                        .await
+                        .unwrap();
+                }
+                sender.finish().await.unwrap();
+            });
+        });
+        let (done, result) = channel();
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let mut reader = body.open().unwrap();
+                    let mut record = vec![0; crate::tape::commands::BATCH_RECORD_BYTES];
+                    for expected in 0..260 {
+                        reader.read_exact(&mut record).unwrap();
+                        assert!(record.iter().all(|byte| *byte == expected as u8));
+                    }
+                    assert_eq!(reader.read(&mut record).unwrap(), 0);
+                });
+            done.send(()).unwrap();
+        });
+        result
+            .recv_timeout(Duration::from_secs(15))
+            .expect("同步正文读取跨过 Tokio 调度预算");
+        producer.join().unwrap();
     }
 
     #[test]
