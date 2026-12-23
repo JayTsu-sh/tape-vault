@@ -127,6 +127,12 @@ pub(crate) struct DeferredCheckpointDescription {
     pub after_view: [u8; 32],
 }
 
+impl DeferredCheckpointDescription {
+    pub(crate) fn updates_ip(&self) -> bool {
+        self.ip_sha256 != [0; 32]
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreparedDeferredCheckpoint {
     description: DeferredCheckpointDescription,
@@ -1943,7 +1949,44 @@ impl<'a> LtfsVolume<'a> {
         &mut self,
         update_time: String,
     ) -> Result<PreparedDeferredCheckpoint> {
-        let result = self.prepare_deferred_full_checkpoint_inner(update_time);
+        self.prepare_deferred_checkpoint(update_time, false, true)
+    }
+
+    /// On a continuous writable volume, keep the IP Full copy until its
+    /// periodic checkpoint or the bounded incremental chain requires a Full.
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    pub(crate) fn prepare_periodic_deferred_checkpoint(
+        &mut self,
+        update_time: String,
+    ) -> Result<PreparedDeferredCheckpoint> {
+        const FULL_INTERVAL_SECONDS: i64 = 300;
+        let now = chrono::DateTime::parse_from_rfc3339(&update_time)
+            .map_err(|_| TapeError::Ltfs("延迟检查点时间无效".into()))?;
+        let ip_is_recent = self
+            .recovery
+            .ip
+            .last_index
+            .as_ref()
+            .and_then(|ip| chrono::DateTime::parse_from_rfc3339(&ip.index.update_time).ok())
+            .is_some_and(|time| {
+                let age = now.signed_duration_since(time).num_seconds();
+                (0..FULL_INTERVAL_SECONDS).contains(&age)
+            });
+        let incremental = ip_is_recent
+            && self.last_dp_index.is_some()
+            && self.incremental_depth < self.incremental_limit;
+        self.prepare_deferred_checkpoint(update_time, incremental, !incremental)
+    }
+
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    pub(crate) fn prepare_deferred_checkpoint(
+        &mut self,
+        update_time: String,
+        incremental: bool,
+        checkpoint_ip: bool,
+    ) -> Result<PreparedDeferredCheckpoint> {
+        let result =
+            self.prepare_deferred_checkpoint_inner(update_time, incremental, checkpoint_ip);
         if let Err(error) = &result {
             if self.deferred_recovery.is_some() {
                 self.freeze_after_commit_failure("deferred_plan", error);
@@ -1953,10 +1996,21 @@ impl<'a> LtfsVolume<'a> {
     }
 
     #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
-    fn prepare_deferred_full_checkpoint_inner(
+    fn prepare_deferred_checkpoint_inner(
         &mut self,
         update_time: String,
+        incremental: bool,
+        checkpoint_ip: bool,
     ) -> Result<PreparedDeferredCheckpoint> {
+        if incremental
+            && (checkpoint_ip
+                || self.last_dp_index.is_none()
+                || self.incremental_depth >= self.incremental_limit)
+        {
+            return Err(TapeError::Refused {
+                reason: "延迟增量索引超出原链边界".into(),
+            });
+        }
         super::index::MetadataChange {
             modify_time: Some(update_time.clone()),
             ..Default::default()
@@ -1992,15 +2046,24 @@ impl<'a> LtfsVolume<'a> {
             self.last_dp_incremental,
             location,
             update_time.clone(),
-            false,
+            incremental,
         )?;
-        let xml = target.to_xml()?;
-        let ip = full_ip_xml(
-            &target,
-            self.label.index_partition,
-            self.label.data_partition,
-            location.start_block,
-        )?;
+        let xml = if incremental {
+            target.incremental_since(&self.index)?.to_xml()?
+        } else {
+            target.to_xml()?
+        };
+        let ip_sha256 = if checkpoint_ip {
+            Sha256::digest(full_ip_xml(
+                &target,
+                self.label.index_partition,
+                self.label.data_partition,
+                location.start_block,
+            )?)
+            .into()
+        } else {
+            [0; 32]
+        };
         let state = self
             .deferred_recovery
             .as_mut()
@@ -2014,9 +2077,9 @@ impl<'a> LtfsVolume<'a> {
                     generation: target.generation,
                     location,
                     sha256: Sha256::digest(&xml).into(),
-                    incremental: false,
+                    incremental,
                 },
-                ip_sha256: Sha256::digest(&ip).into(),
+                ip_sha256,
                 body_end: self.p1_write_head,
                 update_time,
                 source_proof: state.source_proof,
@@ -2083,7 +2146,8 @@ impl<'a> LtfsVolume<'a> {
             self.freeze_after_commit_failure("deferred_plan", &error);
             return Err(error);
         }
-        let result = self.commit_inner_expected(false, true, false, Some(plan));
+        let result =
+            self.commit_inner_expected(plan.dp.incremental, plan.updates_ip(), false, Some(plan));
         self.finish_commit(result)?;
         self.deferred_recovery
             .as_mut()
@@ -2127,30 +2191,35 @@ impl<'a> LtfsVolume<'a> {
         let description = prepared.description();
         let reservation = prepared.reservation();
         self.commit_prepared_deferred_checkpoint(prepared)?;
-        if self.dirty
-            || self.committed_construct != description.dp
-            || self.last_ip != Some((description.dp.generation, P0_INDEX_BLOCK))
-        {
+        if self.dirty || self.committed_construct != description.dp {
             return Err(TapeError::ReadIntegrity("延迟索引连续提交物理身份不同"));
         }
-        let ip_xml = full_ip_xml(
-            &self.index,
-            self.label.index_partition,
-            self.label.data_partition,
-            description.dp.location.start_block,
-        )?;
-        if <[u8; 32]>::from(Sha256::digest(&ip_xml)) != description.ip_sha256 {
-            return Err(TapeError::ReadIntegrity("延迟索引连续提交 IP 构造不同"));
-        }
-        let ip_end = P0_INDEX_BLOCK + ip_xml.len().div_ceil(self.block_size as usize) as u64 + 1;
-        let expected_ip_medium = self.device.medium_change_token();
-        self.drive.deferred_position(0, ip_end)?;
-        self.drive.deferred_locate(0, None)?;
-        self.drive.deferred_position(0, ip_end)?;
-        if expected_ip_medium != self.device.medium_change_token() {
-            return Err(TapeError::ReadIntegrity(
-                "延迟索引连续提交 IP 末块核验期间介质状态改变",
-            ));
+        if description.updates_ip() {
+            if self.last_ip != Some((description.dp.generation, P0_INDEX_BLOCK)) {
+                return Err(TapeError::ReadIntegrity("延迟索引连续提交 IP 代次不同"));
+            }
+            let ip_xml = full_ip_xml(
+                &self.index,
+                self.label.index_partition,
+                self.label.data_partition,
+                description.dp.location.start_block,
+            )?;
+            if <[u8; 32]>::from(Sha256::digest(&ip_xml)) != description.ip_sha256 {
+                return Err(TapeError::ReadIntegrity("延迟索引连续提交 IP 构造不同"));
+            }
+            let ip_end =
+                P0_INDEX_BLOCK + ip_xml.len().div_ceil(self.block_size as usize) as u64 + 1;
+            let expected_ip_medium = self.device.medium_change_token();
+            self.drive.deferred_position(0, ip_end)?;
+            self.drive.deferred_locate(0, None)?;
+            self.drive.deferred_position(0, ip_end)?;
+            if expected_ip_medium != self.device.medium_change_token() {
+                return Err(TapeError::ReadIntegrity(
+                    "延迟索引连续提交 IP 末块核验期间介质状态改变",
+                ));
+            }
+        } else {
+            self.drive.deferred_position(1, self.p1_write_head)?;
         }
         self.repair_deferred_checkpoint_vci(description, reservation)?;
         let expected_medium = self.device.medium_change_token();
@@ -2199,6 +2268,9 @@ impl<'a> LtfsVolume<'a> {
             return Err(TapeError::Refused {
                 reason: "原延迟索引检查点恢复预留不同".into(),
             });
+        }
+        if !description.updates_ip() {
+            return self.verify_deferred_dp_checkpoint_on_media(description, reservation);
         }
         let mut observed = Self::mount_for_deferred_recovery(self.device, reservation)?;
         let expected_medium = observed.device.medium_change_token();
@@ -2295,16 +2367,16 @@ impl<'a> LtfsVolume<'a> {
             .dp
             .last_index
             .as_ref()
-            .ok_or(TapeError::ReadIntegrity("原延迟索引检查点缺少 DP Full"))?;
+            .ok_or(TapeError::ReadIntegrity("原延迟索引检查点缺少 DP"))?;
         if current != description.dp
-            || current.incremental
+            || (current.incremental && description.updates_ip())
             || self.recovery.dp.tail != recovery::TailKind::Complete
             || self.recovery.ip_ahead()
             || !self.recovery.chain_ok
             || dp.end_block.checked_add(1) != Some(self.recovery.dp.eod)
         {
             return Err(TapeError::ReadIntegrity(
-                "原延迟索引检查点 DP Full 不同或卷尾未知",
+                "原延迟索引检查点 DP 构造不同或卷尾未知",
             ));
         }
         let reservation = self
@@ -2381,6 +2453,9 @@ impl<'a> LtfsVolume<'a> {
         description: &DeferredCheckpointDescription,
         reservation: crate::scsi::reservation::ReservationKey,
     ) -> Result<VerifiedDeferredCheckpoint> {
+        if !description.updates_ip() {
+            return self.verify_deferred_dp_checkpoint_on_media(description, reservation);
+        }
         if self.reservation_guard != Some(reservation) {
             return Err(TapeError::Refused {
                 reason: "原延迟索引检查点当前预留不同".into(),
@@ -2484,6 +2559,96 @@ impl<'a> LtfsVolume<'a> {
         })
     }
 
+    /// A DP-only checkpoint deliberately retains the older valid IP Full. The
+    /// actual DP construct is read back under current PR, and its persistence
+    /// re-established without moving the IP data head or rewriting its index.
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    fn verify_deferred_dp_checkpoint_on_media(
+        &mut self,
+        description: &DeferredCheckpointDescription,
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) -> Result<VerifiedDeferredCheckpoint> {
+        if description.updates_ip() || self.reservation_guard != Some(reservation) {
+            return Err(TapeError::ReadIntegrity("延迟 DP 检查点原计划或预留不同"));
+        }
+        let mut observed = Self::mount_for_deferred_recovery(self.device, reservation)?;
+        let medium = observed.device.medium_change_token();
+        observed.require_exact_deferred_dp(description)?;
+        let dp = observed
+            .recovery
+            .dp
+            .last_index
+            .as_ref()
+            .ok_or(TapeError::ReadIntegrity("延迟 DP 检查点缺少实际构造"))?;
+        let ip = observed
+            .recovery
+            .ip
+            .last_index
+            .as_ref()
+            .ok_or(TapeError::ReadIntegrity("延迟 DP 检查点缺少原 IP Full"))?;
+        if !observed.recovery.append_ok
+            || observed.recovery.ip.tail != recovery::TailKind::Complete
+            || ip.index.incremental
+            || ip.index.volume_uuid != description.dp.volume_uuid
+            || ip.index.generation >= description.dp.generation
+            || ip.index.self_location.partition != observed.label.index_partition
+            || ip.start_block != P0_INDEX_BLOCK
+            || ip.end_block.checked_add(1) != Some(observed.recovery.ip.eod)
+        {
+            return Err(TapeError::ReadIntegrity(
+                "延迟 DP 检查点原 IP 或追加状态不同",
+            ));
+        }
+        observed.drive.deferred_locate(1, None)?;
+        observed
+            .drive
+            .deferred_position(1, observed.recovery.dp.eod)?;
+        crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+        if medium != self.device.medium_change_token() {
+            return Err(TapeError::ReadIntegrity("延迟 DP 屏障前介质状态改变"));
+        }
+        observed.drive.deferred_body_barrier()?;
+        let medium = self.device.medium_change_token();
+        observed
+            .drive
+            .deferred_position(1, observed.recovery.dp.eod)?;
+        crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+        if medium != self.device.medium_change_token() {
+            return Err(TapeError::ReadIntegrity("延迟 DP 屏障后介质状态改变"));
+        }
+        observed.repair_deferred_checkpoint_vci(description, reservation)?;
+        let medium = self.device.medium_change_token();
+        observed.verify_deferred_index_records(1, dp, reservation)?;
+        let epoch = self.device.session_epoch();
+        crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+        if epoch.is_none()
+            || self.device.session_epoch() != epoch
+            || self.device.medium_change_token() != medium
+        {
+            return Err(TapeError::ReadIntegrity("延迟 DP 物理结清执行状态改变"));
+        }
+        let mut file_count = 0;
+        observed.index.walk_files(|_, _| file_count += 1);
+        observed.deferred_mount = Some((reservation, epoch, medium));
+        observed.deferred_recovery = Some(DeferredRecoveryState {
+            source_proof: description.source_proof,
+            after_view: description.after_view,
+            reservation,
+            device_epoch: epoch,
+            medium_token: medium,
+            physical_done: true,
+            continuous: false,
+            execution_guard: self.device.execution_guard(),
+        });
+        observed.writable = false;
+        *self = observed;
+        Ok(VerifiedDeferredCheckpoint {
+            description: description.clone(),
+            reservation,
+            file_count,
+        })
+    }
+
     /// The DP and IP Full constructs were already independently verified.
     /// A lost VCI response can be repaired without appending another index.
     #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
@@ -2499,13 +2664,25 @@ impl<'a> LtfsVolume<'a> {
         if !super::mam::vcr_is_valid(&vcr) {
             return Ok(());
         }
-        for (partition, block) in [
-            (0u8, P0_INDEX_BLOCK),
-            (1u8, description.dp.location.start_block),
+        let (ip_generation, ip_block) = self
+            .last_ip
+            .ok_or(TapeError::ReadIntegrity("延迟索引原 IP VCI 缺少实际索引"))?;
+        if description.updates_ip()
+            && (ip_generation, ip_block) != (description.dp.generation, P0_INDEX_BLOCK)
+        {
+            return Err(TapeError::ReadIntegrity("延迟索引新 IP VCI 代次不同"));
+        }
+        for (partition, generation, block) in [
+            (0u8, ip_generation, ip_block),
+            (
+                1u8,
+                description.dp.generation,
+                description.dp.location.start_block,
+            ),
         ] {
             let expected = VolumeCoherencyInfo {
                 vcr: vcr.to_vec(),
-                generation: description.dp.generation,
+                generation,
                 block,
                 volume_uuid: description.dp.volume_uuid,
             };
@@ -2566,7 +2743,7 @@ impl<'a> LtfsVolume<'a> {
             || self.device.session_epoch() != state.device_epoch
             || self.device.medium_change_token() != state.medium_token
             || self.committed_construct != settled.description().dp
-            || self.needs_checkpoint()
+            || (settled.description().updates_ip() && self.needs_checkpoint())
             || !self.recovery.append_ok
             || !self.index.unknown_elements.is_empty()
             || self
@@ -3635,9 +3812,9 @@ impl<'a> LtfsVolume<'a> {
             .map_err(|e| ("guard_pre", e))?;
         }
         if let Some(plan) = expected {
-            if incremental
+            if incremental != plan.dp.incremental
                 || adaptive
-                || !checkpoint
+                || checkpoint != plan.updates_ip()
                 || self.committed_construct != plan.base
                 || self.p1_write_head != plan.body_end
             {
@@ -3714,14 +3891,23 @@ impl<'a> LtfsVolume<'a> {
                 sha256: construct_sha256,
                 incremental,
             };
-            let ip = full_ip_xml(
-                &self.working,
-                self.label.index_partition,
-                self.label.data_partition,
-                p1_index_block,
-            )
-            .map_err(|e| ("encode", e))?;
-            if candidate != plan.dp || <[u8; 32]>::from(Sha256::digest(&ip)) != plan.ip_sha256 {
+            let ip = if checkpoint {
+                Some(
+                    full_ip_xml(
+                        &self.working,
+                        self.label.index_partition,
+                        self.label.data_partition,
+                        p1_index_block,
+                    )
+                    .map_err(|e| ("encode", e))?,
+                )
+            } else {
+                None
+            };
+            let ip_sha = ip
+                .as_ref()
+                .map_or([0; 32], |xml| Sha256::digest(xml).into());
+            if candidate != plan.dp || ip_sha != plan.ip_sha256 {
                 return Err((
                     "plan",
                     TapeError::Refused {
@@ -3729,7 +3915,7 @@ impl<'a> LtfsVolume<'a> {
                     },
                 ));
             }
-            Some(ip)
+            ip
         } else {
             None
         };
@@ -3780,6 +3966,7 @@ impl<'a> LtfsVolume<'a> {
 
         #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
         if strict
+            && checkpoint
             && self
                 .deferred_recovery
                 .as_ref()

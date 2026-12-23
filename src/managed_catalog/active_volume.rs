@@ -424,8 +424,7 @@ impl DeferredCheckpointHistory {
             || self.file_count == 0
             || self.source_proof == [0; 32]
             || self.plan_sha == [0; 32]
-            || self.ip_sha == [0; 32]
-            || self.index.incremental
+            || (self.index.incremental && self.ip_sha != [0; 32])
             || !valid_index(self.index.volume_uuid, self.index)
         {
             return Err(CatalogError::Invalid("延迟索引检查点原结清记录无效"));

@@ -950,7 +950,7 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；真实 FDB 与模拟介质执行完整实验延迟索引链路"]
 async fn deferred_body_execution_publishes_before_full_and_settles_original() {
     use crate::ltfs::{
-        mkltfs::{MkltfsOptions, mkltfs},
+        mkltfs::{MkltfsOptions, mkltfs, reset_ltfs_at},
         volume::LtfsVolume,
     };
     use crate::managed_catalog::drive_ownership::{
@@ -961,11 +961,12 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let c = ManagedCatalog::open(Some(&cluster)).unwrap();
-    for (lost_authority, lost_publication, hot) in [
-        (true, false, false),
-        (false, false, false),
-        (false, true, false),
-        (false, false, true),
+    for (lost_authority, lost_publication, hot, aged_ip) in [
+        (true, false, false, false),
+        (false, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (false, false, true, true),
     ] {
         let (serial, route, pool) = fixture(&c).await;
         let namespace = route.route.namespace;
@@ -978,6 +979,19 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
         library.load_into_drive(barcode, 0).unwrap();
         let device = library.drive(0);
         let volume_id = mkltfs(&device, &MkltfsOptions::default()).unwrap();
+        if aged_ip {
+            reset_ltfs_at(
+                &device,
+                &MkltfsOptions {
+                    volume_uuid: Some(volume_id),
+                    quick: true,
+                    ..Default::default()
+                },
+                "2020-01-01T00:00:00.000000000Z",
+                false,
+            )
+            .unwrap();
+        }
         let owner = DriveReadOwner {
             drive: drive.clone(),
             claim: DeviceClaim {
@@ -1177,6 +1191,7 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
                 c.publish_registered_deferred_body(&intent).await.unwrap(),
                 PublishOutcome::Applied(1)
             );
+            let old_ip = library.cartridge(barcode).unwrap();
             let session = volume.into_deferred_session().unwrap();
             let before = device.command_log().len();
             let mut volume = session.resume(&device, reservation).unwrap();
@@ -1191,6 +1206,12 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
                 .await
                 .unwrap();
             assert_eq!(settled.generation, base.generation + 1);
+            assert_eq!(settled.incremental, !aged_ip);
+            assert_eq!(
+                library.cartridge(barcode).unwrap().partitions[0].objects
+                    == old_ip.partitions[0].objects,
+                !aged_ip
+            );
             let commands = device.command_log();
             assert!(!commands[before..].contains(&crate::scsi::cdb::opcode::READ_6));
             assert_eq!(
@@ -1200,6 +1221,17 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
                 settled
             );
             drop(volume);
+            let after = library.cartridge(barcode).unwrap();
+            assert_eq!(
+                c.checkpoint_published_deferred_body(&intent, route, epoch, reservation, &device)
+                    .await
+                    .unwrap(),
+                settled
+            );
+            let replayed = library.cartridge(barcode).unwrap();
+            assert_eq!(replayed.partitions[0].objects, after.partitions[0].objects);
+            assert_eq!(replayed.partitions[1].objects, after.partitions[1].objects);
+
             let mounted = LtfsVolume::mount(&device).unwrap();
             assert_eq!(
                 ActiveIndexIdentity::from(mounted.committed_index_construct()),

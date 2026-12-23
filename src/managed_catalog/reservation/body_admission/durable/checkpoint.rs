@@ -89,9 +89,8 @@ fn validate_plan(
         || plan.after_view != debt.after_view
         || ActiveIndexIdentity::from(plan.base) != original.index
         || plan.dp.volume_uuid != original.index.volume_uuid
-        || plan.dp.incremental
+        || (plan.dp.incremental && plan.updates_ip())
         || plan.dp.sha256 == [0; 32]
-        || plan.ip_sha256 == [0; 32]
         || plan.body_end != original.end_block
         || plan.dp.location.partition != original.partition
         || original.end_block.checked_add(1) != Some(plan.dp.location.start_block)
@@ -557,10 +556,12 @@ impl ManagedCatalog {
             .load_deferred_full_checkpoint(intent, route, writer_epoch, reservation)
             .await
             .map_err(catalog)?;
-        let time = stored
-            .map(|plan| plan.update_time)
-            .unwrap_or_else(crate::ltfs::label::ltfs_time_now);
-        let prepared = volume.prepare_deferred_full_checkpoint(time)?;
+        let prepared = if let Some(plan) = stored {
+            let updates_ip = plan.updates_ip();
+            volume.prepare_deferred_checkpoint(plan.update_time, plan.dp.incremental, updates_ip)?
+        } else {
+            volume.prepare_periodic_deferred_checkpoint(crate::ltfs::label::ltfs_time_now())?
+        };
         let sealed = self
             .seal_deferred_full_checkpoint(intent, route, writer_epoch, &prepared)
             .await
@@ -734,11 +735,16 @@ impl ManagedCatalog {
                 }
             }
 
-            let time = plan
-                .as_ref()
-                .map(|plan| plan.update_time.clone())
-                .unwrap_or_else(crate::ltfs::label::ltfs_time_now);
-            let prepared = volume.prepare_deferred_full_checkpoint(time)?;
+            let prepared = if let Some(plan) = plan {
+                let updates_ip = plan.updates_ip();
+                volume.prepare_deferred_checkpoint(
+                    plan.update_time,
+                    plan.dp.incremental,
+                    updates_ip,
+                )?
+            } else {
+                volume.prepare_deferred_full_checkpoint(crate::ltfs::label::ltfs_time_now())?
+            };
             let sealed = self
                 .seal_deferred_full_checkpoint(intent, route, writer_epoch, &prepared)
                 .await
