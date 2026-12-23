@@ -248,19 +248,31 @@ pub(super) async fn stream_members(
     let right_req =
         replica::member_request_with_body(parent, archive, second.pool, length, right_body);
     let pump = fanout_records(input, left_tx, right_tx);
-    let (verified, left_timeout, right_timeout) =
-        tokio::time::timeout(s.gateway.wait_timeout, async {
-            tokio::join!(
-                pump,
-                send_request(s, first, left, left_req, permit.clone()),
-                send_request(s, second, right, right_req, permit)
-            )
-        })
-        .await
-        .map_err(|_| unconfirmed())?;
-    verified?;
+    let timed_out = complete_fanout(
+        s.gateway.wait_timeout,
+        pump,
+        send_request(s, first, left, left_req, permit.clone()),
+        send_request(s, second, right, right_req, permit),
+    )
+    .await?;
     log::debug!("归档 {archive} 两个副本共用已验证的流式正文 length={length}");
-    Ok(Ok(left_timeout || right_timeout))
+    Ok(Ok(timed_out))
+}
+
+async fn complete_fanout(
+    timeout: std::time::Duration,
+    pump: impl std::future::Future<Output = S3Result<()>>,
+    left: impl std::future::Future<Output = bool>,
+    right: impl std::future::Future<Output = bool>,
+) -> S3Result<bool> {
+    // A deterministic verifier rejection must survive an unresponsive peer.
+    // Dropping the member waits closes an incomplete body before media admission.
+    let (_, left, right) = tokio::time::timeout(timeout, async {
+        tokio::try_join!(pump, async { Ok(left.await) }, async { Ok(right.await) })
+    })
+    .await
+    .map_err(|_| unconfirmed())??;
+    Ok(left || right)
 }
 
 pub(super) async fn forwarded_member(
@@ -417,5 +429,27 @@ mod tests {
                 assert!(matches!(right, Err(ReadError::Failed(_))));
             }
         }
+    }
+    #[tokio::test]
+    async fn replica_fanout_reports_definite_rejection_without_waiting_for_member_responses() {
+        let block = crate::tape::commands::BATCH_RECORD_BYTES;
+        let req = Request::builder()
+            .header(header::CONTENT_LENGTH, block)
+            .header("x-amz-content-sha256", "00".repeat(32))
+            .body(Body::from(vec![0x5a; block]))
+            .unwrap();
+        let Ok(input) = write::direct_request(req, block as u64).unwrap() else {
+            panic!("direct input")
+        };
+        let (left_tx, _left_body) = member_stream();
+        let (right_tx, _right_body) = member_stream();
+        let result = complete_fanout(
+            std::time::Duration::from_secs(1),
+            fanout_records(input, left_tx, right_tx),
+            std::future::pending(),
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().status, 400);
     }
 }
