@@ -460,19 +460,23 @@ mod tests {
                 .acquire_owned()
                 .await
                 .unwrap();
-            let (output, mut response) = range::pipe(Arc::new(permit), Duration::from_secs(5));
+            let (output, response) = range::pipe(Arc::new(permit), Duration::from_secs(5));
+            let mut response = Some(response);
             let cancel = output.cancellation();
             let result = publish_verified_follower(
                 &output,
                 Bytes::from(vec![1; LENGTH as usize]),
                 |output, frame| Ok(output.try_send_verified(frame)?),
                 async {
-                    assert!(matches!(response.try_recv(), Ok(RangeFrame::Data(_))));
+                    assert!(matches!(
+                        response.as_mut().unwrap().try_recv(),
+                        Ok(RangeFrame::Data(_))
+                    ));
                     if receiver_closed {
-                        drop(response);
+                        drop(response.take());
                     } else {
                         cancel.send(true).unwrap();
-                        assert!(response.try_recv().is_err());
+                        assert!(response.as_mut().unwrap().try_recv().is_err());
                     }
                     Ok(())
                 },
@@ -481,6 +485,7 @@ mod tests {
             if receiver_closed {
                 assert!(matches!(result, Ok(FollowerDelivery::ReceiverClosed)));
             } else {
+                assert!(!output.receiver_closed());
                 assert!(matches!(result, Err(TapeError::Io(_))));
             }
         }
