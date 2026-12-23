@@ -535,6 +535,46 @@ impl ManagedCatalog {
 }
 
 impl ManagedCatalog {
+    /// The original body is still in its verified local drive session. FDB
+    /// seals the exact plan and then settles the fresh successful physical
+    /// checkpoint. A failed local session must return to standard recovery.
+    pub(crate) async fn checkpoint_continuous_deferred_body(
+        &self,
+        intent: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        reservation: ReservationKey,
+        volume: &mut LtfsVolume<'_>,
+    ) -> crate::error::Result<ActiveIndexIdentity> {
+        #[cfg(not(test))]
+        if volume.guarded_execution().is_none() {
+            return Err(crate::error::TapeError::Refused {
+                reason: "延迟索引连续提交缺少原多数派许可".into(),
+            });
+        }
+        let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
+        let stored = self
+            .load_deferred_full_checkpoint(intent, route, writer_epoch, reservation)
+            .await
+            .map_err(catalog)?;
+        let time = stored
+            .map(|plan| plan.update_time)
+            .unwrap_or_else(crate::ltfs::label::ltfs_time_now);
+        let prepared = volume.prepare_deferred_full_checkpoint(time)?;
+        let sealed = self
+            .seal_deferred_full_checkpoint(intent, route, writer_epoch, &prepared)
+            .await
+            .map_err(catalog)?;
+        let receipt = volume.commit_continuous_deferred_checkpoint(&sealed)?;
+        let settled = self
+            .settle_deferred_checkpoint(intent, route, writer_epoch, &receipt)
+            .await
+            .map_err(catalog)?;
+        // Do not pass the old recovery report into the ordinary session cache.
+        // The next ordinary mount uses the now current VCI/Full pair.
+        Ok(settled.description().dp.into())
+    }
+
     /// Recover a single published original attempt via a fresh, specialized
     /// mount. A sealed plan is immutable across takeover and lost replies.
     pub(crate) async fn checkpoint_published_deferred_body(

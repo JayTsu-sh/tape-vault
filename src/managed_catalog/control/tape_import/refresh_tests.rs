@@ -961,7 +961,12 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let c = ManagedCatalog::open(Some(&cluster)).unwrap();
-    for (lost_authority, lost_publication) in [(true, false), (false, false), (false, true)] {
+    for (lost_authority, lost_publication, hot) in [
+        (true, false, false),
+        (false, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
         let (serial, route, pool) = fixture(&c).await;
         let namespace = route.route.namespace;
         let drive = format!("DRV-{namespace}");
@@ -1167,6 +1172,46 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
         c.register_deferred_body(written, &mut volume, &digests)
             .await
             .unwrap();
+        if hot {
+            assert_eq!(
+                c.publish_registered_deferred_body(&intent).await.unwrap(),
+                PublishOutcome::Applied(1)
+            );
+            let session = volume.into_deferred_session().unwrap();
+            let before = device.command_log().len();
+            let mut volume = session.resume(&device, reservation).unwrap();
+            let settled = c
+                .checkpoint_continuous_deferred_body(
+                    &intent,
+                    route,
+                    epoch,
+                    reservation,
+                    &mut volume,
+                )
+                .await
+                .unwrap();
+            assert_eq!(settled.generation, base.generation + 1);
+            let commands = device.command_log();
+            assert!(!commands[before..].contains(&crate::scsi::cdb::opcode::READ_6));
+            assert_eq!(
+                c.observed_active_volume_index(&serial, volume_id)
+                    .await
+                    .unwrap(),
+                settled
+            );
+            drop(volume);
+            let mounted = LtfsVolume::mount(&device).unwrap();
+            assert_eq!(
+                ActiveIndexIdentity::from(mounted.committed_index_construct()),
+                settled
+            );
+            let mut actual = Vec::new();
+            mounted.read_file_to_writer(&path, &mut actual).unwrap();
+            assert_eq!(actual, data);
+            std::fs::remove_dir_all(root).unwrap();
+            continue;
+        }
+
         assert!(volume.sync().is_err());
         assert!(volume.unmount().is_err());
         let catalog_path = pool_catalog_path(pool.id, &spec.path).unwrap();

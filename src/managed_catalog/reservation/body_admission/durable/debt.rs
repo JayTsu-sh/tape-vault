@@ -707,7 +707,23 @@ impl ManagedCatalog {
             Ok(())
         }
         .await;
-        result.map_err(|error| crate::error::TapeError::Catalog(error.to_string()))
+        result.map_err(|error| crate::error::TapeError::Catalog(error.to_string()))?;
+        let source = DeferredBodySource::from_evidence(&evidence, &debt)
+            .map_err(|error| crate::error::TapeError::Catalog(error.to_string()))?;
+        let base = evidence.admission.index;
+        volume.activate_registered_deferred_body(
+            reservation,
+            crate::ltfs::volume::CommittedIndexConstruct {
+                volume_uuid: base.volume_uuid,
+                generation: base.generation,
+                location: base.location,
+                sha256: base.sha256,
+                incremental: base.incremental,
+            },
+            evidence.admission.end_block,
+            source.proof,
+            debt.after_view,
+        )
     }
 
     // Experimental only: caller has already obtained and registered original

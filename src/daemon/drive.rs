@@ -147,6 +147,9 @@ pub fn spawn_drive_actor_with_handle(
     let (ready, initialized) = mpsc::channel();
     let handle = std::thread::Builder::new()
         .name(format!("ltfsd-drive-{drive}"))
+        // The device worker polls nested catalog and media futures directly.
+        // Keep a bounded, explicit stack budget for those execution frames.
+        .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             Worker {
                 control,
@@ -210,6 +213,8 @@ struct ActiveDrive {
     owner: Option<DriveReadOwner>,
     writer: Option<u64>,
     session: Option<VolumeSession>,
+    #[cfg(feature = "hardware-fault-tests")]
+    deferred_session: Option<Box<crate::ltfs::volume::DeferredVolumeSession>>,
     read_session: Option<super::media_read::ReadSession>,
     recalled_label: Option<super::media_read::MountedReadLabel>,
     yielded: Option<(u64, uuid::Uuid)>,
@@ -498,6 +503,8 @@ impl Worker {
             owner: None,
             writer: None,
             session: None,
+            #[cfg(feature = "hardware-fault-tests")]
+            deferred_session: None,
             read_session: None,
             recalled_label: None,
             yielded: None,
@@ -1666,7 +1673,8 @@ impl Worker {
                         .owner
                         .as_ref()
                         .map(|owner| (round, epoch, owner.volume));
-                    if let Some(reason) = runtime.block_on(self.write_loaded(drive, permit, writes))
+                    if let Some(reason) =
+                        runtime.block_on(Box::pin(self.write_loaded(drive, permit, writes)))
                     {
                         stopped_writer = binding;
                         permit.close(round);

@@ -1492,7 +1492,10 @@ pub(in crate::daemon) async fn append_deferred_active_file(
     route: ActiveLibraryRoute,
     upload: &ActiveMediaUpload,
     max_attributes_bytes: usize,
-) -> Result<ActiveIndexIdentity> {
+) -> Result<(
+    ActiveIndexIdentity,
+    Option<Box<crate::ltfs::volume::DeferredVolumeSession>>,
+)> {
     let intent = &upload.intent;
     if !deferred_put_selected(intent) || !volume.supports_deferred_execution() {
         return Err(TapeError::Refused {
@@ -1615,7 +1618,7 @@ pub(in crate::daemon) async fn append_deferred_active_file(
             PublishOutcome::AlreadyApplied(1),
         ],
     )?;
-    Ok(previous)
+    Ok((previous, volume.into_deferred_session().map(Box::new)))
 }
 
 /// Ordinary drive owners use the durable body range for eligible single-file
