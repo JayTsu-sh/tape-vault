@@ -961,7 +961,7 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let c = ManagedCatalog::open(Some(&cluster)).unwrap();
-    for lost_authority in [true, false] {
+    for (lost_authority, lost_publication) in [(true, false), (false, false), (false, true)] {
         let (serial, route, pool) = fixture(&c).await;
         let namespace = route.route.namespace;
         let drive = format!("DRV-{namespace}");
@@ -1176,59 +1176,68 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(
-            c.publish_registered_deferred_body(&intent).await.unwrap(),
-            PublishOutcome::Applied(1)
-        );
-        assert_eq!(
-            c.publish_registered_deferred_body(&intent).await.unwrap(),
-            PublishOutcome::AlreadyApplied(1)
-        );
-        assert_eq!(
-            c.active_upload_result(&intent.request(), route)
-                .await
-                .unwrap(),
-            Some(PublishOutcome::AlreadyApplied(1))
-        );
+        if !lost_publication {
+            assert_eq!(
+                c.publish_registered_deferred_body(&intent).await.unwrap(),
+                PublishOutcome::Applied(1)
+            );
+            assert_eq!(
+                c.publish_registered_deferred_body(&intent).await.unwrap(),
+                PublishOutcome::AlreadyApplied(1)
+            );
+            assert_eq!(
+                c.active_upload_result(&intent.request(), route)
+                    .await
+                    .unwrap(),
+                Some(PublishOutcome::AlreadyApplied(1))
+            );
+        }
         assert_eq!(
             c.observed_active_volume_index(&serial, volume_id)
                 .await
                 .unwrap(),
             base.into()
         );
-        let source = c
-            .resolve_active_read_source_for_drive(&serial, &catalog_path, route, &owner)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            source.copy().origin,
-            CopyOrigin::DeferredBody { .. }
-        ));
-        let layout = source.body_layout(&c, 1 << 20).await.unwrap().unwrap();
-        assert_eq!(layout.extents()[0].start_block, start.block);
+        let source = if !lost_publication {
+            let source = c
+                .resolve_active_read_source_for_drive(&serial, &catalog_path, route, &owner)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                source.copy().origin,
+                CopyOrigin::DeferredBody { .. }
+            ));
+            let layout = source.body_layout(&c, 1 << 20).await.unwrap().unwrap();
+            assert_eq!(layout.extents()[0].start_block, start.block);
+            Some((source, layout))
+        } else {
+            None
+        };
         // The logical object is already published while the old index remains on
         // media. A simulated power cut forces fresh media recovery and re-read.
         library.power_cut();
         let before = LtfsVolume::mount(&device).unwrap();
         assert_eq!(before.committed_index_construct(), base);
         assert!(before.index().find_file(&path).is_none());
-        let label = before.label().clone();
-        let binding = source.layout_binding().unwrap();
-        c.require_current_read_copy(&serial, route, &owner, binding)
-            .await
+        if let Some((source, layout)) = source {
+            let label = before.label().clone();
+            let binding = source.layout_binding().unwrap();
+            c.require_current_read_copy(&serial, route, &owner, binding)
+                .await
+                .unwrap();
+            let mut published_body = Vec::new();
+            crate::ltfs::volume::read_extent_plan_to_writer(
+                &device,
+                &label,
+                &path,
+                spec.size,
+                layout.extents().iter().cloned().map(Ok),
+                &mut published_body,
+            )
             .unwrap();
-        let mut published_body = Vec::new();
-        crate::ltfs::volume::read_extent_plan_to_writer(
-            &device,
-            &label,
-            &path,
-            spec.size,
-            layout.extents().iter().cloned().map(Ok),
-            &mut published_body,
-        )
-        .unwrap();
-        assert_eq!(published_body, data);
+            assert_eq!(published_body, data);
+        }
         drop(before);
         let takeover = DriveReadOwner {
             drive: drive.clone(),
@@ -1289,6 +1298,12 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
                 .await
                 .unwrap(),
             base.into()
+        );
+        assert_eq!(
+            c.active_upload_result(&intent.request(), route)
+                .await
+                .unwrap(),
+            Some(PublishOutcome::AlreadyApplied(1))
         );
         let original_dp = library.cartridge(barcode).unwrap();
         let settled = c

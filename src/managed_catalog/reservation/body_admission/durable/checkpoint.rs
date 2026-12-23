@@ -537,8 +537,7 @@ impl ManagedCatalog {
 impl ManagedCatalog {
     /// Recover a single published original attempt via a fresh, specialized
     /// mount. A sealed plan is immutable across takeover and lost replies.
-    #[cfg(test)]
-    pub(in crate::managed_catalog) async fn checkpoint_published_deferred_body(
+    pub(crate) async fn checkpoint_published_deferred_body(
         &self,
         intent: &ActiveFileIntent,
         route: ActiveLibraryRoute,
@@ -546,10 +545,16 @@ impl ManagedCatalog {
         reservation: ReservationKey,
         device: &dyn crate::scsi::transport::ScsiTransport,
     ) -> crate::error::Result<ActiveIndexIdentity> {
+        #[cfg(not(test))]
+        if device.execution_guard().is_none() {
+            return Err(crate::error::TapeError::Refused {
+                reason: "延迟索引真实设备需要多数派逐命令执行许可".into(),
+            });
+        }
         let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
         // Read records at one version, then drop the transaction before any
         // device side effect. Seal and settlement independently recheck FDB.
-        let (evidence, debt, plan) = {
+        let (evidence, debt, plan, published) = {
             let tr = self
                 .db
                 .create_trx()
@@ -569,6 +574,18 @@ impl ManagedCatalog {
                 .map(|raw| decode(&evidence, &debt, raw))
                 .transpose()
                 .map_err(catalog)?;
+            let source = DeferredBodySource::from_evidence(&evidence, &debt).map_err(catalog)?;
+            let published = tr
+                .get(&source.publication_key(), false)
+                .await
+                .map_err(CatalogError::from)
+                .map_err(catalog)?
+                .is_some();
+            if !published && plan.is_some() {
+                return Err(catalog(CatalogError::Corrupt(
+                    "未发布延迟正文存在索引封存计划",
+                )));
+            }
             let completed = if let (Some(plan), Some(raw)) = (&plan, &raw) {
                 require_completed_at(
                     &tr,
@@ -587,11 +604,18 @@ impl ManagedCatalog {
                 false
             };
             if !completed {
-                require_at(&tr, &evidence, &debt, route, writer_epoch, reservation)
-                    .await
-                    .map_err(catalog)?;
+                if published {
+                    require_at(&tr, &evidence, &debt, route, writer_epoch, reservation)
+                        .await
+                        .map_err(catalog)?;
+                } else {
+                    evidence
+                        .require_recovered_registration_at(&tr, route, writer_epoch, reservation)
+                        .await
+                        .map_err(catalog)?;
+                }
             }
-            (evidence, debt, plan)
+            (evidence, debt, plan, published)
         };
         let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
         let current = volume.verified_deferred_recovery_index_construct()?;
@@ -614,16 +638,23 @@ impl ManagedCatalog {
                     .await
                     .map_err(catalog)?
                     .ok_or_else(|| catalog(CatalogError::Incomplete))?;
-                require_at(
-                    &tr,
-                    &current_evidence,
-                    &current_debt,
-                    route,
-                    writer_epoch,
-                    reservation,
-                )
-                .await
-                .map_err(catalog)?;
+                if published {
+                    require_at(
+                        &tr,
+                        &current_evidence,
+                        &current_debt,
+                        route,
+                        writer_epoch,
+                        reservation,
+                    )
+                    .await
+                    .map_err(catalog)?;
+                } else {
+                    current_evidence
+                        .require_recovered_registration_at(&tr, route, writer_epoch, reservation)
+                        .await
+                        .map_err(catalog)?;
+                }
                 let stored = tr
                     .get(&key_for(intent), false)
                     .await
@@ -643,6 +674,26 @@ impl ManagedCatalog {
             }
             let input = debt.recovery_input(&evidence, &mut volume)?;
             volume.restore_deferred_body(input)?;
+            if !published {
+                let outcome = self
+                    .publish_recovered_deferred_body(
+                        intent,
+                        route,
+                        writer_epoch,
+                        reservation,
+                        &evidence,
+                        &debt,
+                    )
+                    .await
+                    .map_err(catalog)?;
+                if !matches!(
+                    outcome,
+                    PublishOutcome::Applied(_) | PublishOutcome::AlreadyApplied(_)
+                ) {
+                    return Err(catalog(CatalogError::Incomplete));
+                }
+            }
+
             let time = plan
                 .as_ref()
                 .map(|plan| plan.update_time.clone())

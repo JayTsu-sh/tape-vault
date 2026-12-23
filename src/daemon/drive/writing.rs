@@ -38,7 +38,28 @@ impl Worker {
                 .await
                 .map_err(catalog)?;
             let _activity = permission.begin_device_activity(active.claim.round)?;
-            let checked = Guard::new(&active.device, || {
+            #[cfg(feature = "hardware-fault-tests")]
+            let deferred = control
+                .catalog
+                .pending_deferred_body(
+                    &control.serial,
+                    control.route,
+                    epoch,
+                    owner.volume,
+                    active.claim.reservation(),
+                )
+                .await
+                .map_err(catalog)?;
+            #[cfg(feature = "hardware-fault-tests")]
+            if deferred.is_some() && !crate::daemon::media_write::deferred_put_enabled(owner.volume)
+            {
+                return Err(unavailable("原延迟索引卷未启用当前实验执行"));
+            }
+            #[cfg(feature = "hardware-fault-tests")]
+            let strict = deferred.is_some();
+            #[cfg(not(feature = "hardware-fault-tests"))]
+            let strict = false;
+            let authority = || {
                 verify_identity(&active.device, recall_mount)?;
                 futures_executor::block_on(control.catalog.require_volume_writer(
                     &control.serial,
@@ -51,7 +72,31 @@ impl Worker {
                     &active.device,
                     active.claim.reservation(),
                 )
-            });
+            };
+            let checked = if strict {
+                Guard::new_bracketed_read(&active.device, authority)
+            } else {
+                Guard::new(&active.device, authority)
+            };
+            #[cfg(feature = "hardware-fault-tests")]
+            if let Some(intent) = deferred {
+                control
+                    .catalog
+                    .checkpoint_published_deferred_body(
+                        &intent,
+                        control.route,
+                        epoch,
+                        active.claim.reservation(),
+                        &checked,
+                    )
+                    .await?;
+                checked.verify_proof()?;
+                let mut volume = LtfsVolume::mount(&checked)?;
+                volume.set_reservation_guard(Some(active.claim.reservation()));
+                active.session = volume.into_session();
+                active.writer = Some(epoch);
+                return Ok(());
+            }
             let mut volume = LtfsVolume::mount(&checked)?;
             volume.set_reservation_guard(Some(active.claim.reservation()));
             let rename = control
@@ -299,7 +344,13 @@ impl Worker {
             }
             let mut group = vec![first];
             // Implicit S3 parent plans use the single-object checkpoint.
-            if group[0].request.parent_path.as_slice() == b"/" {
+            #[cfg(feature = "hardware-fault-tests")]
+            let deferred_single = active.owner.as_ref().is_some_and(|owner| {
+                crate::daemon::media_write::deferred_put_enabled(owner.volume)
+            });
+            #[cfg(not(feature = "hardware-fault-tests"))]
+            let deferred_single = false;
+            if !deferred_single && group[0].request.parent_path.as_slice() == b"/" {
                 while pending
                     .front()
                     .is_some_and(|write| write.request.parent_path.as_slice() == b"/")
@@ -312,6 +363,21 @@ impl Worker {
                 Ok(versions) => {
                     for (write, version) in group.into_iter().zip(versions) {
                         let _ = write.reply.send(version);
+                    }
+                    #[cfg(feature = "hardware-fault-tests")]
+                    if deferred_single {
+                        if let Err(error) =
+                            self.checkpoint_deferred_after_reply(active, permit).await
+                        {
+                            for write in pending {
+                                let result = active.owner.as_ref().map_or_else(
+                                    || ReadError::Busy("延迟索引等待恢复".into()),
+                                    |owner| self.defer_upload(&write.request, owner.volume),
+                                );
+                                let _ = write.reply.send(Err(result));
+                            }
+                            return Some(error.to_string());
+                        }
                     }
                 }
                 Err(error) => {
@@ -332,6 +398,62 @@ impl Worker {
             }
         }
         None
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    async fn checkpoint_deferred_after_reply(
+        &self,
+        active: &mut ActiveDrive,
+        permit: &Permission,
+    ) -> Result<()> {
+        self.require_current_mount(active).await?;
+        let control = &self.control;
+        let owner = active
+            .owner
+            .as_ref()
+            .ok_or_else(|| unavailable("延迟索引缺少原已装卷"))?;
+        let epoch = active
+            .writer
+            .ok_or_else(|| unavailable("延迟索引缺少当前 writer"))?;
+        let key = active.claim.reservation();
+        let Some(intent) = control
+            .catalog
+            .pending_deferred_body(&control.serial, control.route, epoch, owner.volume, key)
+            .await
+            .map_err(catalog)?
+        else {
+            return Ok(());
+        };
+        let _activity = permit.begin_device_activity(active.claim.round)?;
+        let tracked =
+            crate::daemon::executor::monitor::Tracked::new(&active.device, "deferred-index");
+        let checked = Guard::new_bracketed_read(&tracked, || {
+            futures_executor::block_on(control.catalog.require_volume_writer(
+                &control.serial,
+                control.route,
+                epoch,
+                owner.volume,
+            ))
+            .map_err(catalog)?;
+            reservation::verify_holder_without_ua_retry(&active.device, key)
+        });
+        let started = std::time::Instant::now();
+        let settled = control
+            .catalog
+            .checkpoint_published_deferred_body(&intent, control.route, epoch, key, &checked)
+            .await?;
+        checked.verify_proof()?;
+        active.session = None;
+        active.recalled_label = None;
+        self.note_tape_io(owner, permit, &tracked, Some(settled))
+            .await;
+        log::info!(
+            "延迟索引后台结清 volume={} generation={} elapsed_us={}",
+            owner.volume,
+            settled.generation,
+            started.elapsed().as_micros()
+        );
+        Ok(())
     }
 
     async fn prepare_intent(
@@ -541,7 +663,26 @@ impl Worker {
         let pr_time = std::cell::Cell::new(std::time::Duration::ZERO);
         let started = std::time::Instant::now();
         let tracked = crate::daemon::executor::monitor::Tracked::new(&active.device, "write");
-        let checked = Guard::new(&tracked, || {
+        #[cfg(feature = "hardware-fault-tests")]
+        let deferred = if let [upload] = uploads {
+            crate::daemon::media_write::deferred_put_selected(&upload.intent)
+                && crate::managed_catalog::BodyAppendAdmission::eligible(&upload.intent)
+                && upload
+                    .intent
+                    .expected_size
+                    .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
+                && !control
+                    .catalog
+                    .has_s3_upload_parents(&upload.intent.request())
+                    .await
+                    .map_err(catalog)
+                    .map_err(lost)?
+        } else {
+            false
+        };
+        #[cfg(not(feature = "hardware-fault-tests"))]
+        let deferred = false;
+        let authority = || {
             let begin = std::time::Instant::now();
             let observed = futures_executor::block_on(control.catalog.check_active_write_group(
                 &control.serial,
@@ -559,11 +700,20 @@ impl Worker {
                 *prior |= current;
             }
             let begin = std::time::Instant::now();
-            let holder = reservation::verify_holder(&active.device, key);
+            let holder = if deferred {
+                reservation::verify_holder_without_ua_retry(&active.device, key)
+            } else {
+                reservation::verify_holder(&active.device, key)
+            };
             pr_checks.set(pr_checks.get() + 1);
             pr_time.set(pr_time.get() + begin.elapsed());
             holder
-        });
+        };
+        let checked = if deferred {
+            Guard::new_bracketed_read(&tracked, authority)
+        } else {
+            Guard::new(&tracked, authority)
+        };
         let result = async {
             let mut volume = match active.session.take().filter(|session| {
                 session.matches_device(&checked, key)
@@ -609,6 +759,22 @@ impl Worker {
                 .await
                 .map_err(catalog)
                 .map_err(lost)?;
+            #[cfg(feature = "hardware-fault-tests")]
+            if deferred
+                && let [upload] = uploads
+                && volume.block_size() as usize == crate::tape::commands::BATCH_RECORD_BYTES
+            {
+                return crate::daemon::media_write::append_deferred_active_file(
+                    &control.catalog,
+                    volume,
+                    control.route,
+                    upload,
+                    usize::try_from(control.storage.index_bytes)
+                        .map_err(|error| ReadError::Failed(error.to_string()))?,
+                )
+                .await
+                .map_err(lost);
+            }
             let committed = commit_active_drive_media_batch(
                 &control.catalog,
                 volume,

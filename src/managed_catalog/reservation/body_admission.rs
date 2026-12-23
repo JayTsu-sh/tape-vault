@@ -299,6 +299,55 @@ pub(in crate::managed_catalog) async fn require_no_deferred_at(
     }
 }
 
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+impl ManagedCatalog {
+    /// Discover the single original deferred volume attempt under the current
+    /// writer authority. The original intent is retained across takeover.
+    pub(crate) async fn pending_deferred_body(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        volume: Uuid,
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) -> Result<Option<ActiveFileIntent>> {
+        let tr = self.db.create_trx()?;
+        let namespace = volume_write_binding::require_deferred_checkpoint_writer_at(
+            &tr,
+            serial,
+            route,
+            writer_epoch,
+            volume,
+            reservation,
+        )
+        .await?;
+        let prefix = volume_prefix_for(namespace, volume);
+        let rows = read_page(&tr, &prefix, None, 2, false).await?;
+        let (key, value) = match rows.items.as_slice() {
+            [] => return Ok(None),
+            [(key, value)] if key.len() == prefix.len() + 24 => (key, value),
+            _ => return Err(CatalogError::Corrupt("原正文准入卷范围不唯一")),
+        };
+        let epoch = read_u64(&key[prefix.len()..]);
+        let op = uuid_from(&key[prefix.len() + 8..])?;
+        let original = BodyAppendAdmission::decode(value, namespace, epoch, op)?;
+        if original.original.volume_id != volume || original.original.library_serial != serial {
+            return Err(CatalogError::Corrupt("原正文准入卷身份不同"));
+        }
+        if !original.is_deferred() {
+            return Ok(None);
+        }
+        let intent = &original.original;
+        let (saved, _) = matching_at(&tr, &receipt_stub(intent))
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        if saved != *intent || !claims_match(&tr, intent).await? {
+            return Err(CatalogError::Corrupt("原延迟正文准入缺少原预约"));
+        }
+        Ok(Some(intent.clone()))
+    }
+}
+
 fn record_key(intent: &ActiveFileIntent) -> Vec<u8> {
     let mut out = volume_prefix(intent);
     out.extend_from_slice(&intent.request_epoch.to_be_bytes());

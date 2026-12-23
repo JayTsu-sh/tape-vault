@@ -186,15 +186,23 @@ impl<'a> ReadTarget<'a> {
                 .map(|read| Some(read.into_source())),
         };
         let result = result.map_err(|error| TapeError::Catalog(error.to_string()))?;
-        if result.as_ref().is_some_and(|source| {
+        if let Some(source) = result.as_ref().filter(|source| {
             matches!(
                 source.copy().origin,
                 crate::managed_catalog::CopyOrigin::DeferredBody { .. }
             )
         }) {
-            return Err(TapeError::Refused {
-                reason: "延迟正文真实设备恢复及检查点协议尚未启用".into(),
-            });
+            #[cfg(feature = "hardware-fault-tests")]
+            let allowed = matches!(self, Self::LoadedDrive(..))
+                && crate::daemon::media_write::deferred_put_enabled(source.copy().volume_id)
+                && source.layout_binding().is_some();
+            #[cfg(not(feature = "hardware-fault-tests"))]
+            let allowed = false;
+            if !allowed {
+                return Err(TapeError::Refused {
+                    reason: "延迟正文读取要求已授权实验卷及 FDB 布局".into(),
+                });
+            }
         }
         if let Self::LoadedDrive(_, _, Some(expected)) = self
             && let Some(source) = &result

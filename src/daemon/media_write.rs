@@ -1464,6 +1464,160 @@ pub async fn commit_active_media_batch<'a>(
     .await
 }
 
+/// The development field run explicitly selects one mounted test volume.
+#[cfg(feature = "hardware-fault-tests")]
+pub(in crate::daemon) fn deferred_put_enabled(volume: Uuid) -> bool {
+    std::env::var("TAPE_RS_DEFERRED_PUT_VOLUME")
+        .ok()
+        .and_then(|value| Uuid::parse_str(&value).ok())
+        == Some(volume)
+}
+
+/// Optional field-only key prefix allows a paired ordinary upload of the same
+/// size on the same drive and tape without restarting the service.
+#[cfg(feature = "hardware-fault-tests")]
+pub(in crate::daemon) fn deferred_put_selected(intent: &ActiveFileIntent) -> bool {
+    deferred_put_enabled(intent.volume_id)
+        && std::env::var("TAPE_RS_DEFERRED_PUT_PREFIX")
+            .ok()
+            .is_none_or(|prefix| !prefix.is_empty() && intent.name.starts_with(prefix.as_bytes()))
+}
+
+/// Single aligned new-file path. The returned identity is the unchanged
+/// physical base; the logical success has already been confirmed in FDB.
+#[cfg(feature = "hardware-fault-tests")]
+pub(in crate::daemon) async fn append_deferred_active_file(
+    catalog: &ManagedCatalog,
+    mut volume: LtfsVolume<'_>,
+    route: ActiveLibraryRoute,
+    upload: &ActiveMediaUpload,
+    max_attributes_bytes: usize,
+) -> Result<ActiveIndexIdentity> {
+    let intent = &upload.intent;
+    if !deferred_put_selected(intent) || !volume.supports_deferred_execution() {
+        return Err(TapeError::Refused {
+            reason: "延迟正文未取得实验卷及当前执行许可".into(),
+        });
+    }
+    let previous = ActiveIndexIdentity::from(volume.verified_committed_index_construct()?);
+    let batch = Uuid::new_v4();
+    let paths = paths_for_batch(
+        intent.volume_id,
+        previous.generation,
+        batch,
+        std::slice::from_ref(upload),
+    )?;
+    let path = &paths[0];
+    if catalog
+        .observed_active_volume_index(&intent.library_serial, intent.volume_id)
+        .await
+        .map_err(|e| catalog_error("延迟正文原索引", e))?
+        != previous
+    {
+        return Err(TapeError::Catalog("延迟正文原卷物理索引不同".into()));
+    }
+    catalog
+        .check_active_upload_intent_gate(route, intent)
+        .await
+        .map_err(|e| catalog_error("延迟正文池准入", e))?;
+    require_media_io(
+        catalog,
+        &intent.library_serial,
+        route,
+        intent.owner_epoch,
+        intent.volume_id,
+    )
+    .await?;
+    let pool = intent
+        .pool_id
+        .ok_or_else(|| TapeError::Catalog("延迟正文缺少目标池".into()))?;
+    let policy = catalog
+        .active_pool_for_route(&intent.library_serial, route, pool)
+        .await
+        .map_err(|e| catalog_error("延迟正文池策略", e))?
+        .ok_or_else(|| TapeError::Catalog("延迟正文池不存在".into()))?;
+    let count = catalog
+        .active_volume_file_count(
+            &intent.library_serial,
+            route,
+            intent.owner_epoch,
+            intent.volume_id,
+        )
+        .await
+        .map_err(|e| catalog_error("延迟正文文件数", e))?;
+    if count != index_file_count(volume.index())
+        || count >= policy.file_limit
+        || volume.index().find_file(path).is_some()
+    {
+        return Err(TapeError::Refused {
+            reason: "延迟正文现有目录或文件数不满足准入".into(),
+        });
+    }
+    catalog
+        .check_s3_volume_parents(intent, volume.index())
+        .await
+        .map_err(|e| catalog_error("延迟正文父目录", e))?;
+    let metadata = capture_replacement_metadata(
+        catalog,
+        route,
+        std::slice::from_ref(upload),
+        max_attributes_bytes,
+    )
+    .await?;
+    let admission =
+        BodyAppendAdmission::new_deferred(route, batch, &volume.body_append_start()?, intent)
+            .map_err(|e| catalog_error("延迟正文原范围", e))?;
+    // Validate the supported digest stream before reserving and writing media.
+    let mut reader = crate::managed_catalog::DeferredUploadDigests::new(
+        BufReader::new(File::open(&upload.spool)?),
+        intent.expected_size,
+        intent.expected_digest,
+    )
+    .map_err(|e| catalog_error("延迟正文摘要", e))?;
+    expect_outcome(
+        "延迟正文原预约",
+        catalog
+            .reserve_active_body_file(intent, &admission)
+            .await
+            .map_err(|e| catalog_error("延迟正文原预约", e))?,
+        &[PublishOutcome::Registered],
+    )?;
+    let cap = match std::env::var("TAPE_RS_WRITE_BATCH_MIB").as_deref() {
+        Ok("0") => 0,
+        Ok("2") => 2,
+        Ok("4") => 4,
+        _ => 8,
+    };
+    volume.append_managed_file(
+        path,
+        &mut reader,
+        metadata[0].as_ref(),
+        intent.expected_size,
+        cap,
+    )?;
+    let digests = reader
+        .finish()
+        .map_err(|e| catalog_error("延迟正文摘要确认", e))?;
+    let prepared = prepare_active_file(&volume, path, intent)
+        .map_err(|e| catalog_error("延迟正文物理收据", e))?;
+    let written = admission.require_written(&volume, path, &prepared.receipt)?;
+    catalog
+        .register_deferred_body(written, &mut volume, &digests)
+        .await?;
+    expect_outcome(
+        "延迟正文 FDB 发布",
+        catalog
+            .publish_registered_deferred_body(intent)
+            .await
+            .map_err(|e| catalog_error("延迟正文发布", e))?,
+        &[
+            PublishOutcome::Applied(1),
+            PublishOutcome::AlreadyApplied(1),
+        ],
+    )?;
+    Ok(previous)
+}
+
 /// Ordinary drive owners use the durable body range for eligible single-file
 /// appends. Reclaim destinations retain their distinct admission protocol.
 pub(in crate::daemon) async fn commit_active_drive_media_batch<'a>(

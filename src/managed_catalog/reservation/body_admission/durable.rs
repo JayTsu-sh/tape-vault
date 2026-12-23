@@ -140,7 +140,10 @@ impl DurableBodyEvidence {
         Ok(true)
     }
 
-    async fn require_registration_at(&self, tr: &Transaction) -> Result<()> {
+    async fn require_pending_registration_at(
+        &self,
+        tr: &Transaction,
+    ) -> Result<ActiveIndexIdentity> {
         let receipt = &self.receipt;
         let (intent, _) = matching_at(tr, receipt)
             .await?
@@ -184,10 +187,41 @@ impl DurableBodyEvidence {
         if active_volume::recovery_active(tr, self.receipt.volume_id).await? {
             return Err(CatalogError::Incomplete);
         }
+        require_available(tr, &self.admission.original, Some(&self.admission), true).await?;
+        if current != self.admission.index {
+            return Err(CatalogError::Invalid("延迟正文原物理基线不同"));
+        }
+        Ok(current)
+    }
+
+    async fn require_registration_at(&self, tr: &Transaction) -> Result<()> {
+        let current = self.require_pending_registration_at(tr).await?;
         self.admission
             .require_current(tr, &self.admission.original, current)
-            .await?;
-        require_available(tr, &self.admission.original, Some(&self.admission), true).await?;
+            .await
+    }
+
+    async fn require_recovered_registration_at(
+        &self,
+        tr: &Transaction,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) -> Result<()> {
+        self.require_pending_registration_at(tr).await?;
+        let intent = &self.admission.original;
+        let ns = volume_write_binding::require_deferred_checkpoint_writer_at(
+            tr,
+            &intent.library_serial,
+            route,
+            writer_epoch,
+            intent.volume_id,
+            reservation,
+        )
+        .await?;
+        if ns != intent.namespace || !self.admission.is_deferred() {
+            return Err(CatalogError::OwnerFenced);
+        }
         Ok(())
     }
 

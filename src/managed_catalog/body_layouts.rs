@@ -34,13 +34,14 @@ mod range_checksums;
 pub(in crate::managed_catalog) use range_checksums::range_key as fixture_range_key;
 pub(super) use range_checksums::store_upload_digests_at;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
-pub(in crate::managed_catalog) use range_checksums::{
-    DeferredUploadDigests, VerifiedDeferredDigests, deferred_digest_page_count,
-    deferred_digest_page_fingerprints, load_deferred_digests_at,
-    prepare_deferred_digest_registration_at, require_deferred_digests_at,
-};
+pub(crate) use range_checksums::{DeferredUploadDigests, VerifiedDeferredDigests};
 pub(crate) use range_checksums::{
     RANGE_CHUNK_BYTES, RangeChecksumBuilder, RangeChecksums, UploadChunkDigests,
+};
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(in crate::managed_catalog) use range_checksums::{
+    deferred_digest_page_count, deferred_digest_page_fingerprints, load_deferred_digests_at,
+    prepare_deferred_digest_registration_at, require_deferred_digests_at,
 };
 
 const CHUNK_BYTES: usize = 32_768;
