@@ -403,18 +403,15 @@ pub(super) async fn require_serving_copy_at(
     namespace: Uuid,
     copy: &PhysicalCopy,
 ) -> Result<VolumePlacement> {
-    let baseline = require_volume_ready(tr, copy.volume_id, None).await?;
-    let placement = control::verified_placement(tr, copy.volume_id)
-        .await?
-        .ok_or(CatalogError::Corrupt("当前副本缺少卷放置"))?;
+    let (ready, placement) = tokio::join!(
+        require_ready_volume_with_serial(tr, copy.volume_id, None),
+        control::verified_placement(tr, copy.volume_id),
+    );
+    let (baseline, serial) = ready?;
+    let placement = placement?.ok_or(CatalogError::Corrupt("当前副本缺少卷放置"))?;
     if placement.namespace != namespace {
         return Err(CatalogError::Corrupt("当前副本与命名空间归属不一致"));
     }
-    let ready = tr
-        .get(&ready_volume_key(copy.volume_id), true)
-        .await?
-        .ok_or(CatalogError::Incomplete)?;
-    let (_, serial) = decode_ready_volume(&ready)?;
     if serial != placement.library_serial {
         return Err(CatalogError::Corrupt("卷扫描带库序列号与放置不一致"));
     }
@@ -438,16 +435,14 @@ pub(super) async fn require_serving_copy_at(
         if index.volume_uuid != copy.volume_id || index.generation != copy.volume_generation {
             return Err(CatalogError::Corrupt("活动副本与已观察索引不一致"));
         }
-    } else {
-        require_volume_ready(
-            tr,
-            copy.volume_id,
-            Some(VolumeScan {
-                generation: copy.volume_generation,
-                id: copy.volume_scan_id,
-            }),
-        )
-        .await?;
+    } else if baseline
+        != (VolumeScan {
+            generation: copy.volume_generation,
+            id: copy.volume_scan_id,
+        })
+    {
+        // The same transaction already verified the exact baseline above.
+        return Err(CatalogError::Incomplete);
     }
     Ok(placement)
 }

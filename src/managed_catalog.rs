@@ -2256,21 +2256,33 @@ async fn require_volume_ready(
     volume: Uuid,
     expected: Option<VolumeScan>,
 ) -> Result<VolumeScan> {
-    if tr.get(&reconcile_volume_key(volume), true).await?.is_some() {
+    Ok(require_ready_volume_with_serial(tr, volume, expected)
+        .await?
+        .0)
+}
+
+async fn require_ready_volume_with_serial(
+    tr: &Transaction,
+    volume: Uuid,
+    expected: Option<VolumeScan>,
+) -> Result<(VolumeScan, String)> {
+    let reconcile = reconcile_volume_key(volume);
+    let ready = ready_volume_key(volume);
+    let (reconciling, ready) = tokio::join!(tr.get(&reconcile, true), tr.get(&ready, true));
+    if reconciling?.is_some() {
         return Err(CatalogError::Incomplete);
     }
-    let ready = tr.get(&ready_volume_key(volume), true).await?;
-    let Some(ready) = ready else {
+    let Some(ready) = ready? else {
         return Err(CatalogError::Incomplete);
     };
-    let (scan, _) = decode_ready_volume(&ready)?;
+    let (scan, serial) = decode_ready_volume(&ready)?;
     if expected.is_some_and(|expected| expected != scan) {
         return Err(CatalogError::Incomplete);
     }
     if !index_evidence::managed_source_ready(tr, volume, scan).await? {
         return Err(CatalogError::Incomplete);
     }
-    Ok(scan)
+    Ok((scan, serial))
 }
 
 fn encode_ready_volume(scan: VolumeScan, serial: &str) -> Vec<u8> {
