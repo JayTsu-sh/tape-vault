@@ -765,18 +765,19 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
             .unwrap(),
         PublishOutcome::Registered
     );
-    let mut receipt = crate::managed_catalog::reservation::receipt_stub(&intent);
-    receipt.ltfs_file_uid = 100;
     assert!(
-        c.fixture_register_durable_body_evidence(&admission, &receipt)
+        c.fixture_register_durable_body_debt(&admission)
             .await
             .unwrap()
     );
     assert!(
-        !c.fixture_register_durable_body_evidence(&admission, &receipt)
+        !c.fixture_register_durable_body_debt(&admission)
             .await
             .unwrap()
     );
+    c.fixture_check_durable_body_debt_conflicts(&intent)
+        .await
+        .unwrap();
     // Take away the original volume-to-reservation reverse index, then
     // restore it before the independent missing-Q test.
     let mut reverse = crate::managed_catalog::reservation::volume_prefix(
@@ -789,7 +790,7 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
     tr.clear(&reverse);
     tr.commit().await.unwrap();
     assert!(
-        c.fixture_register_durable_body_evidence(&admission, &receipt)
+        c.fixture_register_durable_body_debt(&admission)
             .await
             .is_err()
     );
@@ -804,7 +805,7 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
     tr.clear(&key);
     tr.commit().await.unwrap();
     assert!(
-        c.fixture_register_durable_body_evidence(&admission, &receipt)
+        c.fixture_register_durable_body_debt(&admission)
             .await
             .is_err()
     );

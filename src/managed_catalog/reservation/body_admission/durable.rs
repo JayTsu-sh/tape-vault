@@ -3,6 +3,7 @@
 //! deferred directory publication are implemented together.
 use super::*;
 
+mod debt;
 const SUBTYPE: u8 = 11;
 const DOMAIN: &[u8] = b"tape-rs/durable-body-proof/1";
 
@@ -173,28 +174,14 @@ impl DurableBodyEvidence {
     }
 }
 
-#[cfg(test)]
-impl ManagedCatalog {
-    pub(in crate::managed_catalog) async fn fixture_register_durable_body_evidence(
-        &self,
-        admission: &BodyAppendAdmission,
-        receipt: &CommitReceipt,
-    ) -> Result<bool> {
-        let evidence = DurableBodyEvidence {
-            admission: admission.clone(),
-            receipt: receipt.clone(),
-        };
-        let tr = self.db.create_trx()?;
-        let inserted = evidence.store_at(&tr).await?;
-        tr.commit().await.map_err(foundationdb::FdbError::from)?;
-        Ok(inserted)
-    }
+fn key_for(intent: &ActiveFileIntent) -> Vec<u8> {
+    record_key_for(intent, SUBTYPE)
 }
 
-fn key_for(intent: &ActiveFileIntent) -> Vec<u8> {
+fn record_key_for(intent: &ActiveFileIntent, subtype: u8) -> Vec<u8> {
     let mut key = key(BODY_LAYOUT_KIND);
     key.extend_from_slice(intent.namespace.as_bytes());
-    key.push(SUBTYPE);
+    key.push(subtype);
     key.extend_from_slice(intent.volume_id.as_bytes());
     key.extend_from_slice(&intent.request_epoch.to_be_bytes());
     key.extend_from_slice(intent.operation_id.as_bytes());
