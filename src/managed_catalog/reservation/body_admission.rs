@@ -7,6 +7,8 @@ use crate::ltfs::index::Extent;
 use crate::ltfs::volume::{BodyBatchStart, LtfsVolume};
 
 const SUBTYPE: u8 = 10;
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+mod durable;
 
 #[derive(Clone, Debug)]
 pub(crate) struct BodyAppendAdmission {
@@ -95,6 +97,45 @@ impl BodyAppendAdmission {
         // logical identity, independent of the quota permit assigned by FDB.
         value.extend_from_slice(&encode(&self.original, 0));
         value
+    }
+
+    /// Recover the exact original append range from its versioned row. The
+    /// key supplies the request identity used to verify the reservation hash.
+    fn decode(bytes: &[u8], namespace: Uuid, request_epoch: u64, operation: Uuid) -> Result<Self> {
+        // Version 1: version, batch, 73-byte active route, 50-byte
+        // index identity, partition, block size, start/end, reservation.
+        const HEADER: usize = 169;
+        let corrupt = || CatalogError::Corrupt("原正文准入记录身份或范围");
+        if !(HEADER + 33..=HEADER + 8192).contains(&bytes.len()) || bytes[0] != 1 {
+            return Err(corrupt());
+        }
+        let (original, permit) =
+            decode(&bytes[HEADER..], namespace, request_epoch, operation).map_err(|_| corrupt())?;
+        if permit != 0 {
+            return Err(corrupt());
+        }
+        let batch = uuid_from(&bytes[1..17]).map_err(|_| corrupt())?;
+        let route = routing::decode_active(&bytes[17..90]).map_err(|_| corrupt())?;
+        let index = active_volume::decode_index(original.volume_id, &bytes[90..140])
+            .map_err(|_| corrupt())?;
+        let start = BodyBatchStart {
+            index: crate::ltfs::volume::CommittedIndexConstruct {
+                volume_uuid: index.volume_uuid,
+                generation: index.generation,
+                location: index.location,
+                sha256: index.sha256,
+                incremental: index.incremental,
+            },
+            partition: char::from(bytes[140]),
+            block_size: u32::from_be_bytes(bytes[141..145].try_into().expect("checked header")),
+            block: read_u64(&bytes[145..153]),
+            reservation: crate::scsi::reservation::ReservationKey(read_u64(&bytes[161..169])),
+        };
+        let admission = Self::new(route, batch, &start, &original).map_err(|_| corrupt())?;
+        if admission.end_block != read_u64(&bytes[153..161]) || admission.encode() != bytes {
+            return Err(corrupt());
+        }
+        Ok(admission)
     }
 
     pub(super) async fn require_current(
@@ -213,7 +254,7 @@ mod tests {
     use crate::ltfs::volume::CommittedIndexConstruct;
     use crate::scsi::reservation::ReservationKey;
 
-    fn original() -> (ActiveFileIntent, ActiveLibraryRoute, BodyBatchStart) {
+    pub(super) fn original() -> (ActiveFileIntent, ActiveLibraryRoute, BodyBatchStart) {
         let namespace = Uuid::new_v4();
         let volume = Uuid::new_v4();
         let intent = ActiveFileIntent {
@@ -285,6 +326,39 @@ mod tests {
         );
         start.block = u64::MAX;
         assert!(BodyAppendAdmission::new(route, batch, &start, &intent).is_err());
+    }
+
+    #[test]
+    fn original_admission_can_be_recovered_only_from_exact_versioned_row() {
+        let (intent, route, start) = original();
+        let admission = BodyAppendAdmission::new(route, Uuid::new_v4(), &start, &intent).unwrap();
+        let raw = admission.encode();
+        let decode_row = |raw: &[u8]| {
+            BodyAppendAdmission::decode(
+                raw,
+                intent.namespace,
+                intent.request_epoch,
+                intent.operation_id,
+            )
+        };
+        let recovered = decode_row(&raw).unwrap();
+        assert_eq!(recovered.encode(), raw);
+        assert_eq!(recovered.original, intent);
+        for offset in [0, 140, 141, 153, 160, 169, raw.len() - 1] {
+            let mut corrupt = raw.clone();
+            corrupt[offset] ^= 1;
+            assert!(decode_row(&corrupt).is_err(), "offset {offset}");
+        }
+        assert!(decode_row(&raw[..raw.len() - 1]).is_err());
+        assert!(
+            BodyAppendAdmission::decode(
+                &raw,
+                intent.namespace,
+                intent.request_epoch,
+                Uuid::new_v4()
+            )
+            .is_err()
+        );
     }
 
     #[test]

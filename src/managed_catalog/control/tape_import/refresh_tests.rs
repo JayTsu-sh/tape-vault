@@ -723,5 +723,90 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
             .await
             .is_none()
     );
+    // Reuse the verified loaded route to exercise the experimental original
+    // durable-body registration with actual reservation and writer claims.
+    let epoch = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
+    let current = c
+        .observed_active_volume_index(&serial, volume)
+        .await
+        .unwrap();
+    c.record_drive_write_space(&serial, route, epoch, current, 8 << 30)
+        .await
+        .unwrap();
+    let spec = ActiveUploadSpec {
+        pool_id: pool.id,
+        path: b"/deferred-body".to_vec(),
+        operation_id: Uuid::new_v4(),
+        expected_version: None,
+        size: crate::tape::commands::BATCH_RECORD_BYTES as u64,
+        digest: ContentDigest::Sha256([0x42; 32]),
+    };
+    let intent = c
+        .prepare_active_upload(&serial, route, epoch, "QUEUE1L8", &spec)
+        .await
+        .unwrap();
+    let start = crate::ltfs::volume::BodyBatchStart {
+        index: crate::ltfs::volume::CommittedIndexConstruct {
+            volume_uuid: current.volume_uuid,
+            generation: current.generation,
+            location: current.location,
+            sha256: current.sha256,
+            incremental: current.incremental,
+        },
+        partition: current.location.partition,
+        block_size: crate::tape::commands::BATCH_RECORD_BYTES as u32,
+        block: current.location.start_block + 2,
+        reservation: owner.claim.reservation(),
+    };
+    let admission = BodyAppendAdmission::new(route, Uuid::new_v4(), &start, &intent).unwrap();
+    assert_eq!(
+        c.reserve_active_body_file(&intent, &admission)
+            .await
+            .unwrap(),
+        PublishOutcome::Registered
+    );
+    let mut receipt = crate::managed_catalog::reservation::receipt_stub(&intent);
+    receipt.ltfs_file_uid = 100;
+    assert!(
+        c.fixture_register_durable_body_evidence(&admission, &receipt)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !c.fixture_register_durable_body_evidence(&admission, &receipt)
+            .await
+            .unwrap()
+    );
+    // Take away the original volume-to-reservation reverse index, then
+    // restore it before the independent missing-Q test.
+    let mut reverse = crate::managed_catalog::reservation::volume_prefix(
+        intent.volume_id,
+        intent.volume_generation,
+    );
+    reverse.extend_from_slice(&intent.request_epoch.to_be_bytes());
+    reverse.extend_from_slice(intent.operation_id.as_bytes());
+    let tr = c.db.create_trx().unwrap();
+    tr.clear(&reverse);
+    tr.commit().await.unwrap();
+    assert!(
+        c.fixture_register_durable_body_evidence(&admission, &receipt)
+            .await
+            .is_err()
+    );
+    let tr = c.db.create_trx().unwrap();
+    tr.set(&reverse, intent.namespace.as_bytes());
+    tr.commit().await.unwrap();
+    // Retain the physical range and claims, but remove the original Q row.
+    // Even byte-identical evidence cannot be accepted with missing authority.
+    let tr = c.db.create_trx().unwrap();
+    let mut key = requests::epoch_prefix(b'0', intent.namespace, intent.request_epoch);
+    key.extend_from_slice(intent.operation_id.as_bytes());
+    tr.clear(&key);
+    tr.commit().await.unwrap();
+    assert!(
+        c.fixture_register_durable_body_evidence(&admission, &receipt)
+            .await
+            .is_err()
+    );
     std::fs::remove_dir_all(root).unwrap();
 }

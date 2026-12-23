@@ -889,6 +889,62 @@ impl<'a> LtfsVolume<'a> {
         self.drive.require_exact_position(1, end_block)
     }
 
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    pub(crate) fn freeze_original_body_confirmation(&mut self, error: &TapeError) {
+        self.freeze_after_commit_failure("body_confirmation", error);
+    }
+
+    /// A non-immediate zero-count FILEMARKS barrier for the exact original
+    /// body range. This experimental proof does not publish or change the
+    /// committed index identity. The caller must retain the original intent.
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    pub(crate) fn persist_original_body_append(
+        &mut self,
+        reservation: crate::scsi::reservation::ReservationKey,
+        end_block: u64,
+    ) -> Result<()> {
+        self.ensure_writable()?;
+        if !self.dirty {
+            return Err(TapeError::Refused {
+                reason: "正文屏障必须覆盖当前待提交正文".into(),
+            });
+        }
+        let result = (|| {
+            self.require_body_append_end(reservation, end_block)
+                .map_err(|error| ("body_position", error))?;
+            let response = self
+                .device
+                .execute_no_data(&crate::scsi::cdb::write_filemarks(0), 60_000)
+                .map_err(|error| ("body_barrier", error))?;
+            let clean_sense = response.sense.received_len() == 0
+                || response.sense.current_condition() == Some((0, 0, 0));
+            if !clean_sense
+                || response.sense.ili
+                || response.sense.eom
+                || response.sense.filemark
+                || response.transferred != 0
+            {
+                return Err((
+                    "body_barrier",
+                    TapeError::ScsiCommand {
+                        status: response.status,
+                        sense_key: response.sense.sense_key,
+                        asc: response.sense.asc,
+                        ascq: response.sense.ascq,
+                        sense: Some(Box::new(response.sense)),
+                    },
+                ));
+            }
+            response
+                .require_good()
+                .map_err(|error| ("body_barrier", error))?;
+            self.require_body_append_end(reservation, end_block)
+                .map_err(|error| ("body_position_after", error))?;
+            Ok(())
+        })();
+        self.finish_commit(result)
+    }
+
     /// S4 index identity from the last successful sync or a verified mount.
     /// A failed/indeterminate commit never advances this published identity.
     pub fn committed_index_construct(&self) -> CommittedIndexConstruct {
