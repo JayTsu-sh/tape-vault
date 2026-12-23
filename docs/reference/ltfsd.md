@@ -4,7 +4,7 @@
 
 本页由 `tools/generate-cli-reference.py` 从实际构建产物递归采集 `--help` 生成，不表示所有服务模式均支持所有命令，也不表示列出的操作均已完成硬件验收。可选命令随构建特性变化，下面的帮助为本次构建内容。
 
-构建产物 SHA256：`f876c201a252426675942d1564f90e90265d2bf7e801bd56a1c40f9ce80dca95`。共 1 个帮助入口。
+构建产物 SHA256：`b17429c049125b60d484e965f0712572d73824ac27a1ad30e91e9f09a9a61ecd`。共 1 个帮助入口。
 
 ## 目录
 
@@ -36,10 +36,22 @@ Options:
           已发起且结果未知的原加载操作 UUID
       --confirm-acquire-commands-drained
           确认全部执行器和外部应用已停机，设备上的原命令已经排空
+      --offline-sg-path <PATH>
+          离线核验时允许实时查询这些 /dev/sgN 路径的身份，路径可重复指定
+      --offline-sg-exclude-path <PATH>
+          离线核验时授权用 INQUIRY 确认这些 /dev/sgN 路径属于范围外设备
       --handoff-namespace <HANDOFF_NAMESPACE>
           原交还或加载所属的 FDB namespace
       --verify-release-operation <UUID>
           已发起且待核验的原交还操作 UUID
+      --apply-shared-ie-layout-offline <SERIAL>
+          在原整库交还完成并排空设备命令后，核验并发布原共享 I/E 布局申请
+      --shared-ie-layout-operation <UUID>
+          可信网关受理的原共享 I/E 布局申请 UUID
+      --shared-ie-layout-authorization <FILE>
+          可信网关的 JSON 配置，用于核对管理域和原操作者当前权限
+      --confirm-layout-commands-drained
+          确认所有设备访问已停止，原命令已排空，发布前保持离线
       --activate-logical-library-offline <SERIAL>
           已登记设备范围的物理库在完成整库交还后预览逻辑库离线启用
       --logical-library-namespace <UUID>
@@ -60,6 +72,8 @@ Options:
           逐驱动器只读文件服务及池运维，按需装卸磁带
       --fdb-owner-writable
           逐驱动器读写服务，向已归属卷提交上传并恢复原批次
+      --shared-ie-gateway-config <FILE>
+          共享 I/E 可信 Unix 网关的 JSON 配置
       --fdb-s3
           在独立 S3 端口提供 FDB 对象访问；写操作要求可写 owner，可共用受管理 VIP
       --fdb-read-index-mib <FDB_READ_INDEX_MIB>
@@ -84,6 +98,10 @@ Options:
           客户端接口（HTTP）的监听地址。不给则不开
       --s3-listen <S3_LISTEN>
           匿名 S3 HTTP 监听地址（path-style）；须启用 FDB owner 与 --fdb-s3
+      --s3-max-inflight <S3_MAX_INFLIGHT>
+          本节点 S3 在途请求上限（1 到 256，默认 8）
+      --config <PATH>
+          节点动态配置文件，每秒检查一次，支持 s3-max-inflight
       --s3-port <S3_PORT>
           各节点 S3 端口，主机取自 --peer；须与各节点 --s3-listen 的端口一致 [default: 7402]
       --http-vip <HTTP_VIP>
