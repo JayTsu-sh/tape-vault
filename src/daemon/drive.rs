@@ -1735,7 +1735,9 @@ impl Worker {
                         let _ = reply.send(Err(result));
                         continue;
                     }
-                    use super::executor::write_queue::{QueuedWrite, collect_for};
+                    use super::executor::write_queue::{
+                        QueuedWrite, RollingWriteQueue, collect_for,
+                    };
                     let writes = collect_for(
                         QueuedWrite {
                             request: *intent,
@@ -1751,9 +1753,18 @@ impl Worker {
                         .owner
                         .as_ref()
                         .map(|owner| (round, epoch, owner.volume));
-                    if let Some(reason) =
-                        runtime.block_on(Box::pin(self.write_loaded(drive, permit, writes)))
-                    {
+                    let mut rolling = RollingWriteQueue::new(
+                        &requests,
+                        &mut deferred,
+                        self.files.policy(),
+                        (round, epoch),
+                    );
+                    if let Some(reason) = runtime.block_on(Box::pin(self.write_loaded(
+                        drive,
+                        permit,
+                        writes,
+                        Some(&mut rolling),
+                    ))) {
                         stopped_writer = binding;
                         permit.close(round);
                         if let Some(old) = active.take() {

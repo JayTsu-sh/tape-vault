@@ -550,6 +550,17 @@ pub(super) async fn require_initial_group_at(
     Ok(())
 }
 
+/// A rolling extension requires the entire original open group, with no
+/// already registered durable proof or immutable member manifest.
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(super) async fn require_open_group_at(
+    tr: &Transaction,
+    previous: &[&BodyAppendAdmission],
+) -> Result<()> {
+    require_exact_group_at(tr, previous).await?;
+    require_initial_group_at(tr, previous).await
+}
+
 /// The current volume generation may contain only the original members of
 /// this open deferred group, never ordinary or upgraded reservations.
 #[cfg(any(test, feature = "hardware-fault-tests"))]

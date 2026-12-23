@@ -788,6 +788,40 @@ impl ManagedCatalog {
         Ok(())
     }
 
+    /// Extend only an exact open original group at a file boundary. A lost
+    /// extension response retains the original group; callers must not write
+    /// the new member without the successful reservation result.
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    pub(crate) async fn extend_active_deferred_group(
+        &self,
+        previous: &[BodyAppendAdmission],
+        next: &BodyAppendAdmission,
+    ) -> Result<()> {
+        let mut expected = previous.iter().collect::<Vec<_>>();
+        let tr = self.db.create_trx()?;
+        body_admission::require_open_group_at(&tr, &expected).await?;
+        expected.push(next);
+        body_admission::validate_ordered_group(&expected)?;
+        let intent = next.original();
+        validate_active_file_intent(intent)?;
+        if !next.is_grouped()
+            || Self::reserve_active_file_at(
+                &tr,
+                intent,
+                control::reclaim::ReclaimProtocolContext::Single,
+                Some(next),
+                true,
+            )
+            .await?
+                != PublishOutcome::Registered
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        body_admission::require_exact_group_at(&tr, &expected).await?;
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(())
+    }
+
     pub(crate) async fn reserve_reclaim_group_file(
         &self,
         intent: &ActiveFileIntent,

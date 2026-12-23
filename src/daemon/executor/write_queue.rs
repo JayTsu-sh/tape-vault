@@ -226,6 +226,79 @@ fn compatible(batch: &[QueuedWrite], next: &ActiveFileRequest) -> bool {
         })
 }
 
+/// The drive actor may accept a ready staged request at a physical file
+/// boundary. Retain the first incompatible, read or control message in the
+/// normal deferred slot, and never wait for a future request here.
+pub(in crate::daemon) struct RollingWriteQueue<'a> {
+    receiver: &'a Receiver<ExecRequest>,
+    deferred: &'a mut Option<ExecRequest>,
+    policy: super::super::file_service::BatchPolicy,
+    drive: (u64, u64),
+}
+
+impl<'a> RollingWriteQueue<'a> {
+    pub(in crate::daemon) fn new(
+        receiver: &'a Receiver<ExecRequest>,
+        deferred: &'a mut Option<ExecRequest>,
+        policy: super::super::file_service::BatchPolicy,
+        drive: (u64, u64),
+    ) -> Self {
+        Self {
+            receiver,
+            deferred,
+            policy,
+            drive,
+        }
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(in crate::daemon) fn take_ready(
+        &mut self,
+        group: &[QueuedWrite],
+        eligible: impl FnOnce(&ActiveFileRequest) -> bool,
+    ) -> Option<QueuedWrite> {
+        if self.deferred.is_some()
+            || group.len()
+                >= self
+                    .policy
+                    .max_files
+                    .clamp(1, crate::managed_catalog::MAX_DEFERRED_GROUP_FILES)
+        {
+            return None;
+        }
+        let bytes = group.iter().try_fold(0u64, |sum, write| {
+            sum.checked_add(write.request.expected_size)
+        })?;
+        let next = self.receiver.try_recv().ok()?;
+        match next {
+            ExecRequest::WriteLoadedDrive {
+                round,
+                epoch,
+                intent,
+                body,
+                reply,
+            } if (round, epoch) == self.drive
+                && body.file().is_some()
+                && compatible(group, &intent)
+                && bytes
+                    .checked_add(intent.expected_size)
+                    .is_some_and(|total| total <= self.policy.max_bytes)
+                && eligible(&intent) =>
+            {
+                Some(QueuedWrite {
+                    request: *intent,
+                    body,
+                    reply,
+                })
+            }
+            other => {
+                *self.deferred = Some(other);
+                None
+            }
+        }
+    }
+}
+
 pub(in crate::daemon) fn collect_for(
     first: QueuedWrite,
     rx: &Receiver<ExecRequest>,
@@ -426,6 +499,74 @@ mod tests {
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut reader, &mut bytes).unwrap();
         assert_eq!(bytes, vec![2; crate::tape::commands::BATCH_RECORD_BYTES]);
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    #[test]
+    fn rolling_queue_accepts_only_the_ready_compatible_prefix_without_waiting() {
+        let first = queued(None, 3);
+        let (tx, rx) = channel();
+        let mut deferred = None;
+        let mut group = vec![first];
+        let second = queued(Some(&group[0].request), 4);
+        let second_id = second.request.operation_id;
+        enqueue(&tx, second);
+        tx.send(ExecRequest::Stop {
+            round: Some(DRIVE.0),
+            reason: "control boundary".into(),
+        })
+        .unwrap();
+        let third = queued(Some(&group[0].request), 5);
+        let third_id = third.request.operation_id;
+        enqueue(&tx, third);
+        let mut rolling = RollingWriteQueue::new(&rx, &mut deferred, BatchPolicy::default(), DRIVE);
+        let second = rolling.take_ready(&group, |_| true).unwrap();
+        assert_eq!(second.request.operation_id, second_id);
+        group.push(second);
+        assert!(rolling.take_ready(&group, |_| true).is_none());
+        assert!(rolling.take_ready(&group, |_| true).is_none());
+        assert!(matches!(deferred, Some(ExecRequest::Stop { .. })));
+        match rx.try_recv().unwrap() {
+            ExecRequest::WriteLoadedDrive { intent, .. } => {
+                assert_eq!(intent.operation_id, third_id)
+            }
+            _ => panic!("control boundary consumed following request"),
+        }
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    #[test]
+    fn rolling_queue_preserves_over_budget_or_direct_head() {
+        let first = queued(None, 3);
+        let (tx, rx) = channel();
+        let mut deferred = None;
+        let group = vec![first];
+        let over = queued(Some(&group[0].request), 6);
+        let over_id = over.request.operation_id;
+        enqueue(&tx, over);
+        let mut rolling = RollingWriteQueue::new(
+            &rx,
+            &mut deferred,
+            BatchPolicy {
+                max_bytes: 8,
+                ..BatchPolicy::default()
+            },
+            DRIVE,
+        );
+        assert!(rolling.take_ready(&group, |_| true).is_none());
+        assert!(
+            matches!(deferred.take(), Some(ExecRequest::WriteLoadedDrive { intent, .. }) if intent.operation_id == over_id)
+        );
+        let mut direct = queued(Some(&group[0].request), 4);
+        let (body, _sender) = WriteBody::stream();
+        direct.body = body;
+        let direct_id = direct.request.operation_id;
+        enqueue(&tx, direct);
+        let mut rolling = RollingWriteQueue::new(&rx, &mut deferred, BatchPolicy::default(), DRIVE);
+        assert!(rolling.take_ready(&group, |_| true).is_none());
+        assert!(
+            matches!(deferred, Some(ExecRequest::WriteLoadedDrive { intent, .. }) if intent.operation_id == direct_id)
+        );
     }
 
     #[test]
