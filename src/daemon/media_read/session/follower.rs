@@ -108,6 +108,10 @@ impl<'a> Follower<'a> {
         if source.placement().pool_id != *pool
             || source.copy().size != LENGTH
             || source.copy().media.is_some()
+            || matches!(
+                source.copy().origin,
+                crate::managed_catalog::CopyOrigin::DeferredBody { .. }
+            )
             || source.needs_marker_upgrade()
             || !matches!(source.copy().content_digest, ContentDigest::Sha256(_))
         {

@@ -739,7 +739,9 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
         operation_id: Uuid::new_v4(),
         expected_version: None,
         size: crate::tape::commands::BATCH_RECORD_BYTES as u64,
-        digest: ContentDigest::Sha256([0x42; 32]),
+        digest: ContentDigest::Sha256(
+            sha2::Sha256::digest(vec![0x42; crate::tape::commands::BATCH_RECORD_BYTES]).into(),
+        ),
     };
     let intent = c
         .prepare_active_upload(&serial, route, epoch, "QUEUE1L8", &spec)
@@ -802,6 +804,7 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
     let tr = c.db.create_trx().unwrap();
     let mut key = requests::epoch_prefix(b'0', intent.namespace, intent.request_epoch);
     key.extend_from_slice(intent.operation_id.as_bytes());
+    let saved = tr.get(&key, false).await.unwrap().unwrap();
     tr.clear(&key);
     tr.commit().await.unwrap();
     assert!(
@@ -809,5 +812,110 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
             .await
             .is_err()
     );
+    let tr = c.db.create_trx().unwrap();
+    tr.set(&key, &saved);
+    tr.commit().await.unwrap();
+
+    // Synthetic member proof only. Exercise the same FDB logical publication
+    // transaction and ordinary read planning, without claiming device I/O.
+    let path = pool_catalog_path(pool.id, &spec.path).unwrap();
+    c.fixture_toggle_deferred_digest_page(&intent)
+        .await
+        .unwrap();
+    assert!(c.fixture_publish_deferred_body(&intent).await.is_err());
+    c.fixture_toggle_deferred_digest_page(&intent)
+        .await
+        .unwrap();
+    assert!(
+        c.resolve_active_read_source_for_drive(&serial, &path, route, &owner)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        c.fixture_publish_deferred_body(&intent).await.unwrap(),
+        PublishOutcome::Applied(1)
+    );
+    assert_eq!(
+        c.fixture_publish_deferred_body(&intent).await.unwrap(),
+        PublishOutcome::AlreadyApplied(1)
+    );
+    c.fixture_toggle_deferred_digest_page(&intent)
+        .await
+        .unwrap();
+    assert!(c.fixture_publish_deferred_body(&intent).await.is_err());
+    c.fixture_toggle_deferred_digest_page(&intent)
+        .await
+        .unwrap();
+    let source = c
+        .resolve_active_read_source_for_drive(&serial, &path, route, &owner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(source.copy().volume_generation, 0);
+    assert!(matches!(
+        source.copy().origin,
+        CopyOrigin::DeferredBody { .. }
+    ));
+    assert_eq!(source.source, current);
+    let layout = source.body_layout(&c, 1 << 20).await.unwrap().unwrap();
+    assert_eq!(layout.extents()[0].start_block, start.block);
+    let binding = source.layout_binding().unwrap();
+    c.require_current_read_copy(&serial, route, &owner, binding)
+        .await
+        .unwrap();
+    let checksums = c
+        .read_range_checksums(binding, 0, spec.size)
+        .await
+        .unwrap()
+        .unwrap();
+    let ContentDigest::Sha256(expected) = spec.digest else {
+        unreachable!()
+    };
+    assert_eq!(checksums.digests, vec![expected]);
+    c.fixture_toggle_deferred_debt_base(&intent).await.unwrap();
+    assert!(
+        c.resolve_active_read_source_for_drive(&serial, &path, route, &owner)
+            .await
+            .is_err()
+    );
+    assert!(c.read_range_checksums(binding, 0, spec.size).await.is_err());
+    c.fixture_toggle_deferred_debt_base(&intent).await.unwrap();
+    assert_eq!(
+        c.observed_active_volume_index(&serial, volume)
+            .await
+            .unwrap(),
+        current
+    );
+    assert!(
+        source
+            .clone()
+            .plan_read(std::path::Path::new("/nonexistent-deferred-index"))
+            .is_err()
+    );
+    let tr = c.db.create_trx().unwrap();
+    assert!(tr.get(&key, false).await.unwrap().is_some());
+    c.fixture_remove_deferred_digest_page(&intent)
+        .await
+        .unwrap();
+    assert!(c.read_range_checksums(binding, 0, spec.size).await.is_err());
+    assert!(
+        c.resolve_active_read_source_for_drive(&serial, &path, route, &owner)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    c.fixture_remove_deferred_body_proof(&intent).await.unwrap();
+    assert!(
+        c.resolve_active_read_source_for_drive(&serial, &path, route, &owner)
+            .await
+            .is_err()
+    );
+    assert!(
+        c.require_current_read_copy(&serial, route, &owner, binding)
+            .await
+            .is_err()
+    );
+    assert!(c.read_range_checksums(binding, 0, spec.size).await.is_err());
     std::fs::remove_dir_all(root).unwrap();
 }

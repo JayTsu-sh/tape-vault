@@ -9,6 +9,8 @@ use crate::ltfs::volume::{BodyBatchStart, LtfsVolume};
 const SUBTYPE: u8 = 10;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 mod durable;
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(in crate::managed_catalog) use durable::{DeferredBodySource, deferred_body_source_at};
 
 #[derive(Clone, Debug)]
 pub(crate) struct BodyAppendAdmission {

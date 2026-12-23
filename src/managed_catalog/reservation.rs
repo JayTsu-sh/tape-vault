@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 mod body_admission;
 pub(crate) use body_admission::BodyAppendAdmission;
 use body_admission::VerifiedBodyAppend;
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(in crate::managed_catalog) use body_admission::{DeferredBodySource, deferred_body_source_at};
 
 fn reservation_key(intent: &ActiveFileIntent) -> Vec<u8> {
     let mut out = requests::epoch_prefix(b'0', intent.namespace, intent.request_epoch);

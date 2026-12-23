@@ -5,6 +5,12 @@ pub enum CopyOrigin {
     FileRequest {
         request_epoch: u64,
     },
+    /// Immutable original body proof, independent of a physical LTFS index.
+    DeferredBody {
+        request_epoch: u64,
+        operation: Uuid,
+        proof: [u8; 32],
+    },
     Imported,
     NodeLink {
         management_epoch: u64,
@@ -15,7 +21,9 @@ pub enum CopyOrigin {
 impl CopyOrigin {
     pub(super) fn receipt_epoch(self) -> Option<u64> {
         match self {
-            Self::FileRequest { request_epoch } => Some(request_epoch),
+            Self::FileRequest { request_epoch } | Self::DeferredBody { request_epoch, .. } => {
+                Some(request_epoch)
+            }
             Self::Imported | Self::NodeLink { .. } => None,
         }
     }
@@ -24,6 +32,16 @@ impl CopyOrigin {
         match self {
             Self::FileRequest { request_epoch: 0 } => {
                 Err(CatalogError::Corrupt("副本文件请求代次为零"))
+            }
+            Self::DeferredBody { .. } if !cfg!(any(test, feature = "hardware-fault-tests")) => {
+                Err(CatalogError::Invalid("延迟正文副本协议尚未启用"))
+            }
+            Self::DeferredBody {
+                request_epoch,
+                operation,
+                proof,
+            } if request_epoch == 0 || operation.is_nil() || proof == [0; 32] => {
+                Err(CatalogError::Corrupt("延迟正文副本来源身份无效"))
             }
             Self::NodeLink {
                 management_epoch,
@@ -41,6 +59,16 @@ impl CopyOrigin {
             Self::FileRequest { request_epoch } => {
                 bytes.push(1);
                 bytes.extend_from_slice(&request_epoch.to_be_bytes());
+            }
+            Self::DeferredBody {
+                request_epoch,
+                operation,
+                proof,
+            } => {
+                bytes.push(4);
+                bytes.extend_from_slice(&request_epoch.to_be_bytes());
+                bytes.extend_from_slice(operation.as_bytes());
+                bytes.extend_from_slice(&proof);
             }
             Self::Imported => bytes.push(2),
             Self::NodeLink {
@@ -115,6 +143,11 @@ impl Reader<'_> {
             1 => CopyOrigin::FileRequest {
                 request_epoch: self.u64()?,
             },
+            4 => CopyOrigin::DeferredBody {
+                request_epoch: self.u64()?,
+                operation: self.uuid()?,
+                proof: self.fixed()?,
+            },
             2 => CopyOrigin::Imported,
             3 => CopyOrigin::NodeLink {
                 management_epoch: self.u64()?,
@@ -137,6 +170,24 @@ fn validate(copy: &PhysicalCopy) -> Result<()> {
     if copy.version == 0 || copy.ltfs_file_uid == 0 {
         return Err(CatalogError::Corrupt("物理副本版本或数据 UID 为零"));
     }
+    copy.origin.validate()?;
+    if matches!(copy.origin, CopyOrigin::DeferredBody { .. }) {
+        if !cfg!(any(test, feature = "hardware-fault-tests")) {
+            return Err(CatalogError::Invalid("延迟正文副本协议尚未启用"));
+        }
+        if copy.volume_id.is_nil()
+            || copy.volume_scan_id.is_nil()
+            || copy.volume_generation != 0
+            || copy.media.is_some()
+            || copy.size == 0
+            || !matches!(copy.content_digest, ContentDigest::Sha256(_))
+        {
+            return Err(CatalogError::Corrupt(
+                "延迟正文副本不得声明物理索引代次或原生介质来源",
+            ));
+        }
+        return Ok(());
+    }
     validate_scan(
         copy.volume_id,
         VolumeScan {
@@ -145,7 +196,6 @@ fn validate(copy: &PhysicalCopy) -> Result<()> {
         },
     )
     .map_err(|_| CatalogError::Corrupt("物理副本卷或扫描身份无效"))?;
-    copy.origin.validate()?;
     if let Some(media) = &copy.media {
         validate_media(media, copy.ltfs_file_uid)
             .map_err(|_| CatalogError::Corrupt("物理副本介质来源无效"))?;
@@ -172,7 +222,11 @@ fn validate(copy: &PhysicalCopy) -> Result<()> {
 
 pub(super) fn encode_physical_copy(copy: &PhysicalCopy) -> Result<Vec<u8>> {
     validate(copy)?;
-    let mut out = b"R1".to_vec();
+    let mut out = if matches!(copy.origin, CopyOrigin::DeferredBody { .. }) {
+        b"R2".to_vec()
+    } else {
+        b"R1".to_vec()
+    };
     out.extend_from_slice(&copy.version.to_be_bytes());
     out.extend_from_slice(copy.volume_id.as_bytes());
     out.extend_from_slice(&copy.volume_generation.to_be_bytes());
@@ -204,8 +258,9 @@ pub(super) fn encode_physical_copy(copy: &PhysicalCopy) -> Result<Vec<u8>> {
 
 pub(super) fn decode_copy(bytes: &[u8]) -> Result<PhysicalCopy> {
     let mut reader = Reader { bytes, at: 0 };
-    if reader.fixed::<2>()? != *b"R1" {
-        return Err(CatalogError::Corrupt("物理副本必须使用 R1 格式"));
+    let format = reader.fixed::<2>()?;
+    if !matches!(&format, b"R1" | b"R2") {
+        return Err(CatalogError::Corrupt("物理副本记录格式未知"));
     }
     let version = reader.u64()?;
     let volume_id = reader.uuid()?;
@@ -222,6 +277,9 @@ pub(super) fn decode_copy(bytes: &[u8]) -> Result<PhysicalCopy> {
     };
     let content_digest = ContentDigest::decode_compact(tag, reader.take(length)?)?;
     let origin = reader.origin()?;
+    if (format == *b"R2") != matches!(origin, CopyOrigin::DeferredBody { .. }) {
+        return Err(CatalogError::Corrupt("物理副本来源与记录格式不一致"));
+    }
     let kind = reader.byte()?;
     let media = match kind {
         0 => None,
@@ -271,8 +329,8 @@ pub(super) fn decode_stored_copy(bytes: &[u8]) -> Result<StoredCopy> {
         let version = reader.u64()?;
         let origin = reader.origin()?;
         reader.finish()?;
-        if version == 0 {
-            return Err(CatalogError::Corrupt("回收副本版本为零"));
+        if version == 0 || matches!(origin, CopyOrigin::DeferredBody { .. }) {
+            return Err(CatalogError::Corrupt("回收副本版本或原正文来源无效"));
         }
         Ok(StoredCopy::Reclaimed { version, origin })
     } else {
@@ -312,6 +370,39 @@ mod tests {
                 native_symlink: kind == 3,
             }),
         }
+    }
+
+    #[test]
+    fn deferred_body_copy_has_explicit_source_and_no_index_generation() {
+        let origin = CopyOrigin::DeferredBody {
+            request_epoch: 7,
+            operation: Uuid::new_v4(),
+            proof: [0x42; 32],
+        };
+        let mut value = fixture(origin, 0);
+        value.volume_generation = 0;
+        value.size = 8 << 20;
+        let raw = encode_physical_copy(&value).unwrap();
+        assert!(raw.starts_with(b"R2"));
+        assert_eq!(decode_copy(&raw).unwrap(), value);
+        for end in 0..raw.len() {
+            assert!(decode_copy(&raw[..end]).is_err());
+        }
+        let mut old_format = raw;
+        old_format[1] = b'1';
+        assert!(decode_copy(&old_format).is_err());
+        value.volume_generation = 1;
+        assert!(encode_physical_copy(&value).is_err());
+        value.volume_generation = 0;
+        value.content_digest = ContentDigest::Unknown;
+        assert!(encode_physical_copy(&value).is_err());
+        value.content_digest = ContentDigest::Sha256([1; 32]);
+        value.origin = CopyOrigin::DeferredBody {
+            request_epoch: 7,
+            operation: Uuid::nil(),
+            proof: [0x42; 32],
+        };
+        assert!(encode_physical_copy(&value).is_err());
     }
 
     #[test]
