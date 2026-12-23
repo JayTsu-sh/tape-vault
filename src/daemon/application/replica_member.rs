@@ -324,7 +324,7 @@ impl<'a> MemberWriter<'a> {
                     round,
                     epoch,
                     intent: Box::new(identity),
-                    file,
+                    body: file.into(),
                     reply,
                 })
             })

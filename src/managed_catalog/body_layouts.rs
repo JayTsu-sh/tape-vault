@@ -36,7 +36,8 @@ pub(super) use range_checksums::store_upload_digests_at;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(crate) use range_checksums::{DeferredUploadDigests, VerifiedDeferredDigests};
 pub(crate) use range_checksums::{
-    RANGE_CHUNK_BYTES, RangeChecksumBuilder, RangeChecksums, UploadChunkDigests,
+    MAX_UPLOAD_DIGEST_BYTES, RANGE_CHUNK_BYTES, RangeChecksumBuilder, RangeChecksums,
+    UploadChunkDigests,
 };
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(in crate::managed_catalog) use range_checksums::{

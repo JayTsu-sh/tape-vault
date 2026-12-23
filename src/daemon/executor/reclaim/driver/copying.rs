@@ -99,7 +99,9 @@ impl Copy<'_> {
         }
         let uploads = [crate::daemon::media_write::ActiveMediaUpload {
             intent: intent.clone(),
-            spool: format!("/proc/self/fd/{}", file.as_raw_fd()).into(),
+            source: crate::daemon::media_write::UploadSource::Spool(
+                format!("/proc/self/fd/{}", file.as_raw_fd()).into(),
+            ),
         }];
         let committed = crate::daemon::media_write::commit_active_media_batch(
             catalog,

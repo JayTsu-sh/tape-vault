@@ -6,6 +6,7 @@ pub(crate) const RANGE_CHUNK_BYTES: u64 = 2 << 20;
 const DIGESTS_PER_PAGE: usize = CHUNK_BYTES / 32;
 // Keep the atomic metadata publication well below the transaction byte limit.
 const MAX_DIGESTS: usize = (1 << 20) / 32;
+pub(crate) const MAX_UPLOAD_DIGEST_BYTES: u64 = MAX_DIGESTS as u64 * RANGE_CHUNK_BYTES;
 const RANGE_CHECKSUM_SUBTYPE: u8 = 9;
 const UPLOAD_DIGEST_TAG: u8 = 1;
 

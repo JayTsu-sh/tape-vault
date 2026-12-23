@@ -56,7 +56,51 @@ mod s4_gate;
 #[derive(Debug)]
 pub struct ActiveMediaUpload {
     pub intent: ActiveFileIntent,
-    pub spool: PathBuf,
+    pub source: UploadSource,
+}
+
+#[derive(Debug)]
+pub enum UploadSource {
+    Spool(PathBuf),
+    Direct(crate::daemon::executor::write_queue::DirectBody),
+}
+
+impl From<PathBuf> for UploadSource {
+    fn from(path: PathBuf) -> Self {
+        Self::Spool(path)
+    }
+}
+
+impl UploadSource {
+    pub(in crate::daemon) fn is_direct(&self) -> bool {
+        match self {
+            Self::Spool(_) => false,
+            Self::Direct(_) => true,
+        }
+    }
+
+    fn open_spool(&self) -> std::io::Result<File> {
+        match self {
+            Self::Spool(path) => File::open(path),
+            Self::Direct(_) => Err(std::io::Error::other("直接上传不能进入普通暂存路径")),
+        }
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    fn require_live(&self) -> std::io::Result<()> {
+        match self {
+            Self::Spool(_) => Ok(()),
+            Self::Direct(body) => body.require_live(),
+        }
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    fn open_body(&self) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        match self {
+            Self::Spool(path) => Ok(Box::new(BufReader::new(File::open(path)?))),
+            Self::Direct(body) => body.open(),
+        }
+    }
 }
 
 pub struct ActiveMediaRecovered<'a> {
@@ -1572,16 +1616,17 @@ pub(in crate::daemon) async fn append_deferred_active_file(
         max_attributes_bytes,
     )
     .await?;
-    let admission =
-        BodyAppendAdmission::new_deferred(route, batch, &volume.body_append_start()?, intent)
-            .map_err(|e| catalog_error("延迟正文原范围", e))?;
+    let start = volume.body_append_start()?;
+    let admission = BodyAppendAdmission::new_deferred(route, batch, &start, intent)
+        .map_err(|e| catalog_error("延迟正文原范围", e))?;
     // Validate the supported digest stream before reserving and writing media.
     let mut reader = crate::managed_catalog::DeferredUploadDigests::new(
-        BufReader::new(File::open(&upload.spool)?),
+        upload.source.open_body()?,
         intent.expected_size,
         intent.expected_digest,
     )
     .map_err(|e| catalog_error("延迟正文摘要", e))?;
+    upload.source.require_live()?;
     expect_outcome(
         "延迟正文原预约",
         catalog
@@ -1596,19 +1641,41 @@ pub(in crate::daemon) async fn append_deferred_active_file(
         Ok("4") => 4,
         _ => 8,
     };
-    volume.append_managed_file(
+    if upload.source.is_direct() {
+        volume.set_hash_policy(crate::ltfs::volume::HashPolicy {
+            md5: true,
+            sha256: true,
+        });
+    }
+    volume.append_deferred_managed_file(
         path,
         &mut reader,
         metadata[0].as_ref(),
         intent.expected_size,
         cap,
+        start.reservation,
     )?;
-    let digests = reader
-        .finish()
-        .map_err(|e| catalog_error("延迟正文摘要确认", e))?;
-    let prepared = prepare_active_file(&volume, path, intent)
-        .map_err(|e| catalog_error("延迟正文物理收据", e))?;
-    let written = admission.require_written(&volume, path, &prepared.receipt)?;
+    let digests = match reader.finish() {
+        Ok(digests) => digests,
+        Err(error) => {
+            volume.retain_deferred_body_attempt(start.reservation);
+            return Err(catalog_error("延迟正文摘要确认", error));
+        }
+    };
+    let prepared = match prepare_active_file(&volume, path, intent) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            volume.retain_deferred_body_attempt(start.reservation);
+            return Err(catalog_error("延迟正文物理收据", error));
+        }
+    };
+    let written = match admission.require_written(&volume, path, &prepared.receipt) {
+        Ok(written) => written,
+        Err(error) => {
+            volume.retain_deferred_body_attempt(start.reservation);
+            return Err(error);
+        }
+    };
     catalog
         .register_deferred_body(written, &mut volume, &digests)
         .await?;
@@ -1763,7 +1830,7 @@ async fn commit_active_media_batch_in<'a>(
             &[PublishOutcome::Registered],
         )?;
         let mut spool = UploadChunkDigests::new(
-            BufReader::new(File::open(&upload.spool)?),
+            BufReader::new(upload.source.open_spool()?),
             upload.intent.expected_size,
             upload.intent.expected_digest,
         );
@@ -2190,11 +2257,11 @@ mod sealed_full_audit_tests {
         let mut uploads = [
             ActiveMediaUpload {
                 intent: intent.clone(),
-                spool: PathBuf::new(),
+                source: PathBuf::new().into(),
             },
             ActiveMediaUpload {
                 intent: other,
-                spool: PathBuf::new(),
+                source: PathBuf::new().into(),
             },
         ];
         let batch = Uuid::new_v4();

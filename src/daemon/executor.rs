@@ -231,7 +231,7 @@ pub enum ExecRequest {
         round: u64,
         epoch: u64,
         intent: Box<crate::managed_catalog::ActiveFileRequest>,
-        file: std::fs::File,
+        body: write_queue::WriteBody,
         reply: Sender<std::result::Result<u64, ReadError>>,
     },
     #[cfg(feature = "fdb")]
@@ -400,6 +400,44 @@ pub(super) mod writing;
 
 #[cfg(feature = "fdb")]
 pub(super) mod write_queue;
+
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) fn fixture_direct_reader(
+    data: Vec<u8>,
+    abort_after_write: Option<Box<dyn Fn() -> bool + Send>>,
+) -> (Box<dyn std::io::Read + Send>, std::thread::JoinHandle<()>) {
+    let (body, sender) = write_queue::WriteBody::stream();
+    let producer = std::thread::spawn(move || {
+        futures_executor::block_on(async {
+            for record in data.chunks(crate::tape::commands::BATCH_RECORD_BYTES) {
+                sender.send_record(record.to_vec()).await.unwrap();
+                if let Some(written) = &abort_after_write {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !written() {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "simulated first WRITE did not start"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    return;
+                }
+            }
+            sender.finish().await.unwrap();
+        });
+    });
+    let crate::daemon::media_write::UploadSource::Direct(body) = body.media_source() else {
+        panic!("direct input")
+    };
+    (body.open().unwrap(), producer)
+}
+
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) fn fixture_cancelled_direct_prime() -> std::io::Result<()> {
+    let (body, sender) = write_queue::WriteBody::stream();
+    drop(sender);
+    body.prime_direct()
+}
 
 #[cfg(feature = "fdb")]
 pub(in crate::daemon) mod assign;

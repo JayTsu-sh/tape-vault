@@ -262,7 +262,7 @@ async fn write_local(
             round,
             epoch,
             intent: Box::new(intent),
-            file,
+            body: file.into(),
             reply,
         });
         if result.is_ok()

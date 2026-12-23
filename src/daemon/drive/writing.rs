@@ -1,6 +1,9 @@
 //! Reuses the Active media commit protocol under the exact loaded drive owner.
 use super::*;
-use crate::daemon::executor::{operation_guard::Guard, write_queue::QueuedWrite};
+use crate::daemon::executor::{
+    operation_guard::Guard,
+    write_queue::{QueuedWrite, WriteBody},
+};
 use crate::daemon::media_write::{
     ActiveMediaUpload, commit_active_drive_media_batch, publish_active_media_batch,
     reconcile_active_media_on_takeover,
@@ -11,7 +14,6 @@ use crate::managed_catalog::{
     ActiveUploadSpec, CatalogError, PublishOutcome,
 };
 use std::collections::VecDeque;
-use std::os::fd::AsRawFd;
 
 impl Worker {
     pub(super) async fn recover_writer(
@@ -264,7 +266,11 @@ impl Worker {
         &self,
         request: &ActiveFileRequest,
         volume: uuid::Uuid,
+        body: &WriteBody,
     ) -> ReadError {
+        if body.file().is_none() {
+            return ReadError::Busy("直接上传未进入写带批次，请重新提交正文".into());
+        }
         match super::super::drive_upload_spool::defer(self.files.spool_dir(), request, volume) {
             Ok(()) => ReadError::Deferred,
             Err(error) => ReadError::Lost(format!("无法保存原上传等待记录：{error}")),
@@ -358,7 +364,7 @@ impl Worker {
                 permit,
                 vec![QueuedWrite {
                     request: queued.request,
-                    file,
+                    body: file.into(),
                     reply,
                 }],
             )
@@ -388,7 +394,7 @@ impl Worker {
                     for write in std::iter::once(first).chain(pending) {
                         let response = before.map_or_else(
                             || ReadError::Lost(error.to_string()),
-                            |(_, volume)| self.defer_upload(&write.request, volume),
+                            |(_, volume)| self.defer_upload(&write.request, volume, &write.body),
                         );
                         let _ = write.reply.send(Err(response));
                     }
@@ -401,9 +407,11 @@ impl Worker {
                     || self.require_current_mount(active).await.is_err())
             {
                 for write in std::iter::once(first).chain(pending) {
-                    let _ = write
-                        .reply
-                        .send(Err(self.defer_upload(&write.request, volume)));
+                    let _ = write.reply.send(Err(self.defer_upload(
+                        &write.request,
+                        volume,
+                        &write.body,
+                    )));
                 }
                 return None;
             }
@@ -433,9 +441,11 @@ impl Worker {
                         .await
             {
                 for write in std::iter::once(first).chain(pending) {
-                    let _ = write
-                        .reply
-                        .send(Err(self.defer_upload(&write.request, volume)));
+                    let _ = write.reply.send(Err(self.defer_upload(
+                        &write.request,
+                        volume,
+                        &write.body,
+                    )));
                 }
                 return Some(error.to_string());
             }
@@ -469,7 +479,9 @@ impl Worker {
                             for write in pending {
                                 let result = active.owner.as_ref().map_or_else(
                                     || ReadError::Busy("延迟索引等待恢复".into()),
-                                    |owner| self.defer_upload(&write.request, owner.volume),
+                                    |owner| {
+                                        self.defer_upload(&write.request, owner.volume, &write.body)
+                                    },
                                 );
                                 let _ = write.reply.send(Err(result));
                             }
@@ -485,7 +497,9 @@ impl Worker {
                         for write in pending {
                             let result = active.owner.as_ref().map_or_else(
                                 || ReadError::Busy("驱动器等待接管恢复".into()),
-                                |owner| self.defer_upload(&write.request, owner.volume),
+                                |owner| {
+                                    self.defer_upload(&write.request, owner.volume, &write.body)
+                                },
                             );
                             let _ = write.reply.send(Err(result));
                         }
@@ -793,11 +807,18 @@ impl Worker {
                         _ => Err(ReadError::Failed(format!("原上传已结清：{outcome:?}"))),
                     };
                 }
-                crate::daemon::executor::writing::verify_spool(
-                    &write.file,
-                    request,
-                    control.storage.download_bytes,
-                )?;
+                if let Some(file) = write.body.file() {
+                    crate::daemon::executor::writing::verify_spool(
+                        file,
+                        request,
+                        control.storage.download_bytes,
+                    )?;
+                } else {
+                    write
+                        .body
+                        .prime_direct()
+                        .map_err(|error| ReadError::Failed(error.to_string()))?;
+                }
                 self.prepare_intent(epoch, request, barcode, pool)
                     .await
                     .map(Ok)
@@ -808,7 +829,7 @@ impl Worker {
                     positions.push(index);
                     uploads.push(ActiveMediaUpload {
                         intent,
-                        spool: format!("/proc/self/fd/{}", write.file.as_raw_fd()).into(),
+                        source: write.body.media_source(),
                     });
                 }
                 Ok(Err(version)) => results[index] = Ok(version),
@@ -972,6 +993,9 @@ impl Worker {
                     .map_err(lost)?;
                 active.deferred_session = session;
                 return Ok(index);
+            }
+            if uploads.iter().any(|upload| upload.source.is_direct()) {
+                return Err(ReadError::Failed("直接上传要求选定卷的延迟正文协议".into()));
             }
             let committed = commit_active_drive_media_batch(
                 &control.catalog,

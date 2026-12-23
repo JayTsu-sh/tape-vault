@@ -12,8 +12,9 @@ mod body_layouts;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(crate) use body_layouts::DeferredUploadDigests;
 pub(crate) use body_layouts::{
-    BodyLayout, CommittedLayoutSource, CopyLayoutBinding, RANGE_CHUNK_BYTES, RangeChecksumBuilder,
-    RangeChecksums, UploadChunkDigests, VerifiedExistingCopyLayout,
+    BodyLayout, CommittedLayoutSource, CopyLayoutBinding, MAX_UPLOAD_DIGEST_BYTES,
+    RANGE_CHUNK_BYTES, RangeChecksumBuilder, RangeChecksums, UploadChunkDigests,
+    VerifiedExistingCopyLayout,
 };
 mod upload_receipts;
 pub use upload_receipts::{ActiveUploadReceipt, UploadReceiptOutcome};
