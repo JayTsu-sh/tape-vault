@@ -634,18 +634,13 @@ async fn verified_placement_in_state(
             return Err(CatalogError::Invalid("卷放置校验状态无效"));
         }
     }
-    if tr
-        .get(&barcode_key(&p.library_serial, &p.barcode), false)
-        .await?
-        .as_deref()
-        != Some(volume_id.as_bytes())
-    {
+    let barcode = barcode_key(&p.library_serial, &p.barcode);
+    let assignment = assignment_key(&p.library_serial, &p.barcode);
+    let (reverse, assigned) = tokio::join!(tr.get(&barcode, false), tr.get(&assignment, false));
+    if reverse?.as_deref() != Some(volume_id.as_bytes()) {
         return Err(CatalogError::Corrupt("磁带条码反向索引"));
     }
-    let assigned = tr
-        .get(&assignment_key(&p.library_serial, &p.barcode), false)
-        .await?
-        .ok_or(CatalogError::Corrupt("卷放置缺少磁带分配"))?;
+    let assigned = assigned?.ok_or(CatalogError::Corrupt("卷放置缺少磁带分配"))?;
     let assigned = decode_assignment(&p.library_serial, &p.barcode, &assigned)?;
     if assigned.namespace != p.namespace
         || assigned.pool_id != p.pool_id
@@ -3463,6 +3458,46 @@ pub(super) mod tests {
                 && copy.ltfs_file_uid == receipt.ltfs_file_uid
                 && found == placement
         ));
+        let Some(ResolvedPath::File { copy, .. }) =
+            catalog.resolve_path(namespace, &path).await.unwrap()
+        else {
+            panic!("expected an imported file");
+        };
+        // Each corruption is confined to an uncommitted transaction.
+        let tr = catalog.db.create_trx().unwrap();
+        tr.set(&reconcile_volume_key(volume), b"pending");
+        tr.set(&placement_key(volume), b"malformed");
+        assert!(matches!(
+            lookup::require_serving_copy_at(&tr, namespace, &copy).await,
+            Err(CatalogError::Incomplete)
+        ));
+        drop(tr);
+        let tr = catalog.db.create_trx().unwrap();
+        tr.set(
+            &ready_volume_key(volume),
+            &encode_ready_volume(scan, "UNRELATED"),
+        );
+        assert!(matches!(
+            lookup::require_serving_copy_at(&tr, namespace, &copy).await,
+            Err(CatalogError::Corrupt(_))
+        ));
+        drop(tr);
+        let tr = catalog.db.create_trx().unwrap();
+        let mut wrong_scan = copy.clone();
+        wrong_scan.volume_scan_id = Uuid::new_v4();
+        assert!(matches!(
+            lookup::require_serving_copy_at(&tr, namespace, &wrong_scan).await,
+            Err(CatalogError::Incomplete)
+        ));
+        drop(tr);
+        let tr = catalog.db.create_trx().unwrap();
+        tr.clear(&barcode_key(&serial, &placement.barcode));
+        tr.clear(&assignment_key(&serial, &placement.barcode));
+        assert!(matches!(
+            verified_placement(&tr, volume).await,
+            Err(CatalogError::Corrupt("磁带条码反向索引"))
+        ));
+        drop(tr);
         let read = catalog
             .resolve_read(namespace, &path, &source_cache)
             .await
