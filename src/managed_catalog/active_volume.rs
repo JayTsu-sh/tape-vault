@@ -803,6 +803,21 @@ pub(super) async fn observed_copy_index_at(
     )
 }
 
+/// A deferred body proves its exact original physical baseline independently
+/// of which operation established that index. Maintenance and recovery can
+/// therefore be valid append baselines without becoming new file sources.
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(super) async fn observed_deferred_base_at(
+    tr: &Transaction,
+    serial: &str,
+    volume: Uuid,
+    generation: u64,
+) -> Result<Option<ActiveIndexIdentity>> {
+    Ok(observed_history_at(tr, serial, volume, generation)
+        .await?
+        .map(|(_, index)| index))
+}
+
 async fn observed_history_at(
     tr: &Transaction,
     serial: &str,

@@ -389,7 +389,9 @@ impl ManagedCatalog {
                     .map_err(catalog)?;
             }
             let sealed = SealedDeferredCheckpoint { prepared };
-            let receipt = volume.commit_sealed_deferred_checkpoint(&sealed)?;
+            // The exact old DP and retained IP were independently read in
+            // prepare_deferred_ip_maintenance under this same guarded session.
+            let receipt = volume.commit_continuous_deferred_checkpoint(&sealed)?;
             (plan, receipt)
         };
         if receipt.description() != &plan.description

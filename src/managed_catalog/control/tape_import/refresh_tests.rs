@@ -1503,7 +1503,7 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
                 );
                 tr.clear(&marker);
                 drop(tr);
-                let mounted = LtfsVolume::mount(&device).unwrap();
+                let mut mounted = LtfsVolume::mount(&device).unwrap();
                 assert_eq!(
                     ActiveIndexIdentity::from(mounted.committed_index_construct()),
                     full
@@ -1511,6 +1511,90 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
                 assert!(!mounted.needs_checkpoint());
                 let mut actual = Vec::new();
                 mounted.read_file_to_writer(&path, &mut actual).unwrap();
+                assert_eq!(actual, data);
+                // A no-file Full maintenance generation is a valid physical
+                // baseline for the next deferred body, but not a new copy source.
+                mounted.set_reservation_guard(Some(reservation));
+                c.record_drive_write_space(&serial, route, epoch, full, 8 << 30)
+                    .await
+                    .unwrap();
+                let next_spec = ActiveUploadSpec {
+                    path: b"/after-maintenance".to_vec(),
+                    operation_id: Uuid::new_v4(),
+                    ..spec.clone()
+                };
+                let next_intent = c
+                    .prepare_active_upload(&serial, route, epoch, barcode, &next_spec)
+                    .await
+                    .unwrap();
+                let next_admission = BodyAppendAdmission::new_deferred(
+                    route,
+                    Uuid::new_v4(),
+                    &mounted.body_append_start().unwrap(),
+                    &next_intent,
+                )
+                .unwrap();
+                assert_eq!(
+                    c.reserve_active_body_file(&next_intent, &next_admission)
+                        .await
+                        .unwrap(),
+                    PublishOutcome::Registered
+                );
+                let next_path = next_intent.ltfs_path().unwrap();
+                let mut next_reader =
+                    crate::managed_catalog::body_layouts::DeferredUploadDigests::new(
+                        &data[..],
+                        next_spec.size,
+                        next_spec.digest,
+                    )
+                    .unwrap();
+                mounted
+                    .append_managed_file(&next_path, &mut next_reader, None, next_spec.size, 8)
+                    .unwrap();
+                let next_digests = next_reader.finish().unwrap();
+                let next_prepared =
+                    crate::managed_catalog::prepare_active_file(&mounted, &next_path, &next_intent)
+                        .unwrap();
+                let next_written = next_admission
+                    .require_written(&mounted, &next_path, &next_prepared.receipt)
+                    .unwrap();
+                Box::pin(c.register_deferred_body(next_written, &mut mounted, &next_digests))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    c.publish_registered_deferred_body(&next_intent)
+                        .await
+                        .unwrap(),
+                    PublishOutcome::Applied(1)
+                );
+                let next_catalog_path = pool_catalog_path(pool.id, &next_spec.path).unwrap();
+                assert!(
+                    Box::pin(c.resolve_active_read_source_for_drive(
+                        &serial,
+                        &next_catalog_path,
+                        route,
+                        &owner
+                    ))
+                    .await
+                    .unwrap()
+                    .is_some()
+                );
+                drop(mounted);
+                let next = Box::pin(c.checkpoint_published_deferred_body(
+                    &next_intent,
+                    route,
+                    epoch,
+                    reservation,
+                    &device,
+                ))
+                .await
+                .unwrap();
+                assert_eq!(next.generation, full.generation + 1);
+                let mounted = LtfsVolume::mount(&device).unwrap();
+                let mut actual = Vec::new();
+                mounted
+                    .read_file_to_writer(&next_path, &mut actual)
+                    .unwrap();
                 assert_eq!(actual, data);
             }
             std::fs::remove_dir_all(root).unwrap();

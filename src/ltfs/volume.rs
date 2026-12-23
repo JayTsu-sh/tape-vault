@@ -2008,7 +2008,7 @@ impl<'a> LtfsVolume<'a> {
             device_epoch: self.device.session_epoch(),
             medium_token,
             physical_done: false,
-            continuous: false,
+            continuous: true,
             execution_guard: self.device.execution_guard(),
         });
         self.prepare_deferred_full_checkpoint(update_time)
