@@ -87,6 +87,13 @@ fn finish_vcr(value: Option<bytes::Bytes>, anchor: &[u8]) -> Result<bytes::Bytes
         .ok_or_else(|| TapeError::Catalog("顺序读期间介质 VCR 改变或不可确认".into()))
 }
 
+fn is_fixed_tail(request: RangeRequest, length: u64) -> bool {
+    request.end == length
+        && request.start.is_multiple_of(RANGE_CHUNK_BYTES)
+        && request.end.is_multiple_of(RANGE_CHUNK_BYTES)
+        && length.saturating_sub(request.start) >= MIN_FIXED_READ_BYTES
+}
+
 pub(crate) struct ReadSession {
     device: String,
     route: ActiveLibraryRoute,
@@ -457,8 +464,17 @@ impl ActiveMediaReader<'_> {
         let reusing_anchor = continuation.is_some();
         // The cross-object path must perform fresh VCR list checks.
         let omit_vcr = range_continuation && medium_change.is_some();
-        let probe_list = medium_change.is_none()
-            && range.is_some_and(|(request, _)| request.end.is_multiple_of(RANGE_CHUNK_BYTES));
+        let fixed_tail = matches!(stream, Some((StreamReadRequest::S3Range { .. }, _)))
+            && matches!(target, ReadTarget::LoadedDrive(_, _, Some(_)))
+            && source.copy().media.is_none()
+            && !matches!(
+                source.copy().origin,
+                crate::managed_catalog::CopyOrigin::DeferredBody { .. }
+            )
+            && range.is_some_and(|(request, _)| is_fixed_tail(request, source.copy().size));
+        let probe_list = fixed_tail
+            || (medium_change.is_none()
+                && range.is_some_and(|(request, _)| request.end.is_multiple_of(RANGE_CHUNK_BYTES)));
         let VcrStart {
             value: vcr,
             retain_previous,
@@ -643,14 +659,15 @@ impl ActiveMediaReader<'_> {
                     [session.label.index_partition, session.label.data_partition],
                 )?;
                 if list_vcr
-                    && whole_digest.is_some()
                     && matches!(target, ReadTarget::LoadedDrive(_, _, Some(_)))
-                    && start == 0
-                    && end == follower::LENGTH
-                    && plan.length() == follower::LENGTH
+                    && end == plan.length()
+                    && ((whole_digest.is_some() && start == 0 && end == follower::LENGTH)
+                        || (fixed_tail && start == request.start))
                     && record_size == BATCH_RECORD_BYTES as u64
                     && extent.partition == session.label.data_partition
-                    && let Some(next) = block.checked_add(end / record_size)
+                    && let Some(next) = block
+                        .checked_add((end - start) / record_size)
+                        .filter(|&next| next <= u64::from(u32::MAX))
                     && let Some((queued, late_arrivals)) = following_request
                     // A request may have arrived while the head was resolving
                     // its layout and proving its read lease. Take at most one,
@@ -1003,6 +1020,46 @@ mod vcr_tests {
     use super::*;
     use bytes::Bytes;
     use std::cell::RefCell;
+
+    #[test]
+    fn fixed_tail_requires_the_requested_bytes_to_end_on_a_chunk_boundary() {
+        let length = 2 * MIN_FIXED_READ_BYTES;
+        let aligned = RangeRequest {
+            file: Uuid::nil(),
+            version: 1,
+            start: MIN_FIXED_READ_BYTES,
+            end: length,
+        };
+        assert!(is_fixed_tail(aligned, length));
+        assert!(!is_fixed_tail(
+            RangeRequest {
+                start: aligned.start - 1,
+                ..aligned
+            },
+            length
+        ));
+        assert!(!is_fixed_tail(
+            RangeRequest {
+                end: length - 1,
+                ..aligned
+            },
+            length - 1
+        ));
+        assert!(!is_fixed_tail(
+            RangeRequest {
+                end: length - RANGE_CHUNK_BYTES,
+                ..aligned
+            },
+            length
+        ));
+        assert!(!is_fixed_tail(
+            RangeRequest {
+                start: aligned.start + RANGE_CHUNK_BYTES,
+                ..aligned
+            },
+            length
+        ));
+    }
 
     #[test]
     fn direct_anchor_then_list_only_whole_read() {
