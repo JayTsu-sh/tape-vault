@@ -62,6 +62,9 @@ impl Permission {
     pub(super) fn enable_activity(&self, node: u64, instance: u64) {
         self.activity.enable(node, instance);
     }
+    pub(super) fn set_activity_waker(&self, wake: std::sync::mpsc::Sender<super::net::NodeInput>) {
+        self.activity.set_waker(wake);
+    }
     pub(super) fn next_activity(&self) -> Option<ActivityUpdate> {
         self.activity.next()
     }

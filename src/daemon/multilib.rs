@@ -1436,6 +1436,7 @@ fn poll_directories(running: &mut BTreeMap<String, Running>) -> Result<()> {
 /// 原子批量附加一组带库执行器：先在临时列表完成配置校验、实例号分配和协调器构建，
 /// 仅当全部成功时才一次性写入 `config`、`state.controls` 与 `running`，避免部分插入
 /// 导致失败时遗留无设备锁运行的执行器。
+#[allow(clippy::too_many_arguments)]
 fn attach_runtimes_batch(
     config: &mut LibrariesConfig,
     cfg: &NodeConfig,
@@ -1443,6 +1444,7 @@ fn attach_runtimes_batch(
     running: &mut BTreeMap<String, Running>,
     library: LibraryConfig,
     added: Vec<LibraryRuntime>,
+    wake: &Sender<NodeInput>,
     reserve_instances: impl FnOnce(usize) -> Result<std::ops::RangeInclusive<u64>>,
 ) -> Result<()> {
     let mut next_config = config.clone();
@@ -1515,6 +1517,7 @@ fn attach_runtimes_batch(
 
     *config = next_config;
     for (id, entry) in staged {
+        entry.coordinator.set_activity_waker(wake.clone());
         state.controls.entry(id.clone()).or_default();
         running.insert(id, entry);
     }
@@ -1615,6 +1618,7 @@ pub fn run_with_library_hook(
             &runtime.exec,
         )?;
         coordinator.set_scope(runtime.id.clone());
+        coordinator.set_activity_waker(self_tx.clone());
         let mut directory = runtime
             .directory_file
             .as_deref()
@@ -1956,13 +1960,14 @@ pub fn run_with_library_hook(
                         &mut running,
                         library,
                         added,
+                        &self_tx,
                         |count| store.reserve_instances(count),
                     )
                 };
                 let _ = reply.send(result);
             }
             Some(NodeInput::Library { .. }) => return Err(invalid("禁止嵌套带库事件")),
-            None => {}
+            Some(NodeInput::ActivityReady) | None => {}
         }
         if Instant::now() >= next_tick {
             node.tick();
@@ -4441,7 +4446,8 @@ mod tests {
             changer_target_port: None,
             drive_serials: drives.clone(),
         };
-        let (sender, _receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::channel();
+        let (wake, events) = mpsc::channel();
         let batch = std::iter::once("LIB".to_owned())
             .chain(drives.iter().map(|d| format!("@drive/LIB/{d}")))
             .map(|id| LibraryRuntime {
@@ -4465,6 +4471,7 @@ mod tests {
             &mut running,
             library,
             batch,
+            &wake,
             |count| {
                 assert_eq!(count, 65);
                 calls += 1;
@@ -4478,6 +4485,17 @@ mod tests {
         assert!(other.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(1)));
         assert_eq!(running.len(), 65);
         assert_eq!(calls, 1, "{:?}", start.elapsed());
+        let mut attached = 0;
+        for request in receiver.try_iter() {
+            let ExecRequest::AttachPermission { permission } = request else {
+                panic!("unexpected attached runtime request");
+            };
+            assert!(permission.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(1)));
+            assert!(matches!(events.try_recv(), Ok(NodeInput::ActivityReady)));
+            attached += 1;
+        }
+        assert_eq!(attached, 65);
+        assert!(events.try_recv().is_err());
     }
 
     #[test]
@@ -4536,6 +4554,7 @@ mod tests {
             &mut running,
             lib.clone(),
             batch1,
+            &mpsc::channel().0,
             |count| {
                 assert_eq!(count, 2);
                 Err(invalid("injected next_instance failure"))
@@ -4587,6 +4606,7 @@ mod tests {
             &mut running,
             lib.clone(),
             batch2,
+            &mpsc::channel().0,
             |_| Ok(11..=12),
         )
         .unwrap_err();
@@ -4629,6 +4649,7 @@ mod tests {
                 &mut running,
                 lib,
                 batch_dup,
+                &mpsc::channel().0,
                 |_| panic!("重复作用域不应分配实例号"),
             )
             .is_err()
