@@ -5,13 +5,13 @@ use super::range::{
     StreamReadRequest, StreamReadTiming,
 };
 use super::*;
-use crate::daemon::executor::operation_guard::Guard;
+use crate::daemon::executor::{ExecRequest, ReadError, operation_guard::Guard};
 use crate::ltfs::mam::{Mam, vcr_is_valid, vcr_matches};
 use crate::managed_catalog::{CopyLayoutBinding, RANGE_CHUNK_BYTES, RangeChecksumBuilder};
 use crate::tape::commands::{BATCH_RECORD_BYTES, BATCH_RECORDS};
 use std::cell::Cell;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, mpsc::Receiver};
 
 mod lease;
 pub(super) use lease::ReadLease;
@@ -129,8 +129,47 @@ impl MountedReadLabel {
 }
 
 pub(crate) struct FollowingRead<'a> {
-    pub(crate) request: &'a crate::daemon::executor::ExecRequest,
-    pub(crate) outcome: &'a mut Option<std::result::Result<(), crate::daemon::executor::ReadError>>,
+    pub(crate) request: &'a mut Option<ExecRequest>,
+    pub(crate) late_arrivals: Option<&'a Receiver<ExecRequest>>,
+    pub(crate) outcome: &'a mut Option<std::result::Result<(), ReadError>>,
+}
+
+fn sample_following_request<'a>(
+    request: &'a mut Option<ExecRequest>,
+    late_arrivals: Option<&Receiver<ExecRequest>>,
+) -> Option<&'a ExecRequest> {
+    if request.is_none() {
+        *request = late_arrivals.and_then(|queue| queue.try_recv().ok());
+    }
+    request.as_ref()
+}
+
+#[cfg(test)]
+#[test]
+fn late_read_sampling_never_skips_the_first_queued_request() {
+    let (send, arrivals) = std::sync::mpsc::channel();
+    let mut request = None;
+    assert!(sample_following_request(&mut request, Some(&arrivals)).is_none());
+
+    send.send(ExecRequest::Shutdown { done: None }).unwrap();
+    let (done, _) = std::sync::mpsc::channel();
+    send.send(ExecRequest::Shutdown { done: Some(done) })
+        .unwrap();
+
+    // If the worker already deferred a command, this look-ahead is disabled.
+    assert!(sample_following_request(&mut request, None).is_none());
+    assert!(matches!(
+        sample_following_request(&mut request, Some(&arrivals)),
+        Some(ExecRequest::Shutdown { done: None })
+    ));
+    assert!(matches!(
+        sample_following_request(&mut request, Some(&arrivals)),
+        Some(ExecRequest::Shutdown { done: None })
+    ));
+    assert!(matches!(
+        arrivals.try_recv().unwrap(),
+        ExecRequest::Shutdown { done: Some(_) }
+    ));
 }
 
 enum SessionBody {
@@ -236,7 +275,7 @@ impl ActiveMediaReader<'_> {
         (saved, mounted_label): (&mut Option<ReadSession>, Option<MountedReadLabel>),
         stream: Option<(StreamReadRequest, &RangeOutput)>,
         prepared: Option<PreparedWholeRead>,
-        mut following: Option<FollowingRead<'_>>,
+        following: Option<FollowingRead<'_>>,
     ) -> Result<Option<SessionBody>> {
         if let Some((_, output)) = stream {
             output.check_live()?;
@@ -561,6 +600,13 @@ impl ActiveMediaReader<'_> {
         }
         let mut collector = None;
         let mut successor = None;
+        let (following_request, mut following_outcome) = match following {
+            Some(following) => (
+                Some((following.request, following.late_arrivals)),
+                Some(following.outcome),
+            ),
+            None => (None, None),
+        };
         let (body, last_frame) = match (range, expected, file) {
             (Some((_, output)), None, None) if empty => {
                 output.check_live()?;
@@ -605,11 +651,15 @@ impl ActiveMediaReader<'_> {
                     && record_size == BATCH_RECORD_BYTES as u64
                     && extent.partition == session.label.data_partition
                     && let Some(next) = block.checked_add(end / record_size)
-                    && let Some(following) = following.as_ref()
+                    && let Some((queued, late_arrivals)) = following_request
+                    // A request may have arrived while the head was resolving
+                    // its layout and proving its read lease. Take at most one,
+                    // without waiting or bypassing an earlier control request.
+                    && let Some(following) = sample_following_request(queued, late_arrivals)
                 {
                     successor = tokio::time::timeout(
                         Duration::from_millis(50),
-                        follower::Follower::prepare(self, following.request, owner, &session, next),
+                        follower::Follower::prepare(self, following, owner, &session, next),
                     )
                     .await
                     .ok()
@@ -696,13 +746,10 @@ impl ActiveMediaReader<'_> {
                                             |check| verify_command(check, false),
                                         ));
                                         if let Err(error) = &read
-                                            && let Some(following) = following.as_mut()
+                                            && let Some(outcome) = following_outcome.as_deref_mut()
                                         {
-                                            *following.outcome = Some(Err(
-                                                crate::daemon::executor::ReadError::Lost(
-                                                    error.to_string(),
-                                                ),
-                                            ));
+                                            *outcome =
+                                                Some(Err(ReadError::Lost(error.to_string())));
                                         }
                                         read?;
                                     }
@@ -933,7 +980,7 @@ impl ActiveMediaReader<'_> {
         }
         if let Some(successor) = successor
             && successor.state == follower::ReadState::Complete
-            && let Some(following) = following.as_mut()
+            && let Some(following_outcome) = following_outcome
         {
             let outcome = successor
                 .deliver(&body_reader, &session, owner, &tracked, |check| {
@@ -941,7 +988,7 @@ impl ActiveMediaReader<'_> {
                 })
                 .await;
             let success = outcome.is_ok();
-            *following.outcome = Some(outcome);
+            *following_outcome = Some(outcome);
             if !success {
                 return Ok(Some(body));
             }
