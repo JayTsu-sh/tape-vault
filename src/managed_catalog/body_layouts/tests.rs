@@ -938,3 +938,147 @@ fn required_copy_marker_has_fixed_version_and_domain_separated_digest() {
     );
     assert_ne!(value, required_copy_value(b"other binding"));
 }
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；仅构造摘要页，不分配正文"]
+async fn paged_checksums_cover_large_upload_and_conditional_ranges() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let namespace = Uuid::new_v4();
+    catalog.begin_import(namespace).await.unwrap();
+    let length = 64_u64 << 30;
+    let mut body = layout(1);
+    body.length = length;
+    body.extents.to_mut()[0].byte_count = length;
+    let mut proof = verified(body);
+    proof.receipt.namespace = namespace;
+    proof.receipt.copy_id = derive_copy_id(&proof.receipt);
+    let binding = catalog
+        .stage_test_body_layout(Uuid::new_v4(), &proof)
+        .await
+        .unwrap();
+    let mut hashes = vec![[11; 32]; 32768];
+    hashes[16384] = [22; 32];
+    hashes[32767] = [33; 32];
+    let head = FileHead {
+        version: binding.version,
+        size: length,
+        copy_id: binding.copy,
+    };
+    let tr = catalog.db.create_trx().unwrap();
+    store_upload_digests_at(&tr, &proof.receipt, &hashes)
+        .await
+        .unwrap();
+    tr.set(&head_key(namespace, binding.file), &encode_head(&head));
+    tr.commit().await.unwrap();
+    let (_, whole) = catalog
+        .prefetch_whole_checksums(namespace, binding.file, &head)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(whole.digests, hashes);
+    let boundary = 32_u64 << 30;
+    let range = catalog
+        .read_range_checksums(&binding, boundary - 1, boundary + 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(range.first_offset, boundary - RANGE_CHUNK_BYTES);
+    assert_eq!(range.digests, [[11; 32], [22; 32]]);
+    let tr = catalog.db.create_trx().unwrap();
+    store_upload_digests_at(&tr, &proof.receipt, &hashes)
+        .await
+        .unwrap();
+    tr.commit().await.unwrap();
+    let mut changed = hashes.clone();
+    changed[16384] = [44; 32];
+    let first_page = range_checksums::binding_digest_key(&binding, 0).unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    tr.clear(&first_page);
+    tr.commit().await.unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(matches!(
+        store_upload_digests_at(&tr, &proof.receipt, &changed).await,
+        Err(CatalogError::Corrupt(_))
+    ));
+    // Even a caller committing after a domain error must not stage a partial
+    // checksum update before discovering the conflicting later page.
+    tr.commit().await.unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(tr.get(&first_page, false).await.unwrap().is_none());
+    store_upload_digests_at(&tr, &proof.receipt, &hashes)
+        .await
+        .unwrap();
+    tr.commit().await.unwrap();
+    let page = range_checksums::binding_digest_key(&binding, 16).unwrap();
+    let fallback = range_checksums::range_key(&binding, 16).unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(&fallback, &vec![55; 32 * 1024]);
+    tr.commit().await.unwrap();
+    let range = catalog
+        .read_range_checksums(&binding, boundary - 1, boundary + 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(range.digests, [[11; 32], [22; 32]]);
+    let key = head_key(namespace, binding.file);
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(&page, &[1]);
+    tr.commit().await.unwrap();
+    assert!(matches!(
+        catalog
+            .read_range_checksums(&binding, boundary - 1, boundary + 1)
+            .await,
+        Err(CatalogError::Corrupt(_))
+    ));
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(
+        &key,
+        &encode_head(&FileHead {
+            version: head.version + 1,
+            ..head.clone()
+        }),
+    );
+    tr.commit().await.unwrap();
+    assert!(
+        catalog
+            .read_range_checksums(&binding, boundary - 1, boundary + 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(&key, &encode_head(&head));
+    tr.clear(&page);
+    tr.commit().await.unwrap();
+    let range = catalog
+        .read_range_checksums(&binding, boundary - 1, boundary + 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(range.digests, [[11; 32], [55; 32]]);
+    let tr = catalog.db.create_trx().unwrap();
+    tr.clear(&fallback);
+    tr.commit().await.unwrap();
+    assert!(
+        catalog
+            .read_range_checksums(&binding, boundary - 1, boundary + 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        catalog
+            .prefetch_whole_checksums(namespace, binding.file, &head)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let tail = catalog
+        .read_range_checksums(&binding, length - 4096, length)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tail.digests, [[33; 32]]);
+}

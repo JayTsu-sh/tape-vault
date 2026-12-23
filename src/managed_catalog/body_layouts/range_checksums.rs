@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::{StreamExt, stream};
 use std::io::Read;
 
 pub(crate) const RANGE_CHUNK_BYTES: u64 = 2 << 20;
@@ -89,7 +90,7 @@ fn upload_digest_key(
     Some(key)
 }
 
-fn binding_digest_key(binding: &CopyLayoutBinding, page: u32) -> Option<Vec<u8>> {
+pub(super) fn binding_digest_key(binding: &CopyLayoutBinding, page: u32) -> Option<Vec<u8>> {
     upload_digest_key(
         binding.namespace,
         (
@@ -113,28 +114,40 @@ pub(in crate::managed_catalog) async fn store_upload_digests_at(
     if count as usize != digests.len() || count > MAX_DIGESTS as u64 {
         return Err(CatalogError::Invalid("上传分块摘要未覆盖原文件"));
     }
-    for (page, hashes) in digests.chunks(DIGESTS_PER_PAGE).enumerate() {
-        let key = upload_digest_key(
-            receipt.namespace,
-            (
-                receipt.volume_id,
-                receipt.volume_scan_id,
-                receipt.volume_generation,
-                receipt.ltfs_file_uid,
-            ),
-            receipt.size,
-            receipt.content_digest,
-            page as u32,
-        )
-        .ok_or(CatalogError::Invalid("上传分块摘要缺少整对象 SHA-256"))?;
-        let bytes: Vec<_> = hashes.iter().flatten().copied().collect();
-        if let Some(saved) = tr.get(&key, false).await? {
+    let mut pages = stream::iter(digests.chunks(DIGESTS_PER_PAGE).enumerate())
+        .map(|(page, hashes)| async move {
+            let key = upload_digest_key(
+                receipt.namespace,
+                (
+                    receipt.volume_id,
+                    receipt.volume_scan_id,
+                    receipt.volume_generation,
+                    receipt.ltfs_file_uid,
+                ),
+                receipt.size,
+                receipt.content_digest,
+                page as u32,
+            )
+            .ok_or(CatalogError::Invalid("上传分块摘要缺少整对象 SHA-256"))?;
+            let saved = tr.get(&key, false).await?;
+            Ok::<_, CatalogError>((key, hashes.as_flattened(), saved))
+        })
+        .buffered(CHUNKS_PER_TRANSACTION);
+    let mut missing = Vec::new();
+    while let Some(page) = pages.next().await {
+        let (key, bytes, saved) = page?;
+        if let Some(saved) = saved {
             if saved.as_ref() != bytes {
                 return Err(CatalogError::Corrupt("上传分块摘要重试改变原值"));
             }
         } else {
-            tr.set(&key, &bytes);
+            missing.push((key, bytes));
         }
+    }
+    // Domain errors can be returned through a successful FDB transaction
+    // wrapper. Validate every existing page before staging any missing page.
+    for (key, bytes) in missing {
+        tr.set(&key, bytes);
     }
     Ok(())
 }
@@ -199,7 +212,7 @@ pub(crate) struct RangeChecksums {
     pub(crate) digests: Vec<[u8; 32]>,
 }
 
-fn range_key(binding: &CopyLayoutBinding, page: u32) -> Result<Vec<u8>> {
+pub(super) fn range_key(binding: &CopyLayoutBinding, page: u32) -> Result<Vec<u8>> {
     let mut out = namespace_prefix(binding.namespace);
     out.push(RANGE_CHECKSUM_SUBTYPE);
     out.extend_from_slice(&binding.fingerprint()?);
@@ -370,25 +383,32 @@ impl ManagedCatalog {
         let first = (start / RANGE_CHUNK_BYTES) as usize;
         let end = end.div_ceil(RANGE_CHUNK_BYTES) as usize;
         let tr = self.db.create_trx()?;
-        if !require_current(&tr, binding).await? {
+        // Within a single read version fetch a bounded, ordered window of
+        // checksum pages. The uploaded page is authoritative when present.
+        let pages = first / DIGESTS_PER_PAGE..=(end - 1) / DIGESTS_PER_PAGE;
+        let tr = &tr;
+        let mut reads = stream::iter(pages)
+            .map(|page| async move {
+                let uploaded = match binding_digest_key(binding, page as u32) {
+                    Some(key) => tr.get(&key, false).await?,
+                    None => None,
+                };
+                let bytes = match uploaded {
+                    Some(bytes) => Some(bytes),
+                    None => tr.get(&range_key(binding, page as u32)?, false).await?,
+                };
+                Ok::<_, CatalogError>((page * DIGESTS_PER_PAGE, bytes))
+            })
+            .buffered(CHUNKS_PER_TRANSACTION);
+        // A stale binding wins even if a speculative checksum page fails.
+        let (current, mut next) = tokio::join!(require_current(tr, binding), reads.next());
+        if !current? {
             return Ok(None);
         }
         let mut digests = Vec::with_capacity(end - first);
-        for page in first / DIGESTS_PER_PAGE..=(end - 1) / DIGESTS_PER_PAGE {
-            let offset = page * DIGESTS_PER_PAGE;
-            let uploaded = match binding_digest_key(binding, page as u32) {
-                Some(key) => tr.get(&key, false).await?,
-                None => None,
-            };
-            let bytes = match uploaded {
-                Some(bytes) => bytes,
-                None => {
-                    let Some(bytes) = tr.get(&range_key(binding, page as u32)?, false).await?
-                    else {
-                        return Ok(None);
-                    };
-                    bytes
-                }
+        while let Some(result) = next {
+            let (offset, Some(bytes)) = result? else {
+                return Ok(None);
             };
             if bytes.len() != ((count as usize - offset).min(DIGESTS_PER_PAGE) * 32) {
                 return Err(CatalogError::Corrupt("正文范围摘要页长度不符"));
@@ -397,6 +417,7 @@ impl ManagedCatalog {
             let to = end.min(offset + DIGESTS_PER_PAGE) - offset;
             let (hashes, _) = bytes[from * 32..to * 32].as_chunks::<32>();
             digests.extend_from_slice(hashes);
+            next = reads.next().await;
         }
         Ok(Some(RangeChecksums {
             first_offset: first as u64 * RANGE_CHUNK_BYTES,
