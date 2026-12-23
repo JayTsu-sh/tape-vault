@@ -459,6 +459,8 @@ impl ManagedCatalog {
                             if !control::receipt_placement_matches(&tr, &r).await? {
                                 return Ok(PublishOutcome::PlacementMismatch);
                             }
+                            reservation::require_no_deferred_at(&tr, r.namespace, r.volume_id)
+                                .await?;
                             if active {
                                 let Some(current) =
                                     active_volume::request_current_index(&tr, &r).await?
@@ -631,6 +633,8 @@ impl ManagedCatalog {
                             } else {
                                 None
                             };
+                            reservation::require_no_deferred_at(&tr, r.namespace, r.volume_id)
+                                .await?;
                             let release = maintenance::release(&tr, r.namespace, permit).await?;
                             if s3_upload::parents::release_claim(&tr, &r).await? {
                                 s3_upload::parents::forget_plan(&tr, &r);

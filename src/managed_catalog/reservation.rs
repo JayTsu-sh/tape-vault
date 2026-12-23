@@ -12,6 +12,7 @@ pub(crate) use body_admission::BodyAppendAdmission;
 use body_admission::VerifiedBodyAppend;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(in crate::managed_catalog) use body_admission::require_history_plan_at;
+pub(in crate::managed_catalog) use body_admission::require_no_deferred_at;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(crate) use body_admission::{
     DeferredBodyRecovery, RecordedDeferredCheckpoint, SealedDeferredCheckpoint,
@@ -875,6 +876,53 @@ impl ManagedCatalog {
                             .await?;
                             if let Some(body) = body {
                                 body.require_current(&tr, &intent, current).await?;
+                                if body.is_deferred() {
+                                    control::node_attempts::require_no_pending_at(
+                                        &tr,
+                                        intent.volume_id,
+                                    )
+                                    .await?;
+                                    let pool = intent
+                                        .pool_id
+                                        .ok_or(CatalogError::Invalid("延迟索引缺少原物理池"))?;
+                                    control::fs_node_tasks::require_pool_writable_in(
+                                        &tr,
+                                        intent.namespace,
+                                        pool,
+                                        true,
+                                    )
+                                    .await?;
+                                    if sealed_reclaim.is_some()
+                                        || s3_upload::parents::for_receipt(&tr, &stub)
+                                            .await?
+                                            .is_some()
+                                        || tr
+                                            .get(
+                                                &active_batch::batch_key(
+                                                    intent.volume_id,
+                                                    intent.volume_generation,
+                                                ),
+                                                false,
+                                            )
+                                            .await?
+                                            .is_some()
+                                        || tr
+                                            .get(
+                                                &active_batch::prepared_batch_key(
+                                                    intent.volume_id,
+                                                    intent.volume_generation,
+                                                ),
+                                                false,
+                                            )
+                                            .await?
+                                            .is_some()
+                                    {
+                                        return Err(CatalogError::Invalid(
+                                            "延迟索引仅允许独立原文件且卷无活动批次",
+                                        ));
+                                    }
+                                }
+
                                 if existing.is_none()
                                     && !volume_reservations_empty(
                                         &tr,
@@ -1040,6 +1088,9 @@ impl ManagedCatalog {
         digests: &[[u8; 32]],
     ) -> Result<PublishOutcome> {
         let (admission, receipt) = proof.parts();
+        if admission.is_deferred() {
+            return Err(CatalogError::Invalid("延迟索引正文不能升级为普通 S4 收据"));
+        }
         self.complete_active_file_in(
             receipt,
             control::reclaim::ReclaimProtocolContext::Single,
@@ -1213,6 +1264,7 @@ impl ManagedCatalog {
                             {
                                 return Ok(PublishOutcome::StaleOwner);
                             }
+                            require_no_deferred_at(&tr, intent.namespace, intent.volume_id).await?;
                             let key = reservation_key(&intent);
                             let reserved = tr.get(&key, false).await?;
                             let upgraded_original = if recovery {

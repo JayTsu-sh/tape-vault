@@ -654,6 +654,12 @@ impl ManagedCatalog {
     ) -> crate::error::Result<()> {
         let (admission, receipt) = written.parts();
         let reservation = admission.reservation;
+        if !admission.is_deferred() {
+            volume.retain_deferred_body_attempt(reservation);
+            return Err(crate::error::TapeError::ReadIntegrity(
+                "原正文预约未启用延迟索引协议",
+            ));
+        }
         let draft = DurableBodyEvidence {
             admission: admission.clone(),
             receipt: receipt.clone(),

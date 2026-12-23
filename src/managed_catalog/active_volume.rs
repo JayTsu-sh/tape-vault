@@ -1161,6 +1161,8 @@ impl ManagedCatalog {
                             {
                                 return Ok(ActiveIndexOutcome::StaleOwner);
                             }
+                            reservation::require_no_deferred_at(&tr, placement.namespace, volume)
+                                .await?;
                             control::node_attempts::require_no_pending_at(&tr, volume).await?;
                             let (scan, baseline) = active_baseline(&tr, serial, volume).await?;
                             let saved = tr.get(&observed, false).await?;
@@ -1293,6 +1295,8 @@ impl ManagedCatalog {
                             {
                                 return Ok(ActiveRecoveryOutcome::StaleOwner);
                             }
+                            reservation::require_no_deferred_at(&tr, placement.namespace, volume)
+                                .await?;
                             control::node_attempts::require_no_pending_at(&tr, volume).await?;
                             let (_, current) = observed_at(&tr, serial, volume).await?;
                             if current != previous {

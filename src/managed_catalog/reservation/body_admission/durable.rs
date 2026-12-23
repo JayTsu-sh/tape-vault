@@ -95,7 +95,7 @@ impl DurableBodyEvidence {
         raw: &[u8],
     ) -> Result<Self> {
         let corrupt = || CatalogError::Corrupt("正文持久化证明记录无效");
-        if !(37 + 33..=37 + 169 + 8192 + 8192).contains(&raw.len()) || raw[32] != 1 {
+        if !(37 + 33..=37 + 169 + 8192 + 32 + 8192).contains(&raw.len()) || raw[32] != 1 {
             return Err(corrupt());
         }
         let len = u32::from_be_bytes(raw[33..37].try_into().expect("validated header")) as usize;

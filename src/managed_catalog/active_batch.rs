@@ -4217,6 +4217,8 @@ impl ManagedCatalog {
                             if active_volume::recovery_active(&tr, volume).await? {
                                 return Ok(ActiveBatchOutcome::GenerationConflict);
                             }
+                            reservation::require_no_deferred_at(&tr, header.namespace, volume)
+                                .await?;
                             if let Some(value) = tr.get(&header_key, false).await? {
                                 let saved = Header::decode(&value)?;
                                 if saved.same_manifest(header) {
@@ -4369,6 +4371,8 @@ impl ManagedCatalog {
                                         ));
                                     }
                                 }
+                                reservation::require_no_deferred_at(&tr, header.namespace, volume)
+                                    .await?;
                                 let mut pending_claims = Vec::with_capacity(items.len() * 4);
                                 let mut completed_reservations = Vec::new();
                                 for receipt in &items {
