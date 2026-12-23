@@ -420,6 +420,14 @@ impl Worker {
         self.require_current_mount(drive)
             .await
             .map_err(|error| busy(&error))?;
+        #[cfg(feature = "hardware-fault-tests")]
+        if drive
+            .session
+            .as_ref()
+            .is_some_and(VolumeSession::is_clean_deferred)
+        {
+            drive.session = None;
+        }
         Ok(drive)
     }
 

@@ -274,13 +274,31 @@ pub struct LtfsVolume<'a> {
     )>,
 }
 
+/// Original device evidence retained only after confirmed FDB settlement.
+#[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+#[derive(Clone, Copy)]
+pub(crate) struct CleanDeferredWitness {
+    epoch: u64,
+    medium_token: Option<[u8; 32]>,
+    execution_guard: (u64, usize),
+}
+
+#[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+impl CleanDeferredWitness {
+    fn matches(&self, device: &dyn crate::scsi::transport::ScsiTransport) -> bool {
+        device.session_epoch() == Some(self.epoch)
+            && device.medium_change_token() == self.medium_token
+            && device.execution_guard() == Some(self.execution_guard)
+    }
+}
+
 /// 执行线程保留的已提交卷状态，不持有设备借用。仅能在原设备/预留轮次复用。
 /// 机械操作、外部修改或任何不确定错误后，调用方必须丢弃它。
 pub(crate) struct VolumeSession {
     identity: String,
     epoch: u64,
     #[cfg(feature = "hardware-fault-tests")]
-    deferred_witness: Option<(Option<[u8; 32]>, (u64, usize))>,
+    deferred_witness: Option<CleanDeferredWitness>,
     label: LtfsLabel,
     /// 工作索引：包含尚未提交的追加。
     working: LtfsIndex,
@@ -374,9 +392,9 @@ impl VolumeSession {
         key: crate::scsi::reservation::ReservationKey,
     ) -> bool {
         self.matches_device(device, key)
-            && device.execution_guard().is_some_and(|guard| {
-                self.deferred_witness == Some((device.medium_change_token(), guard))
-            })
+            && self
+                .deferred_witness
+                .is_some_and(|witness| witness.matches(device))
     }
 
     #[cfg(feature = "hardware-fault-tests")]
@@ -388,16 +406,11 @@ impl VolumeSession {
         if !self.matches_deferred_device(device, key) {
             return Err(TapeError::ReadIntegrity("连续延迟索引会话资格已改变"));
         }
-        let epoch = device.session_epoch();
-        let medium = device.medium_change_token();
-        let guard = device.execution_guard();
+        let witness = self.deferred_witness.expect("checked original witness");
         let volume = self.resume_with_guard(device, key, true)?;
         volume.drive.deferred_position(1, volume.p1_write_head)?;
         crate::scsi::reservation::verify_holder_without_ua_retry(device, key)?;
-        if epoch != device.session_epoch()
-            || medium != device.medium_change_token()
-            || guard != device.execution_guard()
-        {
+        if !witness.matches(device) {
             return Err(TapeError::ReadIntegrity("连续延迟索引会话核验期间资格改变"));
         }
         Ok(volume)
@@ -829,12 +842,18 @@ impl<'a> LtfsVolume<'a> {
     }
 
     #[cfg(feature = "hardware-fault-tests")]
-    pub(crate) fn into_clean_deferred_session(self) -> Option<VolumeSession> {
-        let witness = (
-            self.device.medium_change_token(),
-            self.device.execution_guard()?,
-        );
+    pub(crate) fn into_clean_deferred_session(
+        self,
+        witness: CleanDeferredWitness,
+    ) -> Option<VolumeSession> {
+        if !witness.matches(self.device) {
+            return None;
+        }
+        let device = self.device;
         let mut session = self.into_session()?;
+        if session.epoch != witness.epoch || !witness.matches(device) {
+            return None;
+        }
         session.deferred_witness = Some(witness);
         Some(session)
     }
@@ -2967,7 +2986,7 @@ impl<'a> LtfsVolume<'a> {
     pub(crate) fn finish_deferred_checkpoint(
         &mut self,
         settled: &crate::managed_catalog::SettledDeferredCheckpoint,
-    ) -> Result<()> {
+    ) -> Result<Option<CleanDeferredWitness>> {
         let state = self
             .deferred_recovery
             .as_ref()
@@ -2981,6 +3000,7 @@ impl<'a> LtfsVolume<'a> {
             || self.reservation_guard != Some(state.reservation)
             || self.device.session_epoch() != state.device_epoch
             || self.device.medium_change_token() != state.medium_token
+            || self.device.execution_guard() != state.execution_guard
             || self.committed_construct != settled.description().dp
             || (settled.description().updates_ip() && self.needs_checkpoint())
             || !self.recovery.append_ok
@@ -2998,14 +3018,27 @@ impl<'a> LtfsVolume<'a> {
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, state.reservation)?;
         if state.device_epoch != self.device.session_epoch()
             || state.medium_token != self.device.medium_change_token()
+            || state.execution_guard != self.device.execution_guard()
         {
             return Err(TapeError::ReadIntegrity("延迟索引结清核验期间设备状态改变"));
         }
+        let witness = if state.continuous {
+            state
+                .device_epoch
+                .zip(state.execution_guard)
+                .map(|(epoch, execution_guard)| CleanDeferredWitness {
+                    epoch,
+                    medium_token: state.medium_token,
+                    execution_guard,
+                })
+        } else {
+            None
+        };
         self.deferred_recovery = None;
         self.deferred_mount = None;
         self.writable = true;
         self.restricted_reason = None;
-        Ok(())
+        Ok(witness)
     }
 
     #[cfg(all(feature = "fdb", test))]

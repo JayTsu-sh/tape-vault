@@ -592,7 +592,10 @@ impl ManagedCatalog {
         writer_epoch: u64,
         reservation: ReservationKey,
         volume: &mut LtfsVolume<'_>,
-    ) -> crate::error::Result<ActiveIndexIdentity> {
+    ) -> crate::error::Result<(
+        ActiveIndexIdentity,
+        Option<crate::ltfs::volume::CleanDeferredWitness>,
+    )> {
         #[cfg(not(test))]
         if volume.guarded_execution().is_none() {
             return Err(crate::error::TapeError::Refused {
@@ -619,8 +622,8 @@ impl ManagedCatalog {
             .settle_deferred_checkpoint(intent, route, writer_epoch, &receipt)
             .await
             .map_err(catalog)?;
-        volume.finish_deferred_checkpoint(&settled)?;
-        Ok(settled.description().dp.into())
+        let witness = volume.finish_deferred_checkpoint(&settled)?;
+        Ok((settled.description().dp.into(), witness))
     }
 
     /// Recover a single published original attempt via a fresh, specialized

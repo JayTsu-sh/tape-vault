@@ -636,7 +636,7 @@ impl Worker {
         active.session = None;
         let settled = if let Some(session) = session {
             let mut volume = session.resume(&checked, key)?;
-            let settled = control
+            let (settled, witness) = control
                 .catalog
                 .checkpoint_continuous_deferred_body(
                     &intent,
@@ -647,7 +647,8 @@ impl Worker {
                 )
                 .await?;
             checked.verify_proof()?;
-            active.session = volume.into_clean_deferred_session();
+            active.session =
+                witness.and_then(|witness| volume.into_clean_deferred_session(witness));
             settled
         } else {
             control

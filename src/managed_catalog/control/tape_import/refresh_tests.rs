@@ -998,6 +998,7 @@ async fn run_deferred_body_execution() {
             .unwrap();
         library.load_into_drive(barcode, 0).unwrap();
         let device = library.drive(0);
+        device.fixture_set_execution_guard(Some((101, 42)));
         let volume_id = mkltfs(&device, &MkltfsOptions::default()).unwrap();
         if aged_ip {
             reset_ltfs_at(
@@ -1339,7 +1340,30 @@ async fn run_deferred_body_execution() {
                 );
                 Some(volume.recovery().clone())
             };
-            drop(volume);
+            if let Ok((_, Some(witness))) = &result {
+                #[cfg(feature = "hardware-fault-tests")]
+                {
+                    let session = volume.into_clean_deferred_session(*witness).unwrap();
+                    assert!(session.is_clean_deferred());
+                    assert!(session.matches_deferred_device(&device, reservation));
+                    device.fixture_set_execution_guard(Some((102, 42)));
+                    assert!(!session.matches_deferred_device(&device, reservation));
+                    device.fixture_set_execution_guard(Some((101, 42)));
+                    let before = device.command_log().len();
+                    let mut resumed = session.resume_deferred(&device, reservation).unwrap();
+                    let start = resumed.body_append_start().unwrap();
+                    assert_eq!(start.index, resumed.committed_index_construct());
+                    assert_eq!(start.block, resumed.append_position());
+                    assert!(
+                        !device.command_log()[before..].contains(&crate::scsi::cdb::opcode::READ_6)
+                    );
+                    drop(resumed);
+                }
+                #[cfg(not(feature = "hardware-fault-tests"))]
+                drop(volume);
+            } else {
+                drop(volume);
+            }
             let settled = if hot_fault {
                 assert!(result.is_err());
                 assert_eq!(
@@ -1364,7 +1388,7 @@ async fn run_deferred_body_execution() {
                 );
                 settled
             } else {
-                result.unwrap()
+                result.unwrap().0
             };
             assert_eq!(settled.generation, base.generation + 1);
             assert_eq!(settled.incremental, !aged_ip);
