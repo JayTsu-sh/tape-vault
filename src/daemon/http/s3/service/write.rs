@@ -365,13 +365,16 @@ impl UploadHeaders {
 
 /// The direct path is admitted only with a declared SHA-256 and a bounded,
 /// exact aligned length. The consumer receives EOF only after HTTP verification.
-struct DirectUpload {
+pub(super) struct DirectUpload {
     headers: UploadHeaders,
-    digest: [u8; 32],
-    body: Body,
+    pub(super) digest: [u8; 32],
+    request: Request,
 }
 
-fn direct_request(req: Request, max_bytes: u64) -> S3Result<Result<DirectUpload, Request>> {
+pub(super) fn direct_request(
+    req: Request,
+    max_bytes: u64,
+) -> S3Result<Result<DirectUpload, Request>> {
     let mut headers = UploadHeaders::parse(req.headers())?;
     if headers.length == 0
         || headers.length > max_bytes.min(crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES)
@@ -418,22 +421,58 @@ fn direct_request(req: Request, max_bytes: u64) -> S3Result<Result<DirectUpload,
     Ok(Ok(DirectUpload {
         headers,
         digest,
-        body: req.into_body(),
+        request: req,
     }))
 }
 
 impl DirectUpload {
+    pub(super) fn length(&self) -> u64 {
+        self.headers.length
+    }
+
+    pub(super) fn checksum(&self) -> UploadChecksum {
+        self.headers.checksum
+    }
+
+    pub(super) fn saved(&self) -> &BTreeMap<String, String> {
+        &self.headers.saved
+    }
+
+    pub(super) fn into_request(self) -> Request {
+        self.request
+    }
+
     async fn pump(
-        mut self,
+        self,
         sender: crate::daemon::executor::write_queue::DirectSender,
     ) -> S3Result<()> {
+        let output = &sender;
+        self.pump_records(move |record| async move {
+            output
+                .send_record(record)
+                .await
+                .map_err(|_| unavailable("写驱已停止接收正文"))
+        })
+        .await?;
+        sender
+            .finish()
+            .await
+            .map_err(|_| unavailable("写驱已停止接收正文"))
+    }
+
+    pub(super) async fn pump_records<F, Fut>(self, mut send: F) -> S3Result<()>
+    where
+        F: FnMut(Vec<u8>) -> Fut + Send,
+        Fut: std::future::Future<Output = S3Result<()>> + Send,
+    {
+        let mut body = self.request.into_body();
         const BLOCK: usize = crate::tape::commands::BATCH_RECORD_BYTES;
         let mut block = Vec::with_capacity(BLOCK);
         let mut remaining = self.headers.length;
         let mut sha = Sha256::new();
         let mut md5 = self.headers.md5.as_ref().map(|_| Md5::new());
         let mut crc32 = crc32fast::Hasher::new();
-        while let Some(frame) = self.body.frame().await {
+        while let Some(frame) = body.frame().await {
             let data = frame
                 .map_err(|error| S3Error::new(400, "IncompleteBody", error.to_string()))?
                 .into_data()
@@ -456,10 +495,7 @@ impl DirectUpload {
                 // Retain the final record until the HTTP EOF and all hashes
                 // are verified, including excess bytes after Content-Length.
                 if block.len() == BLOCK && (remaining != 0 || !rest.is_empty()) {
-                    sender
-                        .send_record(block)
-                        .await
-                        .map_err(|_| unavailable("写驱已停止接收正文"))?;
+                    send(block).await?;
                     block = Vec::with_capacity(BLOCK);
                 }
             }
@@ -482,15 +518,8 @@ impl DirectUpload {
             return Err(S3Error::new(400, "BadDigest", "上传正文摘要不匹配"));
         }
         if !block.is_empty() {
-            sender
-                .send_record(block)
-                .await
-                .map_err(|_| unavailable("写驱已停止接收正文"))?;
+            send(block).await?;
         }
-        sender
-            .finish()
-            .await
-            .map_err(|_| unavailable("写驱已停止接收正文"))?;
         Ok(())
     }
 }
