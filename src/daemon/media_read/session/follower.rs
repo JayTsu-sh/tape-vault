@@ -1,0 +1,433 @@
+//! One already queued successor of an 8 MiB whole GET. The original
+//! executor owns its output and only removes it after independent delivery.
+use super::*;
+use crate::daemon::executor::{ExecRequest, LoadedRead, ReadError};
+use crate::managed_catalog::RangeChecksums;
+use crate::scsi::buffer::TransferBuffer;
+
+pub(super) const LENGTH: u64 = MIN_FIXED_READ_BYTES;
+
+// The two command guards have separate leases. An unknown follower command
+// result cannot be reauthorized via the head's still-live lease.
+#[derive(Default)]
+pub(super) struct SharedFault(Cell<bool>);
+
+impl SharedFault {
+    pub(super) fn check(&self) -> Result<()> {
+        if self.0.get() {
+            return Err(TapeError::NotReady("连续读设备命令需重新隔离核验".into()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn observe<T>(&self, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.0.set(true);
+        }
+        result
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadState {
+    Pending,
+    Complete,
+    Short,
+}
+
+pub(super) struct Follower<'a> {
+    target: ReadTarget<'a>,
+    source: ActiveReadSource,
+    checksums: RangeChecksums,
+    lease: Option<ReadLease>,
+    batch_bytes: usize,
+    output: &'a RangeOutput,
+    buffer: TransferBuffer,
+    pub(super) end: u64,
+    pub(super) state: ReadState,
+}
+
+impl<'a> Follower<'a> {
+    pub(super) async fn prepare(
+        reader: &ActiveMediaReader<'_>,
+        request: &'a ExecRequest,
+        owner: &'a DriveReadOwner,
+        session: &ReadSession,
+        next: u64,
+    ) -> Option<Self> {
+        let ExecRequest::FdbStreamLoaded {
+            target:
+                LoadedRead::File {
+                    path,
+                    pool,
+                    object: Some(object),
+                },
+            owner: claim,
+            request:
+                StreamReadRequest::Whole {
+                    object: Some(expected),
+                    length,
+                },
+            output,
+            prepared,
+        } = request
+        else {
+            return None;
+        };
+        let batch_bytes = crate::daemon::media_read::range::buffer_bytes(true, LENGTH);
+        if batch_bytes > 4 * 1024 * 1024
+            || prepared.is_some()
+            || *claim != (owner.claim.round, owner.volume)
+            || *pool != session.head.pool_id
+            || object != expected
+            || *length != LENGTH
+            || output.check_live().is_err()
+        {
+            return None;
+        }
+        reader
+            .catalog
+            .drive_ha_admitting(reader.serial, reader.route)
+            .await
+            .ok()?;
+        let target = ReadTarget::LoadedDrive(path.as_bytes(), owner, Some(*object));
+        let source = reader
+            .catalog
+            .resolve_active_read_source_for_drive(
+                reader.serial,
+                path.as_bytes(),
+                reader.route,
+                owner,
+            )
+            .await
+            .ok()??;
+        let metadata = source.metadata();
+        if (metadata.id, metadata.head.version) != *object {
+            return None;
+        }
+        if source.placement().pool_id != *pool
+            || source.copy().size != LENGTH
+            || source.copy().media.is_some()
+            || source.needs_marker_upgrade()
+            || !matches!(source.copy().content_digest, ContentDigest::Sha256(_))
+        {
+            return None;
+        }
+        let binding = source.layout_binding()?;
+        let (plan, checksums, head) = tokio::join!(
+            source.prepare_inline_body_plan(reader.catalog, reader.storage.index_bytes),
+            reader.catalog.read_range_checksums(binding, 0, LENGTH),
+            reader.catalog.active_loaded_volume_head_with_fence(
+                reader.serial,
+                &source.placement().barcode,
+                reader.route,
+                ReadCatalogFence::Drive(owner),
+            )
+        );
+        let plan = plan.ok()??;
+        let checksums = checksums.ok()??;
+        if head.ok()?? != session.head
+            || session.head.index.generation < source.source.generation
+            || (session.head.index.generation == source.source.generation
+                && session.head.index != source.source)
+            || plan.uid() != source.copy().ltfs_file_uid
+            || plan.volume() != owner.volume
+            || plan.block_size() != session.label.blocksize
+            || plan.partitions() != [session.label.index_partition, session.label.data_partition]
+            || plan.block_size() as usize != BATCH_RECORD_BYTES
+            || plan.length() != LENGTH
+            || checksums.first_offset != 0
+            || checksums.digests.len() as u64 != LENGTH / RANGE_CHUNK_BYTES
+        {
+            return None;
+        }
+        let mut extents = plan.extents();
+        let extent = extents.next()?.ok()?;
+        if extents.next().is_some()
+            || extent.partition != session.label.data_partition
+            || extent.start_block != next
+            || extent.file_offset != 0
+            || extent.byte_offset != 0
+            || extent.byte_count != LENGTH
+        {
+            return None;
+        }
+        let end = next.checked_add(LENGTH / BATCH_RECORD_BYTES as u64)?;
+        if end > u64::from(u32::MAX) {
+            return None;
+        }
+        Some(Self {
+            target,
+            source,
+            checksums,
+            lease: None,
+            batch_bytes,
+            output,
+            buffer: TransferBuffer::try_new(LENGTH as usize).ok()?,
+            end,
+            state: ReadState::Pending,
+        })
+    }
+
+    /// Only the drive thread calls this, under the head's original guarded
+    /// fixed-mode turn. The successor must also hold its own live read lease.
+    pub(super) fn read(
+        &mut self,
+        reader: &ActiveMediaReader<'_>,
+        owner: &DriveReadOwner,
+        device: &dyn ScsiTransport,
+        partition: u8,
+        next: u64,
+        vcr: &[u8],
+        head_check: impl Fn() -> Result<()>,
+        verify: impl Fn(&dyn Fn() -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
+        if self.output.check_live().is_err() {
+            return Ok(());
+        }
+        let Some(binding) = self.source.layout_binding() else {
+            return Ok(());
+        };
+        // Initial lease acquisition retains the ordinary FDB timeout. It
+        // happens only when the exact physical successor is about to read.
+        let Ok(lease) = reader.start_loaded_read_lease(owner, binding, Some(self.output)) else {
+            return Ok(());
+        };
+        self.lease = Some(lease);
+        let lease = self.lease.as_ref().expect("follower lease");
+        let check = || {
+            head_check()?;
+            lease.check()?;
+            self.output.check_live()?;
+            reader.check_device_permission()
+        };
+        let guard = Guard::new(device, || verify(&check));
+        let drive = TapeDrive::new(&guard);
+        if !drive.position_matches(partition, next)? {
+            return Err(TapeError::NotReady("连续读前一对象末块位置不符".into()));
+        }
+        finish_vcr(
+            Mam::with_partition(&guard, 0).read_vcr_from_attribute_list()?,
+            vcr,
+        )?;
+        // A separate follower guard owns every PR/path and post-CDB lease
+        // check. Only a confirmed short transfer remains queued. An
+        // unexpected command error invalidates both command guards.
+        self.state = ReadState::Short;
+        if read_batches(self.buffer.as_mut_slice(), self.batch_bytes, |buffer| {
+            drive.read_fixed_batch(buffer)
+        })? {
+            guard.verify_proof()?;
+            self.state = ReadState::Complete;
+        }
+        Ok(())
+    }
+
+    /// This point is reached only after restored block mode and the head's
+    /// successful final frame. No follower bytes leave before its own proof.
+    pub(super) async fn deliver(
+        self,
+        reader: &ActiveMediaReader<'_>,
+        session: &ReadSession,
+        owner: &DriveReadOwner,
+        device: &dyn ScsiTransport,
+        verify: impl Fn(&dyn Fn() -> Result<()>) -> Result<()>,
+    ) -> std::result::Result<(), ReadError> {
+        let authority = ReadAuthority::LoadedDrive(owner);
+        let lease = self.lease.as_ref().expect("completed follower lease");
+        let check = || {
+            lease.check()?;
+            self.output.check_live()?;
+            reader.check_device_permission()
+        };
+        let guard = Guard::new(device, || verify(&check));
+        let qualified = ActiveMediaReader {
+            device: &guard,
+            ..*reader
+        };
+        let result = async {
+            check()?;
+            let bytes = self.buffer.as_slice();
+            let ContentDigest::Sha256(expected) = self.source.copy().content_digest else {
+                return Err(TapeError::ReadIntegrity("连续读缺少整体摘要"));
+            };
+            if !matches_payload(bytes, expected, &self.checksums) {
+                return Err(qualified
+                    .reject_read_integrity(authority, &self.source, "连续读正文摘要不符")
+                    .await);
+            }
+            self.output.wait_to_complete()?;
+            guard.verify_proof()?;
+            let epoch = reader.device.session_epoch();
+            let fresh = self.target.resolve(&qualified).await?;
+            let head = reader
+                .catalog
+                .active_loaded_volume_head_with_fence(
+                    reader.serial,
+                    &self.source.placement().barcode,
+                    reader.route,
+                    ReadCatalogFence::Drive(owner),
+                )
+                .await
+                .map_err(|error| TapeError::Catalog(error.to_string()))?;
+            if fresh.as_ref() != Some(&self.source) || head != Some(session.head) {
+                return Err(TapeError::Catalog("连续读对象或卷头变化".into()));
+            }
+            finish_vcr(
+                Mam::with_partition(&guard, 0).read_vcr_from_attribute_list()?,
+                &session.vcr,
+            )?;
+            guard.verify_proof()?;
+            let frame = bytes::Bytes::copy_from_slice(bytes);
+            lease.publish_frame(|| {
+                reader.check_device_permission()?;
+                if !reader.permission.allows(owner.claim.round, Phase::Serving)
+                    || reader.device.session_epoch() != epoch
+                    || epoch != Some(session.epoch)
+                    || reader.device.execution_guard() != Some(session.guard)
+                    || reader.device.medium_change_token() != session.medium_change
+                {
+                    return Err(TapeError::NotReady("连续读最终设备证明变化".into()));
+                }
+                Ok(self.output.finish(frame)?)
+            })
+        }
+        .await;
+        if result.is_ok() {
+            log::info!(
+                "连续固定块整对象校验通过 file={} bytes={}",
+                self.source.metadata().id,
+                LENGTH,
+            );
+        }
+        result.map_err(|error| match error {
+            TapeError::Io(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                ReadError::Failed(error.to_string())
+            }
+            TapeError::ReadIntegrity(_) => ReadError::Failed(error.to_string()),
+            TapeError::LocalCapacity { .. } | TapeError::LocalSpace { .. } => {
+                ReadError::Busy(error.to_string())
+            }
+            _ => ReadError::Lost(error.to_string()),
+        })
+    }
+}
+
+fn read_batches(
+    bytes: &mut [u8],
+    batch_bytes: usize,
+    mut read: impl FnMut(&mut [u8]) -> Result<bool>,
+) -> Result<bool> {
+    for batch in bytes.chunks_exact_mut(batch_bytes) {
+        if !read(batch)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn matches_payload(bytes: &[u8], expected: [u8; 32], checksums: &RangeChecksums) -> bool {
+    bytes.len() as u64 == LENGTH
+        && <[u8; 32]>::from(Sha256::digest(bytes)) == expected
+        && checksums.first_offset == 0
+        && bytes
+            .chunks(RANGE_CHUNK_BYTES as usize)
+            .map(|part| <[u8; 32]>::from(Sha256::digest(part)))
+            .eq(checksums.digests.iter().copied())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn follower_checks_every_chunk_and_complete_digest() {
+        let mut bytes = vec![1; LENGTH as usize];
+        let expected = Sha256::digest(&bytes).into();
+        let mut checksums = RangeChecksums {
+            first_offset: 0,
+            digests: bytes
+                .chunks(RANGE_CHUNK_BYTES as usize)
+                .map(|part| Sha256::digest(part).into())
+                .collect(),
+        };
+        assert!(matches_payload(&bytes, expected, &checksums));
+        checksums.digests[1][0] ^= 1;
+        assert!(!matches_payload(&bytes, expected, &checksums));
+        checksums.digests[1][0] ^= 1;
+        bytes[0] ^= 1;
+        assert!(!matches_payload(&bytes, expected, &checksums));
+    }
+    #[test]
+    fn configured_batches_stop_on_short_or_lease_error() {
+        let mut bytes = vec![0; LENGTH as usize];
+        for batch in [2 << 20, 4 << 20] {
+            let mut count = 0;
+            assert!(
+                read_batches(&mut bytes, batch, |part| {
+                    assert_eq!(part.len(), batch);
+                    count += 1;
+                    Ok(true)
+                })
+                .unwrap()
+            );
+            assert_eq!(count, LENGTH as usize / batch);
+            let mut count = 0;
+            assert!(
+                !read_batches(&mut bytes, batch, |_| {
+                    count += 1;
+                    Ok(false)
+                })
+                .unwrap()
+            );
+            assert_eq!(count, 1);
+            let mut count = 0;
+            assert!(
+                read_batches(&mut bytes, batch, |_| {
+                    count += 1;
+                    Err(TapeError::NotReady("lease expired".into()))
+                })
+                .is_err()
+            );
+            assert_eq!(count, 1);
+        }
+    }
+    #[test]
+    fn independent_follower_device_failure_blocks_head_restoration() {
+        use crate::scsi::device::ScsiResult;
+
+        struct Device(Cell<usize>);
+        impl ScsiTransport for Device {
+            fn identity(&self) -> &str {
+                "fixed-follower-test"
+            }
+            fn execute_read(&self, _: &[u8], _: &mut [u8], _: u32) -> Result<ScsiResult> {
+                self.0.set(self.0.get() + 1);
+                Err(TapeError::ReservationConflict {
+                    device: self.identity().into(),
+                })
+            }
+            fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+                self.0.set(self.0.get() + 1);
+                panic!("head restoration must not reach device after follower fault")
+            }
+            fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+                self.0.set(self.0.get() + 1);
+                panic!("head MODE SELECT restoration must not reach device")
+            }
+        }
+        let device = Device(Cell::new(0));
+        let fault = SharedFault::default();
+        let head = Guard::new(&device, || fault.check());
+        let follower = Guard::new(&device, || Ok(()));
+        let mut buffer = [0; 32];
+        assert!(
+            fault
+                .observe(follower.execute_read(&[0x08], &mut buffer, 100))
+                .is_err()
+        );
+        assert!(head.verify_proof().is_err());
+        assert!(head.execute_write(&[0x55], &[0], 100).is_err());
+        assert_eq!(device.0.get(), 1);
+    }
+}
