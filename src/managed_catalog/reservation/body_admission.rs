@@ -30,6 +30,7 @@ pub(crate) struct BodyAppendAdmission {
     end_block: u64,
     reservation: crate::scsi::reservation::ReservationKey,
     original: ActiveFileIntent,
+    deferred_index: bool,
 }
 
 /// A successful guarded append whose exact original range and receipt match.
@@ -89,11 +90,36 @@ impl BodyAppendAdmission {
             end_block,
             reservation: start.reservation,
             original: intent.clone(),
+            deferred_index: false,
         })
     }
 
+    /// Experimental aligned single-file admission. The different persisted
+    /// version is written in the original reservation transaction before WRITE.
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    pub(crate) fn new_deferred(
+        route: ActiveLibraryRoute,
+        batch: Uuid,
+        start: &BodyBatchStart,
+        intent: &ActiveFileIntent,
+    ) -> Result<Self> {
+        if !intent
+            .expected_size
+            .is_multiple_of(u64::from(start.block_size.max(1)))
+        {
+            return Err(CatalogError::Invalid("延迟索引仅接受完整正文记录"));
+        }
+        let mut admission = Self::new(route, batch, start, intent)?;
+        admission.deferred_index = true;
+        Ok(admission)
+    }
+
+    pub(super) fn is_deferred(&self) -> bool {
+        self.deferred_index
+    }
+
     fn encode(&self) -> Vec<u8> {
-        let mut value = vec![1];
+        let mut value = vec![if self.deferred_index { 2 } else { 1 }];
         value.extend_from_slice(self.batch.as_bytes());
         value.extend_from_slice(&routing::encode_active(self.route));
         active_volume::encode_index(&mut value, self.index);
@@ -105,6 +131,13 @@ impl BodyAppendAdmission {
         // The existing reservation encoding binds the complete physical and
         // logical identity, independent of the quota permit assigned by FDB.
         value.extend_from_slice(&encode(&self.original, 0));
+        if self.deferred_index {
+            let mut sha = Sha256::new();
+            sha.update(b"tape-rs/deferred-body-admission/2");
+            sha.update(record_key(&self.original));
+            sha.update(&value);
+            value.extend_from_slice(&sha.finalize());
+        }
         value
     }
 
@@ -115,11 +148,21 @@ impl BodyAppendAdmission {
         // index identity, partition, block size, start/end, reservation.
         const HEADER: usize = 169;
         let corrupt = || CatalogError::Corrupt("原正文准入记录身份或范围");
-        if !(HEADER + 33..=HEADER + 8192).contains(&bytes.len()) || bytes[0] != 1 {
+        let payload_end = match bytes.first() {
+            Some(1) => bytes.len(),
+            Some(2) => bytes.len().checked_sub(32).ok_or_else(corrupt)?,
+            _ => return Err(corrupt()),
+        };
+        if !(HEADER + 33..=HEADER + 8192).contains(&payload_end) {
             return Err(corrupt());
         }
-        let (original, permit) =
-            decode(&bytes[HEADER..], namespace, request_epoch, operation).map_err(|_| corrupt())?;
+        let (original, permit) = decode(
+            &bytes[HEADER..payload_end],
+            namespace,
+            request_epoch,
+            operation,
+        )
+        .map_err(|_| corrupt())?;
         if permit != 0 {
             return Err(corrupt());
         }
@@ -140,7 +183,13 @@ impl BodyAppendAdmission {
             block: read_u64(&bytes[145..153]),
             reservation: crate::scsi::reservation::ReservationKey(read_u64(&bytes[161..169])),
         };
-        let admission = Self::new(route, batch, &start, &original).map_err(|_| corrupt())?;
+        let admission = match bytes[0] {
+            1 => Self::new(route, batch, &start, &original),
+            #[cfg(any(test, feature = "hardware-fault-tests"))]
+            2 => Self::new_deferred(route, batch, &start, &original),
+            _ => return Err(corrupt()),
+        }
+        .map_err(|_| corrupt())?;
         if admission.end_block != read_u64(&bytes[153..161]) || admission.encode() != bytes {
             return Err(corrupt());
         }
@@ -214,11 +263,40 @@ impl BodyAppendAdmission {
 }
 
 fn volume_prefix(intent: &ActiveFileIntent) -> Vec<u8> {
+    volume_prefix_for(intent.namespace, intent.volume_id)
+}
+
+fn volume_prefix_for(namespace: Uuid, volume: Uuid) -> Vec<u8> {
     let mut out = key(BODY_LAYOUT_KIND);
-    out.extend_from_slice(intent.namespace.as_bytes());
+    out.extend_from_slice(namespace.as_bytes());
     out.push(SUBTYPE);
-    out.extend_from_slice(intent.volume_id.as_bytes());
+    out.extend_from_slice(volume.as_bytes());
     out
+}
+
+/// Ordinary recovery must stop before issuing any physical repair command if
+/// the original volume reservation uses the deferred protocol. This check is
+/// also compiled by normal builds, which cannot decode or operate on v2.
+pub(in crate::managed_catalog) async fn require_no_deferred_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    volume: Uuid,
+) -> Result<()> {
+    let prefix = volume_prefix_for(namespace, volume);
+    let rows = read_page(tr, &prefix, None, 2, false).await?;
+    match rows.items.as_slice() {
+        [] => Ok(()),
+        [(key, value)] if key.len() == prefix.len() + 24 && value.first() == Some(&1) => {
+            let epoch = read_u64(&key[prefix.len()..]);
+            let operation = uuid_from(&key[prefix.len() + 8..])?;
+            let admission = BodyAppendAdmission::decode(value, namespace, epoch, operation)?;
+            if admission.original.volume_id != volume {
+                return Err(CatalogError::Corrupt("正文准入卷身份不同"));
+            }
+            Ok(())
+        }
+        _ => Err(CatalogError::PoolBusy),
+    }
 }
 
 fn record_key(intent: &ActiveFileIntent) -> Vec<u8> {
@@ -368,6 +446,37 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn deferred_admission_version_cannot_be_reinterpreted_as_ordinary() {
+        let (mut intent, route, start) = original();
+        let batch = Uuid::new_v4();
+        assert!(BodyAppendAdmission::new_deferred(route, batch, &start, &intent).is_err());
+        intent.expected_size = u64::from(start.block_size);
+        let deferred = BodyAppendAdmission::new_deferred(route, batch, &start, &intent).unwrap();
+        let ordinary = BodyAppendAdmission::new(route, batch, &start, &intent).unwrap();
+        let decode = |raw: &[u8]| {
+            BodyAppendAdmission::decode(
+                raw,
+                intent.namespace,
+                intent.request_epoch,
+                intent.operation_id,
+            )
+        };
+        let bytes = deferred.encode();
+        assert!(decode(&bytes).unwrap().is_deferred());
+        assert!(!decode(&ordinary.encode()).unwrap().is_deferred());
+        let mut wrong = bytes.clone();
+        wrong[0] = 1;
+        assert!(decode(&wrong).is_err());
+        let mut wrong = ordinary.encode();
+        wrong[0] = 2;
+        assert!(decode(&wrong).is_err());
+        let mut wrong = bytes;
+        let last = wrong.len() - 1;
+        wrong[last] ^= 1;
+        assert!(decode(&wrong).is_err());
     }
 
     #[test]

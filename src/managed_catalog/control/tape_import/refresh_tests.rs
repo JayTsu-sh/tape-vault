@@ -1060,13 +1060,33 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
             .await
             .unwrap();
         let start = volume.body_append_start().unwrap();
-        let admission = BodyAppendAdmission::new(route, Uuid::new_v4(), &start, &intent).unwrap();
+        let admission =
+            BodyAppendAdmission::new_deferred(route, Uuid::new_v4(), &start, &intent).unwrap();
         assert_eq!(
             c.reserve_active_body_file(&intent, &admission)
                 .await
                 .unwrap(),
             PublishOutcome::Registered
         );
+        // Durable protocol selection exists before the first body WRITE.
+        // Both the generic empty-tail recovery fence and ordinary cancellation
+        // must refuse it even before any durable evidence is available.
+        assert!(
+            c.begin_active_volume_recovery(&serial, epoch, base.into())
+                .await
+                .is_err()
+        );
+        assert!(c.cancel_active_file_reservation(&intent).await.is_err());
+        {
+            let tr = c.db.create_trx().unwrap();
+            assert!(
+                crate::managed_catalog::reservation::require_no_deferred_at(
+                    &tr, namespace, volume_id
+                )
+                .await
+                .is_err()
+            );
+        }
         let path = intent.ltfs_path().unwrap();
         let mut reader = crate::managed_catalog::body_layouts::DeferredUploadDigests::new(
             &data[..],
@@ -1080,6 +1100,48 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
         let digests = reader.finish().unwrap();
         let prepared =
             crate::managed_catalog::prepare_active_file(&volume, &path, &intent).unwrap();
+        let ordinary_proof = admission
+            .require_written(&volume, &path, &prepared.receipt)
+            .unwrap();
+        assert!(
+            c.complete_active_body_file(ordinary_proof, digests.hashes())
+                .await
+                .is_err()
+        );
+        let ordinary_batch = Uuid::new_v4();
+        assert!(
+            c.stage_active_batch(ordinary_batch, std::slice::from_ref(&prepared.receipt))
+                .await
+                .is_err()
+        );
+        assert!(
+            c.active_batch_status(&serial, volume_id, base.generation + 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let next = ActiveIndexIdentity {
+            generation: base.generation + 1,
+            location: crate::ltfs::index::IndexLocation {
+                partition: base.location.partition,
+                start_block: start.block + 17,
+            },
+            sha256: [0x71; 32],
+            ..base.into()
+        };
+        assert!(
+            c.record_active_volume_index(
+                &serial,
+                epoch,
+                volume_id,
+                ordinary_batch,
+                base.into(),
+                next,
+                1
+            )
+            .await
+            .is_err()
+        );
         let written = admission
             .require_written(&volume, &path, &prepared.receipt)
             .unwrap();
@@ -1249,6 +1311,12 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
             library.cartridge(barcode).unwrap().partitions[1].objects,
             after.partitions[1].objects
         );
+        {
+            let tr = c.db.create_trx().unwrap();
+            crate::managed_catalog::reservation::require_no_deferred_at(&tr, namespace, volume_id)
+                .await
+                .unwrap();
+        }
         let mounted = LtfsVolume::mount(&device).unwrap();
         assert_eq!(
             ActiveIndexIdentity::from(mounted.committed_index_construct()),
