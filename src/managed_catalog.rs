@@ -127,6 +127,7 @@ pub use library_registry::{
 };
 mod requests;
 mod reservation;
+pub(crate) use reservation::BodyAppendAdmission;
 mod retired_nodes;
 mod upload;
 pub use upload::ActiveUploadSpec;

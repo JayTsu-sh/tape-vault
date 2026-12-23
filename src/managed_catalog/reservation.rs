@@ -7,6 +7,10 @@ use super::*;
 use physical::{ActiveFileIntent, validate_active_file_intent};
 use sha2::{Digest, Sha256};
 
+mod body_admission;
+pub(crate) use body_admission::BodyAppendAdmission;
+use body_admission::VerifiedBodyAppend;
+
 fn reservation_key(intent: &ActiveFileIntent) -> Vec<u8> {
     let mut out = requests::epoch_prefix(b'0', intent.namespace, intent.request_epoch);
     out.extend_from_slice(intent.operation_id.as_bytes());
@@ -392,6 +396,7 @@ pub(super) fn clear(tr: &Transaction, intent: &ActiveFileIntent) {
     tr.clear(&volume_key(intent));
     tr.clear(&path_key(intent));
     tr.clear(&file_key(intent));
+    body_admission::clear(tr, intent);
 }
 
 pub(super) async fn volume_reservations_empty(
@@ -713,8 +718,25 @@ impl ManagedCatalog {
     }
 
     pub async fn reserve_active_file(&self, intent: &ActiveFileIntent) -> Result<PublishOutcome> {
-        self.reserve_active_file_in(intent, control::reclaim::ReclaimProtocolContext::Single)
-            .await
+        self.reserve_active_file_in(
+            intent,
+            control::reclaim::ReclaimProtocolContext::Single,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn reserve_active_body_file(
+        &self,
+        intent: &ActiveFileIntent,
+        admission: &BodyAppendAdmission,
+    ) -> Result<PublishOutcome> {
+        self.reserve_active_file_in(
+            intent,
+            control::reclaim::ReclaimProtocolContext::Single,
+            Some(admission),
+        )
+        .await
     }
 
     pub(crate) async fn reserve_reclaim_group_file(
@@ -725,6 +747,7 @@ impl ManagedCatalog {
         self.reserve_active_file_in(
             intent,
             control::reclaim::ReclaimProtocolContext::Group(scope),
+            None,
         )
         .await
     }
@@ -733,6 +756,7 @@ impl ManagedCatalog {
         &self,
         intent: &ActiveFileIntent,
         context: control::reclaim::ReclaimProtocolContext<'_>,
+        body: Option<&BodyAppendAdmission>,
     ) -> Result<PublishOutcome> {
         validate_active_file_intent(intent)?;
         let intent = intent.clone();
@@ -832,6 +856,26 @@ impl ManagedCatalog {
                                 .is_some()
                             {
                                 return Ok(PublishOutcome::BatchClaimed);
+                            }
+                            body_admission::require_available(
+                                &tr,
+                                &intent,
+                                body,
+                                existing.is_some(),
+                            )
+                            .await?;
+                            if let Some(body) = body {
+                                body.require_current(&tr, &intent, current).await?;
+                                if existing.is_none()
+                                    && !volume_reservations_empty(
+                                        &tr,
+                                        intent.volume_id,
+                                        intent.volume_generation,
+                                    )
+                                    .await?
+                                {
+                                    return Ok(PublishOutcome::BatchClaimed);
+                                }
                             }
                             if let Some(existing) = existing {
                                 let (saved, permit) = decode(
@@ -945,6 +989,9 @@ impl ManagedCatalog {
                                 debit.apply(&tr);
                             }
                             tr.set(&key, &encode_version(&intent, permit, version));
+                            if let Some(body) = body {
+                                body_admission::store(&tr, body);
+                            }
                             tr.set(&volume_key(&intent), intent.namespace.as_bytes());
                             for claim in [path_key(&intent), file_key(&intent)] {
                                 tr.set(&claim, &claim_value(&intent));
@@ -973,6 +1020,22 @@ impl ManagedCatalog {
             receipt,
             control::reclaim::ReclaimProtocolContext::Single,
             digests,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn complete_active_body_file(
+        &self,
+        proof: VerifiedBodyAppend<'_>,
+        digests: &[[u8; 32]],
+    ) -> Result<PublishOutcome> {
+        let (admission, receipt) = proof.parts();
+        self.complete_active_file_in(
+            receipt,
+            control::reclaim::ReclaimProtocolContext::Single,
+            digests,
+            Some(admission),
         )
         .await
     }
@@ -986,6 +1049,7 @@ impl ManagedCatalog {
             receipt,
             control::reclaim::ReclaimProtocolContext::Group(scope),
             &[],
+            None,
         )
         .await
     }
@@ -995,6 +1059,7 @@ impl ManagedCatalog {
         receipt: &CommitReceipt,
         context: control::reclaim::ReclaimProtocolContext<'_>,
         digests: &[[u8; 32]],
+        body: Option<&BodyAppendAdmission>,
     ) -> Result<PublishOutcome> {
         validate_receipt(receipt)?;
         let receipt = receipt.clone();
@@ -1044,6 +1109,10 @@ impl ManagedCatalog {
                             if current.generation.checked_add(1) != Some(receipt.volume_generation)
                             {
                                 return Ok(PublishOutcome::GenerationConflict);
+                            }
+                            body_admission::require_available(&tr, &intent, body, true).await?;
+                            if let Some(body) = body {
+                                body.require_current(&tr, &intent, current).await?;
                             }
                             if active_volume::recovery_active(&tr, receipt.volume_id).await? {
                                 return Ok(PublishOutcome::VolumeNotReady);

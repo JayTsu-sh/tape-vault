@@ -2,7 +2,7 @@
 use super::*;
 use crate::daemon::executor::{operation_guard::Guard, write_queue::QueuedWrite};
 use crate::daemon::media_write::{
-    ActiveMediaUpload, commit_active_media_batch, publish_active_media_batch,
+    ActiveMediaUpload, commit_active_drive_media_batch, publish_active_media_batch,
     reconcile_active_media_on_takeover,
 };
 use crate::ltfs::volume::LtfsVolume;
@@ -609,7 +609,7 @@ impl Worker {
                 .await
                 .map_err(catalog)
                 .map_err(lost)?;
-            let committed = commit_active_media_batch(
+            let committed = commit_active_drive_media_batch(
                 &control.catalog,
                 volume,
                 uuid::Uuid::new_v4(),
