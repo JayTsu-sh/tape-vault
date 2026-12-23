@@ -140,7 +140,7 @@ impl DurableBodyEvidence {
         Ok(true)
     }
 
-    async fn store_at(&self, tr: &Transaction) -> Result<bool> {
+    async fn require_registration_at(&self, tr: &Transaction) -> Result<()> {
         let receipt = &self.receipt;
         let (intent, _) = matching_at(tr, receipt)
             .await?
@@ -188,6 +188,11 @@ impl DurableBodyEvidence {
             .require_current(tr, &self.admission.original, current)
             .await?;
         require_available(tr, &self.admission.original, Some(&self.admission), true).await?;
+        Ok(())
+    }
+
+    async fn store_at(&self, tr: &Transaction) -> Result<bool> {
+        self.require_registration_at(tr).await?;
         self.store_immutable_at(tr).await
     }
 }

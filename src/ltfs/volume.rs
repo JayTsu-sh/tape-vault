@@ -1162,6 +1162,21 @@ impl<'a> LtfsVolume<'a> {
         self.freeze_after_commit_failure("body_confirmation", error);
     }
 
+    /// Retain the deferred attempt locally until a specialized remount can
+    /// recover its original body or checkpoint, including on an unknown reply.
+    #[cfg(all(feature = "fdb", test))]
+    pub(crate) fn retain_deferred_body_attempt(
+        &mut self,
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) {
+        self.writable = false;
+        self.deferred_mount = Some((
+            reservation,
+            self.device.session_epoch(),
+            self.device.medium_change_token(),
+        ));
+    }
+
     /// A non-immediate zero-count FILEMARKS barrier for the exact original
     /// body range. This experimental proof does not publish or change the
     /// committed index identity. The caller must retain the original intent.

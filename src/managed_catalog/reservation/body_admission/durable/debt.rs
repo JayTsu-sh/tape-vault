@@ -268,7 +268,7 @@ impl IndexDebt {
         Ok(view)
     }
 
-    fn recovery_input(
+    pub(super) fn recovery_input(
         &self,
         evidence: &DurableBodyEvidence,
         volume: &mut LtfsVolume<'_>,
@@ -642,10 +642,57 @@ fn key_for(intent: &ActiveFileIntent) -> Vec<u8> {
 }
 
 impl ManagedCatalog {
+    /// Execute the original physical barrier, retain the device attempt and
+    /// durably register the exact proof/debt/digests in one FDB transaction.
+    /// Any error retains the local protected state for recovery.
+    #[cfg(test)]
+    pub(in crate::managed_catalog) async fn register_deferred_body(
+        &self,
+        written: VerifiedBodyAppend<'_>,
+        volume: &mut LtfsVolume<'_>,
+        digests: &body_layouts::VerifiedDeferredDigests,
+    ) -> crate::error::Result<()> {
+        let (admission, receipt) = written.parts();
+        let reservation = admission.reservation;
+        let draft = DurableBodyEvidence {
+            admission: admission.clone(),
+            receipt: receipt.clone(),
+        };
+        let preflight: Result<()> = async {
+            let tr = self.db.create_trx()?;
+            draft.require_registration_at(&tr).await?;
+            if IndexDebt::load_at(&tr, &draft.admission.original)
+                .await?
+                .is_some()
+            {
+                return Err(CatalogError::Invalid(
+                    "原延迟正文已经登记，必须使用原证明恢复",
+                ));
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = preflight {
+            volume.retain_deferred_body_attempt(reservation);
+            return Err(crate::error::TapeError::Catalog(error.to_string()));
+        }
+        let confirmed = IndexDebt::confirm(written, volume, digests);
+        volume.retain_deferred_body_attempt(reservation);
+        let (evidence, debt) = confirmed?;
+        let result: Result<()> = async {
+            let tr = self.db.create_trx()?;
+            debt.store_at(&evidence, &tr, digests.hashes()).await?;
+            tr.commit().await.map_err(foundationdb::FdbError::from)?;
+            Ok(())
+        }
+        .await;
+        result.map_err(|error| crate::error::TapeError::Catalog(error.to_string()))
+    }
+
     // Experimental only: caller has already obtained and registered original
     // durability proof and debt. Commit errors are returned so the same
     // intent can retry; a domain failure never commits a staged transaction.
-    async fn publish_registered_deferred_body(
+    pub(in crate::managed_catalog) async fn publish_registered_deferred_body(
         &self,
         intent: &ActiveFileIntent,
     ) -> Result<PublishOutcome> {

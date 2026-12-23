@@ -945,3 +945,318 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
     assert!(c.read_range_checksums(binding, 0, spec.size).await.is_err());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；真实 FDB 与模拟介质执行完整实验延迟索引链路"]
+async fn deferred_body_execution_publishes_before_full_and_settles_original() {
+    use crate::ltfs::{
+        mkltfs::{MkltfsOptions, mkltfs},
+        volume::LtfsVolume,
+    };
+    use crate::managed_catalog::drive_ownership::{
+        DriveReadOwner, Phase, Record, owner_key, store,
+    };
+    use crate::scsi::onboarding_test_fixture::{LogicalObject, SimCartridge, SimLibrary};
+    use crate::scsi::reservation::fence;
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let c = ManagedCatalog::open(Some(&cluster)).unwrap();
+    for lost_authority in [true, false] {
+        let (serial, route, pool) = fixture(&c).await;
+        let namespace = route.route.namespace;
+        let drive = format!("DRV-{namespace}");
+        let library = SimLibrary::new(1, 2, 1);
+        let barcode = "D00005L8";
+        library
+            .insert_cartridge(SimCartridge::blank(barcode, 8 << 30), 0)
+            .unwrap();
+        library.load_into_drive(barcode, 0).unwrap();
+        let device = library.drive(0);
+        let volume_id = mkltfs(&device, &MkltfsOptions::default()).unwrap();
+        let owner = DriveReadOwner {
+            drive: drive.clone(),
+            claim: DeviceClaim {
+                node: 1,
+                round: 101,
+            },
+            volume: volume_id,
+        };
+        let reservation = owner.claim.reservation();
+        fence(&device, reservation).unwrap();
+        let mut volume = LtfsVolume::mount(&device).unwrap();
+        volume.set_reservation_guard(Some(reservation));
+        let base = volume.verified_committed_index_construct().unwrap();
+        let last = volume.recovery().dp.last_index.as_ref().unwrap();
+        let cartridge = library.cartridge(barcode).unwrap();
+        let mut xml = Vec::new();
+        for object in
+            &cartridge.partitions[1].objects[last.start_block as usize..last.end_block as usize]
+        {
+            let LogicalObject::Record(bytes) = object else {
+                panic!("unexpected filemark in index")
+            };
+            xml.extend_from_slice(bytes);
+        }
+        assert_eq!(<[u8; 32]>::from(Sha256::digest(&xml)), base.sha256);
+        let root = std::env::temp_dir().join(format!("deferred-execution-{namespace}"));
+        std::fs::create_dir(&root).unwrap();
+        let expected = ExpectedIndex {
+            volume_uuid: volume_id,
+            generation: base.generation,
+            location: base.location,
+            sha256: base.sha256,
+        };
+        let path = root.join("index.sqlite");
+        ImportSpool::build(&xml[..], &path, expected).unwrap();
+        let spool = ImportSpool::open(&path, expected).unwrap();
+        let proof = TapeImportSource {
+            identity: spool.identity().clone(),
+            files: 0,
+            paths: spool.candidate_stats().entries,
+        };
+        let import = start_target(&c, &serial, route, pool.id, 100, barcode, ("/", true)).await;
+        project(&c, &import, 100, &spool, &proof).await;
+        c.finish_tape_import(&import, 100, &proof).await.unwrap();
+        let tr = c.db.create_trx().unwrap();
+        let mut devices = vec![serial.clone(), drive.clone()];
+        devices.sort();
+        crate::managed_catalog::control::management::handoff::drive::publish_native_activation_at(
+            &tr, namespace, &serial, &devices,
+        )
+        .unwrap();
+        let mut active = routing::encode_active(route);
+        active[0] = routing::DRIVE_ROUTE_VERSION;
+        tr.set(&routing::active_key(&serial), &active);
+        store(
+            &tr,
+            &owner_key(namespace, &serial, &drive),
+            Record {
+                claim: owner.claim,
+                phase: Phase::Reading { volume: volume_id },
+                densities: 1,
+                write_densities: 1,
+                write_after_unix_ms: None,
+                recall_mount: None,
+                identity_wait: false,
+            },
+        )
+        .unwrap();
+        tr.commit().await.unwrap();
+        let epoch = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
+        c.record_drive_write_space(&serial, route, epoch, base.into(), 8 << 30)
+            .await
+            .unwrap();
+        let data = vec![0x5a; 8 << 20];
+        let spec = ActiveUploadSpec {
+            pool_id: pool.id,
+            path: b"/deferred-body".to_vec(),
+            operation_id: Uuid::new_v4(),
+            expected_version: None,
+            size: data.len() as u64,
+            digest: ContentDigest::Sha256(Sha256::digest(&data).into()),
+        };
+        let intent = c
+            .prepare_active_upload(&serial, route, epoch, barcode, &spec)
+            .await
+            .unwrap();
+        let start = volume.body_append_start().unwrap();
+        let admission = BodyAppendAdmission::new(route, Uuid::new_v4(), &start, &intent).unwrap();
+        assert_eq!(
+            c.reserve_active_body_file(&intent, &admission)
+                .await
+                .unwrap(),
+            PublishOutcome::Registered
+        );
+        let path = intent.ltfs_path().unwrap();
+        let mut reader = crate::managed_catalog::body_layouts::DeferredUploadDigests::new(
+            &data[..],
+            spec.size,
+            spec.digest,
+        )
+        .unwrap();
+        volume
+            .append_managed_file(&path, &mut reader, None, spec.size, 8)
+            .unwrap();
+        let digests = reader.finish().unwrap();
+        let prepared =
+            crate::managed_catalog::prepare_active_file(&volume, &path, &intent).unwrap();
+        let written = admission
+            .require_written(&volume, &path, &prepared.receipt)
+            .unwrap();
+        if lost_authority {
+            let mut key = requests::epoch_prefix(b'0', intent.namespace, intent.request_epoch);
+            key.extend_from_slice(intent.operation_id.as_bytes());
+            let tr = c.db.create_trx().unwrap();
+            tr.clear(&key);
+            tr.commit().await.unwrap();
+            let before = device.command_log();
+            assert!(
+                c.register_deferred_body(written, &mut volume, &digests)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(device.command_log(), before);
+            assert!(volume.sync().is_err());
+            assert!(volume.unmount().is_err());
+            assert!(c.publish_registered_deferred_body(&intent).await.is_err());
+            std::fs::remove_dir_all(root).unwrap();
+            continue;
+        }
+        c.register_deferred_body(written, &mut volume, &digests)
+            .await
+            .unwrap();
+        assert!(volume.sync().is_err());
+        assert!(volume.unmount().is_err());
+        let catalog_path = pool_catalog_path(pool.id, &spec.path).unwrap();
+        assert!(
+            c.resolve_active_read_source_for_drive(&serial, &catalog_path, route, &owner)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            c.publish_registered_deferred_body(&intent).await.unwrap(),
+            PublishOutcome::Applied(1)
+        );
+        assert_eq!(
+            c.publish_registered_deferred_body(&intent).await.unwrap(),
+            PublishOutcome::AlreadyApplied(1)
+        );
+        assert_eq!(
+            c.active_upload_result(&intent.request(), route)
+                .await
+                .unwrap(),
+            Some(PublishOutcome::AlreadyApplied(1))
+        );
+        assert_eq!(
+            c.observed_active_volume_index(&serial, volume_id)
+                .await
+                .unwrap(),
+            base.into()
+        );
+        let source = c
+            .resolve_active_read_source_for_drive(&serial, &catalog_path, route, &owner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            source.copy().origin,
+            CopyOrigin::DeferredBody { .. }
+        ));
+        let layout = source.body_layout(&c, 1 << 20).await.unwrap().unwrap();
+        assert_eq!(layout.extents()[0].start_block, start.block);
+        // The logical object is already published while the old index remains on
+        // media. A simulated power cut forces fresh media recovery and re-read.
+        library.power_cut();
+        let before = LtfsVolume::mount(&device).unwrap();
+        assert_eq!(before.committed_index_construct(), base);
+        assert!(before.index().find_file(&path).is_none());
+        let label = before.label().clone();
+        let binding = source.layout_binding().unwrap();
+        c.require_current_read_copy(&serial, route, &owner, binding)
+            .await
+            .unwrap();
+        let mut published_body = Vec::new();
+        crate::ltfs::volume::read_extent_plan_to_writer(
+            &device,
+            &label,
+            &path,
+            spec.size,
+            layout.extents().iter().cloned().map(Ok),
+            &mut published_body,
+        )
+        .unwrap();
+        assert_eq!(published_body, data);
+        drop(before);
+        let takeover = DriveReadOwner {
+            drive: drive.clone(),
+            claim: DeviceClaim {
+                node: 2,
+                round: 102,
+            },
+            volume: volume_id,
+        };
+        let tr = c.db.create_trx().unwrap();
+        store(
+            &tr,
+            &owner_key(namespace, &serial, &drive),
+            Record {
+                claim: takeover.claim,
+                phase: Phase::Reading { volume: volume_id },
+                densities: 1,
+                write_densities: 1,
+                write_after_unix_ms: None,
+                recall_mount: None,
+                identity_wait: false,
+            },
+        )
+        .unwrap();
+        tr.commit().await.unwrap();
+        let next_epoch = c
+            .bind_volume_writer(&serial, route, &takeover)
+            .await
+            .unwrap();
+        assert_ne!(next_epoch, epoch);
+        assert!(
+            c.checkpoint_published_deferred_body(&intent, route, epoch, reservation, &device)
+                .await
+                .is_err()
+        );
+        let reservation = takeover.claim.reservation();
+        fence(&device, reservation).unwrap();
+        let epoch = next_epoch;
+        // The physical DP/IP write completes but the VCI response fails. FDB
+        // must retain the original plan, and recovery must not append DP again.
+        device.inject(crate::scsi::onboarding_test_fixture::Fault {
+            opcode: crate::scsi::cdb::opcode::WRITE_ATTRIBUTE,
+            action: crate::scsi::onboarding_test_fixture::FaultAction::CheckCondition {
+                sense_key: 6,
+                asc: 0x29,
+                ascq: 0,
+            },
+            after: 0,
+            remaining: 1,
+        });
+        assert!(
+            c.checkpoint_published_deferred_body(&intent, route, epoch, reservation, &device)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            c.observed_active_volume_index(&serial, volume_id)
+                .await
+                .unwrap(),
+            base.into()
+        );
+        let original_dp = library.cartridge(barcode).unwrap();
+        let settled = c
+            .checkpoint_published_deferred_body(&intent, route, epoch, reservation, &device)
+            .await
+            .unwrap();
+        assert_eq!(settled.generation, base.generation + 1);
+        assert_eq!(
+            library.cartridge(barcode).unwrap().partitions[1].objects,
+            original_dp.partitions[1].objects
+        );
+        let after = library.cartridge(barcode).unwrap();
+        assert_eq!(
+            c.checkpoint_published_deferred_body(&intent, route, epoch, reservation, &device)
+                .await
+                .unwrap(),
+            settled
+        );
+        assert_eq!(
+            library.cartridge(barcode).unwrap().partitions[1].objects,
+            after.partitions[1].objects
+        );
+        let mounted = LtfsVolume::mount(&device).unwrap();
+        assert_eq!(
+            ActiveIndexIdentity::from(mounted.committed_index_construct()),
+            settled
+        );
+        let mut actual = Vec::new();
+        mounted.read_file_to_writer(&path, &mut actual).unwrap();
+        assert_eq!(actual, data);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

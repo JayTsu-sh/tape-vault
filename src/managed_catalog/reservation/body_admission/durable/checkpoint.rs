@@ -534,6 +534,135 @@ impl ManagedCatalog {
     }
 }
 
+impl ManagedCatalog {
+    /// Recover a single published original attempt via a fresh, specialized
+    /// mount. A sealed plan is immutable across takeover and lost replies.
+    #[cfg(test)]
+    pub(in crate::managed_catalog) async fn checkpoint_published_deferred_body(
+        &self,
+        intent: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        reservation: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+    ) -> crate::error::Result<ActiveIndexIdentity> {
+        let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
+        // Read records at one version, then drop the transaction before any
+        // device side effect. Seal and settlement independently recheck FDB.
+        let (evidence, debt, plan) = {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            let (evidence, debt) = IndexDebt::load_at(&tr, intent)
+                .await
+                .map_err(catalog)?
+                .ok_or_else(|| catalog(CatalogError::Incomplete))?;
+            let raw = tr
+                .get(&key_for(intent), false)
+                .await
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            let plan = raw
+                .as_ref()
+                .map(|raw| decode(&evidence, &debt, raw))
+                .transpose()
+                .map_err(catalog)?;
+            let completed = if let (Some(plan), Some(raw)) = (&plan, &raw) {
+                require_completed_at(
+                    &tr,
+                    &evidence,
+                    &debt,
+                    plan,
+                    raw,
+                    route,
+                    writer_epoch,
+                    reservation,
+                )
+                .await
+                .map_err(catalog)?
+                .is_some()
+            } else {
+                false
+            };
+            if !completed {
+                require_at(&tr, &evidence, &debt, route, writer_epoch, reservation)
+                    .await
+                    .map_err(catalog)?;
+            }
+            (evidence, debt, plan)
+        };
+        let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
+        let current = volume.verified_deferred_recovery_index_construct()?;
+        let receipt = if plan.as_ref().is_some_and(|plan| plan.dp == current) {
+            let recorded = self
+                .claim_recorded_deferred_checkpoint(intent, route, writer_epoch, reservation)
+                .await
+                .map_err(catalog)?;
+            volume.recover_completed_deferred_checkpoint(&recorded)?
+        } else {
+            // Before any replay/append the original Q must still bind the
+            // physical base. Existing plan time and bytes cannot be replaced.
+            {
+                let tr = self
+                    .db
+                    .create_trx()
+                    .map_err(CatalogError::from)
+                    .map_err(catalog)?;
+                let (current_evidence, current_debt) = IndexDebt::load_at(&tr, intent)
+                    .await
+                    .map_err(catalog)?
+                    .ok_or_else(|| catalog(CatalogError::Incomplete))?;
+                require_at(
+                    &tr,
+                    &current_evidence,
+                    &current_debt,
+                    route,
+                    writer_epoch,
+                    reservation,
+                )
+                .await
+                .map_err(catalog)?;
+                let stored = tr
+                    .get(&key_for(intent), false)
+                    .await
+                    .map_err(CatalogError::from)
+                    .map_err(catalog)?
+                    .map(|raw| decode(&current_evidence, &current_debt, &raw))
+                    .transpose()
+                    .map_err(catalog)?;
+                if stored != plan
+                    || current_evidence.encode() != evidence.encode()
+                    || current_debt != debt
+                {
+                    return Err(catalog(CatalogError::Corrupt(
+                        "延迟索引原证明、欠账或计划在接管期间改变",
+                    )));
+                }
+            }
+            let input = debt.recovery_input(&evidence, &mut volume)?;
+            volume.restore_deferred_body(input)?;
+            let time = plan
+                .as_ref()
+                .map(|plan| plan.update_time.clone())
+                .unwrap_or_else(crate::ltfs::label::ltfs_time_now);
+            let prepared = volume.prepare_deferred_full_checkpoint(time)?;
+            let sealed = self
+                .seal_deferred_full_checkpoint(intent, route, writer_epoch, &prepared)
+                .await
+                .map_err(catalog)?;
+            volume.commit_sealed_deferred_checkpoint(&sealed)?
+        };
+        let settled = self
+            .settle_deferred_checkpoint(intent, route, writer_epoch, &receipt)
+            .await
+            .map_err(catalog)?;
+        volume.finish_deferred_checkpoint(&settled)?;
+        Ok(settled.description().dp.into())
+    }
+}
+
 #[cfg(test)]
 impl ManagedCatalog {
     pub(in crate::managed_catalog) async fn fixture_seal_deferred_full_checkpoint(
