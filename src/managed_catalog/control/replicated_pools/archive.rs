@@ -290,6 +290,39 @@ pub(in crate::managed_catalog) async fn authorize_request(
     }
 }
 
+/// Exact original member identity for the deferred body admission/publication.
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(in crate::managed_catalog) async fn authorize_deferred_member(
+    tr: &Transaction,
+    intent: &ActiveFileIntent,
+    published: bool,
+) -> Result<bool> {
+    let request = intent.request();
+    let pool = request.pool_id.ok_or(CatalogError::Incomplete)?;
+    let Some((_, job)) = lookup_child(tr, request.namespace, pool, request.operation_id).await?
+    else {
+        return Ok(false);
+    };
+    let child = job
+        .children
+        .iter()
+        .find(|child| child.pool == pool && child.request.as_ref() == Some(&request))
+        .ok_or(CatalogError::IdempotencyMismatch)?;
+    if child.drive_volume != Some(intent.volume_id) || request.barcode.is_none() {
+        return Err(CatalogError::OwnerFenced);
+    }
+    if !published
+        && job.state != ArchivePhase::Waiting
+        && !(job.state == ArchivePhase::Cancelling
+            && reservation::active_file_attempt_at(tr, &request)
+                .await?
+                .is_some())
+    {
+        return Err(CatalogError::Invalid("原归档任务禁止发起延迟正文写入"));
+    }
+    Ok(true)
+}
+
 fn history_pin(request: &ActiveFileRequest) -> Vec<u8> {
     let mut key = requests::epoch_prefix(b'F', request.namespace, request.request_epoch);
     key.extend_from_slice(request.operation_id.as_bytes());

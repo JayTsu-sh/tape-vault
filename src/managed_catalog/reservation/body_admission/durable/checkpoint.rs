@@ -312,7 +312,7 @@ async fn require_recovered_group_at(
     Ok(())
 }
 
-async fn require_published_at(
+pub(super) async fn require_published_at(
     tr: &Transaction,
     evidence: &DurableBodyEvidence,
     debt: &IndexDebt,

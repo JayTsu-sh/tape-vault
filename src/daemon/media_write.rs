@@ -1513,8 +1513,11 @@ pub async fn commit_active_media_batch<'a>(
 pub(in crate::daemon) fn deferred_put_enabled(volume: Uuid) -> bool {
     std::env::var("TAPE_RS_DEFERRED_PUT_VOLUME")
         .ok()
-        .and_then(|value| Uuid::parse_str(&value).ok())
-        == Some(volume)
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|id| Uuid::parse_str(id).ok() == Some(volume))
+        })
 }
 
 /// Optional field-only key prefix allows a paired ordinary upload of the same

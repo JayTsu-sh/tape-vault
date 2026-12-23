@@ -5,10 +5,13 @@ use axum::{
 };
 use tokio::sync::OwnedSemaphorePermit;
 
-use super::upload::receive;
-use crate::daemon::application::replica_member::{Destination, Member, MemberError, MemberWriter};
+use super::upload::{receive, receive_direct};
+use crate::daemon::application::replica_member::{
+    Destination, Member, MemberError, MemberInput, MemberWriter,
+};
 use crate::managed_catalog::ReplicaUpload;
 
+pub(super) const DIRECT: &str = "x-tapers-replica-direct";
 pub(super) const DRIVE: &str = "x-tapers-write-drive";
 const ROUND: &str = "x-tapers-write-drive-round";
 const VOLUME: &str = "x-tapers-write-volume";
@@ -50,13 +53,30 @@ pub(super) async fn write_member(
     permit: OwnedSemaphorePermit,
 ) -> Result<(), MemberError> {
     let length = declared_size(&request);
+    let direct = request.headers().get_all(DIRECT).iter().count() == 1
+        && request
+            .headers()
+            .get(DIRECT)
+            .is_some_and(|value| value == "1");
     writer
         .write_member(
             member,
             destination,
             length,
-            move |file, size, digest, timeout| {
-                receive(request.into_body(), file, size, digest, timeout)
+            direct,
+            move |input, size, digest, timeout| async move {
+                match input {
+                    MemberInput::Staged(file) => {
+                        receive(request.into_body(), file, size, digest, timeout)
+                            .await
+                            .map(Some)
+                    }
+                    MemberInput::Direct(sender) => {
+                        receive_direct(request.into_body(), sender, size, digest, timeout)
+                            .await
+                            .map(|_| None)
+                    }
+                }
             },
             permit,
         )

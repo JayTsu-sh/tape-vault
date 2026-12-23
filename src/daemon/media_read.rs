@@ -193,7 +193,7 @@ impl<'a> ReadTarget<'a> {
             )
         }) {
             #[cfg(feature = "hardware-fault-tests")]
-            let allowed = matches!(self, Self::LoadedDrive(..))
+            let allowed = matches!(self, Self::LoadedDrive(..) | Self::Replica(_, Some(_)))
                 && crate::daemon::media_write::deferred_put_enabled(source.copy().volume_id)
                 && source.layout_binding().is_some();
             #[cfg(not(feature = "hardware-fault-tests"))]

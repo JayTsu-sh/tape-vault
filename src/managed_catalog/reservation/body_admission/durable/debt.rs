@@ -501,18 +501,19 @@ impl IndexDebt {
                 "实验延迟正文发布要求原单文件及现有逻辑父目录",
             ));
         }
-        control::tape_import::require_app_pool_readable(tr, namespace, placement.pool_id).await?;
-        if control::reclaim::require_intent_in(
+        let published = tr.get(&source.publication_key(), false).await?;
+        if control::replicated_pools::archive::authorize_deferred_member(
             tr,
             intent,
-            control::reclaim::ReclaimProtocolContext::Single,
+            published.is_some(),
         )
         .await?
-        .is_some()
         {
-            return Err(CatalogError::Invalid("实验延迟正文发布不支持回收成员"));
+            control::tape_import::require_pool_readable(tr, namespace, placement.pool_id).await?;
+        } else {
+            control::tape_import::require_app_pool_readable(tr, namespace, placement.pool_id)
+                .await?;
         }
-        let published = tr.get(&source.publication_key(), false).await?;
         if let Some(published) = published {
             if published.as_ref() != source.publication_value()? {
                 return Err(CatalogError::Corrupt("延迟正文原发布记录不同"));
@@ -554,6 +555,19 @@ impl IndexDebt {
             )
             .await?;
             return Ok(PublishOutcome::AlreadyApplied(copy.version));
+        }
+        // For a new publication this check also authorizes the exact original
+        // replica member request. A receipt-backed replay above remains valid
+        // after its parent archive has reached a terminal state.
+        if control::reclaim::require_intent_in(
+            tr,
+            intent,
+            control::reclaim::ReclaimProtocolContext::Single,
+        )
+        .await?
+        .is_some()
+        {
+            return Err(CatalogError::Invalid("实验延迟正文发布不支持回收成员"));
         }
         if let Some((route, epoch, reservation)) = takeover {
             evidence
@@ -1326,6 +1340,23 @@ impl ManagedCatalog {
             .to_vec();
         bytes[0] ^= 1;
         tr.set(&key, &bytes);
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(())
+    }
+
+    pub(in crate::managed_catalog) async fn fixture_toggle_group_manifest(
+        &self,
+        intent: &ActiveFileIntent,
+    ) -> Result<()> {
+        let tr = self.db.create_trx()?;
+        let key = group_key(intent);
+        let mut value = tr
+            .get(&key, false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?
+            .to_vec();
+        value[0] ^= 1;
+        tr.set(&key, &value);
         tr.commit().await.map_err(foundationdb::FdbError::from)?;
         Ok(())
     }
