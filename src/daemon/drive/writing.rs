@@ -946,7 +946,13 @@ impl Worker {
                     && ActiveIndexIdentity::from(session.committed_index_construct()) == head.index
             }) {
                 #[cfg(feature = "hardware-fault-tests")]
-                Some(session) if deferred => session.resume_deferred(&checked, key),
+                Some(session) if deferred => session.resume_deferred(&checked, key).inspect(|_| {
+                    log::info!(
+                        "复用连续延迟索引卷会话 volume={} generation={}",
+                        head.index.volume_uuid,
+                        head.index.generation
+                    );
+                }),
                 Some(session) => session.resume(&checked, key),
                 None => LtfsVolume::mount(&checked),
             }
