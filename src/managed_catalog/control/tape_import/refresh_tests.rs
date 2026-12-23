@@ -946,11 +946,29 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；真实 FDB 与模拟介质执行完整实验延迟索引链路"]
-async fn deferred_body_execution_publishes_before_full_and_settles_original() {
+fn deferred_body_execution_publishes_before_full_and_settles_original() {
+    // Run the combined media paths with the same bounded stack as a drive
+    // actor. The large debug futures include real FDB operations and LTFS state.
+    std::thread::Builder::new()
+        .name("deferred-body-integration".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(Box::pin(run_deferred_body_execution()))
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn run_deferred_body_execution() {
     use crate::ltfs::{
-        mkltfs::{MkltfsOptions, mkltfs},
+        mkltfs::{MkltfsOptions, mkltfs, reset_ltfs_at},
         volume::LtfsVolume,
     };
     use crate::managed_catalog::drive_ownership::{
@@ -961,11 +979,13 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let c = ManagedCatalog::open(Some(&cluster)).unwrap();
-    for (lost_authority, lost_publication, hot) in [
-        (true, false, false),
-        (false, false, false),
-        (false, true, false),
-        (false, false, true),
+    for (lost_authority, lost_publication, hot, aged_ip, hot_fault) in [
+        (true, false, false, false, false),
+        (false, false, false, false, false),
+        (false, true, false, false, false),
+        (false, false, true, false, false),
+        (false, false, true, true, false),
+        (false, false, true, false, true),
     ] {
         let (serial, route, pool) = fixture(&c).await;
         let namespace = route.route.namespace;
@@ -978,6 +998,19 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
         library.load_into_drive(barcode, 0).unwrap();
         let device = library.drive(0);
         let volume_id = mkltfs(&device, &MkltfsOptions::default()).unwrap();
+        if aged_ip {
+            reset_ltfs_at(
+                &device,
+                &MkltfsOptions {
+                    volume_uuid: Some(volume_id),
+                    quick: true,
+                    ..Default::default()
+                },
+                "2020-01-01T00:00:00.000000000Z",
+                false,
+            )
+            .unwrap();
+        }
         let owner = DriveReadOwner {
             drive: drive.clone(),
             claim: DeviceClaim {
@@ -1177,29 +1210,118 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
                 c.publish_registered_deferred_body(&intent).await.unwrap(),
                 PublishOutcome::Applied(1)
             );
+            let old_ip = library.cartridge(barcode).unwrap();
             let session = volume.into_deferred_session().unwrap();
             let before = device.command_log().len();
             let mut volume = session.resume(&device, reservation).unwrap();
-            let settled = c
-                .checkpoint_continuous_deferred_body(
+            if hot_fault {
+                device.inject(crate::scsi::onboarding_test_fixture::Fault {
+                    opcode: crate::scsi::cdb::opcode::WRITE_ATTRIBUTE,
+                    action: crate::scsi::onboarding_test_fixture::FaultAction::CheckCondition {
+                        sense_key: 6,
+                        asc: 0x29,
+                        ascq: 0,
+                    },
+                    after: 0,
+                    remaining: 1,
+                });
+            }
+            let result = Box::pin(c.checkpoint_continuous_deferred_body(
+                &intent,
+                route,
+                epoch,
+                reservation,
+                &mut volume,
+            ))
+            .await;
+            let commands = device.command_log();
+            assert!(!commands[before..].contains(&crate::scsi::cdb::opcode::READ_6));
+            drop(volume);
+            let settled = if hot_fault {
+                assert!(result.is_err());
+                assert_eq!(
+                    c.observed_active_volume_index(&serial, volume_id)
+                        .await
+                        .unwrap(),
+                    base.into()
+                );
+                let written = library.cartridge(barcode).unwrap();
+                let settled = Box::pin(c.checkpoint_published_deferred_body(
                     &intent,
                     route,
                     epoch,
                     reservation,
-                    &mut volume,
-                )
+                    &device,
+                ))
                 .await
                 .unwrap();
+                assert_eq!(
+                    library.cartridge(barcode).unwrap().partitions[1].objects,
+                    written.partitions[1].objects
+                );
+                settled
+            } else {
+                result.unwrap()
+            };
             assert_eq!(settled.generation, base.generation + 1);
-            let commands = device.command_log();
-            assert!(!commands[before..].contains(&crate::scsi::cdb::opcode::READ_6));
+            assert_eq!(settled.incremental, !aged_ip);
+            assert_eq!(
+                library.cartridge(barcode).unwrap().partitions[0].objects
+                    == old_ip.partitions[0].objects,
+                !aged_ip
+            );
             assert_eq!(
                 c.observed_active_volume_index(&serial, volume_id)
                     .await
                     .unwrap(),
                 settled
             );
-            drop(volume);
+            let after = library.cartridge(barcode).unwrap();
+            if settled.incremental && !hot_fault {
+                for (partition, block) in [
+                    (0, after.partitions[0].objects.len() - 2),
+                    (1, base.location.start_block as usize),
+                ] {
+                    assert!(library.with_cartridge_mut(barcode, |cart| {
+                        let LogicalObject::Record(raw) =
+                            &mut cart.partitions[partition].objects[block]
+                        else {
+                            panic!("原索引记录")
+                        };
+                        let mut index = crate::ltfs::index::LtfsIndex::parse(raw).unwrap();
+                        index.comment = Some("valid XML but altered original index".into());
+                        *raw = index.to_xml().unwrap().to_vec();
+                    }));
+                    assert!(
+                        Box::pin(c.checkpoint_published_deferred_body(
+                            &intent,
+                            route,
+                            epoch,
+                            reservation,
+                            &device
+                        ))
+                        .await
+                        .is_err()
+                    );
+                    assert!(library.with_cartridge_mut(barcode, |cart| *cart = after.clone()));
+                }
+            }
+            assert_eq!(
+                Box::pin(c.checkpoint_published_deferred_body(
+                    &intent,
+                    route,
+                    epoch,
+                    reservation,
+                    &device
+                ))
+                .await
+                .unwrap(),
+                settled
+            );
+            let replayed = library.cartridge(barcode).unwrap();
+            assert_eq!(replayed.partitions[0].objects, after.partitions[0].objects);
+            assert_eq!(replayed.partitions[1].objects, after.partitions[1].objects);
+
             let mounted = LtfsVolume::mount(&device).unwrap();
             assert_eq!(
                 ActiveIndexIdentity::from(mounted.committed_index_construct()),
@@ -1208,6 +1330,291 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
             let mut actual = Vec::new();
             mounted.read_file_to_writer(&path, &mut actual).unwrap();
             assert_eq!(actual, data);
+            drop(mounted);
+            if settled.incremental {
+                let debt_key = active_volume::fixture_deferred_ip_debt_key(volume_id);
+                let tr = c.db.create_trx().unwrap();
+                let saved = tr.get(&debt_key, false).await.unwrap().unwrap().to_vec();
+                tr.clear(&debt_key);
+                tr.commit().await.unwrap();
+                let tr = c.db.create_trx().unwrap();
+                assert!(
+                    active_volume::deferred_ip_debt_at(&tr, volume_id)
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    crate::managed_catalog::reservation::require_no_deferred_at(
+                        &tr, namespace, volume_id
+                    )
+                    .await
+                    .is_err()
+                );
+                assert!(
+                    volume_write_binding::require_settled_eviction(
+                        &tr, &serial, volume_id, settled
+                    )
+                    .await
+                    .is_err()
+                );
+                assert!(
+                    c.deferred_ip_maintenance_due(
+                        &serial,
+                        route,
+                        epoch,
+                        volume_id,
+                        reservation,
+                        true
+                    )
+                    .await
+                    .is_err()
+                );
+                tr.set(&debt_key, &saved);
+                tr.commit().await.unwrap();
+                let before_count = {
+                    let tr = c.db.create_trx().unwrap();
+                    assert!(
+                        crate::managed_catalog::reservation::require_no_deferred_at(
+                            &tr, namespace, volume_id
+                        )
+                        .await
+                        .is_err()
+                    );
+                    assert!(
+                        management::handoff::require_loaded_deferred_ip_drained_at(
+                            &tr,
+                            namespace,
+                            &serial,
+                            std::slice::from_ref(&drive)
+                        )
+                        .await
+                        .is_err()
+                    );
+                    assert!(
+                        native_device::require_volume_quiescent_at(&tr, namespace, volume_id)
+                            .await
+                            .is_err()
+                    );
+                    active_volume::file_count_at(&tr, &serial, volume_id)
+                        .await
+                        .unwrap()
+                };
+                assert!(
+                    !c.deferred_ip_maintenance_due(
+                        &serial,
+                        route,
+                        epoch,
+                        volume_id,
+                        reservation,
+                        false
+                    )
+                    .await
+                    .unwrap()
+                );
+                assert!(
+                    c.deferred_ip_maintenance_due(
+                        &serial,
+                        route,
+                        epoch,
+                        volume_id,
+                        reservation,
+                        true
+                    )
+                    .await
+                    .unwrap()
+                );
+                device.inject(crate::scsi::onboarding_test_fixture::Fault {
+                    opcode: crate::scsi::cdb::opcode::WRITE_ATTRIBUTE,
+                    action: crate::scsi::onboarding_test_fixture::FaultAction::CheckCondition {
+                        sense_key: 6,
+                        asc: 0x29,
+                        ascq: 0,
+                    },
+                    after: 0,
+                    remaining: 1,
+                });
+                assert!(
+                    Box::pin(c.checkpoint_deferred_ip_maintenance(
+                        &serial,
+                        route,
+                        epoch,
+                        volume_id,
+                        reservation,
+                        &device
+                    ))
+                    .await
+                    .is_err()
+                );
+                assert_eq!(
+                    c.observed_active_volume_index(&serial, volume_id)
+                        .await
+                        .unwrap(),
+                    settled
+                );
+                let written = library.cartridge(barcode).unwrap();
+                let full = Box::pin(c.checkpoint_deferred_ip_maintenance(
+                    &serial,
+                    route,
+                    epoch,
+                    volume_id,
+                    reservation,
+                    &device,
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(full.generation, settled.generation + 1);
+                assert!(!full.incremental);
+                assert_eq!(
+                    c.observed_active_volume_index(&serial, volume_id)
+                        .await
+                        .unwrap(),
+                    full
+                );
+                assert_eq!(
+                    library.cartridge(barcode).unwrap().partitions[1].objects,
+                    written.partitions[1].objects
+                );
+                assert!(
+                    !c.deferred_ip_maintenance_due(
+                        &serial,
+                        route,
+                        epoch,
+                        volume_id,
+                        reservation,
+                        true
+                    )
+                    .await
+                    .unwrap()
+                );
+                let tr = c.db.create_trx().unwrap();
+                assert_eq!(
+                    active_volume::file_count_at(&tr, &serial, volume_id)
+                        .await
+                        .unwrap(),
+                    before_count
+                );
+                crate::managed_catalog::reservation::require_no_deferred_at(
+                    &tr, namespace, volume_id,
+                )
+                .await
+                .unwrap();
+                management::handoff::require_loaded_deferred_ip_drained_at(
+                    &tr,
+                    namespace,
+                    &serial,
+                    std::slice::from_ref(&drive),
+                )
+                .await
+                .unwrap();
+                let marker = active_volume::deferred_maintenance_key(volume_id);
+                tr.set(&marker, b"orphaned test marker");
+                assert!(
+                    management::handoff::require_loaded_deferred_ip_drained_at(
+                        &tr,
+                        namespace,
+                        &serial,
+                        std::slice::from_ref(&drive)
+                    )
+                    .await
+                    .is_err()
+                );
+                tr.clear(&marker);
+                drop(tr);
+                let mut mounted = LtfsVolume::mount(&device).unwrap();
+                assert_eq!(
+                    ActiveIndexIdentity::from(mounted.committed_index_construct()),
+                    full
+                );
+                assert!(!mounted.needs_checkpoint());
+                let mut actual = Vec::new();
+                mounted.read_file_to_writer(&path, &mut actual).unwrap();
+                assert_eq!(actual, data);
+                // A no-file Full maintenance generation is a valid physical
+                // baseline for the next deferred body, but not a new copy source.
+                mounted.set_reservation_guard(Some(reservation));
+                c.record_drive_write_space(&serial, route, epoch, full, 8 << 30)
+                    .await
+                    .unwrap();
+                let next_spec = ActiveUploadSpec {
+                    path: b"/after-maintenance".to_vec(),
+                    operation_id: Uuid::new_v4(),
+                    ..spec.clone()
+                };
+                let next_intent = c
+                    .prepare_active_upload(&serial, route, epoch, barcode, &next_spec)
+                    .await
+                    .unwrap();
+                let next_admission = BodyAppendAdmission::new_deferred(
+                    route,
+                    Uuid::new_v4(),
+                    &mounted.body_append_start().unwrap(),
+                    &next_intent,
+                )
+                .unwrap();
+                assert_eq!(
+                    c.reserve_active_body_file(&next_intent, &next_admission)
+                        .await
+                        .unwrap(),
+                    PublishOutcome::Registered
+                );
+                let next_path = next_intent.ltfs_path().unwrap();
+                let mut next_reader =
+                    crate::managed_catalog::body_layouts::DeferredUploadDigests::new(
+                        &data[..],
+                        next_spec.size,
+                        next_spec.digest,
+                    )
+                    .unwrap();
+                mounted
+                    .append_managed_file(&next_path, &mut next_reader, None, next_spec.size, 8)
+                    .unwrap();
+                let next_digests = next_reader.finish().unwrap();
+                let next_prepared =
+                    crate::managed_catalog::prepare_active_file(&mounted, &next_path, &next_intent)
+                        .unwrap();
+                let next_written = next_admission
+                    .require_written(&mounted, &next_path, &next_prepared.receipt)
+                    .unwrap();
+                Box::pin(c.register_deferred_body(next_written, &mut mounted, &next_digests))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    c.publish_registered_deferred_body(&next_intent)
+                        .await
+                        .unwrap(),
+                    PublishOutcome::Applied(1)
+                );
+                let next_catalog_path = pool_catalog_path(pool.id, &next_spec.path).unwrap();
+                assert!(
+                    Box::pin(c.resolve_active_read_source_for_drive(
+                        &serial,
+                        &next_catalog_path,
+                        route,
+                        &owner
+                    ))
+                    .await
+                    .unwrap()
+                    .is_some()
+                );
+                drop(mounted);
+                let next = Box::pin(c.checkpoint_published_deferred_body(
+                    &next_intent,
+                    route,
+                    epoch,
+                    reservation,
+                    &device,
+                ))
+                .await
+                .unwrap();
+                assert_eq!(next.generation, full.generation + 1);
+                let mounted = LtfsVolume::mount(&device).unwrap();
+                let mut actual = Vec::new();
+                mounted
+                    .read_file_to_writer(&next_path, &mut actual)
+                    .unwrap();
+                assert_eq!(actual, data);
+            }
             std::fs::remove_dir_all(root).unwrap();
             continue;
         }
@@ -1314,9 +1721,15 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
             .unwrap();
         assert_ne!(next_epoch, epoch);
         assert!(
-            c.checkpoint_published_deferred_body(&intent, route, epoch, reservation, &device)
-                .await
-                .is_err()
+            Box::pin(c.checkpoint_published_deferred_body(
+                &intent,
+                route,
+                epoch,
+                reservation,
+                &device
+            ))
+            .await
+            .is_err()
         );
         let reservation = takeover.claim.reservation();
         fence(&device, reservation).unwrap();
@@ -1334,9 +1747,15 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
             remaining: 1,
         });
         assert!(
-            c.checkpoint_published_deferred_body(&intent, route, epoch, reservation, &device)
-                .await
-                .is_err()
+            Box::pin(c.checkpoint_published_deferred_body(
+                &intent,
+                route,
+                epoch,
+                reservation,
+                &device
+            ))
+            .await
+            .is_err()
         );
         assert_eq!(
             c.observed_active_volume_index(&serial, volume_id)
@@ -1351,10 +1770,15 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
             Some(PublishOutcome::AlreadyApplied(1))
         );
         let original_dp = library.cartridge(barcode).unwrap();
-        let settled = c
-            .checkpoint_published_deferred_body(&intent, route, epoch, reservation, &device)
-            .await
-            .unwrap();
+        let settled = Box::pin(c.checkpoint_published_deferred_body(
+            &intent,
+            route,
+            epoch,
+            reservation,
+            &device,
+        ))
+        .await
+        .unwrap();
         assert_eq!(settled.generation, base.generation + 1);
         assert_eq!(
             library.cartridge(barcode).unwrap().partitions[1].objects,
@@ -1362,9 +1786,15 @@ async fn deferred_body_execution_publishes_before_full_and_settles_original() {
         );
         let after = library.cartridge(barcode).unwrap();
         assert_eq!(
-            c.checkpoint_published_deferred_body(&intent, route, epoch, reservation, &device)
-                .await
-                .unwrap(),
+            Box::pin(c.checkpoint_published_deferred_body(
+                &intent,
+                route,
+                epoch,
+                reservation,
+                &device
+            ))
+            .await
+            .unwrap(),
             settled
         );
         assert_eq!(

@@ -1477,10 +1477,15 @@ pub(in crate::daemon) fn deferred_put_enabled(volume: Uuid) -> bool {
 /// size on the same drive and tape without restarting the service.
 #[cfg(feature = "hardware-fault-tests")]
 pub(in crate::daemon) fn deferred_put_selected(intent: &ActiveFileIntent) -> bool {
-    deferred_put_enabled(intent.volume_id)
+    deferred_put_name_selected(intent.volume_id, &intent.name)
+}
+
+#[cfg(feature = "hardware-fault-tests")]
+pub(in crate::daemon) fn deferred_put_name_selected(volume: Uuid, name: &[u8]) -> bool {
+    deferred_put_enabled(volume)
         && std::env::var("TAPE_RS_DEFERRED_PUT_PREFIX")
             .ok()
-            .is_none_or(|prefix| !prefix.is_empty() && intent.name.starts_with(prefix.as_bytes()))
+            .is_none_or(|prefix| !prefix.is_empty() && name.starts_with(prefix.as_bytes()))
 }
 
 /// Single aligned new-file path. The returned identity is the unchanged

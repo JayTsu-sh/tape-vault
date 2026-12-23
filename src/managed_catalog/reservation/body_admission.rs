@@ -10,14 +10,16 @@ const SUBTYPE: u8 = 10;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 mod durable;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
-pub(in crate::managed_catalog) use durable::require_history_plan_at;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(crate) use durable::{
     DeferredBodyRecovery, RecordedDeferredCheckpoint, SealedDeferredCheckpoint,
     SettledDeferredCheckpoint,
 };
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(in crate::managed_catalog) use durable::{DeferredBodySource, deferred_body_source_at};
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(in crate::managed_catalog) use durable::{
+    require_deferred_maintenance_history_at, require_history_plan_at,
+};
 
 #[derive(Clone, Debug)]
 pub(crate) struct BodyAppendAdmission {
@@ -282,6 +284,12 @@ pub(in crate::managed_catalog) async fn require_no_deferred_at(
     namespace: Uuid,
     volume: Uuid,
 ) -> Result<()> {
+    if active_volume::deferred_ip_debt_at(tr, volume)
+        .await?
+        .is_some()
+    {
+        return Err(CatalogError::PoolBusy);
+    }
     let prefix = volume_prefix_for(namespace, volume);
     let rows = read_page(tr, &prefix, None, 2, false).await?;
     match rows.items.as_slice() {

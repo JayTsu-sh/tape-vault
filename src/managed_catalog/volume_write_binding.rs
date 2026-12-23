@@ -204,6 +204,21 @@ pub(super) async fn require_settled_eviction(
     volume: Uuid,
     index: ActiveIndexIdentity,
 ) -> Result<()> {
+    if active_volume::deferred_ip_debt_at(tr, volume)
+        .await?
+        .is_some()
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    require_eviction_preflight(tr, serial, volume, index).await
+}
+
+pub(super) async fn require_eviction_preflight(
+    tr: &Transaction,
+    serial: &str,
+    volume: Uuid,
+    index: ActiveIndexIdentity,
+) -> Result<()> {
     control::node_attempts::require_drive_eviction_at(tr, volume).await?;
     let (_, current) = active_volume::observed_at(tr, serial, volume).await?;
     let next = current

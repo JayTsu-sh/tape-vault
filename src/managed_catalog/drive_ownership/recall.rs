@@ -1138,7 +1138,7 @@ async fn require_plan(
             }
             if matches!(recall.phase, RecallPhase::Waiting) {
                 let (_, index) = active_volume::observed_at(tr, serial, old.volume).await?;
-                volume_write_binding::require_settled_eviction(tr, serial, old.volume, index)
+                volume_write_binding::require_eviction_preflight(tr, serial, old.volume, index)
                     .await?;
             }
         }

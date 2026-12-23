@@ -494,7 +494,7 @@ pub(super) async fn deferred_serving_source_at(
         let identity = index_evidence::require_identity(tr, copy.volume_id, scan).await?;
         (ActiveIndexIdentity::from(identity.head()), Some(identity))
     } else {
-        let index = active_volume::observed_copy_index_at(
+        let index = active_volume::observed_deferred_base_at(
             tr,
             &serial,
             copy.volume_id,
