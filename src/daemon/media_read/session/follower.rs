@@ -4,8 +4,11 @@ use super::*;
 use crate::daemon::executor::{ExecRequest, LoadedRead, ReadError};
 use crate::managed_catalog::RangeChecksums;
 use crate::scsi::buffer::TransferBuffer;
+use bytes::Bytes;
 
 pub(super) const LENGTH: u64 = MIN_FIXED_READ_BYTES;
+const TERMINAL_BYTES: usize = 64 << 10;
+const _: () = assert!(TERMINAL_BYTES < LENGTH as usize);
 
 // The two command guards have separate leases. An unknown follower command
 // result cannot be reauthorized via the head's still-live lease.
@@ -229,7 +232,8 @@ impl<'a> Follower<'a> {
     }
 
     /// This point is reached only after restored block mode and the head's
-    /// successful final frame. No follower bytes leave before its own proof.
+    /// successful final frame. A verified follower prefix may leave before
+    /// its closing checks, while its terminal frame remains withheld.
     pub(super) async fn deliver(
         self,
         reader: &ActiveMediaReader<'_>,
@@ -237,13 +241,23 @@ impl<'a> Follower<'a> {
         owner: &DriveReadOwner,
         device: &dyn ScsiTransport,
         verify: impl Fn(&dyn Fn() -> Result<()>) -> Result<()>,
-    ) -> std::result::Result<(), ReadError> {
+    ) -> std::result::Result<FollowerDelivery, ReadError> {
         let authority = ReadAuthority::LoadedDrive(owner);
         let lease = self.lease.as_ref().expect("completed follower lease");
         let check = || {
             lease.check()?;
-            self.output.check_live()?;
             reader.check_device_permission()
+        };
+        let binding = || {
+            reader.check_device_permission()?;
+            if !reader.permission.allows(owner.claim.round, Phase::Serving)
+                || reader.device.session_epoch() != Some(session.epoch)
+                || reader.device.execution_guard() != Some(session.guard)
+                || reader.device.medium_change_token() != session.medium_change
+            {
+                return Err(TapeError::NotReady("连续读设备证明变化".into()));
+            }
+            Ok(())
         };
         let guard = Guard::new(device, || verify(&check));
         let qualified = ActiveMediaReader {
@@ -252,6 +266,10 @@ impl<'a> Follower<'a> {
         };
         let result = async {
             check()?;
+            if self.output.receiver_closed() {
+                binding()?;
+                return Ok(FollowerDelivery::ReceiverClosed);
+            }
             let bytes = self.buffer.as_slice();
             let ContentDigest::Sha256(expected) = self.source.copy().content_digest else {
                 return Err(TapeError::ReadIntegrity("连续读缺少整体摘要"));
@@ -261,39 +279,42 @@ impl<'a> Follower<'a> {
                     .reject_read_integrity(authority, &self.source, "连续读正文摘要不符")
                     .await);
             }
-            self.output.wait_to_complete()?;
             guard.verify_proof()?;
-            let epoch = reader.device.session_epoch();
-            qualified
-                .verify_closing_loaded_whole_read(
-                    owner,
-                    self.path,
-                    self.object,
-                    &self.source,
-                    session.head,
-                )
-                .await?;
-            finish_vcr(
-                Mam::with_partition(&guard, 0).read_vcr_from_attribute_list()?,
-                &session.vcr,
-            )?;
-            guard.verify_proof()?;
-            let frame = bytes::Bytes::copy_from_slice(bytes);
-            lease.publish_frame(|| {
-                reader.check_device_permission()?;
-                if !reader.permission.allows(owner.claim.round, Phase::Serving)
-                    || reader.device.session_epoch() != epoch
-                    || epoch != Some(session.epoch)
-                    || reader.device.execution_guard() != Some(session.guard)
-                    || reader.device.medium_change_token() != session.medium_change
-                {
-                    return Err(TapeError::NotReady("连续读最终设备证明变化".into()));
-                }
-                Ok(self.output.finish(frame)?)
-            })
+            let delivery = publish_verified_follower(
+                self.output,
+                Bytes::copy_from_slice(bytes),
+                |output, frame| {
+                    lease.publish_frame(|| {
+                        binding()?;
+                        Ok(output.try_send_verified(frame)?)
+                    })
+                },
+                async {
+                    qualified
+                        .verify_closing_loaded_whole_read(
+                            owner,
+                            self.path,
+                            self.object,
+                            &self.source,
+                            session.head,
+                        )
+                        .await?;
+                    finish_vcr(
+                        Mam::with_partition(&guard, 0).read_vcr_from_attribute_list()?,
+                        &session.vcr,
+                    )?;
+                    guard.verify_proof()
+                },
+            )
+            .await?;
+            if delivery == FollowerDelivery::ReceiverClosed {
+                check()?;
+                binding()?;
+            }
+            Ok(delivery)
         }
         .await;
-        if result.is_ok() {
+        if matches!(result, Ok(FollowerDelivery::Complete)) {
             log::info!(
                 "连续固定块整对象校验通过 file={} bytes={}",
                 self.source.metadata().id,
@@ -311,6 +332,37 @@ impl<'a> Follower<'a> {
             _ => ReadError::Lost(error.to_string()),
         })
     }
+}
+
+async fn publish_verified_follower(
+    output: &RangeOutput,
+    mut verified: Bytes,
+    publish: impl Fn(&RangeOutput, Bytes) -> Result<()>,
+    closing_proof: impl Future<Output = Result<()>>,
+) -> Result<FollowerDelivery> {
+    // The caller has verified the entire fixed-size object. Share its one
+    // HTTP buffer across the two frames and hold back the terminal bytes.
+    let terminal = verified.split_off(verified.len() - TERMINAL_BYTES);
+    let enqueue = |frame| match publish(output, frame) {
+        Ok(()) => Ok(FollowerDelivery::Complete),
+        Err(TapeError::Io(error))
+            if error.kind() == std::io::ErrorKind::BrokenPipe && output.receiver_closed() =>
+        {
+            Ok(FollowerDelivery::ReceiverClosed)
+        }
+        Err(error) => Err(error),
+    };
+    if enqueue(verified)? == FollowerDelivery::ReceiverClosed {
+        return Ok(FollowerDelivery::ReceiverClosed);
+    }
+    if let Err(error) = output.wait_to_complete() {
+        if output.receiver_closed() {
+            return Ok(FollowerDelivery::ReceiverClosed);
+        }
+        return Err(error.into());
+    }
+    closing_proof.await?;
+    enqueue(terminal)
 }
 
 fn read_batches(
@@ -339,6 +391,100 @@ fn matches_payload(bytes: &[u8], expected: [u8; 32], checksums: &RangeChecksums)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::media_read::range::{self, RangeFrame};
+
+    #[tokio::test]
+    async fn follower_prefix_cannot_complete_without_a_closing_proof() {
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .acquire_owned()
+            .await
+            .unwrap();
+        let (output, mut response) = range::pipe(Arc::new(permit), Duration::from_secs(5));
+        let bytes = Bytes::from(vec![1; LENGTH as usize]);
+        let result = publish_verified_follower(
+            &output,
+            bytes.clone(),
+            |output, frame| Ok(output.try_send_verified(frame)?),
+            async {
+                let RangeFrame::Data(prefix) = response.try_recv().unwrap() else {
+                    panic!("verified prefix must precede the closing proof");
+                };
+                assert_eq!(prefix, bytes.slice(..LENGTH as usize - TERMINAL_BYTES));
+                Err(TapeError::Catalog("测试中的目录结清失败".into()))
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(TapeError::Catalog(_))));
+        drop(output);
+        assert!(
+            response.recv().await.is_none(),
+            "no terminal frame may escape"
+        );
+    }
+
+    #[tokio::test]
+    async fn follower_releases_the_terminal_bytes_only_after_the_proof() {
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .acquire_owned()
+            .await
+            .unwrap();
+        let (output, mut response) = range::pipe(Arc::new(permit), Duration::from_secs(5));
+        let mut data = vec![1; LENGTH as usize];
+        data[LENGTH as usize - TERMINAL_BYTES..].fill(2);
+        let bytes = Bytes::from(data);
+        publish_verified_follower(
+            &output,
+            bytes.clone(),
+            |output, frame| Ok(output.try_send_verified(frame)?),
+            async {
+                let RangeFrame::Data(prefix) = response.try_recv().unwrap() else {
+                    panic!("verified prefix expected");
+                };
+                assert_eq!(prefix, bytes.slice(..LENGTH as usize - TERMINAL_BYTES));
+                assert!(response.try_recv().is_err());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        let RangeFrame::Data(terminal) = response.try_recv().unwrap() else {
+            panic!("terminal frame expected");
+        };
+        assert_eq!(terminal, bytes.slice(LENGTH as usize - TERMINAL_BYTES..));
+    }
+
+    #[tokio::test]
+    async fn follower_distinguishes_a_closed_receiver_from_a_revoked_output() {
+        for receiver_closed in [true, false] {
+            let permit = Arc::new(tokio::sync::Semaphore::new(1))
+                .acquire_owned()
+                .await
+                .unwrap();
+            let (output, mut response) = range::pipe(Arc::new(permit), Duration::from_secs(5));
+            let cancel = output.cancellation();
+            let result = publish_verified_follower(
+                &output,
+                Bytes::from(vec![1; LENGTH as usize]),
+                |output, frame| Ok(output.try_send_verified(frame)?),
+                async {
+                    assert!(matches!(response.try_recv(), Ok(RangeFrame::Data(_))));
+                    if receiver_closed {
+                        drop(response);
+                    } else {
+                        cancel.send(true).unwrap();
+                        assert!(response.try_recv().is_err());
+                    }
+                    Ok(())
+                },
+            )
+            .await;
+            if receiver_closed {
+                assert!(matches!(result, Ok(FollowerDelivery::ReceiverClosed)));
+            } else {
+                assert!(matches!(result, Err(TapeError::Io(_))));
+            }
+        }
+    }
 
     #[test]
     fn follower_checks_every_chunk_and_complete_digest() {
