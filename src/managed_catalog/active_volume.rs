@@ -1700,7 +1700,7 @@ mod tests {
             (IndexKind::ReclaimRecovery(batch_id), current)
         );
         let mut unknown = metadata.clone();
-        unknown[0] = 9;
+        unknown[0] = u8::MAX;
         assert!(decode_history(volume, &unknown).is_err());
         let mut nil = metadata;
         nil[1..17].fill(0);
