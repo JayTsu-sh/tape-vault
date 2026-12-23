@@ -1616,9 +1616,9 @@ pub(in crate::daemon) async fn append_deferred_active_file(
         max_attributes_bytes,
     )
     .await?;
-    let admission =
-        BodyAppendAdmission::new_deferred(route, batch, &volume.body_append_start()?, intent)
-            .map_err(|e| catalog_error("延迟正文原范围", e))?;
+    let start = volume.body_append_start()?;
+    let admission = BodyAppendAdmission::new_deferred(route, batch, &start, intent)
+        .map_err(|e| catalog_error("延迟正文原范围", e))?;
     // Validate the supported digest stream before reserving and writing media.
     let mut reader = crate::managed_catalog::DeferredUploadDigests::new(
         upload.source.open_body()?,
@@ -1647,16 +1647,21 @@ pub(in crate::daemon) async fn append_deferred_active_file(
             sha256: true,
         });
     }
-    volume.append_managed_file(
+    volume.append_deferred_managed_file(
         path,
         &mut reader,
         metadata[0].as_ref(),
         intent.expected_size,
         cap,
+        start.reservation,
     )?;
-    let digests = reader
-        .finish()
-        .map_err(|e| catalog_error("延迟正文摘要确认", e))?;
+    let digests = match reader.finish() {
+        Ok(digests) => digests,
+        Err(error) => {
+            volume.retain_deferred_body_attempt(start.reservation);
+            return Err(catalog_error("延迟正文摘要确认", error));
+        }
+    };
     let prepared = prepare_active_file(&volume, path, intent)
         .map_err(|e| catalog_error("延迟正文物理收据", e))?;
     let written = admission.require_written(&volume, path, &prepared.receipt)?;

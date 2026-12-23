@@ -1172,12 +1172,13 @@ async fn run_deferred_body_execution() {
         )
         .unwrap();
         let before_append = device.command_log().len();
-        let append = volume.append_managed_file(
+        let append = volume.append_deferred_managed_file(
             &path,
             &mut reader,
             Some(&metadata),
             spec.size,
             if partial_abort { 0 } else { 8 },
+            reservation,
         );
         if partial_abort {
             assert!(append.is_err());
@@ -1198,7 +1199,11 @@ async fn run_deferred_body_execution() {
                     .unwrap(),
                 base.into()
             );
+            let before = device.command_log();
+            assert!(!volume.writable());
             assert!(volume.sync().is_err());
+            assert!(volume.unmount().is_err());
+            assert_eq!(before, device.command_log());
             std::fs::remove_dir_all(root).unwrap();
             continue;
         }

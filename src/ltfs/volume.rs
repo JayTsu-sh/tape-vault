@@ -3576,6 +3576,26 @@ impl<'a> LtfsVolume<'a> {
         self.append_file_inner(path, reader, &[], metadata, fixed)
     }
 
+    /// Once the original deferred reservation exists, a failed source or
+    /// WRITE must also retain the local specialized state. Ordinary sync and
+    /// unload must not interpret an uncommitted partial attempt as clean.
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    pub(crate) fn append_deferred_managed_file<R: Read>(
+        &mut self,
+        path: &str,
+        reader: &mut R,
+        metadata: Option<&FileMetadata>,
+        size: u64,
+        batch_cap_mib: usize,
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) -> Result<u64> {
+        let result = self.append_managed_file(path, reader, metadata, size, batch_cap_mib);
+        if result.is_err() {
+            self.retain_deferred_body_attempt(reservation);
+        }
+        result
+    }
+
     fn append_file_inner<R: Read>(
         &mut self,
         path: &str,
