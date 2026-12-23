@@ -535,10 +535,7 @@ pub(super) async fn require_initial_group_at(
         return Err(CatalogError::PoolBusy);
     }
     for member in &actual {
-        if tr
-            .get(&durable::key_for(&member.original), false)
-            .await?
-            .is_some()
+        if durable::member_evidence_exists(tr, &member.original).await?
             || tr
                 .get(&durable::group_key(&member.original), false)
                 .await?

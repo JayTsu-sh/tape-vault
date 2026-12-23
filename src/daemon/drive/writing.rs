@@ -30,6 +30,19 @@ fn deferred_request_selected(volume: uuid::Uuid, request: &ActiveFileRequest) ->
         )
 }
 
+fn observe_original_reservations(seen: &mut [bool], observed: Vec<bool>) -> Result<()> {
+    if seen.len() != observed.len() {
+        return Err(unavailable("原写带尝试数量已改变"));
+    }
+    for (prior, current) in seen.iter_mut().zip(observed) {
+        if *prior && !current {
+            return Err(unavailable("原写带尝试已改变"));
+        }
+        *prior |= current;
+    }
+    Ok(())
+}
+
 impl Worker {
     pub(super) async fn recover_writer(
         &self,
@@ -980,12 +993,7 @@ impl Worker {
             fdb_checks.set(fdb_checks.get() + 1);
             fdb_time.set(fdb_time.get() + begin.elapsed());
             let observed = observed.map_err(catalog)?;
-            for (prior, current) in seen.borrow_mut().iter_mut().zip(observed) {
-                if *prior && !current {
-                    return Err(unavailable("原写带尝试已改变"));
-                }
-                *prior |= current;
-            }
+            observe_original_reservations(&mut seen.borrow_mut(), observed)?;
             let begin = std::time::Instant::now();
             let holder = if deferred {
                 reservation::verify_holder_without_ua_retry(&active.device, key)
@@ -1065,12 +1073,14 @@ impl Worker {
             {
                 let max_attributes = usize::try_from(control.storage.index_bytes)
                     .map_err(|error| ReadError::Failed(error.to_string()))?;
-                let can_roll =
-                    rolling.is_some() && writes[0].request.parent_path.as_slice() == b"/";
+                let can_roll = rolling.is_some()
+                    && writes[0].request.parent_path.as_slice() == b"/"
+                    && writes.iter().all(|write| write.body.file().is_some());
                 let mut next = |volume: &LtfsVolume<'_>,
                                 batch: uuid::Uuid,
                                 start: &crate::ltfs::volume::BodyBatchStart,
-                                admissions: &[crate::managed_catalog::BodyAppendAdmission]|
+                                admissions: &[crate::managed_catalog::BodyAppendAdmission],
+                                remaining_attributes: usize|
                  -> Result<
                     Option<crate::daemon::media_write::PreparedRollingUpload>,
                 > {
@@ -1155,7 +1165,7 @@ impl Worker {
                             batch,
                             start,
                             &upload,
-                            max_attributes,
+                            remaining_attributes,
                         ),
                     ) {
                         Ok(prepared) => prepared,
@@ -1164,16 +1174,37 @@ impl Worker {
                             return Ok(None);
                         }
                     };
-                    let index = writes.len();
-                    writes.push(write);
-                    futures_executor::block_on(
+                    match futures_executor::block_on(
                         control
                             .catalog
                             .extend_active_deferred_group(admissions, &prepared.admission),
-                    )
-                    .map_err(catalog)?;
+                    ) {
+                        Ok(PublishOutcome::Registered) => {}
+                        Ok(PublishOutcome::AlreadyApplied(version)) => {
+                            let _ = write.reply.send(Ok(version));
+                            return Ok(None);
+                        }
+                        Ok(outcome) => {
+                            let error = if matches!(
+                                outcome,
+                                PublishOutcome::AdmissionLimited | PublishOutcome::BatchClaimed
+                            ) {
+                                ReadError::Busy(format!("滚动正文准入拒绝：{outcome:?}"))
+                            } else {
+                                ReadError::Failed(format!("滚动正文准入拒绝：{outcome:?}"))
+                            };
+                            let _ = write.reply.send(Err(error));
+                            return Ok(None);
+                        }
+                        Err(error) => {
+                            writes.push(write);
+                            return Err(catalog(error));
+                        }
+                    }
+                    let index = writes.len();
+                    writes.push(write);
                     intents.borrow_mut().push(intent.clone());
-                    seen.borrow_mut().push(false);
+                    seen.borrow_mut().push(true);
                     late.push((index, intent));
                     log::info!(
                         "滚动正文加入原批次 volume={} files={}",
@@ -1192,6 +1223,7 @@ impl Worker {
                         can_roll.then_some(
                             &mut next as &mut crate::daemon::media_write::RollingDeferredInput<'_>,
                         ),
+                        || seen.borrow_mut().fill(true),
                     ))
                     .await
                     .map_err(lost)?;
@@ -1251,5 +1283,20 @@ impl Worker {
                 .await;
         }
         result.map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod write_authority_tests {
+    use super::observe_original_reservations;
+
+    #[test]
+    fn acknowledged_original_reservation_must_exist_on_first_device_command() {
+        assert!(observe_original_reservations(&mut [true, true], vec![true, false]).is_err());
+        assert!(observe_original_reservations(&mut [true], vec![]).is_err());
+        let mut seen = [false, false];
+        observe_original_reservations(&mut seen, vec![true, true]).unwrap();
+        assert_eq!(seen, [true, true]);
+        assert!(observe_original_reservations(&mut seen, vec![false, true]).is_err());
     }
 }

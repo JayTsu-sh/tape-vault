@@ -258,6 +258,7 @@ impl<'a> RollingWriteQueue<'a> {
         eligible: impl FnOnce(&ActiveFileRequest) -> bool,
     ) -> Option<QueuedWrite> {
         if self.deferred.is_some()
+            || group.iter().any(|write| write.body.file().is_none())
             || group.len()
                 >= self
                     .policy
@@ -567,6 +568,21 @@ mod tests {
         assert!(
             matches!(deferred, Some(ExecRequest::WriteLoadedDrive { intent, .. }) if intent.operation_id == direct_id)
         );
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    #[test]
+    fn direct_first_group_never_consumes_a_rolling_peer() {
+        let mut first = queued(None, 3);
+        let (body, _sender) = WriteBody::stream();
+        first.body = body;
+        let (tx, rx) = channel();
+        enqueue(&tx, queued(Some(&first.request), 4));
+        let mut deferred = None;
+        let mut rolling = RollingWriteQueue::new(&rx, &mut deferred, BatchPolicy::default(), DRIVE);
+        assert!(rolling.take_ready(&[first], |_| true).is_none());
+        assert!(deferred.is_none());
+        assert!(rx.try_recv().is_ok());
     }
 
     #[test]

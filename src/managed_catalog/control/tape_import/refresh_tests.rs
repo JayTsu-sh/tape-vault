@@ -1173,9 +1173,12 @@ async fn run_deferred_body_execution() {
             {
                 if member >= initial {
                     assert_eq!(volume.append_position(), admissions[member - 1].end_block());
-                    c.extend_active_deferred_group(&admissions[..member], admission)
-                        .await
-                        .unwrap();
+                    assert_eq!(
+                        c.extend_active_deferred_group(&admissions[..member], admission)
+                            .await
+                            .unwrap(),
+                        PublishOutcome::Registered
+                    );
                 }
                 let path = intent.ltfs_path().unwrap();
                 let mut reader = crate::managed_catalog::DeferredUploadDigests::new(
@@ -1207,6 +1210,42 @@ async fn run_deferred_body_execution() {
                     .unwrap(),
                 );
                 previous = volume.staged_index().clone();
+            }
+            if !hot {
+                // A definite late member conflict must not prevent the
+                // original three bodies from sharing their durability barrier.
+                let mut rejected = intents[0].clone();
+                rejected.operation_id = Uuid::new_v4();
+                rejected.file_id = Uuid::new_v4();
+                rejected.parent = Uuid::new_v4();
+                rejected.name = b"rejected-late".to_vec();
+                let admission = crate::managed_catalog::BodyAppendAdmission::new_deferred_group(
+                    route, batch, &start, &rejected,
+                )
+                .unwrap();
+                c.fixture_set_orphan_group_debt(&intents[0], true)
+                    .await
+                    .unwrap();
+                assert!(
+                    c.extend_active_deferred_group(&admissions, &admission)
+                        .await
+                        .is_err()
+                );
+                c.fixture_set_orphan_group_debt(&intents[0], false)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    c.extend_active_deferred_group(&admissions, &admission)
+                        .await
+                        .unwrap(),
+                    PublishOutcome::MissingParent
+                );
+                assert!(
+                    c.active_file_attempt(&rejected.request(), route)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
             }
             c.register_deferred_group(&mut volume, &members)
                 .await

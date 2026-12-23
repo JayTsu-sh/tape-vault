@@ -1541,6 +1541,7 @@ pub(in crate::daemon) struct PreparedRollingUpload {
     source: UploadSource,
     path: String,
     metadata: Option<crate::ltfs::volume::FileMetadata>,
+    metadata_bytes: usize,
     reader: crate::managed_catalog::DeferredUploadDigests<Box<dyn std::io::Read + Send>>,
 }
 
@@ -1559,12 +1560,22 @@ impl PreparedRollingUpload {
         )
         .map_err(|e| catalog_error("延迟正文摘要", e))?;
         upload.source.require_live()?;
+        let metadata_bytes = metadata
+            .as_ref()
+            .map(|attributes| {
+                serde_json::to_vec(&(&attributes.meta, &attributes.xattrs))
+                    .map(|encoded| encoded.len())
+                    .map_err(|error| catalog_error("滚动正文属性预算", error))
+            })
+            .transpose()?
+            .unwrap_or(0);
         Ok(Self {
             admission,
             intent: upload.intent.clone(),
             source: upload.source.clone(),
             path,
             metadata,
+            metadata_bytes,
             reader,
         })
     }
@@ -1665,6 +1676,7 @@ pub(in crate::daemon) type RollingDeferredInput<'a> = dyn FnMut(
         Uuid,
         &crate::ltfs::volume::BodyBatchStart,
         &[BodyAppendAdmission],
+        usize,
     ) -> Result<Option<PreparedRollingUpload>>
     + 'a;
 
@@ -1676,6 +1688,7 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     uploads: &[ActiveMediaUpload],
     max_attributes_bytes: usize,
     mut rolling: Option<&mut RollingDeferredInput<'_>>,
+    armed: impl FnOnce(),
 ) -> Result<(
     ActiveIndexIdentity,
     Option<Box<crate::ltfs::volume::DeferredVolumeSession>>,
@@ -1777,6 +1790,13 @@ pub(in crate::daemon) async fn append_deferred_active_group(
             upload, admission, path, attributes,
         )?);
     }
+    let used_attributes = inputs
+        .iter()
+        .try_fold(0usize, |sum, input| sum.checked_add(input.metadata_bytes))
+        .ok_or_else(|| TapeError::Catalog("滚动正文组属性预算溢出".into()))?;
+    let mut remaining_attributes = max_attributes_bytes
+        .checked_sub(used_attributes)
+        .ok_or_else(|| TapeError::Catalog("滚动正文组属性预算不足".into()))?;
     for upload in uploads {
         upload.source.require_live()?;
     }
@@ -1784,6 +1804,7 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         .reserve_active_deferred_group(&admissions)
         .await
         .map_err(|e| catalog_error("延迟正文组原预约", e))?;
+    armed();
     let cap = match std::env::var("TAPE_RS_WRITE_BATCH_MIB").as_deref() {
         Ok("0") => 0,
         Ok("2") => 2,
@@ -1798,9 +1819,13 @@ pub(in crate::daemon) async fn append_deferred_active_group(
             previous_view = volume.staged_index().clone();
         }
         while let Some(next) = rolling.as_deref_mut() {
-            let Some(prepared) = next(&volume, batch, &start, &admissions)? else {
+            let Some(prepared) = next(&volume, batch, &start, &admissions, remaining_attributes)?
+            else {
                 break;
             };
+            remaining_attributes = remaining_attributes
+                .checked_sub(prepared.metadata_bytes)
+                .ok_or_else(|| TapeError::Catalog("滚动正文组属性预算不足".into()))?;
             start.block = prepared.admission.end_block();
             admissions.push(prepared.admission.clone());
             members.push(prepared.append(&mut volume, &previous_view, cap, reservation)?);
