@@ -46,6 +46,7 @@
 |#198～208|核对出入库、独占来源、预约期限、固定归属和交接证明。分别查网关配置、授权、站锁、门周期和在位代次|FT-EXP、FT-INB、FT-MOVE、FT-IE、HA-EXP、HA-INB、HA-IE|
 |#209～215|查正文读写、摘要、批处理、原预约范围及计时日志。离线分析不代替实带验收|FT-IO、FT-S3、HA-READ、HA-WRITE、PERF 全部|
 |#216 协议分支|[ADR 0009](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0009-managed-put-deferred-ltfs-index.md) 先核实现行同步路径，延迟索引要求另有实施和启用证据。交还完整索引屏障单独核实|FT-S3-02、FT-IO-04、FT-LTFS-02、FT-HOF-02/05、HA-WRITE-06/07/20、HA-HOF-02|
+|[读取与调度增量](https://github.com/JayTsu-sh/tape-vault/compare/49cb9817...de22d9f8)|核对 #219～224 的 Raft 唤醒、摘要分页、候选与放置、路径提示和 VCR 复用。软件注入与实带取证分列|FT-S3-25～26、FT-IO-05～06、HA-READ-17～18|
 |#217 节点 S3 额度|[主线说明](https://github.com/JayTsu-sh/tape-vault/blob/49cb9817824476d92415cf690ab707ac4c0a3596/docs/s3.md)。核对默认 8、1～256、静态参数与配置文件互斥、约每秒重读、坏配置保留及转发占用|FT-S3-20～24、HA-S3-01、PERF-W-02、R-02/03|
 |独立交付项|对照目标版本的 CLI、HTTP、原生文件、S3、FUSE、多副本、回收、任务、通知和管理操作清单。核对已交付负例、边界及故障恢复，不只查入口是否存在|逐项映射下方编号，无对应编号先填缺口表|
 
@@ -58,7 +59,7 @@
 1. 新库将首次纳管分支安排在正常上线前，每个独立首次登记使用新候选。旧库核实原目录，禁止清库复现。
 2. 正常环境先核实权限、库存和原始基准，再做功能、HA、性能。介质移动、故障、性能各自排空，格式化与回收须单独批准。每次先准备恢复步骤。
 3. 每项关联一行或多行分支。共享 I/E 各分支独立核实，原位交还与索引同步分别记录。HA 阶段缺少注入点时记录阻塞，原子事务不能分割则记具体阶段不适用并说明替代验证。
-4. 性能默认一轮预热、五轮正式测试。两条写入用例各写 6 × 2 GiB，预计共 24 GiB 正文，另预留索引和收尾。16 进程测试先核实实际落点至少有 16 个空闲额度，配置变更须获授权、记录原值并恢复。不得私自降并发或改总量。
+4. PERF-X 专项单独预算介质、采样器、轮次和对照条件。W/R 基线默认一轮预热、五轮正式测试。两条写入用例各写 6 × 2 GiB，预计共 24 GiB 正文，另预留索引和收尾。16 进程测试先核实实际落点至少有 16 个空闲额度，配置变更须获授权、记录原值并恢复。不得私自降并发或改总量。
 
 ### 昆腾单驱环境登记
 
@@ -114,7 +115,7 @@
 
 按设计编号预列。逐行补充交付依据、资源条件和范围。新增设计或版本特有能力须同步加入清单，不删除未选行。链接回原步骤。
 
-### 功能 · 170 项
+### 功能 · 219 项
 
 |用例|等级|最低拓扑|场景|交付状态与依据|环境条件|范围及理由|
 |---|---|---|---|---|---|---|
@@ -288,8 +289,57 @@
 |[Q-01](../physical-library-functional.md#q-01)|P0|仅单驱|核实装载来源后显式归槽，再召回同一卷|待核实| | |
 |[Q-02](../physical-library-functional.md#q-02)|P0|仅单驱|同一卷的并发写入与独立回执|待核实| | |
 |[Q-03](../physical-library-functional.md#q-03)|P0|仅单驱|两池两卷同时读与单驱排队|待核实| | |
+|[FT-EE-01](../physical-library-functional.md#ft-ee-01)|P0|通用|EE 历史卷默认导入|待核实| | |
+|[FT-EE-02](../physical-library-functional.md#ft-ee-02)|P0|通用|多盘导入部分失败|待核实| | |
+|[FT-EE-03](../physical-library-functional.md#ft-ee-03)|P0|通用|自定义导入根目录|待核实| | |
+|[FT-EE-04](../physical-library-functional.md#ft-ee-04)|P0|通用|目录合并遇到同名冲突|待核实| | |
+|[FT-EE-05](../physical-library-functional.md#ft-ee-05)|P0|通用|同卷重复扫描与旧索引|待核实| | |
+|[FT-EE-06](../physical-library-functional.md#ft-ee-06)|P0|通用|归档后交还 EE 独立读取|待核实| | |
+|[FT-EE-07](../physical-library-functional.md#ft-ee-07)|P0|通用|外部新增后刷新|待核实| | |
+|[FT-EE-08](../physical-library-functional.md#ft-ee-08)|P0|通用|外部改写与刷新中断|待核实| | |
+|[FT-EE-09](../physical-library-functional.md#ft-ee-09)|P0|通用|外部删除与旧记录防复活|待核实| | |
+|[FT-EE-10](../physical-library-functional.md#ft-ee-10)|P0|通用|两轮交接与再次归档|待核实| | |
+|[FT-IDX-01](../physical-library-functional.md#ft-idx-01)|P0|通用|连续追加与增量索引位置|待核实| | |
+|[FT-IDX-02](../physical-library-functional.md#ft-idx-02)|P0|通用|后台同步与前台排队|待核实| | |
+|[FT-IDX-03](../physical-library-functional.md#ft-idx-03)|P0|通用|同步后重复释放|待核实| | |
+|[FT-IDX-04](../physical-library-functional.md#ft-idx-04)|P0|通用|单卷释放的双分区证明|待核实| | |
+|[FT-IDX-05](../physical-library-functional.md#ft-idx-05)|P0|通用|整库排空后的同步范围|待核实| | |
+|[FT-IDX-06](../physical-library-functional.md#ft-idx-06)|P0|通用|收尾空间不足|待核实| | |
+|[FT-REC-03](../physical-library-functional.md#ft-rec-03)|P0|双驱及以上|目的卷容量中途耗尽|待核实| | |
+|[FT-REC-04](../physical-library-functional.md#ft-rec-04)|P0|双驱及以上|目的写失败与摘要错误|待核实| | |
+|[FT-REC-05](../physical-library-functional.md#ft-rec-05)|P0|双驱及以上|回收期间阻止覆盖与删除|待核实| | |
+|[FT-REC-06](../physical-library-functional.md#ft-rec-06)|P0|双驱及以上|初始化前证明变化|待核实| | |
+|[FT-REC-07](../physical-library-functional.md#ft-rec-07)|P0|双驱及以上|源初始化明确失败|待核实| | |
+|[FT-REC-08](../physical-library-functional.md#ft-rec-08)|P0|双驱及以上|回收解除归属后重新分池|待核实| | |
+|[FT-CAP-01](../physical-library-functional.md#ft-cap-01)|P0|通用|最后可用容量并发预约|待核实| | |
+|[FT-CAP-02](../physical-library-functional.md#ft-cap-02)|P0|通用|提前 EOM 与短写|待核实| | |
+|[FT-REP-05](../physical-library-functional.md#ft-rep-05)|P0|通用|驱动数少于必要副本数|待核实| | |
+|[FT-REP-06](../physical-library-functional.md#ft-rep-06)|P0|双驱及以上|慢成员与取消竞争|待核实| | |
+|[FT-REP-07](../physical-library-functional.md#ft-rep-07)|P0|双驱及以上|损坏成员与同版健康副本|待核实| | |
+|[FT-FUSE-06](../physical-library-functional.md#ft-fuse-06)|P1|通用|多写句柄共享进度|待核实| | |
+|[FT-FUSE-07](../physical-library-functional.md#ft-fuse-07)|P0|通用|关闭后未确认的日志恢复|待核实| | |
+|[FT-FUSE-08](../physical-library-functional.md#ft-fuse-08)|P1|通用|排他创建与禁止覆盖改名|待核实| | |
+|[FT-FUSE-09](../physical-library-functional.md#ft-fuse-09)|P1|通用|旧句柄与同名重建|待核实| | |
+|[FT-FUSE-10](../physical-library-functional.md#ft-fuse-10)|P1|通用|跨卷改名部分完成|待核实| | |
+|[FT-CLI-01](../physical-library-functional.md#ft-cli-01)|P1|通用|参数、作用域与失效身份|待核实| | |
+|[FT-CLI-02](../physical-library-functional.md#ft-cli-02)|P1|通用|管理请求超时后跨节点查询|待核实| | |
+|[FT-IEFLOW-01](../physical-library-functional.md#ft-ieflow-01)|P1|通用|取空复核与授权撤销|待核实| | |
+|[FT-ASG-16](../physical-library-functional.md#ft-asg-16)|P1|通用|分池竞争及首次写入|待核实| | |
+|[FT-S3-25](../physical-library-functional.md#ft-s3-25)|P0|通用|摘要分页边界与错误页|待核实| | |
+|[FT-S3-26](../physical-library-functional.md#ft-s3-26)|P0|通用|路径改名与候选放置竞争|待核实| | |
+|[FT-IO-05](../physical-library-functional.md#ft-io-05)|P0|双驱及以上|暂停驱动与矛盾位置|待核实| | |
+|[FT-IO-06](../physical-library-functional.md#ft-io-06)|P0|通用|连续整读的 VCR 锚点边界|待核实| | |
+|[FT-E2E-01](../physical-library-functional.md#ft-e2e-01)|P0|通用|空库至首次独立读回|待核实| | |
+|[FT-E2E-02](../physical-library-functional.md#ft-e2e-02)|P0|通用|初始化到释放后追加|待核实| | |
+|[FT-E2E-03](../physical-library-functional.md#ft-e2e-03)|P0|通用|出入库后读取原版本|待核实| | |
+|[FT-E2E-04](../physical-library-functional.md#ft-e2e-04)|P0|通用|连续归档跨卷读取|待核实| | |
+|[FT-E2E-05](../physical-library-functional.md#ft-e2e-05)|P1|双驱及以上|长期覆盖删除与循环利用|待核实| | |
+|[FT-E2E-06](../physical-library-functional.md#ft-e2e-06)|P0|通用|CLI、S3 与 FUSE 连续修改|待核实| | |
+|[FT-E2E-07](../physical-library-functional.md#ft-e2e-07)|P0|双驱及以上|副本异常到健康恢复|待核实| | |
+|[FT-E2E-08](../physical-library-functional.md#ft-e2e-08)|P0|通用|整库交还再取得业务连续性|待核实| | |
+|[FT-META-01](../physical-library-functional.md#ft-meta-01)|P1|通用|目录分页与深层路径|待核实| | |
 
-### HA · 128 项
+### HA · 152 项
 
 |用例|等级|最低拓扑|场景|交付状态与依据|环境条件|范围及理由|
 |---|---|---|---|---|---|---|
@@ -421,8 +471,32 @@
 |[HA-INB-05](../physical-library-ha.md#ha-inb-05)|P0|通用|独占 I/E 原卷入库 · 业务已发布但客户端未收到结果|待核实| | |
 |[HA-INB-06](../physical-library-ha.md#ha-inb-06)|P0|通用|独占 I/E 原卷入库 · 旧执行者恢复|待核实| | |
 |[HA-S3-01](../physical-library-ha.md#ha-s3-01)|P1|通用|入口切换后的节点额度与在途请求|待核实| | |
+|[HA-FMT-07](../physical-library-ha.md#ha-fmt-07)|P0|通用|FORMAT 发出后执行进程崩溃|待核实| | |
+|[HA-FMT-08](../physical-library-ha.md#ha-fmt-08)|P0|通用|暂停跨任期与迟到返回|待核实| | |
+|[HA-FMT-09](../physical-library-ha.md#ha-fmt-09)|P0|通用|控制网络隔离但 FC 可达|待核实| | |
+|[HA-FMT-10](../physical-library-ha.md#ha-fmt-10)|P0|双驱及以上|格式化切换期间独立驱动连续读|待核实| | |
+|[HA-REC-01](../physical-library-ha.md#ha-rec-01)|P0|双驱及以上|目的持久后迁移回执丢失|待核实| | |
+|[HA-REC-02](../physical-library-ha.md#ha-rec-02)|P0|双驱及以上|最终初始化前切换|待核实| | |
+|[HA-REC-03](../physical-library-ha.md#ha-rec-03)|P0|双驱及以上|回收最终 FORMAT 结果未知|待核实| | |
+|[HA-IDX-01](../physical-library-ha.md#ha-idx-01)|P0|通用|DP Full 完成而 IP Full 失败|待核实| | |
+|[HA-IDX-02](../physical-library-ha.md#ha-idx-02)|P0|通用|双区写完但屏障结果未知|待核实| | |
+|[HA-IDX-03](../physical-library-ha.md#ha-idx-03)|P0|双驱及以上|整库多卷同步中取消与失权|待核实| | |
+|[HA-HOF-09](../physical-library-ha.md#ha-hof-09)|P0|双驱及以上|多驱交还封存后回执迟到|待核实| | |
+|[HA-PUT-01](../physical-library-ha.md#ha-put-01)|P0|通用|预约已提交但尚未发令|待核实| | |
+|[HA-PUT-02](../physical-library-ha.md#ha-put-02)|P0|通用|部分正文落带后失权|待核实| | |
+|[HA-PUT-03](../physical-library-ha.md#ha-put-03)|P0|通用|正文结束但持久性未知|待核实| | |
+|[HA-PUT-04](../physical-library-ha.md#ha-put-04)|P0|通用|持久已证而发布提交结果未知|待核实| | |
+|[HA-PUT-05](../physical-library-ha.md#ha-put-05)|P0|通用|发布成功后客户端断开|待核实| | |
+|[HA-REP-01](../physical-library-ha.md#ha-rep-01)|P0|双驱及以上|快成员已持久而慢成员失权|待核实| | |
+|[HA-REP-02](../physical-library-ha.md#ha-rep-02)|P0|双驱及以上|成员回执未知与取消竞争|待核实| | |
+|[HA-READ-17](../physical-library-ha.md#ha-read-17)|P0|通用|活动队列唤醒丢失|待核实| | |
+|[HA-READ-18](../physical-library-ha.md#ha-read-18)|P0|通用|换主后连续读取锚点失效|待核实| | |
+|[HA-ONB-06](../physical-library-ha.md#ha-onb-06)|P1|通用|自动恢复与人工处置边界|待核实| | |
+|[HA-DR-01](../physical-library-ha.md#ha-dr-01)|P0|通用|隔离恢复 FDB 备份|待核实| | |
+|[HA-DR-02](../physical-library-ha.md#ha-dr-02)|P0|通用|旧备份与较新物理卷冲突|待核实| | |
+|[HA-SLO-01](../physical-library-ha.md#ha-slo-01)|P1|通用|按故障域度量业务恢复|待核实| | |
 
-### 性能 · 5 项
+### 性能 · 12 项
 
 |用例|等级|最低拓扑|场景|交付状态与依据|环境条件|范围及理由|
 |---|---|---|---|---|---|---|
@@ -431,3 +505,10 @@
 |[PERF-R-01](../physical-library-performance.md#perf-r-01)|P0|通用|单文件 2 GiB 真实读取|待核实| | |
 |[PERF-R-02](../physical-library-performance.md#perf-r-02)|P0|通用|16 个文件并发读取|待核实| | |
 |[PERF-R-03](../physical-library-performance.md#perf-r-03)|P1|通用|同一文件 16 段并发 Range 读取|待核实| | |
+|[PERF-X-06](../physical-library-performance.md#perf-x-06)|P1|通用|稳定传输窗口|待核实| | |
+|[PERF-X-07](../physical-library-performance.md#perf-x-07)|P1|通用|小文件聚合|待核实| | |
+|[PERF-X-08](../physical-library-performance.md#perf-x-08)|P1|通用|冷读与连续实带读取|待核实| | |
+|[PERF-X-09](../physical-library-performance.md#perf-x-09)|P1|通用|慢客户端与资源背压|待核实| | |
+|[PERF-X-10](../physical-library-performance.md#perf-x-10)|P1|双驱及以上|两驱独立并行|待核实| | |
+|[PERF-X-11](../physical-library-performance.md#perf-x-11)|P1|双驱及以上|多副本慢成员代价|待核实| | |
+|[PERF-X-12](../physical-library-performance.md#perf-x-12)|P1|通用|大规模目录访问|待核实| | |
