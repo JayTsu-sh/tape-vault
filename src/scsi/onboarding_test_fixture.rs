@@ -614,7 +614,10 @@ pub struct SimTransport {
 
 impl SimTransport {
     pub fn fixture_set_execution_guard(&self, guard: Option<(u64, usize)>) {
-        *lock(&self.execution_guard) = guard;
+        *self
+            .execution_guard
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = guard;
     }
 
     fn fc_nexus(&self) -> (u64, u16) {
@@ -755,7 +758,10 @@ impl SimTransport {
 
 impl ScsiTransport for SimTransport {
     fn execution_guard(&self) -> Option<(u64, usize)> {
-        *lock(&self.execution_guard)
+        *self
+            .execution_guard
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     fn pr_initiator_port(&self) -> Option<u64> {
