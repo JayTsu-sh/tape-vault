@@ -2,8 +2,8 @@
 use super::debt::IndexDebt;
 use super::*;
 use crate::ltfs::volume::{
-    CommittedIndexConstruct, DeferredCheckpointDescription, PreparedDeferredCheckpoint,
-    VerifiedDeferredCheckpoint,
+    CommittedIndexConstruct, DeferredCheckpointDescription, DeferredIncrementalProof,
+    PreparedDeferredCheckpoint, VerifiedDeferredCheckpoint,
 };
 use crate::scsi::reservation::ReservationKey;
 
@@ -89,7 +89,8 @@ fn validate_plan(
         || plan.after_view != debt.after_view
         || ActiveIndexIdentity::from(plan.base) != original.index
         || plan.dp.volume_uuid != original.index.volume_uuid
-        || (plan.dp.incremental && plan.updates_ip())
+        || (plan.dp.incremental == plan.updates_ip())
+        || (plan.dp.incremental != plan.incremental_proof.is_some())
         || plan.dp.sha256 == [0; 32]
         || plan.body_end != original.end_block
         || plan.dp.location.partition != original.partition
@@ -97,6 +98,21 @@ fn validate_plan(
         || original.index.generation.checked_add(1) != Some(plan.dp.generation)
     {
         return Err(CatalogError::Invalid("原延迟索引检查点物理构造不同"));
+    }
+    if let Some(proof) = &plan.incremental_proof {
+        let ip = proof.retained_ip;
+        if ip.volume_uuid != plan.dp.volume_uuid
+            || ip.incremental
+            || ip.generation == 0
+            || ip.generation > plan.base.generation
+            || !matches!(ip.location.partition, 'a' | 'b')
+            || ip.location.partition == plan.dp.location.partition
+            || ip.location.start_block == 0
+            || ip.sha256 == [0; 32]
+            || proof.materialized_sha256 == [0; 32]
+        {
+            return Err(CatalogError::Invalid("延迟增量检查点原 IP 或物化证明不同"));
+        }
     }
     crate::ltfs::index::MetadataChange {
         modify_time: Some(plan.update_time.clone()),
@@ -114,7 +130,7 @@ fn encode(
 ) -> Result<Vec<u8>> {
     validate_plan(evidence, debt, plan)?;
     let source = DeferredBodySource::from_evidence(evidence, debt)?;
-    let mut payload = vec![2];
+    let mut payload = vec![if plan.dp.incremental { 3 } else { 2 }];
     payload.extend_from_slice(&source.proof);
     active_volume::encode_index(&mut payload, plan.base.into());
     active_volume::encode_index(&mut payload, plan.dp.into());
@@ -122,6 +138,10 @@ fn encode(
     payload.extend_from_slice(&plan.body_end.to_be_bytes());
     payload.extend_from_slice(plan.update_time.as_bytes());
     payload.extend_from_slice(&plan.after_view);
+    if let Some(proof) = &plan.incremental_proof {
+        active_volume::encode_index(&mut payload, proof.retained_ip.into());
+        payload.extend_from_slice(&proof.materialized_sha256);
+    }
     let mut hash = Sha256::new();
     hash.update(DOMAIN);
     hash.update(key_for(&evidence.admission.original));
@@ -141,6 +161,10 @@ fn committed(identity: ActiveIndexIdentity) -> CommittedIndexConstruct {
     }
 }
 
+fn valid_plan_encoding(raw: &[u8]) -> bool {
+    matches!((raw.len(), raw.get(32)), (267, Some(2)) | (349, Some(3)))
+}
+
 fn decode(
     evidence: &DurableBodyEvidence,
     debt: &IndexDebt,
@@ -149,7 +173,7 @@ fn decode(
     let corrupt = || CatalogError::Corrupt("原延迟索引检查点计划无效");
     // 32-byte digest + version + source proof + two 50-byte identities +
     // IP digest + ending block + canonical 30-byte LTFS UTC timestamp.
-    if raw.len() != 267 || raw[32] != 2 {
+    if !valid_plan_encoding(raw) {
         return Err(corrupt());
     }
     let volume = evidence.receipt.volume_id;
@@ -157,6 +181,14 @@ fn decode(
         base: committed(active_volume::decode_index(volume, &raw[65..115])?),
         dp: committed(active_volume::decode_index(volume, &raw[115..165])?),
         ip_sha256: raw[165..197].try_into().expect("fixed IP digest"),
+        incremental_proof: if raw[32] == 3 {
+            Some(DeferredIncrementalProof {
+                retained_ip: committed(active_volume::decode_index(volume, &raw[267..317])?),
+                materialized_sha256: raw[317..349].try_into().expect("fixed materialized digest"),
+            })
+        } else {
+            None
+        },
         body_end: read_u64(&raw[197..205]),
         update_time: std::str::from_utf8(&raw[205..235])
             .map_err(|_| corrupt())?
@@ -346,8 +378,8 @@ pub(in crate::managed_catalog) async fn require_history_plan_at(
         SUBTYPE,
     );
     let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
-    if raw.len() != 267
-        || raw[32] != 2
+    if !valid_plan_encoding(&raw)
+        || history.index.incremental != (raw[32] == 3)
         || <[u8; 32]>::from(Sha256::digest(&raw)) != history.plan_sha
         || raw[33..65] != history.source_proof
         || raw[165..197] != history.ip_sha
@@ -788,6 +820,7 @@ impl ManagedCatalog {
                 incremental: false,
             },
             ip_sha256: [0x42; 32],
+            incremental_proof: None,
             body_end: original.end_block,
             update_time: "2026-12-16T00:00:00.000000000Z".into(),
             source_proof: source.proof,

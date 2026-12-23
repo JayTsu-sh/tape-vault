@@ -121,10 +121,17 @@ pub(crate) struct DeferredCheckpointDescription {
     pub base: CommittedIndexConstruct,
     pub dp: CommittedIndexConstruct,
     pub ip_sha256: [u8; 32],
+    pub incremental_proof: Option<DeferredIncrementalProof>,
     pub body_end: u64,
     pub update_time: String,
     pub source_proof: [u8; 32],
     pub after_view: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeferredIncrementalProof {
+    pub retained_ip: CommittedIndexConstruct,
+    pub materialized_sha256: [u8; 32],
 }
 
 impl DeferredCheckpointDescription {
@@ -1952,6 +1959,23 @@ impl<'a> LtfsVolume<'a> {
         self.prepare_deferred_checkpoint(update_time, false, true)
     }
 
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    fn retained_deferred_ip(&self) -> Option<CommittedIndexConstruct> {
+        let ip = self.recovery.ip.last_index.as_ref()?;
+        if self.recovery.ip.tail != recovery::TailKind::Complete
+            || ip.index.incremental
+            || ip.index.volume_uuid != self.label.volume_uuid
+            || ip.index.generation > self.committed_construct.generation
+            || ip.index.self_location.partition != self.label.index_partition
+            || ip.start_block != P0_INDEX_BLOCK
+            || ip.end_block.checked_add(1) != Some(self.recovery.ip.eod)
+            || self.last_ip != Some((ip.index.generation, ip.start_block))
+        {
+            return None;
+        }
+        Some(CommittedIndexConstruct::recovered(ip))
+    }
+
     /// On a continuous writable volume, keep the IP Full copy until its
     /// periodic checkpoint or the bounded incremental chain requires a Full.
     #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
@@ -1973,6 +1997,7 @@ impl<'a> LtfsVolume<'a> {
                 (0..FULL_INTERVAL_SECONDS).contains(&age)
             });
         let incremental = ip_is_recent
+            && self.retained_deferred_ip().is_some()
             && self.last_dp_index.is_some()
             && self.incremental_depth < self.incremental_limit;
         self.prepare_deferred_checkpoint(update_time, incremental, !incremental)
@@ -2002,10 +2027,11 @@ impl<'a> LtfsVolume<'a> {
         incremental: bool,
         checkpoint_ip: bool,
     ) -> Result<PreparedDeferredCheckpoint> {
-        if incremental
-            && (checkpoint_ip
-                || self.last_dp_index.is_none()
-                || self.incremental_depth >= self.incremental_limit)
+        if incremental == checkpoint_ip
+            || (incremental
+                && (self.retained_deferred_ip().is_none()
+                    || self.last_dp_index.is_none()
+                    || self.incremental_depth >= self.incremental_limit))
         {
             return Err(TapeError::Refused {
                 reason: "延迟增量索引超出原链边界".into(),
@@ -2064,6 +2090,18 @@ impl<'a> LtfsVolume<'a> {
         } else {
             [0; 32]
         };
+        let incremental_proof = if incremental {
+            target.materialized = true;
+            Some(DeferredIncrementalProof {
+                retained_ip: self
+                    .retained_deferred_ip()
+                    .ok_or(TapeError::ReadIntegrity("延迟增量索引缺少原 IP Full"))?,
+                materialized_sha256:
+                    crate::managed_catalog::DeferredBodyRecovery::fingerprint_view(&target)?,
+            })
+        } else {
+            None
+        };
         let state = self
             .deferred_recovery
             .as_mut()
@@ -2080,6 +2118,7 @@ impl<'a> LtfsVolume<'a> {
                     incremental,
                 },
                 ip_sha256,
+                incremental_proof,
                 body_end: self.p1_write_head,
                 update_time,
                 source_proof: state.source_proof,
@@ -2219,6 +2258,18 @@ impl<'a> LtfsVolume<'a> {
                 ));
             }
         } else {
+            let proof = description
+                .incremental_proof
+                .as_ref()
+                .ok_or(TapeError::ReadIntegrity("延迟增量索引缺少原证明"))?;
+            if self.retained_deferred_ip() != Some(proof.retained_ip)
+                || crate::managed_catalog::DeferredBodyRecovery::fingerprint_view(&self.index)?
+                    != proof.materialized_sha256
+            {
+                return Err(TapeError::ReadIntegrity(
+                    "延迟增量索引连续物化视图或 IP 不同",
+                ));
+            }
             self.drive.deferred_position(1, self.p1_write_head)?;
         }
         self.repair_deferred_checkpoint_vci(description, reservation)?;
@@ -2586,7 +2637,14 @@ impl<'a> LtfsVolume<'a> {
             .last_index
             .as_ref()
             .ok_or(TapeError::ReadIntegrity("延迟 DP 检查点缺少原 IP Full"))?;
-        if !observed.recovery.append_ok
+        let proof = description
+            .incremental_proof
+            .as_ref()
+            .ok_or(TapeError::ReadIntegrity("延迟增量索引缺少原证明"))?;
+        if observed.retained_deferred_ip() != Some(proof.retained_ip)
+            || crate::managed_catalog::DeferredBodyRecovery::fingerprint_view(&observed.index)?
+                != proof.materialized_sha256
+            || !observed.recovery.append_ok
             || observed.recovery.ip.tail != recovery::TailKind::Complete
             || ip.index.incremental
             || ip.index.volume_uuid != description.dp.volume_uuid
@@ -2599,6 +2657,13 @@ impl<'a> LtfsVolume<'a> {
                 "延迟 DP 检查点原 IP 或追加状态不同",
             ));
         }
+        observed.verify_deferred_index_records(0, ip, reservation)?;
+        recovery::capture_recorded_construct_source(
+            &observed.drive,
+            &observed.label,
+            description.base,
+            &RecoveryBudget::default(),
+        )?;
         observed.drive.deferred_locate(1, None)?;
         observed
             .drive
