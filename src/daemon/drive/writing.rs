@@ -633,9 +633,10 @@ impl Worker {
             .take()
             .filter(|session| session.matches_device(&checked, key));
         let continuous = session.is_some();
+        active.session = None;
         let settled = if let Some(session) = session {
             let mut volume = session.resume(&checked, key)?;
-            control
+            let (settled, witness) = control
                 .catalog
                 .checkpoint_continuous_deferred_body(
                     &intent,
@@ -644,7 +645,11 @@ impl Worker {
                     key,
                     &mut volume,
                 )
-                .await?
+                .await?;
+            checked.verify_proof()?;
+            active.session =
+                witness.and_then(|witness| volume.into_clean_deferred_session(witness));
+            settled
         } else {
             control
                 .catalog
@@ -652,7 +657,6 @@ impl Worker {
                 .await?
         };
         checked.verify_proof()?;
-        active.session = None;
         active.recalled_label = None;
         self.note_tape_io(owner, permit, &tracked, Some(settled))
             .await;
@@ -932,9 +936,23 @@ impl Worker {
         };
         let result = async {
             let mut volume = match active.session.take().filter(|session| {
+                #[cfg(feature = "hardware-fault-tests")]
+                if session.is_clean_deferred() != deferred
+                    || (deferred && !session.matches_deferred_device(&checked, key))
+                {
+                    return false;
+                }
                 session.matches_device(&checked, key)
                     && ActiveIndexIdentity::from(session.committed_index_construct()) == head.index
             }) {
+                #[cfg(feature = "hardware-fault-tests")]
+                Some(session) if deferred => session.resume_deferred(&checked, key).inspect(|_| {
+                    log::info!(
+                        "复用连续延迟索引卷会话 volume={} generation={}",
+                        head.index.volume_uuid,
+                        head.index.generation
+                    );
+                }),
                 Some(session) => session.resume(&checked, key),
                 None => LtfsVolume::mount(&checked),
             }

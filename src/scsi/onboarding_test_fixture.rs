@@ -464,6 +464,7 @@ impl SimLibrary {
             faults: Mutex::new(Vec::new()),
             log: Mutex::new(Vec::new()),
             session_epoch: std::sync::atomic::AtomicU64::new(0),
+            execution_guard: Mutex::new(None),
             identity: "sim:changer".to_string(),
         }
     }
@@ -482,6 +483,7 @@ impl SimLibrary {
             faults: Mutex::new(Vec::new()),
             log: Mutex::new(Vec::new()),
             session_epoch: std::sync::atomic::AtomicU64::new(0),
+            execution_guard: Mutex::new(None),
             identity: format!("sim:drive{}@i{}", idx, initiator),
         }
     }
@@ -606,10 +608,18 @@ pub struct SimTransport {
     faults: Mutex<Vec<Fault>>,
     log: Mutex<Vec<u8>>,
     session_epoch: std::sync::atomic::AtomicU64,
+    execution_guard: Mutex<Option<(u64, usize)>>,
     identity: String,
 }
 
 impl SimTransport {
+    pub fn fixture_set_execution_guard(&self, guard: Option<(u64, usize)>) {
+        *self
+            .execution_guard
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = guard;
+    }
+
     fn fc_nexus(&self) -> (u64, u16) {
         let state = lock(&self.lib);
         let pr = match self.target {
@@ -747,6 +757,13 @@ impl SimTransport {
 }
 
 impl ScsiTransport for SimTransport {
+    fn execution_guard(&self) -> Option<(u64, usize)> {
+        *self
+            .execution_guard
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
     fn pr_initiator_port(&self) -> Option<u64> {
         Some(self.fc_nexus().0)
     }

@@ -274,11 +274,31 @@ pub struct LtfsVolume<'a> {
     )>,
 }
 
+/// Original device evidence retained only after confirmed FDB settlement.
+#[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+#[derive(Clone, Copy)]
+pub(crate) struct CleanDeferredWitness {
+    epoch: u64,
+    medium_token: Option<[u8; 32]>,
+    execution_guard: (u64, usize),
+}
+
+#[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+impl CleanDeferredWitness {
+    fn matches(&self, device: &dyn crate::scsi::transport::ScsiTransport) -> bool {
+        device.session_epoch() == Some(self.epoch)
+            && device.medium_change_token() == self.medium_token
+            && device.execution_guard() == Some(self.execution_guard)
+    }
+}
+
 /// 执行线程保留的已提交卷状态，不持有设备借用。仅能在原设备/预留轮次复用。
 /// 机械操作、外部修改或任何不确定错误后，调用方必须丢弃它。
 pub(crate) struct VolumeSession {
     identity: String,
     epoch: u64,
+    #[cfg(feature = "hardware-fault-tests")]
+    deferred_witness: Option<CleanDeferredWitness>,
     label: LtfsLabel,
     /// 工作索引：包含尚未提交的追加。
     working: LtfsIndex,
@@ -358,6 +378,42 @@ impl VolumeSession {
         self.identity == device.identity()
             && self.reservation_guard == Some(key)
             && device.session_epoch() == Some(self.epoch)
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(crate) fn is_clean_deferred(&self) -> bool {
+        self.deferred_witness.is_some()
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(crate) fn matches_deferred_device(
+        &self,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        key: crate::scsi::reservation::ReservationKey,
+    ) -> bool {
+        self.matches_device(device, key)
+            && self
+                .deferred_witness
+                .is_some_and(|witness| witness.matches(device))
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(crate) fn resume_deferred<'a>(
+        self,
+        device: &'a dyn crate::scsi::transport::ScsiTransport,
+        key: crate::scsi::reservation::ReservationKey,
+    ) -> Result<LtfsVolume<'a>> {
+        if !self.matches_deferred_device(device, key) {
+            return Err(TapeError::ReadIntegrity("连续延迟索引会话资格已改变"));
+        }
+        let witness = self.deferred_witness.expect("checked original witness");
+        let volume = self.resume_with_guard(device, key, true)?;
+        volume.drive.deferred_position(1, volume.p1_write_head)?;
+        crate::scsi::reservation::verify_holder_without_ua_retry(device, key)?;
+        if !witness.matches(device) {
+            return Err(TapeError::ReadIntegrity("连续延迟索引会话核验期间资格改变"));
+        }
+        Ok(volume)
     }
 
     #[cfg(feature = "fdb")]
@@ -785,10 +841,29 @@ impl<'a> LtfsVolume<'a> {
         self.into_session_state()
     }
 
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(crate) fn into_clean_deferred_session(
+        self,
+        witness: CleanDeferredWitness,
+    ) -> Option<VolumeSession> {
+        if !witness.matches(self.device) {
+            return None;
+        }
+        let device = self.device;
+        let mut session = self.into_session()?;
+        if session.epoch != witness.epoch || !witness.matches(device) {
+            return None;
+        }
+        session.deferred_witness = Some(witness);
+        Some(session)
+    }
+
     fn into_session_state(self) -> Option<VolumeSession> {
         Some(VolumeSession {
             identity: self.device.identity().to_owned(),
             epoch: self.device.session_epoch()?,
+            #[cfg(feature = "hardware-fault-tests")]
+            deferred_witness: None,
             label: self.label,
             working: self.working,
             index: self.index,
@@ -2360,6 +2435,51 @@ impl<'a> LtfsVolume<'a> {
         {
             return Err(TapeError::ReadIntegrity("延迟索引连续提交执行状态改变"));
         }
+        // The final DP position and exact constructs have been proven under
+        // the same execution guard. Preserve the current evidence for the
+        // next append instead of retaining the stale mount report.
+        self.recovery.dp.eod = self.p1_write_head;
+        self.recovery.dp.last_index = Some(recovery::IndexCandidate {
+            start_block: description.dp.location.start_block,
+            end_block: self.p1_write_head - 1,
+            construct_sha256: description.dp.sha256,
+            index: self.index.clone(),
+        });
+        self.recovery.dp.tail = recovery::TailKind::Complete;
+        self.recovery.dp.hint_used = false;
+        self.recovery.dp.back_steps = 0;
+        self.recovery.dp.budget_exhausted = false;
+        self.recovery.dp.notes.clear();
+        if description.updates_ip() {
+            let mut ip = self.index.clone();
+            ip.self_location = IndexLocation {
+                partition: self.label.index_partition,
+                start_block: P0_INDEX_BLOCK,
+            };
+            ip.previous_incremental_location = None;
+            ip.previous_location = Some(description.dp.location);
+            let bytes = ip.to_xml()?;
+            let end = P0_INDEX_BLOCK + bytes.len().div_ceil(self.block_size as usize) as u64;
+            self.recovery.ip.eod = end + 1;
+            self.recovery.ip.last_index = Some(recovery::IndexCandidate {
+                start_block: P0_INDEX_BLOCK,
+                end_block: end,
+                construct_sha256: description.ip_sha256,
+                index: ip,
+            });
+            self.recovery.ip.tail = recovery::TailKind::Complete;
+            self.recovery.ip.hint_used = false;
+            self.recovery.ip.back_steps = 0;
+            self.recovery.ip.budget_exhausted = false;
+            self.recovery.ip.notes.clear();
+        }
+        self.recovery.history_checked = false;
+        self.recovery.chain_depth = self.incremental_depth;
+        self.recovery.incremental_depth = self.incremental_depth;
+        self.recovery.chain_truncated_by_budget = false;
+        self.recovery.ip_debt = !description.updates_ip();
+        self.recovery.append_position = Some(self.p1_write_head);
+        self.recovery.notes.clear();
         let mut file_count = 0;
         self.index.walk_files(|_, _| file_count += 1);
         let state = self
@@ -2866,7 +2986,7 @@ impl<'a> LtfsVolume<'a> {
     pub(crate) fn finish_deferred_checkpoint(
         &mut self,
         settled: &crate::managed_catalog::SettledDeferredCheckpoint,
-    ) -> Result<()> {
+    ) -> Result<Option<CleanDeferredWitness>> {
         let state = self
             .deferred_recovery
             .as_ref()
@@ -2880,6 +3000,7 @@ impl<'a> LtfsVolume<'a> {
             || self.reservation_guard != Some(state.reservation)
             || self.device.session_epoch() != state.device_epoch
             || self.device.medium_change_token() != state.medium_token
+            || self.device.execution_guard() != state.execution_guard
             || self.committed_construct != settled.description().dp
             || (settled.description().updates_ip() && self.needs_checkpoint())
             || !self.recovery.append_ok
@@ -2897,14 +3018,27 @@ impl<'a> LtfsVolume<'a> {
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, state.reservation)?;
         if state.device_epoch != self.device.session_epoch()
             || state.medium_token != self.device.medium_change_token()
+            || state.execution_guard != self.device.execution_guard()
         {
             return Err(TapeError::ReadIntegrity("延迟索引结清核验期间设备状态改变"));
         }
+        let witness = if state.continuous {
+            state
+                .device_epoch
+                .zip(state.execution_guard)
+                .map(|(epoch, execution_guard)| CleanDeferredWitness {
+                    epoch,
+                    medium_token: state.medium_token,
+                    execution_guard,
+                })
+        } else {
+            None
+        };
         self.deferred_recovery = None;
         self.deferred_mount = None;
         self.writable = true;
         self.restricted_reason = None;
-        Ok(())
+        Ok(witness)
     }
 
     #[cfg(all(feature = "fdb", test))]
