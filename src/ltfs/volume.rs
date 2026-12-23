@@ -1941,11 +1941,16 @@ impl<'a> LtfsVolume<'a> {
         let refuse = || TapeError::RecoveryRestricted {
             reason: "延迟正文恢复的原物理基线或卷尾不同".into(),
         };
+        let (_, _, medium_before) = self.deferred_mount.ok_or_else(refuse)?;
+        let execution_guard = self.device.execution_guard();
         let current = crate::managed_catalog::ActiveIndexIdentity::from(
             self.verified_deferred_recovery_index_construct()?,
         );
-        let medium_before = self.device.medium_change_token();
-        let execution_guard = self.device.execution_guard();
+        if self.device.medium_change_token() != medium_before
+            || self.device.execution_guard() != execution_guard
+        {
+            return Err(refuse());
+        }
         let key = self.reservation_guard.ok_or_else(refuse)?;
         let last = self.recovery.dp.last_index.as_ref().ok_or_else(refuse)?;
         if self.deferred_recovery.is_some()

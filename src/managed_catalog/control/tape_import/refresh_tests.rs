@@ -1198,6 +1198,7 @@ async fn run_deferred_body_execution() {
             c.register_deferred_group(&mut volume, &members)
                 .await
                 .unwrap();
+            assert!(c.reserve_active_deferred_group(&admissions).await.is_err());
             assert_eq!(
                 device.command_log()[before..]
                     .iter()

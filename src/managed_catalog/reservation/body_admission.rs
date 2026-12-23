@@ -534,6 +534,19 @@ pub(super) async fn require_initial_group_at(
     {
         return Err(CatalogError::PoolBusy);
     }
+    for member in &actual {
+        if tr
+            .get(&durable::key_for(&member.original), false)
+            .await?
+            .is_some()
+            || tr
+                .get(&durable::group_key(&member.original), false)
+                .await?
+                .is_some()
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+    }
     Ok(())
 }
 

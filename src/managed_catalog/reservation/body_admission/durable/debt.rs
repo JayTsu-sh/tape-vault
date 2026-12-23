@@ -805,7 +805,9 @@ impl PreparedDeferredMember {
 const GROUP_SUBTYPE: u8 = 15;
 const GROUP_DOMAIN: &[u8] = b"tape-rs/deferred-body-members/1";
 
-fn group_key(leader: &ActiveFileIntent) -> Vec<u8> {
+pub(in crate::managed_catalog::reservation::body_admission) fn group_key(
+    leader: &ActiveFileIntent,
+) -> Vec<u8> {
     super::record_key_for(leader, GROUP_SUBTYPE)
 }
 
