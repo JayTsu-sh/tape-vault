@@ -1662,9 +1662,20 @@ pub(in crate::daemon) async fn append_deferred_active_file(
             return Err(catalog_error("延迟正文摘要确认", error));
         }
     };
-    let prepared = prepare_active_file(&volume, path, intent)
-        .map_err(|e| catalog_error("延迟正文物理收据", e))?;
-    let written = admission.require_written(&volume, path, &prepared.receipt)?;
+    let prepared = match prepare_active_file(&volume, path, intent) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            volume.retain_deferred_body_attempt(start.reservation);
+            return Err(catalog_error("延迟正文物理收据", error));
+        }
+    };
+    let written = match admission.require_written(&volume, path, &prepared.receipt) {
+        Ok(written) => written,
+        Err(error) => {
+            volume.retain_deferred_body_attempt(start.reservation);
+            return Err(error);
+        }
+    };
     catalog
         .register_deferred_body(written, &mut volume, &digests)
         .await?;

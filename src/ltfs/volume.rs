@@ -3589,6 +3589,11 @@ impl<'a> LtfsVolume<'a> {
         batch_cap_mib: usize,
         reservation: crate::scsi::reservation::ReservationKey,
     ) -> Result<u64> {
+        if self.reservation_guard != Some(reservation) {
+            return Err(TapeError::Refused {
+                reason: "延迟正文原设备预留不同".into(),
+            });
+        }
         let result = self.append_managed_file(path, reader, metadata, size, batch_cap_mib);
         if result.is_err() {
             self.retain_deferred_body_attempt(reservation);
