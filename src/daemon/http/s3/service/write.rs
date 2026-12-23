@@ -871,6 +871,7 @@ pub(super) async fn put(
     } else {
         (body, None)
     };
+    let direct_body = body.file().is_none();
     let library = owner.context.clone();
     let file_id = intent.file_id;
     let (round, epoch) = (owner.drive.claim.round, owner.epoch);
@@ -933,6 +934,14 @@ pub(super) async fn put(
             }
             if let Some(spool) = &mut spool {
                 spool.settled();
+            }
+            if direct_body {
+                log::info!(
+                    "直接上传正文已发布 volume={} operation={} bytes={}",
+                    intent.volume_id,
+                    operation,
+                    length
+                );
             }
             version
         }
