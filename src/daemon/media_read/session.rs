@@ -177,8 +177,6 @@ impl MountedReadLabel {
     }
 }
 
-const MAX_FOLLOWING_READS: usize = 2;
-
 pub(crate) struct FollowingRead<'a> {
     pub(crate) requests: &'a mut VecDeque<ExecRequest>,
     pub(crate) command_started: &'a Cell<bool>,
@@ -711,11 +709,11 @@ impl ActiveMediaReader<'_> {
         let checked = Guard::new(&tracked, || {
             verify_command(&check_local, bracketed_read.get())
         });
-        if let Some(following) = following.as_mut()
+        let mut queued_plans = if let Some(following) = following.as_mut()
             && let Some((control, head)) = following.head
             && let ReadAuthority::LoadedDrive(owner) = authority
         {
-            read_queue::collect(
+            let queued_plans = read_queue::collect(
                 control,
                 head,
                 owner,
@@ -730,7 +728,10 @@ impl ActiveMediaReader<'_> {
             // ownership failure instead of treating it as a client disconnect.
             check_local()?;
             output_live?;
-        }
+            queued_plans
+        } else {
+            Vec::new()
+        };
         if range.is_some()
             && medium_change.is_some()
             && self.device.medium_change_token() != medium_change
@@ -814,7 +815,14 @@ impl ActiveMediaReader<'_> {
                     for request in requests.iter().take(limit) {
                         let Ok(Some(successor)) = tokio::time::timeout_at(
                             deadline,
-                            follower::Follower::prepare(self, request, owner, &session, next),
+                            follower::Follower::prepare(
+                                self,
+                                request,
+                                owner,
+                                &session,
+                                next,
+                                &mut queued_plans,
+                            ),
                         )
                         .await
                         else {

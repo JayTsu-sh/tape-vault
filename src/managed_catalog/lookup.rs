@@ -177,6 +177,28 @@ impl ActiveReadSource {
     pub(crate) fn is_retained(&self) -> bool {
         self.ledger.is_some()
     }
+    pub(crate) async fn take_queued_body_plan(
+        &self,
+        catalog: &ManagedCatalog,
+        plans: &mut Vec<VerifiedPhysicalPlan>,
+    ) -> crate::error::Result<Option<VerifiedPhysicalPlan>> {
+        let Some(binding) = self
+            .layout_binding()
+            .filter(|_| matches!(self.location, body_layouts::BindingLocation::Ordinary))
+        else {
+            return Ok(None);
+        };
+        let Some(index) = plans.iter().position(|plan| plan.matches_binding(binding)) else {
+            return Ok(None);
+        };
+        // The extent is immutable. Its completeness and selection are not.
+        catalog
+            .require_read_plan_binding(binding, &self.location)
+            .await
+            .map_err(|error| crate::error::TapeError::Catalog(error.to_string()))?;
+        Ok(Some(plans.swap_remove(index)))
+    }
+
     pub(crate) async fn prepare_inline_body_plan(
         &self,
         catalog: &ManagedCatalog,

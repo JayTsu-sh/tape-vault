@@ -73,6 +73,7 @@ impl<'a> Follower<'a> {
         owner: &'a DriveReadOwner,
         session: &ReadSession,
         next: u64,
+        queued_plans: &mut Vec<VerifiedPhysicalPlan>,
     ) -> Option<Self> {
         let ExecRequest::FdbStreamLoaded {
             target:
@@ -137,7 +138,18 @@ impl<'a> Follower<'a> {
         }
         let binding = source.layout_binding()?;
         let (plan, checksums, head) = tokio::join!(
-            source.prepare_inline_body_plan(reader.catalog, reader.storage.index_bytes),
+            async {
+                if let Some(plan) = source
+                    .take_queued_body_plan(reader.catalog, queued_plans)
+                    .await?
+                {
+                    return Ok((Some(plan), true));
+                }
+                source
+                    .prepare_inline_body_plan(reader.catalog, reader.storage.index_bytes)
+                    .await
+                    .map(|plan| (plan, false))
+            },
             reader.catalog.read_range_checksums(binding, 0, LENGTH),
             reader.catalog.active_loaded_volume_head_with_fence(
                 reader.serial,
@@ -146,7 +158,8 @@ impl<'a> Follower<'a> {
                 ReadCatalogFence::Drive(owner),
             )
         );
-        let plan = plan.ok()??;
+        let (plan, reused) = plan.ok()?;
+        let plan = plan?;
         let checksums = checksums.ok()??;
         if head.ok()?? != session.head
             || session.head.index.generation < source.source.generation
@@ -177,6 +190,13 @@ impl<'a> Follower<'a> {
         let end = next.checked_add(LENGTH / BATCH_RECORD_BYTES as u64)?;
         if end > u64::from(u32::MAX) {
             return None;
+        }
+        if reused {
+            log::debug!(
+                target: "tape_rs::daemon::drive::ordered",
+                "连续固定块复用排序布局 file={}",
+                object.0
+            );
         }
         Some(Self {
             path: path.as_bytes(),

@@ -55,6 +55,10 @@ impl VerifiedPhysicalPlan {
         self.binding.as_ref().expect("FDB layout plan")
     }
 
+    pub(in crate::managed_catalog) fn matches_binding(&self, binding: &CopyLayoutBinding) -> bool {
+        self.binding.as_ref() == Some(binding)
+    }
+
     /// This describes provenance only; neither kind grants device access or
     /// replaces the caller's final catalog, owner and physical-head checks.
     pub fn provenance(&self) -> PhysicalPlanProvenance {
@@ -263,7 +267,7 @@ impl Iterator for PlanExtents {
 }
 
 impl ManagedCatalog {
-    async fn require_read_plan_binding(
+    pub(in crate::managed_catalog) async fn require_read_plan_binding(
         &self,
         binding: &CopyLayoutBinding,
         location: &BindingLocation,
