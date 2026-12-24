@@ -827,8 +827,8 @@ impl ActiveMediaReader<'_> {
                             && batch_end <= u64::from(u32::MAX)
                             && let Some(short_at) = drive.with_read_session_fixed_batches(
                                 &mut variable_readback,
-                                |epoch, parameters| {
-                                    checked.try_cached_fixed_mode(epoch, parameters)
+                                |epoch, cdb, data, timeout| {
+                                    checked.try_write_at_epoch(epoch, cdb, data, timeout)
                                 },
                                 || Ok(output.check_live()?),
                                 || {
