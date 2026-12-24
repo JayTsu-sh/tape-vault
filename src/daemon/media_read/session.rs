@@ -940,7 +940,7 @@ impl ActiveMediaReader<'_> {
                         timing.buffer_hold_us.load(Relaxed),
                     );
                 }
-                let bytes = match bytes {
+                let mut bytes = match bytes {
                     Err(TapeError::ReadIntegrity(reason)) => {
                         return Err(self.reject_read_integrity(authority, &source, reason).await);
                     }
@@ -950,6 +950,30 @@ impl ActiveMediaReader<'_> {
                     }
                     result => result?,
                 };
+                if whole_digest.is_some()
+                    && bytes.len() as u64 == plan.length()
+                    && bytes.len() > RANGE_CHUNK_BYTES as usize
+                {
+                    // One batch contains the verified whole object. Publish
+                    // only the prefix here, under the current read lease.
+                    let epoch = self.device.session_epoch();
+                    checked.verify_proof()?;
+                    let prefix = bytes.split_to(bytes.len() - RANGE_CHUNK_BYTES as usize);
+                    let prefix_len = prefix.len();
+                    lease.publish_frame(|| {
+                        body_reader.check_device_permission()?;
+                        if self.device.session_epoch() != epoch
+                            || self.device.medium_change_token() != medium_change
+                        {
+                            return Err(TapeError::NotReady("单批整读的介质证明已变化".into()));
+                        }
+                        Ok(output.try_send_verified(prefix)?)
+                    })?;
+                    log::debug!(
+                        "单批整读已发布校验前缀 path={:?} bytes={prefix_len}",
+                        plan.path()
+                    );
+                }
                 (SessionBody::Streamed, Some(bytes))
             }
             (None, None, Some(file)) => {

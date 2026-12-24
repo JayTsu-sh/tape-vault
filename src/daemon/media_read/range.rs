@@ -554,10 +554,10 @@ impl<'a> RangeWriter<'a> {
             timing,
         };
         let timing = timing.map(Arc::as_ref);
-        if buffers == 1 {
-            if length > RANGE_CHUNK_BYTES {
-                log::debug!("单批整读正文缓冲数量={buffers} 单缓冲字节={batch_bytes}");
-            }
+        if buffers == 1 && length > RANGE_CHUNK_BYTES {
+            log::debug!("单批整读正文缓冲数量={buffers} 单缓冲字节={batch_bytes}");
+        }
+        if buffers == 1 && (!parallel_hash || length <= RANGE_CHUNK_BYTES) {
             read(&mut writer)?;
             output.check_live()?;
             let chunk = chunks.try_recv().map_err(|_| missing_chunk())?;
@@ -566,18 +566,8 @@ impl<'a> RangeWriter<'a> {
             }
             chunk.verify_chunks(timing)?;
             let mut sha = whole.map(|_| Sha256::new());
-            let mut body = chunk.finish(sha.as_mut(), timing);
+            let body = chunk.finish(sha.as_mut(), timing);
             verify_whole(sha.zip(whole))?;
-            // Keep the final checksum block for the caller's device and
-            // catalog proofs. Prefix and terminal share the same buffer.
-            if whole.is_some() && body.len() > RANGE_CHUNK_BYTES as usize {
-                let prefix = body.split_to(body.len() - RANGE_CHUNK_BYTES as usize);
-                let start = timing.map(|_| Instant::now());
-                output.try_send_verified(prefix)?;
-                if let Some((timing, start)) = timing.zip(start) {
-                    observe(&timing.send_us, start);
-                }
-            }
             return Ok(body);
         }
         // Each buffer is owned by exactly one stage.
@@ -706,8 +696,12 @@ impl<'a> RangeWriter<'a> {
                 self.consume(used)?;
             } else {
                 // 非末尾短记录会使下条记录跨过校验块边界。仍按原逻辑裁剪并校验。
+                if scratch.is_none() {
+                    scratch = Some(TransferBuffer::try_new(record_size).map_err(io::Error::other)?);
+                }
                 let target = scratch
-                    .get_or_insert_with(|| TransferBuffer::new(record_size))
+                    .as_mut()
+                    .expect("allocated record scratch")
                     .as_mut_slice();
                 let used = next_record(target, remaining)?;
                 self.write_all(&target[..used])?;
@@ -950,7 +944,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_batch_whole_get_reuses_its_buffer_and_holds_last_checksum_chunk() {
+    async fn one_batch_whole_get_returns_one_verified_body_after_fixed_or_variable_read() {
         let chunk = RANGE_CHUNK_BYTES as usize;
         let input = [
             vec![11; chunk],
@@ -992,6 +986,7 @@ mod tests {
             if bad_chunk {
                 checksums.digests[1] = [0; 32];
             }
+            let parallel_hash = prepared;
             let prepared = prepared.then(|| allocate_buffers(1, input.len()).unwrap());
             let mut anchor = 0;
             let result = RangeWriter::stream_with_digest(
@@ -1004,7 +999,7 @@ mod tests {
                     prepared,
                     timing: None,
                     batch_bytes: input.len(),
-                    parallel_hash: false,
+                    parallel_hash,
                 },
                 |writer| {
                     assert_eq!(writer.available.len(), 1);
@@ -1018,11 +1013,21 @@ mod tests {
                     })?;
                     if fallback {
                         assert_eq!(retry, Some(0));
-                        let mut records = input.chunks(512 << 10);
-                        writer.read_records(512 << 10, |buffer| {
-                            buffer.copy_from_slice(records.next().unwrap());
-                            Ok(buffer.len())
+                        // A half-record first and last exercise the real
+                        // short-record boundary and its bounded scratch.
+                        let record = 512 << 10;
+                        let mut at = 0;
+                        writer.read_records(record, |buffer| {
+                            let count = if at == 0 {
+                                record / 2
+                            } else {
+                                record.min(input.len() - at)
+                            };
+                            buffer[..count].copy_from_slice(&input[at..at + count]);
+                            at += count;
+                            Ok(count)
                         })?;
+                        assert_eq!(at, input.len());
                     }
                     Ok(())
                 },
@@ -1032,17 +1037,11 @@ mod tests {
                 assert!(receiver.try_recv().is_err());
                 continue;
             }
-            let last = result.unwrap();
-            let RangeFrame::Data(prefix) = receiver.try_recv().unwrap() else {
-                panic!("未收到已验证的整读前缀");
-            };
-            assert_eq!(prefix.as_ptr() as usize, anchor);
-            assert_eq!(last.as_ptr() as usize, anchor + 3 * chunk);
-            assert_eq!(prefix.as_ref(), &input[..3 * chunk]);
-            assert_eq!(last.as_ref(), &input[3 * chunk..]);
+            let body = result.unwrap();
+            assert_eq!(body.as_ptr() as usize, anchor);
+            assert_eq!(body.as_ref(), input.as_slice());
+            // The stream-owning caller publishes only under its read lease.
             assert!(receiver.try_recv().is_err());
-            output.complete(Err(ReadError::Failed("收尾卷头检查失败".into())));
-            assert!(matches!(receiver.try_recv(), Ok(RangeFrame::Failed(_))));
         }
     }
 
