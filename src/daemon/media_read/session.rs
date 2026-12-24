@@ -707,7 +707,7 @@ impl ActiveMediaReader<'_> {
             ),
             None => (None, None),
         };
-        let (body, last_frame) = match (range, expected, file) {
+        let (body, mut last_frame) = match (range, expected, file) {
             (Some((_, output)), None, None) if empty => {
                 output.check_live()?;
                 if plan.length() != 0 || whole_digest != Some(Sha256::digest([]).into()) {
@@ -1012,6 +1012,29 @@ impl ActiveMediaReader<'_> {
         // All expected position changes have ended. The final catalog and
         // reservation checks must preserve the device observations just proved.
         let finished_epoch = self.device.session_epoch();
+        if let (Some((_, output)), Some(last)) = (range, &mut last_frame)
+            && whole_digest.is_some()
+            && last.len() as u64 == plan.length()
+            && last.len() > RANGE_CHUNK_BYTES as usize
+        {
+            // This sole response frame holds the verified whole object.
+            // Reserve the terminal checksum block for the closing proofs.
+            let prefix = last.split_to(last.len() - RANGE_CHUNK_BYTES as usize);
+            let prefix_len = prefix.len();
+            lease.publish_frame(|| {
+                body_reader.check_device_permission()?;
+                if self.device.session_epoch() != finished_epoch
+                    || self.device.medium_change_token() != medium_change
+                {
+                    return Err(TapeError::NotReady("单批整读的介质证明已变化".into()));
+                }
+                Ok(output.try_send_verified(prefix)?)
+            })?;
+            log::debug!(
+                "单批整读已发布校验前缀 path={:?} bytes={prefix_len}",
+                plan.path()
+            );
+        }
         if let ReadTarget::LoadedDrive(path, owner, Some(object)) = target
             && whole_digest.is_some()
             && !matches!(
