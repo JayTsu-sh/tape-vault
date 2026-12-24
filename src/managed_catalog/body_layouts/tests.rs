@@ -655,11 +655,56 @@ async fn inline_read_plan_verifies_fdb_and_prefetch_requires_current_head() {
     assert_eq!(prefetched, binding);
     assert_eq!(checksums.digests, [digest]);
 
+    let mut empty = verified(layout(0));
+    empty.receipt.namespace = namespace;
+    empty.receipt.file_id = Uuid::new_v4();
+    empty.receipt.content_digest = ContentDigest::Sha256(Sha256::digest(b"").into());
+    empty.receipt.copy_id = derive_copy_id(&empty.receipt);
+    let empty_binding = catalog
+        .stage_test_body_layout(Uuid::new_v4(), &empty)
+        .await
+        .unwrap();
+    let empty_plan = catalog
+        .prepare_inline_body_read_plan_at(
+            &empty_binding,
+            &ordinary,
+            u64::from(empty_binding.manifest.len),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(empty_plan.binding(), &empty_binding);
+    assert_eq!(empty_plan.length(), 0);
+    assert!(empty_plan.matches_extents(&[]).unwrap());
+
+    let object_tail = chunk_key(namespace, binding.manifest, 1);
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(&object_tail, b"extra layout chunk");
+    tr.commit().await.unwrap();
+    let extra = catalog
+        .prepare_inline_body_read_plan_at(&binding, &ordinary, maximum)
+        .await;
+    let tr = catalog.db.create_trx().unwrap();
+    tr.clear(&object_tail);
+    tr.commit().await.unwrap();
+    assert!(matches!(
+        extra,
+        Err(crate::error::TapeError::Catalog(message)) if message.contains("正文布局有清单之外的分片")
+    ));
+    assert!(
+        catalog
+            .prepare_inline_body_read_plan_at(&binding, &ordinary, maximum)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
     // 保持当前版本，单独验证布局损坏。
     let object = chunk_key(namespace, binding.manifest, 0);
     let original = proof.layout.chunk(binding.manifest, 0).unwrap();
     let mut damaged = original.clone();
-    *damaged.last_mut().unwrap() ^= 1;
+    // 修改合法的物理起始块，单独触发布局摘要校验。
+    damaged[LAYOUT_HEADER + 8] ^= 1;
     let tr = catalog.db.create_trx().unwrap();
     tr.set(&object, &damaged);
     tr.commit().await.unwrap();
@@ -669,12 +714,12 @@ async fn inline_read_plan_verifies_fdb_and_prefetch_requires_current_head() {
             .await,
         Err(CatalogError::Corrupt(_))
     ));
-    assert!(
+    assert!(matches!(
         catalog
             .prepare_inline_body_read_plan_at(&binding, &ordinary, maximum)
-            .await
-            .is_err()
-    );
+            .await,
+        Err(crate::error::TapeError::Catalog(message)) if message.contains("正文布局完整长度或摘要不符")
+    ));
 
     // 恢复完整布局，仅让原读取版本过期。
     let tr = catalog.db.create_trx().unwrap();

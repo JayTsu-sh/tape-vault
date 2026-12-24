@@ -1054,9 +1054,14 @@ fn progress_key(storage: impl Into<LayoutStorage>, manifest: LayoutManifest) -> 
     out
 }
 
-fn chunk_key(storage: impl Into<LayoutStorage>, manifest: LayoutManifest, chunk: u32) -> Vec<u8> {
+fn chunk_prefix(storage: impl Into<LayoutStorage>, manifest: LayoutManifest) -> Vec<u8> {
     let mut out = object_prefix(storage, manifest);
     out.push(1);
+    out
+}
+
+fn chunk_key(storage: impl Into<LayoutStorage>, manifest: LayoutManifest, chunk: u32) -> Vec<u8> {
+    let mut out = chunk_prefix(storage, manifest);
     out.extend_from_slice(&chunk.to_be_bytes());
     out
 }
@@ -1752,6 +1757,23 @@ async fn layout_chunks_at(
     }
 }
 
+fn require_layout_chunk(
+    storage: LayoutStorage,
+    manifest: LayoutManifest,
+    index: u32,
+    key: &[u8],
+    bytes: &[u8],
+) -> Result<()> {
+    let expected = (manifest.len as usize - index as usize * CHUNK_BYTES).min(CHUNK_BYTES);
+    if key != chunk_key(storage, manifest, index) || bytes.len() != expected {
+        return Err(CatalogError::Corrupt("正文布局分片顺序或长度"));
+    }
+    Ok(())
+}
+
+const MISSING_LAYOUT_CHUNK: CatalogError = CatalogError::Corrupt("正文布局分片缺失");
+const EXTRA_LAYOUT_CHUNK: CatalogError = CatalogError::Corrupt("正文布局有清单之外的分片");
+
 impl LayoutReader<'_> {
     async fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
         let mut out = [0; N];
@@ -1775,8 +1797,7 @@ impl LayoutReader<'_> {
         }
         let first = self.next;
         let count = ((self.manifest.chunks - first) as usize).min(CHUNKS_PER_TRANSACTION);
-        let mut prefix = object_prefix(self.storage, self.manifest);
-        prefix.push(1);
+        let prefix = chunk_prefix(self.storage, self.manifest);
         let after = (first > 0).then(|| chunk_key(self.storage, self.manifest, first - 1));
         let location = self.location.clone();
         let chunks = self
@@ -1801,15 +1822,11 @@ impl LayoutReader<'_> {
             .await??;
         self.chunk.clear();
         if chunks.len() != count {
-            return Err(CatalogError::Corrupt("正文布局分片缺失"));
+            return Err(MISSING_LAYOUT_CHUNK);
         }
         for (offset, (key, bytes)) in chunks.into_iter().enumerate() {
             let index = first + offset as u32;
-            let expected =
-                (self.manifest.len as usize - index as usize * CHUNK_BYTES).min(CHUNK_BYTES);
-            if key != chunk_key(self.storage, self.manifest, index) || bytes.len() != expected {
-                return Err(CatalogError::Corrupt("正文布局分片顺序或长度"));
-            }
+            require_layout_chunk(self.storage, self.manifest, index, &key, &bytes)?;
             self.chunk.extend_from_slice(&bytes);
         }
         if first as usize + count == self.manifest.chunks as usize {
@@ -1835,7 +1852,7 @@ impl LayoutReader<'_> {
                 })
                 .await??;
             if !extra.is_empty() {
-                return Err(CatalogError::Corrupt("正文布局有清单之外的分片"));
+                return Err(EXTRA_LAYOUT_CHUNK);
             }
         }
         self.hash.update(&self.chunk);
