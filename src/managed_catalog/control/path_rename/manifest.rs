@@ -202,6 +202,83 @@ async fn no_extra_pages_at(tr: &Transaction, task: &FilesystemNodeTask, count: u
     }
     Ok(())
 }
+
+fn require_page_link(
+    page: &StoredPage,
+    index: u64,
+    previous: &NodeRenameSubtreeSummary,
+    previous_chain: [u8; 32],
+) -> Result<()> {
+    if page.index != index
+        || page.before != previous.sha256
+        || page.previous_pages != previous_chain
+        || page.summary.entries.checked_sub(previous.entries) != Some(u64::from(page.entries))
+        || page.summary.files < previous.files
+        || page.summary.directories < previous.directories
+        || page.summary.encoded_bytes < previous.encoded_bytes
+    {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
+/// A peer may have advanced this exact prefix. Check the first new link so
+/// the caller can retry from a fresh capture that verifies every saved page.
+async fn stale_header(
+    tr: &Transaction,
+    task: &FilesystemNodeTask,
+    expected: &Header,
+    saved: &Header,
+) -> Result<()> {
+    if expected.summary.complete
+        || saved.pages <= expected.pages
+        || saved.creator_owner != expected.creator_owner
+        || saved.initial_rows_sha256 != expected.initial_rows_sha256
+    {
+        return Err(corrupt());
+    }
+    let raw = tr
+        .get(&page_key(task, expected.pages), false)
+        .await?
+        .ok_or_else(corrupt)?;
+    let next: StoredPage = decode(&raw)?;
+    require_page_link(
+        &next,
+        expected.pages,
+        &expected.summary,
+        expected.page_chain,
+    )?;
+    let last = saved.pages - expected.pages == 1;
+    if next.summary.complete != (last && saved.summary.complete)
+        || (last && (next.summary != saved.summary || page_chain(&next)? != saved.page_chain))
+        || next.summary.entries > saved.summary.entries
+        || next.summary.files > saved.summary.files
+        || next.summary.directories > saved.summary.directories
+        || next.summary.encoded_bytes > saved.summary.encoded_bytes
+    {
+        return Err(corrupt());
+    }
+    let reference = object(&next, task)?;
+    require_sealed_manifest_page(tr, &reference).await?;
+    no_extra_pages_at(tr, task, saved.pages).await?;
+    log::debug!(
+        "改名原清单已被同伴推进 operation={} pages={} observed_pages={}",
+        task.operation,
+        expected.pages,
+        saved.pages
+    );
+    Err(CatalogError::PoolBusy)
+}
+
+async fn require_sealed_manifest_page(tr: &Transaction, object: &NodePlanObject) -> Result<()> {
+    node_plan_objects::require_sealed_at(tr, object)
+        .await
+        .map_err(|error| match error {
+            CatalogError::Incomplete => corrupt(),
+            other => other,
+        })
+}
+
 async fn require_header_at(
     tr: &Transaction,
     task: &FilesystemNodeTask,
@@ -214,7 +291,7 @@ async fn require_header_at(
     let saved: Header = decode(&raw)?;
     validate_header(&saved, task)?;
     if &saved != expected {
-        return Err(corrupt());
+        return stale_header(tr, task, expected, &saved).await;
     }
     no_extra_pages_at(tr, task, saved.pages).await
 }
@@ -312,6 +389,7 @@ impl ManagedCatalog {
             {
                 return Err(corrupt());
             }
+            require_sealed_manifest_page(&tr, &saved_object).await?;
             drop(tr);
             let page = self
                 .next_node_rename_subtree_page(
@@ -335,10 +413,16 @@ impl ManagedCatalog {
             if saved_object != expected {
                 return Err(corrupt());
             }
-            // A sealed marker alone does not validate bytes. Stream every
-            // original chunk and compare it; never repair a damaged object.
-            self.upload_node_plan_object(route, owner, &saved_object, &mut &bytes[..])
-                .await?;
+            // The recomputed reference matches the expected digest. Verify
+            // every persisted chunk via the read-only path without repairing it.
+            self.node_plan_object_to(
+                route,
+                owner,
+                &saved_object,
+                PAGE_BYTES,
+                &mut std::io::sink(),
+            )
+            .await?;
             previous = page.summary;
             chain = page_chain(&stored)?;
         }
@@ -434,7 +518,7 @@ impl ManagedCatalog {
                                 .ok_or_else(corrupt)?;
                             let saved: Header = decode(&raw)?;
                             validate_header(&saved, &inputs.task)?;
-                            if &saved == after {
+                            if &saved != before {
                                 if tr
                                     .get(&page_key(&inputs.task, index), false)
                                     .await?
@@ -443,11 +527,10 @@ impl ManagedCatalog {
                                 {
                                     return Err(corrupt());
                                 }
-                                no_extra_pages_at(&tr, &inputs.task, saved.pages).await?;
-                                return Ok(());
-                            }
-                            if &saved != before {
-                                return Err(corrupt());
+                                if &saved == after {
+                                    return no_extra_pages_at(&tr, &inputs.task, saved.pages).await;
+                                }
+                                return stale_header(&tr, &inputs.task, after, &saved).await;
                             }
                             no_extra_pages_at(&tr, &inputs.task, saved.pages).await?;
                             // All validation/encoding precedes the first mutation.
@@ -537,16 +620,8 @@ impl ManagedCatalog {
             .await?
             .ok_or_else(corrupt)?;
         let stored: StoredPage = decode(&raw)?;
-        if stored.index != index
-            || stored.previous_pages != reader.page_chain
-            || stored.before != reader.previous.sha256
-            || stored.summary.entries.checked_sub(reader.previous.entries)
-                != Some(u64::from(stored.entries))
-            || stored.summary.files < reader.previous.files
-            || stored.summary.directories < reader.previous.directories
-            || stored.summary.encoded_bytes < reader.previous.encoded_bytes
-            || stored.summary.complete != (index + 1 == manifest.header.pages)
-        {
+        require_page_link(&stored, index, &reader.previous, reader.page_chain)?;
+        if stored.summary.complete != (index + 1 == manifest.header.pages) {
             return Err(corrupt());
         }
         let chain = page_chain(&stored)?;

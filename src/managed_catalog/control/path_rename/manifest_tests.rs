@@ -129,6 +129,7 @@ async fn canonical_manifest_resumes_exact_pages_without_trusting_uploaded_object
         cursor: capture.cursor.clone(),
         header: capture.header.clone(),
     };
+    let empty_header = capture.header.clone();
     let first = catalog
         .next_node_rename_manifest_page(route, 100, &mut capture)
         .await
@@ -136,6 +137,18 @@ async fn canonical_manifest_resumes_exact_pages_without_trusting_uploaded_object
     assert_eq!(first.entries, 64);
     assert!(!first.complete);
     assert_eq!(capture.pages(), 1);
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(matches!(
+        require_header_at(&tr, &inputs.task, &unknown.header).await,
+        Err(CatalogError::PoolBusy)
+    ));
+    let mut divergent = unknown.header.clone();
+    divergent.page_chain = [0xff; 32];
+    assert!(matches!(
+        require_header_at(&tr, &inputs.task, &divergent).await,
+        Err(CatalogError::Corrupt(_))
+    ));
+    drop(tr);
     let original_header = node_mutation::canonical(&capture.header).unwrap();
     assert_eq!(
         catalog
@@ -252,6 +265,46 @@ async fn canonical_manifest_resumes_exact_pages_without_trusting_uploaded_object
     assert_eq!(manifest.summary().entries, 73);
     assert_eq!(manifest.pages(), 2);
     assert_eq!(manifest.creator_owner_epoch(), 100);
+    let mut stale_producer = NodeRenameManifestCapture {
+        inputs: inputs.clone(),
+        cursor: reopened
+            .begin_node_rename_subtree_capture(route, 101, &inputs)
+            .await
+            .unwrap(),
+        header: empty_header,
+    };
+    assert!(matches!(
+        reopened
+            .next_node_rename_manifest_page(route, 101, &mut stale_producer)
+            .await,
+        Err(CatalogError::PoolBusy)
+    ));
+    assert_eq!(stale_producer.pages(), 0);
+    let mut premature: StoredPage = decode(&original_page).unwrap();
+    premature.summary.complete = true;
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(&page0, &node_mutation::canonical(&premature).unwrap());
+    tr.commit().await.unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(matches!(
+        require_header_at(&tr, &inputs.task, &stale_producer.header).await,
+        Err(CatalogError::Corrupt(_))
+    ));
+    drop(tr);
+    let tr = catalog.db.create_trx().unwrap();
+    tr.clear(&page0);
+    tr.commit().await.unwrap();
+    assert!(matches!(
+        reopened
+            .next_node_rename_manifest_page(route, 101, &mut stale_producer)
+            .await,
+        Err(CatalogError::Corrupt(_))
+    ));
+    assert_eq!(stale_producer.pages(), 0);
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(tr.get(&page0, false).await.unwrap().is_none());
+    tr.set(&page0, &original_page);
+    tr.commit().await.unwrap();
     let sealed = reopened
         .resume_node_rename_manifest_capture(route, 101, &inputs)
         .await
@@ -318,8 +371,33 @@ async fn canonical_manifest_resumes_exact_pages_without_trusting_uploaded_object
     let mut chunk = object_prefix.clone();
     chunk.push(1);
     chunk.extend_from_slice(&0u16.to_be_bytes());
-    let mut object_marker = object_prefix;
+    let mut object_marker = object_prefix.clone();
     object_marker.push(0);
+    let tr = catalog.db.create_trx().unwrap();
+    let original_object = read_page(&tr, &object_prefix, None, 256, false)
+        .await
+        .unwrap();
+    assert!(original_object.next.is_none() && original_object.items.len() >= 2);
+    tr.clear_range(&object_prefix, &prefix_end(&object_prefix));
+    tr.commit().await.unwrap();
+    assert!(matches!(
+        reopened
+            .resume_node_rename_manifest_capture(route, 101, &inputs)
+            .await,
+        Err(CatalogError::Corrupt(_))
+    ));
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(
+        read_page(&tr, &object_prefix, None, 1, false)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    for (key, value) in original_object.items {
+        tr.set(&key, &value);
+    }
+    tr.commit().await.unwrap();
     for corrupt_key in [chunk, object_marker] {
         let tr = catalog.db.create_trx().unwrap();
         let raw = tr.get(&corrupt_key, false).await.unwrap().unwrap().to_vec();
