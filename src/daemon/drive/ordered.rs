@@ -1,6 +1,5 @@
-//! Reorder only the contiguous prefix of pending whole GETs whose exact
-//! physical extent follows the already selected head. Position is a hint;
-//! requests still pass the ordinary independent drive admission and proof.
+//! Reorder a bounded FIFO prefix of pending whole GETs by verified extents.
+//! Requests still pass independent drive admission and physical proof.
 use super::*;
 use crate::daemon::media_read::range::StreamReadRequest;
 use crate::managed_catalog::{QUEUED_READ_WINDOW, VerifiedPhysicalPlan};
@@ -106,6 +105,30 @@ fn adjacent_order(spans: &[Span]) -> Vec<usize> {
     order
 }
 
+/// Preserve the FIFO head, then read forward through the remaining spans
+/// before returning to the lowest block. Ambiguous windows keep the original
+/// contiguous-only ordering.
+fn physical_order(spans: &[Span]) -> Vec<usize> {
+    let mut order: Vec<_> = (0..spans.len()).collect();
+    if order.is_empty() {
+        return order;
+    }
+    order.sort_unstable_by_key(|&index| spans[index].start);
+    if order.windows(2).any(|pair| {
+        let left = spans[pair[0]];
+        let right = spans[pair[1]];
+        left.partition != right.partition || left.end > right.start
+    }) {
+        return adjacent_order(spans);
+    }
+    let head = order
+        .iter()
+        .position(|&index| index == 0)
+        .expect("FIFO head");
+    order.rotate_left(head);
+    order
+}
+
 fn collect_prefix<'a>(
     first: &'a ExecRequest,
     owner: &DriveReadOwner,
@@ -180,11 +203,11 @@ pub(super) async fn collect(
     {
         return;
     }
-    let order = adjacent_order(&spans);
+    let order = physical_order(&spans);
     if order.iter().copied().eq(0..spans.len()) {
         return;
     }
-    log::debug!("相邻整对象读取调度 spans={spans:?} order={order:?}");
+    log::debug!("按物理位置调度整对象读取 spans={spans:?} order={order:?}");
     let mut original: Vec<_> = pending.drain(..).map(Some).collect();
     pending.extend(
         order
@@ -245,6 +268,45 @@ mod tests {
             [0, 1, 2]
         );
     }
+    #[test]
+    fn physical_order_keeps_fifo_head_and_wraps_at_most_once_across_gaps() {
+        let spans = [
+            extent(40, 50),
+            extent(98, 108),
+            extent(8, 18),
+            extent(50, 58),
+            extent(20, 30),
+            extent(64, 88),
+        ];
+        assert_eq!(physical_order(&spans), [0, 3, 5, 1, 2, 4]);
+        assert_eq!(
+            physical_order(&[extent(10, 20), extent(44, 52), extent(30, 40)]),
+            [0, 2, 1]
+        );
+    }
+
+    #[test]
+    fn physical_order_keeps_existing_ordering_when_a_window_is_ambiguous() {
+        let duplicate = [
+            extent(10, 20),
+            extent(42, 50),
+            extent(28, 36),
+            extent(28, 36),
+        ];
+        let overlap = [extent(10, 20), extent(42, 50), extent(30, 43)];
+        let other_partition = Span {
+            partition: 'a',
+            ..extent(24, 33)
+        };
+        for spans in [
+            duplicate.as_slice(),
+            overlap.as_slice(),
+            &[extent(10, 20), extent(40, 50), other_partition],
+        ] {
+            assert_eq!(physical_order(spans), adjacent_order(spans));
+        }
+    }
+
     #[tokio::test]
     async fn prefix_never_crosses_control_or_cancellation() {
         use crate::daemon::media_read::range::{RangeFrame, pipe};
