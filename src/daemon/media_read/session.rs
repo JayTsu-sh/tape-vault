@@ -5,7 +5,9 @@ use super::range::{
     StreamReadRequest, StreamReadTiming,
 };
 use super::*;
-use crate::daemon::executor::{ExecRequest, ReadError, operation_guard::Guard};
+use crate::daemon::executor::{
+    DeviceCatalog, ExecRequest, ReadError, operation_guard::Guard, read_queue,
+};
 use crate::ltfs::mam::{Mam, vcr_is_valid, vcr_matches};
 use crate::managed_catalog::{CopyLayoutBinding, RANGE_CHUNK_BYTES, RangeChecksumBuilder};
 use crate::tape::commands::{BATCH_RECORD_BYTES, BATCH_RECORDS, VariableBlockReadback};
@@ -180,7 +182,9 @@ const MAX_FOLLOWING_READS: usize = 2;
 pub(crate) struct FollowingRead<'a> {
     pub(crate) requests: &'a mut VecDeque<ExecRequest>,
     pub(crate) command_started: &'a Cell<bool>,
-    pub(crate) late_arrivals: Option<&'a Receiver<ExecRequest>>,
+    pub(crate) arrivals: &'a Receiver<ExecRequest>,
+    pub(crate) deferred: &'a mut Option<ExecRequest>,
+    pub(in crate::daemon) head: Option<(&'a DeviceCatalog, read_queue::Demand<'a>)>,
     pub(crate) outcomes:
         &'a mut [Option<std::result::Result<FollowerDelivery, ReadError>>; MAX_FOLLOWING_READS],
 }
@@ -369,7 +373,7 @@ impl ActiveMediaReader<'_> {
         (saved, mounted_label): (&mut Option<ReadSession>, Option<MountedReadLabel>),
         stream: Option<(StreamReadRequest, &RangeOutput)>,
         prepared: Option<PreparedWholeRead>,
-        following: Option<FollowingRead<'_>>,
+        mut following: Option<FollowingRead<'_>>,
     ) -> Result<Option<SessionBody>> {
         if let Some((_, output)) = stream {
             output.check_live()?;
@@ -647,6 +651,9 @@ impl ActiveMediaReader<'_> {
         let (ReadAuthority::LoadedDrive(owner), Some(binding)) = (authority, binding) else {
             return Err(TapeError::NotReady("顺序读缺少原副本和驱动器执行权".into()));
         };
+        if let Some((_, output)) = range {
+            output.check_live()?;
+        }
         let started = Instant::now();
         let lease =
             self.start_loaded_read_lease(owner, binding, range.map(|(_, output)| output))?;
@@ -703,6 +710,25 @@ impl ActiveMediaReader<'_> {
         let checked = Guard::new(&tracked, || {
             verify_command(&check_local, bracketed_read.get())
         });
+        if let Some(following) = following.as_mut()
+            && let Some((control, head)) = following.head
+            && let ReadAuthority::LoadedDrive(owner) = authority
+        {
+            read_queue::collect(
+                control,
+                head,
+                owner,
+                following.arrivals,
+                following.requests,
+                following.deferred,
+            )
+            .await;
+            let output_live = range.map_or(Ok(()), |(_, output)| output.check_live());
+            // A revoked lease can itself cancel the output. Preserve the
+            // ownership failure instead of treating it as a client disconnect.
+            check_local()?;
+            output_live?;
+        }
         if range.is_some()
             && medium_change.is_some()
             && self.device.medium_change_token() != medium_change
@@ -715,7 +741,10 @@ impl ActiveMediaReader<'_> {
         let mut successors = Vec::new();
         let (following_requests, mut following_outcomes) = match following {
             Some(following) => (
-                Some((following.requests, following.late_arrivals)),
+                Some((
+                    following.requests,
+                    following.deferred.is_none().then_some(following.arrivals),
+                )),
                 Some(following.outcomes),
             ),
             None => (None, None),

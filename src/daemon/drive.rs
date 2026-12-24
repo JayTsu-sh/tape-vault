@@ -13,7 +13,7 @@ use crate::scsi::reservation::{self, FenceOutcome};
 use crate::scsi::transport::{ScsiTransport, retry_unit_attention};
 use crate::tape::commands::TapeDrive;
 
-use super::executor::{DeviceCatalog, ExecEvent, ExecRequest, LoadedRead, ReadError};
+use super::executor::{DeviceCatalog, ExecEvent, ExecRequest, LoadedRead, ReadError, read_queue};
 use super::file_service::FileService;
 use super::media_read::ActiveMediaReader;
 use super::multilib::{LibraryRuntime, scoped_sender};
@@ -34,7 +34,6 @@ mod move_source;
 mod nodes;
 #[cfg(test)]
 pub(crate) mod offline_return;
-mod ordered;
 mod reclaim;
 pub use reclaim::BorrowedReclaimDrive;
 pub use reclaim::spawn_local_reclaim;
@@ -1298,7 +1297,7 @@ impl Worker {
                         drive.writer.is_none()
                             && permit.allows(drive.claim.round, Phase::Serving)
                             && drive.owner.as_ref().zip(pending_reads.front()).is_some_and(
-                                |(owner, request)| ordered::is_live_whole_read(request, owner),
+                                |(owner, request)| read_queue::is_live_whole_read(request, owner),
                             )
                     });
             // Cancellation or failed admission leaves the poll due. The next
@@ -1526,21 +1525,6 @@ impl Worker {
                     continue;
                 }
             };
-            if !from_read_prefix
-                && let Some((drive, permit)) = active.as_ref().zip(permission.as_deref())
-                && !drive.reclaim_borrowed()
-                && permit.allows(drive.claim.round, Phase::Serving)
-                && let Some(owner) = drive.owner.as_ref()
-            {
-                runtime.block_on(ordered::collect(
-                    &self.control,
-                    &request,
-                    owner,
-                    &requests,
-                    &mut pending_reads,
-                    &mut deferred,
-                ));
-            }
             match request {
                 ExecRequest::AttachPermission { permission: permit } if permission.is_none() => {
                     self.files.set_permission(permit.clone());
@@ -1811,7 +1795,6 @@ impl Worker {
                     prepared,
                     output,
                 } => {
-                    let late_arrivals = deferred.is_none().then_some(&requests);
                     let mut following_outcomes = std::array::from_fn(|_| None);
                     let follower_command_started = std::cell::Cell::new(false);
                     let result = (|| {
@@ -1850,7 +1833,14 @@ impl Worker {
                                     Some(super::media_read::FollowingRead {
                                         requests: &mut pending_reads,
                                         command_started: &follower_command_started,
-                                        late_arrivals,
+                                        arrivals: &requests,
+                                        deferred: &mut deferred,
+                                        head: (!from_read_prefix)
+                                            .then(|| {
+                                                read_queue::Demand::new(&target, request, &output)
+                                            })
+                                            .flatten()
+                                            .map(|head| (&self.control, head)),
                                         outcomes: &mut following_outcomes,
                                     }),
                                 )

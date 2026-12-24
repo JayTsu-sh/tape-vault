@@ -1,52 +1,71 @@
 //! Reorder a bounded FIFO prefix of pending whole GETs by verified extents.
 //! Requests still pass independent drive admission and physical proof.
-use super::*;
-use crate::daemon::media_read::range::StreamReadRequest;
-use crate::managed_catalog::{QUEUED_READ_WINDOW, VerifiedPhysicalPlan};
+use super::{DeviceCatalog, ExecRequest, LoadedRead};
+use crate::daemon::media_read::range::{RangeOutput, StreamReadRequest};
+use crate::managed_catalog::{DriveReadOwner, QUEUED_READ_WINDOW, VerifiedPhysicalPlan};
 use std::collections::VecDeque;
+use std::sync::mpsc;
+use std::time::Duration;
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
-struct Demand<'a> {
+pub(in crate::daemon) struct Demand<'a> {
     pool: Uuid,
     path: &'a str,
     object: (Uuid, u64),
     length: u64,
+    output: &'a RangeOutput,
+}
+
+impl<'a> Demand<'a> {
+    pub(in crate::daemon) fn new(
+        target: &'a LoadedRead,
+        request: StreamReadRequest,
+        output: &'a RangeOutput,
+    ) -> Option<Self> {
+        let LoadedRead::File {
+            path,
+            pool,
+            object: Some(object),
+        } = target
+        else {
+            return None;
+        };
+        let StreamReadRequest::Whole {
+            object: Some(expected),
+            length,
+        } = request
+        else {
+            return None;
+        };
+        (*object == expected && length != 0 && output.check_live().is_ok()).then_some(Self {
+            pool: *pool,
+            path,
+            object: *object,
+            length,
+            output,
+        })
+    }
 }
 
 fn demand<'a>(request: &'a ExecRequest, owner: &DriveReadOwner) -> Option<Demand<'a>> {
     let ExecRequest::FdbStreamLoaded {
-        target:
-            LoadedRead::File {
-                path,
-                pool,
-                object: Some(object),
-            },
+        target,
         owner: claim,
-        request:
-            StreamReadRequest::Whole {
-                object: Some(expected),
-                length,
-            },
+        request,
         output,
         ..
     } = request
     else {
         return None;
     };
-    (*claim == (owner.claim.round, owner.volume)
-        && object == expected
-        && *length != 0
-        && output.check_live().is_ok())
-    .then_some(Demand {
-        pool: *pool,
-        path,
-        object: *object,
-        length: *length,
-    })
+    if *claim != (owner.claim.round, owner.volume) {
+        return None;
+    }
+    Demand::new(target, *request, output)
 }
 
-pub(super) fn is_live_whole_read(request: &ExecRequest, owner: &DriveReadOwner) -> bool {
+pub(in crate::daemon) fn is_live_whole_read(request: &ExecRequest, owner: &DriveReadOwner) -> bool {
     demand(request, owner).is_some()
 }
 
@@ -129,14 +148,16 @@ fn physical_order(spans: &[Span]) -> Vec<usize> {
     order
 }
 
-fn collect_prefix<'a>(
-    first: &'a ExecRequest,
+fn collect_prefix(
+    head: Demand<'_>,
     owner: &DriveReadOwner,
     requests: &mpsc::Receiver<ExecRequest>,
     pending: &mut VecDeque<ExecRequest>,
     deferred: &mut Option<ExecRequest>,
-) -> Option<Demand<'a>> {
-    let head = demand(first, owner)?;
+) -> bool {
+    if head.output.check_live().is_err() {
+        return false;
+    }
     while deferred.is_none() && pending.len() + 1 < QUEUED_READ_WINDOW {
         let Ok(request) = requests.try_recv() else {
             break;
@@ -147,33 +168,30 @@ fn collect_prefix<'a>(
         }
         pending.push_back(request);
     }
-    Some(head)
+    true
 }
 
-/// Consume at most one existing FIFO prefix without waiting for an arrival.
-pub(super) async fn collect(
+/// Consume one existing FIFO prefix before the head issues body READs.
+pub(in crate::daemon) async fn collect(
     control: &DeviceCatalog,
-    first: &ExecRequest,
+    head: Demand<'_>,
     owner: &DriveReadOwner,
     requests: &mpsc::Receiver<ExecRequest>,
     pending: &mut VecDeque<ExecRequest>,
     deferred: &mut Option<ExecRequest>,
 ) {
-    let Some(head) = collect_prefix(first, owner, requests, pending, deferred) else {
-        return;
-    };
-    if pending.len() < 2 {
+    if !collect_prefix(head, owner, requests, pending, deferred) || pending.len() < 2 {
         return;
     }
-    let Some(members) = std::iter::once(first)
-        .chain(pending.iter())
+    let Some(members) = pending
+        .iter()
         .map(|request| demand(request, owner))
         .collect::<Option<Vec<_>>>()
     else {
         return;
     };
-    let paths: Vec<_> = members
-        .iter()
+    let paths: Vec<_> = std::iter::once(head)
+        .chain(members)
         .map(|item| (item.path, item.object, item.length))
         .collect();
     let plans = tokio::time::timeout(
@@ -197,9 +215,10 @@ pub(super) async fn collect(
         return;
     };
     // Cancellation during lookup stops reordering the entire prefix.
-    if std::iter::once(first)
-        .chain(pending.iter())
-        .any(|request| demand(request, owner).is_none())
+    if head.output.check_live().is_err()
+        || pending
+            .iter()
+            .any(|request| demand(request, owner).is_none())
     {
         return;
     }
@@ -207,7 +226,10 @@ pub(super) async fn collect(
     if order.iter().copied().eq(0..spans.len()) {
         return;
     }
-    log::debug!("按物理位置调度整对象读取 spans={spans:?} order={order:?}");
+    log::debug!(
+        target: "tape_rs::daemon::drive::ordered",
+        "按物理位置调度整对象读取 spans={spans:?} order={order:?}"
+    );
     let mut original: Vec<_> = pending.drain(..).map(Some).collect();
     pending.extend(
         order
@@ -220,6 +242,8 @@ pub(super) async fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::managed_catalog::DeviceClaim;
+    use std::sync::Arc;
 
     fn extent(start: u64, end: u64) -> Span {
         Span {
@@ -348,9 +372,23 @@ mod tests {
         tx.send(later).unwrap();
         let mut pending = VecDeque::new();
         let mut deferred = None;
-        assert!(collect_prefix(&head, &owner, &rx, &mut pending, &mut deferred).is_some());
+        assert!(collect_prefix(
+            demand(&head, &owner).unwrap(),
+            &owner,
+            &rx,
+            &mut pending,
+            &mut deferred
+        ));
         assert_eq!(pending.len(), 1);
         assert!(matches!(deferred, Some(ExecRequest::Shutdown { .. })));
+        assert!(collect_prefix(
+            demand(&head, &owner).unwrap(),
+            &owner,
+            &rx,
+            &mut pending,
+            &mut deferred
+        ));
+        assert_eq!(pending.len(), 1);
         assert_eq!(
             demand(&rx.try_recv().unwrap(), &owner).unwrap().path,
             "/later"
@@ -365,7 +403,13 @@ mod tests {
         tx.send(later).unwrap();
         pending.clear();
         deferred = None;
-        assert!(collect_prefix(&head, &owner, &rx, &mut pending, &mut deferred).is_some());
+        assert!(collect_prefix(
+            demand(&head, &owner).unwrap(),
+            &owner,
+            &rx,
+            &mut pending,
+            &mut deferred
+        ));
         assert!(pending.is_empty());
         assert!(matches!(
             deferred,
@@ -386,7 +430,13 @@ mod tests {
         }
         pending.clear();
         deferred = None;
-        assert!(collect_prefix(&head, &owner, &rx, &mut pending, &mut deferred).is_some());
+        assert!(collect_prefix(
+            demand(&head, &owner).unwrap(),
+            &owner,
+            &rx,
+            &mut pending,
+            &mut deferred
+        ));
         assert_eq!(pending.len(), QUEUED_READ_WINDOW - 1);
         assert!(deferred.is_none());
         assert_eq!(rx.try_iter().count(), 3);

@@ -399,6 +399,8 @@ mod reclaim_spool_test_hook;
 pub(super) mod writing;
 
 #[cfg(feature = "fdb")]
+pub(super) mod read_queue;
+#[cfg(feature = "fdb")]
 pub(super) mod write_queue;
 
 #[cfg(all(test, feature = "fdb"))]
