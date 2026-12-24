@@ -1523,11 +1523,7 @@ async fn resolve_active_path_with_scan_at(
             }
             None => return Ok(None),
         };
-        if let Some(candidate) =
-            published_target_at(tr, namespace, parent, name, load_attributes).await?
-        {
-            return Ok(Some(candidate));
-        }
+        return resolve_read_child_at(tr, namespace, parent, name, load_attributes, queued).await;
     }
     resolve_path_with_scan_at(tr, namespace, components, true, queued).await
 }
