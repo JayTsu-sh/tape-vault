@@ -28,6 +28,13 @@ pub(crate) const BATCH_RECORDS: usize = 4;
 #[cfg(feature = "fdb")]
 pub(crate) const MAX_BATCH_RECORDS: usize = 4 * BATCH_RECORDS;
 
+/// A successful readback of variable-block mode on the current guarded device.
+#[cfg(feature = "fdb")]
+pub(crate) struct VariableBlockReadback {
+    epoch: u64,
+    header: u8,
+}
+
 #[cfg(feature = "fdb")]
 pub(crate) fn block_mode_rejected(error: &TapeError) -> bool {
     matches!(
@@ -470,13 +477,31 @@ impl<'a> TapeDrive<'a> {
         ready: impl Fn() -> Result<()>,
         transfer: impl FnOnce() -> Result<T>,
     ) -> Result<Option<T>> {
+        self.with_read_session_fixed_batches(&mut None, ready, transfer)
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) fn with_read_session_fixed_batches<T>(
+        &self,
+        restored: &mut Option<VariableBlockReadback>,
+        ready: impl Fn() -> Result<()>,
+        transfer: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        let previous = restored.take();
         ready()?;
-        let Some((header, size)) = self.block_mode()? else {
-            return Ok(None);
+        let header = if let Some(previous) = previous
+            && self.device.session_epoch() == Some(previous.epoch)
+        {
+            previous.header
+        } else {
+            let Some((header, size)) = self.block_mode()? else {
+                return Ok(None);
+            };
+            if size != 0 {
+                return Err(TapeError::NotReady("传输前的驱动器变长块模式未确认".into()));
+            }
+            header
         };
-        if size != 0 {
-            return Err(TapeError::NotReady("传输前的驱动器变长块模式未确认".into()));
-        }
         ready()?;
         let selected = self.select_block_mode(header, BATCH_RECORD_BYTES);
         if matches!(&selected, Ok(Some((observed_header, 0))) if *observed_header == header) {
@@ -500,6 +525,12 @@ impl<'a> TapeDrive<'a> {
                 "驱动器块模式需接管核验: {restore}，原传输错误: {:?}",
                 result.as_ref().err()
             )));
+        }
+        if result.is_ok() {
+            *restored = self
+                .device
+                .session_epoch()
+                .map(|epoch| VariableBlockReadback { epoch, header });
         }
         result
     }

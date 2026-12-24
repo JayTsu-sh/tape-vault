@@ -8,7 +8,7 @@ use super::*;
 use crate::daemon::executor::{ExecRequest, ReadError, operation_guard::Guard};
 use crate::ltfs::mam::{Mam, vcr_is_valid, vcr_matches};
 use crate::managed_catalog::{CopyLayoutBinding, RANGE_CHUNK_BYTES, RangeChecksumBuilder};
-use crate::tape::commands::{BATCH_RECORD_BYTES, BATCH_RECORDS};
+use crate::tape::commands::{BATCH_RECORD_BYTES, BATCH_RECORDS, VariableBlockReadback};
 use std::cell::Cell;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock, mpsc::Receiver};
@@ -103,6 +103,7 @@ pub(crate) struct ReadSession {
     medium_change: Option<[u8; 32]>,
     last_range: Option<RangeRequest>,
     whole_list_anchor: bool,
+    variable_readback: Option<VariableBlockReadback>,
     vcr: Vec<u8>,
     label: LtfsLabel,
     head: ActiveLoadedVolumeHead,
@@ -605,12 +606,16 @@ impl ActiveMediaReader<'_> {
                     medium_change,
                     last_range: None,
                     whole_list_anchor: false,
+                    variable_readback: None,
                     vcr: vcr.to_vec(),
                     label,
                     head,
                 }
             }
         };
+        let mut variable_readback = session.variable_readback.take().filter(|_| {
+            whole_digest.is_some() && list_vcr && same_session_medium && session.whole_list_anchor
+        });
         let plan = self
             .prepare_catalog_body_plan(authority, &source, &session.label, spool_dir, || {
                 reclaim_cache_space(spool_dir, self.storage)
@@ -792,7 +797,8 @@ impl ActiveMediaReader<'_> {
                             && full_bytes >= MIN_FIXED_READ_BYTES
                             && let Some(batch_end) = block.checked_add(full_bytes / record_size)
                             && batch_end <= u64::from(u32::MAX)
-                            && let Some(short_at) = drive.with_fixed_batches(
+                            && let Some(short_at) = drive.with_read_session_fixed_batches(
+                                &mut variable_readback,
                                 || Ok(output.check_live()?),
                                 || {
                                     output.check_live()?;
@@ -853,6 +859,7 @@ impl ActiveMediaReader<'_> {
                                 },
                             )? {
                             if let Some(short_at) = short_at {
+                                variable_readback = None;
                                 output.check_live()?;
                                 let retry = block + (short_at - start) / record_size;
                                 drive.locate(partition, retry, true)?;
@@ -882,6 +889,7 @@ impl ActiveMediaReader<'_> {
                             }
                             true
                         } else {
+                            variable_readback = None;
                             false
                         };
                         if whole && !batched {
@@ -1064,6 +1072,9 @@ impl ActiveMediaReader<'_> {
             && !empty
             && list_vcr
             && plan.length().is_multiple_of(RANGE_CHUNK_BYTES);
+        if session.whole_list_anchor && same_session_medium && same_medium {
+            session.variable_readback = variable_readback;
+        }
         if let Some(collector) = collector
             && let Err(error) = self
                 .catalog
@@ -1161,6 +1172,7 @@ mod vcr_tests {
             medium_change: device.medium_change_token(),
             last_range: None,
             whole_list_anchor: false,
+            variable_readback: None,
             vcr: vcr.to_vec(),
             label: original.label().clone(),
             head,

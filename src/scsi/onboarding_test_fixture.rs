@@ -2120,6 +2120,62 @@ mod tests {
 
     #[cfg(feature = "fdb")]
     #[test]
+    fn read_session_reuses_only_current_variable_mode_and_verifies_both_selections() {
+        use crate::tape::commands::TapeDrive;
+
+        let (_lib, dev) = one_drive();
+        let drive = TapeDrive::new(&dev);
+        let mut variable_readback = None;
+        let first = dev.command_log().len();
+        assert_eq!(
+            drive
+                .with_read_session_fixed_batches(&mut variable_readback, || Ok(()), || Ok(7))
+                .unwrap(),
+            Some(7)
+        );
+        assert_eq!(
+            &dev.command_log()[first..],
+            &[
+                opcode::MODE_SENSE_10,
+                opcode::MODE_SELECT_10,
+                opcode::MODE_SENSE_10,
+                opcode::MODE_SELECT_10,
+                opcode::MODE_SENSE_10
+            ]
+        );
+        let next = dev.command_log().len();
+        assert_eq!(
+            drive
+                .with_read_session_fixed_batches(&mut variable_readback, || Ok(()), || Ok(8))
+                .unwrap(),
+            Some(8)
+        );
+        assert_eq!(
+            &dev.command_log()[next..],
+            &[
+                opcode::MODE_SELECT_10,
+                opcode::MODE_SENSE_10,
+                opcode::MODE_SELECT_10,
+                opcode::MODE_SENSE_10
+            ]
+        );
+        drive.locate(0, 0, true).unwrap();
+        let stale = dev.command_log().len();
+        assert!(
+            drive
+                .with_read_session_fixed_batches(
+                    &mut variable_readback,
+                    || Ok(()),
+                    || { Err::<(), _>(TapeError::ReadIntegrity("读带失败")) }
+                )
+                .is_err()
+        );
+        assert_eq!(dev.command_log()[stale], opcode::MODE_SENSE_10);
+        assert!(variable_readback.is_none());
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
     fn fixed_write_error_never_reissues_data() {
         use crate::tape::commands::{BATCH_RECORD_BYTES, BATCH_RECORDS, TapeDrive};
         let (_lib, dev) = one_drive();
