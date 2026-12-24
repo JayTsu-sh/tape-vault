@@ -489,6 +489,14 @@ impl CopyLayoutBinding {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn fixture_plan_proof_keys(&self) -> [Vec<u8>; 2] {
+        [
+            binding_key(self.namespace, self.file, self.copy),
+            progress_key(self.storage(), self.manifest),
+        ]
+    }
+
     pub(crate) fn encoded_bytes(&self) -> u64 {
         u64::from(self.manifest.len)
     }

@@ -805,6 +805,43 @@ async fn run_queued_read_plans_require_current_identity_and_exact_layout() {
     assert_eq!(plans.len(), 2);
     assert_eq!(plans[0].extents().next().unwrap().unwrap().start_block, 100);
     assert_eq!(plans[1].extents().next().unwrap().unwrap().start_block, 116);
+    let source = c
+        .resolve_active_read_source_for_drive(&serial, paths[1].as_bytes(), route, &owner)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut no_match = vec![plans.into_iter().next().unwrap()];
+    assert!(
+        source
+            .take_queued_body_plan(&c, &mut no_match)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(no_match.len(), 1);
+
+    let mut cached = c
+        .queued_read_plans(&serial, route, &owner, pool.id, &requests, queue_budget())
+        .await
+        .unwrap();
+    for key in source.layout_binding().unwrap().fixture_plan_proof_keys() {
+        let tr = c.db.create_trx().unwrap();
+        let original = tr.get(&key, false).await.unwrap().unwrap();
+        tr.clear(&key);
+        tr.commit().await.unwrap();
+        assert!(source.take_queued_body_plan(&c, &mut cached).await.is_err());
+        assert_eq!(cached.len(), 2);
+        let tr = c.db.create_trx().unwrap();
+        tr.set(&key, &original);
+        tr.commit().await.unwrap();
+    }
+    let reused = source
+        .take_queued_body_plan(&c, &mut cached)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reused.extents().next().unwrap().unwrap().start_block, 116);
+    assert_eq!(cached.len(), 1);
     let mut wide = requests.repeat(crate::managed_catalog::QUEUED_READ_WINDOW / requests.len());
     assert_eq!(
         c.queued_read_plans(&serial, route, &owner, pool.id, &wide, queue_budget())

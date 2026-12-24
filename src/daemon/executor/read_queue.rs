@@ -1,6 +1,7 @@
 //! Reorder a bounded FIFO prefix of pending whole GETs by verified extents.
 //! Requests still pass independent drive admission and physical proof.
 use super::{DeviceCatalog, ExecRequest, LoadedRead};
+use crate::daemon::media_read::MAX_FOLLOWING_READS;
 use crate::daemon::media_read::range::{RangeOutput, StreamReadRequest};
 use crate::managed_catalog::{
     DEFAULT_QUEUED_READ_WINDOW, DriveReadOwner, QUEUED_READ_WINDOW, VerifiedPhysicalPlan,
@@ -200,9 +201,9 @@ pub(in crate::daemon) async fn collect(
     pending: &mut VecDeque<ExecRequest>,
     overflow: &mut VecDeque<ExecRequest>,
     deferred: &mut Option<ExecRequest>,
-) {
+) -> Vec<VerifiedPhysicalPlan> {
     if !collect_prefix(head, owner, requests, pending, overflow, deferred) || pending.len() < 2 {
-        return;
+        return Vec::new();
     }
     let paths: Vec<_> = std::iter::once(head)
         .chain(pending.iter().map_while(|request| demand(request, owner)))
@@ -252,25 +253,34 @@ pub(in crate::daemon) async fn collect(
             *overflow = remaining;
         }
         if !live || spans.len() < length {
-            return;
+            return Vec::new();
         }
         let spans = &spans[..length];
         (physical_order(spans), spans)
     };
-    if order.iter().copied().eq(0..spans.len()) {
-        return;
+    if !order.iter().copied().eq(0..spans.len()) {
+        log::debug!(
+            target: "tape_rs::daemon::drive::ordered",
+            "按物理位置调度整对象读取 spans={spans:?} order={order:?}"
+        );
+        let mut original: Vec<_> = pending.drain(..).map(Some).collect();
+        pending.extend(
+            order
+                .iter()
+                .skip(1)
+                .map(|&i| original[i - 1].take().expect("unique request order")),
+        );
     }
-    log::debug!(
-        target: "tape_rs::daemon::drive::ordered",
-        "按物理位置调度整对象读取 spans={spans:?} order={order:?}"
-    );
-    let mut original: Vec<_> = pending.drain(..).map(Some).collect();
-    pending.extend(
-        order
-            .into_iter()
-            .skip(1)
-            .map(|i| original[i - 1].take().expect("unique request order")),
-    );
+
+    // Only this turn's potential fixed-read followers can reuse a layout.
+    // The proof says nothing about current admission or device ownership.
+    let following = &order[1..order.len().min(1 + MAX_FOLLOWING_READS)];
+    plans
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, plan)| following.contains(&index).then_some(plan))
+        .collect()
 }
 
 #[cfg(test)]
