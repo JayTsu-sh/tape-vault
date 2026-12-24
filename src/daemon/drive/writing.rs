@@ -5,7 +5,7 @@ use crate::daemon::executor::{
     write_queue::{QueuedWrite, RollingWriteQueue, WriteBody},
 };
 use crate::daemon::media_write::{
-    ActiveMediaUpload, commit_active_drive_media_batch, publish_active_media_batch,
+    ActiveMediaUpload, commit_active_drive_media_batch, publish_active_drive_media_batch,
     reconcile_active_media_on_takeover,
 };
 use crate::ltfs::volume::LtfsVolume;
@@ -1283,7 +1283,7 @@ impl Worker {
             if reused_label {
                 checked.verify_proof().map_err(lost)?;
             }
-            let committed = publish_active_media_batch(&control.catalog, committed)
+            let committed = publish_active_drive_media_batch(&control.catalog, committed)
                 .await
                 .map_err(lost)?;
             let volume = committed.into_volume();

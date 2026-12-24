@@ -2176,7 +2176,22 @@ async fn stage_required_read_layouts<'a>(
 /// durable batch, index and page records rather than appending again.
 pub async fn publish_active_media_batch<'a>(
     catalog: &ManagedCatalog,
+    committed: ActiveMediaCommit<'a>,
+) -> Result<ActiveMediaCommit<'a>> {
+    publish_active_media_batch_in(catalog, committed, 1).await
+}
+
+pub(in crate::daemon) async fn publish_active_drive_media_batch<'a>(
+    catalog: &ManagedCatalog,
+    committed: ActiveMediaCommit<'a>,
+) -> Result<ActiveMediaCommit<'a>> {
+    publish_active_media_batch_in(catalog, committed, 4).await
+}
+
+async fn publish_active_media_batch_in<'a>(
+    catalog: &ManagedCatalog,
     mut committed: ActiveMediaCommit<'a>,
+    materialization_width: usize,
 ) -> Result<ActiveMediaCommit<'a>> {
     let current = ActiveIndexIdentity::from(committed.volume.verified_committed_index_construct()?);
     if current != committed.current {
@@ -2314,25 +2329,16 @@ pub async fn publish_active_media_batch<'a>(
                 ActiveFinalizationOutcome::AlreadyFinalized,
             ],
         )?;
-        for file in files {
-            expect_outcome(
-                "归并已发布文件",
-                catalog
-                    .materialize_published_active_file(
-                        serial,
-                        owner_epoch,
-                        committed.batch_id,
-                        page,
-                        &file.receipt,
-                    )
-                    .await
-                    .map_err(|error| catalog_error("归并已发布文件", error))?,
-                &[
-                    ActiveMaterializationOutcome::Materialized,
-                    ActiveMaterializationOutcome::AlreadyMaterialized,
-                ],
-            )?;
-        }
+        materialize_published_page(files, materialization_width, |file| {
+            catalog.materialize_published_active_file(
+                serial,
+                owner_epoch,
+                committed.batch_id,
+                page,
+                &file.receipt,
+            )
+        })
+        .await?;
         expect_outcome(
             "完成归并页",
             catalog
@@ -2392,10 +2398,77 @@ pub async fn publish_active_media_batch<'a>(
     Ok(committed)
 }
 
+async fn materialize_published_page<'a, T: 'a, F>(
+    files: &'a [T],
+    width: usize,
+    materialize: impl Fn(&'a T) -> F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = crate::managed_catalog::Result<ActiveMaterializationOutcome>>,
+{
+    let require_materialized = |result: crate::managed_catalog::Result<_>| {
+        expect_outcome(
+            "归并已发布文件",
+            result.map_err(|error| catalog_error("归并已发布文件", error))?,
+            &[
+                ActiveMaterializationOutcome::Materialized,
+                ActiveMaterializationOutcome::AlreadyMaterialized,
+            ],
+        )
+    };
+    for group in files.chunks(width) {
+        let mut requests = group.iter().map(&materialize);
+        if group.len() == 1 {
+            require_materialized(requests.next().expect("singleton group").await)?;
+        } else {
+            // Drain every started transaction before returning an error.
+            for result in futures_util::future::join_all(requests).await {
+                require_materialized(result)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod sealed_full_audit_tests {
     use super::*;
     use crate::ltfs::index::{DirectoryNode, FileNode};
+
+    #[tokio::test]
+    async fn materialization_error_drains_the_started_group_without_starting_the_next() {
+        for catalog_failure in [false, true] {
+            let issued = std::cell::Cell::new(0_u16);
+            let completed = std::cell::Cell::new(0_u16);
+            let in_flight = std::cell::Cell::new(0);
+            let peak = std::cell::Cell::new(0);
+            let result = materialize_published_page(&[0, 1, 2, 3, 4, 5, 6, 7], 4, |&item| {
+                let (issued, completed, in_flight, peak) = (&issued, &completed, &in_flight, &peak);
+                async move {
+                    let bit = 1 << item;
+                    issued.set(issued.get() | bit);
+                    in_flight.set(in_flight.get() + 1);
+                    peak.set(peak.get().max(in_flight.get()));
+                    tokio::task::yield_now().await;
+                    completed.set(completed.get() | bit);
+                    in_flight.set(in_flight.get() - 1);
+                    if item != 0 {
+                        Ok(ActiveMaterializationOutcome::Materialized)
+                    } else if catalog_failure {
+                        Err(crate::managed_catalog::CatalogError::Incomplete)
+                    } else {
+                        Ok(ActiveMaterializationOutcome::StaleOwner)
+                    }
+                }
+            })
+            .await;
+            assert!(result.is_err());
+            assert_eq!(issued.get(), 0b1111);
+            assert_eq!(completed.get(), 0b1111);
+            assert_eq!(peak.get(), 4);
+            assert_eq!(in_flight.get(), 0);
+        }
+    }
 
     #[test]
     fn batch_preflight_rejects_cross_pool_before_any_reservation() {
