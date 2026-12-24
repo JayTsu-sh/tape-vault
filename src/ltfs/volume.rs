@@ -832,6 +832,14 @@ where
     Ok(total)
 }
 
+enum MountEvidence {
+    Fresh,
+    #[cfg(feature = "fdb")]
+    Reclaim(LtfsLabel, CommittedIndexConstruct, u64),
+    #[cfg(feature = "fdb")]
+    ReadLabel(LtfsLabel),
+}
+
 impl<'a> LtfsVolume<'a> {
     /// 只保留已提交且受预留保护的卷；移动索引和缓冲，不复制目录树。
     pub(crate) fn into_session(self) -> Option<VolumeSession> {
@@ -903,7 +911,29 @@ impl<'a> LtfsVolume<'a> {
     /// 其他状态执行历史链核验。需要完整历史审计时用 `mount_with_budget`。
     /// 视图取 DP 末索引（可能比 IP 新）。尾部非完整时以只读挂载，不自动修复。
     pub fn mount(device: &'a dyn crate::scsi::transport::ScsiTransport) -> Result<Self> {
-        Self::mount_inner(device, None, &RecoveryBudget::default(), false, false)
+        Self::mount_inner(
+            device,
+            MountEvidence::Fresh,
+            &RecoveryBudget::default(),
+            false,
+            false,
+        )
+    }
+
+    /// Reuse only the preceding read's label. Mount still reads both
+    /// partition tails and verifies the actual append position.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn mount_after_verified_read(
+        device: &'a dyn crate::scsi::transport::ScsiTransport,
+        label: LtfsLabel,
+    ) -> Result<Self> {
+        Self::mount_inner(
+            device,
+            MountEvidence::ReadLabel(label),
+            &RecoveryBudget::default(),
+            false,
+            false,
+        )
     }
 
     #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
@@ -925,7 +955,7 @@ impl<'a> LtfsVolume<'a> {
         let mut volume = Self::mount_inner_observed(
             device,
             &probe,
-            None,
+            MountEvidence::Fresh,
             &RecoveryBudget::default(),
             false,
             false,
@@ -965,7 +995,13 @@ impl<'a> LtfsVolume<'a> {
             max_index_bytes,
             ..RecoveryBudget::default()
         };
-        Self::mount_inner(device, Some((label, head, dp_eod)), &budget, false, true)
+        Self::mount_inner(
+            device,
+            MountEvidence::Reclaim(label, head, dp_eod),
+            &budget,
+            false,
+            true,
+        )
     }
 
     /// 使用指定搜索预算执行完整历史链核验（不走正常挂载的 Full 快速路径）。
@@ -973,12 +1009,12 @@ impl<'a> LtfsVolume<'a> {
         device: &'a dyn crate::scsi::transport::ScsiTransport,
         budget: &RecoveryBudget,
     ) -> Result<Self> {
-        Self::mount_inner(device, None, budget, true, false)
+        Self::mount_inner(device, MountEvidence::Fresh, budget, true, false)
     }
 
     fn mount_inner(
         device: &'a dyn crate::scsi::transport::ScsiTransport,
-        preflight: Option<(LtfsLabel, CommittedIndexConstruct, u64)>,
+        evidence: MountEvidence,
         budget: &RecoveryBudget,
         verify_history: bool,
         preserve_capacity_error: bool,
@@ -986,7 +1022,7 @@ impl<'a> LtfsVolume<'a> {
         Self::mount_inner_observed(
             device,
             device,
-            preflight,
+            evidence,
             budget,
             verify_history,
             preserve_capacity_error,
@@ -996,15 +1032,18 @@ impl<'a> LtfsVolume<'a> {
     fn mount_inner_observed(
         device: &'a dyn crate::scsi::transport::ScsiTransport,
         observer: &dyn crate::scsi::transport::ScsiTransport,
-        preflight: Option<(LtfsLabel, CommittedIndexConstruct, u64)>,
+        evidence: MountEvidence,
         budget: &RecoveryBudget,
         verify_history: bool,
         preserve_capacity_error: bool,
     ) -> Result<Self> {
         // 1. 读 P0 label
-        let (label, preflight_dp) = match preflight {
-            Some((label, head, eod)) => (label, Some((head, eod))),
-            None => (read_label_only(observer)?, None),
+        let (label, preflight_dp) = match evidence {
+            MountEvidence::Fresh => (read_label_only(observer)?, None),
+            #[cfg(feature = "fdb")]
+            MountEvidence::Reclaim(label, head, eod) => (label, Some((head, eod))),
+            #[cfg(feature = "fdb")]
+            MountEvidence::ReadLabel(label) => (label, None),
         };
         let block_size = label.blocksize;
         info!(

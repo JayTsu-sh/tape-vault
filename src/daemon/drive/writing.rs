@@ -943,6 +943,7 @@ impl Worker {
     ) -> std::result::Result<(), ReadError> {
         // Only a newly verified and published write may renew this label proof.
         active.recalled_label = None;
+        let read_session = active.read_session.take();
         let lost = |error: TapeError| ReadError::Lost(error.to_string());
         let control = &self.control;
         let intents: Vec<_> = uploads.iter().map(|upload| upload.intent.clone()).collect();
@@ -982,7 +983,7 @@ impl Worker {
         };
         #[cfg(not(feature = "hardware-fault-tests"))]
         let deferred = false;
-        let authority = || {
+        let authority = |strict_pr| {
             let begin = std::time::Instant::now();
             let observed = futures_executor::block_on(control.catalog.check_active_write_group(
                 &control.serial,
@@ -995,7 +996,7 @@ impl Worker {
             let observed = observed.map_err(catalog)?;
             observe_original_reservations(&mut seen.borrow_mut(), observed)?;
             let begin = std::time::Instant::now();
-            let holder = if deferred {
+            let holder = if strict_pr {
                 reservation::verify_holder_without_ua_retry(&active.device, key)
             } else {
                 reservation::verify_holder(&active.device, key)
@@ -1004,22 +1005,39 @@ impl Worker {
             pr_time.set(pr_time.get() + begin.elapsed());
             holder
         };
-        let checked = if deferred {
-            Guard::new_bracketed_read(&tracked, authority)
+        let write_session = active.session.take().filter(|session| {
+            #[cfg(feature = "hardware-fault-tests")]
+            if session.is_clean_deferred() != deferred
+                || (deferred && !session.matches_deferred_device(&tracked, key))
+            {
+                return false;
+            }
+            session.matches_device(&tracked, key)
+                && ActiveIndexIdentity::from(session.committed_index_construct()) == head.index
+        });
+        let label_proof = if let Some(session) = read_session
+            .as_ref()
+            .filter(|_| write_session.is_none() && !deferred)
+        {
+            let observer = Guard::new_bracketed_read(&tracked, || authority(true));
+            let label = session
+                .label_for_append(&observer, control.route, key, head)
+                .map_err(lost)?;
+            observer.verify_proof().map_err(lost)?;
+            label.map(|label| (session, label.clone()))
         } else {
-            Guard::new(&tracked, authority)
+            None
+        };
+        let reused_label = label_proof.is_some();
+        let strict = deferred || reused_label;
+        let write_authority = || authority(strict);
+        let checked = if strict {
+            Guard::new_bracketed_read(&tracked, write_authority)
+        } else {
+            Guard::new(&tracked, write_authority)
         };
         let result = async {
-            let mut volume = match active.session.take().filter(|session| {
-                #[cfg(feature = "hardware-fault-tests")]
-                if session.is_clean_deferred() != deferred
-                    || (deferred && !session.matches_deferred_device(&checked, key))
-                {
-                    return false;
-                }
-                session.matches_device(&checked, key)
-                    && ActiveIndexIdentity::from(session.committed_index_construct()) == head.index
-            }) {
+            let mut volume = match write_session {
                 #[cfg(feature = "hardware-fault-tests")]
                 Some(session) if deferred => session.resume_deferred(&checked, key).inspect(|_| {
                     log::info!(
@@ -1029,7 +1047,26 @@ impl Worker {
                     );
                 }),
                 Some(session) => session.resume(&checked, key),
-                None => LtfsVolume::mount(&checked),
+                None => (|| {
+                    let Some((session, label)) = label_proof else {
+                        return LtfsVolume::mount(&checked);
+                    };
+                    let volume = LtfsVolume::mount_after_verified_read(&checked, label)?;
+                    if ActiveIndexIdentity::from(volume.committed_index_construct()) != head.index
+                        || !session.append_medium_matches(&checked)?
+                    {
+                        return Err(TapeError::ReadIntegrity(
+                            "首次追加的物理卷头或介质证据发生变化",
+                        ));
+                    }
+                    checked.verify_proof()?;
+                    log::info!(
+                        "首次追加复用已核验读取标签 volume={} generation={}",
+                        head.volume_id,
+                        head.index.generation
+                    );
+                    Ok(volume)
+                })(),
             }
             .map_err(lost)?;
             volume.set_reservation_guard(Some(key));
@@ -1243,6 +1280,9 @@ impl Worker {
             )
             .await
             .map_err(lost)?;
+            if reused_label {
+                checked.verify_proof().map_err(lost)?;
+            }
             let committed = publish_active_media_batch(&control.catalog, committed)
                 .await
                 .map_err(lost)?;
@@ -1278,7 +1318,11 @@ impl Worker {
             pr_time.get().as_micros(),
         );
         drop(final_intents);
-        if let Some(owner) = &active.owner {
+        // After a failed append under the reused label, no diagnostic CDB
+        // may go around the guard that may have fenced the original medium.
+        if (!reused_label || result.is_ok())
+            && let Some(owner) = &active.owner
+        {
             self.note_tape_io(owner, permit, &tracked, result.as_ref().ok().copied())
                 .await;
         }
