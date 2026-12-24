@@ -10,6 +10,7 @@ use crate::ltfs::mam::{Mam, vcr_is_valid, vcr_matches};
 use crate::managed_catalog::{CopyLayoutBinding, RANGE_CHUNK_BYTES, RangeChecksumBuilder};
 use crate::tape::commands::{BATCH_RECORD_BYTES, BATCH_RECORDS, VariableBlockReadback};
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock, mpsc::Receiver};
 
@@ -174,10 +175,14 @@ impl MountedReadLabel {
     }
 }
 
+const MAX_FOLLOWING_READS: usize = 2;
+
 pub(crate) struct FollowingRead<'a> {
-    pub(crate) request: &'a mut Option<ExecRequest>,
+    pub(crate) requests: &'a mut VecDeque<ExecRequest>,
+    pub(crate) command_started: &'a Cell<bool>,
     pub(crate) late_arrivals: Option<&'a Receiver<ExecRequest>>,
-    pub(crate) outcome: &'a mut Option<std::result::Result<FollowerDelivery, ReadError>>,
+    pub(crate) outcomes:
+        &'a mut [Option<std::result::Result<FollowerDelivery, ReadError>>; MAX_FOLLOWING_READS],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,21 +192,23 @@ pub(crate) enum FollowerDelivery {
 }
 
 fn sample_following_request<'a>(
-    request: &'a mut Option<ExecRequest>,
+    requests: &'a mut VecDeque<ExecRequest>,
     late_arrivals: Option<&Receiver<ExecRequest>>,
 ) -> Option<&'a ExecRequest> {
-    if request.is_none() {
-        *request = late_arrivals.and_then(|queue| queue.try_recv().ok());
+    if requests.is_empty()
+        && let Some(request) = late_arrivals.and_then(|queue| queue.try_recv().ok())
+    {
+        requests.push_back(request);
     }
-    request.as_ref()
+    requests.front()
 }
 
 #[cfg(test)]
 #[test]
 fn late_read_sampling_never_skips_the_first_queued_request() {
     let (send, arrivals) = std::sync::mpsc::channel();
-    let mut request = None;
-    assert!(sample_following_request(&mut request, Some(&arrivals)).is_none());
+    let mut requests = VecDeque::new();
+    assert!(sample_following_request(&mut requests, Some(&arrivals)).is_none());
 
     send.send(ExecRequest::Shutdown { done: None }).unwrap();
     let (done, _) = std::sync::mpsc::channel();
@@ -209,13 +216,13 @@ fn late_read_sampling_never_skips_the_first_queued_request() {
         .unwrap();
 
     // If the worker already deferred a command, this look-ahead is disabled.
-    assert!(sample_following_request(&mut request, None).is_none());
+    assert!(sample_following_request(&mut requests, None).is_none());
     assert!(matches!(
-        sample_following_request(&mut request, Some(&arrivals)),
+        sample_following_request(&mut requests, Some(&arrivals)),
         Some(ExecRequest::Shutdown { done: None })
     ));
     assert!(matches!(
-        sample_following_request(&mut request, Some(&arrivals)),
+        sample_following_request(&mut requests, Some(&arrivals)),
         Some(ExecRequest::Shutdown { done: None })
     ));
     assert!(matches!(
@@ -659,11 +666,17 @@ impl ActiveMediaReader<'_> {
             body_reader.check_device_permission()
         };
         let bracketed_read = Cell::new(false);
+        let follower_command_started = following
+            .as_ref()
+            .map(|following| following.command_started);
         let follower_fault = follower::SharedFault::default();
         let verify_command = |check_local: &dyn Fn() -> Result<()>, bracketed: bool| {
-            follower_fault.check()?;
+            let check_current = || {
+                follower_fault.check()?;
+                check_local()
+            };
             reject_error()?;
-            check_local()?;
+            check_current()?;
             let round = body_reader.key.round();
             let path_deadline = self
                 .permission
@@ -675,12 +688,12 @@ impl ActiveMediaReader<'_> {
                 })?;
             let path_rechecked = self.device.wait_for_device_path(path_deadline)?;
             if path_rechecked {
-                check_local()?;
+                check_current()?;
             }
             if path_rechecked || !bracketed {
                 let start = measure.then(Instant::now);
-                reservation.verify(body_reader.device, body_reader.key, check_local)?;
-                check_local()?;
+                reservation.verify(body_reader.device, body_reader.key, &check_current)?;
+                check_current()?;
                 if let Some(start) = start {
                     pr_time.set(pr_time.get() + start.elapsed());
                 }
@@ -699,11 +712,11 @@ impl ActiveMediaReader<'_> {
             ));
         }
         let mut collector = None;
-        let mut successor = None;
-        let (following_request, mut following_outcome) = match following {
+        let mut successors = Vec::new();
+        let (following_requests, mut following_outcomes) = match following {
             Some(following) => (
-                Some((following.request, following.late_arrivals)),
-                Some(following.outcome),
+                Some((following.requests, following.late_arrivals)),
+                Some(following.outcomes),
             ),
             None => (None, None),
         };
@@ -752,19 +765,32 @@ impl ActiveMediaReader<'_> {
                     && let Some(next) = block
                         .checked_add((end - start) / record_size)
                         .filter(|&next| next <= u64::from(u32::MAX))
-                    && let Some((queued, late_arrivals)) = following_request
-                    // A request may have arrived while the head was resolving
-                    // its layout and proving its read lease. Take at most one,
-                    // without waiting or bypassing an earlier control request.
-                    && let Some(following) = sample_following_request(queued, late_arrivals)
+                    && let Some((requests, late_arrivals)) = following_requests
                 {
-                    successor = tokio::time::timeout(
-                        Duration::from_millis(50),
-                        follower::Follower::prepare(self, following, owner, &session, next),
-                    )
-                    .await
-                    .ok()
-                    .flatten();
+                    // A head admitted without an existing prefix can still sample
+                    // one late arrival. Never wait for arrivals or pass a boundary.
+                    let _ = sample_following_request(requests, late_arrivals);
+                    let head_batch =
+                        super::range::buffer_bytes(whole_digest.is_some(), end - start);
+                    let limit = if head_batch <= RANGE_CHUNK_BYTES as usize {
+                        MAX_FOLLOWING_READS
+                    } else {
+                        1
+                    };
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+                    let mut next = next;
+                    for request in requests.iter().take(limit) {
+                        let Ok(Some(successor)) = tokio::time::timeout_at(
+                            deadline,
+                            follower::Follower::prepare(self, request, owner, &session, next),
+                        )
+                        .await
+                        else {
+                            break;
+                        };
+                        next = successor.end;
+                        successors.push(successor);
+                    }
                 }
                 let drive = TapeDrive::new(&checked);
                 let stream_body_started = Instant::now();
@@ -836,27 +862,44 @@ impl ActiveMediaReader<'_> {
                                         checked.verify_proof()?;
                                         short_at
                                     };
-                                    if short_at.is_none()
-                                        && let Some(successor) = &mut successor
-                                    {
+                                    if short_at.is_none() && !successors.is_empty() {
                                         head_timing = Some(tracked.body_read_timing());
-                                        let read = follower_fault.observe(successor.read(
-                                            &body_reader,
-                                            owner,
-                                            &tracked,
-                                            partition,
-                                            batch_end,
-                                            &vcr,
-                                            check_local,
-                                            |check| verify_command(check, false),
-                                        ));
-                                        if let Err(error) = &read
-                                            && let Some(outcome) = following_outcome.as_deref_mut()
+                                        let mut next = batch_end;
+                                        for (index, successor) in successors.iter_mut().enumerate()
                                         {
-                                            *outcome =
-                                                Some(Err(ReadError::Lost(error.to_string())));
+                                            if output.check_live().is_err() {
+                                                break;
+                                            }
+                                            let read = follower_fault.observe(successor.read(
+                                                &body_reader,
+                                                owner,
+                                                &tracked,
+                                                partition,
+                                                next,
+                                                &vcr,
+                                                output,
+                                                check_local,
+                                                |check| verify_command(check, false),
+                                            ));
+                                            if let Err(error) = &read
+                                                && let Some(outcomes) =
+                                                    following_outcomes.as_deref_mut()
+                                            {
+                                                outcomes[index] =
+                                                    Some(Err(ReadError::Lost(error.to_string())));
+                                            }
+                                            if let Some(lease) = successor.issued_lease() {
+                                                if let Some(started) = follower_command_started {
+                                                    started.set(true);
+                                                }
+                                                follower_fault.retain(index, lease);
+                                            }
+                                            read?;
+                                            if successor.state != follower::ReadState::Complete {
+                                                break;
+                                            }
+                                            next = successor.end;
                                         }
-                                        read?;
                                     }
                                     Ok(short_at)
                                 },
@@ -872,22 +915,28 @@ impl ActiveMediaReader<'_> {
                                     ));
                                 }
                             } else {
-                                let expected = match successor.as_ref() {
-                                    Some(next) if next.state == follower::ReadState::Complete => {
-                                        next.end
+                                let mut expected = batch_end;
+                                let mut restored_short = None;
+                                for (index, successor) in successors.iter().enumerate() {
+                                    match successor.state {
+                                        follower::ReadState::Complete => expected = successor.end,
+                                        follower::ReadState::Short => {
+                                            // Restore the last proved end and leave the
+                                            // short request and the suffix in the FIFO.
+                                            drive.locate(partition, expected, true)?;
+                                            restored_short = Some(index);
+                                            break;
+                                        }
+                                        follower::ReadState::Pending => break,
                                     }
-                                    Some(next) if next.state == follower::ReadState::Short => {
-                                        // Short successor READ cannot publish any bytes. Restore
-                                        // the original head end and leave its request in FIFO.
-                                        drive.locate(partition, batch_end, true)?;
-                                        batch_end
-                                    }
-                                    _ => batch_end,
-                                };
+                                }
                                 if !drive.position_matches(partition, expected)? {
                                     return Err(TapeError::NotReady(
                                         "固定块批读后的带位不符".into(),
                                     ));
+                                }
+                                if let Some(index) = restored_short {
+                                    follower_fault.release(index);
                                 }
                             }
                             true
@@ -1129,19 +1178,22 @@ impl ActiveMediaReader<'_> {
                 Ok(output.try_send_verified(last)?)
             })?;
         }
-        if let Some(successor) = successor
-            && successor.state == follower::ReadState::Complete
-            && let Some(following_outcome) = following_outcome
-        {
-            let outcome = successor
-                .deliver(&body_reader, &session, owner, &tracked, |check| {
-                    verify_command(check, false)
-                })
-                .await;
-            let success = matches!(outcome, Ok(FollowerDelivery::Complete));
-            *following_outcome = Some(outcome);
-            if !success {
-                return Ok(Some(body));
+        if let Some(outcomes) = following_outcomes {
+            for (index, successor) in successors.into_iter().enumerate() {
+                if successor.state != follower::ReadState::Complete {
+                    break;
+                }
+                follower_fault.release(index);
+                let outcome = successor
+                    .deliver(&body_reader, &session, owner, &tracked, |check| {
+                        verify_command(check, false)
+                    })
+                    .await;
+                let success = matches!(outcome, Ok(FollowerDelivery::Complete));
+                outcomes[index] = Some(outcome);
+                if !success {
+                    return Ok(Some(body));
+                }
             }
         }
         *saved = Some(session);

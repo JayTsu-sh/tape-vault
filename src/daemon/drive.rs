@@ -1811,9 +1811,9 @@ impl Worker {
                     prepared,
                     output,
                 } => {
-                    let mut following_request = pending_reads.pop_front();
                     let late_arrivals = deferred.is_none().then_some(&requests);
-                    let mut following_outcome = None;
+                    let mut following_outcomes = std::array::from_fn(|_| None);
+                    let follower_command_started = std::cell::Cell::new(false);
                     let result = (|| {
                         output
                             .check_live()
@@ -1848,17 +1848,17 @@ impl Worker {
                                     (request, &output),
                                     prepared.map(|value| *value),
                                     Some(super::media_read::FollowingRead {
-                                        request: &mut following_request,
+                                        requests: &mut pending_reads,
+                                        command_started: &follower_command_started,
                                         late_arrivals,
-                                        outcome: &mut following_outcome,
+                                        outcomes: &mut following_outcomes,
                                     }),
                                 )
                                 .await;
-                            // A follower fault invalidates both command guards.
-                            // Do not issue a fresh monitoring CDB on that path.
-                            if !matches!(following_outcome, Some(Err(_)))
-                                || matches!(result, Ok(true))
-                            {
+                            // A failed shared turn may have left command or
+                            // position state uncertain. Completed reads only
+                            // record FDB access and do not issue monitoring CDBs.
+                            if !follower_command_started.get() || matches!(result, Ok(true)) {
                                 self.note_catalog_read(
                                     &expected,
                                     permit,
@@ -1881,31 +1881,23 @@ impl Worker {
                             _ => ReadError::Lost(error.to_string()),
                         })
                     })();
-                    let following_loss = match following_outcome {
-                        Some(outcome) => {
-                            let Some(ExecRequest::FdbStreamLoaded { output, .. }) =
-                                following_request
-                            else {
-                                unreachable!("verified adjacent request left the FIFO");
-                            };
-                            match outcome {
-                                Ok(_) => None,
-                                Err(error) => {
-                                    // Once a separate physical follower has failed,
-                                    // retain no reusable device proof from this turn.
-                                    let loss = error.to_string();
-                                    output.complete(Err(error));
-                                    Some(loss)
-                                }
-                            }
+                    let mut following_loss = None;
+                    for (index, outcome) in following_outcomes.into_iter().enumerate().rev() {
+                        let Some(outcome) = outcome else {
+                            continue;
+                        };
+                        let Some(ExecRequest::FdbStreamLoaded { output, .. }) =
+                            pending_reads.remove(index)
+                        else {
+                            unreachable!("verified adjacent request left the FIFO");
+                        };
+                        if let Err(error) = outcome {
+                            // Once a physical follower has failed, retain no
+                            // reusable device proof from this turn.
+                            following_loss = Some(error.to_string());
+                            output.complete(Err(error));
                         }
-                        None => {
-                            if let Some(request) = following_request {
-                                pending_reads.push_front(request);
-                            }
-                            None
-                        }
-                    };
+                    }
                     let lost_reason = match &result {
                         Err(ReadError::Lost(reason)) => Some(reason.clone()),
                         _ => following_loss,

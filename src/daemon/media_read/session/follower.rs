@@ -1,31 +1,46 @@
-//! One already queued successor of an 8 MiB whole GET. The original
+//! An already queued successor of an eligible whole GET or tail Range. The original
 //! executor owns its output and only removes it after independent delivery.
 use super::*;
 use crate::daemon::executor::{ExecRequest, LoadedRead, ReadError};
 use crate::managed_catalog::RangeChecksums;
 use crate::scsi::buffer::TransferBuffer;
 use bytes::Bytes;
+use std::cell::RefCell;
 
 pub(super) const LENGTH: u64 = MIN_FIXED_READ_BYTES;
 const TERMINAL_BYTES: usize = 64 << 10;
 const _: () = assert!(TERMINAL_BYTES < LENGTH as usize);
 
-// The two command guards have separate leases. An unknown follower command
-// result cannot be reauthorized via the head's still-live lease.
+// Each command guard has its own lease. Finished transfers retain their
+// authority until guarded delivery or recovery ends the shared turn.
 #[derive(Default)]
-pub(super) struct SharedFault(Cell<bool>);
+pub(super) struct SharedFault {
+    lost: Cell<bool>,
+    retained: RefCell<[Option<Arc<lease::ReadDeadline>>; MAX_FOLLOWING_READS]>,
+}
 
 impl SharedFault {
     pub(super) fn check(&self) -> Result<()> {
-        if self.0.get() {
+        if self.lost.get() {
             return Err(TapeError::NotReady("连续读设备命令需重新隔离核验".into()));
+        }
+        for proof in self.retained.borrow().iter().flatten() {
+            self.observe(proof.check(Instant::now()))?;
         }
         Ok(())
     }
 
+    pub(super) fn retain(&self, index: usize, lease: &ReadLease) {
+        self.retained.borrow_mut()[index] = Some(lease.deadline_proof());
+    }
+
+    pub(super) fn release(&self, index: usize) {
+        self.retained.borrow_mut()[index] = None;
+    }
+
     pub(super) fn observe<T>(&self, result: Result<T>) -> Result<T> {
         if result.is_err() {
-            self.0.set(true);
+            self.lost.set(true);
         }
         result
     }
@@ -187,6 +202,7 @@ impl<'a> Follower<'a> {
         partition: u8,
         next: u64,
         vcr: &[u8],
+        head_output: &RangeOutput,
         head_check: impl Fn() -> Result<()>,
         verify: impl Fn(&dyn Fn() -> Result<()>) -> Result<()>,
     ) -> Result<()> {
@@ -201,6 +217,9 @@ impl<'a> Follower<'a> {
         let Ok(lease) = reader.start_loaded_read_lease(owner, binding, Some(self.output)) else {
             return Ok(());
         };
+        if head_output.check_live().is_err() || self.output.check_live().is_err() {
+            return Ok(());
+        }
         self.lease = Some(lease);
         let lease = self.lease.as_ref().expect("follower lease");
         let check = || {
@@ -229,6 +248,10 @@ impl<'a> Follower<'a> {
             self.state = ReadState::Complete;
         }
         Ok(())
+    }
+
+    pub(super) fn issued_lease(&self) -> Option<&ReadLease> {
+        self.lease.as_ref()
     }
 
     /// This point is reached only after restored block mode and the head's
@@ -282,7 +305,7 @@ impl<'a> Follower<'a> {
             guard.verify_proof()?;
             let delivery = publish_verified_follower(
                 self.output,
-                Bytes::copy_from_slice(bytes),
+                Bytes::from_owner(self.buffer),
                 |output, frame| {
                     lease.publish_frame(|| {
                         binding()?;
@@ -578,6 +601,22 @@ mod tests {
                 .is_err()
         );
         assert!(head.verify_proof().is_err());
+        assert!(head.execute_write(&[0x55], &[0], 100).is_err());
+        assert_eq!(device.0.get(), 1);
+
+        let fault = SharedFault::default();
+        let first = ReadLease::start(|| Ok(()), || {}).unwrap();
+        let second = ReadLease::start(|| Ok(()), || {}).unwrap();
+        fault.retain(0, &first);
+        let head = Guard::new(&device, || fault.check());
+        let follower = Guard::new(&device, || {
+            fault.check()?;
+            second.check()
+        });
+        first.revoke();
+        assert!(follower.execute_read(&[0x08], &mut buffer, 100).is_err());
+        fault.release(0);
+        assert!(fault.check().is_err());
         assert!(head.execute_write(&[0x55], &[0], 100).is_err());
         assert_eq!(device.0.get(), 1);
     }
