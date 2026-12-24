@@ -5,6 +5,7 @@ use super::*;
 pub(super) mod management;
 pub use management::assigns::{AssignExecution, AssignPhase, AssignPlan};
 pub use management::moves::{MoveExecution, MoveLocation, MoveLocationKind, MovePhase, MovePlan};
+pub(crate) use management::rescan::RescanAdmission;
 
 mod management_policy;
 mod management_request;

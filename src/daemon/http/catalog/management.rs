@@ -146,9 +146,19 @@ pub(super) async fn admit(
                 .await
         }
         _ => {
-            ctx.catalog
+            use crate::managed_catalog::RescanAdmission;
+            if ctx.owner.is_none() {
+                return nodes::writer_unavailable("扫描提交需要带库 owner 服务");
+            }
+            match ctx
+                .catalog
                 .admit_changer_rescan(&serial, route, &intent)
                 .await
+            {
+                Ok(RescanAdmission::Accepted(task)) => Ok(task),
+                Ok(RescanAdmission::InProgress(task)) => return pools::rescan_conflict(&task),
+                Err(error) => Err(error),
+            }
         }
     };
     match result {

@@ -18,6 +18,7 @@ mod listing;
 mod logical_libraries;
 pub mod management;
 mod notifications;
+pub use management::LibraryRescanSubmission;
 pub use management::PreparedManagementRequest;
 mod move_batches;
 pub use move_batches::{MoveBatchRequest, PreparedMoveBatch};
