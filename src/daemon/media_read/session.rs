@@ -1342,10 +1342,22 @@ mod vcr_tests {
                 after: 0,
                 remaining: 1,
             });
-            assert!(fixed(&mut saved).is_err());
-            assert_eq!(mode_commands(reset), &[MODE_SELECT_10]);
+            let error = fixed(&mut saved).unwrap_err();
+            assert!(
+                matches!(error, TapeError::ScsiCommand { status: 2, sense_key: key, asc: code, .. } if key == sense_key && code == asc)
+            );
+            assert_eq!(
+                &device.command_log()[reset..],
+                &[PERSISTENT_RESERVE_IN, PERSISTENT_RESERVE_IN, MODE_SELECT_10]
+            );
             assert!(saved.is_none());
-            assert_eq!(tracked.error().unwrap().cdb[0], MODE_SELECT_10);
+            if sense_key == 6 {
+                // A reset loses ownership. The read reports the original
+                // sense without assigning the incident to the medium monitor.
+                assert!(tracked.error().is_none());
+            } else {
+                assert_eq!(tracked.error().unwrap().cdb[0], MODE_SELECT_10);
+            }
             let fenced = device.command_log().len();
             assert!(fixed(&mut saved).is_err());
             assert_eq!(device.command_log().len(), fenced);
