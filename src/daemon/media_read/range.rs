@@ -557,7 +557,9 @@ impl<'a> RangeWriter<'a> {
         if buffers == 1 && length > RANGE_CHUNK_BYTES {
             log::debug!("单批整读正文缓冲数量={buffers} 单缓冲字节={batch_bytes}");
         }
-        if buffers == 1 && (!parallel_hash || length <= RANGE_CHUNK_BYTES) {
+        // Keep the verifier concurrent with tape-mode restoration and
+        // positioning when one transfer contains several checksum blocks.
+        if length <= RANGE_CHUNK_BYTES {
             read(&mut writer)?;
             output.check_live()?;
             let chunk = chunks.try_recv().map_err(|_| missing_chunk())?;
