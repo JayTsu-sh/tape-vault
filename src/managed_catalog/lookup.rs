@@ -761,7 +761,9 @@ impl ManagedCatalog {
     }
 
     /// Physical order hints for a bounded prefix of pending whole GETs.
-    /// Resolve the objects at one catalog version. Each executor still
+    /// Resolve the objects at one catalog version, retaining the verified
+    /// prefix of a wider window when at least the default window succeeded.
+    /// Each executor still
     /// performs ordinary admission and verifies its own current body plan.
     pub(crate) async fn queued_read_plans(
         &self,
@@ -770,96 +772,99 @@ impl ManagedCatalog {
         owner: &DriveReadOwner,
         pool: Uuid,
         requests: &[(&str, (Uuid, u64), u64)],
-        maximum_bytes: u64,
+        budget: (u64, tokio::time::Instant),
     ) -> Option<Vec<VerifiedPhysicalPlan>> {
         if requests.is_empty() || requests.len() > QUEUED_READ_WINDOW {
             return None;
         }
-        let requests = requests
-            .iter()
-            .map(|&(path, object, length)| {
-                let components = path_components(path.as_bytes()).ok()?;
-                (path_pool(&components).ok()? == pool).then_some((path, object, length, components))
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let tr = self.db.create_trx().ok()?;
-        let (namespace, scan) = tokio::try_join!(
-            drive_ownership::require_at(&tr, serial, route, owner),
-            QueuedVolumeScan::capture(&tr, owner.volume),
-        )
-        .ok()?;
-        require_readable_pool_at(&tr, namespace, serial, pool)
-            .await
+        use futures_util::stream::{FuturesOrdered, StreamExt};
+        let requested = requests.len();
+        let mut plans = Vec::with_capacity(requested);
+        let (maximum_bytes, deadline) = budget;
+        let _ = tokio::time::timeout_at(deadline, async {
+            let tr = self.db.create_trx().ok()?;
+            let (namespace, scan) = tokio::try_join!(
+                drive_ownership::require_at(&tr, serial, route, owner),
+                QueuedVolumeScan::capture(&tr, owner.volume),
+            )
             .ok()?;
-        let sources = futures_util::future::join_all(requests.into_iter().map(
-            |(path, object, length, components)| {
-                let tr = &tr;
-                let scan = &scan;
-                async move {
-                    let resolved = resolve_read_path_with_scan_at(
-                        tr,
-                        namespace,
-                        components,
-                        false,
-                        Some(scan),
-                    )
-                    .await
-                    .ok()??;
-                    let ResolvedPath::File {
-                        id,
-                        ref head,
-                        ref copy,
-                        ref placement,
-                        ..
-                    } = resolved
-                    else {
-                        return None;
-                    };
-                    if (id, head.version) != object
-                        || head.size != length
-                        || copy.volume_id != owner.volume
-                        || placement.pool_id != pool
-                        || placement.library_serial != serial
-                        || copy.media.is_some()
-                        || !matches!(copy.content_digest, ContentDigest::Sha256(_))
-                    {
-                        return None;
-                    }
-                    let source = read_source_core_at(
-                        tr,
-                        serial,
-                        path.as_bytes(),
-                        resolved,
-                        None,
-                        Some(scan),
-                    )
-                    .await
-                    .ok()?;
-                    if source.needs_marker_upgrade() {
-                        return None;
-                    }
-                    body_layouts::require_copy_not_quarantined_at(tr, source.layout_binding()?)
+            require_readable_pool_at(&tr, namespace, serial, pool)
+                .await
+                .ok()?;
+            let mut pending: FuturesOrdered<_> = requests
+                .iter()
+                .map(|&(path, object, length)| {
+                    let tr = &tr;
+                    let scan = &scan;
+                    async move {
+                        let components = path_components(path.as_bytes()).ok()?;
+                        if path_pool(&components).ok()? != pool {
+                            return None;
+                        }
+                        let resolved = resolve_read_path_with_scan_at(
+                            tr,
+                            namespace,
+                            components,
+                            false,
+                            Some(scan),
+                        )
+                        .await
+                        .ok()??;
+                        let ResolvedPath::File {
+                            id,
+                            ref head,
+                            ref copy,
+                            ref placement,
+                            ..
+                        } = resolved
+                        else {
+                            return None;
+                        };
+                        if (id, head.version) != object
+                            || head.size != length
+                            || copy.volume_id != owner.volume
+                            || placement.pool_id != pool
+                            || placement.library_serial != serial
+                            || copy.media.is_some()
+                            || !matches!(copy.content_digest, ContentDigest::Sha256(_))
+                        {
+                            return None;
+                        }
+                        let source = read_source_core_at(
+                            tr,
+                            serial,
+                            path.as_bytes(),
+                            resolved,
+                            None,
+                            Some(scan),
+                        )
                         .await
                         .ok()?;
-                    Some(source)
+                        if source.needs_marker_upgrade() {
+                            return None;
+                        }
+                        body_layouts::require_copy_not_quarantined_at(tr, source.layout_binding()?)
+                            .await
+                            .ok()?;
+                        source
+                            .prepare_inline_body_plan(self, maximum_bytes)
+                            .await
+                            .ok()?
+                    }
+                })
+                .collect();
+            // Preserve completed FIFO evidence if a later lookup fails or
+            // the shared deadline expires. Each plan binds immutable data.
+            while let Some(Some(plan)) = pending.next().await {
+                if tokio::time::Instant::now() >= deadline {
+                    break;
                 }
-            },
-        ))
-        .await
-        .into_iter()
-        .collect::<Option<Vec<_>>>()?;
-        drop(tr);
-        // Plans are derived from exact immutable bindings in the snapshot.
-        // No plan or authority is retained by the executor after sorting.
-        futures_util::future::join_all(sources.iter().map(|source| async {
-            source
-                .prepare_inline_body_plan(self, maximum_bytes)
-                .await
-                .ok()?
-        }))
-        .await
-        .into_iter()
-        .collect()
+                plans.push(plan);
+            }
+            Some(())
+        })
+        .await;
+        (plans.len() >= requested.min(DEFAULT_QUEUED_READ_WINDOW)).then_some(plans)
     }
 
     async fn resolve_active_read_source_at(

@@ -2,10 +2,11 @@
 //! Requests still pass independent drive admission and physical proof.
 use super::{DeviceCatalog, ExecRequest, LoadedRead};
 use crate::daemon::media_read::range::{RangeOutput, StreamReadRequest};
-use crate::managed_catalog::{DriveReadOwner, QUEUED_READ_WINDOW, VerifiedPhysicalPlan};
+use crate::managed_catalog::{
+    DEFAULT_QUEUED_READ_WINDOW, DriveReadOwner, QUEUED_READ_WINDOW, VerifiedPhysicalPlan,
+};
 use std::collections::VecDeque;
 use std::sync::mpsc;
-use std::time::Duration;
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
@@ -128,9 +129,13 @@ fn adjacent_order(spans: &[Span]) -> Vec<usize> {
 /// before returning to the lowest block. Ambiguous windows keep the original
 /// contiguous-only ordering.
 fn physical_order(spans: &[Span]) -> Vec<usize> {
+    forward_order(spans).unwrap_or_else(|| adjacent_order(spans))
+}
+
+fn forward_order(spans: &[Span]) -> Option<Vec<usize>> {
     let mut order: Vec<_> = (0..spans.len()).collect();
     if order.is_empty() {
-        return order;
+        return Some(order);
     }
     order.sort_unstable_by_key(|&index| spans[index].start);
     if order.windows(2).any(|pair| {
@@ -138,14 +143,14 @@ fn physical_order(spans: &[Span]) -> Vec<usize> {
         let right = spans[pair[1]];
         left.partition != right.partition || left.end > right.start
     }) {
-        return adjacent_order(spans);
+        return None;
     }
     let head = order
         .iter()
         .position(|&index| index == 0)
         .expect("FIFO head");
     order.rotate_left(head);
-    order
+    Some(order)
 }
 
 fn collect_prefix(
@@ -153,16 +158,31 @@ fn collect_prefix(
     owner: &DriveReadOwner,
     requests: &mpsc::Receiver<ExecRequest>,
     pending: &mut VecDeque<ExecRequest>,
+    overflow: &mut VecDeque<ExecRequest>,
     deferred: &mut Option<ExecRequest>,
 ) -> bool {
     if head.output.check_live().is_err() {
         return false;
     }
-    while deferred.is_none() && pending.len() + 1 < QUEUED_READ_WINDOW {
+    let compatible =
+        |request: &ExecRequest| demand(request, owner).is_some_and(|next| next.pool == head.pool);
+    while pending.len() + 1 < QUEUED_READ_WINDOW {
+        if let Some(first) = overflow.front() {
+            // Lookahead from a rejected wide window precedes the barrier
+            // already captured in deferred, and all new channel arrivals.
+            if !compatible(first) {
+                break;
+            }
+            pending.push_back(overflow.pop_front().expect("lookahead front"));
+            continue;
+        }
+        if deferred.is_some() {
+            break;
+        }
         let Ok(request) = requests.try_recv() else {
             break;
         };
-        if demand(&request, owner).is_none_or(|next| next.pool != head.pool) {
+        if !compatible(&request) {
             *deferred = Some(request);
             break;
         }
@@ -178,51 +198,65 @@ pub(in crate::daemon) async fn collect(
     owner: &DriveReadOwner,
     requests: &mpsc::Receiver<ExecRequest>,
     pending: &mut VecDeque<ExecRequest>,
+    overflow: &mut VecDeque<ExecRequest>,
     deferred: &mut Option<ExecRequest>,
 ) {
-    if !collect_prefix(head, owner, requests, pending, deferred) || pending.len() < 2 {
+    if !collect_prefix(head, owner, requests, pending, overflow, deferred) || pending.len() < 2 {
         return;
     }
-    let Some(members) = pending
-        .iter()
-        .map(|request| demand(request, owner))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return;
-    };
     let paths: Vec<_> = std::iter::once(head)
-        .chain(members)
+        .chain(pending.iter().map_while(|request| demand(request, owner)))
         .map(|item| (item.path, item.object, item.length))
         .collect();
-    let plans = tokio::time::timeout(
-        Duration::from_millis(50),
-        control.catalog.queued_read_plans(
+    let plans = control
+        .catalog
+        .queued_read_plans(
             &control.serial,
             control.route,
             owner,
             head.pool,
             &paths,
-            control.storage.index_bytes,
-        ),
-    )
-    .await
-    .ok()
-    .flatten();
-    let Some(spans) = plans
-        .as_ref()
-        .and_then(|plans| plans.iter().map(span).collect::<Option<Vec<_>>>())
-    else {
-        return;
+            (
+                control.storage.index_bytes,
+                tokio::time::Instant::now() + std::time::Duration::from_millis(50),
+            ),
+        )
+        .await;
+    let spans: Vec<_> = plans
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map_while(span)
+        .collect();
+    let window = pending.len() + 1;
+    let live = |length| {
+        head.output.check_live().is_ok()
+            && pending
+                .iter()
+                .take(length - 1)
+                .all(|request| demand(request, owner).is_some())
     };
-    // Cancellation during lookup stops reordering the entire prefix.
-    if head.output.check_live().is_err()
-        || pending
-            .iter()
-            .any(|request| demand(request, owner).is_none())
-    {
-        return;
-    }
-    let order = physical_order(&spans);
+    let wide_order = (window > DEFAULT_QUEUED_READ_WINDOW && spans.len() == window && live(window))
+        .then(|| forward_order(&spans))
+        .flatten();
+    let (order, spans) = if let Some(order) = wide_order {
+        (order, spans.as_slice())
+    } else {
+        let length = DEFAULT_QUEUED_READ_WINDOW.min(window);
+        let live = live(length);
+        // A rejected wide search still leaves the ordinary window eligible.
+        // Restore the unselected suffix ahead of anything yet to be consumed.
+        if window > length {
+            let mut remaining = pending.split_off(length - 1);
+            remaining.append(overflow);
+            *overflow = remaining;
+        }
+        if !live || spans.len() < length {
+            return;
+        }
+        let spans = &spans[..length];
+        (physical_order(spans), spans)
+    };
     if order.iter().copied().eq(0..spans.len()) {
         return;
     }
@@ -244,6 +278,7 @@ mod tests {
     use super::*;
     use crate::managed_catalog::DeviceClaim;
     use std::sync::Arc;
+    use std::time::Duration;
 
     fn extent(start: u64, end: u64) -> Span {
         Span {
@@ -340,7 +375,7 @@ mod tests {
             volume: Uuid::new_v4(),
         };
         let pool = Uuid::new_v4();
-        let permits = Arc::new(tokio::sync::Semaphore::new(32));
+        let permits = Arc::new(tokio::sync::Semaphore::new(2 * QUEUED_READ_WINDOW));
         let request = |name: &str| {
             let id = (Uuid::new_v4(), 1);
             let permit = Arc::new(permits.clone().try_acquire_owned().unwrap());
@@ -371,12 +406,14 @@ mod tests {
         tx.send(ExecRequest::Shutdown { done: None }).unwrap();
         tx.send(later).unwrap();
         let mut pending = VecDeque::new();
+        let mut overflow = VecDeque::new();
         let mut deferred = None;
         assert!(collect_prefix(
             demand(&head, &owner).unwrap(),
             &owner,
             &rx,
             &mut pending,
+            &mut overflow,
             &mut deferred
         ));
         assert_eq!(pending.len(), 1);
@@ -386,6 +423,7 @@ mod tests {
             &owner,
             &rx,
             &mut pending,
+            &mut overflow,
             &mut deferred
         ));
         assert_eq!(pending.len(), 1);
@@ -393,6 +431,29 @@ mod tests {
             demand(&rx.try_recv().unwrap(), &owner).unwrap().path,
             "/later"
         );
+
+        let (buffered, _buffered_rx) = request("/buffered-before-control");
+        let (cancelled, cancelled_rx) = request("/cancelled-in-overflow");
+        let (buffered_later, _buffered_later_rx) = request("/buffered-after-cancel");
+        drop(cancelled_rx);
+        overflow.extend([buffered, cancelled, buffered_later]);
+        assert!(collect_prefix(
+            demand(&head, &owner).unwrap(),
+            &owner,
+            &rx,
+            &mut pending,
+            &mut overflow,
+            &mut deferred,
+        ));
+        assert!(matches!(deferred, Some(ExecRequest::Shutdown { .. })));
+        assert_eq!(pending.len(), 2);
+        assert_eq!(
+            demand(pending.back().unwrap(), &owner).unwrap().path,
+            "/buffered-before-control"
+        );
+        assert_eq!(overflow.len(), 2);
+        assert!(demand(overflow.front().unwrap(), &owner).is_none());
+        overflow.clear();
 
         let (cancelled, cancelled_rx): (_, tokio::sync::mpsc::Receiver<RangeFrame>) =
             request("/cancelled");
@@ -408,6 +469,7 @@ mod tests {
             &owner,
             &rx,
             &mut pending,
+            &mut overflow,
             &mut deferred
         ));
         assert!(pending.is_empty());
@@ -420,7 +482,7 @@ mod tests {
             "/later2"
         );
 
-        // A larger burst leaves the ninth and following requests queued.
+        // A larger burst leaves requests beyond the limit queued.
         let (tx, rx) = mpsc::channel();
         let mut receivers = Vec::new();
         for _ in 0..QUEUED_READ_WINDOW + 2 {
@@ -435,6 +497,7 @@ mod tests {
             &owner,
             &rx,
             &mut pending,
+            &mut overflow,
             &mut deferred
         ));
         assert_eq!(pending.len(), QUEUED_READ_WINDOW - 1);

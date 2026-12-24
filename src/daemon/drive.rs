@@ -1274,6 +1274,7 @@ impl Worker {
         let mut shutdown = None;
         let mut deferred = None;
         let mut pending_reads = std::collections::VecDeque::new();
+        let mut read_overflow = std::collections::VecDeque::new();
         let mut stopped_writer = None;
         let mut last_spool_sweep = Instant::now();
         #[cfg(feature = "hardware-fault-tests")]
@@ -1375,6 +1376,7 @@ impl Worker {
             let from_read_prefix = !pending_reads.is_empty();
             let incoming = pending_reads
                 .pop_front()
+                .or_else(|| read_overflow.pop_front())
                 .or_else(|| deferred.take())
                 .map(Ok)
                 .unwrap_or_else(|| requests.recv_timeout(Duration::from_millis(250)));
@@ -1835,6 +1837,7 @@ impl Worker {
                                         command_started: &follower_command_started,
                                         arrivals: &requests,
                                         deferred: &mut deferred,
+                                        overflow: &mut read_overflow,
                                         head: (!from_read_prefix)
                                             .then(|| {
                                                 read_queue::Demand::new(&target, request, &output)
