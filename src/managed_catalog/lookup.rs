@@ -1533,9 +1533,9 @@ pub(super) async fn published_receipt_at(
     namespace: Uuid,
     locator: active_batch::TargetLocator,
 ) -> Result<Option<(CommitReceipt, VolumePlacement)>> {
-    if !active_batch::published_at(tr, locator).await? {
+    let Some(prepared_digest) = active_batch::published_index_digest_at(tr, locator).await? else {
         return Ok(None);
-    }
+    };
     let mut intent_key = requests::epoch_prefix(b'I', namespace, locator.request_epoch);
     intent_key.extend_from_slice(locator.operation.as_bytes());
     let intent = tr
@@ -1562,27 +1562,25 @@ pub(super) async fn published_receipt_at(
     {
         return Err(CatalogError::Corrupt("已发布活动目标与批次或路由不一致"));
     }
-    let (observed_batch, index) = active_volume::observed_batch_at(
-        tr,
-        &receipt.library_serial,
-        locator.volume,
-        locator.generation,
-    )
-    .await?
-    .ok_or(CatalogError::Corrupt("已发布活动目标缺少物理索引证据"))?;
-    let proof = tr
-        .get(
-            &active_batch::prepared_batch_key(locator.volume, locator.generation),
-            true,
+    let index_proof = async {
+        let (observed_batch, index) = active_volume::observed_batch_at(
+            tr,
+            &receipt.library_serial,
+            locator.volume,
+            locator.generation,
         )
         .await?
-        .ok_or(CatalogError::Corrupt("已发布活动目标缺少准备证明"))?;
-    if observed_batch != locator.batch_id || proof[81..] != index.sha256 {
-        return Err(CatalogError::Corrupt("已发布活动目标索引摘要不一致"));
-    }
-    let placement = control::verified_placement(tr, locator.volume)
-        .await?
-        .ok_or(CatalogError::Corrupt("已发布活动目标缺少卷放置"))?;
+        .ok_or(CatalogError::Corrupt("已发布活动目标缺少物理索引证据"))?;
+        if observed_batch != locator.batch_id || prepared_digest != index.sha256 {
+            return Err(CatalogError::Corrupt("已发布活动目标索引摘要不一致"));
+        }
+        Ok(())
+    };
+    let ((), placement) = tokio::try_join!(index_proof, async {
+        // Preserve the physical proof's priority over placement errors.
+        Ok(control::verified_placement(tr, locator.volume).await)
+    })?;
+    let placement = placement?.ok_or(CatalogError::Corrupt("已发布活动目标缺少卷放置"))?;
     if placement.namespace != namespace || placement.library_serial != receipt.library_serial {
         return Err(CatalogError::Corrupt("已发布活动目标卷放置不一致"));
     }

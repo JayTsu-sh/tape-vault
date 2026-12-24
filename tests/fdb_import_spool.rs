@@ -748,22 +748,28 @@ async fn external_media_import_is_bound_sealed_and_requires_empty_node_exports()
 #[test]
 #[ignore = "需要 FDB_TEST_CLUSTER 指向隔离 FDB；只使用合成索引与临时目录快照"]
 fn audited_candidates_stage_in_fdb_without_becoming_visible() {
-    run_staged_import_synthetic(false, false);
+    run_staged_import_synthetic(false, false, false);
 }
 
 #[test]
 #[ignore = "需要 FDB_TEST_CLUSTER 指向隔离 FDB；仅物化合成 Building 文件"]
 fn confirmed_data_file_materializes_with_all_copies_and_replays() {
-    run_staged_import_synthetic(true, false);
+    run_staged_import_synthetic(true, false, false);
 }
 
 #[test]
 #[ignore = "需要 FDB_TEST_CLUSTER 指向隔离 FDB；发布随机合成的无墓碑目录"]
 fn verified_data_import_seals_and_reclaims_staging() {
-    run_staged_import_synthetic(true, true);
+    run_staged_import_synthetic(true, true, false);
 }
 
-fn run_staged_import_synthetic(project_file: bool, seal: bool) {
+#[test]
+#[ignore = "需要 FDB_TEST_CLUSTER 指向运行后销毁的临时 FDB；核对发布证明读取，不接触设备"]
+fn published_receipt_rejects_wrong_index_digest_and_truncated_marker() {
+    run_staged_import_synthetic(true, true, true);
+}
+
+fn run_staged_import_synthetic(project_file: bool, seal: bool, publication_only: bool) {
     // This end-to-end async fixture contains many independent checkpoints.
     // Keep its generated future off the test harness's small default stack.
     std::thread::Builder::new()
@@ -773,7 +779,11 @@ fn run_staged_import_synthetic(project_file: bool, seal: bool) {
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(staged_import_synthetic(project_file, seal));
+                .block_on(staged_import_synthetic(
+                    project_file,
+                    seal,
+                    publication_only,
+                ));
         })
         .unwrap()
         .join()
@@ -1132,7 +1142,7 @@ async fn confirmed_tombstone_is_private_and_verified_with_full_scan() {
     }
 }
 
-async fn staged_import_synthetic(project_file: bool, seal: bool) {
+async fn staged_import_synthetic(project_file: bool, seal: bool, publication_only: bool) {
     let cluster = std::env::var("FDB_TEST_CLUSTER").expect("FDB_TEST_CLUSTER");
     let _network = unsafe { foundationdb::boot() };
     let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
@@ -3532,6 +3542,27 @@ async fn staged_import_synthetic(project_file: bool, seal: bool) {
                     .await
                     .is_err()
             );
+            // Matching markers alone cannot substitute for the observed index.
+            let mut wrong_index = publication.clone();
+            wrong_index[81] ^= 1;
+            for (evidence, expected) in [
+                (&wrong_index[..], "已发布活动目标索引摘要不一致"),
+                (&publication[..80], "活动发布标记与整批准备证明不一致"),
+            ] {
+                let tr = direct.create_trx().unwrap();
+                tr.set(&prepared_batch_key, evidence);
+                tr.set(&publication_key, evidence);
+                tr.commit().await.unwrap();
+                let resolved = reopened.resolve_active_path(&serial, &committed_path).await;
+                let tr = direct.create_trx().unwrap();
+                tr.set(&prepared_batch_key, &publication);
+                tr.set(&publication_key, &publication);
+                tr.commit().await.unwrap();
+                assert!(matches!(
+                    resolved,
+                    Err(tape_rs::managed_catalog::CatalogError::Corrupt(message)) if message == expected
+                ));
+            }
             let tr = direct.create_trx().unwrap();
             tr.clear(&publication_key);
             tr.commit().await.unwrap();
@@ -3590,6 +3621,28 @@ async fn staged_import_synthetic(project_file: bool, seal: bool) {
                     .await
                     .is_err()
             );
+            if publication_only {
+                let tr = direct.create_trx().unwrap();
+                tr.set(&publication_key, &publication);
+                tr.commit().await.unwrap();
+                drop(db);
+                drop(spool);
+                drop(older_spool);
+                for path in [
+                    committed_cache,
+                    node72,
+                    node73,
+                    bad_node,
+                    spool_path,
+                    older_path,
+                    new_cache,
+                    old_cache,
+                    snapshot,
+                ] {
+                    fs::remove_file(path).unwrap();
+                }
+                return;
+            }
             let mut recovery_page_key = b"tape-rs/catalog/22/p/g/".to_vec();
             recovery_page_key.extend_from_slice(volume_id.as_bytes());
             recovery_page_key.extend_from_slice(&observed_index.generation.to_be_bytes());

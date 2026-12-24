@@ -81,7 +81,8 @@ const MAX_BATCH_ITEMS: usize = 65_536;
 const HEADER_LEN: usize = 96;
 const PREPARED_LEN: usize = 87;
 const PREPARED_PAGE_LEN: usize = 49;
-const PREPARED_BATCH_LEN: usize = 113;
+const PREPARED_BATCH_INDEX_DIGEST_OFFSET: usize = 81;
+const PREPARED_BATCH_LEN: usize = PREPARED_BATCH_INDEX_DIGEST_OFFSET + 32;
 const TARGET_LOCATOR_LEN: usize = 81;
 
 #[cfg(test)]
@@ -451,14 +452,21 @@ fn materialized_value(batch_id: Uuid, fingerprint: &[u8], version: u64) -> [u8; 
     out
 }
 
-/// Readers use the marker as the single visibility barrier for an entire
-/// prepared batch. Terminal request rows and permits are projected later.
 pub(super) async fn published_at(tr: &Transaction, locator: TargetLocator) -> Result<bool> {
+    Ok(published_index_digest_at(tr, locator).await?.is_some())
+}
+
+/// The visibility marker and its matching prepared record prove the original
+/// index digest at this transaction's read version.
+pub(super) async fn published_index_digest_at(
+    tr: &Transaction,
+    locator: TargetLocator,
+) -> Result<Option<[u8; 32]>> {
     let Some(marker) = tr
         .get(&publication_key(locator.volume, locator.generation), true)
         .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let prepared = tr
         .get(
@@ -474,7 +482,11 @@ pub(super) async fn published_at(tr: &Transaction, locator: TargetLocator) -> Re
     {
         return Err(CatalogError::Corrupt("活动发布标记与整批准备证明不一致"));
     }
-    Ok(true)
+    Ok(Some(
+        marker[PREPARED_BATCH_INDEX_DIGEST_OFFSET..]
+            .try_into()
+            .expect("validated marker length"),
+    ))
 }
 
 fn prepared_value(batch_id: Uuid, fingerprint: &[u8], attributes: &NodeAttributes) -> Vec<u8> {
@@ -555,8 +567,8 @@ fn prepared_batch_value(
     value[0] = 1;
     value[1..17].copy_from_slice(header.batch_id.as_bytes());
     value[17..49].copy_from_slice(&header.digest);
-    value[49..81].copy_from_slice(&hash.finalize());
-    value[81..].copy_from_slice(&index.sha256);
+    value[49..PREPARED_BATCH_INDEX_DIGEST_OFFSET].copy_from_slice(&hash.finalize());
+    value[PREPARED_BATCH_INDEX_DIGEST_OFFSET..].copy_from_slice(&index.sha256);
     value
 }
 
@@ -1246,7 +1258,9 @@ pub(in crate::managed_catalog) async fn require_original_checkpoint_header_at(
     }
     let (header, phase) = if let Some(raw) = done {
         let (header, publication) = decode_compacted_batch(&raw)?;
-        if publication[17..49] != header.digest || publication[81..] != index.sha256 {
+        if publication[17..49] != header.digest
+            || publication[PREPARED_BATCH_INDEX_DIGEST_OFFSET..] != index.sha256
+        {
             return Err(CatalogError::Corrupt("原checkpoint归并观察改变"));
         }
         if tr
@@ -1281,7 +1295,7 @@ pub(in crate::managed_catalog) async fn require_original_checkpoint_header_at(
                 || publication[0] != 1
                 || publication[1..17] != batch.as_bytes()[..]
                 || publication[17..49] != manifest
-                || publication[81..] != index.sha256
+                || publication[PREPARED_BATCH_INDEX_DIGEST_OFFSET..] != index.sha256
                 || publication.as_ref() != prepared.as_ref()
             {
                 return Err(CatalogError::Corrupt("原checkpoint发布槽不一致"));
@@ -2117,7 +2131,8 @@ impl ManagedCatalog {
                                 if publication.len() != PREPARED_BATCH_LEN
                                     || publication[0] != 1
                                     || publication[1..17] != batch_id.as_bytes()[..]
-                                    || publication[81..] != index.sha256
+                                    || publication[PREPARED_BATCH_INDEX_DIGEST_OFFSET..]
+                                        != index.sha256
                                     || publication.as_ref() != prepared_batch.as_ref()
                                 {
                                     return Err(CatalogError::Corrupt(
