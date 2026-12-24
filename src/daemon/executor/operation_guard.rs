@@ -158,13 +158,44 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
         cdb: &[u8],
         operation: impl FnOnce() -> Result<ScsiResult>,
     ) -> Result<ScsiResult> {
+        self.authorize(cdb)?;
+        self.finish(cdb, operation(), self.latch_unit_attention)
+    }
+
+    fn authorize(&self, cdb: &[u8]) -> Result<()> {
         self.check()?;
         if let Some(preflight) = self.preflight {
             preflight(cdb)?;
         }
-        let result = operation();
+        Ok(())
+    }
+
+    /// A stale observation declines this dispatch. The caller can query the
+    /// actual mode again. An issued MODE SELECT never uses this fallback.
+    pub(in crate::daemon) fn try_cached_fixed_mode(
+        &self,
+        epoch: u64,
+        parameters: &[u8; 16],
+    ) -> Result<bool> {
+        let cdb = crate::scsi::cdb::mode_select_10(true, false, 16);
+        self.authorize(&cdb)?;
+        // The PR capability check can itself advance the session epoch.
+        if self.inner.session_epoch() != Some(epoch) {
+            return Ok(false);
+        }
+        let result = self.inner.execute_write(&cdb, parameters, 30_000);
+        self.finish(&cdb, result, true)?.require_good()?;
+        Ok(true)
+    }
+
+    fn finish(
+        &self,
+        cdb: &[u8],
+        result: Result<ScsiResult>,
+        latch_unit_attention: bool,
+    ) -> Result<ScsiResult> {
         let result = match result {
-            Ok(value) if self.latch_unit_attention && value.sense.sense_key == 6 => {
+            Ok(value) if latch_unit_attention && value.sense.sense_key == 6 => {
                 Err(TapeError::ScsiCommand {
                     status: value.status,
                     sense_key: value.sense.sense_key,
@@ -178,7 +209,7 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
 
         if let Err(error) = &result
             && (!confirmed_response(cdb, error)
-                || self.latch_unit_attention
+                || latch_unit_attention
                     && matches!(error, TapeError::ScsiCommand { sense_key: 6, .. }))
         {
             if let Ok(mut lost) = self.lost.lock() {

@@ -94,6 +94,34 @@ fn is_fixed_tail(request: RangeRequest, length: u64) -> bool {
         && length.saturating_sub(request.start) >= MIN_FIXED_READ_BYTES
 }
 
+fn confirm_fixed_read_end(
+    drive: &TapeDrive<'_>,
+    partition: u8,
+    batch_end: u64,
+    exact_whole: bool,
+    successor: Option<(follower::ReadState, u64)>,
+) -> Result<()> {
+    if exact_whole && successor.is_none() {
+        // The complete object still needs its digest and closing lease proofs.
+        // The next GET checks actual tape position before issuing its first READ.
+        return Ok(());
+    }
+    let expected = match successor {
+        Some((follower::ReadState::Complete, end)) => end,
+        Some((follower::ReadState::Short, _)) => {
+            // Short successor READ cannot publish any bytes. Restore the head
+            // end and leave the successor's original request in FIFO.
+            drive.locate(partition, batch_end, true)?;
+            batch_end
+        }
+        _ => batch_end,
+    };
+    if !drive.position_matches(partition, expected)? {
+        return Err(TapeError::NotReady("固定块批读后的带位不符".into()));
+    }
+    Ok(())
+}
+
 pub(crate) struct ReadSession {
     device: String,
     route: ActiveLibraryRoute,
@@ -799,6 +827,9 @@ impl ActiveMediaReader<'_> {
                             && batch_end <= u64::from(u32::MAX)
                             && let Some(short_at) = drive.with_read_session_fixed_batches(
                                 &mut variable_readback,
+                                |epoch, parameters| {
+                                    checked.try_cached_fixed_mode(epoch, parameters)
+                                },
                                 || Ok(output.check_live()?),
                                 || {
                                     output.check_live()?;
@@ -868,30 +899,14 @@ impl ActiveMediaReader<'_> {
                                         "短记录回退后的带位不符".into(),
                                     ));
                                 }
-                            } else if !whole
-                                || start != 0
-                                || full_bytes != plan.length()
-                                || successor.is_some()
-                            {
-                                // Exact standalone whole GETs consume no later record.
-                                // The next read checks real tape position at its own start.
-                                let expected = match successor.as_ref() {
-                                    Some(next) if next.state == follower::ReadState::Complete => {
-                                        next.end
-                                    }
-                                    Some(next) if next.state == follower::ReadState::Short => {
-                                        // Short successor READ cannot publish any bytes. Restore
-                                        // the original head end and leave its request in FIFO.
-                                        drive.locate(partition, batch_end, true)?;
-                                        batch_end
-                                    }
-                                    _ => batch_end,
-                                };
-                                if !drive.position_matches(partition, expected)? {
-                                    return Err(TapeError::NotReady(
-                                        "固定块批读后的带位不符".into(),
-                                    ));
-                                }
+                            } else {
+                                confirm_fixed_read_end(
+                                    &drive,
+                                    partition,
+                                    batch_end,
+                                    whole && start == 0 && full_bytes == plan.length(),
+                                    successor.as_ref().map(|next| (next.state, next.end)),
+                                )?;
                             }
                             true
                         } else {
@@ -1124,10 +1139,213 @@ impl ActiveMediaReader<'_> {
 }
 
 #[cfg(test)]
+mod position_tests {
+    use super::*;
+    use crate::scsi::cdb::opcode::{LOCATE_16, READ_6, READ_POSITION};
+    use crate::scsi::onboarding_test_fixture::{LogicalObject, SimCartridge, SimLibrary};
+
+    #[test]
+    fn exact_whole_checks_position_at_next_start_and_other_reads_check_it_at_end() {
+        const RECORDS: u64 = MIN_FIXED_READ_BYTES / BATCH_RECORD_BYTES as u64;
+        let library = SimLibrary::new(1, 1, 1);
+        let mut tape = SimCartridge::blank("POS000L8", 8 << 30);
+        tape.partitions[0].objects = (0..2 * RECORDS)
+            .map(|record| LogicalObject::Record(vec![record as u8; BATCH_RECORD_BYTES]))
+            .collect();
+        tape.partitions[0].flushed = tape.partitions[0].objects.len();
+        library.insert_cartridge(tape, 0).unwrap();
+        library.load_into_drive("POS000L8", 0).unwrap();
+        let device = library.drive(0);
+        let allowed = Cell::new(true);
+        let checked = Guard::new(&device, || {
+            if !allowed.get() {
+                return Err(TapeError::NotReady("模拟执行权丢失".into()));
+            }
+            Ok(())
+        });
+        let drive = TapeDrive::new(&checked);
+        let read_whole = |start, exact| {
+            let mut buffer = vec![0; BATCH_RECORD_BYTES * BATCH_RECORDS];
+            assert_eq!(
+                drive
+                    .with_fixed_batches(
+                        || Ok(()),
+                        || {
+                            drive.locate_if_needed(0, start)?;
+                            for first in (start..start + RECORDS).step_by(BATCH_RECORDS) {
+                                assert!(drive.read_fixed_batch(&mut buffer)?);
+                                for (i, record) in
+                                    buffer.chunks_exact(BATCH_RECORD_BYTES).enumerate()
+                                {
+                                    assert!(
+                                        record.iter().all(|&byte| byte == first as u8 + i as u8)
+                                    );
+                                }
+                            }
+                            Ok(())
+                        }
+                    )
+                    .unwrap(),
+                Some(())
+            );
+            confirm_fixed_read_end(&drive, 0, start + RECORDS, exact, None).unwrap();
+        };
+        let before = device.command_log().len();
+        read_whole(0, true);
+        let next = device.command_log().len();
+        let positions = |from, to| {
+            device.command_log()[from..to]
+                .iter()
+                .copied()
+                .filter(|opcode| matches!(*opcode, READ_POSITION | LOCATE_16 | READ_6))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            positions(before, next),
+            &[READ_POSITION, READ_6, READ_6, READ_6, READ_6]
+        );
+        read_whole(RECORDS, false);
+        let end = device.command_log().len();
+        assert_eq!(
+            positions(next, end),
+            &[READ_POSITION, READ_6, READ_6, READ_6, READ_6, READ_POSITION]
+        );
+
+        confirm_fixed_read_end(
+            &drive,
+            0,
+            RECORDS,
+            true,
+            Some((follower::ReadState::Complete, 2 * RECORDS)),
+        )
+        .unwrap();
+        let short = device.command_log().len();
+        confirm_fixed_read_end(
+            &drive,
+            0,
+            RECORDS,
+            true,
+            Some((follower::ReadState::Short, 2 * RECORDS)),
+        )
+        .unwrap();
+        assert_eq!(positions(end, short), &[READ_POSITION]);
+        let after_short = device.command_log().len();
+        assert_eq!(positions(short, after_short), &[LOCATE_16, READ_POSITION]);
+
+        allowed.set(false);
+        assert!(drive.locate_if_needed(0, RECORDS).is_err());
+        assert_eq!(device.command_log().len(), after_short);
+    }
+}
+
+#[cfg(test)]
 mod vcr_tests {
     use super::*;
     use bytes::Bytes;
     use std::cell::RefCell;
+
+    #[test]
+    fn cached_mode_switch_rechecks_the_epoch_after_legacy_pr_fallback() {
+        use crate::daemon::executor::monitor::Tracked;
+        use crate::scsi::cdb::opcode::{MODE_SELECT_10, MODE_SENSE_10, PERSISTENT_RESERVE_IN};
+        use crate::scsi::onboarding_test_fixture::{Fault, FaultAction, SimCartridge, SimLibrary};
+        use crate::scsi::reservation::{ReadHolderCheck, fence};
+
+        let library = SimLibrary::new(1, 1, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("MODELTO8", 8 << 30), 0)
+            .unwrap();
+        library.load_into_drive("MODELTO8", 0).unwrap();
+        let device = library.drive(0);
+        let key = ReservationKey::new(1, 6);
+        fence(&device, key).unwrap();
+        let tracked = Tracked::new(&device, "test_read_mode");
+        let holder = ReadHolderCheck::default();
+        let checked = Guard::new(&tracked, || {
+            if tracked.error().is_some() {
+                return Err(TapeError::NotReady("模拟读设备异常".into()));
+            }
+            holder.verify(&tracked, key, || Ok(()))
+        });
+        let drive = TapeDrive::new(&checked);
+        let mut saved = None;
+        let fixed = |proof| {
+            drive.with_read_session_fixed_batches(
+                proof,
+                |epoch, data| checked.try_cached_fixed_mode(epoch, data),
+                || Ok(()),
+                || Ok(7),
+            )
+        };
+        let mode_commands = |from| {
+            device.command_log()[from..]
+                .iter()
+                .copied()
+                .filter(|&op| op == MODE_SENSE_10 || op == MODE_SELECT_10)
+                .collect::<Vec<_>>()
+        };
+
+        let initial = device.command_log().len();
+        assert_eq!(fixed(&mut saved).unwrap(), Some(7));
+        assert_eq!(
+            mode_commands(initial),
+            &[
+                MODE_SENSE_10,
+                MODE_SELECT_10,
+                MODE_SENSE_10,
+                MODE_SELECT_10,
+                MODE_SENSE_10
+            ]
+        );
+        let current = device.command_log().len();
+        assert_eq!(fixed(&mut saved).unwrap(), Some(7));
+        assert_eq!(
+            mode_commands(current),
+            &[MODE_SELECT_10, MODE_SENSE_10, MODE_SELECT_10, MODE_SENSE_10]
+        );
+
+        let stale = device.command_log().len();
+        device.inject(Fault {
+            opcode: PERSISTENT_RESERVE_IN,
+            action: FaultAction::CheckCondition {
+                sense_key: 5,
+                asc: 0x24,
+                ascq: 0,
+            },
+            after: 0,
+            remaining: 1,
+        });
+        assert_eq!(fixed(&mut saved).unwrap(), Some(7));
+        assert_eq!(
+            mode_commands(stale),
+            &[
+                MODE_SENSE_10,
+                MODE_SELECT_10,
+                MODE_SENSE_10,
+                MODE_SELECT_10,
+                MODE_SENSE_10
+            ]
+        );
+        assert!(tracked.error().is_none());
+
+        let reset = device.command_log().len();
+        device.inject(Fault {
+            opcode: MODE_SELECT_10,
+            action: FaultAction::CheckCondition {
+                sense_key: 6,
+                asc: 0x29,
+                ascq: 0,
+            },
+            after: 0,
+            remaining: 1,
+        });
+        assert!(fixed(&mut saved).is_err());
+        assert_eq!(mode_commands(reset), &[MODE_SELECT_10]);
+        assert!(saved.is_none());
+        let fenced = device.command_log().len();
+        assert!(fixed(&mut saved).is_err());
+        assert_eq!(device.command_log().len(), fenced);
+    }
 
     #[test]
     fn first_append_recovers_the_current_tail_and_fences_unit_attention_before_write() {
