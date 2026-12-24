@@ -486,9 +486,29 @@ async fn assigned_refresh_multiple_pages_resume_under_original_source_and_reques
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "需要隔离 FDB；验证已排队整对象的布局提示与原归属，不操作设备"]
-async fn queued_read_plans_require_current_identity_and_exact_layout() {
+fn queued_read_plans_require_current_identity_and_exact_layout() {
+    // Queue planning and the synthetic publication fixture use the same
+    // bounded stack as the device actor which calls the planning path.
+    std::thread::Builder::new()
+        .name("queued-read-plans".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(Box::pin(
+                    run_queued_read_plans_require_current_identity_and_exact_layout(),
+                ))
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn run_queued_read_plans_require_current_identity_and_exact_layout() {
     use crate::ltfs::index::{XATTR_SHA256, Xattr};
     use crate::managed_catalog::drive_ownership::{
         DriveReadOwner, Phase, Record, owner_key, store,
@@ -787,6 +807,23 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
     let closing_head = closing_head.unwrap();
     assert_eq!(closing_source.metadata().id, requests[0].1.0);
     assert_eq!(closing_head.index, closing_source.source);
+    let reconcile = reconcile_volume_key(volume);
+    let tr = c.db.create_trx().unwrap();
+    tr.set(&reconcile, &[]);
+    tr.commit().await.unwrap();
+    assert!(
+        c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20)
+            .await
+            .is_none()
+    );
+    let tr = c.db.create_trx().unwrap();
+    tr.clear(&reconcile);
+    tr.commit().await.unwrap();
+    assert!(
+        c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20)
+            .await
+            .is_some()
+    );
     let missing_path = pool_catalog_path(pool.id, b"/not-published").unwrap();
     let (missing_source, same_head) = c
         .closing_loaded_read_snapshot(&serial, &missing_path, "QUEUE1L8", route, &owner)
@@ -1010,6 +1047,25 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
         settled
     );
     assert_eq!(settled.generation, current.generation + 1);
+    let deferred = c
+        .resolve_active_read_source_for_drive(&serial, &path, route, &owner)
+        .await
+        .unwrap()
+        .unwrap();
+    let deferred_metadata = deferred.metadata();
+    let deferred_request = (
+        std::str::from_utf8(&path).unwrap(),
+        (deferred_metadata.id, deferred_metadata.head.version),
+        deferred_metadata.head.size,
+    );
+    let mixed = [requests[1], deferred_request];
+    assert_eq!(
+        c.queued_read_plans(&serial, route, &owner, pool.id, &mixed, 1 << 20)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
     let (retained_source, new_head) = c
         .closing_loaded_read_snapshot(&serial, paths[0].as_bytes(), "QUEUE1L8", route, &owner)
         .await
@@ -1039,6 +1095,11 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
     );
     c.fixture_remove_deferred_body_proof(&intent).await.unwrap();
     assert!(
+        c.queued_read_plans(&serial, route, &owner, pool.id, &mixed, 1 << 20)
+            .await
+            .is_none()
+    );
+    assert!(
         c.resolve_active_read_source_for_drive(&serial, &path, route, &owner)
             .await
             .is_err()
@@ -1049,6 +1110,19 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
             .is_err()
     );
     assert!(c.read_range_checksums(binding, 0, spec.size).await.is_err());
+    c.quarantine_read_copy(route, &owner, &closing_source)
+        .await
+        .unwrap();
+    assert!(
+        c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20)
+            .await
+            .is_none()
+    );
+    assert!(
+        c.queued_read_plans(&serial, route, &owner, pool.id, &requests[1..], 1 << 20)
+            .await
+            .is_some()
+    );
     // Reuse the published test objects under an actual logical-library
     // definition, then move only the synthetic loaded owner between drives.
     use crate::logical_library::{CreateLogicalLibrary, LogicalLibraryResources};
