@@ -868,7 +868,13 @@ impl ActiveMediaReader<'_> {
                                         "短记录回退后的带位不符".into(),
                                     ));
                                 }
-                            } else {
+                            } else if !whole
+                                || start != 0
+                                || full_bytes != plan.length()
+                                || successor.is_some()
+                            {
+                                // Exact standalone whole GETs consume no later record.
+                                // The next read checks real tape position at its own start.
                                 let expected = match successor.as_ref() {
                                     Some(next) if next.state == follower::ReadState::Complete => {
                                         next.end
