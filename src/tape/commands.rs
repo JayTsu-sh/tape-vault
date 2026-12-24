@@ -482,14 +482,14 @@ impl<'a> TapeDrive<'a> {
         ready: impl Fn() -> Result<()>,
         transfer: impl FnOnce() -> Result<T>,
     ) -> Result<Option<T>> {
-        self.with_read_session_fixed_batches(&mut None, |_, _| Ok(false), ready, transfer)
+        self.with_read_session_fixed_batches(&mut None, |_, _, _, _| Ok(false), ready, transfer)
     }
 
     #[cfg(feature = "fdb")]
     pub(crate) fn with_read_session_fixed_batches<T>(
         &self,
         restored: &mut Option<VariableBlockReadback>,
-        try_cached_switch: impl FnOnce(u64, &[u8; 16]) -> Result<bool>,
+        try_cached_switch: impl FnOnce(u64, &[u8], &[u8], u32) -> Result<bool>,
         ready: impl Fn() -> Result<()>,
         transfer: impl FnOnce() -> Result<T>,
     ) -> Result<Option<T>> {
@@ -500,7 +500,8 @@ impl<'a> TapeDrive<'a> {
         {
             let header = previous.header;
             let parameters = Self::block_mode_parameters(header, BATCH_RECORD_BYTES);
-            match try_cached_switch(previous.epoch, &parameters) {
+            let command = cdb::mode_select_10(true, false, parameters.len() as u16);
+            match try_cached_switch(previous.epoch, &command, &parameters, 30_000) {
                 Ok(true) => Some((header, self.block_mode())),
                 Ok(false) => None,
                 Err(error) if block_mode_rejected(&error) => Some((header, Err(error))),

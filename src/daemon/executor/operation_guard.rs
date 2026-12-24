@@ -172,20 +172,55 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
 
     /// A stale observation declines this dispatch. The caller can query the
     /// actual mode again. An issued MODE SELECT never uses this fallback.
-    pub(in crate::daemon) fn try_cached_fixed_mode(
+    pub(in crate::daemon) fn try_write_at_epoch(
         &self,
         epoch: u64,
-        parameters: &[u8; 16],
+        cdb: &[u8],
+        data: &[u8],
+        timeout: u32,
     ) -> Result<bool> {
-        let cdb = crate::scsi::cdb::mode_select_10(true, false, 16);
-        self.authorize(&cdb)?;
+        self.authorize(cdb)?;
         // The PR capability check can itself advance the session epoch.
         if self.inner.session_epoch() != Some(epoch) {
             return Ok(false);
         }
-        let result = self.inner.execute_write(&cdb, parameters, 30_000);
-        self.finish(&cdb, result, true)?.require_good()?;
-        Ok(true)
+        let result = self
+            .dispatch_write(cdb, data, timeout)
+            .and_then(ScsiResult::into_good);
+        if let Err(error) = &result
+            && current_device_rejection(error).is_none()
+        {
+            self.latch_unconfirmed(error);
+            return result.map(|_| true);
+        }
+        self.finish(cdb, result, true).map(|_| true)
+    }
+
+    fn latch_unconfirmed(&self, error: &TapeError) {
+        if let Ok(mut lost) = self.lost.lock() {
+            *lost = Some(format!("原设备命令结果未确认: {error}"));
+        }
+    }
+
+    fn dispatch_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
+        let Some(writes) = self.writes else {
+            return self.inner.execute_write(cdb, data, timeout);
+        };
+        let dispatch = self.inner.execute_write_with_dispatch(cdb, data, timeout);
+        // Reservation conflict and complete current UA both reject this
+        // conditional REGISTER before execution.
+        // Never reset the latch for earlier writes or uncertain sense.
+        if let crate::scsi::transport::ScsiWriteDispatch::Dispatched(result) = &dispatch {
+            let rejected_register = matches!(cdb, [0x5f,action,..] if action & 0x1f == crate::scsi::reservation::SA_OUT_REGISTER)
+                && result.as_ref().is_err_and(|e| {
+                    matches!(e, TapeError::ReservationConflict { .. })
+                        || crate::scsi::reservation::current_unit_attention(e)
+                });
+            if !rejected_register {
+                writes.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        dispatch.into_result()
     }
 
     fn finish(
@@ -212,9 +247,7 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
                 || latch_unit_attention
                     && matches!(error, TapeError::ScsiCommand { sense_key: 6, .. }))
         {
-            if let Ok(mut lost) = self.lost.lock() {
-                *lost = Some(format!("原设备命令结果未确认: {error}"));
-            }
+            self.latch_unconfirmed(error);
             return result;
         }
         // A confirmed rejection can coincide with loss of authority. Surface
@@ -244,23 +277,7 @@ impl<F: Fn() -> Result<()>> ScsiTransport for Guard<'_, F> {
         self.invoke(cdb, || self.inner.execute_read(cdb, data, timeout))
     }
     fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
-        self.invoke(cdb, || {
-            let Some(writes) = self.writes else {
-                return self.inner.execute_write(cdb, data, timeout);
-            };
-            let dispatch = self.inner.execute_write_with_dispatch(cdb, data, timeout);
-            // Reservation conflict and complete current UA both reject this
-            // conditional REGISTER before execution.
-            // Never reset the latch for earlier writes or uncertain sense.
-            if let crate::scsi::transport::ScsiWriteDispatch::Dispatched(result) = &dispatch {
-                let rejected_register = matches!(cdb, [0x5f,action,..] if action & 0x1f == crate::scsi::reservation::SA_OUT_REGISTER)
-                    && result.as_ref().is_err_and(|e| matches!(e,TapeError::ReservationConflict{..}) || crate::scsi::reservation::current_unit_attention(e));
-                if !rejected_register {
-                    writes.store(true,std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            dispatch.into_result()
-        })
+        self.invoke(cdb, || self.dispatch_write(cdb, data, timeout))
     }
     fn identity(&self) -> &str {
         self.inner.identity()

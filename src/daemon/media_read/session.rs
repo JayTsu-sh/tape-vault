@@ -1251,100 +1251,105 @@ mod vcr_tests {
         use crate::scsi::onboarding_test_fixture::{Fault, FaultAction, SimCartridge, SimLibrary};
         use crate::scsi::reservation::{ReadHolderCheck, fence};
 
-        let library = SimLibrary::new(1, 1, 1);
-        library
-            .insert_cartridge(SimCartridge::blank("MODELTO8", 8 << 30), 0)
-            .unwrap();
-        library.load_into_drive("MODELTO8", 0).unwrap();
-        let device = library.drive(0);
-        let key = ReservationKey::new(1, 6);
-        fence(&device, key).unwrap();
-        let tracked = Tracked::new(&device, "test_read_mode");
-        let holder = ReadHolderCheck::default();
-        let checked = Guard::new(&tracked, || {
-            if tracked.error().is_some() {
-                return Err(TapeError::NotReady("模拟读设备异常".into()));
-            }
-            holder.verify(&tracked, key, || Ok(()))
-        });
-        let drive = TapeDrive::new(&checked);
-        let mut saved = None;
-        let fixed = |proof| {
-            drive.with_read_session_fixed_batches(
-                proof,
-                |epoch, data| checked.try_cached_fixed_mode(epoch, data),
-                || Ok(()),
-                || Ok(7),
-            )
-        };
-        let mode_commands = |from| {
-            device.command_log()[from..]
-                .iter()
-                .copied()
-                .filter(|&op| op == MODE_SENSE_10 || op == MODE_SELECT_10)
-                .collect::<Vec<_>>()
-        };
+        for (sense_key, asc) in [(6, 0x29), (0, 0)] {
+            let library = SimLibrary::new(1, 1, 1);
+            library
+                .insert_cartridge(SimCartridge::blank("MODELTO8", 8 << 30), 0)
+                .unwrap();
+            library.load_into_drive("MODELTO8", 0).unwrap();
+            let device = library.drive(0);
+            let key = ReservationKey::new(1, 6);
+            fence(&device, key).unwrap();
+            let tracked = Tracked::new(&device, "test_read_mode");
+            let holder = ReadHolderCheck::default();
+            let checked = Guard::new(&tracked, || {
+                if tracked.error().is_some() {
+                    return Err(TapeError::NotReady("模拟读设备异常".into()));
+                }
+                holder.verify(&tracked, key, || Ok(()))
+            });
+            let drive = TapeDrive::new(&checked);
+            let mut saved = None;
+            let fixed = |proof| {
+                drive.with_read_session_fixed_batches(
+                    proof,
+                    |epoch, cdb, data, timeout| {
+                        checked.try_write_at_epoch(epoch, cdb, data, timeout)
+                    },
+                    || Ok(()),
+                    || Ok(7),
+                )
+            };
+            let mode_commands = |from| {
+                device.command_log()[from..]
+                    .iter()
+                    .copied()
+                    .filter(|&op| op == MODE_SENSE_10 || op == MODE_SELECT_10)
+                    .collect::<Vec<_>>()
+            };
 
-        let initial = device.command_log().len();
-        assert_eq!(fixed(&mut saved).unwrap(), Some(7));
-        assert_eq!(
-            mode_commands(initial),
-            &[
-                MODE_SENSE_10,
-                MODE_SELECT_10,
-                MODE_SENSE_10,
-                MODE_SELECT_10,
-                MODE_SENSE_10
-            ]
-        );
-        let current = device.command_log().len();
-        assert_eq!(fixed(&mut saved).unwrap(), Some(7));
-        assert_eq!(
-            mode_commands(current),
-            &[MODE_SELECT_10, MODE_SENSE_10, MODE_SELECT_10, MODE_SENSE_10]
-        );
+            let initial = device.command_log().len();
+            assert_eq!(fixed(&mut saved).unwrap(), Some(7));
+            assert_eq!(
+                mode_commands(initial),
+                &[
+                    MODE_SENSE_10,
+                    MODE_SELECT_10,
+                    MODE_SENSE_10,
+                    MODE_SELECT_10,
+                    MODE_SENSE_10
+                ]
+            );
+            let current = device.command_log().len();
+            assert_eq!(fixed(&mut saved).unwrap(), Some(7));
+            assert_eq!(
+                mode_commands(current),
+                &[MODE_SELECT_10, MODE_SENSE_10, MODE_SELECT_10, MODE_SENSE_10]
+            );
 
-        let stale = device.command_log().len();
-        device.inject(Fault {
-            opcode: PERSISTENT_RESERVE_IN,
-            action: FaultAction::CheckCondition {
-                sense_key: 5,
-                asc: 0x24,
-                ascq: 0,
-            },
-            after: 0,
-            remaining: 1,
-        });
-        assert_eq!(fixed(&mut saved).unwrap(), Some(7));
-        assert_eq!(
-            mode_commands(stale),
-            &[
-                MODE_SENSE_10,
-                MODE_SELECT_10,
-                MODE_SENSE_10,
-                MODE_SELECT_10,
-                MODE_SENSE_10
-            ]
-        );
-        assert!(tracked.error().is_none());
+            let stale = device.command_log().len();
+            device.inject(Fault {
+                opcode: PERSISTENT_RESERVE_IN,
+                action: FaultAction::CheckCondition {
+                    sense_key: 5,
+                    asc: 0x24,
+                    ascq: 0,
+                },
+                after: 0,
+                remaining: 1,
+            });
+            assert_eq!(fixed(&mut saved).unwrap(), Some(7));
+            assert_eq!(
+                mode_commands(stale),
+                &[
+                    MODE_SENSE_10,
+                    MODE_SELECT_10,
+                    MODE_SENSE_10,
+                    MODE_SELECT_10,
+                    MODE_SENSE_10
+                ]
+            );
+            assert!(tracked.error().is_none());
 
-        let reset = device.command_log().len();
-        device.inject(Fault {
-            opcode: MODE_SELECT_10,
-            action: FaultAction::CheckCondition {
-                sense_key: 6,
-                asc: 0x29,
-                ascq: 0,
-            },
-            after: 0,
-            remaining: 1,
-        });
-        assert!(fixed(&mut saved).is_err());
-        assert_eq!(mode_commands(reset), &[MODE_SELECT_10]);
-        assert!(saved.is_none());
-        let fenced = device.command_log().len();
-        assert!(fixed(&mut saved).is_err());
-        assert_eq!(device.command_log().len(), fenced);
+            let reset = device.command_log().len();
+            device.inject(Fault {
+                opcode: MODE_SELECT_10,
+                action: FaultAction::CheckCondition {
+                    sense_key,
+                    asc,
+                    ascq: 0,
+                },
+                after: 0,
+                remaining: 1,
+            });
+            assert!(fixed(&mut saved).is_err());
+            assert_eq!(mode_commands(reset), &[MODE_SELECT_10]);
+            assert!(saved.is_none());
+            assert_eq!(tracked.error().unwrap().cdb[0], MODE_SELECT_10);
+            let fenced = device.command_log().len();
+            assert!(fixed(&mut saved).is_err());
+            assert_eq!(device.command_log().len(), fenced);
+        }
     }
 
     #[test]
