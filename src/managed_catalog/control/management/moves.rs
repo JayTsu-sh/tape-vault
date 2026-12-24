@@ -793,6 +793,29 @@ enum MoveObservation<'a> {
     },
 }
 
+pub(in crate::managed_catalog) async fn queued_move_identity(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<(u64, Uuid)>> {
+    Ok(rescan::queued_changer_task_at(tr, ns, serial, "media-move")
+        .await?
+        .map(|(request, _)| (request.epoch(), request.operation())))
+}
+
+pub(in crate::managed_catalog) async fn move_still_queued(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    epoch: u64,
+    operation: Uuid,
+) -> Result<bool> {
+    Ok(tr
+        .get(&identity_key(ns, serial, b'q', epoch, operation), false)
+        .await?
+        .is_some())
+}
+
 impl ManagedCatalog {
     pub(crate) async fn admit_changer_move(
         &self,
