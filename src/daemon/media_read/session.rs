@@ -184,6 +184,7 @@ pub(crate) struct FollowingRead<'a> {
     pub(crate) command_started: &'a Cell<bool>,
     pub(crate) arrivals: &'a Receiver<ExecRequest>,
     pub(crate) deferred: &'a mut Option<ExecRequest>,
+    pub(crate) overflow: &'a mut VecDeque<ExecRequest>,
     pub(in crate::daemon) head: Option<(&'a DeviceCatalog, read_queue::Demand<'a>)>,
     pub(crate) outcomes:
         &'a mut [Option<std::result::Result<FollowerDelivery, ReadError>>; MAX_FOLLOWING_READS],
@@ -720,6 +721,7 @@ impl ActiveMediaReader<'_> {
                 owner,
                 following.arrivals,
                 following.requests,
+                following.overflow,
                 following.deferred,
             )
             .await;
@@ -743,7 +745,8 @@ impl ActiveMediaReader<'_> {
             Some(following) => (
                 Some((
                     following.requests,
-                    following.deferred.is_none().then_some(following.arrivals),
+                    (following.deferred.is_none() && following.overflow.is_empty())
+                        .then_some(following.arrivals),
                 )),
                 Some(following.outcomes),
             ),
