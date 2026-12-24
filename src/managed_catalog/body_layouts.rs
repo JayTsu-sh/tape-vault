@@ -490,6 +490,11 @@ impl CopyLayoutBinding {
     }
 
     #[cfg(test)]
+    pub(super) fn fixture_required_copy_key(&self) -> Vec<u8> {
+        required_copy_key(self.namespace, self.file, self.copy)
+    }
+
+    #[cfg(test)]
     pub(super) fn fixture_plan_proof_keys(&self) -> [Vec<u8>; 2] {
         [
             binding_key(self.namespace, self.file, self.copy),
@@ -1245,10 +1250,22 @@ pub(super) async fn binding_at(
     file: Uuid,
     copy: Uuid,
 ) -> Result<Option<CopyLayoutBinding>> {
+    Ok(binding_with_requirement_at(tr, namespace, file, copy)
+        .await?
+        .0)
+}
+
+pub(super) async fn binding_with_requirement_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    file: Uuid,
+    copy: Uuid,
+) -> Result<(Option<CopyLayoutBinding>, bool)> {
     let marker = tr
         .get(&required_copy_key(namespace, file, copy), false)
         .await?;
     let raw = tr.get(&binding_key(namespace, file, copy), false).await?;
+    let required = marker.is_some();
     if let Some(marker) = marker {
         let raw = raw
             .as_deref()
@@ -1257,14 +1274,16 @@ pub(super) async fn binding_at(
             return Err(CatalogError::Corrupt("必需正文布局标记与全局绑定不同"));
         }
     }
-    raw.map(|raw| {
-        let binding = CopyLayoutBinding::decode(&raw)?;
-        if binding.namespace != namespace || binding.file != file || binding.copy != copy {
-            return Err(CatalogError::Corrupt("正文布局绑定与键身份不一致"));
-        }
-        Ok(binding)
-    })
-    .transpose()
+    let binding = raw
+        .map(|raw| {
+            let binding = CopyLayoutBinding::decode(&raw)?;
+            if binding.namespace != namespace || binding.file != file || binding.copy != copy {
+                return Err(CatalogError::Corrupt("正文布局绑定与键身份不一致"));
+            }
+            Ok(binding)
+        })
+        .transpose()?;
+    Ok((binding, required))
 }
 async fn install_global_binding_at(
     tr: &Transaction,

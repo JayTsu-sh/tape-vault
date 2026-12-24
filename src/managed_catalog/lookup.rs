@@ -2200,21 +2200,29 @@ async fn read_source_core_at(
     };
 
     let original_baseline = baseline_source.clone();
-    let global = body_layouts::binding_at(tr, placement.namespace, id, head.copy_id).await?;
-    let marker_upgrade = global.is_some()
-        && !body_layouts::has_required_copy_at(tr, placement.namespace, id, head.copy_id).await?;
-    if global.is_none() || marker_upgrade {
-        if let Some((locator, receipt, _)) =
-            published_file_receipt_at(tr, placement.namespace, id).await?
-        {
-            if receipt.copy_id == head.copy_id {
-                active_batch::require_declared_layout_at(tr, locator, &receipt, source).await?;
+    let layout = async {
+        let (global, required) =
+            body_layouts::binding_with_requirement_at(tr, placement.namespace, id, head.copy_id)
+                .await?;
+        let marker_upgrade = global.is_some() && !required;
+        if global.is_none() || marker_upgrade {
+            if let Some((locator, receipt, _)) =
+                published_file_receipt_at(tr, placement.namespace, id).await?
+            {
+                if receipt.copy_id == head.copy_id {
+                    active_batch::require_declared_layout_at(tr, locator, &receipt, source).await?;
+                }
             }
         }
-    }
-    let raw_copy = tr
-        .get(&copy_key(placement.namespace, id, head.copy_id), false)
-        .await?;
+        Ok::<_, CatalogError>((global, marker_upgrade))
+    };
+    let ((global, marker_upgrade), raw_copy) = tokio::try_join!(layout, async {
+        // The layout and publication checks take precedence over a copy read error.
+        Ok(tr
+            .get(&copy_key(placement.namespace, id, head.copy_id), false)
+            .await)
+    })?;
+    let raw_copy = raw_copy?;
     if let Some(authority) = &ledger {
         if !authority.matches_selection(placement.namespace, id, head, copy) {
             return Err(CatalogError::Corrupt("保留读取与原 child 选择不同"));

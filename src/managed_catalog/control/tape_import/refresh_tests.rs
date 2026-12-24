@@ -810,6 +810,31 @@ async fn run_queued_read_plans_require_current_identity_and_exact_layout() {
         .await
         .unwrap()
         .unwrap();
+    let marker = source.layout_binding().unwrap().fixture_required_copy_key();
+    let tr = c.db.create_trx().unwrap();
+    let original = tr.get(&marker, false).await.unwrap().unwrap();
+    tr.set(&marker, b"invalid layout requirement");
+    tr.commit().await.unwrap();
+    assert!(matches!(
+        c.resolve_active_read_source_for_drive(&serial, paths[1].as_bytes(), route, &owner)
+            .await,
+        Err(CatalogError::Corrupt("必需正文布局标记与全局绑定不同"))
+    ));
+    let tr = c.db.create_trx().unwrap();
+    tr.clear(&marker);
+    tr.commit().await.unwrap();
+    let legacy = c
+        .resolve_active_read_source_for_drive(&serial, paths[1].as_bytes(), route, &owner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(legacy.needs_marker_upgrade());
+    assert!(legacy.has_existing_snapshot());
+    assert_eq!(legacy.layout_binding(), source.layout_binding());
+    let tr = c.db.create_trx().unwrap();
+    tr.set(&marker, &original);
+    tr.commit().await.unwrap();
+
     let mut no_match = vec![plans.into_iter().next().unwrap()];
     assert!(
         source
