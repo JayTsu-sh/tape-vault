@@ -108,6 +108,44 @@ pub(crate) struct ReadSession {
     head: ActiveLoadedVolumeHead,
 }
 
+impl ReadSession {
+    /// Use a complete read's label only within the original drive execution.
+    /// The writer must still recover the physical index and EOD independently.
+    pub(crate) fn label_for_append(
+        &self,
+        device: &dyn ScsiTransport,
+        route: ActiveLibraryRoute,
+        key: ReservationKey,
+        head: ActiveLoadedVolumeHead,
+    ) -> Result<Option<&LtfsLabel>> {
+        if self.device != device.identity()
+            || self.route != route
+            || self.key != key
+            || Some(self.guard) != device.execution_guard()
+            || Some(self.epoch) != device.session_epoch()
+            || self.head != head
+            || self.label.volume_uuid != head.volume_id
+        {
+            return Ok(None);
+        }
+        TapeDrive::new(device).test_unit_ready_once()?;
+        Ok(
+            (Some(self.epoch) == device.session_epoch() && self.append_medium_matches(device)?)
+                .then_some(&self.label),
+        )
+    }
+
+    pub(crate) fn append_medium_matches(&self, device: &dyn ScsiTransport) -> Result<bool> {
+        let epoch = device.session_epoch();
+        let vcr = Mam::with_partition(device, 0).read_vcr_from_attribute_list()?;
+        Ok(epoch == device.session_epoch()
+            && self.medium_change == device.medium_change_token()
+            && vcr
+                .as_ref()
+                .is_some_and(|vcr| vcr_is_valid(vcr) && vcr_matches(&self.vcr, vcr)))
+    }
+}
+
 /// A label witnessed during a guarded cold mount or a successfully
 /// published, clean write session on this exact device execution.
 pub(crate) struct MountedReadLabel {
@@ -1073,6 +1111,107 @@ mod vcr_tests {
     use super::*;
     use bytes::Bytes;
     use std::cell::RefCell;
+
+    #[test]
+    fn first_append_recovers_the_current_tail_and_fences_unit_attention_before_write() {
+        use crate::ltfs::mkltfs::{MkltfsOptions, mkltfs};
+        use crate::ltfs::volume::LtfsVolume;
+        use crate::managed_catalog::PreparedLibraryRoute;
+        use crate::scsi::onboarding_test_fixture::{Fault, FaultAction, SimCartridge, SimLibrary};
+
+        let lib = SimLibrary::new(1, 1, 1);
+        lib.insert_cartridge(SimCartridge::blank("APPENDL8", 8 << 30), 0)
+            .unwrap();
+        lib.load_into_drive("APPENDL8", 0).unwrap();
+        let device = lib.drive(0);
+        device.fixture_set_execution_guard(Some((4, 3)));
+        mkltfs(&device, &MkltfsOptions::default()).unwrap();
+        // Like the real cartridge, begin the MAM list at the initialization count.
+        assert!(lib.with_cartridge_mut("APPENDL8", |tape| {
+            tape.mam
+                .insert((0, 0x0007), (0, 1u32.to_be_bytes().to_vec()));
+        }));
+        let original = LtfsVolume::mount(&device).unwrap();
+        let index = original.committed_index_construct().into();
+        let head = ActiveLoadedVolumeHead {
+            volume_id: original.label().volume_uuid,
+            pool_id: Uuid::from_u128(2),
+            index,
+            policy_revision: 1,
+            online: true,
+            blacklisted: false,
+        };
+        let route = ActiveLibraryRoute {
+            route: PreparedLibraryRoute {
+                namespace: Uuid::from_u128(1),
+                revision: 1,
+            },
+            frozen_index: 1,
+            certificate_sha256: [1; 32],
+            initial_owner_epoch: 1,
+        };
+        let key = ReservationKey::new(1, 4);
+        let vcr = Mam::with_partition(&device, 0).read_vcr().unwrap().unwrap();
+        let mut session = ReadSession {
+            device: device.identity().into(),
+            route,
+            key,
+            guard: device.execution_guard().unwrap(),
+            epoch: device.session_epoch().unwrap(),
+            medium_change: device.medium_change_token(),
+            last_range: None,
+            whole_list_anchor: false,
+            vcr: vcr.to_vec(),
+            label: original.label().clone(),
+            head,
+        };
+        assert!(
+            session
+                .label_for_append(&device, route, key, head)
+                .unwrap()
+                .is_some()
+        );
+        assert!(lib.with_cartridge_mut("APPENDL8", |tape| tape.vcr += 1));
+        assert!(!session.append_medium_matches(&device).unwrap());
+
+        // A subsequent verified read can establish a new witness.
+        session.vcr = Mam::with_partition(&device, 0)
+            .read_vcr()
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        session.epoch = device.session_epoch().unwrap();
+        session.medium_change = device.medium_change_token();
+        let guarded = Guard::new_bracketed_read(&device, || Ok(()));
+        let label = session
+            .label_for_append(&guarded, route, key, head)
+            .unwrap()
+            .unwrap();
+        let mut volume = LtfsVolume::mount_after_verified_read(&guarded, label.clone()).unwrap();
+        assert_eq!(
+            volume.committed_index_construct(),
+            original.committed_index_construct()
+        );
+        assert!(volume.writable());
+        assert!(session.append_medium_matches(&guarded).unwrap());
+        guarded.verify_proof().unwrap();
+
+        // Device reports a medium change after the final proof, before WRITE.
+        device.inject(Fault {
+            opcode: 0x34,
+            action: FaultAction::CheckCondition {
+                sense_key: 6,
+                asc: 0x28,
+                ascq: 0,
+            },
+            after: 0,
+            remaining: 1,
+        });
+        let start = device.command_log().len();
+        assert!(volume.append_bytes("/blocked", b"unwritten").is_err());
+        assert_eq!(&device.command_log()[start..], &[0x34]);
+        assert!(guarded.verify_proof().is_err());
+    }
 
     #[test]
     fn fixed_tail_requires_the_requested_bytes_to_end_on_a_chunk_boundary() {
