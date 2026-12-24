@@ -1884,11 +1884,19 @@ impl Worker {
                         else {
                             unreachable!("verified adjacent request left the FIFO");
                         };
-                        if let Err(error) = outcome {
-                            // Once a physical follower has failed, retain no
-                            // reusable device proof from this turn.
-                            following_loss = Some(error.to_string());
-                            output.complete(Err(error));
+                        match outcome {
+                            Err(error) => {
+                                // Once a physical follower has failed, retain no
+                                // reusable device proof from this turn.
+                                following_loss = Some(error.to_string());
+                                output.complete(Err(error));
+                            }
+                            Ok(super::media_read::FollowerDelivery::PrefixInterrupted) => {
+                                output.complete(Err(ReadError::Failed(
+                                    "连续读已交付前缀，末帧未获安全证明".into(),
+                                )));
+                            }
+                            Ok(_) => {}
                         }
                     }
                     let lost_reason = match &result {

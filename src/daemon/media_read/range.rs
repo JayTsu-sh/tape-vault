@@ -1,6 +1,9 @@
 use std::io::{self, Write};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Relaxed, Release},
+};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -413,6 +416,7 @@ fn finish_stream(
     output: &RangeOutput,
     whole: Option<[u8; 32]>,
     timing: Option<&StreamReadTiming>,
+    verified_body: Option<&AtomicBool>,
 ) -> TapeResult<Bytes> {
     let mut sha = whole.map(|_| Sha256::new());
     loop {
@@ -422,6 +426,9 @@ fn finish_stream(
         let body = chunk.finish(sha.as_mut(), timing);
         if last {
             verify_whole(sha.zip(whole))?;
+            if let Some(verified_body) = verified_body {
+                verified_body.store(true, Release);
+            }
             return Ok(body);
         }
         let start = timing.map(|_| Instant::now());
@@ -437,6 +444,7 @@ pub(super) struct StreamReadOptions<'a> {
     timing: Option<&'a Arc<StreamReadTiming>>,
     batch_bytes: usize,
     parallel_hash: bool,
+    pub(super) verified_body: Option<&'a AtomicBool>,
 }
 
 impl<'a> StreamReadOptions<'a> {
@@ -449,6 +457,7 @@ impl<'a> StreamReadOptions<'a> {
         Self {
             prepared,
             timing,
+            verified_body: None,
             batch_bytes: buffer_bytes(whole_length.is_some(), whole_length.unwrap_or_default()),
             parallel_hash: whole_length.is_some_and(|len| {
                 len > RANGE_CHUNK_BYTES
@@ -513,6 +522,7 @@ impl<'a> RangeWriter<'a> {
             timing,
             batch_bytes,
             parallel_hash,
+            verified_body,
         }: StreamReadOptions<'a>,
         read: impl FnOnce(&mut Self) -> TapeResult<()>,
     ) -> TapeResult<Bytes> {
@@ -585,7 +595,7 @@ impl<'a> RangeWriter<'a> {
                         Ok(chunk)
                     };
                     if !parallel_hash {
-                        return finish_stream(next_verified, output, whole, timing);
+                        return finish_stream(next_verified, output, whole, timing, verified_body);
                     }
                     std::thread::scope(|scope| {
                         let (sender, verified) = std::sync::mpsc::sync_channel(buffers);
@@ -606,6 +616,7 @@ impl<'a> RangeWriter<'a> {
                             output,
                             whole,
                             timing,
+                            verified_body,
                         );
                         drop(verified);
                         chunk_worker
@@ -834,6 +845,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn leading_body_signal_requires_the_whole_digest() {
+        let length = 2 * RANGE_CHUNK_BYTES;
+        let data = vec![23; length as usize];
+        let request = RangeRequest {
+            file: Uuid::new_v4(),
+            version: 1,
+            start: 0,
+            end: length,
+        };
+        for valid in [false, true] {
+            let expected = RangeChecksums {
+                first_offset: 0,
+                digests: data
+                    .chunks_exact(RANGE_CHUNK_BYTES as usize)
+                    .map(|part| Sha256::digest(part).into())
+                    .collect(),
+            };
+            let signal = AtomicBool::new(false);
+            let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+            let (output, mut receiver) = pipe(Arc::new(permit), Duration::from_secs(5));
+            let mut options = StreamReadOptions::new(Some(length), None, None);
+            options.verified_body = Some(&signal);
+            let result = RangeWriter::stream_with_digest(
+                request,
+                expected,
+                length,
+                &output,
+                Some(if valid {
+                    Sha256::digest(&data).into()
+                } else {
+                    [0; 32]
+                }),
+                options,
+                |writer| Ok(writer.write_all(&data)?),
+            );
+            assert!(matches!(receiver.try_recv(), Ok(RangeFrame::Data(_))));
+            assert!(receiver.try_recv().is_err());
+            assert_eq!(signal.load(std::sync::atomic::Ordering::Acquire), valid);
+            assert_eq!(result.is_ok(), valid);
+        }
+    }
+
+    #[tokio::test]
     async fn full_response_pipe_cannot_keep_device_busy_for_the_next_range() {
         let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
         let (output, mut receiver) = pipe(Arc::new(permit), Duration::from_secs(5));
@@ -1002,6 +1056,7 @@ mod tests {
                     timing: None,
                     batch_bytes: input.len(),
                     parallel_hash,
+                    verified_body: None,
                 },
                 |writer| {
                     assert_eq!(writer.available.len(), 1);
@@ -1094,6 +1149,7 @@ mod tests {
                     timing: None,
                     batch_bytes: 4 * chunk_bytes,
                     parallel_hash: true,
+                    verified_body: None,
                 },
                 |writer| {
                     writer.read_batches(|buffer| {

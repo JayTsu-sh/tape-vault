@@ -13,7 +13,10 @@ use crate::managed_catalog::{CopyLayoutBinding, RANGE_CHUNK_BYTES, RangeChecksum
 use crate::tape::commands::{BATCH_RECORD_BYTES, BATCH_RECORDS, VariableBlockReadback};
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{
+    AtomicBool,
+    Ordering::{Acquire, Relaxed},
+};
 use std::sync::{Arc, OnceLock, mpsc::Receiver};
 
 mod lease;
@@ -192,6 +195,7 @@ pub(crate) struct FollowingRead<'a> {
 pub(crate) enum FollowerDelivery {
     Complete,
     ReceiverClosed,
+    PrefixInterrupted,
 }
 
 fn sample_following_request<'a>(
@@ -742,6 +746,8 @@ impl ActiveMediaReader<'_> {
         }
         let mut collector = None;
         let mut successors = Vec::new();
+        let mut published_prefix_aborted = false;
+        let mut corrupt_follower = false;
         let (following_requests, mut following_outcomes) = match following {
             Some(following) => (
                 Some((
@@ -837,17 +843,26 @@ impl ActiveMediaReader<'_> {
                 let used_prefetch = prepared_buffers.is_some();
                 let mut head_timing = None;
                 let timing = measure.then(|| Arc::new(StreamReadTiming::default()));
+                let head_verified = AtomicBool::new(false);
+                let overlap_prefix = whole_digest.is_some()
+                    && successors.len() == MAX_FOLLOWING_READS
+                    && !matches!(
+                        source.copy().origin,
+                        crate::managed_catalog::CopyOrigin::DeferredBody { .. }
+                    );
+                let mut options = StreamReadOptions::new(
+                    whole_digest.map(|_| end - start),
+                    prepared_buffers,
+                    timing.as_ref(),
+                );
+                options.verified_body = overlap_prefix.then_some(&head_verified);
                 let bytes = RangeWriter::stream_with_digest(
                     request,
                     checksums,
                     end,
                     output,
                     whole_digest,
-                    StreamReadOptions::new(
-                        whole_digest.map(|_| end - start),
-                        prepared_buffers,
-                        timing.as_ref(),
-                    ),
+                    options,
                     |writer| {
                         output.check_live()?;
                         let full_bytes = (end - start) / RANGE_CHUNK_BYTES * RANGE_CHUNK_BYTES;
@@ -905,11 +920,48 @@ impl ActiveMediaReader<'_> {
                                     if short_at.is_none() && !successors.is_empty() {
                                         head_timing = Some(tracked.body_read_timing());
                                         let mut next = batch_end;
-                                        for (index, successor) in successors.iter_mut().enumerate()
-                                        {
+                                        let fixed_epoch = self.device.session_epoch();
+                                        for index in 0..successors.len() {
                                             if output.check_live().is_err() {
                                                 break;
                                             }
+                                            let (preceding, remaining) = successors.split_at_mut(index);
+                                            let successor = &mut remaining[0];
+                                            let early_prefix_ready = preceding
+                                                .first()
+                                                .is_some_and(follower::Follower::early_prefix_ready);
+                                            let after_vcr = || {
+                                                let Some((first, outcomes)) = preceding
+                                                    .first_mut()
+                                                    .zip(following_outcomes.as_deref_mut())
+                                                else {
+                                                    return Ok(());
+                                                };
+                                                let sent = first.publish_early_prefix(
+                                                    |follower_lease, follower_output, prefix| {
+                                                        lease.publish_follower_prefix(
+                                                            follower_lease,
+                                                            || {
+                                                                body_reader.check_device_permission()?;
+                                                                if self.device.session_epoch() != fixed_epoch
+                                                                    || self.device.execution_guard() != Some(session.guard)
+                                                                    || self.device.medium_change_token() != medium_change
+                                                                    || !self.permission.allows(owner.claim.round, Phase::Serving)
+                                                                {
+                                                                    return Err(TapeError::NotReady("连续读前缀设备证明变化".into()));
+                                                                }
+                                                                Ok(output.check_live()?)
+                                                            },
+                                                            || Ok(follower_output.try_send_verified(prefix)?),
+                                                        )
+                                                    },
+                                                )?;
+                                                if sent {
+                                                    // An already visible prefix cannot be replayed.
+                                                    outcomes[0] = Some(Ok(FollowerDelivery::PrefixInterrupted));
+                                                }
+                                                Ok(())
+                                            };
                                             let read = follower_fault.observe(successor.read(
                                                 &body_reader,
                                                 owner,
@@ -920,6 +972,7 @@ impl ActiveMediaReader<'_> {
                                                 output,
                                                 check_local,
                                                 |check| verify_command(check, false),
+                                                early_prefix_ready.then_some(after_vcr),
                                             ));
                                             if let Err(error) = &read
                                                 && let Some(outcomes) =
@@ -936,9 +989,22 @@ impl ActiveMediaReader<'_> {
                                             }
                                             read?;
                                             if successor.state != follower::ReadState::Complete {
+                                                published_prefix_aborted = index == 1
+                                                    && following_outcomes.as_ref().is_some_and(|outcomes| {
+                                                        matches!(outcomes[0], Some(Ok(FollowerDelivery::PrefixInterrupted)))
+                                                    });
                                                 break;
                                             }
                                             next = successor.end;
+                                            if index == 0
+                                                && overlap_prefix
+                                                && head_verified.load(Acquire)
+                                                && following_outcomes.is_some()
+                                                && successor.prepare_early_prefix().is_err()
+                                            {
+                                                corrupt_follower = true;
+                                                break;
+                                            }
                                         }
                                     }
                                     Ok(short_at)
@@ -1028,6 +1094,24 @@ impl ActiveMediaReader<'_> {
                         timing.send_us.load(Relaxed),
                         timing.buffer_hold_us.load(Relaxed),
                     );
+                }
+                if corrupt_follower {
+                    // Fixed-mode transfer and restoration have returned. The
+                    // rejected copy may revoke its own lease during quarantine.
+                    // It no longer provides proof for the independent head.
+                    follower_fault.release(0);
+                    let rejected = successors[0]
+                        .reject_corrupt_body(
+                            &ActiveMediaReader {
+                                device: &checked,
+                                ..body_reader
+                            },
+                            owner,
+                        )
+                        .await;
+                    if let Some(outcomes) = following_outcomes.as_deref_mut() {
+                        outcomes[0] = Some(Err(ReadError::Failed(rejected.to_string())));
+                    }
                 }
                 let bytes = match bytes {
                     Err(TapeError::ReadIntegrity(reason)) => {
@@ -1217,6 +1301,11 @@ impl ActiveMediaReader<'_> {
                 body_reader.check_device_permission()?;
                 Ok(output.try_send_verified(last)?)
             })?;
+        }
+        // A confirmed short READ can restore position and complete the head.
+        // It cannot make a provisionally sent follower body complete.
+        if published_prefix_aborted || corrupt_follower {
+            return Ok(Some(body));
         }
         if let Some(outcomes) = following_outcomes {
             for (index, successor) in successors.into_iter().enumerate() {
