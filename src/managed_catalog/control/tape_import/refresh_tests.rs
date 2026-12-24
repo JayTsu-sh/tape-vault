@@ -787,6 +787,23 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
     let closing_head = closing_head.unwrap();
     assert_eq!(closing_source.metadata().id, requests[0].1.0);
     assert_eq!(closing_head.index, closing_source.source);
+    let reconcile = reconcile_volume_key(volume);
+    let tr = c.db.create_trx().unwrap();
+    tr.set(&reconcile, &[]);
+    tr.commit().await.unwrap();
+    assert!(
+        c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20)
+            .await
+            .is_none()
+    );
+    let tr = c.db.create_trx().unwrap();
+    tr.clear(&reconcile);
+    tr.commit().await.unwrap();
+    assert!(
+        c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20)
+            .await
+            .is_some()
+    );
     let missing_path = pool_catalog_path(pool.id, b"/not-published").unwrap();
     let (missing_source, same_head) = c
         .closing_loaded_read_snapshot(&serial, &missing_path, "QUEUE1L8", route, &owner)
@@ -822,6 +839,19 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
         c.queued_read_plans(&serial, route, &owner, Uuid::new_v4(), &requests, 1 << 20)
             .await
             .is_none()
+    );
+    c.quarantine_read_copy(route, &owner, &closing_source)
+        .await
+        .unwrap();
+    assert!(
+        c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20)
+            .await
+            .is_none()
+    );
+    assert!(
+        c.queued_read_plans(&serial, route, &owner, pool.id, &requests[1..], 1 << 20)
+            .await
+            .is_some()
     );
     // Reuse the verified loaded route to exercise the experimental original
     // durable-body registration with actual reservation and writer claims.
@@ -1010,6 +1040,25 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
         settled
     );
     assert_eq!(settled.generation, current.generation + 1);
+    let deferred = c
+        .resolve_active_read_source_for_drive(&serial, &path, route, &owner)
+        .await
+        .unwrap()
+        .unwrap();
+    let deferred_metadata = deferred.metadata();
+    let deferred_request = (
+        std::str::from_utf8(&path).unwrap(),
+        (deferred_metadata.id, deferred_metadata.head.version),
+        deferred_metadata.head.size,
+    );
+    let mixed = [requests[1], deferred_request];
+    assert_eq!(
+        c.queued_read_plans(&serial, route, &owner, pool.id, &mixed, 1 << 20)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
     let (retained_source, new_head) = c
         .closing_loaded_read_snapshot(&serial, paths[0].as_bytes(), "QUEUE1L8", route, &owner)
         .await
@@ -1038,6 +1087,11 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
             .is_some()
     );
     c.fixture_remove_deferred_body_proof(&intent).await.unwrap();
+    assert!(
+        c.queued_read_plans(&serial, route, &owner, pool.id, &mixed, 1 << 20)
+            .await
+            .is_none()
+    );
     assert!(
         c.resolve_active_read_source_for_drive(&serial, &path, route, &owner)
             .await
