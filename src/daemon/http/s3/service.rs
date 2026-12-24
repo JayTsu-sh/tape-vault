@@ -957,10 +957,11 @@ fn object_metadata(
     pool: Uuid,
 ) -> S3Result<ResolvedPath> {
     match resolved {
-        Some(value @ ResolvedPath::File { .. }) => {
+        Some(mut value @ ResolvedPath::File { .. }) => {
             let ResolvedPath::File {
                 ref placement,
                 ref copy,
+                ref mut attributes,
                 ..
             } = value
             else {
@@ -976,6 +977,9 @@ fn object_metadata(
                     "S3 不跟随原生符号链接",
                 ));
             }
+            // Catalog materialization can change how filesystem attributes are
+            // carried in this snapshot. S3 response checks use object metadata.
+            *attributes = None;
             Ok(value)
         }
         _ => Err(S3Error::new(404, "NoSuchKey", "对象不存在或是目录")),
@@ -1760,6 +1764,73 @@ fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn s3_object_metadata_is_stable_when_filesystem_attributes_materialize() {
+        use crate::managed_catalog::{
+            ContentDigest, CopyOrigin, FileHead, NodeAttributes, PhysicalCopy, VolumePlacement,
+        };
+
+        let serial = "SIM";
+        let pool = Uuid::new_v4();
+        let volume = Uuid::new_v4();
+        let published = ResolvedPath::File {
+            id: Uuid::new_v4(),
+            head: FileHead {
+                version: 1,
+                size: 1024,
+                copy_id: Uuid::new_v4(),
+            },
+            copy: Box::new(PhysicalCopy {
+                version: 1,
+                origin: CopyOrigin::FileRequest { request_epoch: 1 },
+                volume_id: volume,
+                volume_generation: 1,
+                volume_scan_id: Uuid::new_v4(),
+                ltfs_file_uid: 2,
+                size: 1024,
+                content_digest: ContentDigest::Sha256([7; 32]),
+                media: None,
+            }),
+            placement: VolumePlacement {
+                namespace: Uuid::new_v4(),
+                pool_id: pool,
+                library_serial: serial.into(),
+                barcode: "T001L8".into(),
+                volume_id: volume,
+            },
+            attributes: None,
+            object_metadata: None,
+        };
+        let mut materialized = published.clone();
+        let ResolvedPath::File { attributes, .. } = &mut materialized else {
+            unreachable!()
+        };
+        *attributes = Some(
+            NodeAttributes::new(
+                crate::ltfs::index::NodeMeta {
+                    file_uid: 2,
+                    ..Default::default()
+                },
+                vec![],
+                None,
+            )
+            .unwrap(),
+        );
+        let view = object_metadata(Some(published), serial, pool).unwrap();
+        assert_eq!(
+            object_metadata(Some(materialized.clone()), serial, pool).unwrap(),
+            view
+        );
+        let ResolvedPath::File { head, .. } = &mut materialized else {
+            unreachable!()
+        };
+        head.version += 1;
+        assert_ne!(
+            object_metadata(Some(materialized), serial, pool).unwrap(),
+            view
+        );
+    }
 
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；不访问设备"]
