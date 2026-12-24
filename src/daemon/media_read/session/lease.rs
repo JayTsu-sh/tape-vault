@@ -32,6 +32,34 @@ impl ReadDeadline {
         Err(TapeError::NotReady("正文读取的 FDB 许可已失效".into()))
     }
 
+    fn while_both_valid<T>(
+        &self,
+        follower: &Self,
+        now: impl FnOnce() -> Instant,
+        proof: impl FnOnce() -> Result<()>,
+        enqueue: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        // Both leases are independent. All paired publication follows
+        // the physical head-to-follower lock order.
+        assert!(!std::ptr::eq(self, follower));
+        let mut head = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut next = follower.0.lock().unwrap_or_else(|error| error.into_inner());
+        proof()?;
+        let now = now();
+        if head.is_some_and(|deadline| now < deadline)
+            && next.is_some_and(|deadline| now < deadline)
+        {
+            return enqueue();
+        }
+        if head.is_some_and(|deadline| now >= deadline) {
+            *head = None;
+        }
+        if next.is_some_and(|deadline| now >= deadline) {
+            *next = None;
+        }
+        Err(TapeError::NotReady("连续读前缀的读取许可已失效".into()))
+    }
+
     fn renew(&self, started: Instant, now: Instant) -> bool {
         let mut deadline = self.0.lock().unwrap_or_else(|error| error.into_inner());
         if deadline.is_some_and(|deadline| now < deadline) && now < started + VALID_FOR {
@@ -114,6 +142,16 @@ impl ReadLease {
     pub(super) fn publish_frame(&self, enqueue: impl FnOnce() -> Result<()>) -> Result<()> {
         self.deadline.while_valid(Instant::now, enqueue)
     }
+
+    pub(super) fn publish_follower_prefix(
+        &self,
+        follower: &Self,
+        proof: impl FnOnce() -> Result<()>,
+        enqueue: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.deadline
+            .while_both_valid(&follower.deadline, Instant::now, proof, enqueue)
+    }
 }
 
 impl Drop for ReadLease {
@@ -129,6 +167,33 @@ impl Drop for ReadLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_publication_checks_both_deadlines_after_local_proof() {
+        let start = Instant::now();
+        for expires_head in [false, true] {
+            let short = ReadDeadline::new(start);
+            let long = ReadDeadline::new(start + REFRESH);
+            let (head, follower) = if expires_head {
+                (&short, &long)
+            } else {
+                (&long, &short)
+            };
+            let clock = std::cell::Cell::new(start + VALID_FOR - Duration::from_millis(1));
+            let result = head.while_both_valid(
+                follower,
+                || clock.get(),
+                || {
+                    clock.set(start + VALID_FOR);
+                    Ok(())
+                },
+                || -> Result<()> { panic!("任一许可截止后不能发送前缀") },
+            );
+            assert!(result.is_err());
+            assert!(short.check(start + VALID_FOR).is_err());
+            assert!(long.check(start + VALID_FOR).is_ok());
+        }
+    }
 
     #[test]
     fn an_expired_or_revoked_read_cannot_be_renewed_by_a_late_reply() {

@@ -53,6 +53,12 @@ pub(super) enum ReadState {
     Short,
 }
 
+enum FollowerBody {
+    Unverified(TransferBuffer),
+    Verified(Bytes),
+    PrefixSent(Bytes),
+}
+
 pub(super) struct Follower<'a> {
     path: &'a [u8],
     object: (Uuid, u64),
@@ -61,7 +67,7 @@ pub(super) struct Follower<'a> {
     lease: Option<ReadLease>,
     batch_bytes: usize,
     output: &'a RangeOutput,
-    buffer: TransferBuffer,
+    body: Option<FollowerBody>,
     pub(super) end: u64,
     pub(super) state: ReadState,
 }
@@ -206,7 +212,9 @@ impl<'a> Follower<'a> {
             lease: None,
             batch_bytes,
             output,
-            buffer: TransferBuffer::try_new(LENGTH as usize).ok()?,
+            body: Some(FollowerBody::Unverified(
+                TransferBuffer::try_new(LENGTH as usize).ok()?,
+            )),
             end,
             state: ReadState::Pending,
         })
@@ -225,6 +233,7 @@ impl<'a> Follower<'a> {
         head_output: &RangeOutput,
         head_check: impl Fn() -> Result<()>,
         verify: impl Fn(&dyn Fn() -> Result<()>) -> Result<()>,
+        after_vcr: Option<impl FnOnce() -> Result<()>>,
     ) -> Result<()> {
         if self.output.check_live().is_err() {
             return Ok(());
@@ -257,11 +266,22 @@ impl<'a> Follower<'a> {
             Mam::with_partition(&guard, 0).read_vcr_from_attribute_list()?,
             vcr,
         )?;
+        // The existing command guard has checked the device before and after
+        // READ ATTRIBUTE. The continuation may use that observation locally.
+        if let Some(after_vcr) = after_vcr {
+            after_vcr()?;
+            if head_output.check_live().is_err() || self.output.check_live().is_err() {
+                return Ok(());
+            }
+        }
         // A separate follower guard owns every PR/path and post-CDB lease
         // check. Only a confirmed short transfer remains queued. An
         // unexpected command error invalidates both command guards.
         self.state = ReadState::Short;
-        if read_batches(self.buffer.as_mut_slice(), self.batch_bytes, |buffer| {
+        let Some(FollowerBody::Unverified(buffer)) = self.body.as_mut() else {
+            unreachable!("follower buffer before READ");
+        };
+        if read_batches(buffer.as_mut_slice(), self.batch_bytes, |buffer| {
             drive.read_fixed_batch(buffer)
         })? {
             guard.verify_proof()?;
@@ -274,18 +294,83 @@ impl<'a> Follower<'a> {
         self.lease.as_ref()
     }
 
+    /// Verify before the next follower's existing media and reservation checks.
+    pub(super) fn prepare_early_prefix(&mut self) -> Result<()> {
+        if self.output.check_live().is_err() {
+            return Ok(());
+        }
+        let Some(FollowerBody::Unverified(buffer)) = self.body.as_ref() else {
+            return Ok(());
+        };
+        let ContentDigest::Sha256(expected) = self.source.copy().content_digest else {
+            return Err(TapeError::ReadIntegrity("连续读缺少整体摘要"));
+        };
+        if !matches_payload(buffer.as_slice(), expected, &self.checksums) {
+            return Err(TapeError::ReadIntegrity("连续读正文摘要不符"));
+        }
+        let Some(FollowerBody::Unverified(buffer)) = self.body.take() else {
+            unreachable!("validated follower buffer");
+        };
+        self.body = Some(FollowerBody::Verified(Bytes::from_owner(buffer)));
+        Ok(())
+    }
+
+    pub(super) fn early_prefix_ready(&self) -> bool {
+        matches!(self.body, Some(FollowerBody::Verified(_)))
+    }
+
+    pub(super) fn publish_early_prefix(
+        &mut self,
+        publish: impl FnOnce(&ReadLease, &RangeOutput, Bytes) -> Result<()>,
+    ) -> Result<bool> {
+        let Some(FollowerBody::Verified(verified)) = self.body.as_ref() else {
+            return Ok(false);
+        };
+        let lease = self.lease.as_ref().expect("read follower lease");
+        let split = verified.len() - TERMINAL_BYTES;
+        match publish(lease, self.output, verified.slice(..split)) {
+            Ok(()) => {
+                self.body = Some(FollowerBody::PrefixSent(verified.slice(split..)));
+                log::debug!(
+                    target: "tape_rs::daemon::drive::ordered",
+                    "连续固定块提前交付已核验前缀 file={}",
+                    self.object.0
+                );
+                Ok(true)
+            }
+            Err(TapeError::Io(ref error)) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) async fn reject_corrupt_body(
+        &self,
+        reader: &ActiveMediaReader<'_>,
+        owner: &DriveReadOwner,
+    ) -> TapeError {
+        reader
+            .reject_read_integrity(
+                ReadAuthority::LoadedDrive(owner),
+                &self.source,
+                "连续读正文摘要不符",
+            )
+            .await
+    }
+
     /// This point is reached only after restored block mode and the head's
     /// successful final frame. A verified follower prefix may leave before
     /// its closing checks, while its terminal frame remains withheld.
     pub(super) async fn deliver(
-        self,
+        mut self,
         reader: &ActiveMediaReader<'_>,
         session: &ReadSession,
         owner: &DriveReadOwner,
         device: &dyn ScsiTransport,
         verify: impl Fn(&dyn Fn() -> Result<()>) -> Result<()>,
     ) -> std::result::Result<FollowerDelivery, ReadError> {
-        let authority = ReadAuthority::LoadedDrive(owner);
+        let body = self.body.take().expect("completed follower body");
         let lease = self.lease.as_ref().expect("completed follower lease");
         let check = || {
             lease.check()?;
@@ -313,43 +398,54 @@ impl<'a> Follower<'a> {
                 binding()?;
                 return Ok(FollowerDelivery::ReceiverClosed);
             }
-            let bytes = self.buffer.as_slice();
-            let ContentDigest::Sha256(expected) = self.source.copy().content_digest else {
-                return Err(TapeError::ReadIntegrity("连续读缺少整体摘要"));
-            };
-            if !matches_payload(bytes, expected, &self.checksums) {
-                return Err(qualified
-                    .reject_read_integrity(authority, &self.source, "连续读正文摘要不符")
-                    .await);
+            if let FollowerBody::Unverified(buffer) = &body {
+                let ContentDigest::Sha256(expected) = self.source.copy().content_digest else {
+                    return Err(TapeError::ReadIntegrity("连续读缺少整体摘要"));
+                };
+                if !matches_payload(buffer.as_slice(), expected, &self.checksums) {
+                    return Err(self.reject_corrupt_body(&qualified, owner).await);
+                }
             }
             guard.verify_proof()?;
-            let delivery = publish_verified_follower(
-                self.output,
-                Bytes::from_owner(self.buffer),
-                |output, frame| {
-                    lease.publish_frame(|| {
-                        binding()?;
-                        Ok(output.try_send_verified(frame)?)
-                    })
-                },
-                async {
-                    qualified
-                        .verify_closing_loaded_whole_read(
-                            owner,
-                            self.path,
-                            self.object,
-                            &self.source,
-                            session.head,
-                        )
-                        .await?;
-                    finish_vcr(
-                        Mam::with_partition(&guard, 0).read_vcr_from_attribute_list()?,
-                        &session.vcr,
-                    )?;
-                    guard.verify_proof()
-                },
-            )
-            .await?;
+            let publish = |output: &RangeOutput, frame| {
+                lease.publish_frame(|| {
+                    binding()?;
+                    Ok(output.try_send_verified(frame)?)
+                })
+            };
+            let closing_proof = async {
+                qualified
+                    .verify_closing_loaded_whole_read(
+                        owner,
+                        self.path,
+                        self.object,
+                        &self.source,
+                        session.head,
+                    )
+                    .await?;
+                finish_vcr(
+                    Mam::with_partition(&guard, 0).read_vcr_from_attribute_list()?,
+                    &session.vcr,
+                )?;
+                guard.verify_proof()
+            };
+            let delivery = match body {
+                FollowerBody::Verified(bytes) => {
+                    publish_verified_follower(self.output, bytes, publish, closing_proof).await?
+                }
+                FollowerBody::PrefixSent(terminal) => {
+                    publish_follower_terminal(self.output, terminal, publish, closing_proof).await?
+                }
+                FollowerBody::Unverified(buffer) => {
+                    publish_verified_follower(
+                        self.output,
+                        Bytes::from_owner(buffer),
+                        publish,
+                        closing_proof,
+                    )
+                    .await?
+                }
+            };
             if delivery == FollowerDelivery::ReceiverClosed {
                 check()?;
                 binding()?;
@@ -386,18 +482,18 @@ async fn publish_verified_follower(
     // The caller has verified the entire fixed-size object. Share its one
     // HTTP buffer across the two frames and hold back the terminal bytes.
     let terminal = verified.split_off(verified.len() - TERMINAL_BYTES);
-    let enqueue = |frame| match publish(output, frame) {
-        Ok(()) => Ok(FollowerDelivery::Complete),
-        Err(TapeError::Io(error))
-            if error.kind() == std::io::ErrorKind::BrokenPipe && output.receiver_closed() =>
-        {
-            Ok(FollowerDelivery::ReceiverClosed)
-        }
-        Err(error) => Err(error),
-    };
-    if enqueue(verified)? == FollowerDelivery::ReceiverClosed {
+    if enqueue_follower_frame(output, verified, &publish)? == FollowerDelivery::ReceiverClosed {
         return Ok(FollowerDelivery::ReceiverClosed);
     }
+    publish_follower_terminal(output, terminal, publish, closing_proof).await
+}
+
+async fn publish_follower_terminal(
+    output: &RangeOutput,
+    terminal: Bytes,
+    publish: impl Fn(&RangeOutput, Bytes) -> Result<()>,
+    closing_proof: impl Future<Output = Result<()>>,
+) -> Result<FollowerDelivery> {
     if let Err(error) = output.wait_to_complete() {
         if output.receiver_closed() {
             return Ok(FollowerDelivery::ReceiverClosed);
@@ -405,7 +501,23 @@ async fn publish_verified_follower(
         return Err(error.into());
     }
     closing_proof.await?;
-    enqueue(terminal)
+    enqueue_follower_frame(output, terminal, publish)
+}
+
+fn enqueue_follower_frame(
+    output: &RangeOutput,
+    frame: Bytes,
+    publish: impl FnOnce(&RangeOutput, Bytes) -> Result<()>,
+) -> Result<FollowerDelivery> {
+    match publish(output, frame) {
+        Ok(()) => Ok(FollowerDelivery::Complete),
+        Err(TapeError::Io(error))
+            if error.kind() == std::io::ErrorKind::BrokenPipe && output.receiver_closed() =>
+        {
+            Ok(FollowerDelivery::ReceiverClosed)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn read_batches(
@@ -494,6 +606,42 @@ mod tests {
             panic!("terminal frame expected");
         };
         assert_eq!(terminal, bytes.slice(LENGTH as usize - TERMINAL_BYTES..));
+    }
+
+    #[tokio::test]
+    async fn previously_sent_prefix_is_never_repeated_at_closure() {
+        for valid in [false, true] {
+            let permit = Arc::new(tokio::sync::Semaphore::new(1))
+                .acquire_owned()
+                .await
+                .unwrap();
+            let (output, mut response) = range::pipe(Arc::new(permit), Duration::from_secs(5));
+            let prefix = Bytes::from(vec![1; LENGTH as usize - TERMINAL_BYTES]);
+            let terminal = Bytes::from(vec![2; TERMINAL_BYTES]);
+            output.try_send_verified(prefix.clone()).unwrap();
+            let result = publish_follower_terminal(
+                &output,
+                terminal.clone(),
+                |output, frame| Ok(output.try_send_verified(frame)?),
+                async {
+                    assert!(matches!(response.try_recv(), Ok(RangeFrame::Data(bytes)) if bytes == prefix));
+                    assert!(response.try_recv().is_err());
+                    if valid {
+                        Ok(())
+                    } else {
+                        Err(TapeError::NotReady("测试中的末帧证明失败".into()))
+                    }
+                },
+            )
+            .await;
+            assert_eq!(result.is_ok(), valid);
+            if valid {
+                assert!(
+                    matches!(response.try_recv(), Ok(RangeFrame::Data(bytes)) if bytes == terminal)
+                );
+            }
+            assert!(response.try_recv().is_err());
+        }
     }
 
     #[tokio::test]
