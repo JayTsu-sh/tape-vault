@@ -47,6 +47,10 @@ fn demand<'a>(request: &'a ExecRequest, owner: &DriveReadOwner) -> Option<Demand
     })
 }
 
+pub(super) fn is_live_whole_read(request: &ExecRequest, owner: &DriveReadOwner) -> bool {
+    demand(request, owner).is_some()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Span {
     partition: char,

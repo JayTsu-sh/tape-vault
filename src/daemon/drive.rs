@@ -58,6 +58,7 @@ pub(super) fn scope(library: &str, drive: &str) -> Result<String> {
 }
 
 type OpenDrive = dyn Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync;
+const RELEASE_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 已配置驱动器的请求入口和运行状态。
 #[derive(Clone)]
@@ -398,13 +399,26 @@ impl Worker {
         active: Option<&'a mut ActiveDrive>,
         round: u64,
         volume: uuid::Uuid,
+        release_checked_at: Option<&mut Instant>,
     ) -> std::result::Result<&'a mut ActiveDrive, ReadError> {
         let busy = |error: &dyn std::fmt::Display| ReadError::Busy(error.to_string());
-        self.control
+        let admitting = self
+            .control
             .catalog
-            .drive_ha_admitting(&self.control.serial, self.control.route)
-            .await
-            .map_err(|error| busy(&error))?;
+            .drive_ha_admitting(&self.control.serial, self.control.route);
+        if let Some(checked_at) = release_checked_at {
+            // Successful admission has verified the online handoff state in
+            // a fresh transaction. This turn needs no separate device poll.
+            let started = Instant::now();
+            tokio::time::timeout(RELEASE_POLL_TIMEOUT, admitting)
+                .await
+                .map_err(|error| busy(&error))?
+                .map_err(|error| busy(&error))?;
+            *checked_at = started;
+            log::debug!("驱动器 {} 读取准入已核对交还状态", self.drive);
+        } else {
+            admitting.await.map_err(|error| busy(&error))?;
+        }
         let drive = active.ok_or_else(|| ReadError::Busy("目标驱动器已停止".into()))?;
         self.refresh_reclaim_owner(drive)
             .await
@@ -1267,13 +1281,30 @@ impl Worker {
         let mut last_ip_maintenance = Instant::now();
         let mut node_cursor = None;
         let mut last_release_check = Instant::now();
+        let mut poll_after_read = false;
         let mut spools = super::drive_upload_spool::SpoolSweep::default();
         loop {
-            if last_release_check.elapsed() >= Duration::from_secs(1)
+            let release_due = last_release_check.elapsed() >= Duration::from_secs(1)
                 && active
                     .as_ref()
-                    .is_none_or(|drive| !drive.reclaim_borrowed())
-            {
+                    .is_none_or(|drive| !drive.reclaim_borrowed());
+            let read_checks_release = release_due
+                && !poll_after_read
+                && deferred.is_none()
+                && active
+                    .as_ref()
+                    .zip(permission.as_deref())
+                    .is_some_and(|(drive, permit)| {
+                        drive.writer.is_none()
+                            && permit.allows(drive.claim.round, Phase::Serving)
+                            && drive.owner.as_ref().zip(pending_reads.front()).is_some_and(
+                                |(owner, request)| ordered::is_live_whole_read(request, owner),
+                            )
+                    });
+            // Cancellation or failed admission leaves the poll due. The next
+            // turn then runs the device poll before another queued request.
+            poll_after_read = read_checks_release;
+            if release_due && !read_checks_release {
                 last_release_check = Instant::now();
                 #[cfg(feature = "hardware-fault-tests")]
                 if let Some((drive, permit)) = active.as_mut().zip(permission.as_deref())
@@ -1318,7 +1349,7 @@ impl Worker {
                     });
                 match runtime.block_on(async {
                     tokio::time::timeout(
-                        Duration::from_secs(2),
+                        RELEASE_POLL_TIMEOUT,
                         super::device_handoff::poll_release(
                             &self.control,
                             &self.drive,
@@ -1788,8 +1819,12 @@ impl Worker {
                             .check_live()
                             .map_err(|error| ReadError::Failed(error.to_string()))?;
                         let (round, volume) = owner;
-                        let drive =
-                            runtime.block_on(self.read_drive(active.as_mut(), round, volume))?;
+                        let drive = runtime.block_on(self.read_drive(
+                            active.as_mut(),
+                            round,
+                            volume,
+                            read_checks_release.then_some(&mut last_release_check),
+                        ))?;
                         let permit = permission
                             .as_deref()
                             .filter(|p| p.allows(round, Phase::Serving))
@@ -1901,8 +1936,12 @@ impl Worker {
                     reply,
                 } => {
                     let result = (|| {
-                        let drive =
-                            runtime.block_on(self.read_drive(active.as_mut(), round, volume))?;
+                        let drive = runtime.block_on(self.read_drive(
+                            active.as_mut(),
+                            round,
+                            volume,
+                            None,
+                        ))?;
                         let owner = drive.owner.clone().expect("verified owner");
                         let permit = permission
                             .as_deref()
