@@ -935,6 +935,8 @@ async fn run_queued_read_plans_require_current_identity_and_exact_layout() {
         .await
         .is_none()
     );
+    active_volume::fixture_check_observed_history_reuse(&c, &serial, volume).await;
+
     // Reuse the verified loaded route to exercise the experimental original
     // durable-body registration with actual reservation and writer claims.
     let epoch = c.bind_volume_writer(&serial, route, &owner).await.unwrap();

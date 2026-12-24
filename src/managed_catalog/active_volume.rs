@@ -380,16 +380,36 @@ pub(super) async fn observed_at(
     serial: &str,
     volume: Uuid,
 ) -> Result<(VolumeScan, ActiveIndexIdentity)> {
+    let head = observed_head_at(tr, serial, volume).await?;
+    Ok((head.scan, head.index))
+}
+
+struct ObservedHead {
+    scan: VolumeScan,
+    index: ActiveIndexIdentity,
+    kind: Option<IndexKind>,
+}
+
+async fn observed_head_at(tr: &Transaction, serial: &str, volume: Uuid) -> Result<ObservedHead> {
     let (scan, baseline) = active_baseline(tr, serial, volume).await?;
     let Some(value) = tr.get(&observed_key(volume), false).await? else {
-        return Ok((scan, baseline));
+        return Ok(ObservedHead {
+            scan,
+            index: baseline,
+            kind: None,
+        });
     };
     let (previous, current) = decode_record(volume, &value)?;
     require_after_baseline(baseline, previous, current)?;
-    if history_at(tr, serial, volume, current.generation).await?.1 != current {
+    let (kind, index) = history_at(tr, serial, volume, current.generation).await?;
+    if index != current {
         return Err(CatalogError::Corrupt("活动卷最新代数与索引身份不一致"));
     }
-    Ok((scan, current))
+    Ok(ObservedHead {
+        scan,
+        index: current,
+        kind: Some(kind),
+    })
 }
 
 /// Raw current observation and original/current generation rows, from the
@@ -826,15 +846,18 @@ async fn observed_history_at(
     volume: Uuid,
     generation: u64,
 ) -> Result<Option<(IndexKind, ActiveIndexIdentity)>> {
-    let (scan, current) = observed_at(tr, serial, volume).await?;
-    if generation <= scan.generation || generation > current.generation {
+    let head = observed_head_at(tr, serial, volume).await?;
+    if generation <= head.scan.generation || generation > head.index.generation {
         return Ok(None);
     }
-    let (kind, index) = history_at(tr, serial, volume, generation).await?;
-    if index.generation != generation || (generation == current.generation && index != current) {
-        return Err(CatalogError::Corrupt("活动卷历史代数与最新游标不一致"));
+    if generation == head.index.generation {
+        // The same transaction has already verified this exact typed row,
+        // including any proof required by its publication kind.
+        #[cfg(feature = "hardware-fault-tests")]
+        log::trace!("复用活动卷当前历史 volume={volume} generation={generation}");
+        return Ok(head.kind.map(|kind| (kind, head.index)));
     }
-    Ok(Some((kind, index)))
+    history_at(tr, serial, volume, generation).await.map(Some)
 }
 
 /// The reclaim publisher calls this after validating live media evidence and
@@ -1620,6 +1643,126 @@ impl ManagedCatalog {
             })
             .await?
     }
+}
+
+#[cfg(test)]
+pub(in crate::managed_catalog) async fn fixture_check_observed_history_reuse(
+    catalog: &ManagedCatalog,
+    serial: &str,
+    volume: Uuid,
+) {
+    let tr = catalog.db.create_trx().unwrap();
+    let (_, baseline) = active_baseline(&tr, serial, volume).await.unwrap();
+    assert!(
+        tr.get(&observed_key(volume), false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        observed_history_at(&tr, serial, volume, baseline.generation)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let previous = ActiveIndexIdentity {
+        generation: baseline.generation + 1,
+        incremental: true,
+        ..baseline
+    };
+    let current = ActiveIndexIdentity {
+        generation: previous.generation + 1,
+        sha256: [0x5c; 32],
+        ..previous
+    };
+    let batch = Uuid::new_v4();
+    set_node_index_at(&tr, baseline, previous, IndexKind::EmptyRecovery, 2);
+    set_node_index_at(&tr, previous, current, IndexKind::FileBatch(batch), 2);
+    tr.commit().await.unwrap();
+
+    let snapshot = catalog.db.create_trx().unwrap();
+    assert_eq!(
+        observed_history_at(&snapshot, serial, volume, previous.generation)
+            .await
+            .unwrap(),
+        Some((IndexKind::EmptyRecovery, previous))
+    );
+    assert_eq!(
+        observed_history_at(&snapshot, serial, volume, current.generation)
+            .await
+            .unwrap(),
+        Some((IndexKind::FileBatch(batch), current))
+    );
+    assert!(
+        observed_copy_index_at(&snapshot, serial, volume, previous.generation)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        observed_copy_index_at(&snapshot, serial, volume, current.generation)
+            .await
+            .unwrap(),
+        Some(current)
+    );
+    assert!(
+        observed_history_at(&snapshot, serial, volume, current.generation + 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let current_key = generation_key(volume, current.generation);
+    let tr = catalog.db.create_trx().unwrap();
+    let corrupted = ActiveIndexIdentity {
+        sha256: [0x7d; 32],
+        ..current
+    };
+    tr.set(
+        &current_key,
+        &encode_history(IndexKind::FileBatch(batch), corrupted),
+    );
+    tr.commit().await.unwrap();
+    assert_eq!(
+        observed_copy_index_at(&snapshot, serial, volume, current.generation)
+            .await
+            .unwrap(),
+        Some(current)
+    );
+    snapshot.set(
+        &file_count_key(volume, current.generation),
+        &encode_file_count(current, 2),
+    );
+    assert_eq!(snapshot.commit().await.unwrap_err().code(), 1020);
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(matches!(
+        observed_copy_index_at(&tr, serial, volume, current.generation).await,
+        Err(CatalogError::Corrupt("活动卷最新代数与索引身份不一致"))
+    ));
+    tr.set(
+        &current_key,
+        &encode_history(IndexKind::NodeMutation(Uuid::new_v4()), current),
+    );
+    tr.commit().await.unwrap();
+
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(matches!(
+        observed_copy_index_at(&tr, serial, volume, current.generation).await,
+        Err(CatalogError::Corrupt("节点历史索引缺少 S4 观察"))
+    ));
+    tr.clear(&current_key);
+    tr.commit().await.unwrap();
+
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(matches!(
+        observed_copy_index_at(&tr, serial, volume, current.generation).await,
+        Err(CatalogError::Corrupt("活动卷历史代数缺少索引身份"))
+    ));
+    tr.clear(&observed_key(volume));
+    tr.clear(&generation_key(volume, previous.generation));
+    tr.clear(&file_count_key(volume, current.generation));
+    tr.clear(&file_count_key(volume, previous.generation));
+    tr.commit().await.unwrap();
 }
 
 #[cfg(test)]
