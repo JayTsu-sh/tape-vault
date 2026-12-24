@@ -489,6 +489,10 @@ async fn assigned_refresh_multiple_pages_resume_under_original_source_and_reques
 #[tokio::test]
 #[ignore = "需要隔离 FDB；验证已排队整对象的布局提示与原归属，不操作设备"]
 async fn queued_read_plans_require_current_identity_and_exact_layout() {
+    Box::pin(run_queued_read_plans_require_current_identity_and_exact_layout()).await;
+}
+
+async fn run_queued_read_plans_require_current_identity_and_exact_layout() {
     use crate::ltfs::index::{XATTR_SHA256, Xattr};
     use crate::managed_catalog::drive_ownership::{
         DriveReadOwner, Phase, Record, owner_key, store,
@@ -716,7 +720,7 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
     // Native imported objects are deliberately ineligible. Build an exact
     // synthetic legacy managed copy binding on the same immutable body.
     assert!(
-        c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20)
+        Box::pin(c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20))
             .await
             .is_none()
     );
@@ -770,8 +774,7 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
         .await
         .unwrap();
     }
-    let plans = c
-        .queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20)
+    let plans = Box::pin(c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20))
         .await
         .unwrap();
     assert_eq!(plans.len(), 2);
@@ -792,7 +795,7 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
     tr.set(&reconcile, &[]);
     tr.commit().await.unwrap();
     assert!(
-        c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20)
+        Box::pin(c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20))
             .await
             .is_none()
     );
@@ -800,7 +803,7 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
     tr.clear(&reconcile);
     tr.commit().await.unwrap();
     assert!(
-        c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20)
+        Box::pin(c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20))
             .await
             .is_some()
     );
@@ -817,41 +820,28 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
         Err(CatalogError::OwnerFenced)
     ));
     assert!(
-        c.queued_read_plans(&serial, route, &stale, pool.id, &requests, 1 << 20)
+        Box::pin(c.queued_read_plans(&serial, route, &stale, pool.id, &requests, 1 << 20))
             .await
             .is_none()
     );
     let mut wrong = requests.clone();
     wrong[0].1.1 += 1;
     assert!(
-        c.queued_read_plans(&serial, route, &owner, pool.id, &wrong, 1 << 20)
+        Box::pin(c.queued_read_plans(&serial, route, &owner, pool.id, &wrong, 1 << 20))
             .await
             .is_none()
     );
     wrong = requests.clone();
     wrong[0].2 -= 1;
     assert!(
-        c.queued_read_plans(&serial, route, &owner, pool.id, &wrong, 1 << 20)
+        Box::pin(c.queued_read_plans(&serial, route, &owner, pool.id, &wrong, 1 << 20))
             .await
             .is_none()
     );
     assert!(
-        c.queued_read_plans(&serial, route, &owner, Uuid::new_v4(), &requests, 1 << 20)
+        Box::pin(c.queued_read_plans(&serial, route, &owner, Uuid::new_v4(), &requests, 1 << 20))
             .await
             .is_none()
-    );
-    c.quarantine_read_copy(route, &owner, &closing_source)
-        .await
-        .unwrap();
-    assert!(
-        c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20)
-            .await
-            .is_none()
-    );
-    assert!(
-        c.queued_read_plans(&serial, route, &owner, pool.id, &requests[1..], 1 << 20)
-            .await
-            .is_some()
     );
     // Reuse the verified loaded route to exercise the experimental original
     // durable-body registration with actual reservation and writer claims.
@@ -1053,7 +1043,7 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
     );
     let mixed = [requests[1], deferred_request];
     assert_eq!(
-        c.queued_read_plans(&serial, route, &owner, pool.id, &mixed, 1 << 20)
+        Box::pin(c.queued_read_plans(&serial, route, &owner, pool.id, &mixed, 1 << 20))
             .await
             .unwrap()
             .len(),
@@ -1088,7 +1078,7 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
     );
     c.fixture_remove_deferred_body_proof(&intent).await.unwrap();
     assert!(
-        c.queued_read_plans(&serial, route, &owner, pool.id, &mixed, 1 << 20)
+        Box::pin(c.queued_read_plans(&serial, route, &owner, pool.id, &mixed, 1 << 20))
             .await
             .is_none()
     );
@@ -1103,6 +1093,19 @@ async fn queued_read_plans_require_current_identity_and_exact_layout() {
             .is_err()
     );
     assert!(c.read_range_checksums(binding, 0, spec.size).await.is_err());
+    Box::pin(c.quarantine_read_copy(route, &owner, &closing_source))
+        .await
+        .unwrap();
+    assert!(
+        Box::pin(c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20))
+            .await
+            .is_none()
+    );
+    assert!(
+        Box::pin(c.queued_read_plans(&serial, route, &owner, pool.id, &requests[1..], 1 << 20))
+            .await
+            .is_some()
+    );
     // Reuse the published test objects under an actual logical-library
     // definition, then move only the synthetic loaded owner between drives.
     use crate::logical_library::{CreateLogicalLibrary, LogicalLibraryResources};
