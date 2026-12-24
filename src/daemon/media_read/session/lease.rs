@@ -8,14 +8,14 @@ use std::time::{Duration, Instant};
 const VALID_FOR: Duration = Duration::from_secs(1);
 const REFRESH: Duration = Duration::from_millis(200);
 
-struct ReadDeadline(Mutex<Option<Instant>>);
+pub(super) struct ReadDeadline(Mutex<Option<Instant>>);
 
 impl ReadDeadline {
     fn new(started: Instant) -> Self {
         Self(Mutex::new(Some(started + VALID_FOR)))
     }
 
-    fn check(&self, now: Instant) -> Result<()> {
+    pub(super) fn check(&self, now: Instant) -> Result<()> {
         self.while_valid(|| now, || Ok(()))
     }
 
@@ -98,6 +98,15 @@ impl ReadLease {
 
     pub(in crate::daemon::media_read) fn check(&self) -> Result<()> {
         self.deadline.check(Instant::now())
+    }
+
+    pub(super) fn deadline_proof(&self) -> Arc<ReadDeadline> {
+        self.deadline.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn revoke(&self) {
+        self.deadline.close();
     }
 
     /// The final frame must enter the HTTP channel before revocation can finish.
