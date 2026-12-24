@@ -479,8 +479,15 @@ impl ManagedCatalog {
             &bytes,
             PAGE_BYTES,
         )?;
-        self.upload_node_plan_object(route, owner, &reference, &mut &bytes[..])
-            .await?;
+        let original_header = node_mutation::canonical(&capture.header)?;
+        self.upload_node_plan_object_with_state(
+            route,
+            owner,
+            &reference,
+            &mut &bytes[..],
+            Some((&header_key(&inputs.task), &original_header)),
+        )
+        .await?;
         let stored = StoredPage {
             version: 1,
             index,

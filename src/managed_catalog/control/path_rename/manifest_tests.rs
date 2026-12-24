@@ -382,6 +382,12 @@ async fn canonical_manifest_resumes_exact_pages_without_trusting_uploaded_object
     tr.commit().await.unwrap();
     assert!(matches!(
         reopened
+            .next_node_rename_manifest_page(route, 101, &mut stale_producer)
+            .await,
+        Err(CatalogError::Corrupt(_))
+    ));
+    assert!(matches!(
+        reopened
             .resume_node_rename_manifest_capture(route, 101, &inputs)
             .await,
         Err(CatalogError::Corrupt(_))
