@@ -1270,7 +1270,7 @@ mod vcr_tests {
             });
             let drive = TapeDrive::new(&checked);
             let mut saved = None;
-            let fixed = |proof| {
+            let fixed = |proof: &mut Option<VariableBlockReadback>| {
                 drive.with_read_session_fixed_batches(
                     proof,
                     |epoch, cdb, data, timeout| {
