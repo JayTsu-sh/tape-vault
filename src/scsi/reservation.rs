@@ -759,6 +759,10 @@ pub(crate) struct ReadHolderCheck {
 
 #[cfg(feature = "fdb")]
 impl ReadHolderCheck {
+    pub(crate) fn uses_legacy(&self) -> bool {
+        self.legacy.get()
+    }
+
     pub(crate) fn verify(
         &self,
         dev: &dyn ScsiTransport,

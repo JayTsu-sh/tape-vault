@@ -1093,7 +1093,13 @@ impl ActiveMediaReader<'_> {
             && !empty
             && list_vcr
             && plan.length().is_multiple_of(RANGE_CHUNK_BYTES);
-        if session.whole_list_anchor && same_session_medium && same_medium {
+        if session.whole_list_anchor
+            && same_session_medium
+            && same_medium
+            && !reservation.uses_legacy()
+        {
+            // Legacy PR is negotiated per read and its capability rejection
+            // would invalidate a mode witness again on the next attempt.
             session.variable_readback = variable_readback;
         }
         if let Some(collector) = collector
@@ -1330,6 +1336,7 @@ mod vcr_tests {
                 ]
             );
             assert!(tracked.error().is_none());
+            assert!(holder.uses_legacy());
 
             let reset = device.command_log().len();
             device.inject(Fault {
