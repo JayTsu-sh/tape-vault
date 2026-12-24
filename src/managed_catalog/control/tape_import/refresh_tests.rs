@@ -486,10 +486,26 @@ async fn assigned_refresh_multiple_pages_resume_under_original_source_and_reques
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "需要隔离 FDB；验证已排队整对象的布局提示与原归属，不操作设备"]
-async fn queued_read_plans_require_current_identity_and_exact_layout() {
-    Box::pin(run_queued_read_plans_require_current_identity_and_exact_layout()).await;
+fn queued_read_plans_require_current_identity_and_exact_layout() {
+    // Queue planning and the synthetic publication fixture use the same
+    // bounded stack as the device actor which calls the planning path.
+    std::thread::Builder::new()
+        .name("queued-read-plans".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(Box::pin(
+                    run_queued_read_plans_require_current_identity_and_exact_layout(),
+                ))
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 async fn run_queued_read_plans_require_current_identity_and_exact_layout() {
@@ -720,7 +736,7 @@ async fn run_queued_read_plans_require_current_identity_and_exact_layout() {
     // Native imported objects are deliberately ineligible. Build an exact
     // synthetic legacy managed copy binding on the same immutable body.
     assert!(
-        Box::pin(c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20))
+        c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20)
             .await
             .is_none()
     );
@@ -774,7 +790,8 @@ async fn run_queued_read_plans_require_current_identity_and_exact_layout() {
         .await
         .unwrap();
     }
-    let plans = Box::pin(c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20))
+    let plans = c
+        .queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20)
         .await
         .unwrap();
     assert_eq!(plans.len(), 2);
@@ -795,7 +812,7 @@ async fn run_queued_read_plans_require_current_identity_and_exact_layout() {
     tr.set(&reconcile, &[]);
     tr.commit().await.unwrap();
     assert!(
-        Box::pin(c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20))
+        c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20)
             .await
             .is_none()
     );
@@ -803,7 +820,7 @@ async fn run_queued_read_plans_require_current_identity_and_exact_layout() {
     tr.clear(&reconcile);
     tr.commit().await.unwrap();
     assert!(
-        Box::pin(c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20))
+        c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20)
             .await
             .is_some()
     );
@@ -820,26 +837,26 @@ async fn run_queued_read_plans_require_current_identity_and_exact_layout() {
         Err(CatalogError::OwnerFenced)
     ));
     assert!(
-        Box::pin(c.queued_read_plans(&serial, route, &stale, pool.id, &requests, 1 << 20))
+        c.queued_read_plans(&serial, route, &stale, pool.id, &requests, 1 << 20)
             .await
             .is_none()
     );
     let mut wrong = requests.clone();
     wrong[0].1.1 += 1;
     assert!(
-        Box::pin(c.queued_read_plans(&serial, route, &owner, pool.id, &wrong, 1 << 20))
+        c.queued_read_plans(&serial, route, &owner, pool.id, &wrong, 1 << 20)
             .await
             .is_none()
     );
     wrong = requests.clone();
     wrong[0].2 -= 1;
     assert!(
-        Box::pin(c.queued_read_plans(&serial, route, &owner, pool.id, &wrong, 1 << 20))
+        c.queued_read_plans(&serial, route, &owner, pool.id, &wrong, 1 << 20)
             .await
             .is_none()
     );
     assert!(
-        Box::pin(c.queued_read_plans(&serial, route, &owner, Uuid::new_v4(), &requests, 1 << 20))
+        c.queued_read_plans(&serial, route, &owner, Uuid::new_v4(), &requests, 1 << 20)
             .await
             .is_none()
     );
@@ -1043,7 +1060,7 @@ async fn run_queued_read_plans_require_current_identity_and_exact_layout() {
     );
     let mixed = [requests[1], deferred_request];
     assert_eq!(
-        Box::pin(c.queued_read_plans(&serial, route, &owner, pool.id, &mixed, 1 << 20))
+        c.queued_read_plans(&serial, route, &owner, pool.id, &mixed, 1 << 20)
             .await
             .unwrap()
             .len(),
@@ -1078,7 +1095,7 @@ async fn run_queued_read_plans_require_current_identity_and_exact_layout() {
     );
     c.fixture_remove_deferred_body_proof(&intent).await.unwrap();
     assert!(
-        Box::pin(c.queued_read_plans(&serial, route, &owner, pool.id, &mixed, 1 << 20))
+        c.queued_read_plans(&serial, route, &owner, pool.id, &mixed, 1 << 20)
             .await
             .is_none()
     );
@@ -1093,16 +1110,16 @@ async fn run_queued_read_plans_require_current_identity_and_exact_layout() {
             .is_err()
     );
     assert!(c.read_range_checksums(binding, 0, spec.size).await.is_err());
-    Box::pin(c.quarantine_read_copy(route, &owner, &closing_source))
+    c.quarantine_read_copy(route, &owner, &closing_source)
         .await
         .unwrap();
     assert!(
-        Box::pin(c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20))
+        c.queued_read_plans(&serial, route, &owner, pool.id, &requests, 1 << 20)
             .await
             .is_none()
     );
     assert!(
-        Box::pin(c.queued_read_plans(&serial, route, &owner, pool.id, &requests[1..], 1 << 20))
+        c.queued_read_plans(&serial, route, &owner, pool.id, &requests[1..], 1 << 20)
             .await
             .is_some()
     );
