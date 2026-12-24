@@ -117,6 +117,38 @@ async fn assigned_refresh_changes_source_without_duplicate_paths_or_rebinding() 
     let before = file(&c, &serial, route, pool.id, "/custom/docs/a")
         .await
         .unwrap();
+    let directory = file(&c, &serial, route, pool.id, "/custom/docs")
+        .await
+        .unwrap();
+    let ResolvedPath::Directory { id, .. } = directory else {
+        panic!("expected imported parent directory");
+    };
+    let key = head_key(route.route.namespace, id);
+    let tr = c.db.create_trx().unwrap();
+    assert!(tr.get(&key, false).await.unwrap().is_none());
+    tr.set(&key, b"unexpected file head");
+    tr.commit().await.unwrap();
+    assert!(matches!(
+        c.resolve_active_path_for_route(
+            &serial,
+            &pool_catalog_path(pool.id, b"/custom/docs/a").unwrap(),
+            route,
+        )
+        .await,
+        Err(CatalogError::Corrupt("目录存在文件 head"))
+    ));
+    let tr = c.db.create_trx().unwrap();
+    tr.clear(&key);
+    tr.commit().await.unwrap();
+    assert!(matches!(
+        c.resolve_active_path_for_route(
+            &serial,
+            &pool_catalog_path(pool.id, b"/custom/docs/a/missing").unwrap(),
+            route,
+        )
+        .await,
+        Err(CatalogError::Invalid("路径中间分量不是目录"))
+    ));
     let assigned = c.tape_assignment(&serial, "REFRESH1L8").await.unwrap();
     let (s2, p2) = source_at(&root, volume, 2, &[("a", 3, 7), ("新文件 +%", 5, 9)]);
     let request = ManagementRequest::parse(json!({"version":1,"library":serial,"namespace":route.route.namespace.to_string(),"epoch":1,"operation":Uuid::new_v4().to_string(),"change":{"kind":"media-import","pool":pool.id.to_string(),"barcode":"REFRESH1L8","volume":volume.to_string(),"path":"/","merge_tapes":true}})).unwrap();
