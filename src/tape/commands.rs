@@ -28,6 +28,13 @@ pub(crate) const BATCH_RECORDS: usize = 4;
 #[cfg(feature = "fdb")]
 pub(crate) const MAX_BATCH_RECORDS: usize = 4 * BATCH_RECORDS;
 
+/// A successful readback of variable-block mode on the current guarded device.
+#[cfg(feature = "fdb")]
+pub(crate) struct VariableBlockReadback {
+    epoch: u64,
+    header: u8,
+}
+
 #[cfg(feature = "fdb")]
 pub(crate) fn block_mode_rejected(error: &TapeError) -> bool {
     matches!(
@@ -434,12 +441,17 @@ impl<'a> TapeDrive<'a> {
 
     #[cfg(feature = "fdb")]
     fn select_block_mode(&self, header: u8, size: usize) -> Result<Option<(u8, usize)>> {
+        self.mode_select(&Self::block_mode_parameters(header, size), false)?;
+        self.block_mode()
+    }
+
+    #[cfg(feature = "fdb")]
+    fn block_mode_parameters(header: u8, size: usize) -> [u8; 16] {
         let mut parameters = [0; 16];
         parameters[3] = header;
         parameters[7] = 8;
         parameters[13..].copy_from_slice(&(size as u32).to_be_bytes()[1..]);
-        self.mode_select(&parameters, false)?;
-        self.block_mode()
+        parameters
     }
 
     /// A previous owner may have lost access between selection and restore.
@@ -470,15 +482,46 @@ impl<'a> TapeDrive<'a> {
         ready: impl Fn() -> Result<()>,
         transfer: impl FnOnce() -> Result<T>,
     ) -> Result<Option<T>> {
+        self.with_read_session_fixed_batches(&mut None, |_, _, _, _| Ok(false), ready, transfer)
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) fn with_read_session_fixed_batches<T>(
+        &self,
+        restored: &mut Option<VariableBlockReadback>,
+        try_cached_switch: impl FnOnce(u64, &[u8], &[u8], u32) -> Result<bool>,
+        ready: impl Fn() -> Result<()>,
+        transfer: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        let previous = restored.take();
         ready()?;
-        let Some((header, size)) = self.block_mode()? else {
-            return Ok(None);
+        let cached = if let Some(previous) = previous
+            && self.device.session_epoch() == Some(previous.epoch)
+        {
+            let header = previous.header;
+            let parameters = Self::block_mode_parameters(header, BATCH_RECORD_BYTES);
+            let command = cdb::mode_select_10(true, false, parameters.len() as u16);
+            match try_cached_switch(previous.epoch, &command, &parameters, 30_000) {
+                Ok(true) => Some((header, self.block_mode())),
+                Ok(false) => None,
+                Err(error) if block_mode_rejected(&error) => Some((header, Err(error))),
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
         };
-        if size != 0 {
-            return Err(TapeError::NotReady("传输前的驱动器变长块模式未确认".into()));
-        }
-        ready()?;
-        let selected = self.select_block_mode(header, BATCH_RECORD_BYTES);
+        let (header, selected) = if let Some(cached) = cached {
+            cached
+        } else {
+            let Some((header, size)) = self.block_mode()? else {
+                return Ok(None);
+            };
+            if size != 0 {
+                return Err(TapeError::NotReady("传输前的驱动器变长块模式未确认".into()));
+            }
+            ready()?;
+            (header, self.select_block_mode(header, BATCH_RECORD_BYTES))
+        };
         if matches!(&selected, Ok(Some((observed_header, 0))) if *observed_header == header) {
             return Ok(None);
         }
@@ -500,6 +543,12 @@ impl<'a> TapeDrive<'a> {
                 "驱动器块模式需接管核验: {restore}，原传输错误: {:?}",
                 result.as_ref().err()
             )));
+        }
+        if result.is_ok() {
+            *restored = self
+                .device
+                .session_epoch()
+                .map(|epoch| VariableBlockReadback { epoch, header });
         }
         result
     }

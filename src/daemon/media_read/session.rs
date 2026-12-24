@@ -8,7 +8,7 @@ use super::*;
 use crate::daemon::executor::{ExecRequest, ReadError, operation_guard::Guard};
 use crate::ltfs::mam::{Mam, vcr_is_valid, vcr_matches};
 use crate::managed_catalog::{CopyLayoutBinding, RANGE_CHUNK_BYTES, RangeChecksumBuilder};
-use crate::tape::commands::{BATCH_RECORD_BYTES, BATCH_RECORDS};
+use crate::tape::commands::{BATCH_RECORD_BYTES, BATCH_RECORDS, VariableBlockReadback};
 use std::cell::Cell;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock, mpsc::Receiver};
@@ -103,6 +103,7 @@ pub(crate) struct ReadSession {
     medium_change: Option<[u8; 32]>,
     last_range: Option<RangeRequest>,
     whole_list_anchor: bool,
+    variable_readback: Option<VariableBlockReadback>,
     vcr: Vec<u8>,
     label: LtfsLabel,
     head: ActiveLoadedVolumeHead,
@@ -605,12 +606,16 @@ impl ActiveMediaReader<'_> {
                     medium_change,
                     last_range: None,
                     whole_list_anchor: false,
+                    variable_readback: None,
                     vcr: vcr.to_vec(),
                     label,
                     head,
                 }
             }
         };
+        let mut variable_readback = session.variable_readback.take().filter(|_| {
+            whole_digest.is_some() && list_vcr && same_session_medium && session.whole_list_anchor
+        });
         let plan = self
             .prepare_catalog_body_plan(authority, &source, &session.label, spool_dir, || {
                 reclaim_cache_space(spool_dir, self.storage)
@@ -792,7 +797,11 @@ impl ActiveMediaReader<'_> {
                             && full_bytes >= MIN_FIXED_READ_BYTES
                             && let Some(batch_end) = block.checked_add(full_bytes / record_size)
                             && batch_end <= u64::from(u32::MAX)
-                            && let Some(short_at) = drive.with_fixed_batches(
+                            && let Some(short_at) = drive.with_read_session_fixed_batches(
+                                &mut variable_readback,
+                                |epoch, cdb, data, timeout| {
+                                    checked.try_write_at_epoch(epoch, cdb, data, timeout)
+                                },
                                 || Ok(output.check_live()?),
                                 || {
                                     output.check_live()?;
@@ -853,6 +862,7 @@ impl ActiveMediaReader<'_> {
                                 },
                             )? {
                             if let Some(short_at) = short_at {
+                                variable_readback = None;
                                 output.check_live()?;
                                 let retry = block + (short_at - start) / record_size;
                                 drive.locate(partition, retry, true)?;
@@ -882,6 +892,7 @@ impl ActiveMediaReader<'_> {
                             }
                             true
                         } else {
+                            variable_readback = None;
                             false
                         };
                         if whole && !batched {
@@ -1064,6 +1075,15 @@ impl ActiveMediaReader<'_> {
             && !empty
             && list_vcr
             && plan.length().is_multiple_of(RANGE_CHUNK_BYTES);
+        if session.whole_list_anchor
+            && same_session_medium
+            && same_medium
+            && !reservation.uses_legacy()
+        {
+            // Legacy PR is negotiated per read and its capability rejection
+            // would invalidate a mode witness again on the next attempt.
+            session.variable_readback = variable_readback;
+        }
         if let Some(collector) = collector
             && let Err(error) = self
                 .catalog
@@ -1111,6 +1131,127 @@ mod vcr_tests {
     use super::*;
     use bytes::Bytes;
     use std::cell::RefCell;
+
+    #[test]
+    fn cached_mode_switch_rechecks_the_epoch_after_legacy_pr_fallback() {
+        use crate::daemon::executor::monitor::Tracked;
+        use crate::scsi::cdb::opcode::{MODE_SELECT_10, MODE_SENSE_10, PERSISTENT_RESERVE_IN};
+        use crate::scsi::onboarding_test_fixture::{Fault, FaultAction, SimCartridge, SimLibrary};
+        use crate::scsi::reservation::{ReadHolderCheck, fence};
+
+        for (sense_key, asc) in [(6, 0x29), (0, 0)] {
+            let library = SimLibrary::new(1, 1, 1);
+            library
+                .insert_cartridge(SimCartridge::blank("MODELTO8", 8 << 30), 0)
+                .unwrap();
+            library.load_into_drive("MODELTO8", 0).unwrap();
+            let device = library.drive(0);
+            let key = ReservationKey::new(1, 6);
+            fence(&device, key).unwrap();
+            let tracked = Tracked::new(&device, "test_read_mode");
+            let holder = ReadHolderCheck::default();
+            let checked = Guard::new(&tracked, || {
+                if tracked.error().is_some() {
+                    return Err(TapeError::NotReady("模拟读设备异常".into()));
+                }
+                holder.verify(&tracked, key, || Ok(()))
+            });
+            let drive = TapeDrive::new(&checked);
+            let mut saved = None;
+            let fixed = |proof: &mut Option<VariableBlockReadback>| {
+                drive.with_read_session_fixed_batches(
+                    proof,
+                    |epoch, cdb, data, timeout| {
+                        checked.try_write_at_epoch(epoch, cdb, data, timeout)
+                    },
+                    || Ok(()),
+                    || Ok(7),
+                )
+            };
+            let mode_commands = |from| {
+                device.command_log()[from..]
+                    .iter()
+                    .copied()
+                    .filter(|&op| op == MODE_SENSE_10 || op == MODE_SELECT_10)
+                    .collect::<Vec<_>>()
+            };
+
+            let initial = device.command_log().len();
+            assert_eq!(fixed(&mut saved).unwrap(), Some(7));
+            assert_eq!(
+                mode_commands(initial),
+                &[
+                    MODE_SENSE_10,
+                    MODE_SELECT_10,
+                    MODE_SENSE_10,
+                    MODE_SELECT_10,
+                    MODE_SENSE_10
+                ]
+            );
+            let current = device.command_log().len();
+            assert_eq!(fixed(&mut saved).unwrap(), Some(7));
+            assert_eq!(
+                mode_commands(current),
+                &[MODE_SELECT_10, MODE_SENSE_10, MODE_SELECT_10, MODE_SENSE_10]
+            );
+
+            let stale = device.command_log().len();
+            device.inject(Fault {
+                opcode: PERSISTENT_RESERVE_IN,
+                action: FaultAction::CheckCondition {
+                    sense_key: 5,
+                    asc: 0x24,
+                    ascq: 0,
+                },
+                after: 0,
+                remaining: 1,
+            });
+            assert_eq!(fixed(&mut saved).unwrap(), Some(7));
+            assert_eq!(
+                mode_commands(stale),
+                &[
+                    MODE_SENSE_10,
+                    MODE_SELECT_10,
+                    MODE_SENSE_10,
+                    MODE_SELECT_10,
+                    MODE_SENSE_10
+                ]
+            );
+            assert!(tracked.error().is_none());
+            assert!(holder.uses_legacy());
+
+            let reset = device.command_log().len();
+            device.inject(Fault {
+                opcode: MODE_SELECT_10,
+                action: FaultAction::CheckCondition {
+                    sense_key,
+                    asc,
+                    ascq: 0,
+                },
+                after: 0,
+                remaining: 1,
+            });
+            let error = fixed(&mut saved).unwrap_err();
+            assert!(
+                matches!(error, TapeError::ScsiCommand { status: 2, sense_key: key, asc: code, .. } if key == sense_key && code == asc)
+            );
+            assert_eq!(
+                &device.command_log()[reset..],
+                &[PERSISTENT_RESERVE_IN, PERSISTENT_RESERVE_IN, MODE_SELECT_10]
+            );
+            assert!(saved.is_none());
+            if sense_key == 6 {
+                // A reset loses ownership. The read reports the original
+                // sense without assigning the incident to the medium monitor.
+                assert!(tracked.error().is_none());
+            } else {
+                assert_eq!(tracked.error().unwrap().cdb[0], MODE_SELECT_10);
+            }
+            let fenced = device.command_log().len();
+            assert!(fixed(&mut saved).is_err());
+            assert_eq!(device.command_log().len(), fenced);
+        }
+    }
 
     #[test]
     fn first_append_recovers_the_current_tail_and_fences_unit_attention_before_write() {
@@ -1161,6 +1302,7 @@ mod vcr_tests {
             medium_change: device.medium_change_token(),
             last_range: None,
             whole_list_anchor: false,
+            variable_readback: None,
             vcr: vcr.to_vec(),
             label: original.label().clone(),
             head,

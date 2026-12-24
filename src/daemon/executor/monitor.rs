@@ -184,6 +184,13 @@ impl ScsiTransport for Tracked<'_> {
         timeout: u32,
     ) -> Result<crate::scsi::device::ScsiResult> {
         let result = self.device.execute_write(cdb, data, timeout);
+        // A block-mode change requires GOOD; NO SENSE is acceptable for
+        // some READ replies but cannot prove the new mode was selected.
+        let result = if cdb == crate::scsi::cdb::mode_select_10(true, false, 16) {
+            result.and_then(crate::scsi::device::ScsiResult::into_good)
+        } else {
+            result
+        };
         self.returned(cdb, &result);
         result
     }

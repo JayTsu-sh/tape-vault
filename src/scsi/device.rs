@@ -44,8 +44,12 @@ impl ScsiResult {
     // READ can report filemarks via CHECK CONDITION. Only commands that
     // require GOOD to establish device state should opt in.
     pub(crate) fn require_good(self) -> Result<()> {
+        self.into_good().map(drop)
+    }
+
+    pub(crate) fn into_good(self) -> Result<Self> {
         if self.status == SCSI_STATUS_GOOD {
-            return Ok(());
+            return Ok(self);
         }
         Err(TapeError::ScsiCommand {
             status: self.status,
