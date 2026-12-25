@@ -1018,3 +1018,8 @@ mod tests {
         tr.commit().await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod segments;
+#[cfg(test)]
+pub(crate) use segments::{Segment, SegmentedUpload};

@@ -26,6 +26,8 @@ pub use activity::{DeviceActivityGuard, DeviceActivityState};
 pub struct Permission {
     state: Mutex<Option<Grant>>,
     activity: activity::ActivityRegistry,
+    #[cfg(feature = "fdb")]
+    pub(super) drive_probe: std::sync::OnceLock<Arc<super::drive::probe::Schedule>>,
 }
 
 #[derive(Debug)]
@@ -249,7 +251,7 @@ impl GuardedTransport {
         !self.command_unconfirmed.load(Ordering::Acquire)
     }
 
-    fn check_completion(&self, result: &Result<ScsiResult>) {
+    fn check_completion(&self, _cdb: &[u8], _bytes: usize, result: &Result<ScsiResult>) {
         if matches!(
             result,
             Err(TapeError::Io(_)
@@ -258,6 +260,10 @@ impl GuardedTransport {
                 | TapeError::ScsiDriver(_))
         ) {
             self.command_unconfirmed.store(true, Ordering::Release);
+        }
+        #[cfg(feature = "fdb")]
+        if let Some(probe) = self.permission.drive_probe.get() {
+            probe.completion(self.round, _cdb, _bytes, result);
         }
     }
 
@@ -329,9 +335,20 @@ impl GuardedTransport {
             }))
     }
 
+    fn wait_path(&self, deadline: Instant) -> Result<bool> {
+        let result = self.inner.wait_for_device_path(deadline);
+        #[cfg(feature = "fdb")]
+        if !matches!(result, Ok(false))
+            && let Some(probe) = self.permission.drive_probe.get()
+        {
+            probe.expedite();
+        }
+        result
+    }
+
     fn check_before_dispatch(&self, cdb: &[u8]) -> Result<()> {
         let deadline = self.check(cdb)?;
-        if self.inner.wait_for_device_path(deadline)? {
+        if self.wait_path(deadline)? {
             self.check(cdb)?;
             // Tape READ admission can include a shorter PR window than the
             // device lease. End the read so a new attempt rechecks that proof.
@@ -373,7 +390,7 @@ impl ScsiTransport for GuardedTransport {
 
     fn wait_for_device_path(&self, permit_deadline: Instant) -> Result<bool> {
         let deadline = self.check(&[])?.min(permit_deadline);
-        let rechecked = self.inner.wait_for_device_path(deadline)?;
+        let rechecked = self.wait_path(deadline)?;
         self.check(&[])?;
         Ok(rechecked)
     }
@@ -383,7 +400,7 @@ impl ScsiTransport for GuardedTransport {
         let command = self.begin_command(cdb, timeout_ms, None)?;
         let result = self.inner.execute_no_data(cdb, timeout_ms);
         drop(command);
-        self.check_completion(&result);
+        self.check_completion(cdb, 0, &result);
         let result = result?;
         self.check(cdb)?;
         Ok(result)
@@ -394,7 +411,7 @@ impl ScsiTransport for GuardedTransport {
         let command = self.begin_command(cdb, timeout_ms, None)?;
         let result = self.inner.execute_read(cdb, buf, timeout_ms);
         drop(command);
-        self.check_completion(&result);
+        self.check_completion(cdb, buf.len(), &result);
         let result = result?;
         self.check(cdb)?;
         Ok(result)
@@ -421,7 +438,7 @@ impl ScsiTransport for GuardedTransport {
         };
         let result = self.inner.execute_write(cdb, buf, timeout_ms);
         drop(command);
-        self.check_completion(&result);
+        self.check_completion(cdb, buf.len(), &result);
         Dispatched(result.and_then(|result| {
             self.check(cdb)?;
             Ok(result)

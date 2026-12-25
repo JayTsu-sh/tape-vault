@@ -116,6 +116,22 @@ pub(crate) struct ReadSession {
 }
 
 impl ReadSession {
+    pub(in crate::daemon) fn retain_append(
+        &self,
+        writer: &mut crate::ltfs::volume::VolumeSession,
+        device: &dyn ScsiTransport,
+        start: Option<u64>,
+        route: ActiveLibraryRoute,
+    ) -> bool {
+        self.device == device.identity()
+            && self.route == route
+            && Some(self.guard) == device.execution_guard()
+            && Some(self.epoch) == device.session_epoch()
+            && self.label.volume_uuid == self.head.volume_id
+            && self.head.index == writer.committed_index_construct().into()
+            && writer.after_catalog_read(device, start, self.key, &self.vcr, self.medium_change)
+    }
+
     /// Use a complete read's label only within the original drive execution.
     /// The writer must still recover the physical index and EOD independently.
     pub(crate) fn label_for_append(

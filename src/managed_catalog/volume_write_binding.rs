@@ -35,6 +35,66 @@ fn key(ns: Uuid, volume: Uuid) -> Vec<u8> {
     .concat()
 }
 
+// Never extend the strict writer codec:
+// a legacy writer ignores this key and cannot create an eligible local proof.
+pub(super) fn append_tail_key(ns: Uuid, volume: Uuid) -> Vec<u8> {
+    [
+        PREFIX,
+        b"drive-append-tail/1/",
+        ns.as_bytes(),
+        volume.as_bytes(),
+    ]
+    .concat()
+}
+
+pub(super) fn append_tail(epoch: u64, head: ActiveIndexIdentity, eod: u64) -> Result<Vec<u8>> {
+    if !is_drive_epoch(epoch) || eod <= head.location.start_block || eod > u64::from(u32::MAX) {
+        return Err(CatalogError::Invalid("追加卷尾或写驱代次无效"));
+    }
+    let mut bytes = epoch.to_be_bytes().to_vec();
+    active_volume::encode_index(&mut bytes, head);
+    bytes.extend_from_slice(&eod.to_be_bytes());
+    Ok(bytes)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DriveAppendBoundary {
+    Confirmed(u64),
+    Mounted(u64),
+}
+
+// A new owner may renew the proof only after independently checking the
+// physical boundary. Never erase a contradictory same-generation observation.
+async fn check_mounted_tail(
+    tr: &Transaction,
+    ns: Uuid,
+    epoch: u64,
+    head: ActiveIndexIdentity,
+    eod: u64,
+) -> Result<Vec<u8>> {
+    let volume = head.volume_uuid;
+    let expected = append_tail(epoch, head, eod)?;
+    if let Some(raw) = tr.get(&append_tail_key(ns, volume), false).await? {
+        if raw.len() != expected.len() {
+            return Err(CatalogError::Corrupt("追加卷尾记录长度错误"));
+        }
+        let prior_epoch = read_u64(&raw);
+        let end = raw.len() - 8;
+        let prior = active_volume::decode_index(volume, &raw[8..end])?;
+        let prior_eod = read_u64(&raw[end..]);
+        if prior_epoch <= DRIVE_EPOCH
+            || prior_epoch > epoch
+            || prior_eod <= prior.location.start_block
+            || prior_eod > u64::from(u32::MAX)
+            || prior.generation > head.generation
+            || (prior.generation == head.generation && (prior != head || prior_eod != eod))
+        {
+            return Err(CatalogError::Corrupt("已确认的 FDB 卷尾与恢复证据冲突"));
+        }
+    }
+    Ok(expected)
+}
+
 async fn writer_at(tr: &Transaction, ns: Uuid, volume: Uuid) -> Result<Option<VolumeWriteBinding>> {
     tr.get(&key(ns, volume), false)
         .await?
@@ -249,6 +309,7 @@ pub(super) async fn require_eviction_preflight(
 
 pub(super) fn retire_evicted_writer(tr: &Transaction, ns: Uuid, volume: Uuid) {
     tr.clear(&key(ns, volume));
+    tr.clear(&append_tail_key(ns, volume));
 }
 
 async fn check_loaded(
@@ -295,37 +356,7 @@ pub(super) async fn require_volume_owner(
     epoch: u64,
     volume: Uuid,
 ) -> Result<bool> {
-    let writer = writer_at(tr, ns, volume).await?;
-    if !is_drive_epoch(epoch) {
-        return if writer.is_none() {
-            routing::require_active_owner(tr, ns, serial, epoch).await
-        } else {
-            Ok(false)
-        };
-    }
-    let Some(writer) = writer.filter(|writer| writer.epoch == epoch) else {
-        return control::reclaim::drive_pair::is_reclaim_destination_at(
-            tr, ns, serial, epoch, volume,
-        )
-        .await;
-    };
-    let loaded = DriveReadOwner {
-        drive: writer.drive,
-        claim: writer.claim,
-        volume,
-    };
-    let (route, handoff, readable, loaded) = tokio::join!(
-        routing::require_expected_active_namespace(tr, serial, None),
-        control::management::handoff::drive::allow_inflight(tr, ns, serial),
-        control::management::moves::require_drive_readable_at(tr, ns, serial),
-        check_loaded(tr, ns, serial, &loaded),
-    );
-    if route? != ns || !handoff? {
-        return Ok(false);
-    }
-    readable?;
-    loaded?;
-    Ok(true)
+    check_volume_owner(tr, ns, serial, epoch, volume, None).await
 }
 
 pub(super) async fn require_for_route(
@@ -335,17 +366,74 @@ pub(super) async fn require_for_route(
     epoch: u64,
     volume: Uuid,
 ) -> Result<Uuid> {
-    // The expected namespace is already part of the frozen route. Both
-    // checks must succeed at this transaction's read version.
-    let (namespace, owner) = tokio::join!(
-        routing::require_expected_active_namespace(tr, serial, Some(route)),
-        require_volume_owner(tr, route.route.namespace, serial, epoch, volume),
-    );
-    let ns = namespace?;
-    if !owner? {
+    let ns = route.route.namespace;
+    if !check_volume_owner(tr, ns, serial, epoch, volume, Some(route)).await? {
         return Err(CatalogError::OwnerFenced);
     }
     Ok(ns)
+}
+
+// The exact route is mandatory for every outcome, including legacy and
+// reclaim owners. Never reuse a result from an earlier command or transaction.
+async fn check_volume_owner(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    epoch: u64,
+    volume: Uuid,
+    expected: Option<ActiveLibraryRoute>,
+) -> Result<bool> {
+    let binding = async {
+        let writer = writer_at(tr, ns, volume).await?;
+        if !is_drive_epoch(epoch) {
+            return if writer.is_none() {
+                routing::require_active_owner(tr, ns, serial, epoch).await
+            } else {
+                Ok(false)
+            };
+        }
+        let Some(writer) = writer.filter(|writer| writer.epoch == epoch) else {
+            return control::reclaim::drive_pair::is_reclaim_destination_at(
+                tr, ns, serial, epoch, volume,
+            )
+            .await;
+        };
+        let loaded = DriveReadOwner {
+            drive: writer.drive,
+            claim: writer.claim,
+            volume,
+        };
+        let (route, handoff, readable, loaded) = tokio::join!(
+            async {
+                // The exact-route branch below already checks the same active
+                // pointer, certificate and namespace at this read version.
+                match expected {
+                    Some(route) => Ok(route.route.namespace),
+                    None => routing::require_expected_active_namespace(tr, serial, None).await,
+                }
+            },
+            control::management::handoff::drive::allow_inflight(tr, ns, serial),
+            control::management::moves::require_drive_readable_at(tr, ns, serial),
+            check_loaded(tr, ns, serial, &loaded),
+        );
+        if route? != ns || !handoff? {
+            return Ok(false);
+        }
+        readable?;
+        loaded?;
+        Ok(true)
+    };
+    let Some(route) = expected else {
+        return binding.await;
+    };
+    let (namespace, owner) = tokio::join!(
+        routing::require_expected_active_namespace(tr, serial, Some(route)),
+        binding,
+    );
+    if namespace? != ns {
+        return Ok(false);
+    }
+    owner
 }
 
 pub(super) async fn require_for_barcode(
@@ -737,13 +825,48 @@ impl ManagedCatalog {
         }))
     }
 
+    pub(crate) async fn verify_append_tail(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        head: ActiveIndexIdentity,
+        eod: u64,
+    ) -> Result<()> {
+        let volume = head.volume_uuid;
+        let tr = self.db.create_trx()?;
+        let ns = require_for_route(&tr, serial, route, epoch, volume).await?;
+        let expected = append_tail(epoch, head, eod)?;
+        let generation = head
+            .generation
+            .checked_add(1)
+            .ok_or(CatalogError::Invalid("卷代次溢出"))?;
+        if !writer_at(&tr, ns, volume)
+            .await?
+            .is_some_and(|w| w.epoch == epoch && !w.recovering)
+            || active_volume::observed_at(&tr, serial, volume).await?.1 != head
+            || tr
+                .get(&append_tail_key(ns, volume), false)
+                .await?
+                .as_deref()
+                != Some(expected.as_slice())
+            || active_volume::recovery_active(&tr, volume).await?
+            || !reservation::volume_reservations_empty(&tr, volume, generation).await?
+        {
+            return Err(CatalogError::Incomplete);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn confirm_recovered_writer(
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
         epoch: u64,
-        volume: Uuid,
+        head: ActiveIndexIdentity,
+        eod: u64,
     ) -> Result<()> {
+        let volume = head.volume_uuid;
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
@@ -753,6 +876,11 @@ impl ManagedCatalog {
                             .await?
                             .filter(|writer| writer.epoch == epoch)
                             .ok_or(CatalogError::OwnerFenced)?;
+                        if active_volume::observed_at(&tr, serial, volume).await?.1 != head {
+                            return Err(CatalogError::Incomplete);
+                        }
+                        let tail = check_mounted_tail(&tr, ns, epoch, head, eod).await?;
+                        tr.set(&append_tail_key(ns, volume), &tail);
                         writer.recovering = false;
                         store_writer(&tr, ns, volume, &writer)
                     }
@@ -795,6 +923,7 @@ impl ManagedCatalog {
                         }
                         let (counter, epoch) = next_epoch_at(&tr, ns).await?;
                         tr.set(&counter, &epoch.to_be_bytes());
+                        // Keep the previous boundary for recovery. Its epoch cannot authorize I/O.
                         store_writer(
                             &tr,
                             ns,
@@ -822,6 +951,7 @@ impl ManagedCatalog {
         epoch: u64,
         previous: ActiveIndexIdentity,
         remaining: u64,
+        boundary: DriveAppendBoundary,
     ) -> Result<()> {
         self.db
             .run(|tr, _| async move {
@@ -845,6 +975,28 @@ impl ManagedCatalog {
                             .await?
                             .filter(|writer| writer.epoch == epoch)
                             .ok_or(CatalogError::OwnerFenced)?;
+                        // Revalidate the witness after positioning. Keep the old
+                        // durable boundary until a new S4 replaces it, including
+                        // on an unknown transaction result and retry.
+                        if writer.recovering {
+                            return Err(CatalogError::Incomplete);
+                        }
+                        match boundary {
+                            DriveAppendBoundary::Confirmed(eod) => {
+                                let expected = append_tail(epoch, previous, eod)?;
+                                if tr
+                                    .get(&append_tail_key(ns, volume), false)
+                                    .await?
+                                    .as_deref()
+                                    != Some(expected.as_slice())
+                                {
+                                    return Err(CatalogError::Incomplete);
+                                }
+                            }
+                            DriveAppendBoundary::Mounted(eod) => {
+                                check_mounted_tail(&tr, ns, epoch, previous, eod).await?;
+                            }
+                        }
                         writer.space = Some(WriteSpace {
                             generation,
                             remaining,

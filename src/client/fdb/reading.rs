@@ -272,6 +272,72 @@ impl FdbClient {
         self.download_exact_to(library, pool, path, &before, file, false)
     }
 
+    /// Prepare a same-length range replacement on the client. The returned
+    /// journal is replayable with upload_journal, using the original FDB inode
+    /// and version. Only this client reads the old object and merges bytes.
+    /// The tape service continues to receive a conditional whole-file PUT.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_range_replacement(
+        &self,
+        library: &str,
+        pool: Uuid,
+        path: &str,
+        original: FileVersion,
+        range: std::ops::Range<u64>,
+        replacement: &mut impl Read,
+        journal: &Path,
+    ) -> Result<UploadJournal> {
+        use std::io::SeekFrom;
+        use std::os::fd::AsRawFd;
+        let condition = UploadCondition::Replace(original);
+        let parts = condition.parts()?;
+        if range.is_empty() {
+            return Err(invalid("替换区间必须非空且按起点、排他终点指定"));
+        }
+        let before = self
+            .stat(library, pool, path)?
+            .ok_or(ClientError::NotFound)?;
+        if before["namespace"] != parts.namespace.to_string()
+            || before["kind"] != "file"
+            || before["id"] != parts.inode.expect("replacement inode").to_string()
+            || before["version"].as_u64() != parts.previous
+        {
+            return Err(verification("局部覆盖的原文件身份或版本不符"));
+        }
+        let size = before["size"]
+            .as_u64()
+            .ok_or_else(|| verification("文件长度无效"))?;
+        if range.end > size {
+            return Err(invalid("替换区间超出原文件长度"));
+        }
+        // An unnamed client-side file avoids exposing an intermediate version.
+        // The existing journal copies and verifies it before any upload.
+        let (parent, _) = upload_state::parent(journal)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_TMPFILE | nix::libc::O_EXCL)
+            .open(format!("/proc/self/fd/{}", parent.as_raw_fd()))?;
+        self.download_exact_to(library, pool, path, &before, &mut file, true)?;
+        file.seek(SeekFrom::Start(range.start))?;
+        let length = range.end - range.start;
+        if std::io::copy(&mut replacement.take(length), &mut file)? != length
+            || replacement.read(&mut [0u8; 1])? != 0
+        {
+            return Err(invalid("局部覆盖输入与指定区间长度不符"));
+        }
+        let source = std::path::PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        UploadJournal::create_scoped(
+            (library, pool, self.logical_library.as_deref()),
+            path,
+            &source,
+            condition,
+            None,
+            journal,
+        )
+    }
+
     fn download_exact_to(
         &self,
         library: &str,
@@ -451,6 +517,79 @@ mod tests {
         let root = std::env::temp_dir().join(format!("fdb-download-test-{}", Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn conditional_range_merge_keeps_both_edges_and_only_journals_exact_input() {
+        let root = root();
+        let pool = Uuid::new_v4();
+        let old = b"abcdefg";
+        let info = metadata(pool, old);
+        let original = FileVersion::Fdb {
+            namespace: Uuid::parse_str(info["namespace"].as_str().unwrap()).unwrap(),
+            inode: Uuid::parse_str(info["id"].as_str().unwrap()).unwrap(),
+            version: 1,
+        };
+        for (i, bytes) in [b"12".as_slice(), b"1234", b"123"].into_iter().enumerate() {
+            let stat = response(info.to_string().as_bytes());
+            let (client, join) = server(
+                vec![
+                    ("GET /v1/fdb/stat/", stat.clone()),
+                    ("GET /v1/fdb/files/", response(old)),
+                    ("GET /v1/fdb/stat/", stat),
+                ],
+                None,
+            );
+            let dest = root.join(i.to_string());
+            let result = client.prepare_range_replacement(
+                "SIM",
+                pool,
+                "/a",
+                original,
+                2..5,
+                &mut &bytes[..],
+                &dest,
+            );
+            join.join().unwrap();
+            if i == 2 {
+                let saved = result.unwrap();
+                assert_eq!(
+                    saved.condition().unwrap(),
+                    UploadCondition::Replace(original)
+                );
+                assert_eq!(fs::read(dest.join("payload")).unwrap(), b"ab123fg");
+                assert_eq!(
+                    saved.sha256(),
+                    format!("{:x}", sha2::Sha256::digest(b"ab123fg"))
+                );
+            } else {
+                assert!(result.is_err() && !dest.exists());
+            }
+        }
+        let (client, join) = server(
+            vec![("GET /v1/fdb/stat/", response(info.to_string().as_bytes()))],
+            None,
+        );
+        let stale = FileVersion::Fdb {
+            namespace: Uuid::parse_str(info["namespace"].as_str().unwrap()).unwrap(),
+            inode: Uuid::parse_str(info["id"].as_str().unwrap()).unwrap(),
+            version: 2,
+        };
+        assert!(
+            client
+                .prepare_range_replacement(
+                    "SIM",
+                    pool,
+                    "/a",
+                    stale,
+                    2..5,
+                    &mut b"123".as_slice(),
+                    &root.join("stale")
+                )
+                .is_err()
+        );
+        join.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

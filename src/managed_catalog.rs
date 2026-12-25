@@ -91,6 +91,7 @@ pub(crate) use drive_ownership::{
     DeviceFencePlan, DriveReadOwner, InitialPrMutation, InitialRegistrationUpdate,
     ReadCatalogFence, RecallMount,
 };
+pub(crate) use volume_write_binding::DriveAppendBoundary;
 mod ee_internal;
 mod history;
 mod import_materialize;
@@ -130,9 +131,9 @@ pub use library_registry::{
 };
 mod requests;
 mod reservation;
-pub(crate) use reservation::BodyAppendAdmission;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(crate) use reservation::MAX_DEFERRED_GROUP_FILES;
+pub(crate) use reservation::{ActiveUploadProgress, BodyAppendAdmission};
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(crate) use reservation::{
     DeferredBodyRecovery, PreparedDeferredMember, RecordedDeferredCheckpoint,
@@ -4916,3 +4917,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+pub(crate) use reservation::{Segment, SegmentedUpload};

@@ -848,6 +848,15 @@ impl FcPrNexus {
     }
 
     pub(crate) fn try_read(dev: &dyn ScsiTransport) -> Result<Option<Self>> {
+        Self::try_read_after_inquiry(dev, None)
+    }
+
+    /// Only discovery may supply the standard INQUIRY it just completed on
+    /// this open transport. Never cache an FC nexus or reuse one across opens.
+    pub(crate) fn try_read_after_inquiry(
+        dev: &dyn ScsiTransport,
+        inquiry: Option<&super::inquiry::InquiryStandard>,
+    ) -> Result<Option<Self>> {
         let (Some(initiator), Some(target)) = (dev.pr_initiator_port(), dev.pr_target_port())
         else {
             return Ok(None);
@@ -864,8 +873,15 @@ impl FcPrNexus {
         let relative_target = match target.relative_id {
             Some(id) => id,
             None => {
-                let Some(id) = super::inquiry::read_fc_relative_target_port(dev, target.wwpn)?
-                else {
+                let relative = match inquiry {
+                    Some(reply) => super::inquiry::read_fc_relative_port_for_type(
+                        dev,
+                        target.wwpn,
+                        reply.peripheral_type,
+                    )?,
+                    None => super::inquiry::read_fc_relative_target_port(dev, target.wwpn)?,
+                };
+                let Some(id) = relative else {
                     return Ok(None);
                 };
                 id
@@ -1230,7 +1246,7 @@ mod bracketed_read_tests {
         use crate::scsi::{device::ScsiResult, sense::SenseInfo, transport::FcTargetPort};
 
         const TARGET: u64 = 0x5000_e111_7018_605d;
-        struct FcPath(std::cell::Cell<u16>);
+        struct FcPath(std::cell::Cell<u16>, std::cell::Cell<usize>);
 
         impl ScsiTransport for FcPath {
             fn identity(&self) -> &str {
@@ -1254,6 +1270,7 @@ mod bracketed_read_tests {
 
             fn execute_read(&self, cdb: &[u8], buf: &mut [u8], _: u32) -> Result<ScsiResult> {
                 if matches!(cdb, [0x12, 0, ..]) {
+                    self.1.set(self.1.get() + 1);
                     buf[..36].fill(b' ');
                     buf[0] = 8;
                     buf[4] = 31;
@@ -1283,7 +1300,16 @@ mod bracketed_read_tests {
             }
         }
 
-        let path = FcPath(std::cell::Cell::new(2));
+        let path = FcPath(std::cell::Cell::new(2), std::cell::Cell::new(0));
+        let inquiry = crate::scsi::inquiry::standard_inquiry(&path).unwrap();
+        assert_eq!(
+            FcPrNexus::try_read_after_inquiry(&path, Some(&inquiry))
+                .unwrap()
+                .unwrap()
+                .relative_target,
+            2
+        );
+        assert_eq!(path.1.get(), 1);
         let original = FcPrNexus::read(&path).unwrap();
         assert!(original.is_bound_to(&path).unwrap());
         path.0.set(1);

@@ -66,10 +66,9 @@ pub(super) async fn receive(
     Ok(file.into_std().await)
 }
 
-/// Verify the original member body while sending only bounded complete tape
-/// records. The final record and EOF stay private until the full digest matches.
+/// Replica mode keeps its complete-record admission rule.
 pub(super) async fn receive_direct(
-    mut body: Body,
+    body: Body,
     sender: crate::daemon::executor::write_queue::DirectSender,
     size: u64,
     expected: [u8; 32],
@@ -78,6 +77,22 @@ pub(super) async fn receive_direct(
     const BLOCK: usize = crate::tape::commands::BATCH_RECORD_BYTES;
     if size == 0 || !size.is_multiple_of(BLOCK as u64) {
         return Err(ReadError::Failed("副本直写必须是完整记录".into()));
+    }
+    receive_stream(body, sender, size, expected, timeout).await
+}
+
+/// Keep the final (possibly short) record and EOF private until the declared
+/// digest and exact byte count match. A closed channel is never successful EOF.
+pub(super) async fn receive_stream(
+    mut body: Body,
+    sender: crate::daemon::executor::write_queue::DirectSender,
+    size: u64,
+    expected: [u8; 32],
+    timeout: std::time::Duration,
+) -> Result<(), ReadError> {
+    const BLOCK: usize = crate::tape::commands::BATCH_RECORD_BYTES;
+    if size == 0 {
+        return Err(ReadError::Failed("流式上传不能为空".into()));
     }
     let deadline = tokio::time::Instant::now() + timeout;
     let mut remaining = size;
@@ -88,10 +103,10 @@ pub(super) async fn receive_direct(
             let data = frame
                 .ok()
                 .and_then(|frame| frame.into_data().ok())
-                .ok_or_else(|| ReadError::Failed("副本上传正文不完整".into()))?;
+                .ok_or_else(|| ReadError::Failed("流式上传正文不完整".into()))?;
             remaining = remaining
                 .checked_sub(data.len() as u64)
-                .ok_or_else(|| ReadError::Failed("副本上传超过声明长度".into()))?;
+                .ok_or_else(|| ReadError::Failed("流式上传超过声明长度".into()))?;
             hash.update(&data);
             let mut rest = data.as_ref();
             while !rest.is_empty() {
@@ -109,11 +124,11 @@ pub(super) async fn receive_direct(
         }
         if remaining != 0 || <[u8; 32]>::from(hash.finalize()) != expected {
             return Err(ReadError::Failed(
-                "副本上传长度或 SHA-256 与原归档请求不符".into(),
+                "流式上传长度或 SHA-256 与原归档请求不符".into(),
             ));
         }
         sender
-            .send_record(block)
+            .send_chunk(block)
             .await
             .map_err(|e| ReadError::Busy(e.to_string()))?;
         sender
@@ -123,7 +138,7 @@ pub(super) async fn receive_direct(
     };
     tokio::time::timeout_at(deadline, transfer)
         .await
-        .map_err(|_| ReadError::Busy("副本直写正文超时".into()))?
+        .map_err(|_| ReadError::Busy("流式上传正文超时".into()))?
 }
 
 pub(super) fn hex(bytes: &[u8]) -> String {
@@ -140,6 +155,46 @@ mod tests {
     use super::*;
     use crate::daemon::executor::write_queue::WriteBody;
     use std::io::Read;
+
+    #[tokio::test]
+    async fn native_stream_withholds_short_tail_until_verified() {
+        let block = crate::tape::commands::BATCH_RECORD_BYTES;
+        let data = vec![0x32; 2 * block + 17];
+        for valid in [true, false] {
+            let (body, sender) = WriteBody::stream();
+            let crate::daemon::media_write::UploadSource::Direct(source) = body.media_source()
+            else {
+                unreachable!()
+            };
+            let consumer = tokio::task::spawn_blocking(move || {
+                let mut bytes = Vec::new();
+                let read = source.open().and_then(|mut r| r.read_to_end(&mut bytes));
+                (read, bytes)
+            });
+            let expected = if valid {
+                Sha256::digest(&data).into()
+            } else {
+                [0; 32]
+            };
+            let result = receive_stream(
+                Body::from(data.clone()),
+                sender,
+                data.len() as u64,
+                expected,
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+            let (read, bytes) = consumer.await.unwrap();
+            if valid {
+                result.unwrap();
+                read.unwrap();
+                assert_eq!(bytes, data);
+            } else {
+                assert!(result.is_err() && read.is_err());
+                assert!(bytes.len() <= 2 * block);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn replica_direct_receiver_verifies_final_record_and_eof() {

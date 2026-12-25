@@ -7,7 +7,9 @@ use std::path::Path;
 use uuid::Uuid;
 
 mod conditions;
+mod progress;
 pub use conditions::UploadCondition;
+pub use progress::UploadProgress;
 mod ie_door;
 pub use ie_door::{IntakeCheckpoint, PreparedIntake, ReturnCheckpoint};
 mod inventory;
@@ -1101,24 +1103,10 @@ impl FdbClient {
     }
 
     pub fn status(&self, request: &PreparedUpload) -> Result<UploadStatus> {
-        self.require_upload_scope(request.value["logical_library"].as_str())?;
-        let response =
-            self.retry_request("GET", &request.route("uploads"), None, &request.headers())?;
-        let value = response.json();
-        match (
-            response.status,
-            value["status"].as_str(),
-            value["version"].as_u64(),
-        ) {
-            (200, Some("committed"), Some(version))
-                if version == request.identity()["previous"].as_u64().unwrap_or(0) + 1 =>
-            {
-                Ok(UploadStatus::Committed(version))
-            }
-            (202, Some("unconfirmed"), _) => Ok(UploadStatus::Unconfirmed),
-            (200 | 202, _, _) => Err(ClientError::Verification("上传结果应答无效".into())),
-            _ => Err(rejected(response)),
-        }
+        Ok(match self.upload_progress(request)? {
+            UploadProgress::Committed { version, .. } => UploadStatus::Committed(version),
+            _ => UploadStatus::Unconfirmed,
+        })
     }
     pub fn upload_saved(&self, state: &Path) -> Result<CommittedUpload> {
         let mut saved = UploadJournal::open(state)?;
@@ -1140,8 +1128,17 @@ impl FdbClient {
         let request = self.prepare_journal(saved)?;
         let identity = request.identity();
         let size = identity["size"].as_u64().unwrap();
-        if let UploadStatus::Committed(version) = self.status(&request)? {
-            return self.committed_upload(&request, version);
+        match self.upload_progress(&request)? {
+            UploadProgress::Committed { version, .. } => {
+                return self.committed_upload(&request, version);
+            }
+            UploadProgress::Pending => {
+                return Err(ClientError::Indeterminate(
+                    "原上传已有物理尝试，等待结清后再查询原请求，未重传正文".into(),
+                ));
+            }
+            // Pre-extension servers still enforce original-request admission.
+            UploadProgress::Ready | UploadProgress::LegacyUnconfirmed => {}
         }
         let payload = saved.payload()?;
         let mut problem = "尚未收到上传回执".to_owned();

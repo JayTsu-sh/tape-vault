@@ -27,6 +27,14 @@ pub(in crate::managed_catalog) use body_admission::{
     require_deferred_maintenance_history_at, require_history_plan_at,
 };
 
+/// A point-in-time disposition, never a substitute for atomic write admission.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ActiveUploadProgress {
+    Ready,
+    Pending,
+    Terminal(PublishOutcome),
+}
+
 fn reservation_key(intent: &ActiveFileIntent) -> Vec<u8> {
     let mut out = requests::epoch_prefix(b'0', intent.namespace, intent.request_epoch);
     out.extend_from_slice(intent.operation_id.as_bytes());
@@ -709,28 +717,62 @@ impl ManagedCatalog {
         intent: &ActiveFileRequest,
         route: ActiveLibraryRoute,
     ) -> Result<Option<PublishOutcome>> {
-        intent.validate()?;
         let tr = self.db.create_trx()?;
+        Ok(Self::original_result_at(&tr, intent, route).await?.0)
+    }
+
+    async fn original_result_at(
+        tr: &Transaction,
+        intent: &ActiveFileRequest,
+        route: ActiveLibraryRoute,
+    ) -> Result<(Option<PublishOutcome>, bool)> {
+        intent.validate()?;
         let namespace =
-            routing::require_expected_active_namespace(&tr, &intent.library_serial, Some(route))
+            routing::require_expected_active_namespace(tr, &intent.library_serial, Some(route))
                 .await?;
         if namespace != intent.namespace {
             return Err(CatalogError::Invalid("上传不属于活动命名空间"));
         }
-        let window = requests::window(&tr, namespace).await?;
+        let window = requests::window(tr, namespace).await?;
         if intent.request_epoch < window.first_retained {
-            return Ok(Some(PublishOutcome::RequestExpired));
+            return Ok((Some(PublishOutcome::RequestExpired), false));
         }
         if intent.request_epoch > window.accepting {
-            return Ok(Some(PublishOutcome::RequestEpochClosed));
+            return Ok((Some(PublishOutcome::RequestEpochClosed), false));
         }
-        tr.get(
-            &op_key(namespace, intent.request_epoch, intent.operation_id),
-            false,
-        )
-        .await?
-        .map(|bytes| requests::reservation_terminal_result(&bytes, &intent.fingerprint()))
-        .transpose()
+        let result = tr
+            .get(
+                &op_key(namespace, intent.request_epoch, intent.operation_id),
+                false,
+            )
+            .await?
+            .map(|bytes| requests::reservation_terminal_result(&bytes, &intent.fingerprint()))
+            .transpose()?;
+        Ok((result, intent.request_epoch == window.accepting))
+    }
+
+    /// Read the terminal row and both pre/post-receipt attempt forms in the
+    /// same FDB snapshot. Otherwise publication between lookups could appear
+    /// to have neither a receipt nor an outstanding attempt.
+    pub(crate) async fn active_upload_progress(
+        &self,
+        request: &ActiveFileRequest,
+        route: ActiveLibraryRoute,
+    ) -> Result<ActiveUploadProgress> {
+        let tr = self.db.create_trx()?;
+        let (result, accepting) = Self::original_result_at(&tr, request, route).await?;
+        if let Some(outcome) = result {
+            return Ok(ActiveUploadProgress::Terminal(outcome));
+        }
+        if active_file_attempt_at(&tr, request).await?.is_some() {
+            return Ok(ActiveUploadProgress::Pending);
+        }
+        if !accepting {
+            return Ok(ActiveUploadProgress::Terminal(
+                PublishOutcome::RequestEpochClosed,
+            ));
+        }
+        Ok(ActiveUploadProgress::Ready)
     }
 
     pub async fn reserve_active_file(&self, intent: &ActiveFileIntent) -> Result<PublishOutcome> {
@@ -1631,3 +1673,6 @@ mod tests {
         assert!(!same_attempt(&intent, &takeover));
     }
 }
+
+#[cfg(test)]
+pub(crate) use body_admission::{Segment, SegmentedUpload};
