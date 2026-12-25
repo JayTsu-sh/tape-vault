@@ -192,6 +192,7 @@ impl Worker {
                         &label,
                         self.files.spool_dir(),
                         DriveMoveRecovery::Normal,
+                        None,
                     )
                     .await
                     .map_err(|error| unavailable(format!("{error:?}")))?;

@@ -1,6 +1,7 @@
 use super::tests::{fixture, start_target, target_entries};
 use super::*;
 use crate::ltfs::index::{DirectoryNode, Extent, FileNode, LtfsIndex};
+use crate::managed_catalog::DriveAppendBoundary::{Confirmed, Mounted};
 
 fn source_at(
     root: &std::path::Path,
@@ -1001,9 +1002,16 @@ async fn run_queued_read_plans_require_current_identity_and_exact_layout() {
         .observed_active_volume_index(&serial, volume)
         .await
         .unwrap();
-    c.record_drive_write_space(&serial, route, epoch, current, 8 << 30)
-        .await
-        .unwrap();
+    c.record_drive_write_space(
+        &serial,
+        route,
+        epoch,
+        current,
+        8 << 30,
+        Mounted(current.location.start_block + 2),
+    )
+    .await
+    .unwrap();
     let spec = ActiveUploadSpec {
         pool_id: pool.id,
         path: b"/deferred-body".to_vec(),
@@ -1340,24 +1348,45 @@ async fn run_queued_read_plans_require_current_identity_and_exact_layout() {
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；真实 FDB 与模拟介质执行完整实验延迟索引链路"]
 fn deferred_body_execution_publishes_before_full_and_settles_original() {
+    run_body_fixture(BodyCase::Deferred);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟介质执行普通流式 PUT 与 S4"]
+fn ordinary_stream_publishes_unaligned_body_after_s4() {
+    run_body_fixture(BodyCase::Direct);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟分段持久化后重新挂载并继续写入"]
+fn segments_remount_and_resume_without_rewriting_confirmed_prefix() {
+    run_body_fixture(BodyCase::Segments);
+}
+#[derive(Clone, Copy, PartialEq)]
+enum BodyCase {
+    Deferred,
+    Direct,
+    Segments,
+}
+fn run_body_fixture(case: BodyCase) {
     // Run the combined media paths with the same bounded stack as a drive
     // actor. The large debug futures include real FDB operations and LTFS state.
     std::thread::Builder::new()
-        .name("deferred-body-integration".into())
+        .name("body-integration".into())
         .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
+        .spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(Box::pin(run_deferred_body_execution()))
+                .block_on(Box::pin(run_body_execution(case)))
         })
         .unwrap()
         .join()
         .unwrap();
 }
 
-async fn run_deferred_body_execution() {
+async fn run_body_execution(case: BodyCase) {
     use crate::ltfs::{
         mkltfs::{MkltfsOptions, mkltfs, reset_ltfs_at},
         volume::LtfsVolume,
@@ -1414,7 +1443,7 @@ async fn run_deferred_body_execution() {
             )
             .unwrap();
         }
-        let owner = DriveReadOwner {
+        let mut owner = DriveReadOwner {
             drive: drive.clone(),
             claim: DeviceClaim {
                 node: 1,
@@ -1422,7 +1451,7 @@ async fn run_deferred_body_execution() {
             },
             volume: volume_id,
         };
-        let reservation = owner.claim.reservation();
+        let mut reservation = owner.claim.reservation();
         fence(&device, reservation).unwrap();
         let mut volume = LtfsVolume::mount(&device).unwrap();
         volume.set_reservation_guard(Some(reservation));
@@ -1483,10 +1512,230 @@ async fn run_deferred_body_execution() {
         )
         .unwrap();
         tr.commit().await.unwrap();
-        let epoch = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
-        c.record_drive_write_space(&serial, route, epoch, base.into(), 8 << 30)
+        let mut epoch = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
+        // Tail evidence survives retries but never crosses writer or head.
+        let eod = volume.append_position();
+        let head = crate::managed_catalog::ActiveIndexIdentity::from(base);
+        c.confirm_recovered_writer(&serial, route, epoch, head, eod)
             .await
             .unwrap();
+        c.verify_append_tail(&serial, route, epoch, head, eod)
+            .await
+            .unwrap();
+        let mut other = head;
+        other.sha256[0] ^= 1;
+        assert!(
+            c.verify_append_tail(&serial, route, epoch, other, eod)
+                .await
+                .is_err()
+        );
+        assert!(
+            c.verify_append_tail(&serial, route, epoch, head, eod + 1)
+                .await
+                .is_err()
+        );
+        assert!(
+            c.verify_append_tail(&serial, route, epoch + 1, head, eod)
+                .await
+                .is_err()
+        );
+        assert!(
+            c.record_drive_write_space(&serial, route, epoch, head, 8 << 30, Confirmed(eod + 1))
+                .await
+                .is_err()
+        );
+        for _ in 0..2 {
+            c.record_drive_write_space(&serial, route, epoch, head, 8 << 30, Confirmed(eod))
+                .await
+                .unwrap();
+        }
+        c.verify_append_tail(&serial, route, epoch, head, eod)
+            .await
+            .unwrap();
+        if case != BodyCase::Deferred {
+            let mut data = vec![0x5a; (8 << 20) + 17];
+            data[4 << 20] = 0xa5;
+            let spec = ActiveUploadSpec {
+                pool_id: pool.id,
+                path: b"/ordinary-stream".to_vec(),
+                operation_id: Uuid::new_v4(),
+                expected_version: None,
+                size: data.len() as u64,
+                digest: ContentDigest::Sha256(Sha256::digest(&data).into()),
+            };
+            let intent = c
+                .prepare_active_upload(&serial, route, epoch, barcode, &spec)
+                .await
+                .unwrap();
+            let group = std::slice::from_ref(&intent);
+            c.check_active_write_group(&serial, route, epoch, group)
+                .await
+                .unwrap();
+            // A valid loaded writer and matching namespace are insufficient
+            // when the caller has an obsolete route or certificate.
+            let mut stale = route;
+            stale.certificate_sha256[0] ^= 1;
+            assert!(
+                c.check_active_write_group(&serial, stale, epoch, group)
+                    .await
+                    .is_err()
+            );
+            stale = route;
+            stale.frozen_index ^= 1;
+            assert!(
+                c.check_active_write_group(&serial, stale, epoch, group)
+                    .await
+                    .is_err()
+            );
+            let request = intent.request();
+            use crate::managed_catalog::ActiveUploadProgress;
+            assert_eq!(
+                c.active_upload_progress(&request, route).await.unwrap(),
+                ActiveUploadProgress::Ready
+            );
+            if case == BodyCase::Segments {
+                Box::pin(crate::daemon::media_write::fixture_segments(
+                    &c,
+                    volume,
+                    &device,
+                    intent,
+                    data,
+                    route,
+                    || {
+                        library.reset_drive(0);
+                        assert!(
+                            crate::scsi::reservation::verify_holder_without_ua_retry(
+                                &device,
+                                reservation
+                            )
+                            .is_err()
+                        );
+                        device.fixture_set_execution_guard(Some((owner.claim.round, 43)));
+                        fence(&device, reservation).unwrap();
+                    },
+                ))
+                .await;
+                assert_eq!(
+                    c.active_upload_result(&request, route).await.unwrap(),
+                    Some(PublishOutcome::AlreadyApplied(1))
+                );
+                std::fs::remove_dir_all(root).unwrap();
+                return;
+            }
+            c.remember_s3_upload_metadata(
+                route,
+                epoch,
+                &request,
+                &crate::ltfs::volume::FileMetadata::replacement(vec![]),
+            )
+            .await
+            .unwrap();
+            Box::pin(crate::daemon::media_write::fixture_stream_commit(
+                &c, volume, intent, data, route,
+            ))
+            .await;
+            assert_eq!(
+                c.active_upload_progress(&request, route).await.unwrap(),
+                ActiveUploadProgress::Terminal(PublishOutcome::AlreadyApplied(1))
+            );
+            let mut wrong = request.clone();
+            wrong.expected_size += 1;
+            assert_eq!(
+                c.active_upload_progress(&wrong, route).await.unwrap(),
+                ActiveUploadProgress::Terminal(PublishOutcome::OperationConflict)
+            );
+            assert_eq!(
+                c.active_upload_result(&request, route).await.unwrap(),
+                Some(PublishOutcome::AlreadyApplied(1))
+            );
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        }
+        if group && hot {
+            // An actual reset loses PR and position. Only the new claim can
+            // recover the original FDB head and proceed with the batch below.
+            drop(volume);
+            library.reset_drive(0);
+            assert!(
+                crate::scsi::reservation::verify_holder_without_ua_retry(&device, reservation)
+                    .is_err()
+            );
+            let mut successor = owner.clone();
+            successor.claim.round += 1;
+            let tr = c.db.create_trx().unwrap();
+            store(
+                &tr,
+                &owner_key(namespace, &serial, &drive),
+                Record {
+                    claim: successor.claim,
+                    phase: Phase::Reading { volume: volume_id },
+                    densities: 1,
+                    write_densities: 1,
+                    write_after_unix_ms: None,
+                    recall_mount: None,
+                    identity_wait: false,
+                },
+            )
+            .unwrap();
+            tr.commit().await.unwrap();
+            let new_key = successor.claim.reservation();
+            device.fixture_set_execution_guard(Some((successor.claim.round, 43)));
+            fence(&device, new_key).unwrap();
+            let next = c
+                .bind_volume_writer(&serial, route, &successor)
+                .await
+                .unwrap();
+            assert_ne!(epoch, next);
+            assert!(
+                c.verify_append_tail(&serial, route, epoch, head, eod)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                c.verify_append_tail(&serial, route, next, head, eod)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                c.confirm_recovered_writer(&serial, route, next, head, eod + 1)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                c.record_drive_write_space(&serial, route, next, head, 8 << 30, Mounted(eod))
+                    .await
+                    .is_err()
+            );
+            volume = LtfsVolume::mount(&device).unwrap();
+            volume.set_reservation_guard(Some(new_key));
+            assert_eq!(
+                ActiveIndexIdentity::from(volume.verified_committed_index_construct().unwrap()),
+                head
+            );
+            assert_eq!(volume.append_position(), eod);
+            c.confirm_recovered_writer(&serial, route, next, head, volume.append_position())
+                .await
+                .unwrap();
+            assert!(
+                c.record_drive_write_space(&serial, route, next, head, 8 << 30, Mounted(eod + 1))
+                    .await
+                    .is_err()
+            );
+            c.record_drive_write_space(&serial, route, next, head, 8 << 30, Confirmed(eod))
+                .await
+                .unwrap();
+            c.verify_append_tail(&serial, route, next, head, eod)
+                .await
+                .unwrap();
+            assert!(
+                c.verify_append_tail(&serial, route, epoch, head, eod)
+                    .await
+                    .is_err()
+            );
+            epoch = next;
+            reservation = new_key;
+            owner = successor;
+        }
         if group {
             let batch = Uuid::new_v4();
             let mut start = volume.body_append_start().unwrap();
@@ -1546,10 +1795,28 @@ async fn run_deferred_body_execution() {
                     .unwrap()
                     .is_none()
             );
+            crate::daemon::check_interrupted_spool(
+                &c,
+                route,
+                &root,
+                &intents[0],
+                &sources[0],
+                false,
+            )
+            .await;
             let initial = if hot { 3 } else { member_count };
             c.reserve_active_deferred_group(&admissions[..initial])
                 .await
                 .unwrap();
+            crate::daemon::check_interrupted_spool(
+                &c,
+                route,
+                &root,
+                &intents[0],
+                &sources[0],
+                true,
+            )
+            .await;
             assert!(
                 c.reserve_active_deferred_group(&admissions[..1])
                     .await
@@ -2453,9 +2720,16 @@ async fn run_deferred_body_execution() {
                 // A no-file Full maintenance generation is a valid physical
                 // baseline for the next deferred body, but not a new copy source.
                 mounted.set_reservation_guard(Some(reservation));
-                c.record_drive_write_space(&serial, route, epoch, full, 8 << 30)
-                    .await
-                    .unwrap();
+                c.record_drive_write_space(
+                    &serial,
+                    route,
+                    epoch,
+                    full,
+                    8 << 30,
+                    Mounted(mounted.append_position()),
+                )
+                .await
+                .unwrap();
                 let next_spec = ActiveUploadSpec {
                     path: b"/after-maintenance".to_vec(),
                     operation_id: Uuid::new_v4(),
@@ -2857,9 +3131,16 @@ async fn run_direct_replica_members() {
         .unwrap();
         tr.commit().await.unwrap();
         let epoch = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
-        c.record_drive_write_space(&serial, route, epoch, base.into(), 8 << 30)
-            .await
-            .unwrap();
+        c.record_drive_write_space(
+            &serial,
+            route,
+            epoch,
+            base.into(),
+            8 << 30,
+            Mounted(volume.append_position()),
+        )
+        .await
+        .unwrap();
         drop(volume);
         members.push(ReplicatedPoolMember {
             library_serial: serial.clone(),
@@ -3116,9 +3397,16 @@ async fn run_direct_replica_members() {
     let mut volume = LtfsVolume::mount(&device).unwrap();
     volume.set_reservation_guard(Some(reservation));
     let start = volume.body_append_start().unwrap();
-    c.record_drive_write_space(serial, *route, *epoch, start.index.into(), 8 << 30)
-        .await
-        .unwrap();
+    c.record_drive_write_space(
+        serial,
+        *route,
+        *epoch,
+        start.index.into(),
+        8 << 30,
+        Mounted(start.block),
+    )
+    .await
+    .unwrap();
     let admission =
         BodyAppendAdmission::new_deferred_group(*route, Uuid::new_v4(), &start, &intent).unwrap();
     c.reserve_active_deferred_group(std::slice::from_ref(&admission))

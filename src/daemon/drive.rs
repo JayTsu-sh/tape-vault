@@ -202,6 +202,27 @@ impl DriveRecovery {
     }
 }
 
+impl ActiveDrive {
+    fn finish_catalog_read(
+        &mut self,
+        saved: Option<super::media_read::ReadSession>,
+        start: Option<u64>,
+        route: crate::managed_catalog::ActiveLibraryRoute,
+        success: bool,
+    ) {
+        if let Some(writer) = self.session.as_mut()
+            && writer.confirmed_eod().is_some()
+            && (!success
+                || !saved
+                    .as_ref()
+                    .is_some_and(|read| read.retain_append(writer, &self.device, start, route)))
+        {
+            self.session = None;
+        }
+        self.read_session = saved;
+    }
+}
+
 struct ActiveDrive {
     suspended: Option<SuspendedMount>,
     unsent_recall: Option<crate::managed_catalog::DriveRecall>,
@@ -868,13 +889,38 @@ impl Worker {
             }
         }
         verify_identity(&active.device, recall_mount)?;
-        self.recover_writer(active, permission, &owner, recall_mount)
-            .await?;
-        let checked = super::executor::operation_guard::Guard::new(&active.device, || {
+        let mut captured = None;
+        self.recover_writer(
+            active,
+            permission,
+            &owner,
+            recall_mount,
+            matches!(recovery, DriveMoveRecovery::Normal).then_some(&mut captured),
+        )
+        .await?;
+        let key = active.claim.reservation();
+        let check = || {
             verify_identity(&active.device, recall_mount)?;
-            reservation::verify_holder_without_ua_retry(&active.device, active.claim.reservation())
-        });
-        let index = self
+            reservation::verify_holder_without_ua_retry(&active.device, key)
+        };
+        let session = active
+            .session
+            .take()
+            .filter(|_| active.writer.is_some() && matches!(recovery, DriveMoveRecovery::Normal));
+        let checked = if session.is_some() {
+            super::executor::operation_guard::Guard::new_bracketed_read(&active.device, check)
+        } else {
+            super::executor::operation_guard::Guard::new(&active.device, check)
+        };
+        let candidate = match session {
+            Some(session) => session.begin_append_verification(&checked, key, &label)?,
+            None => None,
+        };
+        let records = match (&candidate, &captured) {
+            (Some(candidate), Some(captured)) => candidate.predecessor_records(captured)?,
+            _ => None,
+        };
+        let (index, proof) = self
             .reader_on(&checked, active.claim, permission)
             .verify_loaded_drive(
                 &owner,
@@ -882,10 +928,21 @@ impl Worker {
                 &label,
                 self.files.spool_dir(),
                 recovery,
+                records,
             )
             .await?;
         checked.verify_proof()?;
         if let Some(epoch) = active.writer {
+            let session = candidate
+                .map(|candidate| {
+                    let head = candidate.head();
+                    if crate::managed_catalog::ActiveIndexIdentity::from(head) != index {
+                        return Err(TapeError::ReadIntegrity("接管恢复的索引与 FDB 不一致"));
+                    }
+                    candidate.finish(&checked, key, head, &proof)
+                })
+                .transpose()?;
+            checked.verify_proof()?;
             control
                 .catalog
                 .record_loaded_tape_monitor(
@@ -901,9 +958,16 @@ impl Worker {
                 .map_err(catalog)?;
             control
                 .catalog
-                .confirm_recovered_writer(&control.serial, control.route, epoch, owner.volume)
+                .confirm_recovered_writer(
+                    &control.serial,
+                    control.route,
+                    epoch,
+                    index,
+                    proof.dp_eod,
+                )
                 .await
                 .map_err(catalog)?;
+            active.session = session;
         }
         checked.verify_proof()?;
         Ok(DriveRecovery::Volume(owner))
@@ -1818,6 +1882,7 @@ impl Worker {
                             .begin_device_activity(round)
                             .map_err(|e| ReadError::Busy(e.to_string()))?;
                         let expected = drive.owner.clone().expect("verified owner");
+                        let read_start = drive.device.session_epoch();
                         let mut saved = drive.read_session.take();
                         let label = drive.recalled_label.take();
                         let result = runtime.block_on(async {
@@ -1862,7 +1927,12 @@ impl Worker {
                             }
                             result
                         });
-                        drive.read_session = saved;
+                        drive.finish_catalog_read(
+                            saved,
+                            read_start,
+                            self.control.route,
+                            matches!(&result, Ok(true)),
+                        );
                         result.map_err(|error| match error {
                             TapeError::Io(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
                                 ReadError::Failed(error.to_string())
@@ -1943,6 +2013,7 @@ impl Worker {
                         let _activity = permit
                             .begin_device_activity(round)
                             .map_err(|e| ReadError::Busy(e.to_string()))?;
+                        let read_start = drive.device.session_epoch();
                         let mut saved = drive.read_session.take();
                         let label = drive.recalled_label.take();
                         let result = runtime.block_on(async {
@@ -1976,7 +2047,12 @@ impl Worker {
                             .await;
                             result
                         });
-                        drive.read_session = saved;
+                        drive.finish_catalog_read(
+                            saved,
+                            read_start,
+                            self.control.route,
+                            matches!(&result, Ok(Some(_))),
+                        );
                         result
                             .map_err(|error| match error {
                                 TapeError::LocalCapacity { .. } | TapeError::LocalSpace { .. } => {

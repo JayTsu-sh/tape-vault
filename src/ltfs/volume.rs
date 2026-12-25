@@ -233,6 +233,11 @@ pub(crate) struct BodyBatchStart {
     pub reservation: crate::scsi::reservation::ReservationKey,
 }
 
+#[cfg(feature = "fdb")]
+mod recovered_append;
+#[cfg(feature = "fdb")]
+pub(crate) use recovered_append::Takeover;
+
 pub struct LtfsVolume<'a> {
     device: &'a dyn crate::scsi::transport::ScsiTransport,
     drive: TapeDrive<'a>,
@@ -243,6 +248,11 @@ pub struct LtfsVolume<'a> {
     /// 已发布的已提交视图（S5）：list/read/index() 只服务它。
     index: LtfsIndex,
     committed_construct: CommittedIndexConstruct,
+    mount_chain: Vec<recovery::IndexEvidence>,
+    #[cfg(feature = "fdb")]
+    commit_vcr: Option<Bytes>,
+    #[cfg(feature = "fdb")]
+    append_witness: Option<recovered_append::Witness>,
     block_size: u32,
     /// 顺序文件流复用对齐缓冲；借用切片写入不分配它。
     write_buffer: Option<crate::scsi::buffer::TransferBuffer>,
@@ -297,6 +307,8 @@ impl CleanDeferredWitness {
 pub(crate) struct VolumeSession {
     identity: String,
     epoch: u64,
+    #[cfg(feature = "fdb")]
+    recovered_append: Option<recovered_append::Witness>,
     #[cfg(feature = "hardware-fault-tests")]
     deferred_witness: Option<CleanDeferredWitness>,
     label: LtfsLabel,
@@ -305,6 +317,7 @@ pub(crate) struct VolumeSession {
     /// 已发布的已提交视图（S5）：list/read/index() 只服务它。
     index: LtfsIndex,
     committed_construct: CommittedIndexConstruct,
+    mount_chain: Vec<recovery::IndexEvidence>,
     block_size: u32,
     /// 顺序文件流复用对齐缓冲；借用切片写入不分配它。
     write_buffer: Option<crate::scsi::buffer::TransferBuffer>,
@@ -426,6 +439,12 @@ impl VolumeSession {
         device: &'a dyn crate::scsi::transport::ScsiTransport,
         key: crate::scsi::reservation::ReservationKey,
     ) -> Result<LtfsVolume<'a>> {
+        #[cfg(feature = "fdb")]
+        if self.recovered_append.is_some() {
+            return Err(TapeError::ReadIntegrity(
+                "追加会话必须先核对 FDB 与实际卷尾",
+            ));
+        }
         self.resume_with_guard(device, key, false)
     }
 
@@ -464,6 +483,11 @@ impl VolumeSession {
             working: self.working,
             index: self.index,
             committed_construct: self.committed_construct,
+            mount_chain: self.mount_chain,
+            #[cfg(feature = "fdb")]
+            commit_vcr: None,
+            #[cfg(feature = "fdb")]
+            append_witness: None,
             block_size: self.block_size,
             write_buffer: self.write_buffer,
             read_buffer: self.read_buffer,
@@ -870,12 +894,15 @@ impl<'a> LtfsVolume<'a> {
         Some(VolumeSession {
             identity: self.device.identity().to_owned(),
             epoch: self.device.session_epoch()?,
+            #[cfg(feature = "fdb")]
+            recovered_append: self.append_witness,
             #[cfg(feature = "hardware-fault-tests")]
             deferred_witness: None,
             label: self.label,
             working: self.working,
             index: self.index,
             committed_construct: self.committed_construct,
+            mount_chain: self.mount_chain,
             block_size: self.block_size,
             write_buffer: self.write_buffer,
             read_buffer: self.read_buffer,
@@ -955,6 +982,7 @@ impl<'a> LtfsVolume<'a> {
         let mut volume = Self::mount_inner_observed(
             device,
             &probe,
+            None,
             MountEvidence::Fresh,
             &RecoveryBudget::default(),
             false,
@@ -1022,6 +1050,7 @@ impl<'a> LtfsVolume<'a> {
         Self::mount_inner_observed(
             device,
             device,
+            None,
             evidence,
             budget,
             verify_history,
@@ -1032,6 +1061,7 @@ impl<'a> LtfsVolume<'a> {
     fn mount_inner_observed(
         device: &'a dyn crate::scsi::transport::ScsiTransport,
         observer: &dyn crate::scsi::transport::ScsiTransport,
+        capture: Option<&mut recovery::TakeoverRecords>,
         evidence: MountEvidence,
         budget: &RecoveryBudget,
         verify_history: bool,
@@ -1052,6 +1082,7 @@ impl<'a> LtfsVolume<'a> {
         );
 
         // 2. D02 恢复协议：末索引、尾部、链、追加位置
+        let mut mount_chain = Vec::new();
         let report = if verify_history {
             recovery::recover(observer, &label, budget)?
         } else {
@@ -1061,6 +1092,8 @@ impl<'a> LtfsVolume<'a> {
                 budget,
                 preserve_capacity_error,
                 preflight_dp,
+                capture,
+                |entry| mount_chain.push(entry),
             )?
         };
         if let Some(reason) = report.restricted_reason() {
@@ -1143,6 +1176,11 @@ impl<'a> LtfsVolume<'a> {
             working: index.clone(),
             index,
             committed_construct,
+            mount_chain,
+            #[cfg(feature = "fdb")]
+            commit_vcr: None,
+            #[cfg(feature = "fdb")]
+            append_witness: None,
             block_size,
             write_buffer: None,
             read_buffer: std::cell::RefCell::new(None),
@@ -1227,6 +1265,7 @@ impl<'a> LtfsVolume<'a> {
     /// 为 P0 与 P1 写入 VCI（各自的最新索引位置）。驱动器不提供 VCR 时跳过并记录。
     fn write_vci_all(&self, p1_index_block: u64, checkpoint: bool) -> Result<()> {
         self.write_vci_all_mode(p1_index_block, checkpoint, false)
+            .map(|_| ())
     }
 
     fn write_vci_all_mode(
@@ -1234,7 +1273,7 @@ impl<'a> LtfsVolume<'a> {
         p1_index_block: u64,
         checkpoint: bool,
         strict: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<Bytes>> {
         let Some(vcr) = (if strict {
             self.mam.read_vcr_deferred()
         } else {
@@ -1242,11 +1281,11 @@ impl<'a> LtfsVolume<'a> {
         })?
         else {
             debug!("驱动器未提供 VCR，跳过 VCI 更新");
-            return Ok(());
+            return Ok(None);
         };
         if !super::mam::vcr_is_valid(&vcr) {
             debug!("VCR 无效（全 0/全 1），跳过 VCI 更新");
-            return Ok(());
+            return Ok(None);
         }
         let ip = if checkpoint {
             Some((self.working.generation, P0_INDEX_BLOCK))
@@ -1273,7 +1312,7 @@ impl<'a> LtfsVolume<'a> {
                 mam.write_vci(&vci)?;
             }
         }
-        Ok(())
+        Ok(Some(vcr))
     }
 
     fn reject_deferred_ordinary(&self) -> Result<()> {
@@ -3358,6 +3397,11 @@ impl<'a> LtfsVolume<'a> {
         self.reservation_guard = key;
     }
 
+    #[cfg(feature = "fdb")]
+    pub(crate) fn hash_policy(&self) -> HashPolicy {
+        self.hash_policy
+    }
+
     pub fn set_hash_policy(&mut self, policy: HashPolicy) {
         self.hash_policy = policy;
     }
@@ -3774,6 +3818,20 @@ impl<'a> LtfsVolume<'a> {
     /// An admitted managed upload has a known length. Batch only entire
     /// 512 KiB records; restore variable mode before any trailing record.
     #[cfg(feature = "fdb")]
+    pub(crate) fn append_managed_blocks(
+        &mut self,
+        path: &str,
+        source: &mut impl BlockSource,
+        metadata: Option<&FileMetadata>,
+        size: u64,
+        batch_cap_mib: usize,
+    ) -> Result<u64> {
+        let fixed = managed_write_batch_bytes(self.block_size, size, batch_cap_mib)
+            .map(|bytes| (size, bytes));
+        self.append_blocks(path, source, &[], metadata, fixed)
+    }
+
+    #[cfg(feature = "fdb")]
     pub(crate) fn append_managed_file<R: Read>(
         &mut self,
         path: &str,
@@ -3858,7 +3916,25 @@ impl<'a> LtfsVolume<'a> {
         self.check_reservation_guard()?;
 
         // 1. 实时核验 P1 write head，仅在位置不同或不精确时定位。
+        #[cfg(feature = "fdb")]
+        let locating = fixed.map(|_| std::time::Instant::now());
         self.drive.locate_if_needed(1, self.p1_write_head)?;
+        #[cfg(feature = "fdb")]
+        let located = std::time::Instant::now();
+        #[cfg(feature = "fdb")]
+        let mut input_time = std::time::Duration::ZERO;
+        #[cfg(feature = "fdb")]
+        let mut write_time = std::time::Duration::ZERO;
+        #[cfg(feature = "fdb")]
+        let mut recycle_time = std::time::Duration::ZERO;
+        #[cfg(feature = "fdb")]
+        let mut writes = 0u64;
+        #[cfg(feature = "fdb")]
+        let mut first_write_time = std::time::Duration::ZERO;
+        #[cfg(feature = "fdb")]
+        let mut last_write = located;
+        #[cfg(feature = "fdb")]
+        let mut batches = FixedWriteTiming::default();
 
         // 2. 源提供完整记录；内存切片无需额外复制。
         let start_block = self.p1_write_head;
@@ -3915,16 +3991,33 @@ impl<'a> LtfsVolume<'a> {
                         let transfer = (|| {
                             while complete_bytes != 0 {
                                 let used = complete_bytes.min(batch_bytes as u64) as usize;
-                                source.fill_fixed_batch(
-                                    &mut buffer.as_mut_slice()[..used],
-                                    record_bytes,
-                                )?;
-                                self.drive.write_fixed_batch(&buffer.as_slice()[..used])?;
+                                let reading = std::time::Instant::now();
+                                source.fill_fixed_batch(&mut buffer, used, record_bytes)?;
+                                let writing = std::time::Instant::now();
+                                input_time += writing - reading;
+                                if let Err(error) = self.drive.write_fixed_batch(&buffer.as_slice()[..used]) {
+                                    log::warn!(
+                                        "正文固定批次未确认 volume={} batch={} preceding_bytes={} block={} bytes={} guarded_us={} error={}",
+                                        self.label.volume_uuid, writes + 1, byte_count, cur_block,
+                                        used, writing.elapsed().as_micros(), error,
+                                    );
+                                    return Err(error);
+                                }
+                                last_write = std::time::Instant::now();
+                                if writes == 0 {
+                                    first_write_time = last_write - writing;
+                                }
+                                if writes != 0 && used == batch_bytes {
+                                    batches.record(writes + 1, last_write - writing);
+                                }
+                                write_time += last_write - writing;
+                                writes += 1;
                                 written.send((buffer, used)).map_err(|_| stopped())?;
                                 buffer = match standby.take() {
                                     Some(buffer) => buffer,
                                     None => available.recv().map_err(|_| stopped())?,
                                 };
+                                recycle_time += last_write.elapsed();
                                 complete_bytes -= used as u64;
                                 byte_count += used as u64;
                                 cur_block += (used / record_bytes) as u64;
@@ -3955,6 +4048,8 @@ impl<'a> LtfsVolume<'a> {
         }
 
         loop {
+            #[cfg(feature = "fdb")]
+            let reading = locating.map(|_| std::time::Instant::now());
             let block = match source.next_block() {
                 Ok(Some(block)) => block,
                 Ok(None) => break,
@@ -3963,6 +4058,12 @@ impl<'a> LtfsVolume<'a> {
                     return Err(e);
                 }
             };
+            #[cfg(feature = "fdb")]
+            let writing = reading.map(|reading| {
+                let now = std::time::Instant::now();
+                input_time += now - reading;
+                now
+            });
             let written = match self.drive.write_block(block) {
                 Ok(n) => n,
                 Err(e) => {
@@ -3970,6 +4071,15 @@ impl<'a> LtfsVolume<'a> {
                     return Err(e);
                 }
             };
+            #[cfg(feature = "fdb")]
+            if let Some(writing) = writing {
+                last_write = std::time::Instant::now();
+                if writes == 0 {
+                    first_write_time = last_write - writing;
+                }
+                write_time += last_write - writing;
+                writes += 1;
+            }
             if written != block.len() {
                 let err = TapeError::InvalidResponse {
                     expected: block.len(),
@@ -3988,6 +4098,27 @@ impl<'a> LtfsVolume<'a> {
             cur_block += 1;
         }
 
+        #[cfg(feature = "fdb")]
+        if let Some(locating) = locating {
+            log::info!(
+                "正文写入计时 volume={} bytes={} writes={} locate_us={} body_us={} input_us={} guarded_write_us={} recycle_us={} first_write_us={} following_full_batches={} following_full_us={} slow_90ms={} max_batch={} max_batch_us={}",
+                self.label.volume_uuid,
+                byte_count,
+                writes,
+                (located - locating).as_micros(),
+                (last_write - located).as_micros(),
+                input_time.as_micros(),
+                write_time.as_micros(),
+                recycle_time.as_micros(),
+                first_write_time.as_micros(),
+                batches.count,
+                batches.elapsed.as_micros(),
+                batches.slow,
+                batches.longest_index,
+                batches.longest.as_micros(),
+            );
+        }
+
         if byte_count == 0 {
             // 空文件：不写任何 block，但在 index 里仍要登记 name + 0 length
             debug!("append 空文件: {}", path);
@@ -3996,7 +4127,28 @@ impl<'a> LtfsVolume<'a> {
         // 3. 更新 p1_write_head（尚未写 FM；FM 只在 commit 时写一次）
         self.p1_write_head = cur_block;
 
-        // 4. 注册到 index
+        self.register_appended_file(
+            path,
+            start_block,
+            byte_count,
+            xattrs,
+            preserved,
+            md5,
+            sha256,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_appended_file(
+        &mut self,
+        path: &str,
+        start_block: u64,
+        byte_count: u64,
+        xattrs: &[(&str, &str)],
+        preserved: Option<&FileMetadata>,
+        md5: Option<Md5>,
+        sha256: Option<Sha256>,
+    ) -> Result<u64> {
         self.working.highest_file_uid += 1;
         let uid = self.working.highest_file_uid;
         let now = crate::ltfs::label::ltfs_time_now();
@@ -4391,8 +4543,14 @@ impl<'a> LtfsVolume<'a> {
             self.drive.write_filemark(0)
         }
         .map_err(|e| ("barrier", e))?;
-        self.write_vci_all_mode(p1_index_block, checkpoint, strict)
+        let _vcr = self
+            .write_vci_all_mode(p1_index_block, checkpoint, strict)
             .map_err(|e| ("vci", e))?;
+        #[cfg(feature = "fdb")]
+        {
+            self.commit_vcr = _vcr.filter(|_| !checkpoint && !strict);
+            self.append_witness = None;
+        }
         if strict {
             let key = self.reservation_guard.ok_or_else(|| {
                 (
@@ -4577,10 +4735,35 @@ impl<'a> LtfsVolume<'a> {
     }
 }
 
+/// Guarded latency of full fixed batches after startup. Excludes partial
+/// records, mode changes and the short tail. Never used as recovery proof.
+#[cfg(feature = "fdb")]
+#[derive(Default)]
+struct FixedWriteTiming {
+    count: u64,
+    elapsed: std::time::Duration,
+    slow: u64,
+    longest_index: u64,
+    longest: std::time::Duration,
+}
+
+#[cfg(feature = "fdb")]
+impl FixedWriteTiming {
+    fn record(&mut self, index: u64, elapsed: std::time::Duration) {
+        self.count += 1;
+        self.elapsed += elapsed;
+        self.slow += u64::from(elapsed >= std::time::Duration::from_millis(90));
+        if self.count == 1 || elapsed > self.longest {
+            self.longest = elapsed;
+            self.longest_index = index;
+        }
+    }
+}
+
 /// Use a fixed transfer only when there are at least four complete batches
 /// to amortize block-mode setup and restoration. The override sets a cap.
 #[cfg(feature = "fdb")]
-fn managed_write_batch_bytes(
+pub(crate) fn managed_write_batch_bytes(
     record_bytes: u32,
     length: u64,
     batch_cap_mib: usize,
@@ -4596,12 +4779,17 @@ fn managed_write_batch_bytes(
         .find(|bytes| length >= (4 * bytes) as u64)
 }
 
-trait BlockSource {
+pub(crate) trait BlockSource {
     fn next_block(&mut self) -> Result<Option<&[u8]>>;
 
     #[cfg(feature = "fdb")]
-    fn fill_fixed_batch(&mut self, buffer: &mut [u8], record_bytes: usize) -> Result<()> {
-        for record in buffer.chunks_exact_mut(record_bytes) {
+    fn fill_fixed_batch(
+        &mut self,
+        buffer: &mut crate::scsi::buffer::TransferBuffer,
+        used: usize,
+        record_bytes: usize,
+    ) -> Result<()> {
+        for record in buffer.as_mut_slice()[..used].chunks_exact_mut(record_bytes) {
             let block = self
                 .next_block()?
                 .ok_or_else(|| TapeError::Ltfs("上传正文在固定块批次中提前结束".into()))?;
@@ -4646,10 +4834,15 @@ impl<R: Read> BlockSource for StreamBlocks<'_, R> {
     }
 
     #[cfg(feature = "fdb")]
-    fn fill_fixed_batch(&mut self, buffer: &mut [u8], _record_bytes: usize) -> Result<()> {
+    fn fill_fixed_batch(
+        &mut self,
+        buffer: &mut crate::scsi::buffer::TransferBuffer,
+        used: usize,
+        _record_bytes: usize,
+    ) -> Result<()> {
         // An admitted fixed batch consists entirely of full records. Read
         // directly into the aligned device buffer, with no intermediate record copy.
-        self.reader.read_exact(buffer)?;
+        self.reader.read_exact(&mut buffer.as_mut_slice()[..used])?;
         Ok(())
     }
 }
@@ -5006,3 +5199,6 @@ fn write_bytes_in_blocks(drive: &TapeDrive<'_>, data: &[u8], block_size: usize) 
 
 #[cfg(all(test, feature = "fdb"))]
 mod commit_tests;
+
+#[cfg(all(feature = "fdb", test))]
+mod segment_recovery;

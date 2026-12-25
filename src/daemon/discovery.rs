@@ -346,6 +346,19 @@ pub trait DeviceProviderFactory: Send + Sync {
         single_scoped_device(self.build_provider(spec)?.open_all()?)
     }
 
+    /// Open a single drive for the runtime actor. Providers that have not
+    /// proved the FC nexus during this open must perform the full query.
+    #[cfg(feature = "fdb")]
+    fn open_actor_drive(
+        &self,
+        spec: &DynamicDeviceSpec,
+        requires_fc: bool,
+    ) -> Result<Box<dyn ScsiTransport + Send>> {
+        let device = self.open_scoped(spec)?;
+        require_drive_nexus(device.as_ref(), requires_fc)?;
+        Ok(device)
+    }
+
     #[cfg(feature = "fdb")]
     fn open_scoped_read_until(
         &self,
@@ -360,6 +373,15 @@ pub trait DeviceProviderFactory: Send + Sync {
             deadline: Some(deadline),
         }))
     }
+}
+
+#[cfg(feature = "fdb")]
+fn require_drive_nexus(device: &dyn ScsiTransport, requires_fc: bool) -> Result<()> {
+    if (requires_fc || device.has_fc_path()) && reservation::FcPrNexus::try_read(device)?.is_none()
+    {
+        return Err(TapeError::NotReady("驱动器缺少可核验的 FC 注册路径".into()));
+    }
+    Ok(())
 }
 
 fn single_scoped_device(mut devices: Vec<ManagedDevice>) -> Result<Box<dyn ScsiTransport + Send>> {
@@ -686,7 +708,7 @@ fn open_targets_with_explicit_paths(
                     .fc_target_port
                     .as_ref()
                     .map_err(|e| TapeError::NotReady(e.to_string()))?
-                    && !reservation::FcPrNexus::try_read(dev.as_ref())?
+                    && !reservation::FcPrNexus::try_read_after_inquiry(dev.as_ref(), Some(&inq))?
                         .is_some_and(|n| *port == format!("0x{:016x}", n.target))
                 {
                     return Err(TapeError::NotReady(format!(
@@ -1715,9 +1737,47 @@ impl SgDeviceProviderFactory {
     }
 }
 
+#[cfg(feature = "fdb")]
+fn recheck_drive_ports(device: &dyn ScsiTransport, target: u64) -> Result<()> {
+    if target == 0
+        || !device.pr_initiator_port().is_some_and(|port| port != 0)
+        || !device
+            .pr_target_port()
+            .is_some_and(|port| port.wwpn == target)
+    {
+        return Err(TapeError::OwnershipLost {
+            device: device.identity().into(),
+            detail: "驱动器 FC 路径在打开后变化".into(),
+        });
+    }
+    Ok(())
+}
+
 impl DeviceProviderFactory for SgDeviceProviderFactory {
     fn build_provider(&self, spec: &DynamicDeviceSpec) -> Result<Box<dyn DeviceProvider>> {
         Ok(Box::new(Self::scoped_provider(spec)?))
+    }
+
+    #[cfg(feature = "fdb")]
+    fn open_actor_drive(
+        &self,
+        spec: &DynamicDeviceSpec,
+        requires_fc: bool,
+    ) -> Result<Box<dyn ScsiTransport + Send>> {
+        if spec.changer_serial.is_some() || spec.drive_serials.len() != 1 {
+            return Err(TapeError::NotReady("驱动器运行时须指定单台驱动器".into()));
+        }
+        let device = self.open_scoped(spec)?;
+        // Only the SG drive path reaches this point with an opened WWPN.
+        // open_targets_with_explicit_paths already verified the initiator,
+        // target and RTPI against live VPD on this exact fd. Recheck sysfs
+        // after the snapshot check, without issuing INQUIRY and 83h twice.
+        // This observation never supplies a PR fence or crosses opens.
+        match device.opened_fc_target() {
+            Some(target) => recheck_drive_ports(device.as_ref(), target)?,
+            None => require_drive_nexus(device.as_ref(), requires_fc)?,
+        }
+        Ok(device)
     }
 
     #[cfg(feature = "fdb")]
@@ -3070,6 +3130,110 @@ impl NodeDeviceDiscovery for SimNodeDiscovery {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn sg_drive_probe_checks_live_identity_once_and_rejects_changed_ports() {
+        use crate::scsi::{sense::SenseInfo, transport::FcTargetPort};
+
+        const PORT: u64 = 0x5000_e111_7018_605d;
+        struct Drive {
+            commands: Arc<Mutex<Vec<u8>>>,
+            initiator: Option<u64>,
+            target: Option<u64>,
+        }
+        impl ScsiTransport for Drive {
+            fn identity(&self) -> &str {
+                "probe-test"
+            }
+            fn opened_fc_target(&self) -> Option<u64> {
+                Some(PORT)
+            }
+            fn pr_initiator_port(&self) -> Option<u64> {
+                self.initiator
+            }
+            fn pr_target_port(&self) -> Option<FcTargetPort> {
+                Some(FcTargetPort {
+                    wwpn: self.target?,
+                    relative_id: None,
+                })
+            }
+            fn execute_read(&self, cdb: &[u8], buf: &mut [u8], _: u32) -> Result<ScsiResult> {
+                assert_eq!(cdb[0], 0x12);
+                self.commands.lock().unwrap().push(cdb[2]);
+                let data = match cdb[2] {
+                    0 => {
+                        let mut standard = vec![b' '; 36];
+                        standard[0] = 1;
+                        standard[4] = 31;
+                        standard
+                    }
+                    0x80 => vec![1, 0x80, 0, 2, b'D', b'1'],
+                    0x83 => {
+                        let mut page = vec![1, 0x83, 0, 20, 1, 0x93, 0, 8];
+                        page.extend(PORT.to_be_bytes());
+                        page.extend([1, 0x94, 0, 4, 0, 0, 0, 2]);
+                        page
+                    }
+                    _ => unreachable!(),
+                };
+                buf[..data.len()].copy_from_slice(&data);
+                Ok(ScsiResult {
+                    status: 0,
+                    sense: SenseInfo::from_bytes(&[]),
+                    transferred: data.len(),
+                    duration_ms: 0,
+                })
+            }
+            fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+                unreachable!()
+            }
+            fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+                unreachable!()
+            }
+        }
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        for _ in 0..2 {
+            commands.lock().unwrap().clear();
+            let log = Arc::clone(&commands);
+            let targets = vec![ProbeTarget {
+                device_path: "/dev/sg-test".into(),
+                cached_serial: Some("D1".into()),
+                serial_confirmed: true,
+                fc_target_port: Ok(Some(format!("0x{PORT:016x}"))),
+                sg_identity: None,
+                open: Box::new(move || {
+                    Ok(Box::new(Drive {
+                        commands: log,
+                        initiator: Some(9),
+                        target: Some(PORT),
+                    }))
+                }),
+            }];
+            let device = single_scoped_device(
+                open_targets(targets, &DynamicDeviceSpec::drive("D1"), None).unwrap(),
+            )
+            .unwrap();
+            recheck_drive_ports(device.as_ref(), device.opened_fc_target().unwrap()).unwrap();
+            assert_eq!(*commands.lock().unwrap(), [0, 0x80, 0x83]);
+        }
+        for (initiator, target) in [
+            (None, Some(PORT)),
+            (Some(0), Some(PORT)),
+            (Some(9), None),
+            (Some(9), Some(PORT + 1)),
+        ] {
+            let drive = Drive {
+                commands: commands.clone(),
+                initiator,
+                target,
+            };
+            assert!(matches!(
+                recheck_drive_ports(&drive, PORT),
+                Err(TapeError::OwnershipLost { .. })
+            ));
+        }
+    }
+
     #[cfg(feature = "fdb")]
     #[test]
     fn implicit_fc_drive_still_probes_full_status() {

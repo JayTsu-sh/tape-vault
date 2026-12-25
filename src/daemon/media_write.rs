@@ -79,14 +79,14 @@ impl UploadSource {
         }
     }
 
+    // Reclaim only accepts rewindable local input.
     fn open_spool(&self) -> std::io::Result<File> {
         match self {
             Self::Spool(path) => File::open(path),
-            Self::Direct(_) => Err(std::io::Error::other("直接上传不能进入普通暂存路径")),
+            Self::Direct(_) => Err(std::io::Error::other("直接上传不能进入回收路径")),
         }
     }
 
-    #[cfg(feature = "hardware-fault-tests")]
     fn require_live(&self) -> std::io::Result<()> {
         match self {
             Self::Spool(_) => Ok(()),
@@ -94,7 +94,6 @@ impl UploadSource {
         }
     }
 
-    #[cfg(feature = "hardware-fault-tests")]
     fn open_body(&self) -> std::io::Result<Box<dyn std::io::Read + Send>> {
         match self {
             Self::Spool(path) => Ok(Box::new(BufReader::new(File::open(path)?))),
@@ -1884,6 +1883,64 @@ pub(in crate::daemon) async fn commit_active_drive_media_batch<'a>(
     .await
 }
 
+#[cfg(test)]
+pub(crate) async fn fixture_stream_commit(
+    catalog: &ManagedCatalog,
+    volume: LtfsVolume<'_>,
+    intent: ActiveFileIntent,
+    data: Vec<u8>,
+    route: crate::managed_catalog::ActiveLibraryRoute,
+) {
+    use crate::daemon::executor::write_queue::WriteBody;
+    let (body, sender) = WriteBody::stream();
+    let producer = std::thread::spawn(move || {
+        futures_executor::block_on(async {
+            for chunk in data.chunks(crate::tape::commands::BATCH_RECORD_BYTES) {
+                sender.send_chunk(chunk.to_vec()).await.unwrap();
+            }
+            sender.finish().await.unwrap();
+        });
+    });
+    body.prime_direct().unwrap();
+    let file_id = intent.file_id;
+    let uploads = [ActiveMediaUpload {
+        intent,
+        source: body.media_source(),
+    }];
+    let commit = Box::pin(commit_active_drive_media_batch(
+        catalog,
+        volume,
+        Uuid::new_v4(),
+        &uploads,
+        8 << 20,
+    ))
+    .await
+    .unwrap();
+    producer.join().unwrap();
+    assert_eq!(
+        catalog
+            .active_upload_progress(&uploads[0].intent.request(), route)
+            .await
+            .unwrap(),
+        crate::managed_catalog::ActiveUploadProgress::Pending
+    );
+    let node = commit
+        .volume
+        .index()
+        .find_file(&commit.physical_paths[&file_id])
+        .unwrap();
+    assert_eq!(node.length, uploads[0].intent.expected_size);
+    for key in [
+        crate::ltfs::index::XATTR_MD5,
+        crate::ltfs::index::XATTR_SHA256,
+    ] {
+        assert!(node.xattrs.iter().any(|attr| attr.key == key));
+    }
+    Box::pin(publish_active_drive_media_batch(catalog, commit))
+        .await
+        .unwrap();
+}
+
 async fn commit_active_media_batch_in<'a>(
     catalog: &ManagedCatalog,
     mut volume: LtfsVolume<'a>,
@@ -1991,6 +2048,10 @@ async fn commit_active_media_batch_in<'a>(
         } else {
             None
         };
+        if upload.source.is_direct() && body.is_none() {
+            return Err(TapeError::Catalog("流式 PUT 缺少精确正文范围准入".into()));
+        }
+        upload.source.require_live()?;
         let reserved = match &body {
             Some(body) => catalog.reserve_active_body_file(&upload.intent, body).await,
             None => catalog.reserve_active_file(&upload.intent).await,
@@ -2001,7 +2062,7 @@ async fn commit_active_media_batch_in<'a>(
             &[PublishOutcome::Registered],
         )?;
         let mut spool = UploadChunkDigests::new(
-            BufReader::new(upload.source.open_spool()?),
+            upload.source.open_body()?,
             upload.intent.expected_size,
             upload.intent.expected_digest,
         );
@@ -2011,11 +2072,28 @@ async fn commit_active_media_batch_in<'a>(
             Ok("4") => 4,
             _ => 8,
         };
-        let digests = if upload.intent.expected_size >= upload_prefetch::PREFETCH_MIN_BYTES {
-            upload_prefetch::append(spool, |mut reader| {
-                volume.append_managed_file(
+        // S3 streams do not know MD5 until EOF. Compute it on the exact
+        // written bytes even when no Content-MD5 header was supplied.
+        let original_hashes = volume.hash_policy();
+        if upload.source.is_direct() {
+            volume.set_hash_policy(crate::ltfs::volume::HashPolicy {
+                md5: true,
+                sha256: true,
+            });
+        }
+        let digests = if upload.intent.expected_size >= upload_prefetch::PREFETCH_MIN_BYTES
+            && (volume.block_size() as usize) <= 8 << 20
+        {
+            let record = volume.block_size();
+            let fixed = crate::ltfs::volume::managed_write_batch_bytes(
+                record,
+                upload.intent.expected_size,
+                batch_cap_mib,
+            );
+            upload_prefetch::append(spool, record as usize, fixed, |reader| {
+                volume.append_managed_blocks(
                     path,
-                    &mut reader,
+                    reader,
                     metadata.as_ref(),
                     upload.intent.expected_size,
                     batch_cap_mib,
@@ -2033,6 +2111,8 @@ async fn commit_active_media_batch_in<'a>(
                 .finish()
                 .map_err(|error| catalog_error("确认上传分块摘要", error))?
         };
+        volume.set_hash_policy(original_hashes);
+        upload.source.require_live()?;
         let prepared = prepare_active_file(&volume, path, &upload.intent)
             .map_err(|error| catalog_error("核对物理收据", error))?;
         let completed = match &body {
@@ -2079,6 +2159,11 @@ async fn commit_active_media_batch_in<'a>(
         ],
     )?;
     volume.sync_batch()?;
+    let actual_eod = if allow_body_admission {
+        Some(volume.confirm_drive_tail()?)
+    } else {
+        None
+    };
     let current = ActiveIndexIdentity::from(volume.verified_committed_index_construct()?);
     if let [receipt] = receipts.as_slice() {
         catalog
@@ -2093,7 +2178,7 @@ async fn commit_active_media_batch_in<'a>(
     expect_outcome(
         "登记已提交索引",
         catalog
-            .record_active_volume_index(
+            .record_active_volume_index_with_tail(
                 serial,
                 uploads[0].intent.owner_epoch,
                 volume_id,
@@ -2101,6 +2186,7 @@ async fn commit_active_media_batch_in<'a>(
                 previous,
                 current,
                 index_file_count(volume.index()),
+                actual_eod,
             )
             .await
             .map_err(|error| catalog_error("登记已提交索引", error))?,
@@ -2588,4 +2674,137 @@ mod sealed_full_audit_tests {
         audit.check_current(file("replaced", 8, 2)).unwrap();
         audit.finish().unwrap();
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn fixture_segments(
+    c: &ManagedCatalog,
+    volume: LtfsVolume<'_>,
+    device: &dyn crate::scsi::transport::ScsiTransport,
+    intent: ActiveFileIntent,
+    data: Vec<u8>,
+    route: crate::managed_catalog::ActiveLibraryRoute,
+    reset: impl Fn(),
+) {
+    use crate::managed_catalog::{Segment, SegmentedUpload};
+    use sha2::{Digest, Sha256};
+    let step = 4 << 20;
+    let batch = Uuid::new_v4();
+    let previous = ActiveIndexIdentity::from(volume.committed_index_construct());
+    let start = volume.append_position();
+    let path = intent.ltfs_path().unwrap();
+    let mut upload = SegmentedUpload::begin(c, volume, route, batch, &intent, step)
+        .await
+        .unwrap();
+    for (i, bytes) in data.chunks(step as usize).enumerate() {
+        let offset = i as u64 * step;
+        let range = format!(
+            "bytes {}-{}/{}",
+            offset,
+            offset + bytes.len() as u64 - 1,
+            data.len()
+        );
+        let part = Segment::parse(
+            &range,
+            bytes.len() as u64,
+            intent.expected_size,
+            i as u64 + 1,
+            Sha256::digest(bytes).into(),
+        )
+        .unwrap();
+        if i == 1 {
+            assert!(
+                upload
+                    .interrupt_after_barrier(c, part, bytes)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                SegmentedUpload::progress(c, &intent).await.unwrap(),
+                (step, true)
+            );
+            upload = SegmentedUpload::resume(c, device, &intent).await.unwrap();
+        } else {
+            upload = upload.append(c, part, bytes).await.unwrap();
+        }
+        let confirmed = offset + bytes.len() as u64;
+        assert_eq!(
+            SegmentedUpload::progress(c, &intent).await.unwrap(),
+            (confirmed, false)
+        );
+        assert_eq!(
+            c.active_upload_result(&intent.request(), route)
+                .await
+                .unwrap(),
+            None
+        );
+        if i == 0 {
+            drop(upload);
+            reset();
+            assert!(c.cancel_active_file_reservation(&intent).await.is_err());
+            upload = SegmentedUpload::resume(c, device, &intent).await.unwrap();
+            // A lost segment receipt can be replayed with no input or WRITE.
+            upload = upload.append(c, part, std::io::empty()).await.unwrap();
+        }
+    }
+    drop(upload);
+    let upload = SegmentedUpload::resume(c, device, &intent).await.unwrap();
+    let (mut volume, admission, chunks) = upload.finish(c).await.unwrap();
+    assert_eq!(
+        volume.append_position(),
+        start + intent.expected_size.div_ceil(512 << 10)
+    );
+    let expected: Vec<[u8; 32]> = data
+        .chunks(2 << 20)
+        .map(|d| Sha256::digest(d).into())
+        .collect();
+    assert_eq!(chunks, expected);
+    let prepared = prepare_active_file(&volume, &path, &intent).unwrap();
+    let proof = admission
+        .require_written(&volume, &path, &prepared.receipt)
+        .unwrap();
+    assert_eq!(
+        c.complete_active_body_file(proof, &chunks).await.unwrap(),
+        PublishOutcome::Registered
+    );
+    assert_eq!(
+        c.stage_active_batch(batch, std::slice::from_ref(&prepared.receipt))
+            .await
+            .unwrap(),
+        ActiveBatchOutcome::Staged
+    );
+    volume.sync_batch().unwrap();
+    let eod = volume.confirm_drive_tail().unwrap();
+    let current = ActiveIndexIdentity::from(volume.verified_committed_index_construct().unwrap());
+    c.record_active_volume_index_with_tail(
+        &intent.library_serial,
+        intent.owner_epoch,
+        intent.volume_id,
+        batch,
+        previous,
+        current,
+        index_file_count(volume.index()),
+        Some(eod),
+    )
+    .await
+    .unwrap();
+    let final_path = path.clone();
+    let commit = ActiveMediaCommit {
+        volume,
+        batch_id: batch,
+        previous,
+        current,
+        files: vec![prepared],
+        physical_paths: HashMap::from([(intent.file_id, path)]),
+    };
+    Box::pin(publish_active_drive_media_batch(c, commit))
+        .await
+        .unwrap();
+    let mounted = LtfsVolume::mount(device).unwrap();
+    let mut readback = Vec::new();
+    mounted
+        .read_file_to_writer(&final_path, &mut readback)
+        .unwrap();
+    assert_eq!(readback.len(), data.len());
+    assert!(readback == data, "跨段读回内容不一致");
 }

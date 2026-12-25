@@ -1325,6 +1325,31 @@ impl ManagedCatalog {
         current: ActiveIndexIdentity,
         file_count: u64,
     ) -> Result<ActiveIndexOutcome> {
+        self.record_active_volume_index_with_tail(
+            serial,
+            owner_epoch,
+            volume,
+            batch_id,
+            previous,
+            current,
+            file_count,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn record_active_volume_index_with_tail(
+        &self,
+        serial: &str,
+        owner_epoch: u64,
+        volume: Uuid,
+        batch_id: Uuid,
+        previous: ActiveIndexIdentity,
+        current: ActiveIndexIdentity,
+        file_count: u64,
+        actual_eod: Option<u64>,
+    ) -> Result<ActiveIndexOutcome> {
         control::validate_physical_serial(serial)?;
         if batch_id.is_nil()
             || !valid_index(volume, previous)
@@ -1394,6 +1419,24 @@ impl ManagedCatalog {
                                             "已观察卷文件数缺失或冲突",
                                         ));
                                     }
+                                    if let Some(eod) = actual_eod {
+                                        let key = volume_write_binding::append_tail_key(
+                                            placement.namespace,
+                                            volume,
+                                        );
+                                        let expected = volume_write_binding::append_tail(
+                                            owner_epoch,
+                                            current,
+                                            eod,
+                                        )?;
+                                        if tr.get(&key, false).await?.as_deref()
+                                            != Some(expected.as_slice())
+                                        {
+                                            return Err(CatalogError::Corrupt(
+                                                "重放提交的卷尾缺失或冲突",
+                                            ));
+                                        }
+                                    }
                                     return Ok(
                                         if recorded_kind == IndexKind::FileBatch(batch_id) {
                                             ActiveIndexOutcome::AlreadyRecorded
@@ -1439,6 +1482,15 @@ impl ManagedCatalog {
                                 &file_count_key(volume, current.generation),
                                 &encode_file_count(current, file_count),
                             );
+                            if let Some(eod) = actual_eod {
+                                tr.set(
+                                    &volume_write_binding::append_tail_key(
+                                        placement.namespace,
+                                        volume,
+                                    ),
+                                    &volume_write_binding::append_tail(owner_epoch, current, eod)?,
+                                );
+                            }
                             tr.set(&observed, &encode_record(previous, current));
                             tr.set(
                                 &generation,

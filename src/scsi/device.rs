@@ -164,11 +164,22 @@ impl ReadOnlyCapture {
     }
 }
 
+// Identity probes only transfer small replies. Leave the kernel default
+// alone until a data command needs a larger buffer on this same fd.
+const SMALL_TRANSFER_BYTES: usize = 32 << 10;
 const INITIAL_RESERVE_BYTES: usize = 1 << 20;
+
+fn prepare_transfer_buffer(attempted: &mut usize, transfer: usize, configure: impl FnOnce(usize)) {
+    if *attempted == 0 && transfer > SMALL_TRANSFER_BYTES {
+        configure(INITIAL_RESERVE_BYTES);
+        *attempted = INITIAL_RESERVE_BYTES;
+    }
+}
+
 #[cfg(feature = "fdb")]
 const MAX_WRITE_RESERVE_BYTES: usize = 8 << 20;
 
-/// 在打开时或无在途命令且持有命令互斥时配置；不足则保留 sg 的间接分配能力。
+/// 仅在无在途命令且持有命令互斥时配置。预留不足仍由 sg 选择映射方式。
 fn configure_reserved_buffer(fd: &OwnedFd, path: &str, bytes: usize) {
     let requested = bytes as i32;
     // SAFETY: fd 在本调用期间由 OwnedFd 保持有效；内核同步读取一个有效的 int，
@@ -193,7 +204,7 @@ fn configure_reserved_buffer(fd: &OwnedFd, path: &str, bytes: usize) {
             }
         }
         Ok(_) => warn!(
-            "{}: SG 预留缓冲 {} 字节，小于申请的 {}，大请求使用间接分配",
+            "{}: SG 预留缓冲 {} 字节，小于申请的 {}，实际映射以 SG_IO 返回为准",
             path, actual, requested
         ),
         Err(e) => warn!("{}: SG 预留缓冲回读失败，继续使用内核间接分配: {}", path, e),
@@ -232,9 +243,6 @@ impl ScsiDevice {
 
         // direct I/O 的错误返回必须能查询尚未完成的命令，先核实当前 fd 支持 sg v3。
         pending_io(fd.as_raw_fd())?;
-        // 初始预留 1 MiB；大 WRITE 按实际传输量在本 fd 上安全扩容。
-        // 仅调整内核缓冲，不改变介质/驱动模式或全机 allow_dio。
-        configure_reserved_buffer(&fd, path, INITIAL_RESERVE_BYTES);
         Ok(Self::with_fd(fd, path))
     }
 
@@ -274,7 +282,7 @@ impl ScsiDevice {
             direct: std::array::from_fn(|_| AtomicU64::new(0)),
             mixed: std::array::from_fn(|_| AtomicU64::new(0)),
             indirect: std::array::from_fn(|_| AtomicU64::new(0)),
-            command: Mutex::new(INITIAL_RESERVE_BYTES),
+            command: Mutex::new(0),
             failed: AtomicBool::new(false),
             session_epoch: AtomicU64::new(0),
         }
@@ -336,7 +344,7 @@ impl ScsiDevice {
         timeout_ms: u32,
         capture: Option<&mut Option<RawCompletion>>,
     ) -> Result<ScsiResult> {
-        let _command = self.command.lock().unwrap_or_else(|e| e.into_inner());
+        let mut attempted = self.command.lock().unwrap_or_else(|e| e.into_inner());
         if self.failed.load(Ordering::Relaxed) {
             return Err(TapeError::Refused {
                 reason: format!("{} 的 SG_IO 结果未定，需要重新打开并恢复", self.path),
@@ -348,6 +356,13 @@ impl ScsiDevice {
         let mut hdr = SgIoHdr::new();
 
         let (cmd_len, dxfer_len) = checked_lengths(cdb.len(), dxfer_len)?;
+        // Read-only diagnostics never change SG settings. A pre-sized managed
+        // WRITE must not shrink its reservation on a later small transfer.
+        if capture.is_none() && !matches!(direction, Direction::None) {
+            prepare_transfer_buffer(&mut attempted, dxfer_len as usize, |bytes| {
+                configure_reserved_buffer(&self.fd, &self.path, bytes);
+            });
+        }
         hdr.cmd_len = cmd_len;
         hdr.cmdp = cdb.as_ptr() as u64;
         hdr.mx_sb_len = sense_buf.len() as u8;
@@ -427,6 +442,19 @@ impl ScsiDevice {
         // 检查 host/driver 错误。driver_status 低 4 位的 0x08 (DRIVER_SENSE)
         // 只是表示"sense buffer 有效"，配合 CHECK CONDITION 一起来，不是错误。
         if hdr.host_status != 0 {
+            warn!(
+                "SG_IO 主机错误 device={} opcode={:#04x} bytes={} timeout_ms={} wall_us={} duration_ms={} status={:#x} host={:#x} driver={:#x} resid={}",
+                self.path,
+                cdb[0],
+                dxfer_len,
+                timeout_ms,
+                wall_us,
+                hdr.duration,
+                hdr.status,
+                hdr.host_status,
+                hdr.driver_status,
+                hdr.resid
+            );
             return Err(TapeError::ScsiHost(hdr.host_status));
         }
         let driver_suggest = hdr.driver_status & 0xF0;
@@ -622,6 +650,23 @@ pub(crate) fn finish_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_probes_do_not_grow_the_sg_buffer_and_bulk_io_grows_it_once() {
+        let mut attempted = 0;
+        let mut requests = Vec::new();
+        for bytes in [0, 96, 252, 4096, SMALL_TRANSFER_BYTES] {
+            prepare_transfer_buffer(&mut attempted, bytes, |size| requests.push(size));
+        }
+        assert!(requests.is_empty());
+        for bytes in [524288, 524288, 8 << 20] {
+            prepare_transfer_buffer(&mut attempted, bytes, |size| requests.push(size));
+        }
+        assert_eq!(requests, [INITIAL_RESERVE_BYTES]);
+        let mut prepared = 8 << 20;
+        prepare_transfer_buffer(&mut prepared, 524288, |_| panic!("预留不得缩小"));
+        assert_eq!(prepared, 8 << 20);
+    }
 
     #[test]
     fn identity_and_reservation_reject_invalid_residual() {

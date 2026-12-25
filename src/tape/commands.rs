@@ -436,6 +436,11 @@ impl<'a> TapeDrive<'a> {
             return Err(TapeError::NotReady("驱动器块描述符不可确认".into()));
         }
         let len = u32::from_be_bytes([0, data[13], data[14], data[15]]) as usize;
+        debug!(
+            "驱动器块模式 record_bytes={} buffered_mode={}",
+            len,
+            (data[3] >> 4) & 7
+        );
         Ok(Some((data[3] & 0x7f, len)))
     }
 
@@ -534,6 +539,12 @@ impl<'a> TapeDrive<'a> {
             if selected != Some((header, BATCH_RECORD_BYTES)) {
                 return Err(TapeError::NotReady("驱动器固定块模式未获回读确认".into()));
             }
+            log::info!(
+                "驱动器块模式 record_bytes={} buffered_mode={} device={}",
+                BATCH_RECORD_BYTES,
+                (header >> 4) & 7,
+                self.device.identity(),
+            );
             transfer().map(Some)
         });
         if let Err(restore) = self.require_variable_blocks(header) {

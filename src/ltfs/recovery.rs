@@ -100,6 +100,28 @@ pub struct IndexCandidate {
     pub index: LtfsIndex,
 }
 
+/// Only the exclusive, bracketed drive takeover may pass this between
+/// mount and its immediately following independent reader. Capture is
+/// optional, bounded, and never replaces the physical DP/IP head reads.
+#[derive(Default)]
+pub(crate) struct TakeoverRecords {
+    entries: Vec<(IndexEvidence, u64, Vec<u8>)>,
+    reserved: usize,
+}
+
+impl TakeoverRecords {
+    fn remaining(&self) -> usize {
+        (8usize << 20).saturating_sub(self.reserved)
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(super) fn matches(&self, chain: &[IndexEvidence]) -> bool {
+        !chain.is_empty()
+            && chain.len() == self.entries.len()
+            && chain.iter().zip(&self.entries).all(|(a, (b, _, _))| a == b)
+    }
+}
+
 /// Identity of a predecessor construct read while replaying a DP delta chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IndexEvidence {
@@ -465,11 +487,22 @@ fn read_until_fm(
     block_size: usize,
     max_bytes: usize,
 ) -> Result<(IndexConstruct, bool, u64)> {
+    read_with_prefix(drive, partition, start, block_size, max_bytes, 512)
+}
+
+fn read_with_prefix(
+    drive: &TapeDrive<'_>,
+    partition: u8,
+    start: u64,
+    block_size: usize,
+    max_bytes: usize,
+    prefix_limit: usize,
+) -> Result<(IndexConstruct, bool, u64)> {
     drive.locate(partition, start, true)?;
     let mut reader = ConstructReader::new(drive, start, block_size, max_bytes)?;
     // 前缀可跨短记录，解析时将这些字节接回流的开头。
     let mut prefix = Vec::new();
-    while prefix.len() < 512 {
+    while prefix.len() < prefix_limit {
         let data = match reader.fill_buf() {
             Ok(v) => v,
             Err(_) => break,
@@ -477,7 +510,17 @@ fn read_until_fm(
         if data.is_empty() {
             break;
         }
-        let n = data.len().min(512 - prefix.len());
+        let n = data.len().min(prefix_limit - prefix.len());
+        if prefix.capacity() - prefix.len() < n {
+            let target = (prefix.capacity().saturating_mul(2))
+                .max(prefix.len() + n)
+                .min(prefix_limit);
+            prefix
+                .try_reserve_exact(target - prefix.len())
+                .map_err(|_| TapeError::LocalCapacity {
+                    reason: "挂载索引前缀缓冲不足".into(),
+                })?;
+        }
         prefix.extend_from_slice(&data[..n]);
         reader.consume(n);
     }
@@ -593,9 +636,14 @@ pub(crate) fn verified_materialized_dp_index(
     };
     let mut predecessors = Vec::new();
     if incremental {
-        replay_incremental_chain_with_evidence(drive, label, &mut candidate, budget, |index| {
-            predecessors.push(index)
-        })?;
+        replay_incremental_chain_with_evidence(
+            drive,
+            label,
+            &mut candidate,
+            budget,
+            None,
+            |index| predecessors.push(index),
+        )?;
     }
     if candidate.index.generation != generation
         || candidate.index.self_location != location
@@ -699,6 +747,8 @@ pub fn verify_dp_ip_head(
 /// catalog evidence before any content is released.
 #[cfg(feature = "fdb")]
 pub(crate) struct VerifiedDpIpHead {
+    /// Exact end of the latest physical construct, including Incremental.
+    pub dp_eod: u64,
     pub ip_generation: Option<u64>,
     pub predecessors: Vec<super::volume::CommittedIndexConstruct>,
     /// The Full construct's exclusive close, matched to the actual DP EOD.
@@ -714,11 +764,22 @@ pub(crate) fn verify_dp_ip_head_with_evidence(
     expected: super::volume::CommittedIndexConstruct,
     budget: &RecoveryBudget,
 ) -> Result<VerifiedDpIpHead> {
+    verify_takeover_head(drive, label, expected, budget, None)
+}
+
+#[cfg(feature = "fdb")]
+pub(crate) fn verify_takeover_head(
+    drive: &TapeDrive<'_>,
+    label: &LtfsLabel,
+    expected: super::volume::CommittedIndexConstruct,
+    budget: &RecoveryBudget,
+    capture: Option<&TakeoverRecords>,
+) -> Result<VerifiedDpIpHead> {
     if expected.volume_uuid != label.volume_uuid {
         return Err(TapeError::Ltfs("FDB 索引卷身份与介质标签不符".into()));
     }
     if expected.incremental {
-        return verify_incremental_dp_ip_head(drive, label, expected, budget);
+        return verify_incremental_dp_ip_head(drive, label, expected, budget, capture);
     }
     let comparison = super::index_equivalence::FullIndexComparison::new(&budget.index_scratch)?;
     let mut ip_data = false;
@@ -753,6 +814,7 @@ pub(crate) fn verify_dp_ip_head_with_evidence(
     }
     let ip_generation = verify_full_ip_view(drive, label, budget, &dp, &comparison, ip_data)?;
     Ok(VerifiedDpIpHead {
+        dp_eod,
         ip_generation,
         predecessors: Vec::new(),
         full_dp_eod: Some(dp_eod),
@@ -807,10 +869,11 @@ fn verify_incremental_dp_ip_head(
     label: &LtfsLabel,
     expected: super::volume::CommittedIndexConstruct,
     budget: &RecoveryBudget,
+    capture: Option<&TakeoverRecords>,
 ) -> Result<VerifiedDpIpHead> {
     let replay =
         super::index_replay::IndexReplay::new(&budget.index_scratch, label.index_partition)?;
-    let head = with_verified_dp_construct(
+    let (head, dp_eod) = with_verified_dp_construct_bounds(
         drive,
         label,
         expected.location,
@@ -833,7 +896,10 @@ fn verify_incremental_dp_ip_head(
     if head.generation != expected.generation || head.self_location != expected.location {
         return Err(TapeError::Ltfs("DP 增量索引身份与 FDB 记录不符".into()));
     }
-    verify_incremental_replay(drive, label, expected, budget, &replay, head).map(|(proof, _)| proof)
+    verify_incremental_replay(
+        drive, label, expected, budget, &replay, head, dp_eod, capture,
+    )
+    .map(|(proof, _)| proof)
 }
 
 #[cfg(feature = "fdb")]
@@ -844,8 +910,10 @@ fn verify_incremental_replay(
     budget: &RecoveryBudget,
     replay: &super::index_replay::IndexReplay,
     head: LtfsIndex,
+    dp_eod: u64,
+    capture: Option<&TakeoverRecords>,
 ) -> Result<(VerifiedDpIpHead, LtfsIndex)> {
-    let (predecessors, view) = replay_captured_chain(drive, label, budget, replay, head)?;
+    let (predecessors, view) = replay_captured_chain(drive, label, budget, replay, head, capture)?;
     let ip = scan_ip_not_ahead(drive, label, expected.generation, budget, |entry| {
         replay.record_ip(entry)
     })?;
@@ -872,6 +940,7 @@ fn verify_incremental_replay(
     }
     Ok((
         VerifiedDpIpHead {
+            dp_eod,
             ip_generation: ip.map(|index| index.generation),
             predecessors,
             full_dp_eod: None,
@@ -892,6 +961,7 @@ fn replay_captured_chain(
     budget: &RecoveryBudget,
     replay: &super::index_replay::IndexReplay,
     head: LtfsIndex,
+    capture: Option<&TakeoverRecords>,
 ) -> Result<(Vec<super::volume::CommittedIndexConstruct>, LtfsIndex)> {
     let mut chain = vec![head];
     let mut predecessors = Vec::new();
@@ -913,24 +983,47 @@ fn replay_captured_chain(
             return Err(TapeError::Ltfs("增量前驱分区或方向非法".into()));
         }
         let incremental = current.previous_incremental_location.is_some();
-        drive.locate(1, location.start_block, true)?;
-        let mut reader = ConstructReader::new(
-            drive,
-            location.start_block,
-            label.blocksize as usize,
-            budget.max_index_bytes,
-        )?;
         let emit = |entry| replay.stage(chain.len() as u32, entry);
-        let parsed = if incremental {
-            LtfsIndex::scan_incremental_reader_to_disk(&mut reader, emit)
+        let scan = |reader: &mut dyn std::io::BufRead| {
+            if incremental {
+                LtfsIndex::scan_incremental_reader_to_disk(reader, emit)
+            } else {
+                LtfsIndex::scan_full_reader(reader, emit)
+            }
+        };
+        let (prior, next, digest) = if let Some(c) = capture {
+            let (evidence, end, xml) = c
+                .entries
+                .get(predecessors.len())
+                .ok_or(TapeError::ReadIntegrity("接管前驱链缺失"))?;
+            if evidence.location != location
+                || evidence.incremental != incremental
+                || xml.len() > budget.max_index_bytes
+                || <[u8; 32]>::from(Sha256::digest(xml)) != evidence.sha256
+            {
+                return Err(TapeError::ReadIntegrity("接管前驱位置、类型或原文摘要不符"));
+            }
+            let mut cursor = std::io::Cursor::new(xml.as_slice());
+            let prior = scan(&mut cursor)?;
+            if cursor.position() != xml.len() as u64 || prior.generation != evidence.generation {
+                return Err(TapeError::ReadIntegrity("接管前驱重放不完整或代数不符"));
+            }
+            (prior, *end, evidence.sha256)
         } else {
-            LtfsIndex::scan_full_reader(&mut reader, emit)
+            drive.locate(1, location.start_block, true)?;
+            let mut reader = ConstructReader::new(
+                drive,
+                location.start_block,
+                label.blocksize as usize,
+                budget.max_index_bytes,
+            )?;
+            let prior = scan(&mut reader).map_err(|error| reader.error.take().unwrap_or(error))?;
+            if !reader.ended {
+                return Err(TapeError::Ltfs("增量前驱构造残缺".into()));
+            }
+            (prior, reader.next, reader.sha.finalize().into())
         };
-        let prior = match parsed {
-            Ok(index) => index,
-            Err(error) => return Err(reader.error.take().unwrap_or(error)),
-        };
-        if !reader.ended || reader.next > current.self_location.start_block {
+        if next <= location.start_block || next > current.self_location.start_block {
             return Err(TapeError::Ltfs("增量前驱构造残缺或与后继重叠".into()));
         }
         validate_candidate(&prior, label, label.data_partition, location.start_block)
@@ -942,7 +1035,7 @@ fn replay_captured_chain(
             volume_uuid: prior.volume_uuid,
             generation: prior.generation,
             location: prior.self_location,
-            sha256: reader.sha.finalize().into(),
+            sha256: digest,
             incremental,
         });
         chain.push(prior);
@@ -954,6 +1047,18 @@ fn replay_captured_chain(
         // the existing header/anchor/root merge rules on this bounded view.
         view = view.apply_incremental(&chain[id])?;
         replay.apply_delta(id as u32, view.highest_file_uid)?;
+    }
+    if let Some(records) = capture {
+        if predecessors.len() != records.entries.len() {
+            return Err(TapeError::ReadIntegrity("接管前驱条数与写侧不符"));
+        }
+        log::info!(
+            "接管复用已核验前驱原文 volume={} generation={} count={} bytes={}",
+            label.volume_uuid,
+            view.generation,
+            predecessors.len(),
+            records.reserved
+        );
     }
     Ok((predecessors, view))
 }
@@ -1108,7 +1213,7 @@ where
 }
 
 fn looks_like_index(bytes: &IndexConstruct) -> bool {
-    let head = &bytes.prefix;
+    let head = &bytes.prefix[..bytes.prefix.len().min(512)];
     [
         b"<ltfsindex".as_slice(),
         b"<ltfsincrementalindex".as_slice(),
@@ -1568,20 +1673,12 @@ fn verify_chain_inner(
 }
 
 /// 增量目标必须完整回溯到其 Full 基线，再按正序原子应用；预算不足不能降级成成功。
-fn replay_incremental_chain(
-    drive: &TapeDrive<'_>,
-    label: &LtfsLabel,
-    candidate: &mut IndexCandidate,
-    budget: &RecoveryBudget,
-) -> Result<u32> {
-    replay_incremental_chain_with_evidence(drive, label, candidate, budget, |_| {})
-}
-
 fn replay_incremental_chain_with_evidence(
     drive: &TapeDrive<'_>,
     label: &LtfsLabel,
     candidate: &mut IndexCandidate,
     budget: &RecoveryBudget,
+    mut capture: Option<&mut TakeoverRecords>,
     mut record: impl FnMut(IndexEvidence),
 ) -> Result<u32> {
     let mut chain = Vec::new();
@@ -1601,16 +1698,20 @@ fn replay_incremental_chain_with_evidence(
         {
             return Err(TapeError::Ltfs("增量前驱分区或方向非法".into()));
         }
-        let (bytes, ended, _) = read_until_fm(
+        let limit = capture.as_deref().map_or(512, |c| c.remaining().max(512));
+        let (mut bytes, ended, next) = read_with_prefix(
             drive,
             1,
             loc.start_block,
             label.blocksize as usize,
             budget.max_index_bytes,
+            limit,
         )?;
         if !ended {
             return Err(TapeError::Ltfs("增量前驱构造残缺".into()));
         }
+        let raw = std::mem::take(&mut bytes.prefix);
+        let length = bytes.len;
         let digest = bytes.sha256;
         let prior = bytes.parse()?;
         validate_candidate(&prior, label, label.data_partition, loc.start_block)
@@ -1620,12 +1721,23 @@ fn replay_incremental_chain_with_evidence(
         {
             return Err(TapeError::Ltfs("增量前驱类型或代数不符".into()));
         }
-        record(IndexEvidence {
+        let evidence = IndexEvidence {
             generation: prior.generation,
             location: prior.self_location,
             sha256: digest,
             incremental: prior.incremental,
-        });
+        };
+        if let Some(c) = capture.as_deref_mut() {
+            if raw.len() == length && raw.capacity() <= c.remaining() {
+                c.reserved += raw.capacity();
+                c.entries.push((evidence, next, raw));
+            } else {
+                // A partial chain can never be used as a shortcut.
+                c.entries.clear();
+                capture = None;
+            }
+        }
+        record(evidence);
         chain.push(current);
         current = prior;
     }
@@ -1692,7 +1804,7 @@ pub fn recover(
     label: &LtfsLabel,
     budget: &RecoveryBudget,
 ) -> Result<RecoveryReport> {
-    recover_inner(device, label, budget, true, false, None)
+    recover_inner(device, label, budget, true, false, None, None, |_| {})
 }
 
 pub(crate) fn recover_for_mount(
@@ -1701,6 +1813,8 @@ pub(crate) fn recover_for_mount(
     budget: &RecoveryBudget,
     preserve_capacity_error: bool,
     preflight_dp: Option<(super::volume::CommittedIndexConstruct, u64)>,
+    capture: Option<&mut TakeoverRecords>,
+    record: impl FnMut(IndexEvidence),
 ) -> Result<RecoveryReport> {
     recover_inner(
         device,
@@ -1709,6 +1823,8 @@ pub(crate) fn recover_for_mount(
         false,
         preserve_capacity_error,
         preflight_dp,
+        capture,
+        record,
     )
 }
 
@@ -1822,6 +1938,8 @@ fn recover_inner(
     verify_history: bool,
     preserve_capacity_error: bool,
     preflight_dp: Option<(super::volume::CommittedIndexConstruct, u64)>,
+    capture: Option<&mut TakeoverRecords>,
+    record: impl FnMut(IndexEvidence),
 ) -> Result<RecoveryReport> {
     let drive = TapeDrive::new(device);
     let drive = &drive;
@@ -1861,7 +1979,9 @@ fn recover_inner(
 
     let fresh_current = fresh_current_index(&dp, &ip, &hints);
     let replay = match &mut dp.last_index {
-        Some(c) if c.index.incremental => replay_incremental_chain(drive, label, c, budget),
+        Some(c) if c.index.incremental => {
+            replay_incremental_chain_with_evidence(drive, label, c, budget, capture, record)
+        }
         _ => Ok(0),
     };
     let history_checked = verify_history || !fresh_current || replay.is_err();

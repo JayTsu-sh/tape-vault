@@ -172,6 +172,11 @@ fn commit_faults_and_reservation_loss_freeze_without_publish_or_retry() {
                 sha256: [0; 32],
                 incremental: false,
             },
+            mount_chain: Vec::new(),
+            #[cfg(feature = "fdb")]
+            commit_vcr: None,
+            #[cfg(feature = "fdb")]
+            append_witness: None,
             block_size: DEFAULT_BLOCK_SIZE,
             write_buffer: None,
             read_buffer: Default::default(),
@@ -307,4 +312,18 @@ fn deferred_mount_latches_conflict_and_does_not_issue_again() {
                 .is_err()
         );
     }
+}
+
+#[cfg(feature = "fdb")]
+#[test]
+fn steady_batch_timing_counts_threshold_and_retains_first_maximum() {
+    use std::time::Duration;
+    let mut timing = FixedWriteTiming::default();
+    assert_eq!((timing.count, timing.slow, timing.longest_index), (0, 0, 0));
+    for (index, ms) in [(2, 89), (3, 90), (4, 102), (5, 102)] {
+        timing.record(index, Duration::from_millis(ms));
+    }
+    assert_eq!((timing.count, timing.slow, timing.longest_index), (4, 3, 4));
+    assert_eq!(timing.elapsed, Duration::from_millis(383));
+    assert_eq!(timing.longest, Duration::from_millis(102));
 }

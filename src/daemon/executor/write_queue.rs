@@ -80,6 +80,16 @@ impl DirectSender {
                 "直接上传正文记录长度无效",
             ));
         }
+        self.send_chunk(record).await
+    }
+
+    pub(in crate::daemon) async fn send_chunk(&self, record: Vec<u8>) -> std::io::Result<()> {
+        if record.is_empty() || record.len() > crate::tape::commands::BATCH_RECORD_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "无效的流式正文长度",
+            ));
+        }
         self.sender.send(Some(record)).await.map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, "直接上传消费者已停止")
         })

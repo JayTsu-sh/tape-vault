@@ -14,7 +14,7 @@ use crate::error::{Result, TapeError};
 use crate::ltfs::label::LtfsLabel;
 use crate::ltfs::recovery::{
     RecoveryBudget, capture_complete_index_source, capture_recorded_construct_source,
-    capture_recorded_index_source, verify_dp_ip_head_with_evidence,
+    capture_recorded_index_source, verify_takeover_head,
 };
 use crate::ltfs::volume::{
     CommittedIndexConstruct, read_cached_file_to_writer, read_extent_plan_to_writer,
@@ -117,10 +117,7 @@ impl<'a> ReadAuthority<'a> {
     }
 }
 
-struct VerifiedMediaBounds {
-    full_dp_eod: Option<u64>,
-    ip_generation: Option<u64>,
-}
+type VerifiedMediaBounds = crate::ltfs::recovery::VerifiedDpIpHead;
 impl<'a> ReadTarget<'a> {
     fn authority(self, volume: Uuid) -> ReadAuthority<'a> {
         match self {
@@ -702,7 +699,7 @@ impl ActiveMediaReader<'_> {
         reclaim: impl FnOnce() -> Result<bool>,
     ) -> Result<(LtfsLabel, ActiveLoadedVolumeHead, VerifiedMediaBounds)> {
         self.verify_media_head_with_prior_label(
-            barcode, volume, spool_dir, authority, reclaim, None,
+            barcode, volume, spool_dir, authority, reclaim, None, None,
         )
         .await
     }
@@ -715,6 +712,7 @@ impl ActiveMediaReader<'_> {
         authority: ReadAuthority<'_>,
         reclaim: impl FnOnce() -> Result<bool>,
         prior_label: Option<&LtfsLabel>,
+        records: Option<&crate::ltfs::recovery::TakeoverRecords>,
     ) -> Result<(LtfsLabel, ActiveLoadedVolumeHead, VerifiedMediaBounds)> {
         let head = self
             .catalog
@@ -752,7 +750,7 @@ impl ActiveMediaReader<'_> {
         budget.index_scratch.headroom_bytes = self.storage.headroom_bytes;
         let proof = retry_after_space_reclaim(
             || {
-                verify_dp_ip_head_with_evidence(
+                verify_takeover_head(
                     &drive,
                     &label,
                     CommittedIndexConstruct {
@@ -763,6 +761,7 @@ impl ActiveMediaReader<'_> {
                         incremental: head.index.incremental,
                     },
                     &budget,
+                    records,
                 )
             },
             reclaim,
@@ -791,21 +790,15 @@ impl ActiveMediaReader<'_> {
                 head.index,
                 &proof
                     .predecessors
-                    .into_iter()
+                    .iter()
+                    .copied()
                     .map(ActiveIndexIdentity::from)
                     .collect::<Vec<_>>(),
             )
             .await
             .map_err(|error| TapeError::Catalog(error.to_string()))?;
         self.check_readable_for(authority).await?;
-        Ok((
-            label,
-            head,
-            VerifiedMediaBounds {
-                full_dp_eod: proof.full_dp_eod,
-                ip_generation: proof.ip_generation,
-            },
-        ))
+        Ok((label, head, proof))
     }
 
     /// Read through the FDB layout or freshly capture its original source.
@@ -873,7 +866,8 @@ impl ActiveMediaReader<'_> {
         label: &LtfsLabel,
         spool_dir: &Path,
         recovery: DriveMoveRecovery,
-    ) -> Result<crate::managed_catalog::ActiveIndexIdentity> {
+        records: Option<&crate::ltfs::recovery::TakeoverRecords>,
+    ) -> Result<(ActiveIndexIdentity, VerifiedMediaBounds)> {
         let authority = match recovery {
             DriveMoveRecovery::RejectedUnload(volume) if volume == owner.volume => {
                 ReadAuthority::RejectedUnload(owner)
@@ -888,9 +882,10 @@ impl ActiveMediaReader<'_> {
             authority,
             || Ok(false),
             Some(label),
+            records,
         )
         .await
-        .map(|(_, head, _)| head.index)
+        .map(|(_, head, proof)| (head.index, proof))
     }
 
     pub(crate) async fn check_recalled_volume(

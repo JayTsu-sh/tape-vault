@@ -11,7 +11,7 @@ use crate::daemon::media_write::{
 use crate::ltfs::volume::LtfsVolume;
 use crate::managed_catalog::{
     ActiveFileIntent, ActiveFileRequest, ActiveIndexIdentity, ActiveLoadedVolumeHead,
-    ActiveUploadSpec, CatalogError, PublishOutcome,
+    ActiveUploadSpec, CatalogError, DriveAppendBoundary, PublishOutcome,
 };
 use std::collections::VecDeque;
 
@@ -50,6 +50,7 @@ impl Worker {
         permission: &Permission,
         owner: &DriveReadOwner,
         recall_mount: Option<RecallMount>,
+        mut capture: Option<&mut Option<crate::ltfs::volume::Takeover>>,
     ) -> Result<()> {
         if !self.writable {
             // Read-only recovery still verifies the physical head before Serving.
@@ -107,6 +108,9 @@ impl Worker {
             let strict = deferred.is_some() || ip_maintenance;
             #[cfg(not(feature = "hardware-fault-tests"))]
             let strict = false;
+            if strict {
+                capture = None;
+            }
             let authority = || {
                 verify_identity(&active.device, recall_mount)?;
                 futures_executor::block_on(control.catalog.require_volume_writer(
@@ -121,7 +125,7 @@ impl Worker {
                     active.claim.reservation(),
                 )
             };
-            let checked = if strict {
+            let checked = if strict || capture.is_some() {
                 Guard::new_bracketed_read(&active.device, authority)
             } else {
                 Guard::new(&active.device, authority)
@@ -158,7 +162,14 @@ impl Worker {
                 .await?;
                 checked.verify_proof()?;
             }
-            let mut volume = LtfsVolume::mount(&checked)?;
+            let mut volume = if let Some(slot) = capture {
+                let (volume, records) =
+                    crate::ltfs::volume::Takeover::mount(&checked, active.claim.reservation())?;
+                *slot = records;
+                volume
+            } else {
+                LtfsVolume::mount(&checked)?
+            };
             volume.set_reservation_guard(Some(active.claim.reservation()));
             let rename = control
                 .catalog
@@ -296,8 +307,12 @@ impl Worker {
         volume: uuid::Uuid,
         body: &WriteBody,
     ) -> ReadError {
-        if body.file().is_none() {
-            return ReadError::Busy("直接上传未进入写带批次，请重新提交正文".into());
+        use std::os::unix::fs::MetadataExt;
+        if !body
+            .file()
+            .is_some_and(|file| file.metadata().is_ok_and(|m| m.nlink() > 0))
+        {
+            return ReadError::Busy("未进入写带批次，请按原请求重新提交正文".into());
         }
         match super::super::drive_upload_spool::defer(self.files.spool_dir(), request, volume) {
             Ok(()) => ReadError::Deferred,
@@ -944,7 +959,18 @@ impl Worker {
         // Only a newly verified and published write may renew this label proof.
         active.recalled_label = None;
         let read_session = active.read_session.take();
-        let lost = |error: TapeError| ReadError::Lost(error.to_string());
+        // Only a pre-admission interruption is eligible for the spool queue.
+        // A potentially issued append must go through original-attempt recovery.
+        let interrupted = std::cell::Cell::new(false);
+        let mut before_admission = true;
+        let lost = |error: TapeError| {
+            interrupted.set(reservation::ownership_lost(&error));
+            ReadError::Lost(error.to_string())
+        };
+        let catalog_guard = |error: CatalogError| {
+            interrupted.set(matches!(error.domain(), CatalogError::OwnerFenced));
+            ReadError::Lost(catalog(error).to_string())
+        };
         let control = &self.control;
         let intents: Vec<_> = uploads.iter().map(|upload| upload.intent.clone()).collect();
         let epoch = intents[0].owner_epoch;
@@ -1015,28 +1041,32 @@ impl Worker {
             session.matches_device(&tracked, key)
                 && ActiveIndexIdentity::from(session.committed_index_construct()) == head.index
         });
-        let label_proof = if let Some(session) = read_session
+        let confirmed_eod = write_session
             .as_ref()
-            .filter(|_| write_session.is_none() && !deferred)
-        {
-            let observer = Guard::new_bracketed_read(&tracked, || authority(true));
-            let label = session
-                .label_for_append(&observer, control.route, key, head)
-                .map_err(lost)?;
-            observer.verify_proof().map_err(lost)?;
-            label.map(|label| (session, label.clone()))
-        } else {
-            None
-        };
-        let reused_label = label_proof.is_some();
-        let strict = deferred || reused_label;
-        let write_authority = || authority(strict);
-        let checked = if strict {
-            Guard::new_bracketed_read(&tracked, write_authority)
-        } else {
-            Guard::new(&tracked, write_authority)
-        };
+            .and_then(VolumeSession::confirmed_eod);
+        let mut reused_label = false;
         let result = async {
+            let label_proof = if let Some(session) = read_session
+                .as_ref()
+                .filter(|_| write_session.is_none() && !deferred)
+            {
+                let observer = Guard::new_bracketed_read(&tracked, || authority(true));
+                let label = session
+                    .label_for_append(&observer, control.route, key, head)
+                    .map_err(lost)?;
+                observer.verify_proof().map_err(lost)?;
+                label.map(|label| (session, label.clone()))
+            } else {
+                None
+            };
+            reused_label = label_proof.is_some();
+            let strict = deferred || reused_label || confirmed_eod.is_some();
+            let write_authority = || authority(strict);
+            let checked = if strict {
+                Guard::new_bracketed_read(&tracked, write_authority)
+            } else {
+                Guard::new(&tracked, write_authority)
+            };
             let mut volume = match write_session {
                 #[cfg(feature = "hardware-fault-tests")]
                 Some(session) if deferred => session.resume_deferred(&checked, key).inspect(|_| {
@@ -1046,7 +1076,31 @@ impl Worker {
                         head.index.generation
                     );
                 }),
-                Some(session) => session.resume(&checked, key),
+                Some(session) => {
+                    if let Some(eod) = confirmed_eod {
+                        control
+                            .catalog
+                            .verify_append_tail(
+                                &control.serial,
+                                control.route,
+                                epoch,
+                                head.index,
+                                eod,
+                            )
+                            .await
+                            .map_err(catalog_guard)?;
+                        session.resume_confirmed(&checked, key, eod).inspect(|_| {
+                            log::info!(
+                                "追加已核对 FDB 与实际卷尾 volume={} generation={} eod={}",
+                                head.volume_id,
+                                head.index.generation,
+                                eod
+                            );
+                        })
+                    } else {
+                        session.resume(&checked, key)
+                    }
+                }
                 None => (|| {
                     let Some((session, label)) = label_proof else {
                         return LtfsVolume::mount(&checked);
@@ -1069,6 +1123,9 @@ impl Worker {
                 })(),
             }
             .map_err(lost)?;
+            if ActiveIndexIdentity::from(volume.committed_index_construct()) != head.index {
+                return Err(ReadError::Lost("已装卷的物理索引与 FDB 不一致".into()));
+            }
             volume.set_reservation_guard(Some(key));
             let tape = TapeDrive::new(&checked);
             let data = crate::daemon::executor::monitor::capacity(&checked, 1).map_err(lost)?;
@@ -1101,10 +1158,14 @@ impl Worker {
                     epoch,
                     head.index,
                     remaining,
+                    match confirmed_eod {
+                        Some(eod) => DriveAppendBoundary::Confirmed(eod),
+                        None => DriveAppendBoundary::Mounted(volume.append_position()),
+                    },
                 )
                 .await
-                .map_err(catalog)
-                .map_err(lost)?;
+                .map_err(catalog_guard)?;
+            before_admission = false;
             #[cfg(feature = "hardware-fault-tests")]
             if deferred && volume.block_size() as usize == crate::tape::commands::BATCH_RECORD_BYTES
             {
@@ -1267,8 +1328,13 @@ impl Worker {
                 active.deferred_session = session;
                 return Ok(index);
             }
-            if uploads.iter().any(|upload| upload.source.is_direct()) {
-                return Err(ReadError::Failed("直接上传要求选定卷的延迟正文协议".into()));
+            if uploads.iter().any(|upload| upload.source.is_direct())
+                && (deferred
+                    || uploads.len() != 1
+                    || !crate::managed_catalog::BodyAppendAdmission::eligible(&uploads[0].intent)
+                    || volume.block_size() as usize != crate::tape::commands::BATCH_RECORD_BYTES)
+            {
+                return Err(ReadError::Failed("直接上传不满足原正文准入条件".into()));
             }
             let committed = commit_active_drive_media_batch(
                 &control.catalog,
@@ -1280,7 +1346,7 @@ impl Worker {
             )
             .await
             .map_err(lost)?;
-            if reused_label {
+            if reused_label || confirmed_eod.is_some() {
                 checked.verify_proof().map_err(lost)?;
             }
             let committed = publish_active_drive_media_batch(&control.catalog, committed)
@@ -1318,9 +1384,33 @@ impl Worker {
             pr_time.get().as_micros(),
         );
         drop(final_intents);
+        if before_admission && interrupted.get() && matches!(result, Err(ReadError::Lost(_))) {
+            for upload in uploads.iter().filter(|upload| !upload.source.is_direct()) {
+                let request = upload.intent.request();
+                let operation = request.operation_id;
+                match super::super::drive_upload_spool::defer_unadmitted(
+                    &control.catalog,
+                    control.route,
+                    self.files.spool_dir(),
+                    &request,
+                    head.volume_id,
+                )
+                .await
+                {
+                    Ok(true) => {
+                        log::info!("写带准入前失权，已保留原上传等待接管 operation={operation}")
+                    }
+                    Ok(false) => log::debug!("原上传等待物理尝试核验 operation={operation}"),
+                    Err(error) => {
+                        log::warn!("保存原上传等待记录失败 operation={operation}：{error}")
+                    }
+                }
+            }
+        }
         // After a failed append under the reused label, no diagnostic CDB
         // may go around the guard that may have fenced the original medium.
-        if (!reused_label || result.is_ok())
+        if !matches!(result, Err(ReadError::Lost(_)))
+            && (!(reused_label || confirmed_eod.is_some()) || result.is_ok())
             && let Some(owner) = &active.owner
         {
             self.note_tape_io(owner, permit, &tracked, result.as_ref().ok().copied())
