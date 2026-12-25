@@ -4,6 +4,8 @@
 
 ## 先选测试范围
 
+跨模块验收可从 [CLI 连续业务矩阵](operations/hardware.md#workflow-matrix)进入，沿同一批资源完成 EE 双向交接、跨入口修改、历史副本和介质回收，按各阶段关联原始用例与证据。
+
 |目的|入口|选测方式|
 |---|---|---|
 |提测冒烟|[G0](views/smoke.md)|默认按 G0 检查基础链路，G1～G3 仍可独立筛选|
@@ -31,7 +33,10 @@ python -B docs/testing/scripts/generate_plan.py --suite functional-full --tier T
 
 ```powershell
 python -B docs/testing/scripts/generate_plan.py --suite functional-quick --req F13-004 --tier T4 --drives 2 --cap 跨物理库 --max-risk 3
+python -B docs/testing/scripts/generate_plan.py --gate all --req F13-004 --tier T4 --drives 2 --cap 跨物理库 --cap 外部互通 --max-risk 3
 ```
+
+第二条用于完整检查双库专项的现场候选，包括[连续失联](cases/11-replication.md#ha-cross-02)、[在途与发布切换](cases/11-replication.md#ha-cross-04)、[单库交还](cases/11-replication.md#ft-dual-09)及[历史召回](cases/11-replication.md#ft-dual-10)。没有 EE 互通条件时去掉第二个能力参数。按[双库故障规程](cases/11-replication.md#dual-fault)检查共享链路及双向故障隔离，计划行数不等于实际执行轮次。
 
 ## 先选环境，再排真机窗口
 

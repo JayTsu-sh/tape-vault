@@ -1,8 +1,8 @@
-# 功能 · 377 个场景（视图可重叠）
+# 功能 · 379 个场景（视图可重叠）
 
 [测试入口](../README.md) · [设计规范](../test-design.md) · 自动生成，请修改对应来源。
 
-去重主场景 377 个 / 分层执行项 661 行 · P0 209 · P1 159 · P2 9
+去重主场景 379 个 / 分层执行项 667 行 · P0 210 · P1 160 · P2 9
 
 含全部功能属性及[快速集合](functional-quick.md)引用的保护与恢复场景，执行正文全部分支。
 
@@ -260,7 +260,7 @@
 |[FT-REP-06](../cases/11-replication.md#ft-rep-06)|慢成员与取消竞争|功能、并发|P0 / G1|T1 T4|双驱及以上|R2|
 |[FT-REP-07](../cases/11-replication.md#ft-rep-07)|损坏成员与同版健康副本|功能、异常|P0 / G1|T1 T4|双驱及以上|R2|
 |[FT-E2E-07](../cases/11-replication.md#ft-e2e-07)|副本异常到健康恢复|功能、异常|P0 / G1|T4|双驱及以上|R2|
-|[HA-REP-03](../cases/11-replication.md#ha-rep-03)|跨物理库单库失联与恢复|可靠性、业务恢复|P0 / G1|T3 T4|跨物理库|R2|
+|[HA-REP-03](../cases/11-replication.md#ha-rep-03)|跨物理库单库失联与恢复|可靠性、业务恢复|P0 / G1|T3 T4|跨物理库|R3|
 |[HA-REP-05](../cases/11-replication.md#ha-rep-05)|多副本改名删除的可见性|可靠性、业务恢复|P0 / G1|T2 T3|双驱及以上|R2|
 |[FT-CROSS-03](../cases/11-replication.md#ft-cross-03)|双库当前版本均不可用|功能、边界|P0 / G2|T2 T3|跨物理库|R2|
 |[FT-DUAL-01](../cases/11-replication.md#ft-dual-01)|双库各一成员创建父池|功能|P0 / G1|T1 T3 T4|跨物理库|R3|
@@ -271,6 +271,8 @@
 |[FT-DUAL-06](../cases/11-replication.md#ft-dual-06)|双库改名与删除的目录及引用保护|功能|P0 / G2|T1 T3 T4|跨物理库|R2|
 |[FT-DUAL-07](../cases/11-replication.md#ft-dual-07)|A 卷容量不足换卷，B 仍有余量|功能|P0 / G2|T1 T2 T4|跨物理库|R3|
 |[FT-DUAL-08](../cases/11-replication.md#ft-dual-08)|A 无可写卷时禁止仅由 B 完成|功能|P0 / G2|T1 T2 T4|跨物理库|R3|
+|[FT-DUAL-09](../cases/11-replication.md#ft-dual-09)|单库交还 EE 期间另一库独立业务与父池保护|功能、可靠性|P0 / G2|T2 T3 T4|跨物理库|R3|
+|[FT-DUAL-10](../cases/11-replication.md#ft-dual-10)|双库归档期间召回另一已发布文件|功能、并发|P1 / G2|T2 T3 T4|跨物理库|R3|
 |[FT-CAP-01](../cases/12-capacity-reclaim.md#ft-cap-01)|最后可用容量并发预约|功能、并发、边界|P0 / G1|T1 T4|通用|R2|
 |[FT-CAP-02](../cases/12-capacity-reclaim.md#ft-cap-02)|提前 EOM 与短写|功能|P0 / G1|T1 T4|通用|R2|
 |[FT-REC-01](../cases/12-capacity-reclaim.md#ft-rec-01)|迁移有效文件后初始化并保留池归属|功能|P0 / G1|T2 T4|双驱及以上|R4|

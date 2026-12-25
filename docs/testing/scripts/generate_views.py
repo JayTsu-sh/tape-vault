@@ -126,7 +126,8 @@ def execution_views(cs):
         pts = '、'.join(c.points_at(t))
         params = '、'.join(c.branches_at(t))
         prefix = (pts+' · ' if pts!='无' else '') + (params+' · ' if params else '')
-        return prefix+c.evidence(t)
+        extra = c.fields.get(t+' 附加能力')
+        return ('另需'+extra+' · ' if extra else '')+prefix+c.evidence(t)
     groups = {key:[c for c in cs if c.scope==key] for key in SCOPES}
     intro = ['[G0 冒烟](smoke.md) · [功能快速全覆盖](functional-quick.md) · [功能完整回归](functional.md) · [可靠性专项](reliability.md) · [性能与长稳](performance.md)',
              '按最高必要环境互斥分组。每个编号只计一次，组内所有必要层均须分别取证。只按单层排期请查[分层候选](environments.md)。']

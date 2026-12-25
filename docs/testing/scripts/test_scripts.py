@@ -217,6 +217,20 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Quick(self.cs,source)
 
+    def test_safety_and_external_handoff(self):
+        for f,i in [('F13-004','HA-REP-03'), ('F16-002','HA-PR-10'), ('F07-002','FT-FMT-05')]:
+            source = rows(SOURCE)
+            row = next(r for r in source if r[0]==f)
+            for j in (1,2):
+                row[j] = row[j].replace(i,'').strip()
+            with self.assertRaisesRegex(ValueError,i):
+                Quick(self.cs,source)
+        c = self.by['FT-DUAL-09']
+        self.assertIn('外部互通',reason(c,'T4',2,['跨物理库'],3))
+        self.assertFalse(reason(c,'T4',2,['跨物理库','外部互通'],3))
+        self.assertFalse(reason(c,'T3',2,['跨物理库'],3))
+        self.assertEqual(self.by['HA-CROSS-04'].points_at('T4'),['M3','M4','M5'])
+
     def test_smoke_counts(self):
         sample = [self.by['FT-BOOT-01'],self.by['FT-BOOT-01'],self.by['FT-SEC-03']]
         self.assertEqual(counts(sample),'去重主场景 2 个 / 分层执行项 3 行')

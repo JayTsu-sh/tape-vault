@@ -1,6 +1,7 @@
 """仅回环 HTTP 和小型随机数据，不访问磁带。"""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
+import json
 from pathlib import Path
 import shlex
 import sys
@@ -49,6 +50,26 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class TestIO(unittest.TestCase):
+    def test_documented_evidence(self):
+        guide = Path(__file__).resolve().parents[1] / "operations/performance.md"
+        section = guide.read_text(encoding="utf8").split("### 逐轮导入计时证据", 1)[1]
+        proof = json.loads(section.split("```json", 1)[1].split("```", 1)[0])
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for case in ("W-02", "R-02"):
+                folder = root / (case + "-01")
+                folder.mkdir()
+                data = dict(case=case, label="01", source="01" if case=="R-02" else None,
+                            endpoint="localhost", bucket="test", sha256="sample",
+                            size=2048*perf.MIB, ok=True, overlap=True, client_mib_s=1)
+                perf.save(folder/"plan.json", dict(data, ok=False))
+                perf.save(folder/"result.json", data)
+            perf.save(root/"W-02-01"/"evidence.json", proof)
+            perf.report(root)
+            stats = perf.load(root/"summary.json")["W-02"]
+            self.assertAlmostEqual(stats["device_mib_s"]["median"], 2048/7.3)
+            self.assertAlmostEqual(stats["business_mib_s"]["median"], 2048/8.8)
+
     def test_documented_commands(self):
         """解析性能册中的命令，不执行外部命令或真实上传。"""
         root = Path(__file__).resolve().parents[1]
@@ -98,9 +119,55 @@ class TestIO(unittest.TestCase):
             self.assertEqual(stats["R-01"]["rounds"], 5)
             self.assertAlmostEqual(stats["R-02"]["business_ratio"], .9)
             self.assertNotIn("device_mib_s", stats["R-02"])
+            bad = root / "R-02-05" / "result.json"
+            original = bad.read_bytes()
+            bad.write_bytes(b'{"case":')
+            perf.report(root)
+            stats = perf.load(root/"summary.json")
+            self.assertNotIn("business_ratio",stats["R-02"])
+            self.assertEqual(stats["R-02"]["invalid"],["05"])
+            self.assertIn("business_mib_s",stats["R-01"])
+            bad.write_bytes(original)
             (root / "R-02-05" / "evidence.json").unlink()
             perf.report(root)
             self.assertNotIn("business_ratio", perf.load(root / "summary.json")["R-02"])
+
+    def test_atomic_interruption_and_exclusive_create(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "result.json"
+            with patch.object(perf.json, "dump", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    perf.save(path, {"ok":True})
+            self.assertFalse(path.exists())
+            perf.save(path, {"ok":False})
+            with self.assertRaises(FileExistsError):
+                perf.save(path, {"ok":True})
+            self.assertFalse(perf.load(path)["ok"])
+
+    def test_invalid_round_is_kept(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for label in ("01","02","03","04","05","06"):
+                folder = root / ("R-01-" + label)
+                folder.mkdir()
+                data = dict(case="R-01",label=label,source=label,endpoint="localhost",
+                            bucket="test",sha256="sample",size=perf.MIB,ok=True,
+                            overlap=True,client_mib_s=1)
+                perf.save(folder/"plan.json",data)
+                if label!="06":
+                    perf.save(folder/"result.json",data)
+            for label,name in [("02","result"),("03","plan"),("04","evidence")]:
+                (root/("R-01-"+label)/(name+".json")).write_text('{"bad":',encoding="utf8")
+            perf.save(root/"R-01-05"/"evidence.json",dict(confirmed=True,reference="x",device=[2,1]))
+            perf.report(root)
+            stats = perf.load(root/"summary.json")["R-01"]
+            self.assertEqual(stats["rounds"],6)
+            self.assertEqual(stats["invalid"],["02","03","04","05"])
+            self.assertNotIn("client_mib_s",stats)
+            csv = (root/"samples.csv").read_text("utf-8-sig")
+            self.assertIn("待补证",csv)
+            self.assertIn("失败或未完成",csv)
+            self.assertEqual((root/"R-01-02"/"result.json").read_text(), '{"bad":')
 
     def test_local(self):
         with TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:

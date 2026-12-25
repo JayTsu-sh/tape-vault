@@ -1,4 +1,4 @@
-# 领域目录 · 616 个主编号
+# 领域目录 · 619 个主编号
 
 [测试入口](../README.md) · [设计规范](../test-design.md) · 自动生成，请修改对应来源。
 
@@ -14,7 +14,7 @@
 |[S3对象接口](../cases/08-s3.md)|48|6|
 |[FUSE文件系统](../cases/09-fuse.md)|25|4|
 |[LTFS索引与外部互通](../cases/10-ltfs.md)|25|24|
-|[多副本保护](../cases/11-replication.md)|27|15|
+|[多副本保护](../cases/11-replication.md)|30|19|
 |[容量与回收](../cases/12-capacity-reclaim.md)|22|18|
 |[调度与资源控制](../cases/13-scheduling.md)|21|16|
 |[集群高可用与围栏](../cases/14-ha-fencing.md)|52|12|
@@ -419,12 +419,12 @@
 |[HA-WRITE-13](../cases/11-replication.md#ha-write-13)|多副本发布门槛|可靠性、业务恢复|P0 / G1|T2 T3|通用|R2|
 |[HA-REP-01](../cases/11-replication.md#ha-rep-01)|快成员已持久而慢成员失权|可靠性、业务恢复|P0 / G1|T2 T3|双驱及以上|R2|
 |[HA-REP-02](../cases/11-replication.md#ha-rep-02)|成员回执未知与取消竞争|可靠性、异常、并发|P0 / G1|T2 T3|双驱及以上|R2|
-|[HA-REP-03](../cases/11-replication.md#ha-rep-03)|跨物理库单库失联与恢复|可靠性、业务恢复|P0 / G1|T3 T4|跨物理库|R2|
+|[HA-REP-03](../cases/11-replication.md#ha-rep-03)|跨物理库单库失联与恢复|可靠性、业务恢复|P0 / G1|T3 T4|跨物理库|R3|
 |[HA-REP-04](../cases/11-replication.md#ha-rep-04)|跨节点转发与慢成员恢复|可靠性、业务恢复|P0 / G1|T2 T3|双驱及以上|R2|
 |[HA-REP-05](../cases/11-replication.md#ha-rep-05)|多副本改名删除的可见性|可靠性、业务恢复|P0 / G1|T2 T3|双驱及以上|R2|
 |[HA-REP-06](../cases/11-replication.md#ha-rep-06)|多副本父请求的分阶段恢复|可靠性、时序|P0 / G2|T2 T3 T4|双驱及以上|R2|
 |[HA-CROSS-01](../cases/11-replication.md#ha-cross-01)|单库失联时多路写准入|可靠性、恢复|P0 / G2|T2 T3|跨物理库|R2|
-|[HA-CROSS-02](../cases/11-replication.md#ha-cross-02)|补提交途中再次失去 B 库|可靠性、恢复|P0 / G2|T2 T3|跨物理库|R2|
+|[HA-CROSS-02](../cases/11-replication.md#ha-cross-02)|补提交途中再次失去原故障库|可靠性、恢复|P0 / G2|T2 T3 T4|跨物理库|R3|
 |[FT-CROSS-03](../cases/11-replication.md#ft-cross-03)|双库当前版本均不可用|功能、边界|P0 / G2|T2 T3|跨物理库|R2|
 |[FT-DUAL-01](../cases/11-replication.md#ft-dual-01)|双库各一成员创建父池|功能|P0 / G1|T1 T3 T4|跨物理库|R3|
 |[FT-DUAL-02](../cases/11-replication.md#ft-dual-02)|单文件一次归档至两库并按 A、B 独立读回|功能|P0 / G1|T1 T2 T3 T4|跨物理库|R2|
@@ -434,6 +434,9 @@
 |[FT-DUAL-06](../cases/11-replication.md#ft-dual-06)|双库改名与删除的目录及引用保护|功能|P0 / G2|T1 T3 T4|跨物理库|R2|
 |[FT-DUAL-07](../cases/11-replication.md#ft-dual-07)|A 卷容量不足换卷，B 仍有余量|功能|P0 / G2|T1 T2 T4|跨物理库|R3|
 |[FT-DUAL-08](../cases/11-replication.md#ft-dual-08)|A 无可写卷时禁止仅由 B 完成|功能|P0 / G2|T1 T2 T4|跨物理库|R3|
+|[HA-CROSS-04](../cases/11-replication.md#ha-cross-04)|双库成员失权与父发布前后切换|可靠性、时序|P0 / G2|T2 T3 T4|跨物理库|R3|
+|[FT-DUAL-09](../cases/11-replication.md#ft-dual-09)|单库交还 EE 期间另一库独立业务与父池保护|功能、可靠性|P0 / G2|T2 T3 T4|跨物理库|R3|
+|[FT-DUAL-10](../cases/11-replication.md#ft-dual-10)|双库归档期间召回另一已发布文件|功能、并发|P1 / G2|T2 T3 T4|跨物理库|R3|
 |[FT-CAP-01](../cases/12-capacity-reclaim.md#ft-cap-01)|最后可用容量并发预约|功能、并发、边界|P0 / G1|T1 T4|通用|R2|
 |[FT-CAP-02](../cases/12-capacity-reclaim.md#ft-cap-02)|提前 EOM 与短写|功能|P0 / G1|T1 T4|通用|R2|
 |[FT-REC-01](../cases/12-capacity-reclaim.md#ft-rec-01)|迁移有效文件后初始化并保留池归属|功能|P0 / G1|T2 T4|双驱及以上|R4|

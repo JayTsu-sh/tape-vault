@@ -5,6 +5,7 @@ import csv
 import hashlib
 import http.client
 import json
+import math
 import multiprocessing as mp
 import os
 from pathlib import Path
@@ -32,9 +33,20 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def save(path, data):
-    with path.open("x", encoding="utf8") as out:
-        json.dump(data, out, ensure_ascii=False, indent=2)
+def save(path, data, *, replace=False):
+    # Publish only closed files. Hard links preserve exclusive sample creation.
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with tmp.open("x", encoding="utf8") as out:
+            json.dump(data, out, ensure_ascii=False, indent=2, allow_nan=False)
+            out.flush()
+            os.fsync(out.fileno())
+        if replace:
+            os.replace(tmp, path)
+        else:
+            os.link(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def load(path):
@@ -208,15 +220,56 @@ def run(root, case, label, endpoint, bucket, timeout, write=False, source=None):
     print(folder, round(result["client_mib_s"], 2), "MiB/s，客户端采样完成，待核对设备及业务证据")
 
 
+def read_round(folder, case, label):
+    identity = ("case", "label", "source", "endpoint", "bucket", "size", "sha256")
+    plan = load(folder / "plan.json")
+    require(plan["case"] == case and plan["label"] == label, "计划与目录不符")
+    require(all(isinstance(plan[k], str) and plan[k].strip()
+                for k in ("endpoint", "bucket", "sha256")), "计划字段无效")
+    require(type(plan["size"]) is int and plan["size"] > 0, "样本长度无效")
+    require(isinstance(plan["source"], str) and bool(plan["source"]) if case.startswith("R")
+            else plan["source"] is None, "来源轮次无效")
+    result = folder / "result.json"
+    if not result.exists():
+        return dict(plan, ok=False)
+    r = load(result)
+    require(all(type(r[k]) is type(plan[k]) and r[k] == plan[k] for k in identity),
+            "结果与计划不符")
+    require(type(r["ok"]) is bool, "结果状态无效")
+    r.pop("proof", None)
+    if r["ok"]:
+        rate = r["client_mib_s"]
+        require(type(rate) in (float, int) and math.isfinite(rate) and rate > 0
+                and type(r["overlap"]) is bool, "客户端指标无效")
+        evidence = folder / "evidence.json"
+        if evidence.exists():
+            proof = load(evidence)
+            require(isinstance(proof, dict) and proof.get("confirmed") is True
+                    and isinstance(proof.get("reference"), str) and proof["reference"].strip(),
+                    "证据未确认")
+            require("device" in proof or "business" in proof, "缺少计时窗口")
+            for key in ("device", "business"):
+                if key in proof:
+                    begin, end = proof[key]
+                    require(type(begin) is int and type(end) is int and 0 <= begin < end,
+                            "证据时间戳无效")
+            r["proof"] = proof
+    return r
+
+
 def report(root):
     samples = []
     for folder in sorted(root.iterdir()):
-        if not (folder / "plan.json").exists():
+        case = next((key for key in CASES if folder.name.startswith(key + "-")), None)
+        if not folder.is_dir() or case is None:
             continue
-        done = (folder / "result.json").exists()
-        info = load(folder / ("result.json" if done else "plan.json"))
-        if info["case"] in CASES:
-            samples.append((folder, info))
+        label = folder.name[len(case)+1:]
+        try:
+            info = read_round(folder, case, label)
+        except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
+            info = dict(case=case, label=label, source=None, endpoint="", bucket="", ok=False,
+                        problem=f"异常样本 {folder.name} · {type(exc).__name__}")
+        samples.append((folder, info))
     verified = {(BASE_READ[r["case"]], r["source"], r["endpoint"], r["bucket"], r["sha256"])
                 for _, r in samples if r["ok"] and r["case"] in BASE_READ}
     rows = []
@@ -224,7 +277,7 @@ def report(root):
         case = r["case"]
         row = dict(case=case, label=r["label"], source=r["source"], endpoint=r["endpoint"],
                    bucket=r["bucket"], client_mib_s=r.get("client_mib_s"), device_mib_s=None,
-                   business_mib_s=None, evidence="", state="失败或未完成")
+                   business_mib_s=None, evidence="", state=r.get("problem","失败或未完成"))
         rows.append(row)
         if not r["ok"]:
             continue
@@ -234,17 +287,13 @@ def report(root):
         if case.startswith("W") and (case, r["label"], r["endpoint"], r["bucket"], r["sha256"]) not in verified:
             row["state"] = "待完整读回"
             continue
-        evidence = folder / "evidence.json"
+        proof = r.get("proof")
         row["state"] = "待补证"
-        if evidence.exists():
-            proof = load(evidence)
+        if proof:
             row["evidence"] = proof["reference"]
-            require(row["evidence"] and proof.get("confirmed") is True, f"{folder} 证据未确认")
             for metric in ("device", "business"):
                 if metric in proof:
                     begin, end = proof[metric]
-                    require(type(begin) is int and type(end) is int and 0 <= begin < end,
-                            f"{folder} 的时间戳无效")
                     row[metric + "_mib_s"] = r["size"] / MIB * 1e9 / (end - begin)
             if row["device_mib_s"] and row["business_mib_s"]:
                 row["state"] = "证据已登记"
@@ -260,6 +309,7 @@ def report(root):
             continue
         same = len({(r["endpoint"], r["bucket"]) for r in series}) == 1
         group = stats[case] = {"rounds": len(series), "same_target": same}
+        group["invalid"] = [r["label"] for r in series if r["state"].startswith("异常样本")]
         for key in ("client_mib_s", "device_mib_s", "business_mib_s"):
             values = [r[key] for r in series if r[key] and r["state"] in ("待补证", "证据已登记")]
             if same and len(values) == len(series):
@@ -271,7 +321,7 @@ def report(root):
         if (targets == baseline and a.get("rounds", 0) >= 5
                 and "business_mib_s" in a and "business_mib_s" in b):
             a["business_ratio"] = a["business_mib_s"]["median"] / b["business_mib_s"]["median"]
-    (root / "summary.json").write_text(json.dumps(stats, indent=2), encoding="utf8")
+    save(root / "summary.json", stats, replace=True)
     print(root / "samples.csv", root / "summary.json")
 
 

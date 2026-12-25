@@ -10,7 +10,7 @@ from render_spec_html import DST, render
 def check_case(c):
     errors = []
     f = c.fields
-    if c.id.startswith(('FT-DUAL-', 'PERF-CROSS-')):
+    if c.id.startswith(('FT-DUAL-', 'PERF-CROSS-', 'HA-CROSS-04', 'HA-CROSS-02')):
         if c.topology != '跨物理库' or 'T4' not in c.levels or 'F13-004' not in c.req:
             errors.append('双库用例须绑定跨物理库拓扑、T4 实带和 F13-004')
     for value, options in [(c.gate,'G0 G1 G2 G3'.split()),(c.risk,'R0 R1 R2 R3 R4'.split()),
@@ -29,6 +29,8 @@ def check_case(c):
     if c.branches and (len(c.branches)!=len(set(c.branches)) or any(not b.strip() for b in c.branches)):
         errors.append('参数分支重复或为空')
     for t in LEVELS:
+        if t+' 附加能力' in f and (t not in c.levels or t not in LEVELS[2:] or f[t+' 附加能力'] not in TOPO[4:]):
+            errors.append(t+' 附加能力不适用')
         if t+' 时点' in f or t+' 分支' in f:
             if t not in c.levels or not c.points_at(t) or set(c.points_at(t))-set(c.points):
                 errors.append(t+' 层级或时点不适用')

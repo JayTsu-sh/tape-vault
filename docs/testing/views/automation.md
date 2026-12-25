@@ -2,9 +2,9 @@
 
 [测试入口](../README.md) · [设计规范](../test-design.md) · 自动生成，请修改对应来源。
 
-616 个主场景中，38 个有代码关联（含补充层），涉及 39 个不同函数。
+619 个主场景中，38 个有代码关联（含补充层），涉及 39 个不同函数。
 
-必要层共 1116 项 · 完整 0 · 部分 29 · 待补 2 · 未核对 1085
+必要层共 1126 项 · 完整 0 · 部分 29 · 待补 2 · 未核对 1095
 
 按场景与层级去重。同层可列多个函数，部分关联仍需补足断言。补充层不计入必要层。状态来自[静态核对](../specs/automation.md)，不代表已执行。
 
@@ -30,9 +30,9 @@
 |[FT-S3-25](../cases/08-s3.md#ft-s3-25)|T1|半自动|摘要分页与版本绑定|部分|[paged_checksums_cover_large_upload_and_conditional_ranges](../../../src/managed_catalog/body_layouts/tests.rs)|忽略，隔离 FDB|整读及跨页摘要、错页拒绝和换版后旧绑定不可用|缺页、四页并发上限、乱序与 HTTP 未验证区间禁止交付|
 |[FT-SEC-03](../cases/18-security.md#ft-sec-03)|T0|自动|池相对路径字节上限|部分|[inventory_paths_obey_the_same_pool_relative_byte_limit_on_decode](../../../src/managed_catalog/control/path_rename/entry_tests.rs)|根包 fdb，离线解码|2048 字节路径有效，追加 /z 后源和目标均拒绝|L−1、L+1、中文、单分量与跨入口往返防碰撞|
 
-## 其他必要层 · 608 个场景 / 1105 项
+## 其他必要层 · 611 个场景 / 1115 项
 
-完整 0 · 部分 20 · 待补 0 · 未核对 1085
+完整 0 · 部分 20 · 待补 0 · 未核对 1095
 
 |用例|层|设计方式|分支|关联程度|函数|执行条件|已有断言|仍需验证|
 |---|---|---|---|---|---|---|---|---|
@@ -781,6 +781,7 @@
 |[HA-CROSS-01](../cases/11-replication.md#ha-cross-01)|T3|半自动|—|未核对|—|—|—|待核对函数及断言|
 |[HA-CROSS-02](../cases/11-replication.md#ha-cross-02)|T2|半自动|—|未核对|—|—|—|待核对函数及断言|
 |[HA-CROSS-02](../cases/11-replication.md#ha-cross-02)|T3|半自动|—|未核对|—|—|—|待核对函数及断言|
+|[HA-CROSS-02](../cases/11-replication.md#ha-cross-02)|T4|半自动|—|未核对|—|—|—|待核对函数及断言|
 |[FT-CROSS-03](../cases/11-replication.md#ft-cross-03)|T2|半自动|—|未核对|—|—|—|待核对函数及断言|
 |[FT-CROSS-03](../cases/11-replication.md#ft-cross-03)|T3|半自动|—|未核对|—|—|—|待核对函数及断言|
 |[FT-DUAL-01](../cases/11-replication.md#ft-dual-01)|T1|半自动|—|未核对|—|—|—|待核对函数及断言|
@@ -808,6 +809,15 @@
 |[FT-DUAL-08](../cases/11-replication.md#ft-dual-08)|T1|半自动|—|未核对|—|—|—|待核对函数及断言|
 |[FT-DUAL-08](../cases/11-replication.md#ft-dual-08)|T2|半自动|—|未核对|—|—|—|待核对函数及断言|
 |[FT-DUAL-08](../cases/11-replication.md#ft-dual-08)|T4|半自动|—|未核对|—|—|—|待核对函数及断言|
+|[HA-CROSS-04](../cases/11-replication.md#ha-cross-04)|T2|半自动|—|未核对|—|—|—|待核对函数及断言|
+|[HA-CROSS-04](../cases/11-replication.md#ha-cross-04)|T3|半自动|—|未核对|—|—|—|待核对函数及断言|
+|[HA-CROSS-04](../cases/11-replication.md#ha-cross-04)|T4|半自动|—|未核对|—|—|—|待核对函数及断言|
+|[FT-DUAL-09](../cases/11-replication.md#ft-dual-09)|T2|人工|—|未核对|—|—|—|待核对函数及断言|
+|[FT-DUAL-09](../cases/11-replication.md#ft-dual-09)|T3|人工|—|未核对|—|—|—|待核对函数及断言|
+|[FT-DUAL-09](../cases/11-replication.md#ft-dual-09)|T4|人工|—|未核对|—|—|—|待核对函数及断言|
+|[FT-DUAL-10](../cases/11-replication.md#ft-dual-10)|T2|半自动|—|未核对|—|—|—|待核对函数及断言|
+|[FT-DUAL-10](../cases/11-replication.md#ft-dual-10)|T3|半自动|—|未核对|—|—|—|待核对函数及断言|
+|[FT-DUAL-10](../cases/11-replication.md#ft-dual-10)|T4|半自动|—|未核对|—|—|—|待核对函数及断言|
 |[FT-CAP-01](../cases/12-capacity-reclaim.md#ft-cap-01)|T1|半自动|—|未核对|—|—|—|待核对函数及断言|
 |[FT-CAP-01](../cases/12-capacity-reclaim.md#ft-cap-01)|T4|半自动|—|未核对|—|—|—|待核对函数及断言|
 |[FT-CAP-02](../cases/12-capacity-reclaim.md#ft-cap-02)|T1|半自动|—|未核对|—|—|—|待核对函数及断言|

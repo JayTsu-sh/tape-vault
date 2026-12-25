@@ -57,7 +57,13 @@
 
 ## 5. 性能采样汇总（适用 PERF）
 
-工具契约见 [性能用例索引](../operations/performance.md)。汇总命令：
+每轮按[证据文件示例](../operations/performance.md#逐轮导入计时证据)填写同目录的 `evidence.json`。分别记录原始时间线与协议适用性，时间戳为整数纳秒。延迟索引轮的业务终点按最后一次合法发布与原回执确认取值，回执后的索引结清单独报告。
+
+|用例与轮次|协议与开关|原请求和证据引用|设备起止|业务起止|回执后索引耗时与结清状态|异常或缺证原因|
+|---|---|---|---|---|---|---|
+| | | | | | | |
+
+核对 `samples.csv` 及 `summary.json` 的异常标记后再判定。汇总命令如下。
 
 ```bash
 python3 docs/testing/scripts/tape_performance.py report "$DATASET"

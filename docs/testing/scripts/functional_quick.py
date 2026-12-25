@@ -45,9 +45,21 @@ class Quick:
         missing = self.names.keys() - self.paths.keys() - self.special.keys()
         if missing:
             raise ValueError('快速集合缺需求 '+' '.join(sorted(missing)))
-        core, reject = self.paths['F13-004']
-        if not {'FT-DUAL-01','FT-DUAL-02'}.issubset(core) or 'FT-DUAL-08' not in reject:
-            raise ValueError('跨库快速集合须包含双库建池、双写双读及单侧无可写卷保护')
+        required = {
+            'F02-004': ('FT-HOF-02 FT-HOF-10', 'FT-HOF-03'),
+            'F02-005': ('FT-IDX-05', 'HA-IDX-02'),
+            'F07-002': ('FT-FMT-02', 'FT-TAPE-02 FT-FMT-05'),
+            'F13-004': ('FT-DUAL-01 FT-DUAL-02 HA-REP-03', 'FT-DUAL-08'),
+            'F14-002': ('FT-REC-01', 'FT-REC-06'),
+            'F16-001': ('HA-VIP-01', ''),
+            'F16-002': ('HA-PR-01', 'HA-RAFT-06 HA-PR-10'),
+            'F17-001': ('FT-FDB-01', ''),
+        }
+        for f, groups in required.items():
+            for must, selected in zip(groups, self.paths[f]):
+                for i in must.split():
+                    if i not in selected or self.params[i]:
+                        raise ValueError(f'{f} 必须保留完整安全路径 {i}')
 
     def cases(self, req=()):
         return {i for f, groups in self.paths.items() if not req or f in req

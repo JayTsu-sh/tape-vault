@@ -146,6 +146,7 @@
 |[HA-HOF-08](../cases/02-library-lifecycle.md#ha-hof-08)|交还和重新取得期间 VIP 与服务资格|可靠性、业务恢复|P0 / G1|T2 T4|通用|R3|
 |[HA-HOF-09](../cases/02-library-lifecycle.md#ha-hof-09)|多驱交还封存后回执迟到|可靠性、业务恢复|P0 / G1|T2 T4|双驱及以上|R3|
 |[HA-HOF-10](../cases/02-library-lifecycle.md#ha-hof-10)|整库交还的分阶段恢复|可靠性、时序|P0 / G2|T2 T4|通用|R3|
+|[FT-DUAL-09](../cases/11-replication.md#ft-dual-09)|单库交还 EE 期间另一库独立业务与父池保护|功能、可靠性|P0 / G2|T2 T3 T4|跨物理库|R3|
 |[HA-PR-18](../cases/14-ha-fencing.md#ha-pr-18)|交还应答丢失|可靠性、异常|P0 / G1|T2 T4|通用|R3|
 
 <a id="f02-005"></a>
@@ -995,6 +996,7 @@ MOVE 结果丢失、证据不足不再发令。要求 T2 T4 · 时点 M1 M2 M3 M
 |[FT-DUAL-05](../cases/11-replication.md#ft-dual-05)|覆盖写期间的双库版本切换|功能|P0 / G2|T1 T2 T4|跨物理库|R2|
 |[FT-DUAL-07](../cases/11-replication.md#ft-dual-07)|A 卷容量不足换卷，B 仍有余量|功能|P0 / G2|T1 T2 T4|跨物理库|R3|
 |[FT-DUAL-08](../cases/11-replication.md#ft-dual-08)|A 无可写卷时禁止仅由 B 完成|功能|P0 / G2|T1 T2 T4|跨物理库|R3|
+|[HA-CROSS-04](../cases/11-replication.md#ha-cross-04)|双库成员失权与父发布前后切换|可靠性、时序|P0 / G2|T2 T3 T4|跨物理库|R3|
 |[PERF-CROSS-01](../cases/19-performance.md#perf-cross-01)|跨库双副本写吞吐与并行效率|性能|P1 / G3|T3 T4|跨物理库|R2|
 
 <a id="f13-003"></a>
@@ -1011,18 +1013,19 @@ MOVE 结果丢失、证据不足不再发令。要求 T2 T4 · 时点 M1 M2 M3 M
 |[FT-DUAL-02](../cases/11-replication.md#ft-dual-02)|单文件一次归档至两库并按 A、B 独立读回|功能|P0 / G1|T1 T2 T3 T4|跨物理库|R2|
 |[FT-DUAL-03](../cases/11-replication.md#ft-dual-03)|多文件连续追加保持两侧历史可读|功能|P0 / G2|T1 T3 T4|跨物理库|R2|
 |[FT-DUAL-05](../cases/11-replication.md#ft-dual-05)|覆盖写期间的双库版本切换|功能|P0 / G2|T1 T2 T4|跨物理库|R2|
+|[FT-DUAL-10](../cases/11-replication.md#ft-dual-10)|双库归档期间召回另一已发布文件|功能、并发|P1 / G2|T2 T3 T4|跨物理库|R3|
 
 <a id="f13-004"></a>
 
 ## [F13-004 跨物理库故障域](../specs/functional-specification.md#f13-004)
 
-两座独立库各一成员建池，单次父归档双侧实写、同节点与异节点执行、逐成员指定读、追加覆盖及单侧容量边界。单库失联不减少必要成员，检查并发准入、再失联和双库当前版不可读。要求 T1 T2 T3 T4 · 时点 M2 M7 · 无结构缺项，语义待审
+两座独立库各一成员建池，单次父归档双侧实写、同节点与异节点执行、逐成员指定读、追加覆盖及单侧容量边界。异构双向失联不降副本，检查并发准入、在途失权、落带未确认、发布切换、再失联、交还隔离与历史召回。要求 T1 T2 T3 T4 · 时点 M2 M3 M4 M5 M6 M7 · 无结构缺项，语义待审
 
 |用例|场景|属性|优先级 / 选测|必要层|拓扑|风险|
 |---|---|---|---|---|---|---|
-|[HA-REP-03](../cases/11-replication.md#ha-rep-03)|跨物理库单库失联与恢复|可靠性、业务恢复|P0 / G1|T3 T4|跨物理库|R2|
+|[HA-REP-03](../cases/11-replication.md#ha-rep-03)|跨物理库单库失联与恢复|可靠性、业务恢复|P0 / G1|T3 T4|跨物理库|R3|
 |[HA-CROSS-01](../cases/11-replication.md#ha-cross-01)|单库失联时多路写准入|可靠性、恢复|P0 / G2|T2 T3|跨物理库|R2|
-|[HA-CROSS-02](../cases/11-replication.md#ha-cross-02)|补提交途中再次失去 B 库|可靠性、恢复|P0 / G2|T2 T3|跨物理库|R2|
+|[HA-CROSS-02](../cases/11-replication.md#ha-cross-02)|补提交途中再次失去原故障库|可靠性、恢复|P0 / G2|T2 T3 T4|跨物理库|R3|
 |[FT-CROSS-03](../cases/11-replication.md#ft-cross-03)|双库当前版本均不可用|功能、边界|P0 / G2|T2 T3|跨物理库|R2|
 |[FT-DUAL-01](../cases/11-replication.md#ft-dual-01)|双库各一成员创建父池|功能|P0 / G1|T1 T3 T4|跨物理库|R3|
 |[FT-DUAL-02](../cases/11-replication.md#ft-dual-02)|单文件一次归档至两库并按 A、B 独立读回|功能|P0 / G1|T1 T2 T3 T4|跨物理库|R2|
@@ -1032,6 +1035,9 @@ MOVE 结果丢失、证据不足不再发令。要求 T2 T4 · 时点 M1 M2 M3 M
 |[FT-DUAL-06](../cases/11-replication.md#ft-dual-06)|双库改名与删除的目录及引用保护|功能|P0 / G2|T1 T3 T4|跨物理库|R2|
 |[FT-DUAL-07](../cases/11-replication.md#ft-dual-07)|A 卷容量不足换卷，B 仍有余量|功能|P0 / G2|T1 T2 T4|跨物理库|R3|
 |[FT-DUAL-08](../cases/11-replication.md#ft-dual-08)|A 无可写卷时禁止仅由 B 完成|功能|P0 / G2|T1 T2 T4|跨物理库|R3|
+|[HA-CROSS-04](../cases/11-replication.md#ha-cross-04)|双库成员失权与父发布前后切换|可靠性、时序|P0 / G2|T2 T3 T4|跨物理库|R3|
+|[FT-DUAL-09](../cases/11-replication.md#ft-dual-09)|单库交还 EE 期间另一库独立业务与父池保护|功能、可靠性|P0 / G2|T2 T3 T4|跨物理库|R3|
+|[FT-DUAL-10](../cases/11-replication.md#ft-dual-10)|双库归档期间召回另一已发布文件|功能、并发|P1 / G2|T2 T3 T4|跨物理库|R3|
 |[PERF-CROSS-01](../cases/19-performance.md#perf-cross-01)|跨库双副本写吞吐与并行效率|性能|P1 / G3|T3 T4|跨物理库|R2|
 |[PERF-CROSS-02](../cases/19-performance.md#perf-cross-02)|跨库快慢成员互换与父发布等待|性能|P1 / G3|T3 T4|跨物理库|R3|
 
@@ -1193,6 +1199,7 @@ A 驻留、B 取消与在途换带分别判定。要求 T2 T4 · 时点 M2 M3 ·
 |用例|场景|属性|优先级 / 选测|必要层|拓扑|风险|
 |---|---|---|---|---|---|---|
 |[HA-READ-17](../cases/07-archive-read.md#ha-read-17)|活动队列唤醒丢失|可靠性、异常|P0 / G1|T2 T3|通用|R2|
+|[FT-DUAL-10](../cases/11-replication.md#ft-dual-10)|双库归档期间召回另一已发布文件|功能、并发|P1 / G2|T2 T3 T4|跨物理库|R3|
 |[FT-IO-01](../cases/13-scheduling.md#ft-io-01)|单驱冷读等待原写批结清后换带|功能|P0 / G1|T3 T4|仅单驱|R3|
 |[FT-IO-06](../cases/13-scheduling.md#ft-io-06)|连续整读的 VCR 锚点边界|功能、边界|P0 / G1|T1 T3 T4|通用|R2|
 |[FT-IO-08](../cases/13-scheduling.md#ft-io-08)|排队 GET 与到期释放竞争|功能、并发|P0 / G1|T1 T3 T4|通用|R3|

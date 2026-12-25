@@ -2,7 +2,7 @@
 
 [测试入口](../README.md) · [设计规范](../test-design.md) · 自动生成，请修改对应来源。
 
-主场景 616 个，必要层组合 1116 个。已显式列名的 26 个主场景共 110 个参数分支。明确 M 时点 188 个（按编号与时点去重）。未拆分的步骤不推算为单分支。层、参数、时点不作笛卡尔积，实际轮次按环境与计划登记。
+主场景 619 个，必要层组合 1126 个。已显式列名的 29 个主场景共 117 个参数分支。明确 M 时点 192 个（按编号与时点去重）。未拆分的步骤不推算为单分支。层、参数、时点不作笛卡尔积，实际轮次按环境与计划登记。
 
 |编号|业务|必要层|时点|逐项判定的参数分支|
 |---|---|---|---|---|
@@ -91,7 +91,7 @@
 |[HA-WRITE-08](../cases/07-archive-read.md#ha-write-08)|客户端确认成功后断电|T2 T3 T4|M7|见步骤|
 |[HA-WRITE-09](../cases/07-archive-read.md#ha-write-09)|Owner 网络隔离但 FC 正常|T2 T3 T4|M3|见步骤|
 |[HA-WRITE-10](../cases/07-archive-read.md#ha-write-10)|Drive 1 写入中断|T2 T3|M3|见步骤|
-|[HA-WRITE-11](../cases/07-archive-read.md#ha-write-11)|接管后恢复写入|T2 T3|M3|见步骤|
+|[HA-WRITE-11](../cases/07-archive-read.md#ha-write-11)|接管后恢复写入|T2 T3|M3|新 PUT 易失正文丢失<br>旧版已封存兼容恢复|
 |[HA-WRITE-14](../cases/07-archive-read.md#ha-write-14)|Owner 切换期间 FDB 不可用|T2 T3|M3|见步骤|
 |[HA-WRITE-15](../cases/07-archive-read.md#ha-write-15)|共享批次回执未知|T2 T3|M4|见步骤|
 |[HA-WRITE-16](../cases/07-archive-read.md#ha-write-16)|写入期间仅 FDB 中断|T2 T3|M3|见步骤|
@@ -132,12 +132,14 @@
 |[HA-WRITE-13](../cases/11-replication.md#ha-write-13)|多副本发布门槛|T2 T3|M3|见步骤|
 |[HA-REP-01](../cases/11-replication.md#ha-rep-01)|快成员已持久而慢成员失权|T2 T3|M3|见步骤|
 |[HA-REP-02](../cases/11-replication.md#ha-rep-02)|成员回执未知与取消竞争|T2 T3|M4|见步骤|
+|[HA-REP-03](../cases/11-replication.md#ha-rep-03)|跨物理库单库失联与恢复|T3 T4|连续观测|A 故障、B 健康<br>B 故障、A 健康|
 |[HA-REP-04](../cases/11-replication.md#ha-rep-04)|跨节点转发与慢成员恢复|T2 T3|M3|见步骤|
 |[HA-REP-06](../cases/11-replication.md#ha-rep-06)|多副本父请求的分阶段恢复|T2 T3 T4|M1 M2 M5 M6 M7|见步骤|
 |[HA-CROSS-01](../cases/11-replication.md#ha-cross-01)|单库失联时多路写准入|T2 T3|M2|见步骤|
-|[HA-CROSS-02](../cases/11-replication.md#ha-cross-02)|补提交途中再次失去 B 库|T2 T3|M7|见步骤|
+|[HA-CROSS-02](../cases/11-replication.md#ha-cross-02)|补提交途中再次失去原故障库|T2 T3 T4|M7|A 故障、B 健康<br>B 故障、A 健康|
 |[FT-DUAL-02](../cases/11-replication.md#ft-dual-02)|单文件一次归档至两库并按 A、B 独立读回|T1 T2 T3 T4|无|同节点<br>异节点|
 |[FT-DUAL-06](../cases/11-replication.md#ft-dual-06)|双库改名与删除的目录及引用保护|T1 T3 T4|无|改名<br>删除|
+|[HA-CROSS-04](../cases/11-replication.md#ha-cross-04)|双库成员失权与父发布前后切换|T2 T3 T4|M3 M4 M5 M6|见步骤|
 |[FT-REC-09](../cases/12-capacity-reclaim.md#ft-rec-09)|长索引历史与跨域引用阻止销毁|T1 T2 T4|无|完整长链<br>断链<br>未核旧引用<br>异域引用<br>预算不足|
 |[HA-REC-01](../cases/12-capacity-reclaim.md#ha-rec-01)|目的持久后迁移回执丢失|T2 T4|M4|见步骤|
 |[HA-REC-02](../cases/12-capacity-reclaim.md#ha-rec-02)|最终初始化前切换|T2 T4|M2|见步骤|
@@ -183,7 +185,7 @@
 |[HA-EVENT-01](../cases/17-observability.md#ha-event-01)|注入提交结果未知|T1 T2|M6|见步骤|
 |[FT-EVENT-03](../cases/17-observability.md#ft-event-03)|多字节 JSON 与非法 UUID|T0 T1|无|8191<br>8192<br>8193<br>非法 UUID<br>UTF-8 截断|
 |[PERF-CROSS-01](../cases/19-performance.md#perf-cross-01)|跨库双副本写吞吐与并行效率|T3 T4|无|单文件<br>多文件|
-|[PERF-CROSS-02](../cases/19-performance.md#perf-cross-02)|跨库快慢成员互换与父发布等待|T3 T4|无|A 慢<br>B 慢|
+|[PERF-CROSS-02](../cases/19-performance.md#perf-cross-02)|跨库快慢成员互换与父发布等待|T3 T4|无|A 慢<br>B 慢<br>持续双库归档|
 |[END-03](../cases/20-endurance.md#end-03)|切换恢复后的孤儿任务与迟到响应|T2|M3 M7|见步骤|
 |[FT-SG-05](../cases/21-scsi-protocol.md#ft-sg-05)|身份与预留命令有符号残差|T0|无|负残差<br>零残差<br>正常短传<br>全残差<br>残差超长|
 |[FT-BLOCK-02](../cases/21-scsi-protocol.md#ft-block-02)|固定块按块数计数|T0|无|零长度<br>整块<br>多块<br>非整块<br>块长为零|

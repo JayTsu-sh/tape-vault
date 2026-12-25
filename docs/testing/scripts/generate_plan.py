@@ -16,6 +16,9 @@ def reason(c, t, drives, caps, risk):
             return '需隔离为唯一可调度驱动'
         if c.topology in TOPO[4:] and c.topology not in caps:
             return '缺少能力 '+c.topology
+        extra = c.fields.get(t+' 附加能力')
+        if extra and extra not in caps:
+            return '缺少能力 '+extra
         if t != 'T2' and int(c.risk[1]) > risk:
             return '超过操作风险预算'
     return ''
