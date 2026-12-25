@@ -363,6 +363,8 @@ fn capture_index_source_inner(
                 budget,
                 &payload.replay,
                 payload.head,
+                eod,
+                None,
             )?;
             let depth = proof.predecessors.len() as u32;
             (view, proof.predecessors, proof.ip_generation, depth, false)
@@ -468,7 +470,7 @@ pub(crate) fn capture_dp_checkpoint_source(
         eod,
     } = capture_head_payload(drive, label, budget)?;
     let (predecessors, header) = if construct.incremental {
-        replay_captured_chain(drive, label, budget, &replay, head)?
+        replay_captured_chain(drive, label, budget, &replay, head, None)?
     } else {
         replay.load_full(0, head.highest_file_uid)?;
         (Vec::new(), head)
@@ -603,7 +605,7 @@ pub(crate) fn capture_recorded_construct_source(
         return Err(TapeError::Catalog("历史来源代数或种类不符".into()));
     }
     let (predecessors, header) = if target.incremental {
-        replay_captured_chain(drive, label, budget, &replay, head)?
+        replay_captured_chain(drive, label, budget, &replay, head, None)?
     } else {
         replay.load_full(0, head.highest_file_uid)?;
         (Vec::new(), head)

@@ -256,24 +256,47 @@ impl<'a> Mam<'a> {
     }
 
     fn read_attribute_from(&self, first_id: u16, attr_id: u16) -> Result<Option<MamAttribute>> {
+        self.read_attribute_from_mode(first_id, attr_id, false)
+    }
+
+    fn read_attribute_from_mode(
+        &self,
+        first_id: u16,
+        attr_id: u16,
+        strict: bool,
+    ) -> Result<Option<MamAttribute>> {
         const ALLOC: u32 = 512;
         let cdb_bytes = cdb::read_attribute(0x00, self.partition, first_id, ALLOC);
         let mut buf = [0u8; ALLOC as usize];
-        let result = retry_unit_attention("READ ATTRIBUTE", || {
-            self.device.execute_read(&cdb_bytes, &mut buf, 30_000)
-        })?;
+        let result = if strict {
+            self.device.execute_read(&cdb_bytes, &mut buf, 30_000)?
+        } else {
+            retry_unit_attention("READ ATTRIBUTE", || {
+                self.device.execute_read(&cdb_bytes, &mut buf, 30_000)
+            })?
+        };
+        let transferred = result.transferred;
 
-        if result.transferred > buf.len() {
+        if transferred > buf.len() {
             return Err(TapeError::InvalidResponse {
                 expected: buf.len(),
-                actual: result.transferred,
+                actual: transferred,
             });
         }
-        if result.transferred < 4 {
+        if strict {
+            crate::tape::commands::strict_deferred_transfer(result, transferred)?;
+        }
+        if transferred < 4 {
+            if strict {
+                return Err(TapeError::InvalidResponse {
+                    expected: 4,
+                    actual: transferred,
+                });
+            }
             return Ok(None);
         }
         let avail = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-        let end = (4 + avail).min(result.transferred);
+        let end = (4 + avail).min(transferred);
         if first_id != attr_id && (end < 9 || buf[4..6] != first_id.to_be_bytes()) {
             return Ok(None);
         }
@@ -286,6 +309,12 @@ impl<'a> Mam<'a> {
             let val_start = off + 5;
             let val_end = val_start + len;
             if val_end > end {
+                if strict {
+                    return Err(TapeError::InvalidResponse {
+                        expected: val_end,
+                        actual: end,
+                    });
+                }
                 break;
             }
             if id == attr_id {
@@ -297,6 +326,12 @@ impl<'a> Mam<'a> {
                 }));
             }
             off = val_end;
+        }
+        if strict && (off != end || end != 4 + avail) {
+            return Err(TapeError::InvalidResponse {
+                expected: 4 + avail,
+                actual: end,
+            });
         }
         Ok(None)
     }
@@ -333,6 +368,10 @@ impl<'a> Mam<'a> {
 
     /// WRITE ATTRIBUTE 写入单个属性。
     pub fn write_attribute(&self, attr: &MamAttribute) -> Result<()> {
+        self.write_attribute_mode(attr, false)
+    }
+
+    fn write_attribute_mode(&self, attr: &MamAttribute, strict: bool) -> Result<()> {
         let value_len = u16::try_from(attr.value.len()).map_err(|_| {
             TapeError::Ltfs(format!("attribute 值 {} 字节超 u16", attr.value.len()))
         })?;
@@ -349,9 +388,16 @@ impl<'a> Mam<'a> {
         buf[9..9 + attr.value.len()].copy_from_slice(&attr.value);
 
         let cdb_bytes = cdb::write_attribute(true, self.partition, param_len as u32);
-        retry_unit_attention("WRITE ATTRIBUTE", || {
-            self.device.execute_write(&cdb_bytes, &buf, 30_000)
-        })?;
+        if strict {
+            crate::tape::commands::strict_deferred_transfer(
+                self.device.execute_write(&cdb_bytes, &buf, 30_000)?,
+                buf.len(),
+            )?;
+        } else {
+            retry_unit_attention("WRITE ATTRIBUTE", || {
+                self.device.execute_write(&cdb_bytes, &buf, 30_000)
+            })?;
+        }
         debug!("MAM write attr {:#06x} {} bytes", attr.id, attr.value.len());
         Ok(())
     }
@@ -387,6 +433,16 @@ impl<'a> Mam<'a> {
     /// 读取介质 VCR（0x0009）。驱动器不支持或属性缺失时返回 `None`。
     pub fn read_vcr(&self) -> Result<Option<Bytes>> {
         Ok(self.read_attribute(ATTR_VCR)?.map(|a| a.value))
+    }
+
+    pub(crate) fn read_vcr_deferred(&self) -> Result<Option<Bytes>> {
+        let Some(attribute) = self.read_attribute_from_mode(ATTR_VCR, ATTR_VCR, true)? else {
+            return Ok(None);
+        };
+        if attribute.format != AttributeFormat::Binary as u8 {
+            return Err(TapeError::Ltfs("VCR 原属性不是二进制格式".into()));
+        }
+        Ok(Some(attribute.value))
     }
 
     /// 已由直接 VCR 查询建立基准时，从初始化计数开始取新鲜 VCR。
@@ -427,6 +483,25 @@ impl<'a> Mam<'a> {
             value: Bytes::from(vci.encode()?),
         };
         self.write_attribute(&attr)
+    }
+
+    pub(crate) fn read_vci_deferred(&self) -> Result<Option<VolumeCoherencyInfo>> {
+        let Some(attribute) = self.read_attribute_from_mode(ATTR_VCI, ATTR_VCI, true)? else {
+            return Ok(None);
+        };
+        if attribute.format != AttributeFormat::Binary as u8 {
+            return Err(TapeError::Ltfs("VCI 原属性不是二进制格式".into()));
+        }
+        Ok(Some(VolumeCoherencyInfo::decode(&attribute.value)?))
+    }
+
+    pub(crate) fn write_vci_deferred(&self, vci: &VolumeCoherencyInfo) -> Result<()> {
+        let attr = MamAttribute {
+            id: ATTR_VCI,
+            format: AttributeFormat::Binary as u8,
+            value: Bytes::from(vci.encode()?),
+        };
+        self.write_attribute_mode(&attr, true)
     }
 
     /// 写入 ASCII 标识属性（会按 max_len 空格补齐/截断）。

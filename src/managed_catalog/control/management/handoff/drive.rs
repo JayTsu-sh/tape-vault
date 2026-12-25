@@ -193,6 +193,19 @@ impl ManagedCatalog {
         Ok(Some(devices_at(&tr, ns, serial).await?))
     }
 
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(crate) async fn drive_ha_releasing(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+    ) -> Result<bool> {
+        let tr = self.db.create_trx()?;
+        let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        Ok(read_at(&tr, ns, serial, None)
+            .await?
+            .is_some_and(|row| row.phase == LibraryHandoffPhase::Releasing))
+    }
+
     pub(crate) async fn drive_ha_admitting(
         &self,
         serial: &str,

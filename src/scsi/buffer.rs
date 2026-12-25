@@ -36,6 +36,13 @@ impl TransferBuffer {
     }
 }
 
+#[cfg(feature = "fdb")]
+impl AsRef<[u8]> for TransferBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

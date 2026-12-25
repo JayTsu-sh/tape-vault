@@ -198,6 +198,19 @@ fn same_attempt(saved: Progress, initial: Progress) -> Result<()> {
     }
     Ok(())
 }
+
+async fn require_upload_state(
+    tr: &Transaction,
+    original_state: Option<(&[u8], &[u8])>,
+) -> Result<()> {
+    if let Some((key, expected)) = original_state
+        && tr.get(key, false).await?.as_deref() != Some(expected)
+    {
+        return Err(CatalogError::Corrupt("节点计划已关联但原对象未封口"));
+    }
+    Ok(())
+}
+
 fn io(phase: &'static str, source: std::io::Error) -> CatalogError {
     CatalogError::NodePlanIo { phase, source }
 }
@@ -274,6 +287,21 @@ impl ManagedCatalog {
         object: &NodePlanObject,
         input: &mut R,
     ) -> Result<NodePlanUpload> {
+        self.upload_node_plan_object_with_state(route, owner, object, input, None)
+            .await
+    }
+
+    /// Creating or resuming an upload can be bound to the original consumer
+    /// state. A consumer that already referenced the object may only verify
+    /// its existing sealed bytes.
+    pub(super) async fn upload_node_plan_object_with_state<R: Read>(
+        &self,
+        route: ActiveLibraryRoute,
+        owner: u64,
+        object: &NodePlanObject,
+        input: &mut R,
+        original_state: Option<(&[u8], &[u8])>,
+    ) -> Result<NodePlanUpload> {
         let token = Uuid::new_v4();
         let initial = self
             .db
@@ -281,8 +309,17 @@ impl ManagedCatalog {
                 requests::retry_result(
                     async {
                         live(&tr, object, route, owner).await?;
-                        if let Some(raw) = tr.get(&object.marker(), false).await? {
-                            return Progress::decode(&raw, object);
+                        let saved = tr
+                            .get(&object.marker(), false)
+                            .await?
+                            .as_deref()
+                            .map(|raw| Progress::decode(raw, object))
+                            .transpose()?;
+                        if !saved.as_ref().is_some_and(|value| value.sealed) {
+                            require_upload_state(&tr, original_state).await?;
+                        }
+                        if let Some(saved) = saved {
+                            return Ok(saved);
                         }
                         let mut chunks = object.prefix();
                         chunks.push(1);
@@ -319,6 +356,9 @@ impl ManagedCatalog {
                             live(&tr, object, route, owner).await?;
                             let saved = progress_at(&tr, object).await?;
                             same_attempt(saved, initial)?;
+                            if original_state.is_some() && initial.sealed && saved != initial {
+                                return Err(CatalogError::Corrupt("节点计划对象封口后改变"));
+                            }
                             if index < saved.next {
                                 if tr.get(&object.chunk(index), false).await?.as_deref()
                                     != Some(chunk)
@@ -326,6 +366,7 @@ impl ManagedCatalog {
                                     return Err(CatalogError::Corrupt("节点计划对象重试分块不符"));
                                 }
                             } else if index == saved.next && !saved.sealed {
+                                require_upload_state(&tr, original_state).await?;
                                 if tr.get(&object.chunk(index), false).await?.is_some() {
                                     return Err(CatalogError::Corrupt("节点计划分块进度不一致"));
                                 }
@@ -369,12 +410,16 @@ impl ManagedCatalog {
                         live(&tr, object, route, owner).await?;
                         let saved = progress_at(&tr, object).await?;
                         same_attempt(saved, initial)?;
+                        if original_state.is_some() && initial.sealed && saved != initial {
+                            return Err(CatalogError::Corrupt("节点计划对象封口后改变"));
+                        }
                         if saved.next != object.chunks() {
                             return Err(CatalogError::Corrupt("节点计划对象封口前缺少分块"));
                         }
                         if saved.sealed {
                             return Ok(NodePlanUpload::AlreadySealed);
                         }
+                        require_upload_state(&tr, original_state).await?;
                         tr.set(
                             &object.marker(),
                             &Progress {

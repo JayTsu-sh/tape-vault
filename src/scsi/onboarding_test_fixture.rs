@@ -257,6 +257,8 @@ impl LibState {
 /// 故障注入动作。
 #[derive(Debug, Clone)]
 pub enum FaultAction {
+    /// Shared medium evidence changes while the original read succeeds.
+    InvalidateMediumEvidence,
     /// 返回 CHECK CONDITION 与指定 sense。
     CheckCondition { sense_key: u8, asc: u8, ascq: u8 },
     /// 返回 `TapeError::ScsiHost`。
@@ -464,6 +466,7 @@ impl SimLibrary {
             faults: Mutex::new(Vec::new()),
             log: Mutex::new(Vec::new()),
             session_epoch: std::sync::atomic::AtomicU64::new(0),
+            execution_guard: Mutex::new(None),
             identity: "sim:changer".to_string(),
         }
     }
@@ -482,6 +485,7 @@ impl SimLibrary {
             faults: Mutex::new(Vec::new()),
             log: Mutex::new(Vec::new()),
             session_epoch: std::sync::atomic::AtomicU64::new(0),
+            execution_guard: Mutex::new(None),
             identity: format!("sim:drive{}@i{}", idx, initiator),
         }
     }
@@ -606,10 +610,18 @@ pub struct SimTransport {
     faults: Mutex<Vec<Fault>>,
     log: Mutex<Vec<u8>>,
     session_epoch: std::sync::atomic::AtomicU64,
+    execution_guard: Mutex<Option<(u64, usize)>>,
     identity: String,
 }
 
 impl SimTransport {
+    pub fn fixture_set_execution_guard(&self, guard: Option<(u64, usize)>) {
+        *self
+            .execution_guard
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = guard;
+    }
+
     fn fc_nexus(&self) -> (u64, u16) {
         let state = lock(&self.lib);
         let pr = match self.target {
@@ -691,33 +703,40 @@ impl SimTransport {
             lock(&self.lib).move_commands += 1;
         }
         if let Some(action) = self.take_fault(op) {
-            if changes_content(cdb, data_in)
-                || matches!(
-                    &action,
-                    FaultAction::HostError(_)
-                        | FaultAction::Busy
-                        | FaultAction::CheckCondition { sense_key: 6, .. }
-                )
-            {
+            if matches!(&action, FaultAction::InvalidateMediumEvidence) {
                 lock(&self.lib).invalidate_change_evidence();
+            } else {
+                if changes_content(cdb, data_in)
+                    || matches!(
+                        &action,
+                        FaultAction::HostError(_)
+                            | FaultAction::Busy
+                            | FaultAction::CheckCondition { sense_key: 6, .. }
+                    )
+                {
+                    lock(&self.lib).invalidate_change_evidence();
+                }
+                return match action {
+                    FaultAction::CheckCondition {
+                        sense_key,
+                        asc,
+                        ascq,
+                    } => finish_command(
+                        0x02,
+                        SenseInfo::from_bytes(&sense_bytes(sense_key, asc, ascq)),
+                        0,
+                        0,
+                        &self.identity,
+                    ),
+                    FaultAction::InvalidateMediumEvidence => {
+                        unreachable!("handled before fault return")
+                    }
+                    FaultAction::HostError(h) => Err(TapeError::ScsiHost(h)),
+                    FaultAction::Busy => Err(TapeError::Busy {
+                        device: self.identity.clone(),
+                    }),
+                };
             }
-            return match action {
-                FaultAction::CheckCondition {
-                    sense_key,
-                    asc,
-                    ascq,
-                } => finish_command(
-                    0x02,
-                    SenseInfo::from_bytes(&sense_bytes(sense_key, asc, ascq)),
-                    0,
-                    0,
-                    &self.identity,
-                ),
-                FaultAction::HostError(h) => Err(TapeError::ScsiHost(h)),
-                FaultAction::Busy => Err(TapeError::Busy {
-                    device: self.identity.clone(),
-                }),
-            };
         }
         let mut st = lock(&self.lib);
         let outcome = match self.target {
@@ -747,6 +766,13 @@ impl SimTransport {
 }
 
 impl ScsiTransport for SimTransport {
+    fn execution_guard(&self) -> Option<(u64, usize)> {
+        *self
+            .execution_guard
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
     fn pr_initiator_port(&self) -> Option<u64> {
         Some(self.fc_nexus().0)
     }
@@ -2223,6 +2249,23 @@ mod tests {
         dev.execute_read(&cdb::read_position(), &mut buf, 0)
             .unwrap();
         (buf[1], u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]))
+    }
+
+    #[test]
+    fn deferred_index_record_rejects_truncated_overlong_record() {
+        let (_lib, dev) = one_drive();
+        let drive = crate::tape::commands::TapeDrive::new(&dev);
+        drive.write_filemark(1).unwrap();
+        drive.write_block(b"abc").unwrap();
+        drive.write_block(b"123456789").unwrap();
+        drive.write_filemark(1).unwrap();
+        dev.execute_no_data(&cdb::rewind(), 0).unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(drive.deferred_read_index_record(&mut buf).unwrap(), 0);
+        assert_eq!(drive.deferred_read_index_record(&mut buf).unwrap(), 3);
+        assert_eq!(&buf[..3], b"abc");
+        assert!(drive.deferred_read_index_record(&mut buf).is_err());
+        assert_eq!(drive.deferred_read_index_record(&mut buf).unwrap(), 0);
     }
 
     #[test]

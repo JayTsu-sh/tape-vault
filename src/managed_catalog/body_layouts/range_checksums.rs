@@ -1,10 +1,12 @@
 use super::*;
+use futures_util::{StreamExt, stream};
 use std::io::Read;
 
 pub(crate) const RANGE_CHUNK_BYTES: u64 = 2 << 20;
 const DIGESTS_PER_PAGE: usize = CHUNK_BYTES / 32;
 // Keep the atomic metadata publication well below the transaction byte limit.
 const MAX_DIGESTS: usize = (1 << 20) / 32;
+pub(crate) const MAX_UPLOAD_DIGEST_BYTES: u64 = MAX_DIGESTS as u64 * RANGE_CHUNK_BYTES;
 const RANGE_CHECKSUM_SUBTYPE: u8 = 9;
 const UPLOAD_DIGEST_TAG: u8 = 1;
 
@@ -66,6 +68,110 @@ impl<R: Read> Read for UploadChunkDigests<R> {
     }
 }
 
+fn deferred_page_fingerprint(page: u32, bytes: &[u8]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"tape-rs/deferred-range-page/1")
+        .chain_update(page.to_be_bytes())
+        .chain_update(bytes)
+        .finalize()
+        .into()
+}
+
+pub(in crate::managed_catalog) fn deferred_digest_page_count(size: u64) -> Option<usize> {
+    let count = size.div_ceil(RANGE_CHUNK_BYTES);
+    (count != 0 && count <= MAX_DIGESTS as u64)
+        .then_some((count as usize).div_ceil(DIGESTS_PER_PAGE))
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(in crate::managed_catalog) fn deferred_digest_page_fingerprints(
+    hashes: &[[u8; 32]],
+) -> Vec<[u8; 32]> {
+    hashes
+        .chunks(DIGESTS_PER_PAGE)
+        .enumerate()
+        .map(|(page, hashes)| deferred_page_fingerprint(page as u32, hashes.as_flattened()))
+        .collect()
+}
+
+fn require_deferred_page(binding: &CopyLayoutBinding, page: u32, bytes: &[u8]) -> Result<()> {
+    if let LayoutProvenance::DeferredBody { digest_pages, .. } = &binding.provenance {
+        if digest_pages.get(page as usize) != Some(&deferred_page_fingerprint(page, bytes)) {
+            return Err(CatalogError::Corrupt("延迟正文范围摘要页与原证明不同"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) struct VerifiedDeferredDigests {
+    size: u64,
+    whole: [u8; 32],
+    hashes: Vec<[u8; 32]>,
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+impl VerifiedDeferredDigests {
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+    pub(crate) fn whole(&self) -> [u8; 32] {
+        self.whole
+    }
+    pub(crate) fn hashes(&self) -> &[[u8; 32]] {
+        &self.hashes
+    }
+}
+
+/// The experimental write consumes the same stream used for the actual tape
+/// append. The independent whole SHA ties every range digest to that body.
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) struct DeferredUploadDigests<R> {
+    chunks: UploadChunkDigests<R>,
+    whole: Sha256,
+    expected: [u8; 32],
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+impl<R: Read> DeferredUploadDigests<R> {
+    pub(crate) fn new(reader: R, size: u64, digest: ContentDigest) -> Result<Self> {
+        let ContentDigest::Sha256(expected) = digest else {
+            return Err(CatalogError::Invalid("延迟正文要求整文件 SHA-256"));
+        };
+        if size == 0 || size.div_ceil(RANGE_CHUNK_BYTES) > MAX_DIGESTS as u64 {
+            return Err(CatalogError::Invalid("延迟正文分块摘要超出原预算"));
+        }
+        Ok(Self {
+            chunks: UploadChunkDigests::new(reader, size, digest),
+            whole: Sha256::new(),
+            expected,
+        })
+    }
+    pub(crate) fn finish(self) -> Result<VerifiedDeferredDigests> {
+        let size = self.chunks.length;
+        let hashes = self.chunks.finish()?;
+        if <[u8; 32]>::from(self.whole.finalize()) != self.expected
+            || hashes.len() as u64 != size.div_ceil(RANGE_CHUNK_BYTES)
+        {
+            return Err(CatalogError::Invalid("延迟正文分块摘要与原实际内容不同"));
+        }
+        Ok(VerifiedDeferredDigests {
+            size,
+            whole: self.expected,
+            hashes,
+        })
+    }
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+impl<R: Read> Read for DeferredUploadDigests<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let len = self.chunks.read(buffer)?;
+        self.whole.update(&buffer[..len]);
+        Ok(len)
+    }
+}
+
 fn upload_digest_key(
     namespace: Uuid,
     identity: (Uuid, Uuid, u64, u64),
@@ -89,7 +195,12 @@ fn upload_digest_key(
     Some(key)
 }
 
-fn binding_digest_key(binding: &CopyLayoutBinding, page: u32) -> Option<Vec<u8>> {
+pub(super) fn binding_digest_key(binding: &CopyLayoutBinding, page: u32) -> Option<Vec<u8>> {
+    // A deferred source has no physical index generation. Its upload digests
+    // are keyed by the full LB3 proof-bearing binding via range_key instead.
+    if matches!(binding.provenance, LayoutProvenance::DeferredBody { .. }) {
+        return None;
+    }
     upload_digest_key(
         binding.namespace,
         (
@@ -109,12 +220,8 @@ pub(in crate::managed_catalog) async fn store_upload_digests_at(
     receipt: &CommitReceipt,
     digests: &[[u8; 32]],
 ) -> Result<()> {
-    let count = receipt.size.div_ceil(RANGE_CHUNK_BYTES);
-    if count as usize != digests.len() || count > MAX_DIGESTS as u64 {
-        return Err(CatalogError::Invalid("上传分块摘要未覆盖原文件"));
-    }
-    for (page, hashes) in digests.chunks(DIGESTS_PER_PAGE).enumerate() {
-        let key = upload_digest_key(
+    store_digest_pages_at(tr, receipt.size, digests, false, |page| {
+        upload_digest_key(
             receipt.namespace,
             (
                 receipt.volume_id,
@@ -124,17 +231,116 @@ pub(in crate::managed_catalog) async fn store_upload_digests_at(
             ),
             receipt.size,
             receipt.content_digest,
-            page as u32,
+            page,
         )
-        .ok_or(CatalogError::Invalid("上传分块摘要缺少整对象 SHA-256"))?;
-        let bytes: Vec<_> = hashes.iter().flatten().copied().collect();
-        if let Some(saved) = tr.get(&key, false).await? {
+        .ok_or(CatalogError::Invalid("上传分块摘要缺少整对象 SHA-256"))
+    })
+    .await
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(in crate::managed_catalog) async fn require_deferred_digests_at(
+    tr: &Transaction,
+    binding: &CopyLayoutBinding,
+    digests: &[[u8; 32]],
+) -> Result<()> {
+    if !matches!(binding.provenance, LayoutProvenance::DeferredBody { .. }) {
+        return Err(CatalogError::Invalid("延迟正文摘要要求原正文证明布局"));
+    }
+    store_digest_pages_at(tr, binding.length, digests, true, |page| {
+        range_key(binding, page)
+    })
+    .await
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(in crate::managed_catalog) async fn load_deferred_digests_at(
+    tr: &Transaction,
+    binding: &CopyLayoutBinding,
+) -> Result<Vec<[u8; 32]>> {
+    if !matches!(binding.provenance, LayoutProvenance::DeferredBody { .. }) {
+        return Err(CatalogError::Invalid("延迟正文摘要要求原正文证明布局"));
+    }
+    let count = binding.length.div_ceil(RANGE_CHUNK_BYTES) as usize;
+    if count == 0 || count > MAX_DIGESTS {
+        return Err(CatalogError::Invalid("延迟正文摘要页数超出预算"));
+    }
+    let mut hashes = Vec::with_capacity(count);
+    for page in 0..count.div_ceil(DIGESTS_PER_PAGE) {
+        let raw = tr
+            .get(&range_key(binding, page as u32)?, false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let expected = (count - page * DIGESTS_PER_PAGE).min(DIGESTS_PER_PAGE) * 32;
+        if raw.len() != expected {
+            return Err(CatalogError::Corrupt("延迟正文原摘要页长度不同"));
+        }
+        require_deferred_page(binding, page as u32, &raw)?;
+        let (chunk, _) = raw.as_chunks::<32>();
+        hashes.extend_from_slice(chunk);
+    }
+    Ok(hashes)
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(in crate::managed_catalog) async fn prepare_deferred_digest_registration_at(
+    tr: &Transaction,
+    binding: &CopyLayoutBinding,
+    digests: &[[u8; 32]],
+    existing: bool,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    if existing {
+        require_deferred_digests_at(tr, binding, digests).await?;
+        return Ok(Vec::new());
+    }
+    let mut rows = Vec::new();
+    for (page, hashes) in digests.chunks(DIGESTS_PER_PAGE).enumerate() {
+        let key = range_key(binding, page as u32)?;
+        if tr.get(&key, false).await?.is_some() {
+            return Err(CatalogError::Corrupt("延迟正文原摘要存在但原证明登记缺失"));
+        }
+        rows.push((key, hashes.as_flattened().to_vec()));
+    }
+    Ok(rows)
+}
+
+async fn store_digest_pages_at(
+    tr: &Transaction,
+    size: u64,
+    digests: &[[u8; 32]],
+    require_existing: bool,
+    key_for: impl Fn(u32) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let count = size.div_ceil(RANGE_CHUNK_BYTES);
+    if count as usize != digests.len() || count > MAX_DIGESTS as u64 {
+        return Err(CatalogError::Invalid("上传分块摘要未覆盖原文件"));
+    }
+    let key_for = &key_for;
+    let mut pages = stream::iter(digests.chunks(DIGESTS_PER_PAGE).enumerate())
+        .map(|(page, hashes)| async move {
+            let key = key_for(page as u32)?;
+            let saved = tr.get(&key, false).await?;
+            Ok::<_, CatalogError>((key, hashes.as_flattened(), saved))
+        })
+        .buffered(CHUNKS_PER_TRANSACTION);
+    let mut missing = Vec::new();
+    while let Some(page) = pages.next().await {
+        let (key, bytes, saved) = page?;
+        if let Some(saved) = saved {
             if saved.as_ref() != bytes {
                 return Err(CatalogError::Corrupt("上传分块摘要重试改变原值"));
             }
         } else {
-            tr.set(&key, &bytes);
+            if require_existing {
+                return Err(CatalogError::Corrupt("延迟正文原发布摘要页缺失"));
+            }
+            missing.push((key, bytes));
         }
+    }
+    // Domain errors can be returned through a successful FDB transaction
+    // wrapper. Validate every existing page before staging any missing page.
+    for (key, bytes) in missing {
+        tr.set(&key, bytes);
     }
     Ok(())
 }
@@ -199,7 +405,10 @@ pub(crate) struct RangeChecksums {
     pub(crate) digests: Vec<[u8; 32]>,
 }
 
-fn range_key(binding: &CopyLayoutBinding, page: u32) -> Result<Vec<u8>> {
+pub(in crate::managed_catalog) fn range_key(
+    binding: &CopyLayoutBinding,
+    page: u32,
+) -> Result<Vec<u8>> {
     let mut out = namespace_prefix(binding.namespace);
     out.push(RANGE_CHECKSUM_SUBTYPE);
     out.extend_from_slice(&binding.fingerprint()?);
@@ -222,13 +431,35 @@ async fn require_current(tr: &Transaction, binding: &CopyLayoutBinding) -> Resul
         };
         decode_head(&raw)?
     };
-    Ok(head.version == binding.version
+    let current = head.version == binding.version
         && head.copy_id == binding.copy
         && head.size == binding.length
         && binding_at(tr, binding.namespace, binding.file, binding.copy)
             .await?
             .as_ref()
-            == Some(binding))
+            == Some(binding);
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    if current && matches!(binding.provenance, LayoutProvenance::DeferredBody { .. }) {
+        let raw = tr
+            .get(
+                &copy_key(binding.namespace, binding.file, binding.copy),
+                false,
+            )
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let copy = decode_copy(&raw)?;
+        let (_, source, _) = lookup::deferred_serving_source_at(
+            tr,
+            binding.namespace,
+            binding.file,
+            binding.copy,
+            &copy,
+        )
+        .await?;
+        return Ok(binding.matches_deferred(&source)?
+            && has_required_copy_at(tr, binding.namespace, binding.file, binding.copy).await?);
+    }
+    Ok(current)
 }
 
 impl ManagedCatalog {
@@ -280,6 +511,10 @@ impl ManagedCatalog {
                         fence.require_volume(binding.source.volume_uuid)?;
                         if !require_current(&tr, binding).await? {
                             return Ok(());
+                        }
+                        #[cfg(any(test, feature = "hardware-fault-tests"))]
+                        if matches!(binding.provenance, LayoutProvenance::DeferredBody { .. }) {
+                            return require_deferred_digests_at(&tr, binding, digests).await;
                         }
                         for (page, hashes) in digests.chunks(DIGESTS_PER_PAGE).enumerate() {
                             let key = range_key(binding, page as u32)?;
@@ -370,37 +605,84 @@ impl ManagedCatalog {
         let first = (start / RANGE_CHUNK_BYTES) as usize;
         let end = end.div_ceil(RANGE_CHUNK_BYTES) as usize;
         let tr = self.db.create_trx()?;
-        if !require_current(&tr, binding).await? {
+        // Within a single read version fetch a bounded, ordered window of
+        // checksum pages. The uploaded page is authoritative when present.
+        let pages = first / DIGESTS_PER_PAGE..=(end - 1) / DIGESTS_PER_PAGE;
+        let tr = &tr;
+        let mut reads = stream::iter(pages)
+            .map(|page| async move {
+                let uploaded = match binding_digest_key(binding, page as u32) {
+                    Some(key) => tr.get(&key, false).await?,
+                    None => None,
+                };
+                let bytes = match uploaded {
+                    Some(bytes) => Some(bytes),
+                    None => tr.get(&range_key(binding, page as u32)?, false).await?,
+                };
+                Ok::<_, CatalogError>((page * DIGESTS_PER_PAGE, bytes))
+            })
+            .buffered(CHUNKS_PER_TRANSACTION);
+        // A stale binding wins even if a speculative checksum page fails.
+        let (current, mut next) = tokio::join!(require_current(tr, binding), reads.next());
+        if !current? {
             return Ok(None);
         }
         let mut digests = Vec::with_capacity(end - first);
-        for page in first / DIGESTS_PER_PAGE..=(end - 1) / DIGESTS_PER_PAGE {
-            let offset = page * DIGESTS_PER_PAGE;
-            let uploaded = match binding_digest_key(binding, page as u32) {
-                Some(key) => tr.get(&key, false).await?,
-                None => None,
-            };
-            let bytes = match uploaded {
-                Some(bytes) => bytes,
-                None => {
-                    let Some(bytes) = tr.get(&range_key(binding, page as u32)?, false).await?
-                    else {
-                        return Ok(None);
-                    };
-                    bytes
+        while let Some(result) = next {
+            let (offset, Some(bytes)) = result? else {
+                if matches!(binding.provenance, LayoutProvenance::DeferredBody { .. }) {
+                    return Err(CatalogError::Incomplete);
                 }
+                return Ok(None);
             };
             if bytes.len() != ((count as usize - offset).min(DIGESTS_PER_PAGE) * 32) {
                 return Err(CatalogError::Corrupt("正文范围摘要页长度不符"));
             }
+            require_deferred_page(binding, (offset / DIGESTS_PER_PAGE) as u32, &bytes)?;
             let from = first.max(offset) - offset;
             let to = end.min(offset + DIGESTS_PER_PAGE) - offset;
             let (hashes, _) = bytes[from * 32..to * 32].as_chunks::<32>();
             digests.extend_from_slice(hashes);
+            next = reads.next().await;
         }
         Ok(Some(RangeChecksums {
             first_offset: first as u64 * RANGE_CHUNK_BYTES,
             digests,
         }))
+    }
+}
+
+#[cfg(test)]
+mod deferred_tests {
+    use super::*;
+
+    #[test]
+    fn deferred_range_proof_requires_the_exact_whole_stream() {
+        let bytes = vec![0x19; (RANGE_CHUNK_BYTES + 512) as usize];
+        let whole = ContentDigest::Sha256(Sha256::digest(&bytes).into());
+        let mut reader = DeferredUploadDigests::new(&bytes[..], bytes.len() as u64, whole).unwrap();
+        std::io::copy(&mut reader, &mut std::io::sink()).unwrap();
+        let proof = reader.finish().unwrap();
+        assert_eq!(proof.hashes().len(), 2);
+        assert_eq!(
+            proof.hashes()[0],
+            <[u8; 32]>::from(Sha256::digest(&bytes[..RANGE_CHUNK_BYTES as usize]))
+        );
+        assert_eq!(
+            proof.hashes()[1],
+            <[u8; 32]>::from(Sha256::digest(&bytes[RANGE_CHUNK_BYTES as usize..]))
+        );
+        let mut wrong = DeferredUploadDigests::new(
+            &bytes[..],
+            bytes.len() as u64,
+            ContentDigest::Sha256([0; 32]),
+        )
+        .unwrap();
+        std::io::copy(&mut wrong, &mut std::io::sink()).unwrap();
+        assert!(wrong.finish().is_err());
+        let mut short =
+            DeferredUploadDigests::new(&bytes[..512], bytes.len() as u64, whole).unwrap();
+        std::io::copy(&mut short, &mut std::io::sink()).unwrap();
+        assert!(short.finish().is_err());
     }
 }

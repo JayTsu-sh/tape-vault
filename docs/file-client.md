@@ -8,6 +8,10 @@
 
 命令行查询和校验下载使用 `ltfsctl stat/list/get`。上传使用 `ltfsctl fdb prepare/upload/status`，保留原请求目录以便重试和核对回执。节点修改及改名也使用持久原请求。完整用法见 [FDB 文件与对象操作](cli-reference.md#fdb-文件与对象操作)。
 
+SDK 使用 `FdbClient::upload_progress(&prepared)` 分辨已发布、待结清、可按原身份重试和旧端点未确认状态。若返回 `UploadProgress::Pending`，`upload_journal` 保留原请求和输入，返回 `ClientError::Indeterminate`。待结清后继续用同一目录查询。各状态的字段见 [上传协议](foundationdb.md#上传)。
+
+局部覆盖调用 `FdbClient::prepare_range_replacement(library, pool, path, original, start..end, &mut replacement, journal_path)`。原版本使用已核实的 `FileVersion::Fdb`，区间左闭右开、非空、等长且不越过原文件末尾。SDK 核对版本、下载并验证原文件，在客户端合并后创建带原版本条件的上传日志。随后调用 `upload_journal(&mut journal)` 发送完整新版本。并发变更导致原条件不成立时停止。客户端日志所在文件系统须支持匿名临时文件，合并期间预留约两倍文件大小，另计原输入。服务端仍按整文件提交。
+
 写入候选及自动装载遵循 FDB 池策略、介质/驱动兼容性、容量与文件数预算、原卷绑定和恢复屏障。现行执行边界见 [FoundationDB 上传](foundationdb.md#上传)，调度优化目标见 [介质与索引](design/media-and-index.md)。尚未绑定的请求可按协议规划目标；已绑定或结果未知的操作先恢复原尝试，不自动换带重发。不要将历史条码排序、LRU 或整库 owner 当作当前调度合同。
 
 HTTP 接入使用 axum / Hyper。文件上传按块接收；下载遵循原版本与物理来源校验。S3 已批准的分块流式校验和整对象校验回退见 [ADR 0006 正文布局与摘要准入](adr/0006-managed-tape-read-layout-admission.md)。请求断开或等待超时后，使用原请求身份查询持久状态。上传和转发限制见 [FoundationDB](foundationdb.md#上传) 与 [S3 接口](s3.md)。

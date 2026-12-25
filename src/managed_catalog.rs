@@ -9,9 +9,12 @@ use uuid::Uuid;
 
 mod attribute_objects;
 mod body_layouts;
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) use body_layouts::DeferredUploadDigests;
 pub(crate) use body_layouts::{
-    BodyLayout, CommittedLayoutSource, CopyLayoutBinding, RANGE_CHUNK_BYTES, RangeChecksumBuilder,
-    RangeChecksums, UploadChunkDigests, VerifiedExistingCopyLayout,
+    BodyLayout, CommittedLayoutSource, CopyLayoutBinding, MAX_UPLOAD_DIGEST_BYTES,
+    RANGE_CHUNK_BYTES, RangeChecksumBuilder, RangeChecksums, UploadChunkDigests,
+    VerifiedExistingCopyLayout,
 };
 mod upload_receipts;
 pub use upload_receipts::{ActiveUploadReceipt, UploadReceiptOutcome};
@@ -88,6 +91,7 @@ pub(crate) use drive_ownership::{
     DeviceFencePlan, DriveReadOwner, InitialPrMutation, InitialRegistrationUpdate,
     ReadCatalogFence, RecallMount,
 };
+pub(crate) use volume_write_binding::DriveAppendBoundary;
 mod ee_internal;
 mod history;
 mod import_materialize;
@@ -127,7 +131,14 @@ pub use library_registry::{
 };
 mod requests;
 mod reservation;
-pub(crate) use reservation::BodyAppendAdmission;
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) use reservation::MAX_DEFERRED_GROUP_FILES;
+pub(crate) use reservation::{ActiveUploadProgress, BodyAppendAdmission};
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) use reservation::{
+    DeferredBodyRecovery, PreparedDeferredMember, RecordedDeferredCheckpoint,
+    SealedDeferredCheckpoint, SettledDeferredCheckpoint,
+};
 mod retired_nodes;
 mod upload;
 pub use upload::ActiveUploadSpec;
@@ -202,6 +213,8 @@ pub use import_spool::{
 };
 pub use index_evidence::{ImportSourceBinding, LocalVolumeSources, SourceOutcome};
 pub use lookup::{ActiveReadSource, ReadMetadata, ResolvedActiveRead, ResolvedPath, ResolvedRead};
+pub(crate) const DEFAULT_QUEUED_READ_WINDOW: usize = 8;
+pub(crate) const QUEUED_READ_WINDOW: usize = 16;
 pub use maintenance::{
     HistoryReference, MaintenanceBlocker, MaintenanceDiagnosis, MaintenanceStatus, PendingRequestId,
 };
@@ -578,6 +591,7 @@ pub struct PhysicalCopy {
     /// The original content source; metadata management preserves it.
     pub origin: CopyOrigin,
     pub volume_id: Uuid,
+    /// Physical source generation; zero for an explicitly deferred body proof.
     pub volume_generation: u64,
     pub volume_scan_id: Uuid,
     pub ltfs_file_uid: u64,
@@ -2256,21 +2270,33 @@ async fn require_volume_ready(
     volume: Uuid,
     expected: Option<VolumeScan>,
 ) -> Result<VolumeScan> {
-    if tr.get(&reconcile_volume_key(volume), true).await?.is_some() {
+    Ok(require_ready_volume_with_serial(tr, volume, expected)
+        .await?
+        .0)
+}
+
+async fn require_ready_volume_with_serial(
+    tr: &Transaction,
+    volume: Uuid,
+    expected: Option<VolumeScan>,
+) -> Result<(VolumeScan, String)> {
+    let reconcile = reconcile_volume_key(volume);
+    let ready = ready_volume_key(volume);
+    let (reconciling, ready) = tokio::join!(tr.get(&reconcile, true), tr.get(&ready, true));
+    if reconciling?.is_some() {
         return Err(CatalogError::Incomplete);
     }
-    let ready = tr.get(&ready_volume_key(volume), true).await?;
-    let Some(ready) = ready else {
+    let Some(ready) = ready? else {
         return Err(CatalogError::Incomplete);
     };
-    let (scan, _) = decode_ready_volume(&ready)?;
+    let (scan, serial) = decode_ready_volume(&ready)?;
     if expected.is_some_and(|expected| expected != scan) {
         return Err(CatalogError::Incomplete);
     }
     if !index_evidence::managed_source_ready(tr, volume, scan).await? {
         return Err(CatalogError::Incomplete);
     }
-    Ok(scan)
+    Ok((scan, serial))
 }
 
 fn encode_ready_volume(scan: VolumeScan, serial: &str) -> Vec<u8> {
@@ -4891,3 +4917,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+pub(crate) use reservation::{Segment, SegmentedUpload};

@@ -1,0 +1,2227 @@
+//! Replayable directory mutation for one original aligned, new-file append.
+//! This record describes directory changes, with no physical index generation
+//! or location assigned to them until the actual checkpoint is written.
+use super::*;
+use crate::ltfs::index::{DirectoryNode, FileNode, LtfsIndex};
+
+const SUBTYPE: u8 = 12;
+const DOMAIN: &[u8] = b"tape-rs/deferred-index-debt/3";
+const MAX_VALUE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct IndexDebt {
+    base_view: [u8; 32],
+    pub(super) after_view: [u8; 32],
+    digest_root: [u8; 32],
+    digest_count: u32,
+    pub(super) digest_pages: Vec<[u8; 32]>,
+    before_uid: u64,
+    after_uid: u64,
+    // Complete directory metadata along the exact path, without children.
+    parents: Vec<DirectoryNode>,
+    file: FileNode,
+}
+
+/// Recovery input for the exact original proof and replayed directory. Its
+/// constructor is private to the verified deferred debt path.
+pub(crate) struct DeferredBodyRecovery {
+    physical_base: ActiveIndexIdentity,
+    working: LtfsIndex,
+    bodies: Vec<(Extent, [u8; 32])>,
+    end_block: u64,
+    source_proof: [u8; 32],
+    after_view: [u8; 32],
+}
+
+impl DeferredBodyRecovery {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        ActiveIndexIdentity,
+        LtfsIndex,
+        Vec<(Extent, [u8; 32])>,
+        u64,
+        [u8; 32],
+        [u8; 32],
+    ) {
+        (
+            self.physical_base,
+            self.working,
+            self.bodies,
+            self.end_block,
+            self.source_proof,
+            self.after_view,
+        )
+    }
+    pub(crate) fn fingerprint_view(index: &LtfsIndex) -> crate::error::Result<[u8; 32]> {
+        view_fingerprint(index).map_err(|error| crate::error::TapeError::Catalog(error.to_string()))
+    }
+}
+
+/// Ordered immutable per-file proof/debt records share one physical
+/// checkpoint. The original source identifiers remain independent for GET.
+pub(super) fn ordered_source_proof(
+    members: &[(&DurableBodyEvidence, &IndexDebt)],
+) -> Result<[u8; 32]> {
+    super::super::validate_ordered_group(
+        &members
+            .iter()
+            .map(|(evidence, _)| &evidence.admission)
+            .collect::<Vec<_>>(),
+    )?;
+    let mut prior = None;
+    let mut group_hash = Sha256::new();
+    group_hash.update(b"tape-rs/deferred-body-group/1");
+    group_hash.update(members[0].0.admission.batch.as_bytes());
+    let mut proof = [0; 32];
+    for (evidence, debt) in members {
+        if prior.is_some_and(|(view, uid)| view != debt.base_view || uid != debt.before_uid) {
+            return Err(CatalogError::Invalid("延迟正文组目录欠账链不连续"));
+        }
+        proof = DeferredBodySource::from_evidence(evidence, debt)?.proof;
+        group_hash.update(proof);
+        prior = Some((debt.after_view, debt.after_uid));
+    }
+    if members.len() > 1 {
+        proof = group_hash.finalize().into();
+    }
+    Ok(proof)
+}
+
+/// Validate the original physical membership and replay the directory changes
+/// in append order. Every member remains bound to its own receipt and digest.
+pub(super) fn recover_ordered_members(
+    members: &[(&DurableBodyEvidence, &IndexDebt)],
+    volume: &mut LtfsVolume<'_>,
+) -> crate::error::Result<DeferredBodyRecovery> {
+    let map_error = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
+    let (first, _) = members
+        .first()
+        .ok_or_else(|| map_error(CatalogError::Incomplete))?;
+    let original = &first.admission;
+    let source_proof = ordered_source_proof(members).map_err(map_error)?;
+    let physical_base =
+        ActiveIndexIdentity::from(volume.verified_deferred_recovery_index_construct()?);
+    if physical_base != original.index {
+        return Err(map_error(CatalogError::Invalid(
+            "原延迟正文组基线或文件数不同",
+        )));
+    }
+    let mut working = volume.index().clone();
+    let mut bodies = Vec::with_capacity(members.len());
+    let mut end_block = original.start_block;
+    let mut after_view = [0; 32];
+    for (evidence, debt) in members {
+        let member = &evidence.admission;
+        working = debt
+            .replay(evidence, physical_base, &working)
+            .map_err(map_error)?;
+        let ContentDigest::Sha256(digest) = evidence.receipt.content_digest else {
+            return Err(crate::error::TapeError::ReadIntegrity(
+                "延迟正文恢复缺少原 SHA-256",
+            ));
+        };
+        after_view = debt.after_view;
+        bodies.push((debt.file.extents[0].clone(), digest));
+        end_block = member.end_block;
+    }
+    Ok(DeferredBodyRecovery {
+        physical_base,
+        working,
+        bodies,
+        end_block,
+        source_proof,
+        after_view,
+    })
+}
+
+impl IndexDebt {
+    #[cfg(test)]
+    fn confirm(
+        written: VerifiedBodyAppend<'_>,
+        volume: &mut LtfsVolume<'_>,
+        digests: &body_layouts::VerifiedDeferredDigests,
+    ) -> crate::error::Result<(DurableBodyEvidence, Self)> {
+        // Build and bound the exact replay record before issuing the physical
+        // durability barrier. Any unrepresentable mutation retains the
+        // original reservation and freezes further writes.
+        let (admission, receipt) = written.parts();
+        let draft = DurableBodyEvidence {
+            admission: admission.clone(),
+            receipt: receipt.clone(),
+        };
+        let debt = Self::capture(
+            &draft,
+            ActiveIndexIdentity::from(volume.committed_index_construct()),
+            volume.index(),
+            volume.staged_index(),
+            digests,
+        )
+        .and_then(|debt| {
+            debt.encode(&draft)?;
+            Ok(debt)
+        });
+        let debt = match debt {
+            Ok(debt) => debt,
+            Err(error) => {
+                let error = crate::error::TapeError::Catalog(error.to_string());
+                volume.freeze_original_body_confirmation(&error);
+                return Err(error);
+            }
+        };
+        let evidence = DurableBodyEvidence::confirm(written, volume)?;
+        Ok((evidence, debt))
+    }
+
+    fn capture(
+        evidence: &DurableBodyEvidence,
+        verified: ActiveIndexIdentity,
+        base: &LtfsIndex,
+        staged: &LtfsIndex,
+        digests: &body_layouts::VerifiedDeferredDigests,
+    ) -> Result<Self> {
+        let path = evidence.admission.original.ltfs_path()?;
+        let file = staged
+            .find_file(&path)
+            .ok_or(CatalogError::Incomplete)?
+            .clone();
+        let mut parents = Vec::new();
+        let mut directory = &staged.root;
+        let (parent, _) = path.rsplit_once('/').ok_or(CatalogError::Incomplete)?;
+        parents.push(directory_shell(directory));
+        for name in parent.split('/').filter(|part| !part.is_empty()) {
+            directory = directory
+                .subdirs
+                .iter()
+                .find(|child| child.name == name)
+                .ok_or(CatalogError::Incomplete)?;
+            parents.push(directory_shell(directory));
+        }
+        if digests.size() != evidence.receipt.size
+            || ContentDigest::Sha256(digests.whole()) != evidence.receipt.content_digest
+        {
+            return Err(CatalogError::Invalid("延迟正文分块摘要与原收据不同"));
+        }
+        let debt = Self {
+            digest_root: digest_root(&evidence.receipt, digests.hashes())?,
+            digest_count: digests.hashes().len() as u32,
+            digest_pages: body_layouts::deferred_digest_page_fingerprints(digests.hashes()),
+            base_view: view_fingerprint(base)?,
+            after_view: view_fingerprint(staged)?,
+            before_uid: base.highest_file_uid,
+            after_uid: staged.highest_file_uid,
+            parents,
+            file,
+        };
+        let replayed = debt.replay(evidence, verified, base)?;
+        if replayed != *staged {
+            return Err(CatalogError::Invalid("单文件索引欠账包含其他目录变化"));
+        }
+        Ok(debt)
+    }
+
+    pub(super) fn validate(&self, evidence: &DurableBodyEvidence) -> Result<()> {
+        let intent = &evidence.admission.original;
+        let path = intent.ltfs_path()?;
+        let (parent, name) = path.rsplit_once('/').ok_or(CatalogError::Incomplete)?;
+        let names = parent.split('/').filter(|part| !part.is_empty());
+        if self.parents.len() != names.clone().count() + 1
+            || !self
+                .parents
+                .iter()
+                .skip(1)
+                .map(|node| node.name.as_str())
+                .eq(names)
+            || self.parents.iter().any(|node| {
+                node.delta_fields.is_some() || !node.files.is_empty() || !node.subdirs.is_empty()
+            })
+            || self.file.name != name
+            || self.file.delta_fields.is_some()
+            || self.file.symlink.is_some()
+            || self.file.open_for_write == Some(true)
+            || self.file.length != intent.expected_size
+            || self.file.extents.as_slice()
+                != [Extent {
+                    partition: evidence.admission.partition,
+                    start_block: evidence.admission.start_block,
+                    byte_offset: 0,
+                    byte_count: intent.expected_size,
+                    file_offset: 0,
+                }]
+            || physical::prepare_file_node(&path, intent, &self.file)?.receipt != evidence.receipt
+            || u64::from(self.digest_count)
+                != intent
+                    .expected_size
+                    .div_ceil(body_layouts::RANGE_CHUNK_BYTES)
+            || Some(self.digest_pages.len())
+                != body_layouts::deferred_digest_page_count(intent.expected_size)
+            || self.digest_pages.iter().any(|hash| *hash == [0; 32])
+            || self.digest_root == [0; 32]
+            || self.before_uid == 0
+            || self.after_uid <= self.before_uid
+        {
+            return Err(CatalogError::Corrupt("索引欠账与原正文及元数据证明不符"));
+        }
+        Ok(())
+    }
+
+    /// Apply only to the verified logical view at the original UID watermark.
+    /// The view retains its physical index identity. A new physical identity
+    /// must come from the later actual LTFS checkpoint.
+    fn replay(
+        &self,
+        evidence: &DurableBodyEvidence,
+        verified: ActiveIndexIdentity,
+        base: &LtfsIndex,
+    ) -> Result<LtfsIndex> {
+        self.validate(evidence)?;
+        let original = &evidence.admission;
+        if verified != original.index
+            || base.incremental != verified.incremental
+            || view_fingerprint(base)? != self.base_view
+            || base.volume_uuid != original.index.volume_uuid
+            || base.generation != original.index.generation
+            || base.self_location != original.index.location
+            || base.highest_file_uid != self.before_uid
+            || directory_shell(&base.root) != self.parents[0]
+        {
+            return Err(CatalogError::Invalid("索引欠账基线或 UID 水位不符"));
+        }
+        let mut view = base.clone();
+        let mut directory = &mut view.root;
+        let mut new_uids = Vec::new();
+        for parent in self.parents.iter().skip(1) {
+            if directory.files.iter().any(|file| file.name == parent.name) {
+                return Err(CatalogError::Invalid("索引欠账父路径已被文件占用"));
+            }
+            let index = match directory
+                .subdirs
+                .iter()
+                .position(|child| child.name == parent.name)
+            {
+                Some(index) => {
+                    if directory_shell(&directory.subdirs[index]) != *parent {
+                        return Err(CatalogError::Invalid("索引欠账父目录身份或属性改变"));
+                    }
+                    index
+                }
+                None => {
+                    new_uids.push(parent.meta.file_uid);
+                    directory.subdirs.push(parent.clone());
+                    directory.subdirs.len() - 1
+                }
+            };
+            directory = &mut directory.subdirs[index];
+        }
+        if directory
+            .files
+            .iter()
+            .any(|file| file.name == self.file.name)
+            || directory
+                .subdirs
+                .iter()
+                .any(|child| child.name == self.file.name)
+        {
+            return Err(CatalogError::Invalid("索引欠账目标路径已存在"));
+        }
+        new_uids.push(self.file.meta.file_uid);
+        new_uids.sort_unstable();
+        if self.after_uid - self.before_uid != new_uids.len() as u64
+            || !new_uids
+                .iter()
+                .copied()
+                .eq(self.before_uid + 1..=self.after_uid)
+        {
+            return Err(CatalogError::Corrupt("索引欠账新增 UID 不是原连续分配"));
+        }
+        directory.files.push(self.file.clone());
+        view.highest_file_uid = self.after_uid;
+        if view_fingerprint(&view)? != self.after_view {
+            return Err(CatalogError::Corrupt("索引欠账原恢复目录指纹不同"));
+        }
+        Ok(view)
+    }
+
+    #[cfg(test)]
+    pub(super) fn recovery_input(
+        &self,
+        evidence: &DurableBodyEvidence,
+        volume: &mut LtfsVolume<'_>,
+    ) -> crate::error::Result<DeferredBodyRecovery> {
+        recover_ordered_members(&[(evidence, self)], volume)
+    }
+
+    // Read the immutable pair at a single transaction read version. A caller
+    // recovering a volume must still verify the actual physical baseline and
+    // original range before replay or any further device operation.
+    pub(super) async fn load_at(
+        tr: &Transaction,
+        intent: &ActiveFileIntent,
+    ) -> Result<Option<(DurableBodyEvidence, Self)>> {
+        let proof_key = super::key_for(intent);
+        let debt_key = key_for(intent);
+        let (proof, debt) =
+            futures_util::try_join!(tr.get(&proof_key, false), tr.get(&debt_key, false),)?;
+        match (proof, debt) {
+            (None, None) => Ok(None),
+            (Some(proof), Some(debt)) => {
+                let proof = DurableBodyEvidence::decode(intent, &proof)?;
+                let debt = Self::decode(&proof, &debt)?;
+                Ok(Some((proof, debt)))
+            }
+            _ => Err(CatalogError::Corrupt("原索引欠账与正文证明缺少一方")),
+        }
+    }
+
+    // Register the member proof and complete replayable directory mutation in
+    // the same transaction. A partial pair cannot be repaired by inventing
+    // missing metadata after the original device attempt.
+    async fn store_at(
+        &self,
+        evidence: &DurableBodyEvidence,
+        tr: &Transaction,
+        digests: &[[u8; 32]],
+    ) -> Result<bool> {
+        let key = key_for(&evidence.admission.original);
+        let raw = self.encode(evidence)?;
+        self.require_digest_root(evidence, digests)?;
+        let existing =
+            if let Some((proof, saved)) = Self::load_at(tr, &evidence.admission.original).await? {
+                if saved != *self || proof.encode() != evidence.encode() {
+                    return Err(CatalogError::Corrupt("原索引欠账或正文证明不可替换"));
+                }
+                true
+            } else {
+                false
+            };
+        let source = DeferredBodySource::from_evidence(evidence, self)?;
+        let (binding, _) = body_layouts::CopyLayoutBinding::from_deferred(&source)?;
+        let pages =
+            body_layouts::prepare_deferred_digest_registration_at(tr, &binding, digests, existing)
+                .await?;
+        let inserted = evidence.store_at(tr).await?;
+        if inserted {
+            tr.set(&key, &raw);
+            for (key, value) in pages {
+                tr.set(&key, &value);
+            }
+        }
+        Ok(inserted)
+    }
+
+    pub(super) fn require_digest_root(
+        &self,
+        evidence: &DurableBodyEvidence,
+        digests: &[[u8; 32]],
+    ) -> Result<()> {
+        if self.digest_count as usize != digests.len()
+            || digest_root(&evidence.receipt, digests)? != self.digest_root
+            || body_layouts::deferred_digest_page_fingerprints(digests) != self.digest_pages
+        {
+            return Err(CatalogError::Corrupt("延迟正文分块摘要与原证明欠账不同"));
+        }
+        Ok(())
+    }
+
+    // Experimental single-member logical publication. The original Q and
+    // volume-range claim remain held until a future checkpoint settles them;
+    // no second append or ordinary S4 recovery is authorized by this method.
+    // The caller must discard the entire transaction on any domain error.
+    async fn publish_single_at(
+        &self,
+        evidence: &DurableBodyEvidence,
+        tr: &Transaction,
+        attributes: &NodeAttributes,
+        takeover: Option<(
+            ActiveLibraryRoute,
+            u64,
+            crate::scsi::reservation::ReservationKey,
+        )>,
+    ) -> Result<PublishOutcome> {
+        let source = DeferredBodySource::from_evidence(evidence, self)?;
+        let (initial_binding, _) = body_layouts::CopyLayoutBinding::from_deferred(&source)?;
+        let digests = body_layouts::load_deferred_digests_at(tr, &initial_binding).await?;
+        self.require_digest_root(evidence, &digests)?;
+        let receipt = &source.receipt;
+        let intent = &evidence.admission.original;
+        let namespace = receipt.namespace;
+        let copy = source.copy()?;
+        let head = FileHead {
+            version: copy.version,
+            size: receipt.size,
+            copy_id: receipt.copy_id,
+        };
+        let child = child_key(namespace, receipt.parent, &receipt.name);
+        let node = node_key(namespace, receipt.file_id);
+        let head_key = head_key(namespace, receipt.file_id);
+        let copy_key = copy_key(namespace, receipt.file_id, receipt.copy_id);
+        let reverse = crate::managed_catalog::volume_key(
+            receipt.volume_id,
+            receipt.volume_scan_id,
+            namespace,
+            receipt.file_id,
+            receipt.copy_id,
+        );
+        let op = op_key(namespace, receipt.request_epoch, receipt.operation_id);
+        let mut terminal =
+            requests::terminal_value(&receipt_fingerprint(receipt), Some(copy.version));
+        terminal[0] = 2; // Explicit experimental deferred success; ordinary decoders reject.
+        terminal.extend_from_slice(&cancellation_fingerprint(intent));
+        let node_bytes = encode_node(&Node {
+            kind: NodeKind::File,
+            directory_version: None,
+            parent: receipt.parent,
+            name: receipt.name.clone(),
+            attributes: Some(attributes.clone()),
+        });
+        let head_bytes = encode_head(&head);
+        let copy_bytes = copy_records::encode_physical_copy(&copy)?;
+        let mut reverse_bytes = copy.version.to_be_bytes().to_vec();
+        reverse_bytes.extend_from_slice(&receipt_fingerprint(receipt));
+        let logical_rows: [(&[u8], &[u8]); 5] = [
+            (&child, receipt.file_id.as_bytes()),
+            (&node, &node_bytes),
+            (&head_key, &head_bytes),
+            (&copy_key, &copy_bytes),
+            (&reverse, &reverse_bytes),
+        ];
+        let placement = control::verified_placement(tr, receipt.volume_id)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        if placement.namespace != namespace
+            || placement.library_serial != receipt.library_serial
+            || Some(placement.pool_id) != receipt.pool_id
+            || attributes.digest() != receipt.metadata_digest.ok_or(CatalogError::Incomplete)?
+            || s3_upload::parents::for_receipt(tr, receipt)
+                .await?
+                .is_some()
+        {
+            return Err(CatalogError::Invalid(
+                "实验延迟正文发布要求原单文件及现有逻辑父目录",
+            ));
+        }
+        let published = tr.get(&source.publication_key(), false).await?;
+        if control::replicated_pools::archive::authorize_deferred_member(
+            tr,
+            intent,
+            published.is_some(),
+        )
+        .await?
+        {
+            control::tape_import::require_pool_readable(tr, namespace, placement.pool_id).await?;
+        } else {
+            control::tape_import::require_app_pool_readable(tr, namespace, placement.pool_id)
+                .await?;
+        }
+        if let Some(published) = published {
+            if published.as_ref() != source.publication_value()? {
+                return Err(CatalogError::Corrupt("延迟正文原发布记录不同"));
+            }
+            for (key, expected) in logical_rows {
+                if tr.get(key, false).await?.as_deref() != Some(expected) {
+                    return Err(CatalogError::Corrupt("延迟正文原发布逻辑记录缺失或不同"));
+                }
+            }
+            let terminal_saved = tr.get(&op, false).await?.ok_or(CatalogError::Incomplete)?;
+            if terminal_saved.as_ref() != terminal {
+                return Err(CatalogError::Corrupt("延迟正文原请求成功回执不同"));
+            }
+            let binding = body_layouts::binding_at(tr, namespace, receipt.file_id, receipt.copy_id)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            if !binding.matches_deferred(&source)?
+                || !body_layouts::has_required_copy_at(
+                    tr,
+                    namespace,
+                    receipt.file_id,
+                    receipt.copy_id,
+                )
+                .await?
+            {
+                return Err(CatalogError::Corrupt("延迟正文原发布布局缺失或不同"));
+            }
+            body_layouts::require_deferred_digests_at(tr, &binding, &digests).await?;
+            let len = attributes.bytes().ok_or(CatalogError::Incomplete)?.len();
+            upload_receipts::require_at(
+                tr,
+                receipt,
+                &placement.barcode,
+                AttributeManifest {
+                    digest: attributes.digest(),
+                    len: len as u32,
+                    chunks: len.div_ceil(CHUNK_SIZE) as u16,
+                },
+            )
+            .await?;
+            return Ok(PublishOutcome::AlreadyApplied(copy.version));
+        }
+        // For a new publication this check also authorizes the exact original
+        // replica member request. A receipt-backed replay above remains valid
+        // after its parent archive has reached a terminal state.
+        if control::reclaim::require_intent_in(
+            tr,
+            intent,
+            control::reclaim::ReclaimProtocolContext::Single,
+        )
+        .await?
+        .is_some()
+        {
+            return Err(CatalogError::Invalid("实验延迟正文发布不支持回收成员"));
+        }
+        if let Some((route, epoch, reservation)) = takeover {
+            evidence
+                .require_recovered_registration_at(tr, route, epoch, reservation)
+                .await?;
+        } else if evidence.store_at(tr).await? {
+            return Err(CatalogError::Corrupt("延迟正文发布前缺少原持久化证明配对"));
+        }
+        let (saved, permit) = matching_at(tr, receipt)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        if saved != *intent || !parent_matches_at(tr, intent).await? {
+            return Err(CatalogError::Corrupt("延迟正文原预约或父目录不同"));
+        }
+        let parent = tr
+            .get(&node_key(namespace, receipt.parent), false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        if decode_node(&parent)?.kind != NodeKind::Directory {
+            return Err(CatalogError::Invalid("延迟正文逻辑父目录不存在"));
+        }
+        for (key, _) in &logical_rows {
+            if tr.get(key, false).await?.is_some() {
+                return Ok(PublishOutcome::OperationConflict);
+            }
+        }
+        for key in [
+            active_batch::path_claim_key_for(namespace, receipt.parent, &receipt.name),
+            active_batch::file_claim_key_for(namespace, receipt.file_id),
+            op.clone(),
+        ] {
+            if tr.get(&key, false).await?.is_some() {
+                return Ok(PublishOutcome::OperationConflict);
+            }
+        }
+        attribute_objects::require_attributes(tr, namespace, Some(attributes)).await?;
+        let original_receipt =
+            upload_receipts::prepare_at(tr, receipt, permit, &placement.barcode, attributes, false)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+        let binding = body_layouts::stage_deferred_layout_at(tr, &source).await?;
+        body_layouts::require_deferred_digests_at(tr, &binding, &digests).await?;
+        source.register_publication_at(tr).await?;
+        original_receipt.apply(tr);
+        for (key, value) in logical_rows {
+            tr.set(key, value);
+        }
+        tr.set(&op, &terminal);
+        Ok(PublishOutcome::Applied(copy.version))
+    }
+
+    pub(super) fn encode(&self, evidence: &DurableBodyEvidence) -> Result<Vec<u8>> {
+        self.validate(evidence)?;
+        let mut payload = vec![0; MAX_VALUE_BYTES - 33];
+        let mut writer = std::io::Cursor::new(payload.as_mut_slice());
+        serde_json::to_writer(&mut writer, self)
+            .map_err(|_| CatalogError::Invalid("索引欠账无法编码或元数据超出单记录预算"))?;
+        let len = writer.position() as usize;
+        payload.truncate(len);
+        let mut hash = Sha256::new();
+        hash.update(DOMAIN);
+        hash.update(key_for(&evidence.admission.original));
+        hash.update(evidence.encode());
+        hash.update(&payload);
+        let mut value = hash.finalize().to_vec();
+        value.push(3);
+        value.extend_from_slice(&payload);
+        Ok(value)
+    }
+
+    fn decode(evidence: &DurableBodyEvidence, value: &[u8]) -> Result<Self> {
+        let corrupt = || CatalogError::Corrupt("索引欠账记录无效");
+        if !(34..=MAX_VALUE_BYTES).contains(&value.len()) || value[32] != 3 {
+            return Err(corrupt());
+        }
+        let debt: Self = serde_json::from_slice(&value[33..]).map_err(|_| corrupt())?;
+        if debt.encode(evidence)? != value {
+            return Err(corrupt());
+        }
+        Ok(debt)
+    }
+}
+
+fn digest_root(receipt: &CommitReceipt, digests: &[[u8; 32]]) -> Result<[u8; 32]> {
+    let ContentDigest::Sha256(whole) = receipt.content_digest else {
+        return Err(CatalogError::Invalid("延迟正文要求整文件 SHA-256"));
+    };
+    if digests.len() as u64 != receipt.size.div_ceil(body_layouts::RANGE_CHUNK_BYTES)
+        || digests.is_empty()
+        || (digests.len() == 1 && digests[0] != whole)
+    {
+        return Err(CatalogError::Invalid("延迟正文分块摘要长度或单块摘要不同"));
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"tape-rs/deferred-range-proof/1");
+    hash.update(receipt.size.to_be_bytes());
+    hash.update(whole);
+    hash.update(digests.as_flattened());
+    Ok(hash.finalize().into())
+}
+
+// Fingerprint the complete materialized logical base in a streaming fashion.
+// This is distinct from the verified physical XML/construct SHA in the
+// original admission. Neither can be substituted for the other.
+fn view_fingerprint(index: &LtfsIndex) -> Result<[u8; 32]> {
+    let loc =
+        |location: crate::ltfs::index::IndexLocation| (location.partition, location.start_block);
+    let mut hash = Sha256::new();
+    hash.update(b"tape-rs/deferred-index-base-view/1");
+    serde_json::to_writer(
+        &mut hash,
+        &(
+            (
+                index.incremental,
+                index.materialized,
+                index.previous_incremental_location.map(loc),
+                &index.comment,
+                &index.version,
+                &index.creator,
+                index.volume_uuid,
+                index.generation,
+                &index.update_time,
+                loc(index.self_location),
+                index.previous_location.map(loc),
+            ),
+            (
+                index.allow_policy_update,
+                index.highest_file_uid,
+                &index.volume_lock_state,
+                &index.unknown_elements,
+                &index.root,
+            ),
+        ),
+    )
+    .map_err(|_| CatalogError::Invalid("索引欠账基线无法计算指纹"))?;
+    Ok(hash.finalize().into())
+}
+
+fn directory_shell(node: &DirectoryNode) -> DirectoryNode {
+    DirectoryNode {
+        name: node.name.clone(),
+        meta: node.meta.clone(),
+        xattrs: node.xattrs.clone(),
+        delta_fields: node.delta_fields.clone(),
+        ..Default::default()
+    }
+}
+
+fn key_for(intent: &ActiveFileIntent) -> Vec<u8> {
+    super::record_key_for(intent, SUBTYPE)
+}
+
+pub(crate) struct PreparedDeferredMember {
+    evidence: DurableBodyEvidence,
+    debt: IndexDebt,
+    digests: body_layouts::VerifiedDeferredDigests,
+}
+
+impl PreparedDeferredMember {
+    /// Bound variable metadata before reserving any original range. JSON
+    /// encoding of a byte digest takes at most 129 bytes, and the fixed
+    /// framing allowance covers the new UID, timestamps, extents and hashes.
+    pub(crate) fn require_budget(
+        volume: &LtfsVolume<'_>,
+        path: &str,
+        metadata: Option<&crate::ltfs::volume::FileMetadata>,
+        size: u64,
+    ) -> crate::error::Result<()> {
+        let invalid = || crate::error::TapeError::Refused {
+            reason: "延迟正文成员欠账元数据超出写前预算".into(),
+        };
+        let (parent, name) = path.rsplit_once('/').ok_or_else(invalid)?;
+        let mut bytes = 8192usize
+            .saturating_add(name.len().saturating_mul(6))
+            .saturating_add(
+                body_layouts::deferred_digest_page_count(size)
+                    .ok_or_else(invalid)?
+                    .saturating_mul(130),
+            );
+        let mut directory = Some(&volume.index().root);
+        for component in
+            std::iter::once("").chain(parent.split('/').filter(|part| !part.is_empty()))
+        {
+            if !component.is_empty() {
+                directory = directory
+                    .and_then(|node| node.subdirs.iter().find(|child| child.name == component));
+            }
+            let shell_bytes = if let Some(node) = directory {
+                serde_json::to_vec(&directory_shell(node))
+                    .map_err(|_| invalid())?
+                    .len()
+            } else {
+                // A newly created parent has default metadata, but its
+                // escaped name may consume up to six bytes per input byte.
+                2048usize.saturating_add(component.len().saturating_mul(6))
+            };
+            bytes = bytes.saturating_add(shell_bytes);
+        }
+        if let Some(metadata) = metadata {
+            bytes = bytes.saturating_add(
+                serde_json::to_vec(&(&metadata.meta, &metadata.xattrs))
+                    .map_err(|_| invalid())?
+                    .len(),
+            );
+        }
+        if bytes > MAX_VALUE_BYTES {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn capture(
+        written: VerifiedBodyAppend<'_>,
+        volume: &LtfsVolume<'_>,
+        previous_view: &LtfsIndex,
+        digests: body_layouts::VerifiedDeferredDigests,
+    ) -> crate::error::Result<Self> {
+        let (admission, receipt) = written.parts();
+        admission.require_written(
+            volume,
+            &admission
+                .original
+                .ltfs_path()
+                .map_err(|error| crate::error::TapeError::Catalog(error.to_string()))?,
+            receipt,
+        )?;
+        let evidence = DurableBodyEvidence {
+            admission: admission.clone(),
+            receipt: receipt.clone(),
+        };
+        let debt = IndexDebt::capture(
+            &evidence,
+            volume.committed_index_construct().into(),
+            previous_view,
+            volume.staged_index(),
+            &digests,
+        )
+        .map_err(|error| crate::error::TapeError::Catalog(error.to_string()))?;
+        debt.encode(&evidence)
+            .map_err(|error| crate::error::TapeError::Catalog(error.to_string()))?;
+        Ok(Self {
+            evidence,
+            debt,
+            digests,
+        })
+    }
+}
+
+pub(in crate::managed_catalog::reservation::body_admission) async fn member_evidence_exists(
+    tr: &Transaction,
+    intent: &ActiveFileIntent,
+) -> Result<bool> {
+    Ok(IndexDebt::load_at(tr, intent).await?.is_some())
+}
+
+const GROUP_SUBTYPE: u8 = 15;
+const GROUP_DOMAIN: &[u8] = b"tape-rs/deferred-body-members/1";
+
+pub(in crate::managed_catalog::reservation::body_admission) fn group_key(
+    leader: &ActiveFileIntent,
+) -> Vec<u8> {
+    super::record_key_for(leader, GROUP_SUBTYPE)
+}
+
+fn encode_group_manifest(members: &[(&DurableBodyEvidence, &IndexDebt)]) -> Result<Vec<u8>> {
+    let aggregate = ordered_source_proof(members)?;
+    let leader = &members[0].0.admission.original;
+    let mut payload = vec![1];
+    payload.extend_from_slice(&(members.len() as u16).to_be_bytes());
+    payload.extend_from_slice(&aggregate);
+    for (evidence, debt) in members {
+        let intent = &evidence.admission.original;
+        payload.extend_from_slice(&intent.request_epoch.to_be_bytes());
+        payload.extend_from_slice(intent.operation_id.as_bytes());
+        payload.extend_from_slice(&DeferredBodySource::from_evidence(evidence, debt)?.proof);
+    }
+    let mut raw = Sha256::new()
+        .chain_update(GROUP_DOMAIN)
+        .chain_update(group_key(leader))
+        .chain_update(&payload)
+        .finalize()
+        .to_vec();
+    raw.extend_from_slice(&payload);
+    Ok(raw)
+}
+
+async fn store_group_manifest(
+    tr: &Transaction,
+    members: &[(&DurableBodyEvidence, &IndexDebt)],
+) -> Result<()> {
+    let key = group_key(&members[0].0.admission.original);
+    let encoded = encode_group_manifest(members)?;
+    if tr.get(&key, false).await?.is_some() {
+        return Err(CatalogError::Corrupt("原延迟正文组不可重复封存"));
+    }
+    tr.set(&key, &encoded);
+    Ok(())
+}
+
+pub(super) async fn load_ordered_group(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+) -> Result<Option<Vec<(DurableBodyEvidence, IndexDebt)>>> {
+    let Some(manifest) = tr.get(&group_key(leader), false).await? else {
+        let member = IndexDebt::load_at(tr, leader).await?;
+        if member
+            .as_ref()
+            .is_some_and(|(proof, _)| proof.admission.is_grouped())
+        {
+            return Err(CatalogError::Corrupt("原延迟正文组缺少不可变成员清单"));
+        }
+        return Ok(member.map(|member| vec![member]));
+    };
+    let corrupt = || CatalogError::Corrupt("原延迟正文组清单无效");
+    if manifest.len() < 67 || manifest[32] != 1 {
+        return Err(corrupt());
+    }
+    let count =
+        u16::from_be_bytes(manifest[33..35].try_into().expect("fixed group header")) as usize;
+    if count == 0
+        || count > super::super::MAX_DEFERRED_GROUP_FILES
+        || manifest.len() != 67 + 56 * count
+    {
+        return Err(corrupt());
+    }
+    let mut group = Vec::with_capacity(count);
+    for member in manifest[67..].chunks_exact(56) {
+        let epoch = read_u64(member);
+        let operation = uuid_from(&member[8..24])?;
+        let proof_key = super::record_key_for_identity(
+            leader.namespace,
+            leader.volume_id,
+            epoch,
+            operation,
+            super::SUBTYPE,
+        );
+        let debt_key = super::record_key_for_identity(
+            leader.namespace,
+            leader.volume_id,
+            epoch,
+            operation,
+            SUBTYPE,
+        );
+        let (proof, debt) =
+            futures_util::try_join!(tr.get(&proof_key, false), tr.get(&debt_key, false))?;
+        let proof = DurableBodyEvidence::decode_for_key(
+            leader.namespace,
+            leader.volume_id,
+            epoch,
+            operation,
+            &proof.ok_or(CatalogError::Incomplete)?,
+        )?;
+        let debt = IndexDebt::decode(&proof, &debt.ok_or(CatalogError::Incomplete)?)?;
+        if DeferredBodySource::from_evidence(&proof, &debt)?
+            .proof
+            .as_slice()
+            != &member[24..56]
+        {
+            return Err(corrupt());
+        }
+        group.push((proof, debt));
+    }
+    let refs = group
+        .iter()
+        .map(|(evidence, debt)| (evidence, debt))
+        .collect::<Vec<_>>();
+    if !group[0].0.admission.is_grouped()
+        || group[0].0.admission.original != *leader
+        || encode_group_manifest(&refs)?.as_slice() != manifest.as_ref()
+    {
+        return Err(corrupt());
+    }
+    Ok(Some(group))
+}
+
+pub(super) fn require_same_group(
+    expected: &[(DurableBodyEvidence, IndexDebt)],
+    current: &[(DurableBodyEvidence, IndexDebt)],
+) -> Result<()> {
+    if expected.len() != current.len()
+        || expected.iter().zip(current).any(
+            |((left_proof, left_debt), (right_proof, right_debt))| {
+                left_proof.encode() != right_proof.encode() || left_debt != right_debt
+            },
+        )
+    {
+        return Err(CatalogError::Corrupt("原延迟正文组证明或欠账改变"));
+    }
+    Ok(())
+}
+
+impl ManagedCatalog {
+    /// Execute the original physical barrier, retain the device attempt and
+    /// durably register the exact proof/debt/digests in one FDB transaction.
+    /// Any error retains the local protected state for recovery.
+    #[cfg(test)]
+    pub(crate) async fn register_deferred_body(
+        &self,
+        written: VerifiedBodyAppend<'_>,
+        volume: &mut LtfsVolume<'_>,
+        digests: &body_layouts::VerifiedDeferredDigests,
+    ) -> crate::error::Result<()> {
+        let (admission, receipt) = written.parts();
+        let reservation = admission.reservation;
+        #[cfg(not(test))]
+        if !volume.supports_deferred_execution() {
+            volume.retain_deferred_body_attempt(reservation);
+            return Err(crate::error::TapeError::Refused {
+                reason: "延迟正文真实设备需要多数派逐命令执行许可".into(),
+            });
+        }
+        if !admission.is_deferred() {
+            volume.retain_deferred_body_attempt(reservation);
+            return Err(crate::error::TapeError::ReadIntegrity(
+                "原正文预约未启用延迟索引协议",
+            ));
+        }
+        let draft = DurableBodyEvidence {
+            admission: admission.clone(),
+            receipt: receipt.clone(),
+        };
+        let preflight: Result<()> = async {
+            let tr = self.db.create_trx()?;
+            draft.require_registration_at(&tr).await?;
+            if IndexDebt::load_at(&tr, &draft.admission.original)
+                .await?
+                .is_some()
+            {
+                return Err(CatalogError::Invalid(
+                    "原延迟正文已经登记，必须使用原证明恢复",
+                ));
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = preflight {
+            volume.retain_deferred_body_attempt(reservation);
+            return Err(crate::error::TapeError::Catalog(error.to_string()));
+        }
+        let confirmed = IndexDebt::confirm(written, volume, digests);
+        volume.retain_deferred_body_attempt(reservation);
+        let (evidence, debt) = confirmed?;
+        let result: Result<()> = async {
+            let tr = self.db.create_trx()?;
+            debt.store_at(&evidence, &tr, digests.hashes()).await?;
+            tr.commit().await.map_err(foundationdb::FdbError::from)?;
+            Ok(())
+        }
+        .await;
+        result.map_err(|error| crate::error::TapeError::Catalog(error.to_string()))?;
+        let source = DeferredBodySource::from_evidence(&evidence, &debt)
+            .map_err(|error| crate::error::TapeError::Catalog(error.to_string()))?;
+        let base = evidence.admission.index;
+        volume.activate_registered_deferred_body(
+            reservation,
+            crate::ltfs::volume::CommittedIndexConstruct {
+                volume_uuid: base.volume_uuid,
+                generation: base.generation,
+                location: base.location,
+                sha256: base.sha256,
+                incremental: base.incremental,
+            },
+            evidence.admission.end_block,
+            source.proof,
+            debt.after_view,
+        )
+    }
+
+    /// Complete one physical body barrier and register every original member
+    /// and the immutable ordered manifest in the same transaction.
+    pub(crate) async fn register_deferred_group(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        members: &[PreparedDeferredMember],
+    ) -> crate::error::Result<()> {
+        let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
+        let first = members
+            .first()
+            .ok_or_else(|| catalog(CatalogError::Incomplete))?;
+        let reservation = first.evidence.admission.reservation;
+        let result = async {
+            #[cfg(not(test))]
+            if !volume.supports_deferred_execution() {
+                return Err(crate::error::TapeError::Refused {
+                    reason: "延迟正文组缺少多数派逐命令执行许可".into(),
+                });
+            }
+            let refs = members
+                .iter()
+                .map(|member| (&member.evidence, &member.debt))
+                .collect::<Vec<_>>();
+            let proof = ordered_source_proof(&refs).map_err(catalog)?;
+            let last = members.last().expect("nonempty group");
+            let base = first.evidence.admission.index;
+            let end = last.evidence.admission.end_block;
+            if !first.evidence.admission.is_grouped()
+                || base != volume.committed_index_construct().into()
+                || first.debt.base_view != view_fingerprint(volume.index()).map_err(catalog)?
+                || last.debt.after_view
+                    != view_fingerprint(volume.staged_index()).map_err(catalog)?
+                || volume.append_position() != end
+            {
+                return Err(crate::error::TapeError::ReadIntegrity(
+                    "延迟正文组与实际工作目录或末块不同",
+                ));
+            }
+            let admissions = refs
+                .iter()
+                .map(|(evidence, _)| &evidence.admission)
+                .collect::<Vec<_>>();
+            let mut debt_bytes = 0usize;
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            super::super::require_exact_group_at(&tr, &admissions)
+                .await
+                .map_err(catalog)?;
+            for member in members {
+                member
+                    .evidence
+                    .require_registration_at(&tr)
+                    .await
+                    .map_err(catalog)?;
+                if IndexDebt::load_at(&tr, &member.evidence.admission.original)
+                    .await
+                    .map_err(catalog)?
+                    .is_some()
+                {
+                    return Err(catalog(CatalogError::Invalid("原正文组已有持久证明")));
+                }
+                debt_bytes = debt_bytes
+                    .checked_add(member.debt.encode(&member.evidence).map_err(catalog)?.len())
+                    .ok_or_else(|| catalog(CatalogError::Invalid("正文组欠账预算溢出")))?;
+            }
+            if debt_bytes > 4 << 20 {
+                return Err(catalog(CatalogError::Invalid("正文组欠账超出事务预算")));
+            }
+            drop(tr);
+            volume.persist_original_body_append(reservation, end)?;
+            volume.retain_deferred_body_attempt(reservation);
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            super::super::require_exact_group_at(&tr, &admissions)
+                .await
+                .map_err(catalog)?;
+            for member in members {
+                member
+                    .debt
+                    .store_at(&member.evidence, &tr, member.digests.hashes())
+                    .await
+                    .map_err(catalog)?;
+            }
+            store_group_manifest(&tr, &refs).await.map_err(catalog)?;
+            tr.commit()
+                .await
+                .map_err(foundationdb::FdbError::from)
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            volume.activate_registered_deferred_body(
+                reservation,
+                crate::ltfs::volume::CommittedIndexConstruct {
+                    volume_uuid: base.volume_uuid,
+                    generation: base.generation,
+                    location: base.location,
+                    sha256: base.sha256,
+                    incremental: base.incremental,
+                },
+                end,
+                proof,
+                last.debt.after_view,
+            )
+        }
+        .await;
+        if result.is_err() {
+            volume.retain_deferred_body_attempt(reservation);
+        }
+        result
+    }
+
+    pub(crate) async fn publish_deferred_group(
+        &self,
+        leader: &ActiveFileIntent,
+    ) -> Result<Vec<PublishOutcome>> {
+        let tr = self.db.create_trx()?;
+        let members = load_ordered_group(&tr, leader)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        drop(tr);
+        self.publish_ordered_group_inner(leader, &members, None)
+            .await
+    }
+
+    pub(super) async fn publish_ordered_group_inner(
+        &self,
+        leader: &ActiveFileIntent,
+        members: &[(DurableBodyEvidence, IndexDebt)],
+        takeover: Option<(
+            ActiveLibraryRoute,
+            u64,
+            crate::scsi::reservation::ReservationKey,
+        )>,
+    ) -> Result<Vec<PublishOutcome>> {
+        let mut attrs = Vec::with_capacity(members.len());
+        for (_, debt) in members {
+            let value = NodeAttributes::from_file(&debt.file)?;
+            self.upload_attributes(leader.namespace, &value).await?;
+            attrs.push(value);
+        }
+        let tr = self.db.create_trx()?;
+        let current = load_ordered_group(&tr, leader)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        require_same_group(members, &current)?;
+        let mut published = 0;
+        for (evidence, debt) in members {
+            let source = DeferredBodySource::from_evidence(evidence, debt)?;
+            if tr.get(&source.publication_key(), false).await?.is_some() {
+                published += 1;
+            }
+        }
+        if published != 0 && published != members.len() {
+            return Err(CatalogError::Corrupt("原延迟正文组仅发布部分成员"));
+        }
+        if published == 0 && members[0].0.admission.is_grouped() {
+            super::super::require_exact_group_at(
+                &tr,
+                &members
+                    .iter()
+                    .map(|(evidence, _)| &evidence.admission)
+                    .collect::<Vec<_>>(),
+            )
+            .await?;
+        }
+        let mut outcomes = Vec::with_capacity(members.len());
+        for ((evidence, debt), attributes) in members.iter().zip(attrs) {
+            let outcome = debt
+                .publish_single_at(evidence, &tr, &attributes, takeover)
+                .await?;
+            if !matches!(
+                outcome,
+                PublishOutcome::Applied(_) | PublishOutcome::AlreadyApplied(_)
+            ) {
+                return Err(CatalogError::Incomplete);
+            }
+            outcomes.push(outcome);
+        }
+        // All member publications share one FDB transaction; a failure cannot
+        // expose a prefix of the group.
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(outcomes)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn publish_registered_deferred_body(
+        &self,
+        intent: &ActiveFileIntent,
+    ) -> Result<PublishOutcome> {
+        let mut results = self.publish_deferred_group(intent).await?;
+        if results.len() != 1 {
+            return Err(CatalogError::Corrupt("单文件测试原发布成员数不同"));
+        }
+        Ok(results.remove(0))
+    }
+}
+
+#[cfg(test)]
+impl ManagedCatalog {
+    // This fixture supplies synthetic media metadata solely to exercise the
+    // actual FDB authority and atomic proof/debt registration transaction.
+    pub(in crate::managed_catalog) async fn fixture_register_durable_body_debt(
+        &self,
+        admission: &BodyAppendAdmission,
+    ) -> Result<bool> {
+        let intent = &admission.original;
+        let path = intent.ltfs_path()?;
+        let mut base =
+            LtfsIndex::empty(intent.volume_id, "debt-fixture".into(), admission.partition);
+        base.generation = admission.index.generation;
+        base.incremental = admission.index.incremental;
+        base.self_location = admission.index.location;
+        let time = "2026-12-16T00:00:00.000000000Z".to_string();
+        base.update_time = time.clone();
+        base.root.meta.creation_time = time.clone();
+        base.root.meta.change_time = time.clone();
+        base.root.meta.modify_time = time.clone();
+        base.root.meta.access_time = time.clone();
+        base.root.meta.backup_time = time;
+        let mut staged = base.clone();
+        let mut file = FileNode {
+            name: String::from_utf8(intent.name.clone()).unwrap(),
+            length: intent.expected_size,
+            meta: base.root.meta.clone(),
+            extents: vec![Extent {
+                partition: admission.partition,
+                start_block: admission.start_block,
+                byte_offset: 0,
+                byte_count: intent.expected_size,
+                file_offset: 0,
+            }],
+            ..Default::default()
+        };
+        file.meta.file_uid = base.highest_file_uid + 1;
+        let ContentDigest::Sha256(digest) = intent.expected_digest else {
+            unreachable!()
+        };
+        file.set_xattr(
+            crate::ltfs::index::XATTR_SHA256,
+            &digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+        );
+        let receipt = physical::prepare_file_node(&path, intent, &file)?.receipt;
+        staged.highest_file_uid = file.meta.file_uid;
+        staged.root.files.push(file);
+        let evidence = DurableBodyEvidence {
+            admission: admission.clone(),
+            receipt,
+        };
+        let contents = vec![0x42; intent.expected_size as usize];
+        let mut reader = body_layouts::DeferredUploadDigests::new(
+            &contents[..],
+            intent.expected_size,
+            intent.expected_digest,
+        )?;
+        std::io::copy(&mut reader, &mut std::io::sink())
+            .map_err(|_| CatalogError::Invalid("合成正文摘要失败"))?;
+        let digests = reader.finish()?;
+        let debt = IndexDebt::capture(&evidence, admission.index, &base, &staged, &digests)?;
+        let tr = self.db.create_trx()?;
+        let inserted = debt.store_at(&evidence, &tr, digests.hashes()).await?;
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        let tr = self.db.create_trx()?;
+        let (saved_proof, saved_debt) = IndexDebt::load_at(&tr, intent)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        if saved_proof.encode() != evidence.encode() || saved_debt != debt {
+            return Err(CatalogError::Corrupt("索引欠账重读与原记录不符"));
+        }
+        Ok(inserted)
+    }
+
+    pub(in crate::managed_catalog) async fn fixture_publish_deferred_body(
+        &self,
+        intent: &ActiveFileIntent,
+    ) -> Result<PublishOutcome> {
+        self.publish_registered_deferred_body(intent).await
+    }
+
+    pub(in crate::managed_catalog) async fn fixture_toggle_deferred_digest_page(
+        &self,
+        intent: &ActiveFileIntent,
+    ) -> Result<()> {
+        let tr = self.db.create_trx()?;
+        let (proof, debt) = IndexDebt::load_at(&tr, intent)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let source = DeferredBodySource::from_evidence(&proof, &debt)?;
+        let (binding, _) = body_layouts::CopyLayoutBinding::from_deferred(&source)?;
+        let key = body_layouts::fixture_range_key(&binding, 0)?;
+        let mut bytes = tr
+            .get(&key, false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?
+            .to_vec();
+        bytes[0] ^= 1;
+        tr.set(&key, &bytes);
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(())
+    }
+
+    pub(in crate::managed_catalog) async fn fixture_toggle_group_manifest(
+        &self,
+        intent: &ActiveFileIntent,
+    ) -> Result<()> {
+        let tr = self.db.create_trx()?;
+        let key = group_key(intent);
+        let mut value = tr
+            .get(&key, false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?
+            .to_vec();
+        value[0] ^= 1;
+        tr.set(&key, &value);
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(())
+    }
+
+    pub(in crate::managed_catalog) async fn fixture_set_orphan_group_debt(
+        &self,
+        intent: &ActiveFileIntent,
+        present: bool,
+    ) -> Result<()> {
+        let tr = self.db.create_trx()?;
+        let key = key_for(intent);
+        if present {
+            tr.set(&key, b"orphan debt");
+        } else {
+            tr.clear(&key);
+        }
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(())
+    }
+
+    pub(in crate::managed_catalog) async fn fixture_toggle_deferred_debt_base(
+        &self,
+        intent: &ActiveFileIntent,
+    ) -> Result<()> {
+        let tr = self.db.create_trx()?;
+        let (proof, mut debt) = IndexDebt::load_at(&tr, intent)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        debt.base_view[0] ^= 1;
+        tr.set(&key_for(intent), &debt.encode(&proof)?);
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(())
+    }
+
+    pub(in crate::managed_catalog) async fn fixture_remove_deferred_digest_page(
+        &self,
+        intent: &ActiveFileIntent,
+    ) -> Result<()> {
+        let tr = self.db.create_trx()?;
+        let (proof, debt) = IndexDebt::load_at(&tr, intent)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let source = DeferredBodySource::from_evidence(&proof, &debt)?;
+        let (binding, _) = body_layouts::CopyLayoutBinding::from_deferred(&source)?;
+        tr.clear(&body_layouts::fixture_range_key(&binding, 0)?);
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(())
+    }
+
+    pub(in crate::managed_catalog) async fn fixture_remove_deferred_body_proof(
+        &self,
+        intent: &ActiveFileIntent,
+    ) -> Result<()> {
+        let tr = self.db.create_trx()?;
+        tr.clear(&super::key_for(intent));
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(())
+    }
+
+    pub(in crate::managed_catalog) async fn fixture_check_durable_body_debt_conflicts(
+        &self,
+        intent: &ActiveFileIntent,
+    ) -> Result<()> {
+        let tr = self.db.create_trx()?;
+        let (proof, debt) = IndexDebt::load_at(&tr, intent)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let source = DeferredBodySource::from_evidence(&proof, &debt)?;
+        let (binding, _) = body_layouts::CopyLayoutBinding::from_deferred(&source)?;
+        let digests = body_layouts::load_deferred_digests_at(&tr, &binding).await?;
+        let proof_bytes = proof.encode();
+        let debt_bytes = debt.encode(&proof)?;
+        let proof_key = proof.key();
+        let debt_key = key_for(intent);
+        for (missing, bytes) in [(&proof_key, &proof_bytes), (&debt_key, &debt_bytes)] {
+            let tr = self.db.create_trx()?;
+            tr.clear(missing);
+            tr.commit().await.map_err(foundationdb::FdbError::from)?;
+            let tr = self.db.create_trx()?;
+            assert!(IndexDebt::load_at(&tr, intent).await.is_err());
+            assert!(debt.store_at(&proof, &tr, &digests).await.is_err());
+            // Commit even after the domain rejection to prove no repair write
+            // was staged in the failed transaction.
+            tr.commit().await.map_err(foundationdb::FdbError::from)?;
+            let tr = self.db.create_trx()?;
+            assert!(tr.get(missing, false).await?.is_none());
+            tr.set(missing, bytes);
+            tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        }
+        let mut conflicting = debt;
+        conflicting.base_view[0] ^= 1;
+        let tr = self.db.create_trx()?;
+        assert!(conflicting.store_at(&proof, &tr, &digests).await.is_err());
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        let tr = self.db.create_trx()?;
+        assert_eq!(
+            tr.get(&proof_key, false).await?.as_deref(),
+            Some(proof_bytes.as_slice())
+        );
+        assert_eq!(
+            tr.get(&debt_key, false).await?.as_deref(),
+            Some(debt_bytes.as_slice())
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ltfs::mkltfs::{MkltfsOptions, mkltfs};
+    use crate::scsi::onboarding_test_fixture::{SimCartridge, SimLibrary};
+    use crate::scsi::reservation::{ReservationKey, fence};
+
+    #[test]
+    fn original_debt_replays_file_and_implicit_parents_without_advancing_index() {
+        let library = SimLibrary::new(1, 2, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("D00002L8", 8 << 30), 0)
+            .unwrap();
+        library.load_into_drive("D00002L8", 0).unwrap();
+        let device = library.drive(0);
+        mkltfs(&device, &MkltfsOptions::default()).unwrap();
+        let reservation = ReservationKey::new(1, 1);
+        fence(&device, reservation).unwrap();
+        let mut volume = LtfsVolume::mount(&device).unwrap();
+        volume.set_reservation_guard(Some(reservation));
+        let old = vec![0x19; volume.block_size() as usize];
+        volume
+            .append_managed_file("/new/old", &mut &old[..], None, old.len() as u64, 8)
+            .unwrap();
+        volume.sync_batch().unwrap();
+        let start = volume.body_append_start().unwrap();
+        let (mut intent, route, _) = super::super::super::tests::original();
+        let data = vec![0x3a; start.block_size as usize];
+        intent.parent_path = b"/new/inner".to_vec();
+        intent.volume_id = start.index.volume_uuid;
+        intent.volume_generation = start.index.generation + 1;
+        intent.expected_size = data.len() as u64;
+        intent.expected_digest = ContentDigest::Sha256(Sha256::digest(&data).into());
+        let path = intent.ltfs_path().unwrap();
+        let admission = BodyAppendAdmission::new(route, Uuid::new_v4(), &start, &intent).unwrap();
+        let mut reader = body_layouts::DeferredUploadDigests::new(
+            &data[..],
+            intent.expected_size,
+            intent.expected_digest,
+        )
+        .unwrap();
+        volume
+            .append_managed_file(&path, &mut reader, None, intent.expected_size, 8)
+            .unwrap();
+        let digests = reader.finish().unwrap();
+        let prepared =
+            crate::managed_catalog::prepare_active_file(&volume, &path, &intent).unwrap();
+        let written = admission
+            .require_written(&volume, &path, &prepared.receipt)
+            .unwrap();
+        let (evidence, debt) = IndexDebt::confirm(written, &mut volume, &digests).unwrap();
+        let bytes = debt.encode(&evidence).unwrap();
+        assert_ne!(key_for(&intent), evidence.key());
+        let decoded = IndexDebt::decode(&evidence, &bytes).unwrap();
+        let replayed = decoded
+            .replay(&evidence, admission.index, volume.index())
+            .unwrap();
+        assert_eq!(replayed.root, volume.staged_index().root);
+        assert_eq!(
+            replayed.highest_file_uid,
+            volume.staged_index().highest_file_uid
+        );
+        assert_eq!(replayed.generation, start.index.generation);
+        assert_eq!(replayed.self_location, start.index.location);
+        assert!(
+            decoded
+                .replay(&evidence, admission.index, &replayed)
+                .is_err()
+        );
+        let mut corrupt = bytes.clone();
+        corrupt[0] ^= 1;
+        assert!(IndexDebt::decode(&evidence, &corrupt).is_err());
+        let mut unrelated = volume.staged_index().clone();
+        unrelated.root.meta.readonly = !unrelated.root.meta.readonly;
+        assert!(
+            IndexDebt::capture(
+                &evidence,
+                admission.index,
+                volume.index(),
+                &unrelated,
+                &digests
+            )
+            .is_err()
+        );
+        let mut wrong = volume.index().clone();
+        wrong.highest_file_uid += 1;
+        assert!(decoded.replay(&evidence, admission.index, &wrong).is_err());
+        let mut wrong_source = admission.index;
+        wrong_source.sha256[0] ^= 1;
+        assert!(
+            decoded
+                .replay(&evidence, wrong_source, volume.index())
+                .is_err()
+        );
+        let mut wrong = volume.index().clone();
+        wrong.root.subdirs[0].files[0].meta.readonly = true;
+        assert!(decoded.replay(&evidence, admission.index, &wrong).is_err());
+        let mut wrong = volume.index().clone();
+        wrong.creator.push_str("-changed");
+        assert!(decoded.replay(&evidence, admission.index, &wrong).is_err());
+        let mut unrelated = volume.staged_index().clone();
+        unrelated.creator.push_str("-changed");
+        assert!(
+            IndexDebt::capture(
+                &evidence,
+                admission.index,
+                volume.index(),
+                &unrelated,
+                &digests
+            )
+            .is_err()
+        );
+        let mut changed = decoded;
+        changed.file.extents[0].start_block += 1;
+        assert!(changed.encode(&evidence).is_err());
+    }
+
+    #[test]
+    fn oversize_debt_freezes_before_physical_barrier() {
+        let library = SimLibrary::new(1, 2, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("D00003L8", 8 << 30), 0)
+            .unwrap();
+        library.load_into_drive("D00003L8", 0).unwrap();
+        let device = library.drive(0);
+        mkltfs(&device, &MkltfsOptions::default()).unwrap();
+        let reservation = ReservationKey::new(1, 1);
+        fence(&device, reservation).unwrap();
+        let mut volume = LtfsVolume::mount(&device).unwrap();
+        volume.set_reservation_guard(Some(reservation));
+        let start = volume.body_append_start().unwrap();
+        let (mut intent, route, _) = super::super::super::tests::original();
+        let data = vec![0x3b; start.block_size as usize];
+        intent.volume_id = start.index.volume_uuid;
+        intent.volume_generation = start.index.generation + 1;
+        intent.expected_size = data.len() as u64;
+        intent.expected_digest = ContentDigest::Sha256(Sha256::digest(&data).into());
+        let path = intent.ltfs_path().unwrap();
+        let admission = BodyAppendAdmission::new(route, Uuid::new_v4(), &start, &intent).unwrap();
+        let metadata =
+            crate::ltfs::volume::FileMetadata::replacement(vec![crate::ltfs::index::Xattr {
+                key: "user.oversize".into(),
+                value: "x".repeat(MAX_VALUE_BYTES),
+                base64: false,
+            }]);
+        let mut reader = body_layouts::DeferredUploadDigests::new(
+            &data[..],
+            intent.expected_size,
+            intent.expected_digest,
+        )
+        .unwrap();
+        volume
+            .append_managed_file(&path, &mut reader, Some(&metadata), intent.expected_size, 8)
+            .unwrap();
+        let prepared =
+            crate::managed_catalog::prepare_active_file(&volume, &path, &intent).unwrap();
+        let written = admission
+            .require_written(&volume, &path, &prepared.receipt)
+            .unwrap();
+        let digests = reader.finish().unwrap();
+        assert!(IndexDebt::confirm(written, &mut volume, &digests).is_err());
+        assert!(volume.sync_batch().is_err());
+        assert_eq!(volume.committed_index_construct(), start.index);
+        library.power_cut();
+        let cartridge = library.cartridge("D00003L8").unwrap();
+        assert!(cartridge.partitions[1].flushed < admission.end_block as usize);
+    }
+
+    #[test]
+    fn group_metadata_budget_refuses_oversized_member_before_any_media_command() {
+        let library = SimLibrary::new(1, 2, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("D00008L8", 8 << 30), 0)
+            .unwrap();
+        library.load_into_drive("D00008L8", 0).unwrap();
+        let device = library.drive(0);
+        mkltfs(&device, &MkltfsOptions::default()).unwrap();
+        let volume = LtfsVolume::mount(&device).unwrap();
+        let metadata =
+            crate::ltfs::volume::FileMetadata::replacement(vec![crate::ltfs::index::Xattr {
+                key: "oversized".into(),
+                value: "x".repeat(MAX_VALUE_BYTES),
+                base64: false,
+            }]);
+        let before = device.command_log().len();
+        assert!(PreparedDeferredMember::require_budget(&volume, "/normal", None, 1 << 20).is_ok());
+        assert!(
+            PreparedDeferredMember::require_budget(&volume, "/large", Some(&metadata), 1 << 20)
+                .is_err()
+        );
+        assert_eq!(device.command_log().len(), before);
+    }
+
+    #[test]
+    fn ordered_debt_group_replays_original_receipts_and_directory_mutations() {
+        let library = SimLibrary::new(1, 2, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("D00007L8", 8 << 30), 0)
+            .unwrap();
+        library.load_into_drive("D00007L8", 0).unwrap();
+        let device = library.drive(0);
+        mkltfs(&device, &MkltfsOptions::default()).unwrap();
+        let reservation = ReservationKey::new(1, 1);
+        fence(&device, reservation).unwrap();
+        let mut volume = LtfsVolume::mount(&device).unwrap();
+        volume.set_reservation_guard(Some(reservation));
+        let mut start = volume.body_append_start().unwrap();
+        let batch = Uuid::new_v4();
+        let (mut intent, route, _) = super::super::super::tests::original();
+        intent.volume_id = start.index.volume_uuid;
+        intent.volume_generation = start.index.generation + 1;
+        let mut members = Vec::new();
+        let mut base = volume.index().clone();
+        for (name, pattern, records) in [("first", 0x12, 2), ("second", 0x34, 3)] {
+            let data = vec![pattern; start.block_size as usize * records];
+            intent.file_id = Uuid::new_v4();
+            intent.operation_id = Uuid::new_v4();
+            intent.name = name.as_bytes().to_vec();
+            intent.expected_size = data.len() as u64;
+            intent.expected_digest = ContentDigest::Sha256(Sha256::digest(&data).into());
+            let path = intent.ltfs_path().unwrap();
+            let admission =
+                BodyAppendAdmission::new_deferred_group(route, batch, &start, &intent).unwrap();
+            let mut reader = body_layouts::DeferredUploadDigests::new(
+                &data[..],
+                intent.expected_size,
+                intent.expected_digest,
+            )
+            .unwrap();
+            volume
+                .append_managed_file(&path, &mut reader, None, intent.expected_size, 8)
+                .unwrap();
+            let digests = reader.finish().unwrap();
+            let prepared =
+                crate::managed_catalog::prepare_active_file(&volume, &path, &intent).unwrap();
+            admission
+                .require_written(&volume, &path, &prepared.receipt)
+                .unwrap();
+            let evidence = DurableBodyEvidence {
+                admission,
+                receipt: prepared.receipt,
+            };
+            let debt = IndexDebt::capture(
+                &evidence,
+                start.index.into(),
+                &base,
+                volume.staged_index(),
+                &digests,
+            )
+            .unwrap();
+            base = volume.staged_index().clone();
+            start.block = evidence.admission.end_block;
+            members.push((evidence, debt));
+        }
+        volume
+            .persist_original_body_append(reservation, start.block)
+            .unwrap();
+        drop(volume);
+        library.power_cut();
+        let takeover = ReservationKey::new(2, 1);
+        fence(&device, takeover).unwrap();
+        let mut volume = LtfsVolume::mount_for_deferred_recovery(&device, takeover).unwrap();
+        let ordered = members
+            .iter()
+            .map(|(proof, debt)| (proof, debt))
+            .collect::<Vec<_>>();
+        let reversed = [ordered[1], ordered[0]];
+        assert!(recover_ordered_members(&reversed, &mut volume).is_err());
+        assert!(recover_ordered_members(&[ordered[0], ordered[0]], &mut volume).is_err());
+        let plan = recover_ordered_members(&ordered, &mut volume).unwrap();
+        assert_eq!(plan.working, base);
+        assert_eq!(plan.bodies.len(), 2);
+        assert_ne!(
+            plan.source_proof,
+            DeferredBodySource::from_evidence(ordered[0].0, ordered[0].1)
+                .unwrap()
+                .proof
+        );
+        volume.restore_deferred_body(plan).unwrap();
+        assert_eq!(volume.staged_index(), &base);
+    }
+
+    #[test]
+    fn ordered_body_recovery_requires_complete_tail_and_each_member_digest() {
+        use crate::scsi::cdb::opcode;
+        for case in 0..7 {
+            let library = SimLibrary::new(1, 2, 1);
+            library
+                .insert_cartridge(SimCartridge::blank("D00006L8", 8 << 30), 0)
+                .unwrap();
+            library.load_into_drive("D00006L8", 0).unwrap();
+            let device = library.drive(0);
+            mkltfs(&device, &MkltfsOptions::default()).unwrap();
+            let reservation = ReservationKey::new(1, 1);
+            fence(&device, reservation).unwrap();
+            let mut volume = LtfsVolume::mount(&device).unwrap();
+            volume.set_reservation_guard(Some(reservation));
+            let start = volume.body_append_start().unwrap();
+            let mut bodies = Vec::new();
+            for (path, pattern, records) in [("/first", 0x12, 2), ("/second", 0x34, 3)] {
+                let data = vec![pattern; start.block_size as usize * records];
+                volume.append_bytes(path, &data).unwrap();
+                let extent = volume.staged_index().find_file(path).unwrap().extents[0].clone();
+                bodies.push((extent, Sha256::digest(&data).into()));
+            }
+            let end_block = volume.append_position();
+            let working = volume.staged_index().clone();
+            let after_view = view_fingerprint(&working).unwrap();
+            volume
+                .persist_original_body_append(reservation, end_block)
+                .unwrap();
+            drop(volume);
+            library.power_cut();
+            let takeover = ReservationKey::new(2, 1);
+            fence(&device, takeover).unwrap();
+            let mut volume = LtfsVolume::mount_for_deferred_recovery(&device, takeover).unwrap();
+            match case {
+                1 => bodies[1].0.start_block += 1,
+                2 => bodies[1].0.start_block -= 1,
+                3 => bodies[1].1 = [0x56; 32],
+                4 => bodies.swap(0, 1),
+                5 => {
+                    bodies.pop();
+                }
+                _ => {}
+            }
+            if case == 6 {
+                device.inject(crate::scsi::onboarding_test_fixture::Fault {
+                    opcode: opcode::READ_6,
+                    action:
+                        crate::scsi::onboarding_test_fixture::FaultAction::InvalidateMediumEvidence,
+                    after: 2,
+                    remaining: 1,
+                });
+            }
+            let before = device.command_log().len();
+            let result = volume.restore_deferred_body(DeferredBodyRecovery {
+                physical_base: start.index.into(),
+                working,
+                bodies,
+                end_block,
+                source_proof: [0x89; 32],
+                after_view,
+            });
+            let log = device.command_log();
+            let commands = &log[before..];
+            assert!(!commands.contains(&opcode::WRITE_6));
+            if case == 0 {
+                assert!(result.is_ok(), "{result:?}");
+                assert_eq!(
+                    commands
+                        .iter()
+                        .filter(|&&cmd| cmd == opcode::READ_6)
+                        .count(),
+                    5
+                );
+                assert_eq!(
+                    commands
+                        .iter()
+                        .filter(|&&cmd| cmd == opcode::WRITE_FILEMARKS_6)
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    volume.staged_index().find_file("/first").unwrap().length,
+                    2 * u64::from(start.block_size)
+                );
+                assert_eq!(
+                    volume.staged_index().find_file("/second").unwrap().length,
+                    3 * u64::from(start.block_size)
+                );
+            } else {
+                assert!(result.is_err());
+                assert!(!commands.contains(&opcode::WRITE_FILEMARKS_6));
+                if !matches!(case, 3 | 6) {
+                    assert!(!commands.contains(&opcode::READ_6));
+                    assert!(!commands.contains(&opcode::LOCATE_16));
+                }
+                assert!(volume.append_bytes("/forbidden", b"bad").is_err());
+                assert!(volume.unmount().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn power_cut_recovery_reuses_exact_original_body_and_writes_full_checkpoint() {
+        use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Case {
+            Success,
+            ReadFault,
+            ExtraTail,
+            LongRecord,
+            BadPlan,
+            BadPrepare,
+            ChangedView,
+            VcrUa,
+            VciUa,
+            MountUa,
+            IpLag,
+        }
+        for case in [
+            Case::Success,
+            Case::ReadFault,
+            Case::ExtraTail,
+            Case::LongRecord,
+            Case::BadPlan,
+            Case::BadPrepare,
+            Case::ChangedView,
+            Case::VcrUa,
+            Case::VciUa,
+            Case::MountUa,
+            Case::IpLag,
+        ] {
+            let library = SimLibrary::new(1, 2, 1);
+            library
+                .insert_cartridge(SimCartridge::blank("D00004L8", 8 << 30), 0)
+                .unwrap();
+            library.load_into_drive("D00004L8", 0).unwrap();
+            let device = library.drive(0);
+            mkltfs(&device, &MkltfsOptions::default()).unwrap();
+            let reservation = ReservationKey::new(1, 1);
+            fence(&device, reservation).unwrap();
+            let mut volume = LtfsVolume::mount(&device).unwrap();
+            volume.set_reservation_guard(Some(reservation));
+            let start = volume.body_append_start().unwrap();
+            let (mut intent, route, _) = super::super::super::tests::original();
+            let data = vec![0x5a; 8 << 20];
+            intent.parent_path = b"/recovered/objects".to_vec();
+            intent.volume_id = start.index.volume_uuid;
+            intent.volume_generation = start.index.generation + 1;
+            intent.expected_size = data.len() as u64;
+            intent.expected_digest = ContentDigest::Sha256(Sha256::digest(&data).into());
+            let path = intent.ltfs_path().unwrap();
+            let admission =
+                BodyAppendAdmission::new(route, Uuid::new_v4(), &start, &intent).unwrap();
+            let mut reader = body_layouts::DeferredUploadDigests::new(
+                &data[..],
+                intent.expected_size,
+                intent.expected_digest,
+            )
+            .unwrap();
+            volume
+                .append_managed_file(&path, &mut reader, None, intent.expected_size, 8)
+                .unwrap();
+            let digests = reader.finish().unwrap();
+            let prepared =
+                crate::managed_catalog::prepare_active_file(&volume, &path, &intent).unwrap();
+            let written = admission
+                .require_written(&volume, &path, &prepared.receipt)
+                .unwrap();
+            let (evidence, debt) = IndexDebt::confirm(written, &mut volume, &digests).unwrap();
+            let proof = evidence.encode();
+            let debt_bytes = debt.encode(&evidence).unwrap();
+            drop(volume);
+            library.power_cut();
+            // A different current device holder must reconstruct the original
+            // proof and logical directory from immutable recorded bytes.
+            let takeover = ReservationKey::new(2, 1);
+            fence(&device, takeover).unwrap();
+            if case == Case::ExtraTail {
+                let drive = crate::tape::commands::TapeDrive::new(&device);
+                drive.locate_eod(1).unwrap();
+                assert_eq!(
+                    drive
+                        .write_block(&vec![0x7f; start.block_size as usize])
+                        .unwrap(),
+                    start.block_size as usize
+                );
+                drive.write_filemark(0).unwrap();
+            }
+            if case == Case::LongRecord {
+                assert!(library.with_cartridge_mut("D00004L8", |cart| {
+                    let crate::scsi::onboarding_test_fixture::LogicalObject::Record(bytes) =
+                        &mut cart.partitions[1].objects[admission.start_block as usize]
+                    else {
+                        panic!("expected original data record")
+                    };
+                    bytes.extend_from_slice(&[0x7f; 16]);
+                }));
+            }
+            if case == Case::MountUa {
+                device.inject(Fault {
+                    opcode: crate::scsi::cdb::opcode::LOCATE_16,
+                    action: FaultAction::CheckCondition {
+                        sense_key: 6,
+                        asc: 0x29,
+                        ascq: 0,
+                    },
+                    after: 0,
+                    remaining: 1,
+                });
+                assert!(LtfsVolume::mount_for_deferred_recovery(&device, takeover).is_err());
+                let volume = LtfsVolume::mount(&device).unwrap();
+                assert_eq!(volume.committed_index_construct(), start.index);
+                continue;
+            }
+            let mut volume = LtfsVolume::mount_for_deferred_recovery(&device, takeover).unwrap();
+            assert_eq!(volume.committed_index_construct(), start.index);
+            let evidence = DurableBodyEvidence::decode(&intent, &proof).unwrap();
+            let debt = IndexDebt::decode(&evidence, &debt_bytes).unwrap();
+            let recovered = debt.recovery_input(&evidence, &mut volume).unwrap();
+            if case == Case::ReadFault {
+                device.inject(Fault {
+                    opcode: crate::scsi::cdb::opcode::READ_6,
+                    action: FaultAction::CheckCondition {
+                        sense_key: 3,
+                        asc: 0x11,
+                        ascq: 0,
+                    },
+                    after: 0,
+                    remaining: 1,
+                });
+            }
+            if matches!(case, Case::ReadFault | Case::ExtraTail | Case::LongRecord) {
+                assert!(volume.restore_deferred_body(recovered).is_err());
+                assert_eq!(volume.committed_index_construct(), start.index);
+                assert!(volume.append_bytes("/must-not-write", b"bad").is_err());
+                assert!(
+                    volume
+                        .close_tail(crate::ltfs::volume::TailPolicy::Discard)
+                        .is_err()
+                );
+                assert!(volume.unmount().is_err());
+                continue;
+            }
+            volume.restore_deferred_body(recovered).unwrap();
+            assert!(!volume.writable());
+            assert!(volume.append_bytes("/must-not-write", b"bad").is_err());
+            assert!(volume.sync().is_err());
+            assert!(volume.sync_batch().is_err());
+            assert!(volume.commit().is_err());
+            assert!(volume.commit_incremental().is_err());
+            assert!(
+                volume
+                    .close_tail(crate::ltfs::volume::TailPolicy::Discard)
+                    .is_err()
+            );
+            if matches!(case, Case::BadPrepare | Case::ChangedView) {
+                if case == Case::ChangedView {
+                    volume.fixture_corrupt_deferred_working_view();
+                }
+                let time = if case == Case::BadPrepare {
+                    "invalid"
+                } else {
+                    "2026-12-16T00:00:00.000000000Z"
+                };
+                assert!(
+                    volume
+                        .prepare_deferred_full_checkpoint(time.into())
+                        .is_err()
+                );
+                assert!(
+                    volume
+                        .prepare_deferred_full_checkpoint("2026-12-16T00:00:00.000000000Z".into())
+                        .is_err()
+                );
+                assert!(volume.unmount().is_err());
+                let volume = LtfsVolume::mount(&device).unwrap();
+                assert_eq!(volume.committed_index_construct(), start.index);
+                assert_eq!(volume.recovery().dp.eod, admission.end_block);
+                continue;
+            }
+            assert_eq!(volume.committed_index_construct(), start.index);
+            assert_eq!(volume.staged_index().find_file(&path).unwrap(), &debt.file);
+            let mut plan = volume
+                .prepare_deferred_full_checkpoint("2026-12-16T00:00:00.000000000Z".into())
+                .unwrap();
+            if case == Case::BadPlan {
+                plan.fixture_corrupt_dp();
+                assert!(
+                    volume
+                        .fixture_commit_prepared_deferred_checkpoint(&plan)
+                        .is_err()
+                );
+                drop(volume);
+                library.power_cut();
+                let volume = LtfsVolume::mount(&device).unwrap();
+                assert_eq!(volume.committed_index_construct(), start.index);
+                assert_eq!(volume.recovery().dp.eod, admission.end_block);
+                continue;
+            }
+            if case == Case::IpLag {
+                device.inject(Fault {
+                    opcode: crate::scsi::cdb::opcode::LOCATE_16,
+                    action: FaultAction::CheckCondition {
+                        sense_key: 3,
+                        asc: 0x11,
+                        ascq: 0,
+                    },
+                    after: 1,
+                    remaining: 1,
+                });
+                let error = volume
+                    .fixture_commit_prepared_deferred_checkpoint(&plan)
+                    .unwrap_err();
+                assert!(
+                    matches!(error, crate::error::TapeError::CommitFailed { ref stage, .. } if stage == "index_partition")
+                );
+                assert!(volume.unmount().is_err());
+                let before = library.cartridge("D00004L8").unwrap();
+                let mut volume =
+                    LtfsVolume::mount_for_deferred_recovery(&device, takeover).unwrap();
+                let recorded = crate::managed_catalog::RecordedDeferredCheckpoint::fixture(
+                    plan.description().clone(),
+                    takeover,
+                );
+                let receipt = volume
+                    .recover_completed_deferred_checkpoint(&recorded)
+                    .unwrap();
+                assert_eq!(receipt.description(), plan.description());
+                assert_eq!(receipt.file_count(), 1);
+                assert_eq!(
+                    library.cartridge("D00004L8").unwrap().partitions[1].objects,
+                    before.partitions[1].objects
+                );
+                assert!(!volume.writable());
+                let settled = crate::managed_catalog::SettledDeferredCheckpoint::fixture(
+                    plan.description().clone(),
+                    takeover,
+                );
+                volume.finish_deferred_checkpoint(&settled).unwrap();
+                assert!(volume.writable());
+                continue;
+            }
+            if matches!(case, Case::VcrUa | Case::VciUa) {
+                let opcode = if case == Case::VcrUa {
+                    crate::scsi::cdb::opcode::READ_ATTRIBUTE
+                } else {
+                    crate::scsi::cdb::opcode::WRITE_ATTRIBUTE
+                };
+                let before = library.cartridge("D00004L8").unwrap();
+                device.inject(Fault {
+                    opcode,
+                    action: FaultAction::CheckCondition {
+                        sense_key: 6,
+                        asc: 0x29,
+                        ascq: 0,
+                    },
+                    after: 0,
+                    remaining: 1,
+                });
+                let error = volume
+                    .fixture_commit_prepared_deferred_checkpoint(&plan)
+                    .unwrap_err();
+                assert!(
+                    matches!(error, crate::error::TapeError::CommitFailed { ref stage, .. } if stage == "vci")
+                );
+                assert!(!volume.writable());
+                assert_eq!(volume.committed_index_construct(), start.index);
+                let after = library.cartridge("D00004L8").unwrap();
+                for partition in [0, 1] {
+                    let key = (partition, crate::ltfs::mam::ATTR_VCI);
+                    assert_eq!(after.mam.get(&key), before.mam.get(&key));
+                }
+                assert!(volume.unmount().is_err());
+                let before = library.cartridge("D00004L8").unwrap();
+                let mut recovered =
+                    LtfsVolume::mount_for_deferred_recovery(&device, takeover).unwrap();
+                assert_eq!(recovered.committed_index_construct(), plan.dp);
+                let recorded = crate::managed_catalog::RecordedDeferredCheckpoint::fixture(
+                    plan.description().clone(),
+                    takeover,
+                );
+                let receipt = recovered
+                    .recover_completed_deferred_checkpoint(&recorded)
+                    .unwrap();
+                assert_eq!(receipt.description(), plan.description());
+                assert_eq!(
+                    library.cartridge("D00004L8").unwrap().partitions[1].objects,
+                    before.partitions[1].objects
+                );
+                assert!(!recovered.writable());
+                let settled = crate::managed_catalog::SettledDeferredCheckpoint::fixture(
+                    plan.description().clone(),
+                    takeover,
+                );
+                recovered.finish_deferred_checkpoint(&settled).unwrap();
+                assert!(recovered.writable());
+                continue;
+            }
+            volume
+                .fixture_commit_prepared_deferred_checkpoint(&plan)
+                .unwrap();
+            assert_eq!(volume.committed_index_construct(), plan.dp);
+            assert_eq!(volume.index().generation, start.index.generation + 1);
+            assert!(!volume.index().incremental);
+            assert!(!volume.needs_checkpoint());
+            assert!(volume.commit().is_err());
+            assert!(volume.sync_batch().is_err());
+            assert!(volume.unmount().is_err());
+            library.power_cut();
+            let mut volume = LtfsVolume::mount_for_deferred_recovery(&device, takeover).unwrap();
+            assert!(!volume.writable());
+            assert!(volume.append_bytes("/must-not-write", b"bad").is_err());
+            assert!(volume.sync().is_err());
+            assert_eq!(volume.index().find_file(&path).unwrap(), &debt.file);
+            assert_eq!(volume.index().generation, start.index.generation + 1);
+            assert!(!volume.needs_checkpoint());
+            assert_eq!(
+                volume
+                    .recovery()
+                    .ip
+                    .last_index
+                    .as_ref()
+                    .unwrap()
+                    .construct_sha256,
+                plan.ip_sha256
+            );
+            let mut actual = Vec::new();
+            assert_eq!(
+                volume.read_file_to_writer(&path, &mut actual).unwrap(),
+                intent.expected_size
+            );
+            assert_eq!(actual, data);
+            // A matching readable pair is insufficient when the recovery barrier fails.
+            device.inject(Fault {
+                opcode: crate::scsi::cdb::opcode::WRITE_FILEMARKS_6,
+                action: FaultAction::CheckCondition {
+                    sense_key: 3,
+                    asc: 0x0c,
+                    ascq: 0,
+                },
+                after: 0,
+                remaining: 1,
+            });
+            assert!(
+                volume
+                    .fixture_verify_deferred_full_checkpoint(plan.description(), takeover)
+                    .is_err()
+            );
+            assert!(!volume.writable());
+            let recorded = crate::managed_catalog::RecordedDeferredCheckpoint::fixture(
+                plan.description().clone(),
+                takeover,
+            );
+            let mut ordinary = LtfsVolume::mount(&device).unwrap();
+            ordinary.set_reservation_guard(Some(takeover));
+            assert!(
+                ordinary
+                    .recover_completed_deferred_checkpoint(&recorded)
+                    .is_err()
+            );
+            drop(ordinary);
+            volume = LtfsVolume::mount_for_deferred_recovery(&device, takeover).unwrap();
+            let receipt = volume
+                .fixture_verify_deferred_full_checkpoint(plan.description(), takeover)
+                .unwrap();
+            assert_eq!(receipt.description(), plan.description());
+            assert_eq!(receipt.file_count(), 1);
+            assert!(!volume.writable());
+            let settled = crate::managed_catalog::SettledDeferredCheckpoint::fixture(
+                plan.description().clone(),
+                takeover,
+            );
+            volume.finish_deferred_checkpoint(&settled).unwrap();
+            assert!(volume.writable());
+            assert!(volume.into_session().is_some());
+        }
+    }
+}

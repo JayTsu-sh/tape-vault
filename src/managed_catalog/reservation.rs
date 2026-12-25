@@ -9,7 +9,31 @@ use sha2::{Digest, Sha256};
 
 mod body_admission;
 pub(crate) use body_admission::BodyAppendAdmission;
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) use body_admission::MAX_DEFERRED_GROUP_FILES;
 use body_admission::VerifiedBodyAppend;
+pub(in crate::managed_catalog) use body_admission::require_no_deferred_at;
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) use body_admission::{
+    DeferredBodyRecovery, PreparedDeferredMember, RecordedDeferredCheckpoint,
+    SealedDeferredCheckpoint, SettledDeferredCheckpoint,
+};
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(in crate::managed_catalog) use body_admission::{
+    DeferredBodySource, confirmed_deferred_member_at, deferred_body_source_at,
+};
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(in crate::managed_catalog) use body_admission::{
+    require_deferred_maintenance_history_at, require_history_plan_at,
+};
+
+/// A point-in-time disposition, never a substitute for atomic write admission.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ActiveUploadProgress {
+    Ready,
+    Pending,
+    Terminal(PublishOutcome),
+}
 
 fn reservation_key(intent: &ActiveFileIntent) -> Vec<u8> {
     let mut out = requests::epoch_prefix(b'0', intent.namespace, intent.request_epoch);
@@ -693,28 +717,62 @@ impl ManagedCatalog {
         intent: &ActiveFileRequest,
         route: ActiveLibraryRoute,
     ) -> Result<Option<PublishOutcome>> {
-        intent.validate()?;
         let tr = self.db.create_trx()?;
+        Ok(Self::original_result_at(&tr, intent, route).await?.0)
+    }
+
+    async fn original_result_at(
+        tr: &Transaction,
+        intent: &ActiveFileRequest,
+        route: ActiveLibraryRoute,
+    ) -> Result<(Option<PublishOutcome>, bool)> {
+        intent.validate()?;
         let namespace =
-            routing::require_expected_active_namespace(&tr, &intent.library_serial, Some(route))
+            routing::require_expected_active_namespace(tr, &intent.library_serial, Some(route))
                 .await?;
         if namespace != intent.namespace {
             return Err(CatalogError::Invalid("上传不属于活动命名空间"));
         }
-        let window = requests::window(&tr, namespace).await?;
+        let window = requests::window(tr, namespace).await?;
         if intent.request_epoch < window.first_retained {
-            return Ok(Some(PublishOutcome::RequestExpired));
+            return Ok((Some(PublishOutcome::RequestExpired), false));
         }
         if intent.request_epoch > window.accepting {
-            return Ok(Some(PublishOutcome::RequestEpochClosed));
+            return Ok((Some(PublishOutcome::RequestEpochClosed), false));
         }
-        tr.get(
-            &op_key(namespace, intent.request_epoch, intent.operation_id),
-            false,
-        )
-        .await?
-        .map(|bytes| requests::reservation_terminal_result(&bytes, &intent.fingerprint()))
-        .transpose()
+        let result = tr
+            .get(
+                &op_key(namespace, intent.request_epoch, intent.operation_id),
+                false,
+            )
+            .await?
+            .map(|bytes| requests::reservation_terminal_result(&bytes, &intent.fingerprint()))
+            .transpose()?;
+        Ok((result, intent.request_epoch == window.accepting))
+    }
+
+    /// Read the terminal row and both pre/post-receipt attempt forms in the
+    /// same FDB snapshot. Otherwise publication between lookups could appear
+    /// to have neither a receipt nor an outstanding attempt.
+    pub(crate) async fn active_upload_progress(
+        &self,
+        request: &ActiveFileRequest,
+        route: ActiveLibraryRoute,
+    ) -> Result<ActiveUploadProgress> {
+        let tr = self.db.create_trx()?;
+        let (result, accepting) = Self::original_result_at(&tr, request, route).await?;
+        if let Some(outcome) = result {
+            return Ok(ActiveUploadProgress::Terminal(outcome));
+        }
+        if active_file_attempt_at(&tr, request).await?.is_some() {
+            return Ok(ActiveUploadProgress::Pending);
+        }
+        if !accepting {
+            return Ok(ActiveUploadProgress::Terminal(
+                PublishOutcome::RequestEpochClosed,
+            ));
+        }
+        Ok(ActiveUploadProgress::Ready)
     }
 
     pub async fn reserve_active_file(&self, intent: &ActiveFileIntent) -> Result<PublishOutcome> {
@@ -731,12 +789,109 @@ impl ManagedCatalog {
         intent: &ActiveFileIntent,
         admission: &BodyAppendAdmission,
     ) -> Result<PublishOutcome> {
+        #[cfg(not(test))]
+        if admission.is_deferred() {
+            return Err(CatalogError::Invalid("延迟正文必须使用完整原组预约"));
+        }
         self.reserve_active_file_in(
             intent,
             control::reclaim::ReclaimProtocolContext::Single,
             Some(admission),
         )
         .await
+    }
+
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    pub(crate) async fn reserve_active_deferred_group(
+        &self,
+        members: &[BodyAppendAdmission],
+    ) -> Result<()> {
+        let expected = members.iter().collect::<Vec<_>>();
+        body_admission::validate_ordered_group(&expected)?;
+        let tr = self.db.create_trx()?;
+        body_admission::require_initial_group_at(&tr, &expected).await?;
+        for member in members {
+            let intent = member.original();
+            validate_active_file_intent(intent)?;
+            if !member.is_grouped()
+                || Self::reserve_active_file_at(
+                    &tr,
+                    intent,
+                    control::reclaim::ReclaimProtocolContext::Single,
+                    Some(member),
+                    true,
+                )
+                .await?
+                    != PublishOutcome::Registered
+            {
+                return Err(CatalogError::PoolBusy);
+            }
+        }
+        body_admission::require_exact_group_at(&tr, &expected).await?;
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(())
+    }
+
+    /// Extend only an exact open original group at a file boundary. A lost
+    /// extension response retains the original group; callers must not write
+    /// the new member without the successful reservation result.
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    pub(crate) async fn extend_active_deferred_group(
+        &self,
+        previous: &[BodyAppendAdmission],
+        next: &BodyAppendAdmission,
+    ) -> Result<PublishOutcome> {
+        let mut expected = previous.iter().collect::<Vec<_>>();
+        let tr = self.db.create_trx()?;
+        // Failure to prove the existing open original group is fatal to the
+        // current physical attempt. The new member has not been admitted.
+        body_admission::require_open_group_at(&tr, &expected).await?;
+        expected.push(next);
+        if !next.is_grouped() || body_admission::validate_ordered_group(&expected).is_err() {
+            return Ok(PublishOutcome::OperationConflict);
+        }
+        let intent = next.original();
+        validate_active_file_intent(intent)?;
+        let outcome = match Self::reserve_active_file_at(
+            &tr,
+            intent,
+            control::reclaim::ReclaimProtocolContext::Single,
+            Some(next),
+            true,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(CatalogError::PoolBusy) => return Ok(PublishOutcome::AdmissionLimited),
+            Err(CatalogError::Invalid(_)) => return Ok(PublishOutcome::OperationConflict),
+            Err(error) => return Err(error),
+        };
+        match outcome {
+            PublishOutcome::Registered => {}
+            PublishOutcome::AlreadyApplied(_)
+            | PublishOutcome::AdmissionLimited
+            | PublishOutcome::RequestExpired
+            | PublishOutcome::RequestEpochClosed
+            | PublishOutcome::RequestCancelled
+            | PublishOutcome::NameConflict
+            | PublishOutcome::VersionConflict
+            | PublishOutcome::OperationConflict
+            | PublishOutcome::BatchClaimed
+            | PublishOutcome::MissingParent => return Ok(outcome),
+            _ => return Err(CatalogError::PoolBusy),
+        }
+        body_admission::require_exact_group_at(&tr, &expected).await?;
+        match tr.commit().await {
+            Ok(_) => Ok(PublishOutcome::Registered),
+            Err(error) => {
+                let error = foundationdb::FdbError::from(error);
+                if error.is_retryable_not_committed() {
+                    return Ok(PublishOutcome::AdmissionLimited);
+                }
+                // An uncertain commit must preserve the original group for recovery.
+                Err(error.into())
+            }
+        }
     }
 
     pub(crate) async fn reserve_reclaim_group_file(
@@ -765,244 +920,296 @@ impl ManagedCatalog {
                 let intent = intent.clone();
                 async move {
                     requests::retry_result(
-                        async {
-                            if !volume_write_binding::require_volume_owner(
-                                &tr,
-                                intent.namespace,
-                                &intent.library_serial,
-                                intent.owner_epoch,
-                                intent.volume_id,
-                            )
-                            .await?
-                            {
-                                return Ok(PublishOutcome::StaleOwner);
-                            }
-                            let w = requests::window(&tr, intent.namespace).await?;
-                            if intent.request_epoch < w.first_retained {
-                                return Ok(PublishOutcome::RequestExpired);
-                            }
-                            if intent.request_epoch > w.accepting {
-                                return Ok(PublishOutcome::RequestEpochClosed);
-                            }
-                            let stub = receipt_stub(&intent);
-                            if let Some(terminal) = tr
-                                .get(
-                                    &op_key(
-                                        intent.namespace,
-                                        intent.request_epoch,
-                                        intent.operation_id,
-                                    ),
-                                    false,
-                                )
-                                .await?
-                            {
-                                return requests::reservation_terminal_result(
-                                    &terminal,
-                                    &cancellation_fingerprint(&intent),
-                                );
-                            }
-                            let sealed_reclaim =
-                                control::reclaim::require_intent_in(&tr, &intent, context).await?;
-                            if !control::receipt_placement_matches(&tr, &stub).await? {
-                                return Ok(PublishOutcome::PlacementMismatch);
-                            }
-                            if let Some(barcode) = &intent.barcode_constraint {
-                                let placement =
-                                    control::verified_placement(&tr, intent.volume_id).await?;
-                                if !placement.is_some_and(|placement| placement.barcode == *barcode)
-                                {
-                                    return Ok(PublishOutcome::PlacementMismatch);
-                                }
-                            }
-                            let key = reservation_key(&intent);
-                            let existing = tr.get(&key, false).await?;
-                            let pending_parents = if existing.is_none()
-                                && let Some(plan) =
-                                    s3_upload::parents::for_receipt(&tr, &stub).await?
-                            {
-                                if plan.parent_path().as_bytes() != intent.parent_path {
-                                    return Ok(PublishOutcome::MissingParent);
-                                }
-                                let Some(version) =
-                                    plan.validated_base_version(&tr, intent.namespace).await?
-                                else {
-                                    return Ok(PublishOutcome::MissingParent);
-                                };
-                                Some((plan, version))
-                            } else {
-                                None
-                            };
-                            if pending_parents.is_none() && !parent_matches_at(&tr, &intent).await?
-                            {
-                                return Ok(PublishOutcome::MissingParent);
-                            }
-                            let Some(current) =
-                                active_volume::request_current_index(&tr, &stub).await?
-                            else {
-                                return Ok(PublishOutcome::VolumeNotReady);
-                            };
-                            if intent.volume_generation <= current.generation {
-                                return Ok(PublishOutcome::GenerationConflict);
-                            }
-                            if current.generation.checked_add(1) != Some(intent.volume_generation) {
-                                return Ok(PublishOutcome::VolumeNotReady);
-                            }
-                            if active_volume::recovery_active(&tr, intent.volume_id).await? {
-                                return Ok(PublishOutcome::VolumeNotReady);
-                            }
-                            if tr
-                                .get(&active_batch::claim_key(&stub), false)
-                                .await?
-                                .is_some()
-                            {
-                                return Ok(PublishOutcome::BatchClaimed);
-                            }
-                            body_admission::require_available(
-                                &tr,
-                                &intent,
-                                body,
-                                existing.is_some(),
-                            )
-                            .await?;
-                            if let Some(body) = body {
-                                body.require_current(&tr, &intent, current).await?;
-                                if existing.is_none()
-                                    && !volume_reservations_empty(
-                                        &tr,
-                                        intent.volume_id,
-                                        intent.volume_generation,
-                                    )
-                                    .await?
-                                {
-                                    return Ok(PublishOutcome::BatchClaimed);
-                                }
-                            }
-                            if let Some(existing) = existing {
-                                let (saved, permit) = decode(
-                                    &existing,
-                                    intent.namespace,
-                                    intent.request_epoch,
-                                    intent.operation_id,
-                                )?;
-                                if sealed_reclaim.is_some_and(|original| original != permit) {
-                                    return Err(CatalogError::Corrupt(
-                                        "回收子请求的 Q 准入名额改变",
-                                    ));
-                                }
-                                if !same_attempt(&saved, &intent) {
-                                    return Ok(PublishOutcome::OperationConflict);
-                                }
-                                if !claims_match(&tr, &intent).await? {
-                                    return Err(CatalogError::Corrupt("活动写前预约目标占用缺失"));
-                                }
-                                if tr.get(&volume_key(&intent), false).await?.as_deref()
-                                    != Some(intent.namespace.as_bytes())
-                                {
-                                    return Err(CatalogError::Corrupt("活动写前预约卷倒排缺失"));
-                                }
-                                return Ok(PublishOutcome::Registered);
-                            }
-                            // Reclaim children settle an already admitted operation. New
-                            // client reservations must be fenced in this transaction.
-                            if sealed_reclaim.is_none() {
-                                let pool = intent
-                                    .pool_id
-                                    .ok_or(CatalogError::Invalid("业务请求缺少池"))?;
-                                control::logical_libraries::require_business_pool_at(
-                                    &tr,
-                                    intent.namespace,
-                                    &intent.library_serial,
-                                    pool,
-                                )
-                                .await?;
-                            }
-                            if tr.get(&requests::intent_key(&stub), false).await?.is_some() {
-                                return Ok(PublishOutcome::OperationConflict);
-                            }
-                            let target_matches = if pending_parents.is_some() {
-                                active_batch::file_matches_baseline(&tr, &stub).await?
-                            } else {
-                                active_batch::target_matches_baseline(&tr, &stub).await?
-                            };
-                            if !target_matches {
-                                return Ok(PublishOutcome::VersionConflict);
-                            }
-                            for claim in [path_key(&intent), file_key(&intent)] {
-                                if tr.get(&claim, false).await?.is_some() {
-                                    return Ok(PublishOutcome::NameConflict);
-                                }
-                            }
-                            for claim in [
-                                active_batch::path_claim_key_for(
-                                    intent.namespace,
-                                    intent.parent,
-                                    &intent.name,
-                                ),
-                                active_batch::file_claim_key_for(intent.namespace, intent.file_id),
-                            ] {
-                                if tr.get(&claim, false).await?.is_some() {
-                                    return Ok(PublishOutcome::BatchClaimed);
-                                }
-                            }
-                            let debit =
-                                volume_write_binding::plan_space_debit(&tr, &intent).await?;
-                            let archive_permit = if sealed_reclaim.is_none() {
-                                control::replicated_pools::archive::take_permit(&tr, &intent)
-                                    .await?
-                            } else {
-                                None
-                            };
-                            if intent.request_epoch != w.accepting
-                                && sealed_reclaim.is_none()
-                                && archive_permit.is_none()
-                            {
-                                return Ok(PublishOutcome::RequestEpochClosed);
-                            }
-                            let permit = match sealed_reclaim.or(archive_permit) {
-                                Some(permit) => permit,
-                                None => {
-                                    let Some(permit) = maintenance::reserve_identity(
-                                        &tr,
-                                        intent.namespace,
-                                        intent.request_epoch,
-                                        intent.operation_id,
-                                    )
-                                    .await?
-                                    else {
-                                        return Ok(PublishOutcome::AdmissionLimited);
-                                    };
-                                    permit
-                                }
-                            };
-                            let version = if let Some((plan, base_version)) = pending_parents {
-                                let claim = plan.claim(intent.namespace)?;
-                                if tr.get(&claim, false).await?.is_some() {
-                                    return Err(CatalogError::PoolBusy);
-                                }
-                                plan.pin_base_version(&tr, intent.namespace, base_version)?;
-                                tr.set(&claim, &claim_value(&intent));
-                                3
-                            } else {
-                                2
-                            };
-                            if let Some(debit) = debit {
-                                debit.apply(&tr);
-                            }
-                            tr.set(&key, &encode_version(&intent, permit, version));
-                            if let Some(body) = body {
-                                body_admission::store(&tr, body);
-                            }
-                            tr.set(&volume_key(&intent), intent.namespace.as_bytes());
-                            for claim in [path_key(&intent), file_key(&intent)] {
-                                tr.set(&claim, &claim_value(&intent));
-                            }
-                            Ok(PublishOutcome::Registered)
-                        }
-                        .await,
+                        Self::reserve_active_file_at(&tr, &intent, context, body, false).await,
                     )
                 }
             })
             .await?
+    }
+
+    async fn reserve_active_file_at(
+        tr: &Transaction,
+        intent: &ActiveFileIntent,
+        context: control::reclaim::ReclaimProtocolContext<'_>,
+        body: Option<&BodyAppendAdmission>,
+        group_verified: bool,
+    ) -> Result<PublishOutcome> {
+        if !volume_write_binding::require_volume_owner(
+            tr,
+            intent.namespace,
+            &intent.library_serial,
+            intent.owner_epoch,
+            intent.volume_id,
+        )
+        .await?
+        {
+            return Ok(PublishOutcome::StaleOwner);
+        }
+        let w = requests::window(tr, intent.namespace).await?;
+        if intent.request_epoch < w.first_retained {
+            return Ok(PublishOutcome::RequestExpired);
+        }
+        if intent.request_epoch > w.accepting {
+            return Ok(PublishOutcome::RequestEpochClosed);
+        }
+        let stub = receipt_stub(intent);
+        if let Some(terminal) = tr
+            .get(
+                &op_key(intent.namespace, intent.request_epoch, intent.operation_id),
+                false,
+            )
+            .await?
+        {
+            return requests::reservation_terminal_result(
+                &terminal,
+                &cancellation_fingerprint(intent),
+            );
+        }
+        let sealed_reclaim = control::reclaim::require_intent_in(tr, intent, context).await?;
+        if !control::receipt_placement_matches(tr, &stub).await? {
+            return Ok(PublishOutcome::PlacementMismatch);
+        }
+        if let Some(barcode) = &intent.barcode_constraint {
+            let placement = control::verified_placement(tr, intent.volume_id).await?;
+            if !placement.is_some_and(|placement| placement.barcode == *barcode) {
+                return Ok(PublishOutcome::PlacementMismatch);
+            }
+        }
+        let key = reservation_key(intent);
+        let existing = tr.get(&key, false).await?;
+        let pending_parents = if existing.is_none()
+            && let Some(plan) = s3_upload::parents::for_receipt(tr, &stub).await?
+        {
+            if plan.parent_path().as_bytes() != intent.parent_path {
+                return Ok(PublishOutcome::MissingParent);
+            }
+            let Some(version) = plan.validated_base_version(tr, intent.namespace).await? else {
+                return Ok(PublishOutcome::MissingParent);
+            };
+            Some((plan, version))
+        } else {
+            None
+        };
+        if pending_parents.is_none() && !parent_matches_at(tr, intent).await? {
+            return Ok(PublishOutcome::MissingParent);
+        }
+        let Some(current) = active_volume::request_current_index(tr, &stub).await? else {
+            return Ok(PublishOutcome::VolumeNotReady);
+        };
+        if intent.volume_generation <= current.generation {
+            return Ok(PublishOutcome::GenerationConflict);
+        }
+        if current.generation.checked_add(1) != Some(intent.volume_generation) {
+            return Ok(PublishOutcome::VolumeNotReady);
+        }
+        if active_volume::recovery_active(tr, intent.volume_id).await? {
+            return Ok(PublishOutcome::VolumeNotReady);
+        }
+        if tr
+            .get(&active_batch::claim_key(&stub), false)
+            .await?
+            .is_some()
+        {
+            return Ok(PublishOutcome::BatchClaimed);
+        }
+        if !body.is_some_and(BodyAppendAdmission::is_deferred)
+            && active_volume::deferred_ip_debt_at(tr, intent.volume_id)
+                .await?
+                .is_some()
+        {
+            return Ok(PublishOutcome::VolumeNotReady);
+        }
+        if !group_verified {
+            body_admission::require_available(tr, intent, body, existing.is_some()).await?;
+        }
+        if let Some(body) = body {
+            body.require_current(tr, intent, current).await?;
+            if body.is_deferred() {
+                control::node_attempts::require_no_node_pending_at(tr, intent.volume_id).await?;
+                let pool = intent
+                    .pool_id
+                    .ok_or(CatalogError::Invalid("延迟索引缺少原物理池"))?;
+                #[cfg(any(test, feature = "hardware-fault-tests"))]
+                let replica = control::replicated_pools::archive::authorize_deferred_member(
+                    tr, intent, false,
+                )
+                .await?;
+                #[cfg(not(any(test, feature = "hardware-fault-tests")))]
+                let replica = false;
+                if replica {
+                    control::tape_import::require_pool_readable(tr, intent.namespace, pool).await?;
+                    control::fs_node_tasks::require_pool_mutation_barriers_in(
+                        tr,
+                        intent.namespace,
+                        pool,
+                        true,
+                    )
+                    .await?;
+                    control::reclaim::require_pool_write_at(tr, intent.namespace, pool).await?;
+                } else {
+                    control::fs_node_tasks::require_pool_writable_in(
+                        tr,
+                        intent.namespace,
+                        pool,
+                        true,
+                    )
+                    .await?;
+                }
+                if sealed_reclaim.is_some()
+                    || s3_upload::parents::for_receipt(tr, &stub).await?.is_some()
+                    || tr
+                        .get(
+                            &active_batch::batch_key(intent.volume_id, intent.volume_generation),
+                            false,
+                        )
+                        .await?
+                        .is_some()
+                    || tr
+                        .get(
+                            &active_batch::prepared_batch_key(
+                                intent.volume_id,
+                                intent.volume_generation,
+                            ),
+                            false,
+                        )
+                        .await?
+                        .is_some()
+                {
+                    return Err(CatalogError::Invalid(
+                        "延迟索引仅允许独立原文件且卷无活动批次",
+                    ));
+                }
+            }
+
+            if existing.is_none() && !group_verified {
+                #[cfg(any(test, feature = "hardware-fault-tests"))]
+                let available = if body.is_grouped() {
+                    body_admission::group_reservations_match(tr, intent).await?
+                } else {
+                    volume_reservations_empty(tr, intent.volume_id, intent.volume_generation)
+                        .await?
+                };
+                #[cfg(not(any(test, feature = "hardware-fault-tests")))]
+                let available =
+                    volume_reservations_empty(tr, intent.volume_id, intent.volume_generation)
+                        .await?;
+                if !available {
+                    return Ok(PublishOutcome::BatchClaimed);
+                }
+            }
+        }
+        if let Some(existing) = existing {
+            let (saved, permit) = decode(
+                &existing,
+                intent.namespace,
+                intent.request_epoch,
+                intent.operation_id,
+            )?;
+            if sealed_reclaim.is_some_and(|original| original != permit) {
+                return Err(CatalogError::Corrupt("回收子请求的 Q 准入名额改变"));
+            }
+            if !same_attempt(&saved, &intent) {
+                return Ok(PublishOutcome::OperationConflict);
+            }
+            if !claims_match(tr, intent).await? {
+                return Err(CatalogError::Corrupt("活动写前预约目标占用缺失"));
+            }
+            if tr.get(&volume_key(intent), false).await?.as_deref()
+                != Some(intent.namespace.as_bytes())
+            {
+                return Err(CatalogError::Corrupt("活动写前预约卷倒排缺失"));
+            }
+            return Ok(PublishOutcome::Registered);
+        }
+        // Reclaim children settle an already admitted operation. New
+        // client reservations must be fenced in this transaction.
+        if sealed_reclaim.is_none() {
+            let pool = intent
+                .pool_id
+                .ok_or(CatalogError::Invalid("业务请求缺少池"))?;
+            control::logical_libraries::require_business_pool_at(
+                tr,
+                intent.namespace,
+                &intent.library_serial,
+                pool,
+            )
+            .await?;
+        }
+        if tr.get(&requests::intent_key(&stub), false).await?.is_some() {
+            return Ok(PublishOutcome::OperationConflict);
+        }
+        let target_matches = if pending_parents.is_some() {
+            active_batch::file_matches_baseline(tr, &stub).await?
+        } else {
+            active_batch::target_matches_baseline(tr, &stub).await?
+        };
+        if !target_matches {
+            return Ok(PublishOutcome::VersionConflict);
+        }
+        for claim in [path_key(intent), file_key(intent)] {
+            if tr.get(&claim, false).await?.is_some() {
+                return Ok(PublishOutcome::NameConflict);
+            }
+        }
+        for claim in [
+            active_batch::path_claim_key_for(intent.namespace, intent.parent, &intent.name),
+            active_batch::file_claim_key_for(intent.namespace, intent.file_id),
+        ] {
+            if tr.get(&claim, false).await?.is_some() {
+                return Ok(PublishOutcome::BatchClaimed);
+            }
+        }
+        let debit = volume_write_binding::plan_space_debit(tr, intent).await?;
+        let archive_permit = if sealed_reclaim.is_none() {
+            control::replicated_pools::archive::take_permit(tr, intent).await?
+        } else {
+            None
+        };
+        if intent.request_epoch != w.accepting
+            && sealed_reclaim.is_none()
+            && archive_permit.is_none()
+        {
+            return Ok(PublishOutcome::RequestEpochClosed);
+        }
+        let permit = match sealed_reclaim.or(archive_permit) {
+            Some(permit) => permit,
+            None => {
+                let Some(permit) = maintenance::reserve_identity(
+                    tr,
+                    intent.namespace,
+                    intent.request_epoch,
+                    intent.operation_id,
+                )
+                .await?
+                else {
+                    return Ok(PublishOutcome::AdmissionLimited);
+                };
+                permit
+            }
+        };
+        let version = if let Some((plan, base_version)) = pending_parents {
+            let claim = plan.claim(intent.namespace)?;
+            if tr.get(&claim, false).await?.is_some() {
+                return Err(CatalogError::PoolBusy);
+            }
+            plan.pin_base_version(tr, intent.namespace, base_version)?;
+            tr.set(&claim, &claim_value(intent));
+            3
+        } else {
+            2
+        };
+        if let Some(debit) = debit {
+            debit.apply(tr);
+        }
+        tr.set(&key, &encode_version(&intent, permit, version));
+        if let Some(body) = body {
+            body_admission::store(tr, body);
+        }
+        tr.set(&volume_key(intent), intent.namespace.as_bytes());
+        for claim in [path_key(intent), file_key(intent)] {
+            tr.set(&claim, &claim_value(intent));
+        }
+        Ok(PublishOutcome::Registered)
     }
 
     /// Upgrade a logical reservation after LTFS has appended data and supplied
@@ -1031,6 +1238,9 @@ impl ManagedCatalog {
         digests: &[[u8; 32]],
     ) -> Result<PublishOutcome> {
         let (admission, receipt) = proof.parts();
+        if admission.is_deferred() {
+            return Err(CatalogError::Invalid("延迟索引正文不能升级为普通 S4 收据"));
+        }
         self.complete_active_file_in(
             receipt,
             control::reclaim::ReclaimProtocolContext::Single,
@@ -1135,22 +1345,24 @@ impl ManagedCatalog {
                                 2
                             };
                             let reverse_value = encode_version(&intent, permit, version);
-                            if let Some(old) = tr.get(&key, false).await? {
+                            let existing = tr.get(&key, false).await?;
+                            if let Some(old) = &existing {
                                 if tr.get(&reverse_key, false).await?.as_deref()
                                     != Some(reverse_value.as_slice())
                                 {
                                     return Err(CatalogError::Corrupt("活动升级收据卷倒排缺失"));
                                 }
-                                if requests::matching_permit(&old, &receipt)? != Some(permit) {
+                                if requests::matching_permit(old, &receipt)? != Some(permit) {
                                     return Ok(PublishOutcome::OperationConflict);
                                 }
-                            } else {
-                                tr.set(&key, &requests::encode_intent(&receipt, permit));
-                                tr.set(&reverse_key, &reverse_value);
                             }
                             if !digests.is_empty() {
                                 body_layouts::store_upload_digests_at(&tr, &receipt, digests)
                                     .await?;
+                            }
+                            if existing.is_none() {
+                                tr.set(&key, &requests::encode_intent(&receipt, permit));
+                                tr.set(&reverse_key, &reverse_value);
                             }
                             Ok(PublishOutcome::Registered)
                         }
@@ -1202,6 +1414,7 @@ impl ManagedCatalog {
                             {
                                 return Ok(PublishOutcome::StaleOwner);
                             }
+                            require_no_deferred_at(&tr, intent.namespace, intent.volume_id).await?;
                             let key = reservation_key(&intent);
                             let reserved = tr.get(&key, false).await?;
                             let upgraded_original = if recovery {
@@ -1460,3 +1673,6 @@ mod tests {
         assert!(!same_attempt(&intent, &takeover));
     }
 }
+
+#[cfg(test)]
+pub(crate) use body_admission::{Segment, SegmentedUpload};

@@ -7,14 +7,21 @@ use std::sync::Arc;
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::daemon::drive::{DriveAccessError, DriveHandle, DriveRouting};
-use crate::daemon::drive_upload_spool::DriveSpool;
-use crate::daemon::executor::{ExecRequest, ReadError};
+use crate::daemon::executor::{
+    ExecRequest, ReadError,
+    write_queue::{DirectSender, WriteBody},
+};
 use crate::managed_catalog::{
     ActiveLibraryRoute, CatalogError, ContentDigest, DriveReadOwner, ManagedCatalog, PoolRecord,
     ReplicaUpload, WriteRecall,
 };
 use std::time::Duration;
 use uuid::Uuid;
+
+pub(in crate::daemon) enum MemberInput {
+    Staged(File),
+    Direct(DirectSender),
+}
 
 pub(in crate::daemon) enum MemberError {
     Catalog(CatalogError),
@@ -213,11 +220,12 @@ impl<'a> MemberWriter<'a> {
         member: Member,
         destination: Destination<'_>,
         declared_size: Option<u64>,
-        receive: impl FnOnce(File, u64, [u8; 32], Duration) -> F + Send + 'static,
+        direct: bool,
+        receive: impl FnOnce(MemberInput, u64, [u8; 32], Duration) -> F + Send + 'static,
         permit: OwnedSemaphorePermit,
     ) -> Result<(), MemberError>
     where
-        F: Future<Output = Result<File, ReadError>> + Send + 'static,
+        F: Future<Output = Result<Option<File>, ReadError>> + Send + 'static,
     {
         let Some(upload) = self.pending_upload(member).await? else {
             return Ok(());
@@ -240,6 +248,29 @@ impl<'a> MemberWriter<'a> {
         let ContentDigest::Sha256(digest) = upload.spec.digest else {
             return Err(MemberError::Invalid("原成员缺少 SHA-256".into()));
         };
+        if direct {
+            #[cfg(feature = "hardware-fault-tests")]
+            let enabled = crate::daemon::media_write::deferred_put_name_selected(
+                destination.owner.volume,
+                upload
+                    .spec
+                    .path
+                    .strip_prefix(b"/")
+                    .unwrap_or(&upload.spec.path),
+            ) && upload.spec.size != 0
+                && upload
+                    .spec
+                    .size
+                    .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
+                && upload.spec.size <= crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES;
+            #[cfg(not(feature = "hardware-fault-tests"))]
+            let enabled = false;
+            if !enabled {
+                return Err(MemberError::Unavailable(
+                    "原副本直写卷或正文条件不满足".into(),
+                ));
+            }
+        }
         let context = destination.drive.context.clone();
         let timeout = self.timeout;
         let budget = self.budget;
@@ -249,26 +280,64 @@ impl<'a> MemberWriter<'a> {
         if context.files.serving_deadline(owner.claim.round).is_none() {
             return Err(MemberError::Unavailable("原副本写驱尚未就绪".into()));
         }
+        // Staging can outlive another completion or a change of member binding.
+        let recheck = (!direct).then(|| self.routes.clone());
         let pending = tokio::spawn(async move {
             let _permit = permit;
-            let scratch = context.files.spool_dir();
-            let spool = DriveSpool::stage_member(scratch)
-                .map_err(|error| MemberError::Unavailable(format!("成员暂存不可用：{error}")))?;
-            let file = crate::local_read_storage::retained_upload_file(
-                &spool.body(),
-                upload.spec.size,
-                budget,
-            )
-            .map_err(|error| MemberError::Unavailable(error.to_string()))?;
-            let file = receive(file, upload.spec.size, digest, timeout)
-                .await
-                .map_err(|error| match error {
-                    ReadError::Failed(detail) => MemberError::Invalid(detail),
-                    other => MemberError::Unavailable(other.to_string()),
-                })?;
+            let (body, transfer) = if direct {
+                let (body, sender) = WriteBody::stream();
+                (
+                    body,
+                    Some(receive(
+                        MemberInput::Direct(sender),
+                        upload.spec.size,
+                        digest,
+                        timeout,
+                    )),
+                )
+            } else {
+                let file =
+                    crate::local_read_storage::volatile_upload_file(upload.spec.size, budget)
+                        .map_err(|error| MemberError::Unavailable(error.to_string()))?;
+                let file = receive(MemberInput::Staged(file), upload.spec.size, digest, timeout)
+                    .await
+                    .map_err(|error| match error {
+                        ReadError::Failed(detail) => MemberError::Invalid(detail),
+                        other => MemberError::Unavailable(other.to_string()),
+                    })?
+                    .ok_or_else(|| MemberError::Invalid("成员暂存接收缺少文件".into()))?;
+                (file.into(), None)
+            };
             if context.files.serving_deadline(owner.claim.round).is_none() {
                 return Err(MemberError::Unavailable("原副本写驱许可已变化".into()));
             }
+            let upload = if let Some(routes) = recheck {
+                let Some(current) = catalog
+                    .replica_upload(member.parent, member.archive, member.pool, &routes)
+                    .await
+                    .map_err(MemberError::Catalog)?
+                else {
+                    return Ok(());
+                };
+                if current.attempt_pending {
+                    return Err(MemberError::Indeterminate);
+                }
+                if current.serial != serial
+                    || !current.matches_volume(owner.volume, &barcode)
+                    || current.spec.operation_id != upload.spec.operation_id
+                    || current.spec.size != upload.spec.size
+                    || current.spec.digest != upload.spec.digest
+                    || current.spec.path != upload.spec.path
+                    || (upload.request.is_some() && current.request != upload.request)
+                {
+                    return Err(MemberError::Invalid(
+                        "接收期间副本原请求或目标发生变化".into(),
+                    ));
+                }
+                current
+            } else {
+                upload
+            };
             let epoch = match catalog
                 .current_volume_writer(&serial, route, &owner)
                 .await
@@ -310,33 +379,29 @@ impl<'a> MemberWriter<'a> {
                 }
                 request
             };
-            let scratch = scratch.to_owned();
-            let (file, mut spool, identity) = tokio::task::spawn_blocking(move || {
-                let (file, spool) = spool.seal_member(&scratch, file, &identity)?;
-                Ok::<_, std::io::Error>((file, spool, identity))
-            })
-            .await
-            .map_err(|error| MemberError::Unavailable(error.to_string()))?
-            .map_err(|error| MemberError::Unavailable(format!("保存原成员暂存失败：{error}")))?;
             let round = owner.claim.round;
-            let result = tokio::task::spawn_blocking(move || {
+            let writer = tokio::task::spawn_blocking(move || {
                 context.execute(|reply| ExecRequest::WriteLoadedDrive {
                     round,
                     epoch,
                     intent: Box::new(identity),
-                    file,
+                    body,
                     reply,
                 })
-            })
-            .await
-            .map_err(|_| MemberError::Indeterminate)?;
-            match result {
-                Ok(_) => {
-                    if let Some(spool) = &mut spool {
-                        spool.settled();
+            });
+            let (received, result) = tokio::join!(
+                async move {
+                    if let Some(transfer) = transfer {
+                        transfer.await.map(|_| ())
+                    } else {
+                        Ok(())
                     }
-                    Ok(())
-                }
+                },
+                writer
+            );
+            let result = result.map_err(|_| MemberError::Indeterminate)?;
+            match result {
+                Ok(_) => received.map_err(|error| MemberError::Invalid(error.to_string())),
                 Err(ReadError::Lost(_)) => Err(MemberError::Indeterminate),
                 Err(error) => Err(MemberError::Unavailable(error.to_string())),
             }

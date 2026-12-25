@@ -1,6 +1,8 @@
 //! A device operation starts only after its busy claim is committed.
+use crate::daemon::net::NodeInput;
 use crate::error::{Result, TapeError};
 use std::collections::VecDeque;
+use std::sync::mpsc::Sender;
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
@@ -29,6 +31,22 @@ struct State {
     closed: bool,
     acknowledged: Option<DeviceActivityState>,
     pending: VecDeque<ActivityUpdate>,
+    wake: Option<Sender<NodeInput>>,
+}
+impl State {
+    fn enqueue(&mut self, busy: bool) {
+        let was_empty = self.pending.is_empty();
+        self.pending.push_back(ActivityUpdate {
+            round: self.round,
+            sequence: self.sequence,
+            busy,
+        });
+        // A wake-up only prompts the coordinator to drain the queue. I/O
+        // still waits for the exact committed busy proof.
+        if was_empty && let Some(wake) = &self.wake {
+            let _ = wake.send(NodeInput::ActivityReady);
+        }
+    }
 }
 #[derive(Debug, Default)]
 pub(super) struct ActivityRegistry {
@@ -42,6 +60,14 @@ pub struct DeviceActivityGuard<'a> {
     tracked: bool,
 }
 impl ActivityRegistry {
+    pub(super) fn set_waker(&self, wake: Sender<NodeInput>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.pending.is_empty() {
+            let _ = wake.send(NodeInput::ActivityReady);
+        }
+        state.wake = Some(wake);
+    }
+
     #[cfg(feature = "fdb")]
     pub(super) fn busy(&self, round: u64) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -73,11 +99,7 @@ impl ActivityRegistry {
         s.closed = false;
         s.acknowledged = None;
         s.pending.clear();
-        s.pending.push_back(ActivityUpdate {
-            round,
-            sequence: 1,
-            busy: false,
-        });
+        s.enqueue(false);
         self.changed.notify_all();
     }
     pub(super) fn close(&self, round: u64) {
@@ -133,12 +155,7 @@ impl ActivityRegistry {
         }
         if s.depth == 0 {
             s.sequence = s.sequence.checked_add(1).ok_or_else(lost)?;
-            let sequence = s.sequence;
-            s.pending.push_back(ActivityUpdate {
-                round,
-                sequence,
-                busy: true,
-            });
+            s.enqueue(true);
         }
         s.depth = s.depth.checked_add(1).ok_or_else(lost)?;
         let wanted = s.sequence;
@@ -191,11 +208,7 @@ impl Drop for DeviceActivityGuard<'_> {
         if s.depth == 0 {
             if let Some(sequence) = s.sequence.checked_add(1) {
                 s.sequence = sequence;
-                s.pending.push_back(ActivityUpdate {
-                    round: self.round,
-                    sequence,
-                    busy: false,
-                });
+                s.enqueue(false);
             } else {
                 s.closed = true;
             }
@@ -232,12 +245,16 @@ mod tests {
     fn actual_io_waits_for_exact_busy_commit_and_nested_work_stays_busy() {
         let registry = ActivityRegistry::default();
         registry.enable(1, 11);
+        let (wake, events) = mpsc::channel();
+        registry.set_waker(wake);
         registry.serving(3);
+        assert!(matches!(events.try_recv(), Ok(NodeInput::ActivityReady)));
         assert!(!next(&registry).busy);
         registry.observe(Some(&proof(1, false)));
         let (started, rx) = mpsc::channel();
         let (release, done) = mpsc::channel();
         std::thread::scope(|scope| {
+            let release = release;
             let registry = &registry;
             scope.spawn(move || {
                 let outer = registry
@@ -248,9 +265,13 @@ mod tests {
                     .unwrap();
                 drop(inner);
                 started.send(()).unwrap();
-                done.recv().unwrap();
+                done.recv_timeout(Duration::from_secs(2)).unwrap();
                 drop(outer);
             });
+            assert!(matches!(
+                events.recv_timeout(Duration::from_secs(1)),
+                Ok(NodeInput::ActivityReady)
+            ));
             let update = next(registry);
             assert_eq!((update.sequence, update.busy), (2, true));
             assert!(
@@ -268,17 +289,64 @@ mod tests {
                 registry.next().is_none(),
                 "nested guard must not publish idle"
             );
+            assert!(
+                events.try_recv().is_err(),
+                "nested activity must not wake the coordinator"
+            );
             release.send(()).unwrap();
         });
+        assert!(matches!(events.try_recv(), Ok(NodeInput::ActivityReady)));
+        assert!(events.try_recv().is_err());
         let update = next(&registry);
         assert_eq!((update.sequence, update.busy), (3, false));
         assert!(registry.next().is_none());
     }
     #[test]
+    fn pending_activity_coalesces_wakes_and_rearms_after_drain() {
+        let registry = ActivityRegistry::default();
+        registry.enable(1, 11);
+        registry.serving(3);
+        let (wake, events) = mpsc::channel();
+        registry.set_waker(wake);
+        assert!(matches!(events.try_recv(), Ok(NodeInput::ActivityReady)));
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                registry
+                    .begin(3, Instant::now() + Duration::from_secs(2), || true)
+                    .unwrap_err()
+            });
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                let state = registry.state.lock().unwrap();
+                if state.pending.len() == 2 {
+                    break;
+                }
+                drop(state);
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            assert!(events.try_recv().is_err());
+            assert!(!registry.next().unwrap().busy);
+            assert!(registry.next().unwrap().busy);
+            assert!(registry.next().is_none());
+            registry.close(3);
+            assert!(matches!(
+                worker.join().unwrap(),
+                TapeError::OwnershipLost { .. }
+            ));
+        });
+        registry.serving(4);
+        assert!(matches!(events.try_recv(), Ok(NodeInput::ActivityReady)));
+    }
+
+    #[test]
     fn ownership_loss_wakes_a_waiter_without_starting_io() {
         let registry = ActivityRegistry::default();
         registry.enable(1, 11);
         registry.serving(3);
+        let (wake, events) = mpsc::channel();
+        drop(events);
+        registry.set_waker(wake);
         next(&registry);
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| {

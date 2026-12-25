@@ -6,6 +6,9 @@ use crate::managed_catalog::{
 use std::time::Duration;
 use uuid::Uuid;
 
+const RECALL_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const RECALL_WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
 #[derive(Debug)]
 pub(in crate::daemon) enum DriveAccessError {
     Catalog(CatalogError),
@@ -24,19 +27,20 @@ impl<'a> DriveRouting<'a, '_> {
         &self,
         volume: Uuid,
     ) -> Result<Option<(&'a DriveHandle, DriveReadOwner)>, DriveAccessError> {
-        let mut target = None;
-        for drive in self
+        let drives: Vec<_> = self
             .drives
             .iter()
             .filter(|drive| drive.library == self.serial)
-        {
-            let Some(owner) = self
-                .catalog
-                .active_drive_read_owner(self.serial, self.route, &drive.drive)
-                .await
-                .map_err(DriveAccessError::Catalog)?
-                .filter(|owner| owner.volume == volume)
-            else {
+            .collect();
+        let names: Vec<_> = drives.iter().map(|drive| drive.drive.as_str()).collect();
+        let owners = self
+            .catalog
+            .loaded_read_owners(self.serial, self.route, &names)
+            .await
+            .map_err(DriveAccessError::Catalog)?;
+        let mut target = None;
+        for (drive, owner) in drives.into_iter().zip(owners) {
+            let Some(owner) = owner.filter(|owner| owner.volume == volume) else {
                 continue;
             };
             if target.replace((drive, owner)).is_some() {
@@ -141,6 +145,7 @@ impl<'a> DriveRouting<'a, '_> {
         };
         let mut pending = None;
         let result = tokio::time::timeout(timeout, async {
+            let mut watch_enabled = true;
             loop {
                 if let Some(target) = self.loaded_target(volume).await? {
                     return Ok(target);
@@ -150,7 +155,40 @@ impl<'a> DriveRouting<'a, '_> {
                     .request_drive_recall(self.serial, self.route, &recall, &drives)
                     .await
                     .map_err(DriveAccessError::Catalog)?;
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                let next_poll = tokio::time::Instant::now() + RECALL_POLL_INTERVAL;
+                if let Some(original) = pending
+                    .as_ref()
+                    .filter(|original| watch_enabled && original.matches_read_movement(&recall))
+                {
+                    let subscription = self.catalog.subscribe_read_recall_movement(
+                        self.serial,
+                        self.route,
+                        original,
+                    );
+                    let error = match tokio::time::timeout_at(next_poll, subscription).await {
+                        Ok(Ok(Some(watch))) => {
+                            match tokio::time::timeout(RECALL_WATCH_INTERVAL, watch).await {
+                                Ok(Ok(())) => {
+                                    log::debug!(
+                                        "原召回机械状态变化，重新查询已装载卷 operation={}",
+                                        original.id
+                                    );
+                                    continue;
+                                }
+                                Err(_) => continue,
+                                Ok(Err(error)) => format!("等待通知失败：{error}"),
+                            }
+                        }
+                        Ok(Ok(None)) => continue,
+                        Ok(Err(error)) => format!("建立订阅失败：{error}"),
+                        Err(_) => "建立订阅超时".to_owned(),
+                    };
+                    // An unavailable watch must not repeat an extra transaction
+                    // on every poll or extend the normal polling interval.
+                    watch_enabled = false;
+                    log::debug!("冷读恢复召回轮询 operation={}: {error}", original.id);
+                }
+                tokio::time::sleep_until(next_poll).await;
             }
         })
         .await;

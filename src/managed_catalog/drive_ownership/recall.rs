@@ -166,6 +166,19 @@ pub(crate) enum RecallPhase {
     },
 }
 
+impl DriveRecall {
+    pub(crate) fn matches_read_movement(&self, request: &RecallRequest) -> bool {
+        request.write.is_none()
+            && self.write.is_none()
+            && self.pool == request.pool
+            && self.volume == request.volume
+            && matches!(
+                self.phase,
+                RecallPhase::Moving { .. } | RecallPhase::Threading { .. }
+            )
+    }
+}
+
 impl RecallPhase {
     pub(crate) fn state(&self) -> &'static str {
         match self {
@@ -1138,7 +1151,7 @@ async fn require_plan(
             }
             if matches!(recall.phase, RecallPhase::Waiting) {
                 let (_, index) = active_volume::observed_at(tr, serial, old.volume).await?;
-                volume_write_binding::require_settled_eviction(tr, serial, old.volume, index)
+                volume_write_binding::require_eviction_preflight(tr, serial, old.volume, index)
                     .await?;
             }
         }
@@ -1788,6 +1801,29 @@ impl ManagedCatalog {
         let tr = self.db.create_trx()?;
         let ns = read_namespace(&tr, serial, route).await?;
         pending(&tr, ns, serial).await
+    }
+
+    /// Use a changed pending record only as a wakeup. Route and owner are
+    /// checked by the caller again before it can use a drive.
+    pub(crate) async fn subscribe_read_recall_movement(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        original: &DriveRecall,
+    ) -> Result<Option<impl std::future::Future<Output = Result<()>> + Send + use<>>> {
+        let tr = self.db.create_trx()?;
+        let ns = read_namespace(&tr, serial, route).await?;
+        if pending(&tr, ns, serial).await?.as_ref() != Some(original) {
+            return Ok(None);
+        }
+        let wake = tr.watch(&recall_key(ns, serial));
+        tr.commit()
+            .await
+            .map_err(|error| FdbBindingError::from(foundationdb::FdbError::from(error)))?;
+        Ok(Some(async move {
+            wake.await.map_err(FdbBindingError::from)?;
+            Ok(())
+        }))
     }
 
     /// The current changer measures elapsed time locally. Only the original
@@ -2537,17 +2573,56 @@ mod tests {
                 "{error:?}"
             );
         }
-        let tr = catalog.db.create_trx().unwrap();
-        assert_eq!(
-            pending(&tr, ns, serial).await.unwrap(),
-            Some(recall.clone())
-        );
-        let mut moved = recall.clone();
-        moved.phase = RecallPhase::Moved {
+        let mut moving = recall.clone();
+        moving.phase = RecallPhase::Moving {
             plan: plan.clone(),
             changer: DeviceClaim { node: 2, round: 90 },
         };
-        write(&tr, &key, &moved).unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        write(&tr, &key, &moving).unwrap();
+        tr.commit().await.unwrap();
+        assert!(
+            catalog
+                .subscribe_read_recall_movement(serial, route, &recall)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let wake = catalog
+            .subscribe_read_recall_movement(serial, route, &moving)
+            .await
+            .unwrap()
+            .expect("watch attached to the original record");
+        tokio::pin!(wake);
+        let cancelled = catalog
+            .subscribe_read_recall_movement(serial, route, &moving)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(cancelled);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut wake)
+                .await
+                .is_err()
+        );
+        let mut advanced = moving.clone();
+        advanced.phase = RecallPhase::Moved {
+            plan: plan.clone(),
+            changer: DeviceClaim { node: 2, round: 90 },
+        };
+        let tr = catalog.db.create_trx().unwrap();
+        write(&tr, &key, &advanced).unwrap();
+        tr.commit().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), wake)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            catalog.pending_drive_recall(serial, route).await.unwrap(),
+            Some(advanced.clone())
+        );
+        let tr = catalog.db.create_trx().unwrap();
         let owner = DriveReadOwner {
             drive,
             claim: stale,
@@ -2557,7 +2632,63 @@ mod tests {
             require_recalled_at(&tr, serial, route, &owner).await,
             Err(CatalogError::OwnerFenced)
         ));
-        assert_eq!(pending(&tr, ns, serial).await.unwrap(), Some(moved));
+        assert_eq!(pending(&tr, ns, serial).await.unwrap(), Some(advanced));
+        drop(tr);
+
+        let mut threading = moving.clone();
+        threading.phase = RecallPhase::Threading {
+            plan: plan.clone(),
+            changer: DeviceClaim { node: 2, round: 90 },
+        };
+        let tr = catalog.db.create_trx().unwrap();
+        write(&tr, &key, &threading).unwrap();
+        tr.commit().await.unwrap();
+        let wake = catalog
+            .subscribe_read_recall_movement(serial, route, &threading)
+            .await
+            .unwrap()
+            .unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        tr.clear(&key);
+        tr.commit().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), wake)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            catalog.pending_drive_recall(serial, route).await.unwrap(),
+            None
+        );
+
+        let tr = catalog.db.create_trx().unwrap();
+        write(&tr, &key, &moving).unwrap();
+        tr.commit().await.unwrap();
+        catalog
+            .db
+            .set_option(foundationdb::options::DatabaseOption::MaxWatches(0))
+            .unwrap();
+        let error = match catalog
+            .subscribe_read_recall_movement(serial, route, &moving)
+            .await
+        {
+            Ok(Some(wake)) => tokio::time::timeout(Duration::from_secs(3), wake)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Err(error) => error,
+            Ok(None) => panic!("the watched record did not change"),
+        };
+        assert!(matches!(
+            error.domain(),
+            CatalogError::Fdb(error)
+                if error.get_fdb_error().is_some_and(|error| error.code() == 1032)
+        ));
+        assert_eq!(
+            catalog.pending_drive_recall(serial, route).await.unwrap(),
+            Some(moving)
+        );
+
+        let tr = catalog.db.create_trx().unwrap();
         let old = plan.eviction.as_mut().unwrap();
         old.map.dt_count = 2;
         recall.phase = RecallPhase::Offered { plan: plan.clone() };

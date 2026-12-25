@@ -64,7 +64,9 @@ pub(super) async fn dispatch(
     }
     let path = object_path(key)?;
     if req.method() == "PUT" {
-        let operation = header_text(req.headers(), OPERATION)?
+        let supplied_operation = header_text(req.headers(), OPERATION)?;
+        let generated_operation = supplied_operation.is_none();
+        let operation = supplied_operation
             .map(|value| {
                 Uuid::parse_str(value)
                     .ok()
@@ -73,7 +75,7 @@ pub(super) async fn dispatch(
             })
             .transpose()?
             .unwrap_or_else(Uuid::new_v4);
-        let mut response = put(s, pool, path, operation, req, permit)
+        let mut response = put(s, pool, path, operation, generated_operation, req, permit)
             .await
             .unwrap_or_else(|err| err.response(false));
         response
@@ -98,6 +100,7 @@ async fn put(
     pool: Uuid,
     path: String,
     operation: Uuid,
+    generated_operation: bool,
     req: Request,
     permit: OwnedSemaphorePermit,
 ) -> S3Result<Response> {
@@ -106,6 +109,7 @@ async fn put(
         .replica_archive_status(pool, operation, false, &s.routes)
         .await
         .map_err(archive_error)?;
+    let new_operation = before.is_none();
     let id = inode(pool, &path);
     let previous = if let Some(job) = before {
         job["file_version"]
@@ -134,16 +138,44 @@ async fn put(
     };
     let if_match = header_text(req.headers(), "if-match")?.map(str::to_owned);
     let if_none_match = header_text(req.headers(), "if-none-match")?.map(str::to_owned);
-    let mut staged = write::stage(&s.gateway, s.storage, req).await?;
+    // An explicitly supplied operation can be replayed concurrently by
+    // another gateway. Only a fresh gateway-generated identity may be
+    // admitted before body verification and cancelled on a definite rejection.
+    let direct = if new_operation && generated_operation {
+        write::direct_request(req, s.storage.download_bytes)?
+    } else {
+        Err(req)
+    };
+    let (length, digest, checksum, saved, direct, staged) = match direct {
+        Ok(input) => (
+            input.length(),
+            input.digest,
+            input.checksum(),
+            input.saved().clone(),
+            Some(input),
+            None,
+        ),
+        Err(req) => {
+            let mut staged = write::stage(&s.gateway, s.storage, req).await?;
+            (
+                staged.length,
+                staged.digest,
+                staged.checksum,
+                std::mem::take(&mut staged.saved),
+                None,
+                Some(staged),
+            )
+        }
+    };
     let input = ReplicatedArchive {
         operation,
         path,
         previous,
-        size: staged.length,
-        sha256: staged.digest,
+        size: length,
+        sha256: digest,
     };
     let object = ReplicaObjectMetadata {
-        headers: std::mem::take(&mut staged.saved),
+        headers: saved,
         if_match,
         if_none_match,
     };
@@ -152,8 +184,8 @@ async fn put(
         .admit_replica_object(pool, &input, Some(&object), &s.routes)
         .await
         .map_err(archive_error)?;
-    let timed_out = if job["status"] == "waiting" {
-        let members = job["members"]
+    let members = if job["status"] == "waiting" {
+        job["members"]
             .as_array()
             .expect("archive members")
             .iter()
@@ -162,10 +194,37 @@ async fn put(
                 Uuid::parse_str(member["pool_id"].as_str().expect("member id"))
                     .expect("catalog UUID")
             })
-            .collect::<Vec<_>>();
-        replica_write::write_members(s, pool, operation, &members, &staged, Arc::new(permit)).await
+            .collect::<Vec<_>>()
     } else {
-        false
+        Vec::new()
+    };
+    let permit = Arc::new(permit);
+    let staged = if let Some(direct) = direct {
+        match replica_write::stream_members(s, pool, operation, &members, direct, permit.clone())
+            .await
+        {
+            Ok(Ok(timed_out)) => Ok(timed_out),
+            Ok(Err(direct)) => {
+                match write::stage(&s.gateway, s.storage, direct.into_request()).await {
+                    Ok(staged) => Err(staged),
+                    Err(error) => {
+                        return Err(cancel_rejected_upload(s, pool, operation, error).await);
+                    }
+                }
+            }
+            Err(error) if error.status == 400 => {
+                return Err(cancel_rejected_upload(s, pool, operation, error).await);
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        Err(staged.expect("staged upload"))
+    };
+    let timed_out = match staged {
+        Ok(timed_out) => timed_out,
+        Err(staged) => {
+            replica_write::write_members(s, pool, operation, &members, &staged, permit).await
+        }
     };
     let job = s
         .catalog
@@ -199,12 +258,31 @@ async fn put(
     response
         .headers_mut()
         .insert(header::ETAG, tag(pool, id, version).parse().expect("ETag"));
-    if let Some((name, value)) = staged.checksum.header() {
+    if let Some((name, value)) = checksum.header() {
         response
             .headers_mut()
             .insert(name, value.parse().expect("checksum"));
     }
     Ok(response)
+}
+
+// The verifier has rejected the body before exposing the final record to
+// either member, or the untouched fallback has failed before dispatch.
+// A direct member may already have a partial original attempt. The catalog
+// must confirm cancellation, including all such attempts, before returning 400.
+async fn cancel_rejected_upload(s: &FdbS3, pool: Uuid, operation: Uuid, error: S3Error) -> S3Error {
+    match s
+        .catalog
+        .replica_archive_status(pool, operation, true, &s.routes)
+        .await
+    {
+        Ok(Some(job)) if job["status"] == "cancelled" => error,
+        _ => S3Error::new(
+            504,
+            "RequestTimeout",
+            "无效正文的原归档取消待确认，请查询原操作",
+        ),
+    }
 }
 
 pub(super) async fn member_request(
@@ -217,14 +295,30 @@ pub(super) async fn member_request(
     let source = tokio::fs::File::open(format!("/proc/self/fd/{}", staged.file.as_raw_fd()))
         .await
         .map_err(|err| unavailable(err.to_string()))?;
-    Ok(Request::builder()
+    Ok(member_request_with_body(
+        pool,
+        operation,
+        member,
+        staged.length,
+        Body::from_stream(ReaderStream::new(source)),
+    ))
+}
+
+pub(super) fn member_request_with_body(
+    pool: Uuid,
+    operation: Uuid,
+    member: Uuid,
+    length: u64,
+    body: Body,
+) -> Request {
+    Request::builder()
         .method("PUT")
         .uri(format!(
             "{BASE}/{pool}/archives/{operation}/members/{member}"
         ))
-        .header(header::CONTENT_LENGTH, staged.length)
-        .body(Body::from_stream(ReaderStream::new(source)))
-        .expect("native archive request"))
+        .header(header::CONTENT_LENGTH, length)
+        .body(body)
+        .expect("native archive request")
 }
 
 const REPLICA_MEMBER: &str = "x-tapers-loaded-replica";
@@ -592,4 +686,141 @@ async fn get(
         }
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::replicated_pool::{CreateReplicatedPool, ReplicatedPoolMember};
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；不访问设备"]
+    async fn invalid_replica_direct_fallback_releases_own_claim_and_preserves_replay() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+        let parent = Uuid::new_v4();
+        let mut routes = BTreeMap::new();
+        let mut members = Vec::new();
+        for side in ["A", "B"] {
+            let ns = Uuid::new_v4();
+            let serial = format!("FANOUT-{side}-{ns}");
+            let (route, logical) = catalog.onboard_test_replica_member(&serial, ns).await;
+            members.push(ReplicatedPoolMember {
+                library_serial: serial.clone(),
+                namespace: ns,
+                logical_library: Some(logical),
+                pool_id: Uuid::new_v4(),
+                name: format!("fanout-{side}"),
+                tapes: vec![],
+                confirm_format: false,
+            });
+            routes.insert(serial, route);
+        }
+        catalog
+            .admit_replicated_pool(
+                &CreateReplicatedPool {
+                    version: 1,
+                    id: parent,
+                    name: format!("fanout-{parent}"),
+                    created_at_millis: 1,
+                    members,
+                },
+                &routes,
+            )
+            .await
+            .unwrap();
+        catalog.publish_test_replicated_pool(parent).await;
+        let spool = std::env::temp_dir().join(format!("tape-replica-fanout-{parent}"));
+        let s = FdbS3 {
+            catalog: catalog.clone(),
+            registry: http::DynamicLibraryRegistry::new_empty(),
+            routes: Arc::new(routes),
+            dynamic_routes: false,
+            gateway: Arc::new(RuntimeContext {
+                status: Default::default(),
+                files: crate::daemon::file_service::FileService::new(spool.clone()).unwrap(),
+                exec: std::sync::Mutex::new(std::sync::mpsc::channel().0),
+                node: std::sync::Mutex::new(std::sync::mpsc::channel().0),
+                client_addrs: Default::default(),
+                wait_timeout: std::time::Duration::from_secs(5),
+            }),
+            peers: Default::default(),
+            writable: true,
+            drive_writes: true,
+            requests: Arc::new(RequestLimit::default()),
+            parent_writes: Default::default(),
+            storage: Default::default(),
+            member_requests: Arc::new(Semaphore::new(2)),
+            loaded_drives: Default::default(),
+            recalls: Default::default(),
+        };
+        let data = vec![0x5a; crate::tape::commands::BATCH_RECORD_BYTES];
+        let digest = Sha256::digest(&data)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let send = async |valid: bool, original: Option<Uuid>| {
+            let mut payload = data.clone();
+            if !valid {
+                payload[0] ^= 1;
+            }
+            let mut request = Request::builder()
+                .method("PUT")
+                .header(header::CONTENT_LENGTH, payload.len())
+                .header("x-amz-content-sha256", &digest);
+            if let Some(original) = original {
+                request = request.header(OPERATION, original.to_string());
+            }
+            dispatch(
+                &s,
+                parent,
+                "fanout",
+                "body",
+                &BTreeMap::new(),
+                request.body(Body::from(payload)).unwrap(),
+                s.requests.acquire().unwrap(),
+            )
+            .await
+            .unwrap()
+        };
+        let response = send(false, None).await;
+        assert_eq!(response.status(), 400);
+        let rejected: Uuid = response.headers()[OPERATION]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let job = catalog
+            .replica_archive_status(parent, rejected, false, &s.routes)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job["status"], "cancelled");
+        assert!(
+            job["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|member| member["commit"].is_null())
+        );
+        let original = Uuid::new_v4();
+        assert_eq!(send(true, Some(original)).await.status(), 503);
+        assert_eq!(send(false, Some(original)).await.status(), 400);
+        let job = catalog
+            .replica_archive_status(parent, original, false, &s.routes)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job["status"], "waiting");
+        assert_eq!(
+            catalog
+                .replica_archive_status(parent, original, true, &s.routes)
+                .await
+                .unwrap()
+                .unwrap()["status"],
+            "cancelled"
+        );
+        std::fs::remove_dir_all(spool).unwrap();
+    }
 }

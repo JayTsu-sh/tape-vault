@@ -1,6 +1,9 @@
 use std::io::{self, Write};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Relaxed, Release},
+};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -55,7 +58,7 @@ fn batch_bytes_for_length(whole: bool, length: u64, configured: Option<usize>) -
     })
 }
 
-fn buffer_bytes(whole: bool, length: u64) -> usize {
+pub(super) fn buffer_bytes(whole: bool, length: u64) -> usize {
     static WHOLE_BATCH: OnceLock<Option<usize>> = OnceLock::new();
     let chunk = RANGE_CHUNK_BYTES as usize;
     let configured = *WHOLE_BATCH.get_or_init(|| {
@@ -131,10 +134,8 @@ impl PreparedWholeRead {
         checksums: RangeChecksums,
         length: u64,
     ) -> io::Result<Self> {
-        let buffers = allocate_buffers(
-            stream_buffers(length > RANGE_CHUNK_BYTES, true),
-            buffer_bytes(true, length),
-        )?;
+        let batch_bytes = buffer_bytes(true, length);
+        let buffers = allocate_buffers(stream_buffers(length, true, batch_bytes), batch_bytes)?;
         Ok(Self {
             binding,
             checksums,
@@ -150,11 +151,13 @@ impl PreparedWholeRead {
     }
 }
 
-fn stream_buffers(pipelined: bool, whole: bool) -> usize {
-    match (pipelined, whole) {
-        (true, true) => 4,
-        (true, false) => 2,
-        (false, _) => 1,
+fn stream_buffers(length: u64, whole: bool, batch_bytes: usize) -> usize {
+    if length <= RANGE_CHUNK_BYTES || (whole && length == batch_bytes as u64) {
+        1
+    } else if whole {
+        4
+    } else {
+        2
     }
 }
 
@@ -216,6 +219,10 @@ impl RangeOutput {
         Ok(())
     }
 
+    pub(super) fn receiver_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
+
     // This is the only sender after the verifier exits. Claim room for the
     // final frame before proving the read, so a slow client cannot postpone
     // its publication beyond the final authorization checks.
@@ -231,10 +238,10 @@ impl RangeOutput {
         }))
     }
 
-    pub(super) fn finish(&self, last: Bytes) -> io::Result<()> {
+    pub(super) fn try_send_verified(&self, bytes: Bytes) -> io::Result<()> {
         self.check_live()?;
         self.sender
-            .try_send(RangeFrame::Data(last))
+            .try_send(RangeFrame::Data(bytes))
             .map_err(|_| disconnected())
     }
 
@@ -409,6 +416,7 @@ fn finish_stream(
     output: &RangeOutput,
     whole: Option<[u8; 32]>,
     timing: Option<&StreamReadTiming>,
+    verified_body: Option<&AtomicBool>,
 ) -> TapeResult<Bytes> {
     let mut sha = whole.map(|_| Sha256::new());
     loop {
@@ -418,6 +426,9 @@ fn finish_stream(
         let body = chunk.finish(sha.as_mut(), timing);
         if last {
             verify_whole(sha.zip(whole))?;
+            if let Some(verified_body) = verified_body {
+                verified_body.store(true, Release);
+            }
             return Ok(body);
         }
         let start = timing.map(|_| Instant::now());
@@ -433,6 +444,7 @@ pub(super) struct StreamReadOptions<'a> {
     timing: Option<&'a Arc<StreamReadTiming>>,
     batch_bytes: usize,
     parallel_hash: bool,
+    pub(super) verified_body: Option<&'a AtomicBool>,
 }
 
 impl<'a> StreamReadOptions<'a> {
@@ -445,6 +457,7 @@ impl<'a> StreamReadOptions<'a> {
         Self {
             prepared,
             timing,
+            verified_body: None,
             batch_bytes: buffer_bytes(whole_length.is_some(), whole_length.unwrap_or_default()),
             parallel_hash: whole_length.is_some_and(|len| {
                 len > RANGE_CHUNK_BYTES
@@ -471,6 +484,7 @@ pub(crate) struct RangeWriter<'a> {
     offset: u64,
     buffer: Option<TransferBuffer>,
     filled: usize,
+    record_window: usize,
     pending: mpsc::Sender<UnverifiedChunk>,
     recycle: mpsc::Sender<TransferBuffer>,
     available: mpsc::Receiver<TransferBuffer>,
@@ -508,11 +522,12 @@ impl<'a> RangeWriter<'a> {
             timing,
             batch_bytes,
             parallel_hash,
+            verified_body,
         }: StreamReadOptions<'a>,
         read: impl FnOnce(&mut Self) -> TapeResult<()>,
     ) -> TapeResult<Bytes> {
-        let pipelined = expanded_end.saturating_sub(checksums.first_offset) > RANGE_CHUNK_BYTES;
-        let buffers = stream_buffers(pipelined, whole.is_some());
+        let length = expanded_end.saturating_sub(checksums.first_offset);
+        let buffers = stream_buffers(length, whole.is_some(), batch_bytes);
         let (recycle, available) = mpsc::channel(buffers);
         let pool = match prepared {
             Some(pool)
@@ -536,18 +551,31 @@ impl<'a> RangeWriter<'a> {
             index: 0,
             buffer: None,
             filled: 0,
+            // A confirmed short fixed READ can use variable records in
+            // the same buffer and verify the assembled batch as a unit.
+            record_window: if buffers == 1 {
+                batch_bytes
+            } else {
+                RANGE_CHUNK_BYTES as usize
+            },
             pending,
             recycle,
             available,
             timing,
         };
         let timing = timing.map(Arc::as_ref);
-        // A single checksum chunk is the last frame. Verify it on the
-        // reader and return it to the caller for the final read proofs.
-        if !pipelined {
+        if buffers == 1 && length > RANGE_CHUNK_BYTES {
+            log::debug!("单批整读正文缓冲数量={buffers} 单缓冲字节={batch_bytes}");
+        }
+        // Keep the verifier concurrent with tape-mode restoration and
+        // positioning when one transfer contains several checksum blocks.
+        if length <= RANGE_CHUNK_BYTES {
             read(&mut writer)?;
             output.check_live()?;
             let chunk = chunks.try_recv().map_err(|_| missing_chunk())?;
+            if !chunk.last {
+                return Err(missing_chunk().into());
+            }
             chunk.verify_chunks(timing)?;
             let mut sha = whole.map(|_| Sha256::new());
             let body = chunk.finish(sha.as_mut(), timing);
@@ -567,7 +595,7 @@ impl<'a> RangeWriter<'a> {
                         Ok(chunk)
                     };
                     if !parallel_hash {
-                        return finish_stream(next_verified, output, whole, timing);
+                        return finish_stream(next_verified, output, whole, timing, verified_body);
                     }
                     std::thread::scope(|scope| {
                         let (sender, verified) = std::sync::mpsc::sync_channel(buffers);
@@ -588,6 +616,7 @@ impl<'a> RangeWriter<'a> {
                             output,
                             whole,
                             timing,
+                            verified_body,
                         );
                         drop(verified);
                         chunk_worker
@@ -672,7 +701,7 @@ impl<'a> RangeWriter<'a> {
         while self.offset < self.expanded_end {
             self.check_live()?;
             let remaining = self.expanded_end - self.offset - self.filled as u64;
-            if self.filled + record_size <= RANGE_CHUNK_BYTES as usize {
+            if self.filled + record_size <= self.record_window {
                 let filled = self.filled;
                 let buffer = self.buffer()?;
                 let used = next_record(&mut buffer[filled..][..record_size], remaining)?;
@@ -680,8 +709,12 @@ impl<'a> RangeWriter<'a> {
                 self.consume(used)?;
             } else {
                 // 非末尾短记录会使下条记录跨过校验块边界。仍按原逻辑裁剪并校验。
+                if scratch.is_none() {
+                    scratch = Some(TransferBuffer::try_new(record_size).map_err(io::Error::other)?);
+                }
                 let target = scratch
-                    .get_or_insert_with(|| TransferBuffer::new(record_size))
+                    .as_mut()
+                    .expect("allocated record scratch")
                     .as_mut_slice();
                 let used = next_record(target, remaining)?;
                 self.write_all(&target[..used])?;
@@ -730,7 +763,7 @@ impl<'a> RangeWriter<'a> {
     }
 
     fn chunk_length(&self) -> usize {
-        (self.expanded_end - self.offset).min(RANGE_CHUNK_BYTES) as usize
+        (self.expanded_end - self.offset).min(self.record_window as u64) as usize
     }
 
     fn consume(&mut self, count: usize) -> io::Result<()> {
@@ -809,6 +842,49 @@ mod tests {
         assert_eq!(batch_bytes_for_length(true, 2 << 30, None), 8 * m);
         assert_eq!(batch_bytes_for_length(false, 2 << 30, None), 2 * m);
         assert_eq!(batch_bytes_for_length(true, 2 << 30, Some(2 * m)), 2 * m);
+    }
+
+    #[tokio::test]
+    async fn leading_body_signal_requires_the_whole_digest() {
+        let length = 2 * RANGE_CHUNK_BYTES;
+        let data = vec![23; length as usize];
+        let request = RangeRequest {
+            file: Uuid::new_v4(),
+            version: 1,
+            start: 0,
+            end: length,
+        };
+        for valid in [false, true] {
+            let expected = RangeChecksums {
+                first_offset: 0,
+                digests: data
+                    .chunks_exact(RANGE_CHUNK_BYTES as usize)
+                    .map(|part| Sha256::digest(part).into())
+                    .collect(),
+            };
+            let signal = AtomicBool::new(false);
+            let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+            let (output, mut receiver) = pipe(Arc::new(permit), Duration::from_secs(5));
+            let mut options = StreamReadOptions::new(Some(length), None, None);
+            options.verified_body = Some(&signal);
+            let result = RangeWriter::stream_with_digest(
+                request,
+                expected,
+                length,
+                &output,
+                Some(if valid {
+                    Sha256::digest(&data).into()
+                } else {
+                    [0; 32]
+                }),
+                options,
+                |writer| Ok(writer.write_all(&data)?),
+            );
+            assert!(matches!(receiver.try_recv(), Ok(RangeFrame::Data(_))));
+            assert!(receiver.try_recv().is_err());
+            assert_eq!(signal.load(std::sync::atomic::Ordering::Acquire), valid);
+            assert_eq!(result.is_ok(), valid);
+        }
     }
 
     #[tokio::test]
@@ -899,6 +975,7 @@ mod tests {
                         offset: 0,
                         buffer: None,
                         filled: 0,
+                        record_window: RANGE_CHUNK_BYTES as usize,
                         pending,
                         recycle,
                         available,
@@ -920,6 +997,109 @@ mod tests {
         result
             .recv_timeout(Duration::from_secs(3))
             .expect("驱动器同步循环必须能继续取得缓冲");
+    }
+
+    #[tokio::test]
+    async fn one_batch_whole_get_returns_one_verified_body_after_fixed_or_variable_read() {
+        let chunk = RANGE_CHUNK_BYTES as usize;
+        let input = [
+            vec![11; chunk],
+            vec![13; chunk],
+            vec![17; chunk],
+            vec![19; chunk],
+        ]
+        .concat();
+        let request = RangeRequest {
+            file: Uuid::new_v4(),
+            version: 1,
+            start: 0,
+            end: input.len() as u64,
+        };
+        let checksum: [u8; 32] = Sha256::digest(&input).into();
+        assert_eq!(stream_buffers(request.end, true, input.len()), 1);
+        assert_eq!(stream_buffers(request.end + 1, true, input.len()), 4);
+        assert_eq!(stream_buffers(request.end, false, chunk), 2);
+
+        // Exercise fixed success, ILI fallback, a bad whole checksum and a bad
+        // constituent chunk. Alternate preallocated and fresh buffers.
+        for (fallback, bad_whole, bad_chunk, prepared) in [
+            (false, false, false, false),
+            (true, false, false, true),
+            (false, true, false, true),
+            (false, false, true, false),
+        ] {
+            let (output, mut receiver) = pipe(
+                Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap()),
+                Duration::from_secs(30),
+            );
+            let mut checksums = RangeChecksums {
+                first_offset: 0,
+                digests: input
+                    .chunks(chunk)
+                    .map(|data| Sha256::digest(data).into())
+                    .collect(),
+            };
+            if bad_chunk {
+                checksums.digests[1] = [0; 32];
+            }
+            let parallel_hash = prepared;
+            let prepared = prepared.then(|| allocate_buffers(1, input.len()).unwrap());
+            let mut anchor = 0;
+            let result = RangeWriter::stream_with_digest(
+                request,
+                checksums,
+                request.end,
+                &output,
+                Some(if bad_whole { [0; 32] } else { checksum }),
+                StreamReadOptions {
+                    prepared,
+                    timing: None,
+                    batch_bytes: input.len(),
+                    parallel_hash,
+                    verified_body: None,
+                },
+                |writer| {
+                    assert_eq!(writer.available.len(), 1);
+                    let retry = writer.read_batches(|buffer| {
+                        assert_eq!(buffer.len(), input.len());
+                        anchor = buffer.as_ptr() as usize;
+                        if !fallback {
+                            buffer.copy_from_slice(&input);
+                        }
+                        Ok(!fallback)
+                    })?;
+                    if fallback {
+                        assert_eq!(retry, Some(0));
+                        // A half-record first and last exercise the real
+                        // short-record boundary and its bounded scratch.
+                        let record = 512 << 10;
+                        let mut at = 0;
+                        writer.read_records(record, |buffer| {
+                            let count = if at == 0 {
+                                record / 2
+                            } else {
+                                record.min(input.len() - at)
+                            };
+                            buffer[..count].copy_from_slice(&input[at..at + count]);
+                            at += count;
+                            Ok(count)
+                        })?;
+                        assert_eq!(at, input.len());
+                    }
+                    Ok(())
+                },
+            );
+            if bad_whole || bad_chunk {
+                assert!(matches!(result, Err(TapeError::ReadIntegrity(_))));
+                assert!(receiver.try_recv().is_err());
+                continue;
+            }
+            let body = result.unwrap();
+            assert_eq!(body.as_ptr() as usize, anchor);
+            assert_eq!(body.as_ref(), input.as_slice());
+            // The stream-owning caller publishes only under its read lease.
+            assert!(receiver.try_recv().is_err());
+        }
     }
 
     #[tokio::test]
@@ -969,6 +1149,7 @@ mod tests {
                     timing: None,
                     batch_bytes: 4 * chunk_bytes,
                     parallel_hash: true,
+                    verified_body: None,
                 },
                 |writer| {
                     writer.read_batches(|buffer| {

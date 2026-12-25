@@ -3028,13 +3028,7 @@ fn spawn_library_actors(
             },
             move || {
                 let _device_locks = &actor_locks;
-                let device = factory.open_scoped(&spec)?;
-                if (requires_fc || device.has_fc_path())
-                    && crate::scsi::reservation::FcPrNexus::try_read(device.as_ref())?.is_none()
-                {
-                    return Err(TapeError::NotReady("驱动器缺少可核验的 FC 注册路径".into()));
-                }
-                Ok(device)
+                factory.open_actor_drive(&spec, requires_fc)
             },
         ) {
             Ok(spawned) => spawned,

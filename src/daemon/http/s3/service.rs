@@ -1,5 +1,5 @@
 //! Anonymous S3 over the Active FDB catalog; writes require an explicit writable owner.
-use super::{bucket_name, logical_bucket_name};
+use super::{RequestLimit, bucket_name, logical_bucket_name};
 use crate::daemon::drive::{DriveAccessError, DriveHandle, DriveRouting};
 use crate::daemon::executor::{ExecRequest, ReadError};
 use crate::daemon::http::{self, download};
@@ -53,7 +53,7 @@ struct FdbS3 {
     dynamic_routes: bool,
     gateway: Arc<RuntimeContext>,
     peers: HashMap<u64, String>,
-    requests: Arc<Semaphore>,
+    requests: Arc<RequestLimit>,
     parent_writes: Arc<write::ParentWrites>,
     storage: crate::daemon::media_read::ReadStorageBudget,
     member_requests: Arc<Semaphore>,
@@ -190,6 +190,7 @@ fn build_router(
         drive_writes,
         storage,
         false,
+        Arc::default(),
     )
 }
 
@@ -203,6 +204,7 @@ fn build_router_with_registry(
     drive_writes: bool,
     storage: crate::daemon::media_read::ReadStorageBudget,
     dynamic_routes: bool,
+    requests: Arc<RequestLimit>,
 ) -> Router {
     let routes = if dynamic_routes {
         Arc::default()
@@ -224,7 +226,7 @@ fn build_router_with_registry(
         dynamic_routes,
         gateway,
         peers,
-        requests: Arc::new(Semaphore::new(8)),
+        requests,
         parent_writes: Default::default(),
         storage,
         member_requests: Arc::new(Semaphore::new(32)),
@@ -245,7 +247,15 @@ pub fn drive_ha_router_with_registry(
     storage: crate::daemon::media_read::ReadStorageBudget,
 ) -> Router {
     build_router_with_registry(
-        catalog, registry, gateway, peers, writable, writable, storage, true,
+        catalog,
+        registry,
+        gateway,
+        peers,
+        writable,
+        writable,
+        storage,
+        true,
+        Arc::default(),
     )
 }
 
@@ -259,8 +269,33 @@ pub fn serve_with_drive_ha_registry(
     writable: bool,
     storage: crate::daemon::media_read::ReadStorageBudget,
 ) -> std::io::Result<()> {
-    let router =
-        drive_ha_router_with_registry(catalog, registry, gateway, peers, writable, storage);
+    serve_with_drive_ha_registry_limited(
+        listen,
+        catalog,
+        registry,
+        gateway,
+        peers,
+        writable,
+        storage,
+        Arc::default(),
+    )
+}
+
+/// Starts the dynamic registry listener with its own configurable request budget.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_with_drive_ha_registry_limited(
+    listen: &str,
+    catalog: Arc<ManagedCatalog>,
+    registry: http::DynamicLibraryRegistry,
+    gateway: Arc<RuntimeContext>,
+    peers: HashMap<u64, String>,
+    writable: bool,
+    storage: crate::daemon::media_read::ReadStorageBudget,
+    requests: Arc<RequestLimit>,
+) -> std::io::Result<()> {
+    let router = build_router_with_registry(
+        catalog, registry, gateway, peers, writable, writable, storage, true, requests,
+    );
     http::serve_s3_router(listen, router)
 }
 
@@ -521,9 +556,8 @@ async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
     let key = key.to_owned();
     let permit = s
         .requests
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| S3Error::new(503, "SlowDown", "S3 并发请求已达上限"))?;
+        .acquire()
+        .ok_or_else(|| S3Error::new(503, "SlowDown", "S3 并发请求已达上限"))?;
     dispatch_bucket_request(s, req, q, bucket, key, permit).await
 }
 
@@ -560,6 +594,7 @@ async fn dispatch_bucket_request(
     if let Some(Bucket {
         serial: Some(serial),
         pool,
+        logical_library,
         ..
     }) = &scope
     {
@@ -595,7 +630,7 @@ async fn dispatch_bucket_request(
             return write::delete_on_drive(&s, serial, *pool, &path, req).await;
         }
         let path = format!("/{pool}{path}");
-        return dispatch_loaded(&mut s, serial, *pool, &path, req, permit).await;
+        return dispatch_loaded(&mut s, serial, *pool, *logical_library, &path, req, permit).await;
     }
     let ctx = s.gateway.clone();
     let status = ctx.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -908,16 +943,25 @@ async fn list(
 }
 
 async fn metadata(s: &FdbS3, serial: &str, pool: Uuid, path: &str) -> S3Result<ResolvedPath> {
-    match s
+    let resolved = s
         .catalog
         .resolve_active_metadata_for_route(serial, path.as_bytes(), s.routes[serial])
         .await
-        .map_err(catalog_error)?
-    {
-        Some(value @ ResolvedPath::File { .. }) => {
+        .map_err(catalog_error)?;
+    object_metadata(resolved, serial, pool)
+}
+
+fn object_metadata(
+    resolved: Option<ResolvedPath>,
+    serial: &str,
+    pool: Uuid,
+) -> S3Result<ResolvedPath> {
+    match resolved {
+        Some(mut value @ ResolvedPath::File { .. }) => {
             let ResolvedPath::File {
                 ref placement,
                 ref copy,
+                ref mut attributes,
                 ..
             } = value
             else {
@@ -933,6 +977,9 @@ async fn metadata(s: &FdbS3, serial: &str, pool: Uuid, path: &str) -> S3Result<R
                     "S3 不跟随原生符号链接",
                 ));
             }
+            // Catalog materialization can change how filesystem attributes are
+            // carried in this snapshot. S3 response checks use object metadata.
+            *attributes = None;
             Ok(value)
         }
         _ => Err(S3Error::new(404, "NoSuchKey", "对象不存在或是目录")),
@@ -1061,13 +1108,54 @@ async fn dispatch_loaded(
     s: &mut FdbS3,
     serial: &str,
     pool: Uuid,
+    logical_library: Option<Uuid>,
     path: &str,
     mut request: Request,
     permit: OwnedSemaphorePermit,
 ) -> S3Result<Response> {
     use crate::daemon::media_read::range::PreparedWholeRead;
     const EXPECTED: &str = "x-tapers-loaded-drive-round";
-    let before = metadata(s, serial, pool, path).await?;
+    let head_only = request.method() == "HEAD";
+    let (before, loaded) = if head_only {
+        (metadata(s, serial, pool, path).await?, Ok(None))
+    } else {
+        s.refresh_devices(Some(serial));
+        let names: Vec<_> = s
+            .loaded_drives
+            .iter()
+            .filter(|drive| drive.library == serial)
+            .map(|drive| drive.drive.as_str())
+            .collect();
+        let route = s.routes[serial];
+        let headers = request.headers();
+        let (resolved, loaded) = s
+            .catalog
+            .admit_loaded_object_read(
+                serial,
+                path.as_bytes(),
+                route,
+                logical_library,
+                &names,
+                |resolved| {
+                    let ResolvedPath::File {
+                        id,
+                        head,
+                        object_metadata,
+                        ..
+                    } = resolved
+                    else {
+                        return false;
+                    };
+                    let etag = tag(route.route.namespace, *id, head.version);
+                    let modified = object_metadata.as_ref().and_then(|meta| meta.modified);
+                    parse_get(headers, &etag, modified, head.size, false)
+                        .is_ok_and(|parsed| parsed.status == 200 && parsed.bounds != Some(Err(())))
+                },
+            )
+            .await
+            .map_err(catalog_error)?;
+        (object_metadata(resolved, serial, pool)?, loaded)
+    };
     let ResolvedPath::File {
         id,
         head,
@@ -1078,7 +1166,6 @@ async fn dispatch_loaded(
     else {
         unreachable!()
     };
-    let head_only = request.method() == "HEAD";
     let etag = tag(s.routes[serial].route.namespace, *id, head.version);
     let modified = object_metadata.as_ref().and_then(|meta| meta.modified);
     let parsed = parse_get(request.headers(), &etag, modified, head.size, head_only)?;
@@ -1097,38 +1184,41 @@ async fn dispatch_loaded(
         )
         .await;
     }
-    s.refresh_devices(Some(serial));
     let cold = s.recalls.contains(serial)
         && request.method() == axum::http::Method::GET
         && !request.headers().contains_key("x-tapers-forwarded");
-    let ((drive, owner), prepared) =
-        if let Some(target) = loaded_target(s, serial, copy.volume_id).await? {
-            (target, None)
-        } else if cold {
-            let namespace = s.routes[serial].route.namespace;
-            s.catalog
-                .require_cold_read_layout(namespace, *id, head)
+    let ((drive, owner), prepared) = if let Some(owner) = loaded.map_err(catalog_error)? {
+        let drive = s
+            .loaded_drives
+            .iter()
+            .find(|drive| drive.library == serial && drive.drive == owner.drive)
+            .ok_or_else(|| unavailable("目标驱动器执行器尚未就绪"))?;
+        ((drive, owner), None)
+    } else if cold {
+        let namespace = s.routes[serial].route.namespace;
+        s.catalog
+            .require_cold_read_layout(namespace, *id, head)
+            .await
+            .map_err(catalog_error)?;
+        let prepare = async {
+            if parsed.bounds.is_some() {
+                return None;
+            }
+            let (binding, checksums) = s
+                .catalog
+                .prefetch_whole_checksums(namespace, *id, head)
                 .await
-                .map_err(catalog_error)?;
-            let prepare = async {
-                if parsed.bounds.is_some() {
-                    return None;
-                }
-                let (binding, checksums) = s
-                    .catalog
-                    .prefetch_whole_checksums(namespace, *id, head)
-                    .await
-                    .ok()??;
-                PreparedWholeRead::new(binding, checksums, head.size).ok()
-            };
-            let (target, prepared) = tokio::join!(
-                wait_for_recall(s, serial, pool, copy.volume_id, None),
-                tokio::time::timeout(std::time::Duration::from_secs(1), prepare),
-            );
-            (target?, prepared.ok().flatten())
-        } else {
-            return Err(unavailable("目标卷尚未在可用驱动器中装载"));
+                .ok()??;
+            PreparedWholeRead::new(binding, checksums, head.size).ok()
         };
+        let (target, prepared) = tokio::join!(
+            wait_for_recall(s, serial, pool, copy.volume_id, None),
+            tokio::time::timeout(std::time::Duration::from_secs(1), prepare),
+        );
+        (target?, prepared.ok().flatten())
+    } else {
+        return Err(unavailable("目标卷尚未在可用驱动器中装载"));
+    };
     let local = ready_drive_node(drive, &owner)?;
     let expected = owner.claim.round.to_string();
     if request.headers().contains_key("x-tapers-forwarded")
@@ -1675,6 +1765,73 @@ fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>
 mod tests {
     use super::*;
 
+    #[test]
+    fn s3_object_metadata_is_stable_when_filesystem_attributes_materialize() {
+        use crate::managed_catalog::{
+            ContentDigest, CopyOrigin, FileHead, NodeAttributes, PhysicalCopy, VolumePlacement,
+        };
+
+        let serial = "SIM";
+        let pool = Uuid::new_v4();
+        let volume = Uuid::new_v4();
+        let published = ResolvedPath::File {
+            id: Uuid::new_v4(),
+            head: FileHead {
+                version: 1,
+                size: 1024,
+                copy_id: Uuid::new_v4(),
+            },
+            copy: Box::new(PhysicalCopy {
+                version: 1,
+                origin: CopyOrigin::FileRequest { request_epoch: 1 },
+                volume_id: volume,
+                volume_generation: 1,
+                volume_scan_id: Uuid::new_v4(),
+                ltfs_file_uid: 2,
+                size: 1024,
+                content_digest: ContentDigest::Sha256([7; 32]),
+                media: None,
+            }),
+            placement: VolumePlacement {
+                namespace: Uuid::new_v4(),
+                pool_id: pool,
+                library_serial: serial.into(),
+                barcode: "T001L8".into(),
+                volume_id: volume,
+            },
+            attributes: None,
+            object_metadata: None,
+        };
+        let mut materialized = published.clone();
+        let ResolvedPath::File { attributes, .. } = &mut materialized else {
+            unreachable!()
+        };
+        *attributes = Some(
+            NodeAttributes::new(
+                crate::ltfs::index::NodeMeta {
+                    file_uid: 2,
+                    ..Default::default()
+                },
+                vec![],
+                None,
+            )
+            .unwrap(),
+        );
+        let view = object_metadata(Some(published), serial, pool).unwrap();
+        assert_eq!(
+            object_metadata(Some(materialized.clone()), serial, pool).unwrap(),
+            view
+        );
+        let ResolvedPath::File { head, .. } = &mut materialized else {
+            unreachable!()
+        };
+        head.version += 1;
+        assert_ne!(
+            object_metadata(Some(materialized), serial, pool).unwrap(),
+            view
+        );
+    }
+
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；不访问设备"]
     async fn ordinary_s3_bucket_survives_unrelated_route_admission() {
@@ -1783,7 +1940,11 @@ mod tests {
             peers: Default::default(),
             writable: false,
             drive_writes: false,
-            requests: Arc::new(Semaphore::new(1)),
+            requests: {
+                let limit = Arc::new(RequestLimit::default());
+                limit.set(1).unwrap();
+                limit
+            },
             parent_writes: Default::default(),
             storage: Default::default(),
             member_requests: Arc::new(Semaphore::new(1)),
@@ -1846,7 +2007,7 @@ mod tests {
                 dispatch(State(unattached.clone()), head()).await.status(),
                 200
             );
-            let permit = unattached.requests.clone().try_acquire_owned().unwrap();
+            let permit = unattached.requests.acquire().unwrap();
             assert_eq!(dispatch(State(unattached), head()).await.status(), 503);
             drop(permit);
             S3_DEVICE_SNAPSHOTS.with(|count| assert_eq!(count.get(), 0));
@@ -1861,7 +2022,7 @@ mod tests {
                 .uri(format!("/{bucket}"))
                 .body(Body::empty())
                 .unwrap();
-            let permit = state.requests.clone().try_acquire_owned().unwrap();
+            let permit = state.requests.acquire().unwrap();
             dispatch_bucket_request(state, request, q, bucket.clone(), String::new(), permit).await
         };
         for (method, query) in [("HEAD", ""), ("GET", "location")] {

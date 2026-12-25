@@ -1,12 +1,14 @@
-//! Keep the original staged bytes on the accepting node until the FDB
-//! operation settles. A restart may remove ordinary FileService scratch.
+//! Recovery compatibility for sealed uploads left by earlier versions.
+//! New PUTs never create an on-disk body or queue entry.
 use crate::managed_catalog::{
     ActiveFileRequest, ActiveLibraryRoute, ManagedCatalog, PublishOutcome,
 };
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt};
 use uuid::Uuid;
 
 fn upload_directory(scratch: &Path) -> PathBuf {
@@ -35,6 +37,34 @@ pub(super) fn defer(scratch: &Path, request: &ActiveFileRequest, volume: Uuid) -
     file.sync_all()?;
     fs::rename(tmp, path.join("queued"))?;
     File::open(path)?.sync_all()
+}
+
+/// The sealed request must still be locally available. The drive actor
+/// checks FDB again on dequeue before admitting this original operation.
+pub(super) async fn defer_unadmitted(
+    catalog: &ManagedCatalog,
+    route: ActiveLibraryRoute,
+    scratch: &Path,
+    request: &ActiveFileRequest,
+    volume: Uuid,
+) -> io::Result<bool> {
+    if !matches!(catalog.active_file_attempt(request, route).await, Ok(None)) {
+        return Ok(false);
+    }
+    if !upload_directory(scratch)
+        .join(request.operation_id.to_string())
+        .is_dir()
+    {
+        return Ok(false);
+    }
+    if reopen(scratch, request)?.metadata()?.len() != request.expected_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "原上传暂存长度不匹配",
+        ));
+    }
+    defer(scratch, request, volume)?;
+    Ok(true)
 }
 
 #[derive(Default)]
@@ -107,11 +137,13 @@ impl SpoolSweep {
     }
 }
 
-pub(super) struct DriveSpool {
+#[cfg(test)]
+struct DriveSpool {
     path: PathBuf,
     retained: bool,
 }
 
+#[cfg(test)]
 impl DriveSpool {
     pub(super) fn create(scratch: &Path, operation: Uuid) -> io::Result<Self> {
         let root = upload_directory(scratch);
@@ -126,69 +158,24 @@ impl DriveSpool {
             retained: false,
         })
     }
-
-    pub(super) fn stage_member(scratch: &Path) -> io::Result<Self> {
-        // Incomplete body intake lives in FileService scratch, which is
-        // discarded on restart. The resume directory appears only after fsync.
-        let path = scratch.join(format!("archive-member-{}", Uuid::new_v4()));
-        DirBuilder::new().mode(0o700).create(&path)?;
-        Ok(Self {
-            path,
-            retained: false,
-        })
+}
+fn reopen(scratch: &Path, request: &ActiveFileRequest) -> io::Result<File> {
+    let path = upload_directory(scratch).join(request.operation_id.to_string());
+    let manifest = File::open(path.join("request.json"))?;
+    let mut bytes = Vec::new();
+    manifest.take(32 << 10).read_to_end(&mut bytes)?;
+    let saved: ActiveFileRequest = serde_json::from_slice(&bytes)?;
+    if saved != *request {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "原上传暂存身份不匹配",
+        ));
     }
+    File::open(path.join("body"))
+}
 
-    pub(super) fn seal_member(
-        mut self,
-        scratch: &Path,
-        file: File,
-        request: &ActiveFileRequest,
-    ) -> io::Result<(File, Option<Self>)> {
-        self.seal(&file, request)?;
-        self.retained = false;
-        let root = upload_directory(scratch);
-        DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(&root)?;
-        let final_path = root.join(request.operation_id.to_string());
-        match fs::rename(&self.path, &final_path) {
-            Ok(()) => {
-                self.path = final_path;
-                self.retained = true;
-                File::open(&root)?.sync_all()?;
-                File::open(root.parent().expect("spool root parent"))?.sync_all()?;
-                Ok((file, Some(self)))
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists
-                ) =>
-            {
-                Ok((Self::reopen(scratch, request)?, None))
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// A retry can read an already sealed spool without taking ownership of
-    /// its cleanup. The receiver still verifies the declared body.
-    fn reopen(scratch: &Path, request: &ActiveFileRequest) -> io::Result<File> {
-        let path = upload_directory(scratch).join(request.operation_id.to_string());
-        let manifest = File::open(path.join("request.json"))?;
-        let mut bytes = Vec::new();
-        manifest.take(32 << 10).read_to_end(&mut bytes)?;
-        let saved: ActiveFileRequest = serde_json::from_slice(&bytes)?;
-        if saved != *request {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "原上传暂存身份不匹配",
-            ));
-        }
-        File::open(path.join("body"))
-    }
-
+#[cfg(test)]
+impl DriveSpool {
     pub(super) fn body(&self) -> PathBuf {
         self.path.join("body")
     }
@@ -215,6 +202,7 @@ impl DriveSpool {
     }
 }
 
+#[cfg(test)]
 impl Drop for DriveSpool {
     fn drop(&mut self) {
         if !self.retained
@@ -224,4 +212,37 @@ impl Drop for DriveSpool {
             log::warn!("清理已结清写入暂存 {}：{error}", self.path.display());
         }
     }
+}
+
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) async fn check_interrupted_spool(
+    catalog: &ManagedCatalog,
+    route: ActiveLibraryRoute,
+    root: &Path,
+    intent: &crate::managed_catalog::ActiveFileIntent,
+    body: &[u8],
+    admitted: bool,
+) {
+    let request = intent.request();
+    let scratch = root.join(if admitted { "admitted" } else { "queued" });
+    let mut spool = DriveSpool::create(&scratch, request.operation_id).unwrap();
+    let mut file = File::create(spool.body()).unwrap();
+    file.write_all(body).unwrap();
+    spool.seal(&file, &request).unwrap();
+    assert_eq!(
+        defer_unadmitted(catalog, route, &scratch, &request, intent.volume_id)
+            .await
+            .unwrap(),
+        !admitted
+    );
+    let queued = SpoolSweep::default().scan(catalog, route, &scratch).await;
+    if admitted {
+        assert!(queued.is_none());
+    } else {
+        let queued = queued.unwrap();
+        assert_eq!(queued.request, request);
+        assert_eq!(queued.volume, intent.volume_id);
+        assert_eq!(fs::read(queued.body).unwrap(), body);
+    }
+    spool.settled();
 }

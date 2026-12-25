@@ -120,8 +120,16 @@ pub(super) fn read_fc_relative_target_port(
     dev: &dyn ScsiTransport,
     wwpn: u64,
 ) -> Result<Option<u16>> {
+    read_fc_relative_port_for_type(dev, wwpn, standard_inquiry(dev)?.peripheral_type)
+}
+
+#[cfg(feature = "fdb")]
+pub(super) fn read_fc_relative_port_for_type(
+    dev: &dyn ScsiTransport,
+    wwpn: u64,
+    kind: u8,
+) -> Result<Option<u16>> {
     let mut addressed_relative = None;
-    let kind = standard_inquiry(dev)?.peripheral_type;
     if let Some(vpd) = read_fc_port_vpd(dev, 0x83, kind)? {
         let Some((port, relative)) = fc_port_designators(&vpd[4..]) else {
             return Ok(None);

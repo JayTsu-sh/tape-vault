@@ -55,6 +55,10 @@ impl VerifiedPhysicalPlan {
         self.binding.as_ref().expect("FDB layout plan")
     }
 
+    pub(in crate::managed_catalog) fn matches_binding(&self, binding: &CopyLayoutBinding) -> bool {
+        self.binding.as_ref() == Some(binding)
+    }
+
     /// This describes provenance only; neither kind grants device access or
     /// replaces the caller's final catalog, owner and physical-head checks.
     pub fn provenance(&self) -> PhysicalPlanProvenance {
@@ -262,20 +266,56 @@ impl Iterator for PlanExtents {
     }
 }
 
+async fn require_read_plan_binding_at(
+    tr: &Transaction,
+    binding: &CopyLayoutBinding,
+    location: &BindingLocation,
+) -> Result<()> {
+    require_namespace(tr, binding.namespace).await?;
+    require_complete(tr, binding.storage(), binding.manifest).await?;
+    location.require_at(tr).await?;
+    if location.selected_binding_at(tr, binding).await?.as_ref() != Some(binding) {
+        return Err(CatalogError::Corrupt("正文临时读取计划绑定改变"));
+    }
+    Ok(())
+}
+
 impl ManagedCatalog {
-    async fn require_read_plan_binding(
+    pub(in crate::managed_catalog) async fn require_read_plan_binding(
         &self,
         binding: &CopyLayoutBinding,
         location: &BindingLocation,
     ) -> Result<()> {
         let tr = self.db.create_trx()?;
-        require_namespace(&tr, binding.namespace).await?;
-        require_complete(&tr, binding.storage(), binding.manifest).await?;
-        location.require_at(&tr).await?;
-        if location.selected_binding_at(&tr, binding).await?.as_ref() != Some(binding) {
-            return Err(CatalogError::Corrupt("正文临时读取计划绑定改变"));
-        }
-        Ok(())
+        require_read_plan_binding_at(&tr, binding, location).await
+    }
+
+    async fn read_inline_plan_chunk_at(
+        &self,
+        binding: &CopyLayoutBinding,
+        location: &BindingLocation,
+    ) -> Result<Vec<u8>> {
+        let manifest = binding.manifest;
+        let storage = binding.storage();
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        require_read_plan_binding_at(&tr, binding, location).await?;
+                        let prefix = chunk_prefix(storage, manifest);
+                        let rows = layout_chunks_at(&tr, &prefix, None, 2).await?;
+                        let mut rows = rows.into_iter();
+                        let (key, bytes) = rows.next().ok_or(MISSING_LAYOUT_CHUNK)?;
+                        require_layout_chunk(storage, manifest, 0, &key, &bytes)?;
+                        if rows.next().is_some() {
+                            return Err(EXTRA_LAYOUT_CHUNK);
+                        }
+                        Ok(bytes)
+                    }
+                    .await,
+                )
+            })
+            .await?
     }
 
     /// The caller admits this private anonymous file against its disk scratch
@@ -344,17 +384,32 @@ impl ManagedCatalog {
                 "正文读取计划要求空的私有匿名文件".into(),
             ));
         }
-        self.require_read_plan_binding(binding, location)
-            .await
-            .map_err(catalog_error)?;
+        let inline_chunk = if file.is_none()
+            && manifest.chunks == 1
+            && matches!(location, BindingLocation::Ordinary)
+        {
+            Some(
+                self.read_inline_plan_chunk_at(binding, location)
+                    .await
+                    .map_err(catalog_error)?,
+            )
+        } else {
+            self.require_read_plan_binding(binding, location)
+                .await
+                .map_err(catalog_error)?;
+            None
+        };
+        let next = u32::from(inline_chunk.is_some());
+        let chunk = inline_chunk.unwrap_or_default();
         let mut hash = Sha256::new();
         hash.update(LAYOUT_DOMAIN);
+        hash.update(&chunk);
         let mut reader = LayoutReader {
             catalog: self,
             storage: binding.storage(),
             manifest,
-            next: 0,
-            chunk: Vec::new(),
+            next,
+            chunk,
             offset: 0,
             consumed: 0,
             hash,

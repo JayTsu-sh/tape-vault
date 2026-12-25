@@ -150,6 +150,18 @@ impl Worker {
         completed: bool,
     ) {
         if !completed {
+            if let Some(error) = tracked.error()
+                && error.cdb == crate::scsi::cdb::mode_select_10(true, false, 16)
+            {
+                // The read has fenced this mode transition. The generic
+                // monitor must not issue a fresh PR on that device turn.
+                log::warn!(
+                    "驱动器 {} 块模式切换需重新隔离核验：{}",
+                    self.drive,
+                    error.message
+                );
+                return;
+            }
             self.note_tape_io(owner, permit, tracked, None).await;
             return;
         }

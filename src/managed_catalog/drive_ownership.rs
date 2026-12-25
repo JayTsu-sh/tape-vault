@@ -1547,9 +1547,15 @@ pub(super) async fn read_namespace(
     serial: &str,
     route: ActiveLibraryRoute,
 ) -> Result<Uuid> {
-    let ns = inflight_namespace(tr, serial, route).await?;
-    control::management::moves::require_readable_at(tr, ns, serial).await?;
+    control::validate_physical_serial(serial)?;
+    let ns = routing::require_expected_active_namespace(tr, serial, Some(route)).await?;
+    require_readable_at(tr, ns, serial).await?;
     Ok(ns)
+}
+
+pub(super) async fn require_readable_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<()> {
+    require_inflight_at(tr, ns, serial).await?;
+    control::management::moves::require_readable_at(tr, ns, serial).await
 }
 
 pub(super) async fn drive_namespace(
@@ -1642,13 +1648,18 @@ async fn inflight_namespace(
 ) -> Result<Uuid> {
     control::validate_physical_serial(serial)?;
     let ns = routing::require_expected_active_namespace(tr, serial, Some(route)).await?;
-    if !control::management::handoff::drive::allow_inflight(tr, ns, serial).await? {
-        return Err(CatalogError::OwnerFenced);
-    }
+    require_inflight_at(tr, ns, serial).await?;
     Ok(ns)
 }
 
-async fn require_read_role(tr: &Transaction, ns: Uuid, drive: &str) -> Result<()> {
+async fn require_inflight_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<()> {
+    if !control::management::handoff::drive::allow_inflight(tr, ns, serial).await? {
+        return Err(CatalogError::OwnerFenced);
+    }
+    Ok(())
+}
+
+pub(super) async fn require_read_role(tr: &Transaction, ns: Uuid, drive: &str) -> Result<()> {
     let policy = control::management::extensions::settings(tr, ns, drive).await?;
     if policy["enabled"] != true
         || !policy["role"]
@@ -1675,9 +1686,19 @@ pub(super) async fn require_volume(
     if placement.namespace != ns || placement.library_serial != serial {
         return Err(CatalogError::Invalid("驱动器装载卷不属于当前带库"));
     }
-    if control::logical_libraries::pool_resources_at(tr, ns, serial, placement.pool_id)
+    require_pool_read_drive_at(tr, ns, serial, placement.pool_id, &owner.drive).await
+}
+
+pub(super) async fn require_pool_read_drive_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    pool: Uuid,
+    drive: &str,
+) -> Result<()> {
+    if control::logical_libraries::pool_resources_at(tr, ns, serial, pool)
         .await?
-        .is_some_and(|resources| !resources.drives.contains(&owner.drive))
+        .is_some_and(|resources| !resources.drives.iter().any(|member| member == drive))
     {
         return Err(CatalogError::OwnerFenced);
     }
@@ -2621,7 +2642,56 @@ impl ManagedCatalog {
         control::validate_physical_serial(drive)?;
         let tr = self.db.create_trx()?;
         let ns = read_namespace(&tr, serial, route).await?;
-        Ok(current(&tr, &owner_key(ns, serial, drive))
+        Self::active_drive_read_owner_at(&tr, ns, serial, drive).await
+    }
+
+    /// Observe a bounded window of drive candidates in one read version.
+    /// Results preserve the candidate order, including absent owners.
+    pub(crate) async fn loaded_read_owners(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        drives: &[&str],
+    ) -> Result<Vec<Option<DriveReadOwner>>> {
+        if drives.is_empty() {
+            return Ok(Vec::new());
+        }
+        for drive in drives {
+            control::validate_physical_serial(drive)?;
+        }
+        let tr = self.db.create_trx()?;
+        let ns = read_namespace(&tr, serial, route).await?;
+        Self::loaded_read_owners_at(&tr, ns, serial, drives).await
+    }
+
+    pub(super) async fn loaded_read_owners_at(
+        tr: &Transaction,
+        ns: Uuid,
+        serial: &str,
+        drives: &[&str],
+    ) -> Result<Vec<Option<DriveReadOwner>>> {
+        let mut owners = Vec::with_capacity(drives.len());
+        for group in drives.chunks(8) {
+            for owner in futures_util::future::join_all(
+                group
+                    .iter()
+                    .map(|drive| Self::active_drive_read_owner_at(tr, ns, serial, drive)),
+            )
+            .await
+            {
+                owners.push(owner?);
+            }
+        }
+        Ok(owners)
+    }
+
+    async fn active_drive_read_owner_at(
+        tr: &Transaction,
+        ns: Uuid,
+        serial: &str,
+        drive: &str,
+    ) -> Result<Option<DriveReadOwner>> {
+        Ok(current(tr, &owner_key(ns, serial, drive))
             .await?
             .and_then(|record| match record.phase {
                 Phase::Reading { volume } if !record.identity_wait => Some(DriveReadOwner {
@@ -2810,4 +2880,83 @@ fn sas_registration_requires_exact_typed_receipts() {
     saved.nexus = Some(fc);
     assert!(plan(saved, &status, None).is_err());
     assert!(plan(saved, &status, Some(fc)).is_ok());
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；不访问设备"]
+async fn loaded_read_owners_preserve_order_and_exclude_paused_drives() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let namespace = Uuid::new_v4();
+    let serial = format!("LIB-{namespace}");
+    let names: Vec<_> = (0..10).map(|n| format!("DRV-{namespace}-{n}")).collect();
+    let drives: Vec<_> = names.iter().map(String::as_str).collect();
+    let route = catalog
+        .onboard_test_library_with_drives(&serial, namespace, &drives)
+        .await
+        .unwrap();
+    let volume = Uuid::new_v4();
+    let claim = DeviceClaim { node: 1, round: 10 };
+    let record = Record {
+        claim,
+        phase: Phase::Reading { volume },
+        densities: 1,
+        write_densities: 1,
+        write_after_unix_ms: None,
+        recall_mount: None,
+        identity_wait: false,
+    };
+    let tr = catalog.db.create_trx().unwrap();
+    store(&tr, &owner_key(namespace, &serial, drives[1]), record).unwrap();
+    store(
+        &tr,
+        &owner_key(namespace, &serial, drives[2]),
+        Record {
+            identity_wait: true,
+            ..record
+        },
+    )
+    .unwrap();
+    store(
+        &tr,
+        &owner_key(namespace, &serial, drives[3]),
+        Record {
+            phase: Phase::Idle,
+            ..record
+        },
+    )
+    .unwrap();
+    store(&tr, &owner_key(namespace, &serial, drives[9]), record).unwrap();
+    tr.commit().await.unwrap();
+    let owners = catalog
+        .loaded_read_owners(&serial, route, &drives)
+        .await
+        .unwrap();
+    assert_eq!(owners.len(), drives.len());
+    for (index, owner) in owners.iter().enumerate() {
+        if [1, 9].contains(&index) {
+            let owner = owner.as_ref().unwrap();
+            assert_eq!(owner.drive, drives[index]);
+            assert_eq!(owner.volume, volume);
+            assert_eq!(owner.claim, claim);
+        } else {
+            assert!(owner.is_none());
+        }
+    }
+    let mut stale = route;
+    stale.route.namespace = Uuid::new_v4();
+    assert!(
+        catalog
+            .loaded_read_owners(&serial, stale, &drives)
+            .await
+            .is_err()
+    );
+    assert!(
+        catalog
+            .loaded_read_owners(&serial, route, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

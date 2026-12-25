@@ -28,6 +28,13 @@ pub(crate) const BATCH_RECORDS: usize = 4;
 #[cfg(feature = "fdb")]
 pub(crate) const MAX_BATCH_RECORDS: usize = 4 * BATCH_RECORDS;
 
+/// A successful readback of variable-block mode on the current guarded device.
+#[cfg(feature = "fdb")]
+pub(crate) struct VariableBlockReadback {
+    epoch: u64,
+    header: u8,
+}
+
 #[cfg(feature = "fdb")]
 pub(crate) fn block_mode_rejected(error: &TapeError) -> bool {
     matches!(
@@ -157,6 +164,98 @@ impl<'a> TapeDrive<'a> {
             return Err(TapeError::Ltfs("批量写入后的实际分区或块位置不符".into()));
         }
         Ok(())
+    }
+
+    pub(crate) fn deferred_locate(&self, partition: u8, block: Option<u64>) -> Result<()> {
+        let command = match block {
+            Some(block) => cdb::locate_16(partition, block, true, false),
+            None => cdb::locate_eod_16(partition),
+        };
+        strict_deferred_transfer(self.device.execute_no_data(&command, 600_000)?, 0)
+    }
+
+    pub(crate) fn deferred_position(&self, partition: u8, block: u64) -> Result<()> {
+        let mut buf = [0u8; 20];
+        strict_deferred_transfer(
+            self.device
+                .execute_read(&cdb::read_position(), &mut buf, 10_000)?,
+            buf.len(),
+        )?;
+        if !short_position_matches(&buf, partition, block) {
+            return Err(TapeError::ReadIntegrity("延迟正文恢复实际带位不同"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn deferred_read_record(&self, buf: &mut [u8]) -> Result<()> {
+        if buf.is_empty() || buf.len() > SCSI_6_TRANSFER_MAX {
+            return Err(TapeError::ReadIntegrity("延迟正文记录长度无效"));
+        }
+        strict_deferred_transfer(
+            self.device
+                .execute_read(&cdb::read_6(false, buf.len() as u32), buf, 120_000)?,
+            buf.len(),
+        )
+    }
+
+    /// Read an index record or a positively identified current filemark.
+    pub(crate) fn deferred_read_index_record(&self, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() || buf.len() > SCSI_6_TRANSFER_MAX {
+            return Err(TapeError::ReadIntegrity("延迟索引记录长度无效"));
+        }
+        let result =
+            self.device
+                .execute_read(&cdb::read_6(false, buf.len() as u32), buf, 120_000)?;
+        let sense = &result.sense;
+        if result.status == 2 && !sense.eom {
+            if sense.filemark
+                && !sense.ili
+                && matches!(sense.current_condition(), Some((0, 0, 0 | 1)))
+                && result.transferred <= buf.len()
+            {
+                return Ok(0);
+            }
+            if sense.ili
+                && !sense.filemark
+                && sense.current_condition() == Some((0, 0, 0))
+                && let Some(info) = sense.information
+                && info > 0
+                && (info as usize) < buf.len()
+                && result.transferred == buf.len() - info as usize
+            {
+                return Ok(result.transferred);
+            }
+        }
+        strict_deferred_transfer(result, buf.len())?;
+        Ok(buf.len())
+    }
+
+    pub(crate) fn deferred_write_record(&self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() || bytes.len() > SCSI_6_TRANSFER_MAX {
+            return Err(TapeError::ReadIntegrity("延迟索引记录长度无效"));
+        }
+        strict_deferred_transfer(
+            self.device
+                .execute_write(&cdb::write_6(false, bytes.len() as u32), bytes, 120_000)?,
+            bytes.len(),
+        )
+    }
+
+    pub(crate) fn deferred_filemark(&self, count: u32, immediate: bool) -> Result<()> {
+        let command = if immediate {
+            cdb::write_filemarks_immediate(count)
+        } else {
+            cdb::write_filemarks(count)
+        };
+        strict_deferred_transfer(self.device.execute_no_data(&command, 60_000)?, 0)
+    }
+
+    pub(crate) fn deferred_body_barrier(&self) -> Result<()> {
+        strict_deferred_transfer(
+            self.device
+                .execute_no_data(&cdb::write_filemarks(0), 60_000)?,
+            0,
+        )
     }
 
     /// 用实时位置避免顺序追加之间的重复 LOCATE，不缓存设备位置。
@@ -337,17 +436,27 @@ impl<'a> TapeDrive<'a> {
             return Err(TapeError::NotReady("驱动器块描述符不可确认".into()));
         }
         let len = u32::from_be_bytes([0, data[13], data[14], data[15]]) as usize;
+        debug!(
+            "驱动器块模式 record_bytes={} buffered_mode={}",
+            len,
+            (data[3] >> 4) & 7
+        );
         Ok(Some((data[3] & 0x7f, len)))
     }
 
     #[cfg(feature = "fdb")]
     fn select_block_mode(&self, header: u8, size: usize) -> Result<Option<(u8, usize)>> {
+        self.mode_select(&Self::block_mode_parameters(header, size), false)?;
+        self.block_mode()
+    }
+
+    #[cfg(feature = "fdb")]
+    fn block_mode_parameters(header: u8, size: usize) -> [u8; 16] {
         let mut parameters = [0; 16];
         parameters[3] = header;
         parameters[7] = 8;
         parameters[13..].copy_from_slice(&(size as u32).to_be_bytes()[1..]);
-        self.mode_select(&parameters, false)?;
-        self.block_mode()
+        parameters
     }
 
     /// A previous owner may have lost access between selection and restore.
@@ -378,15 +487,46 @@ impl<'a> TapeDrive<'a> {
         ready: impl Fn() -> Result<()>,
         transfer: impl FnOnce() -> Result<T>,
     ) -> Result<Option<T>> {
+        self.with_read_session_fixed_batches(&mut None, |_, _, _, _| Ok(false), ready, transfer)
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) fn with_read_session_fixed_batches<T>(
+        &self,
+        restored: &mut Option<VariableBlockReadback>,
+        try_cached_switch: impl FnOnce(u64, &[u8], &[u8], u32) -> Result<bool>,
+        ready: impl Fn() -> Result<()>,
+        transfer: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        let previous = restored.take();
         ready()?;
-        let Some((header, size)) = self.block_mode()? else {
-            return Ok(None);
+        let cached = if let Some(previous) = previous
+            && self.device.session_epoch() == Some(previous.epoch)
+        {
+            let header = previous.header;
+            let parameters = Self::block_mode_parameters(header, BATCH_RECORD_BYTES);
+            let command = cdb::mode_select_10(true, false, parameters.len() as u16);
+            match try_cached_switch(previous.epoch, &command, &parameters, 30_000) {
+                Ok(true) => Some((header, self.block_mode())),
+                Ok(false) => None,
+                Err(error) if block_mode_rejected(&error) => Some((header, Err(error))),
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
         };
-        if size != 0 {
-            return Err(TapeError::NotReady("传输前的驱动器变长块模式未确认".into()));
-        }
-        ready()?;
-        let selected = self.select_block_mode(header, BATCH_RECORD_BYTES);
+        let (header, selected) = if let Some(cached) = cached {
+            cached
+        } else {
+            let Some((header, size)) = self.block_mode()? else {
+                return Ok(None);
+            };
+            if size != 0 {
+                return Err(TapeError::NotReady("传输前的驱动器变长块模式未确认".into()));
+            }
+            ready()?;
+            (header, self.select_block_mode(header, BATCH_RECORD_BYTES))
+        };
         if matches!(&selected, Ok(Some((observed_header, 0))) if *observed_header == header) {
             return Ok(None);
         }
@@ -399,6 +539,12 @@ impl<'a> TapeDrive<'a> {
             if selected != Some((header, BATCH_RECORD_BYTES)) {
                 return Err(TapeError::NotReady("驱动器固定块模式未获回读确认".into()));
             }
+            log::info!(
+                "驱动器块模式 record_bytes={} buffered_mode={} device={}",
+                BATCH_RECORD_BYTES,
+                (header >> 4) & 7,
+                self.device.identity(),
+            );
             transfer().map(Some)
         });
         if let Err(restore) = self.require_variable_blocks(header) {
@@ -408,6 +554,12 @@ impl<'a> TapeDrive<'a> {
                 "驱动器块模式需接管核验: {restore}，原传输错误: {:?}",
                 result.as_ref().err()
             )));
+        }
+        if result.is_ok() {
+            *restored = self
+                .device
+                .session_epoch()
+                .map(|epoch| VariableBlockReadback { epoch, header });
         }
         result
     }
@@ -723,6 +875,47 @@ impl<'a> TapeDrive<'a> {
         Ok(device_write_mode(&buf[..result.transferred])? == 1)
     }
 
+    pub(crate) fn deferred_append_only_mode(&self) -> Result<bool> {
+        let mut buf = [0u8; 128];
+        let result = match self.device.execute_read(
+            &cdb::mode_sense_10_subpage(0x10, 1, 128),
+            &mut buf,
+            30_000,
+        ) {
+            Ok(result) => result,
+            Err(TapeError::ScsiCommand {
+                status: 2,
+                sense: Some(ref sense),
+                ..
+            }) if sense.current_condition() == Some((0x05, 0x24, 0))
+                && !sense.filemark
+                && !sense.ili
+                && !sense.eom =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        let count = result.transferred;
+        if count > buf.len() {
+            return Err(TapeError::InvalidResponse {
+                expected: buf.len(),
+                actual: count,
+            });
+        }
+        strict_deferred_transfer(result, count)?;
+        Ok(device_write_mode(&buf[..count])? == 1)
+    }
+
+    pub(crate) fn deferred_allow_overwrite_current(&self, partition: u8, block: u64) -> Result<()> {
+        self.deferred_position(partition, block)?;
+        strict_deferred_transfer(
+            self.device
+                .execute_no_data(&cdb::allow_overwrite_current(partition, block), 30_000)?,
+            0,
+        )
+    }
+
     /// 一次位置绑定的覆盖授权；不自动重试，调用方必须先核验 PR 与位置。
     pub fn allow_overwrite_current(&self, partition: u8, block: u64) -> Result<()> {
         self.require_overwrite_position(partition, block)?;
@@ -947,6 +1140,29 @@ fn mode_write_protected(data: &[u8]) -> Result<bool> {
         });
     }
     Ok(data[3] & 0x80 != 0)
+}
+
+pub(crate) fn strict_deferred_transfer(
+    result: crate::scsi::device::ScsiResult,
+    expected: usize,
+) -> Result<()> {
+    let sense = &result.sense;
+    let clean = sense.received_len() == 0 || sense.current_condition() == Some((0, 0, 0));
+    if !clean || sense.ili || sense.filemark || sense.eom {
+        return Err(TapeError::ScsiCommand {
+            status: result.status,
+            sense_key: sense.sense_key,
+            asc: sense.asc,
+            ascq: sense.ascq,
+            sense: Some(Box::new(result.sense)),
+        });
+    }
+    let actual = result.transferred;
+    result.require_good()?;
+    if actual != expected {
+        return Err(TapeError::InvalidResponse { expected, actual });
+    }
+    Ok(())
 }
 
 fn short_position_matches(buf: &[u8; 20], partition: u8, block: u64) -> bool {

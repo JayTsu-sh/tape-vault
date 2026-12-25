@@ -7,6 +7,21 @@ use crate::ltfs::index::Extent;
 use crate::ltfs::volume::{BodyBatchStart, LtfsVolume};
 
 const SUBTYPE: u8 = 10;
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+mod durable;
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) use durable::{
+    DeferredBodyRecovery, PreparedDeferredMember, RecordedDeferredCheckpoint,
+    SealedDeferredCheckpoint, SettledDeferredCheckpoint,
+};
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(in crate::managed_catalog) use durable::{
+    DeferredBodySource, confirmed_deferred_member_at, deferred_body_source_at,
+};
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(in crate::managed_catalog) use durable::{
+    require_deferred_maintenance_history_at, require_history_plan_at,
+};
 
 #[derive(Clone, Debug)]
 pub(crate) struct BodyAppendAdmission {
@@ -19,6 +34,8 @@ pub(crate) struct BodyAppendAdmission {
     end_block: u64,
     reservation: crate::scsi::reservation::ReservationKey,
     original: ActiveFileIntent,
+    deferred_index: bool,
+    grouped: bool,
 }
 
 /// A successful guarded append whose exact original range and receipt match.
@@ -78,11 +95,72 @@ impl BodyAppendAdmission {
             end_block,
             reservation: start.reservation,
             original: intent.clone(),
+            deferred_index: false,
+            grouped: false,
         })
     }
 
+    /// Experimental aligned single-file admission. The different persisted
+    /// version is written in the original reservation transaction before WRITE.
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    pub(crate) fn new_deferred(
+        route: ActiveLibraryRoute,
+        batch: Uuid,
+        start: &BodyBatchStart,
+        intent: &ActiveFileIntent,
+    ) -> Result<Self> {
+        if !intent
+            .expected_size
+            .is_multiple_of(u64::from(start.block_size.max(1)))
+        {
+            return Err(CatalogError::Invalid("延迟索引仅接受完整正文记录"));
+        }
+        let mut admission = Self::new(route, batch, start, intent)?;
+        admission.deferred_index = true;
+        Ok(admission)
+    }
+
+    /// Group admission requires an immutable membership manifest, even when
+    /// only one body is ready. Legacy singleton source proof remains readable.
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    pub(crate) fn new_deferred_group(
+        route: ActiveLibraryRoute,
+        batch: Uuid,
+        start: &BodyBatchStart,
+        intent: &ActiveFileIntent,
+    ) -> Result<Self> {
+        let mut admission = Self::new_deferred(route, batch, start, intent)?;
+        admission.grouped = true;
+        Ok(admission)
+    }
+
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    pub(super) fn is_grouped(&self) -> bool {
+        self.grouped
+    }
+
+    pub(super) fn is_deferred(&self) -> bool {
+        self.deferred_index
+    }
+
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    pub(crate) fn end_block(&self) -> u64 {
+        self.end_block
+    }
+
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    pub(super) fn original(&self) -> &ActiveFileIntent {
+        &self.original
+    }
+
     fn encode(&self) -> Vec<u8> {
-        let mut value = vec![1];
+        let mut value = vec![if self.grouped {
+            3
+        } else if self.deferred_index {
+            2
+        } else {
+            1
+        }];
         value.extend_from_slice(self.batch.as_bytes());
         value.extend_from_slice(&routing::encode_active(self.route));
         active_volume::encode_index(&mut value, self.index);
@@ -94,7 +172,71 @@ impl BodyAppendAdmission {
         // The existing reservation encoding binds the complete physical and
         // logical identity, independent of the quota permit assigned by FDB.
         value.extend_from_slice(&encode(&self.original, 0));
+        if self.deferred_index {
+            let mut sha = Sha256::new();
+            sha.update(b"tape-rs/deferred-body-admission/2");
+            sha.update(record_key(&self.original));
+            sha.update(&value);
+            value.extend_from_slice(&sha.finalize());
+        }
         value
+    }
+
+    /// Recover the exact original append range from its versioned row. The
+    /// key supplies the request identity used to verify the reservation hash.
+    fn decode(bytes: &[u8], namespace: Uuid, request_epoch: u64, operation: Uuid) -> Result<Self> {
+        // Version 1: version, batch, 73-byte active route, 50-byte
+        // index identity, partition, block size, start/end, reservation.
+        const HEADER: usize = 169;
+        let corrupt = || CatalogError::Corrupt("原正文准入记录身份或范围");
+        let payload_end = match bytes.first() {
+            Some(1) => bytes.len(),
+            Some(2 | 3) => bytes.len().checked_sub(32).ok_or_else(corrupt)?,
+            _ => return Err(corrupt()),
+        };
+        if !(HEADER + 33..=HEADER + 8192).contains(&payload_end) {
+            return Err(corrupt());
+        }
+        let (original, permit) = decode(
+            &bytes[HEADER..payload_end],
+            namespace,
+            request_epoch,
+            operation,
+        )
+        .map_err(|_| corrupt())?;
+        if permit != 0 {
+            return Err(corrupt());
+        }
+        let batch = uuid_from(&bytes[1..17]).map_err(|_| corrupt())?;
+        let route = routing::decode_active(&bytes[17..90]).map_err(|_| corrupt())?;
+        let index = active_volume::decode_index(original.volume_id, &bytes[90..140])
+            .map_err(|_| corrupt())?;
+        let start = BodyBatchStart {
+            index: crate::ltfs::volume::CommittedIndexConstruct {
+                volume_uuid: index.volume_uuid,
+                generation: index.generation,
+                location: index.location,
+                sha256: index.sha256,
+                incremental: index.incremental,
+            },
+            partition: char::from(bytes[140]),
+            block_size: u32::from_be_bytes(bytes[141..145].try_into().expect("checked header")),
+            block: read_u64(&bytes[145..153]),
+            reservation: crate::scsi::reservation::ReservationKey(read_u64(&bytes[161..169])),
+        };
+        let admission = match bytes[0] {
+            1 => Self::new(route, batch, &start, &original),
+            #[cfg(any(test, feature = "hardware-fault-tests"))]
+            2 => Self::new_deferred(route, batch, &start, &original),
+            #[cfg(any(test, feature = "hardware-fault-tests"))]
+            3 => Self::new_deferred_group(route, batch, &start, &original),
+            _ => return Err(corrupt()),
+        }
+        .map_err(|_| corrupt())?;
+        if admission.end_block != read_u64(&bytes[153..161]) || admission.encode() != bytes {
+            return Err(corrupt());
+        }
+        Ok(admission)
     }
 
     pub(super) async fn require_current(
@@ -163,12 +305,160 @@ impl BodyAppendAdmission {
     }
 }
 
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) const MAX_DEFERRED_GROUP_FILES: usize = 16;
+
+/// Validate the common physical group and exact consecutive member ranges.
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(super) fn validate_ordered_group(members: &[&BodyAppendAdmission]) -> Result<()> {
+    let invalid = || CatalogError::Invalid("原延迟正文组成员、范围或执行身份不同");
+    let original = members.first().ok_or_else(invalid)?;
+    if members.len() > MAX_DEFERRED_GROUP_FILES {
+        return Err(invalid());
+    }
+    let mut end = original.start_block;
+    let mut bytes = 0u64;
+    let mut original_ids = std::collections::HashSet::new();
+    let mut file_ids = std::collections::HashSet::new();
+    let mut paths = std::collections::HashSet::new();
+    let mut ltfs_paths = std::collections::HashSet::new();
+    for member in members {
+        let intent = &member.original;
+        if member.batch != original.batch
+            || member.route != original.route
+            || member.index != original.index
+            || member.reservation != original.reservation
+            || member.partition != original.partition
+            || member.block_size != original.block_size
+            || member.start_block != end
+            || intent.namespace != original.original.namespace
+            || intent.library_serial != original.original.library_serial
+            || intent.volume_scan_id != original.original.volume_scan_id
+            || intent.pool_id != original.original.pool_id
+            || intent.owner_epoch != original.original.owner_epoch
+            || member.grouped != original.grouped
+            || member.deferred_index != original.deferred_index
+            || (members.len() > 1 && !member.is_grouped())
+            || !original_ids.insert((intent.request_epoch, intent.operation_id))
+            || !file_ids.insert(intent.file_id)
+            || !paths.insert((intent.parent, intent.name.as_slice()))
+            || !ltfs_paths.insert(intent.ltfs_path()?)
+        {
+            return Err(invalid());
+        }
+        bytes = bytes
+            .checked_add(intent.expected_size)
+            .ok_or_else(invalid)?;
+        end = member.end_block;
+    }
+    if bytes > crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn volume_prefix(intent: &ActiveFileIntent) -> Vec<u8> {
+    volume_prefix_for(intent.namespace, intent.volume_id)
+}
+
+fn volume_prefix_for(namespace: Uuid, volume: Uuid) -> Vec<u8> {
     let mut out = key(BODY_LAYOUT_KIND);
-    out.extend_from_slice(intent.namespace.as_bytes());
+    out.extend_from_slice(namespace.as_bytes());
     out.push(SUBTYPE);
-    out.extend_from_slice(intent.volume_id.as_bytes());
+    out.extend_from_slice(volume.as_bytes());
     out
+}
+
+/// Ordinary recovery must stop before issuing any physical repair command if
+/// the original volume reservation uses the deferred protocol. This check is
+/// also compiled by normal builds, which cannot decode or operate on v2.
+pub(in crate::managed_catalog) async fn require_no_deferred_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    volume: Uuid,
+) -> Result<()> {
+    if active_volume::deferred_ip_debt_at(tr, volume)
+        .await?
+        .is_some()
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    let prefix = volume_prefix_for(namespace, volume);
+    let rows = read_page(tr, &prefix, None, 2, false).await?;
+    match rows.items.as_slice() {
+        [] => Ok(()),
+        [(key, value)] if key.len() == prefix.len() + 24 && value.first() == Some(&1) => {
+            let epoch = read_u64(&key[prefix.len()..]);
+            let operation = uuid_from(&key[prefix.len() + 8..])?;
+            let admission = BodyAppendAdmission::decode(value, namespace, epoch, operation)?;
+            if admission.original.volume_id != volume {
+                return Err(CatalogError::Corrupt("正文准入卷身份不同"));
+            }
+            Ok(())
+        }
+        _ => Err(CatalogError::PoolBusy),
+    }
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+impl ManagedCatalog {
+    /// Discover the first original member of the deferred volume group under
+    /// the current writer authority. Physical order determines its leader.
+    pub(crate) async fn pending_deferred_body(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        volume: Uuid,
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) -> Result<Option<ActiveFileIntent>> {
+        let tr = self.db.create_trx()?;
+        let namespace = volume_write_binding::require_deferred_checkpoint_writer_at(
+            &tr,
+            serial,
+            route,
+            writer_epoch,
+            volume,
+            reservation,
+        )
+        .await?;
+        let prefix = volume_prefix_for(namespace, volume);
+        let rows = read_page(&tr, &prefix, None, MAX_DEFERRED_GROUP_FILES, false).await?;
+        if rows.next.is_some() {
+            return Err(CatalogError::Corrupt("原延迟正文组超过范围预算"));
+        }
+        if rows.items.is_empty() {
+            return Ok(None);
+        }
+        let mut group = Vec::with_capacity(rows.items.len());
+        for (key, value) in rows.items {
+            if key.len() != prefix.len() + 24 {
+                return Err(CatalogError::Corrupt("原正文准入卷范围记录键无效"));
+            }
+            let epoch = read_u64(&key[prefix.len()..]);
+            let op = uuid_from(&key[prefix.len() + 8..])?;
+            let original = BodyAppendAdmission::decode(&value, namespace, epoch, op)?;
+            if original.original.volume_id != volume || original.original.library_serial != serial {
+                return Err(CatalogError::Corrupt("原正文准入卷身份不同"));
+            }
+            group.push(original);
+        }
+        if group.len() == 1 && !group[0].is_deferred() {
+            return Ok(None);
+        }
+        group.sort_by_key(|member| member.start_block);
+        validate_ordered_group(&group.iter().collect::<Vec<_>>())?;
+        for member in &group {
+            let intent = &member.original;
+            let (saved, _) = matching_at(&tr, &receipt_stub(intent))
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            if saved != *intent || !claims_match(&tr, intent).await? {
+                return Err(CatalogError::Corrupt("原延迟正文准入缺少原预约"));
+            }
+        }
+        Ok(Some(group[0].original.clone()))
+    }
 }
 
 fn record_key(intent: &ActiveFileIntent) -> Vec<u8> {
@@ -176,6 +466,147 @@ fn record_key(intent: &ActiveFileIntent) -> Vec<u8> {
     out.extend_from_slice(&intent.request_epoch.to_be_bytes());
     out.extend_from_slice(intent.operation_id.as_bytes());
     out
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+async fn deferred_group_rows(
+    tr: &Transaction,
+    intent: &ActiveFileIntent,
+) -> Result<Vec<BodyAppendAdmission>> {
+    let prefix = volume_prefix(intent);
+    let rows = read_page(tr, &prefix, None, MAX_DEFERRED_GROUP_FILES, false).await?;
+    if rows.next.is_some() {
+        return Err(CatalogError::PoolBusy);
+    }
+    let mut group = Vec::with_capacity(rows.items.len());
+    for (key, value) in rows.items {
+        if key.len() != prefix.len() + 24 {
+            return Err(CatalogError::Corrupt("原延迟正文组记录键无效"));
+        }
+        let epoch = read_u64(&key[prefix.len()..]);
+        let operation = uuid_from(&key[prefix.len() + 8..])?;
+        let admission = BodyAppendAdmission::decode(&value, intent.namespace, epoch, operation)?;
+        if !admission.is_grouped() || admission.original.volume_id != intent.volume_id {
+            return Err(CatalogError::PoolBusy);
+        }
+        group.push(admission);
+    }
+    group.sort_by_key(|member| member.start_block);
+    if !group.is_empty() {
+        validate_ordered_group(&group.iter().collect::<Vec<_>>())?;
+    }
+    Ok(group)
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+fn admission_group_matches(
+    actual: &[BodyAppendAdmission],
+    expected: &[&BodyAppendAdmission],
+) -> bool {
+    actual.len() == expected.len()
+        && actual
+            .iter()
+            .zip(expected)
+            .all(|(left, right)| left.encode() == right.encode())
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(super) async fn require_exact_group_at(
+    tr: &Transaction,
+    expected: &[&BodyAppendAdmission],
+) -> Result<()> {
+    validate_ordered_group(expected)?;
+    let leader = &expected[0].original;
+    let actual = deferred_group_rows(tr, leader).await?;
+    if !admission_group_matches(&actual, expected) || !group_reservations_match(tr, leader).await? {
+        return Err(CatalogError::Corrupt("原延迟正文组预约成员不同"));
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(super) async fn require_initial_group_at(
+    tr: &Transaction,
+    expected: &[&BodyAppendAdmission],
+) -> Result<()> {
+    validate_ordered_group(expected)?;
+    let actual = deferred_group_rows(tr, &expected[0].original).await?;
+    if (!actual.is_empty() && !admission_group_matches(&actual, expected))
+        || !group_reservations_match(tr, &expected[0].original).await?
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    for member in &actual {
+        if durable::member_evidence_exists(tr, &member.original).await?
+            || tr
+                .get(&durable::group_key(&member.original), false)
+                .await?
+                .is_some()
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+    }
+    Ok(())
+}
+
+/// A rolling extension requires the entire original open group, with no
+/// already registered durable proof or immutable member manifest.
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(super) async fn require_open_group_at(
+    tr: &Transaction,
+    previous: &[&BodyAppendAdmission],
+) -> Result<()> {
+    require_exact_group_at(tr, previous).await?;
+    require_initial_group_at(tr, previous).await
+}
+
+/// The current volume generation may contain only the original members of
+/// this open deferred group, never ordinary or upgraded reservations.
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(super) async fn group_reservations_match(
+    tr: &Transaction,
+    intent: &ActiveFileIntent,
+) -> Result<bool> {
+    let group = deferred_group_rows(tr, intent).await?;
+    let rows = read_page(
+        tr,
+        &super::volume_prefix(intent.volume_id, intent.volume_generation),
+        None,
+        MAX_DEFERRED_GROUP_FILES,
+        false,
+    )
+    .await?;
+    if rows.next.is_some()
+        || rows.items.len() != group.len()
+        || !read_page(
+            tr,
+            &super::upgraded_prefix(intent.volume_id, intent.volume_generation),
+            None,
+            1,
+            false,
+        )
+        .await?
+        .items
+        .is_empty()
+    {
+        return Ok(false);
+    }
+    for member in &group {
+        let original = &member.original;
+        if !rows.items.iter().any(|(key, value)| {
+            *key == super::volume_key(original) && value.as_slice() == original.namespace.as_bytes()
+        }) || !claims_match(tr, original).await?
+        {
+            return Ok(false);
+        }
+        let Some((saved, _)) = matching_at(tr, &receipt_stub(original)).await? else {
+            return Ok(false);
+        };
+        if saved != *original {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The range read is non-snapshot: competing attempts on the same volume
@@ -186,6 +617,32 @@ pub(super) async fn require_available(
     admission: Option<&BodyAppendAdmission>,
     replay: bool,
 ) -> Result<()> {
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    if let Some(candidate) = admission.filter(|candidate| candidate.is_grouped()) {
+        let group = deferred_group_rows(tr, intent).await?;
+        if replay {
+            return group
+                .iter()
+                .any(|member| member.encode() == candidate.encode())
+                .then_some(())
+                .ok_or(CatalogError::PoolBusy);
+        }
+        let mut ordered = group.iter().collect::<Vec<_>>();
+        ordered.push(candidate);
+        validate_ordered_group(&ordered)?;
+        // Once any member has a durability record, the group is sealed
+        // against extension, even before logical publication or index sync.
+        for member in &group {
+            if tr
+                .get(&durable::key_for(&member.original), false)
+                .await?
+                .is_some()
+            {
+                return Err(CatalogError::PoolBusy);
+            }
+        }
+        return Ok(());
+    }
     let rows = read_page(tr, &volume_prefix(intent), None, 2, false).await?;
     match (rows.items.as_slice(), admission, replay) {
         ([], None, _) | ([], Some(_), false) => Ok(()),
@@ -213,7 +670,7 @@ mod tests {
     use crate::ltfs::volume::CommittedIndexConstruct;
     use crate::scsi::reservation::ReservationKey;
 
-    fn original() -> (ActiveFileIntent, ActiveLibraryRoute, BodyBatchStart) {
+    pub(super) fn original() -> (ActiveFileIntent, ActiveLibraryRoute, BodyBatchStart) {
         let namespace = Uuid::new_v4();
         let volume = Uuid::new_v4();
         let intent = ActiveFileIntent {
@@ -288,6 +745,70 @@ mod tests {
     }
 
     #[test]
+    fn original_admission_can_be_recovered_only_from_exact_versioned_row() {
+        let (intent, route, start) = original();
+        let admission = BodyAppendAdmission::new(route, Uuid::new_v4(), &start, &intent).unwrap();
+        let raw = admission.encode();
+        let decode_row = |raw: &[u8]| {
+            BodyAppendAdmission::decode(
+                raw,
+                intent.namespace,
+                intent.request_epoch,
+                intent.operation_id,
+            )
+        };
+        let recovered = decode_row(&raw).unwrap();
+        assert_eq!(recovered.encode(), raw);
+        assert_eq!(recovered.original, intent);
+        for offset in [0, 140, 141, 153, 160, 169, raw.len() - 1] {
+            let mut corrupt = raw.clone();
+            corrupt[offset] ^= 1;
+            assert!(decode_row(&corrupt).is_err(), "offset {offset}");
+        }
+        assert!(decode_row(&raw[..raw.len() - 1]).is_err());
+        assert!(
+            BodyAppendAdmission::decode(
+                &raw,
+                intent.namespace,
+                intent.request_epoch,
+                Uuid::new_v4()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn deferred_admission_version_cannot_be_reinterpreted_as_ordinary() {
+        let (mut intent, route, start) = original();
+        let batch = Uuid::new_v4();
+        assert!(BodyAppendAdmission::new_deferred(route, batch, &start, &intent).is_err());
+        intent.expected_size = u64::from(start.block_size);
+        let deferred = BodyAppendAdmission::new_deferred(route, batch, &start, &intent).unwrap();
+        let ordinary = BodyAppendAdmission::new(route, batch, &start, &intent).unwrap();
+        let decode = |raw: &[u8]| {
+            BodyAppendAdmission::decode(
+                raw,
+                intent.namespace,
+                intent.request_epoch,
+                intent.operation_id,
+            )
+        };
+        let bytes = deferred.encode();
+        assert!(decode(&bytes).unwrap().is_deferred());
+        assert!(!decode(&ordinary.encode()).unwrap().is_deferred());
+        let mut wrong = bytes.clone();
+        wrong[0] = 1;
+        assert!(decode(&wrong).is_err());
+        let mut wrong = ordinary.encode();
+        wrong[0] = 2;
+        assert!(decode(&wrong).is_err());
+        let mut wrong = bytes;
+        let last = wrong.len() - 1;
+        wrong[last] ^= 1;
+        assert!(decode(&wrong).is_err());
+    }
+
+    #[test]
     fn exact_written_extent_and_tail_must_match_original_before_upgrade() {
         use crate::ltfs::mkltfs::{MkltfsOptions, mkltfs};
         use crate::scsi::onboarding_test_fixture::{SimCartridge, SimLibrary};
@@ -346,6 +867,76 @@ mod tests {
                 .is_err()
         );
         assert_eq!(volume.append_position(), admission.end_block);
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；连续正文组成员及封存后扩展拒绝"]
+    async fn ordered_admission_group_conflicts_with_other_batches_and_sealed_members() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let (mut intent, route, mut start) = original();
+        intent.expected_size = u64::from(start.block_size);
+        let batch = Uuid::new_v4();
+        let first = BodyAppendAdmission::new_deferred_group(route, batch, &start, &intent).unwrap();
+        start.block = first.end_block;
+        let mut second_intent = intent.clone();
+        second_intent.operation_id = Uuid::new_v4();
+        second_intent.file_id = Uuid::new_v4();
+        second_intent.name = b"second".to_vec();
+        let second =
+            BodyAppendAdmission::new_deferred_group(route, batch, &start, &second_intent).unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        require_available(&tr, &intent, Some(&first), false)
+            .await
+            .unwrap();
+        store(&tr, &first);
+        require_available(&tr, &second_intent, Some(&second), false)
+            .await
+            .unwrap();
+        store(&tr, &second);
+        tr.commit().await.unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        for member in [&first, &second] {
+            require_available(&tr, &member.original, Some(member), true)
+                .await
+                .unwrap();
+        }
+        assert!(require_available(&tr, &intent, None, false).await.is_err());
+        assert!(
+            require_no_deferred_at(&tr, intent.namespace, intent.volume_id)
+                .await
+                .is_err()
+        );
+        let mut third_intent = second_intent.clone();
+        third_intent.operation_id = Uuid::new_v4();
+        third_intent.file_id = Uuid::new_v4();
+        third_intent.name = b"third".to_vec();
+        start.block = second.end_block;
+        let other =
+            BodyAppendAdmission::new_deferred_group(route, Uuid::new_v4(), &start, &third_intent)
+                .unwrap();
+        assert!(
+            require_available(&tr, &third_intent, Some(&other), false)
+                .await
+                .is_err()
+        );
+        let third =
+            BodyAppendAdmission::new_deferred_group(route, batch, &start, &third_intent).unwrap();
+        require_available(&tr, &third_intent, Some(&third), false)
+            .await
+            .unwrap();
+        // Any registered member proof seals membership against further append.
+        tr.set(&durable::key_for(&intent), b"fixture-sealed");
+        assert!(
+            require_available(&tr, &third_intent, Some(&third), false)
+                .await
+                .is_err()
+        );
+        tr.clear(&durable::key_for(&intent));
+        clear(&tr, &intent);
+        clear(&tr, &second_intent);
+        tr.commit().await.unwrap();
     }
 
     #[tokio::test]
@@ -427,3 +1018,8 @@ mod tests {
         tr.commit().await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod segments;
+#[cfg(test)]
+pub(crate) use segments::{Segment, SegmentedUpload};

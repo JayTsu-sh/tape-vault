@@ -1,6 +1,7 @@
 //! Read a logical path, current copy and physical placement at one FDB version.
 
 use super::*;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -176,6 +177,28 @@ impl ActiveReadSource {
     pub(crate) fn is_retained(&self) -> bool {
         self.ledger.is_some()
     }
+    pub(crate) async fn take_queued_body_plan(
+        &self,
+        catalog: &ManagedCatalog,
+        plans: &mut Vec<VerifiedPhysicalPlan>,
+    ) -> crate::error::Result<Option<VerifiedPhysicalPlan>> {
+        let Some(binding) = self
+            .layout_binding()
+            .filter(|_| matches!(self.location, body_layouts::BindingLocation::Ordinary))
+        else {
+            return Ok(None);
+        };
+        let Some(index) = plans.iter().position(|plan| plan.matches_binding(binding)) else {
+            return Ok(None);
+        };
+        // The extent is immutable. Its completeness and selection are not.
+        catalog
+            .require_read_plan_binding(binding, &self.location)
+            .await
+            .map_err(|error| crate::error::TapeError::Catalog(error.to_string()))?;
+        Ok(Some(plans.swap_remove(index)))
+    }
+
     pub(crate) async fn prepare_inline_body_plan(
         &self,
         catalog: &ManagedCatalog,
@@ -215,6 +238,9 @@ impl ActiveReadSource {
         &self,
         captured: &crate::ltfs::recovery::CapturedIndexSource,
     ) -> Result<(String, crate::ltfs::index::FileNode)> {
+        if matches!(self.copy().origin, CopyOrigin::DeferredBody { .. }) {
+            return Err(CatalogError::Incomplete);
+        }
         if ActiveIndexIdentity::from(captured.construct()) != self.source
             || self.baseline.as_ref().is_some_and(|identity| {
                 captured
@@ -339,6 +365,9 @@ impl ActiveReadSource {
     }
 
     pub fn plan_read(self, cache_path: &Path) -> Result<ResolvedActiveRead> {
+        if matches!(self.copy().origin, CopyOrigin::DeferredBody { .. }) {
+            return Err(CatalogError::Incomplete);
+        }
         let expected = ExpectedIndex {
             volume_uuid: self.source.volume_uuid,
             generation: self.source.generation,
@@ -378,12 +407,7 @@ pub(super) fn path_components(path: &[u8]) -> Result<Vec<&[u8]>> {
     Ok(components)
 }
 
-async fn require_pool_path_at(
-    tr: &Transaction,
-    namespace: Uuid,
-    serial: &str,
-    components: &[&[u8]],
-) -> Result<Uuid> {
+fn path_pool(components: &[&[u8]]) -> Result<Uuid> {
     let pool = components
         .first()
         .and_then(|name| std::str::from_utf8(name).ok())
@@ -393,9 +417,74 @@ async fn require_pool_path_at(
     if pool.to_string().as_bytes() != components[0] {
         return Err(CatalogError::Invalid("池 UUID 路径格式不规范"));
     }
-    control::require_pool_library(tr, namespace, pool, serial).await?;
-    control::tape_import::require_app_pool_readable(tr, namespace, pool).await?;
     Ok(pool)
+}
+
+async fn require_pool_path_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    serial: &str,
+    components: &[&[u8]],
+) -> Result<Uuid> {
+    let pool = path_pool(components)?;
+    require_readable_pool_at(tr, namespace, serial, pool).await?;
+    Ok(pool)
+}
+
+async fn require_readable_pool_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    serial: &str,
+    pool: Uuid,
+) -> Result<()> {
+    let (library, readable) = tokio::join!(
+        control::require_pool_library(tr, namespace, pool, serial),
+        control::tape_import::require_app_pool_readable(tr, namespace, pool),
+    );
+    library?;
+    readable
+}
+
+// Bound to the transaction and single loaded volume of a queued read window.
+struct QueuedVolumeScan<'a> {
+    transaction: &'a Transaction,
+    volume: Uuid,
+    scan: VolumeScan,
+    serial: String,
+}
+
+impl<'a> QueuedVolumeScan<'a> {
+    async fn capture(transaction: &'a Transaction, volume: Uuid) -> Result<Self> {
+        let (scan, serial) = require_ready_volume_with_serial(transaction, volume, None).await?;
+        Ok(Self {
+            transaction,
+            volume,
+            scan,
+            serial,
+        })
+    }
+
+    fn for_copy(&self, tr: &Transaction, copy: &PhysicalCopy) -> Result<(VolumeScan, &str)> {
+        if !std::ptr::eq(self.transaction, tr) || copy.volume_id != self.volume {
+            return Err(CatalogError::Corrupt("排队副本与已校验的卷读版本不同"));
+        }
+        Ok((self.scan, &self.serial))
+    }
+}
+
+async fn ready_scan_for_copy_at<'a>(
+    tr: &Transaction,
+    copy: &PhysicalCopy,
+    queued: Option<&'a QueuedVolumeScan<'_>>,
+) -> Result<(VolumeScan, Cow<'a, str>)> {
+    match queued {
+        Some(queued) => queued
+            .for_copy(tr, copy)
+            .map(|(scan, serial)| (scan, Cow::Borrowed(serial))),
+        None => require_ready_volume_with_serial(tr, copy.volume_id, None)
+            .await
+            .map(|(scan, serial)| (scan, Cow::Owned(serial))),
+    }
 }
 
 pub(super) async fn require_serving_copy_at(
@@ -403,18 +492,24 @@ pub(super) async fn require_serving_copy_at(
     namespace: Uuid,
     copy: &PhysicalCopy,
 ) -> Result<VolumePlacement> {
-    let baseline = require_volume_ready(tr, copy.volume_id, None).await?;
-    let placement = control::verified_placement(tr, copy.volume_id)
-        .await?
-        .ok_or(CatalogError::Corrupt("当前副本缺少卷放置"))?;
+    require_serving_copy_with_scan_at(tr, namespace, copy, None).await
+}
+
+async fn require_serving_copy_with_scan_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    copy: &PhysicalCopy,
+    queued: Option<&QueuedVolumeScan<'_>>,
+) -> Result<VolumePlacement> {
+    let (ready, placement) = tokio::join!(
+        ready_scan_for_copy_at(tr, copy, queued),
+        control::verified_placement(tr, copy.volume_id),
+    );
+    let (baseline, serial) = ready?;
+    let placement = placement?.ok_or(CatalogError::Corrupt("当前副本缺少卷放置"))?;
     if placement.namespace != namespace {
         return Err(CatalogError::Corrupt("当前副本与命名空间归属不一致"));
     }
-    let ready = tr
-        .get(&ready_volume_key(copy.volume_id), true)
-        .await?
-        .ok_or(CatalogError::Incomplete)?;
-    let (_, serial) = decode_ready_volume(&ready)?;
     if serial != placement.library_serial {
         return Err(CatalogError::Corrupt("卷扫描带库序列号与放置不一致"));
     }
@@ -438,18 +533,113 @@ pub(super) async fn require_serving_copy_at(
         if index.volume_uuid != copy.volume_id || index.generation != copy.volume_generation {
             return Err(CatalogError::Corrupt("活动副本与已观察索引不一致"));
         }
-    } else {
-        require_volume_ready(
-            tr,
-            copy.volume_id,
-            Some(VolumeScan {
-                generation: copy.volume_generation,
-                id: copy.volume_scan_id,
-            }),
-        )
-        .await?;
+    } else if baseline
+        != (VolumeScan {
+            generation: copy.volume_generation,
+            id: copy.volume_scan_id,
+        })
+    {
+        // The same transaction already verified the exact baseline above.
+        return Err(CatalogError::Incomplete);
     }
     Ok(placement)
+}
+
+// Experimental ordinary read source. Management paths still require the
+// current physical-index copy contract until the deferred checkpoint and
+// compatibility gates are implemented.
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(super) async fn deferred_serving_source_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    file: Uuid,
+    copy_id: Uuid,
+    copy: &PhysicalCopy,
+) -> Result<(
+    VolumePlacement,
+    reservation::DeferredBodySource,
+    Option<crate::ltfs::recovery::IndexSourceIdentity>,
+)> {
+    deferred_serving_source_with_scan_at(tr, namespace, file, copy_id, copy, None).await
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+async fn deferred_serving_source_with_scan_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    file: Uuid,
+    copy_id: Uuid,
+    copy: &PhysicalCopy,
+    queued: Option<&QueuedVolumeScan<'_>>,
+) -> Result<(
+    VolumePlacement,
+    reservation::DeferredBodySource,
+    Option<crate::ltfs::recovery::IndexSourceIdentity>,
+)> {
+    let (ready, placement, deferred) = tokio::join!(
+        ready_scan_for_copy_at(tr, copy, queued),
+        control::verified_placement(tr, copy.volume_id),
+        reservation::deferred_body_source_at(tr, namespace, file, copy_id, copy),
+    );
+    let (scan, serial) = ready?;
+    let placement = placement?.ok_or(CatalogError::Incomplete)?;
+    let deferred = deferred?;
+    if placement.namespace != namespace
+        || placement.library_serial != serial
+        || deferred.receipt.library_serial != serial
+        || deferred.receipt.pool_id != Some(placement.pool_id)
+        || routing::require_active_namespace(tr, &serial).await? != namespace
+        || copy.volume_scan_id != scan.id
+        || deferred.baseline.generation < scan.generation
+    {
+        return Err(CatalogError::Corrupt("延迟正文来源卷、扫描或活动路由不同"));
+    }
+    let (index, baseline) = if deferred.baseline.generation == scan.generation {
+        let identity = index_evidence::require_identity(tr, copy.volume_id, scan).await?;
+        (ActiveIndexIdentity::from(identity.head()), Some(identity))
+    } else {
+        let index = active_volume::observed_deferred_base_at(
+            tr,
+            &serial,
+            copy.volume_id,
+            deferred.baseline.generation,
+        )
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+        (index, None)
+    };
+    if index != deferred.baseline {
+        return Err(CatalogError::Corrupt("延迟正文来源的原物理基线不同"));
+    }
+    let raw_node = tr
+        .get(&node_key(namespace, file), false)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let node = decode_node(&raw_node)?;
+    let raw_reverse = tr
+        .get(
+            &volume_key(
+                copy.volume_id,
+                copy.volume_scan_id,
+                namespace,
+                file,
+                copy_id,
+            ),
+            false,
+        )
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let mut expected_reverse = copy.version.to_be_bytes().to_vec();
+    expected_reverse.extend_from_slice(&receipt_fingerprint(&deferred.receipt));
+    if node.kind != NodeKind::File
+        || node.parent != deferred.receipt.parent
+        || node.name != deferred.receipt.name
+        || node.attributes.as_ref().map(NodeAttributes::digest) != deferred.receipt.metadata_digest
+        || raw_reverse.as_ref() != expected_reverse
+    {
+        return Err(CatalogError::Corrupt("延迟正文原发布 inode 或卷倒排不同"));
+    }
+    Ok((placement, deferred, baseline))
 }
 
 impl ManagedCatalog {
@@ -488,6 +678,9 @@ impl ManagedCatalog {
         let ResolvedPath::File { ref copy, .. } = resolved else {
             return Err(CatalogError::Invalid("目录不能作为普通文件读取"));
         };
+        if matches!(copy.origin, CopyOrigin::DeferredBody { .. }) {
+            return Err(CatalogError::Incomplete);
+        }
         let scan = VolumeScan {
             generation: copy.volume_generation,
             id: copy.volume_scan_id,
@@ -536,14 +729,25 @@ impl ManagedCatalog {
         cache_path: &Path,
         owner: Option<(ActiveLibraryRoute, u64)>,
     ) -> Result<Option<ResolvedActiveRead>> {
-        self.resolve_active_read_source_at(
-            serial,
-            path,
-            owner.map(|(route, round)| (route, ReadCatalogFence::Library(round))),
-        )
-        .await?
-        .map(|source| source.plan_read(cache_path))
-        .transpose()
+        let Some(source) = self
+            .resolve_active_read_source_at(
+                serial,
+                path,
+                owner.map(|(route, round)| (route, ReadCatalogFence::Library(round))),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        #[cfg(any(test, feature = "hardware-fault-tests"))]
+        if matches!(source.copy().origin, CopyOrigin::DeferredBody { .. }) {
+            let layout = source
+                .body_layout(self, body_layouts::MAX_READ_LAYOUT_BYTES)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            return source.plan_from_layout(&layout).map(Some);
+        }
+        source.plan_read(cache_path).map(Some)
     }
 
     /// Resolve the published file and exact index source before a local cache
@@ -578,6 +782,113 @@ impl ManagedCatalog {
         .await
     }
 
+    /// Physical order hints for a bounded prefix of pending whole GETs.
+    /// Resolve the objects at one catalog version, retaining the verified
+    /// prefix of a wider window when at least the default window succeeded.
+    /// Each executor still
+    /// performs ordinary admission and verifies its own current body plan.
+    pub(crate) async fn queued_read_plans(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: &DriveReadOwner,
+        pool: Uuid,
+        requests: &[(&str, (Uuid, u64), u64)],
+        budget: (u64, tokio::time::Instant),
+    ) -> Option<Vec<VerifiedPhysicalPlan>> {
+        if requests.is_empty() || requests.len() > QUEUED_READ_WINDOW {
+            return None;
+        }
+        use futures_util::stream::{FuturesOrdered, StreamExt};
+        let requested = requests.len();
+        let mut plans = Vec::with_capacity(requested);
+        let (maximum_bytes, deadline) = budget;
+        let _ = tokio::time::timeout_at(deadline, async {
+            let tr = self.db.create_trx().ok()?;
+            let (namespace, scan) = tokio::try_join!(
+                drive_ownership::require_at(&tr, serial, route, owner),
+                QueuedVolumeScan::capture(&tr, owner.volume),
+            )
+            .ok()?;
+            require_readable_pool_at(&tr, namespace, serial, pool)
+                .await
+                .ok()?;
+            let mut pending: FuturesOrdered<_> = requests
+                .iter()
+                .map(|&(path, object, length)| {
+                    let tr = &tr;
+                    let scan = &scan;
+                    async move {
+                        let components = path_components(path.as_bytes()).ok()?;
+                        if path_pool(&components).ok()? != pool {
+                            return None;
+                        }
+                        let resolved = resolve_read_path_with_scan_at(
+                            tr,
+                            namespace,
+                            components,
+                            false,
+                            Some(scan),
+                        )
+                        .await
+                        .ok()??;
+                        let ResolvedPath::File {
+                            id,
+                            ref head,
+                            ref copy,
+                            ref placement,
+                            ..
+                        } = resolved
+                        else {
+                            return None;
+                        };
+                        if (id, head.version) != object
+                            || head.size != length
+                            || copy.volume_id != owner.volume
+                            || placement.pool_id != pool
+                            || placement.library_serial != serial
+                            || copy.media.is_some()
+                            || !matches!(copy.content_digest, ContentDigest::Sha256(_))
+                        {
+                            return None;
+                        }
+                        let source = read_source_core_at(
+                            tr,
+                            serial,
+                            path.as_bytes(),
+                            resolved,
+                            None,
+                            Some(scan),
+                        )
+                        .await
+                        .ok()?;
+                        if source.needs_marker_upgrade() {
+                            return None;
+                        }
+                        body_layouts::require_copy_not_quarantined_at(tr, source.layout_binding()?)
+                            .await
+                            .ok()?;
+                        source
+                            .prepare_inline_body_plan(self, maximum_bytes)
+                            .await
+                            .ok()?
+                    }
+                })
+                .collect();
+            // Preserve completed FIFO evidence if a later lookup fails or
+            // the shared deadline expires. Each plan binds immutable data.
+            while let Some(Some(plan)) = pending.next().await {
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                plans.push(plan);
+            }
+            Some(())
+        })
+        .await;
+        (plans.len() >= requested.min(DEFAULT_QUEUED_READ_WINDOW)).then_some(plans)
+    }
+
     async fn resolve_active_read_source_at(
         &self,
         serial: &str,
@@ -592,8 +903,68 @@ impl ManagedCatalog {
         } else {
             routing::require_active_namespace(&tr, serial).await?
         };
-        require_pool_path_at(&tr, namespace, serial, &components).await?;
-        let Some(resolved) = resolve_active_path_at(&tr, namespace, components).await? else {
+        let source = Self::active_read_source_at(
+            &tr,
+            namespace,
+            serial,
+            path,
+            components,
+            owner.map(|(_, fence)| fence),
+        )
+        .await?;
+        drop(tr);
+        self.hydrate_read_source(namespace, source).await
+    }
+
+    /// Read the current source, volume head and drive fence from one snapshot.
+    pub(crate) async fn closing_loaded_read_snapshot(
+        &self,
+        serial: &str,
+        path: &[u8],
+        barcode: &str,
+        route: ActiveLibraryRoute,
+        owner: &DriveReadOwner,
+    ) -> Result<(Option<ActiveReadSource>, Option<ActiveLoadedVolumeHead>)> {
+        control::validate_physical_serial(serial)?;
+        let components = path_components(path)?;
+        let tr = self.db.create_trx()?;
+        let fence = ReadCatalogFence::Drive(owner);
+        let namespace = fence.namespace(&tr, serial, route).await?;
+        let (source, head) = tokio::try_join!(
+            Self::active_read_source_at(&tr, namespace, serial, path, components, Some(fence)),
+            Self::loaded_volume_head_at(&tr, serial, barcode, namespace, fence),
+        )?;
+        drop(tr);
+        // Immutable attribute blobs are verified against the reference
+        // selected by the snapshot before comparing the resulting source.
+        Ok((self.hydrate_read_source(namespace, source).await?, head))
+    }
+
+    async fn hydrate_read_source(
+        &self,
+        namespace: Uuid,
+        source: Option<ActiveReadSource>,
+    ) -> Result<Option<ActiveReadSource>> {
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        let resolved = self
+            .hydrate_resolved(namespace, Some(source.resolved))
+            .await?
+            .expect("resolved path");
+        Ok(Some(ActiveReadSource { resolved, ..source }))
+    }
+
+    async fn active_read_source_at(
+        tr: &Transaction,
+        namespace: Uuid,
+        serial: &str,
+        path: &[u8],
+        components: Vec<&[u8]>,
+        fence: Option<ReadCatalogFence<'_>>,
+    ) -> Result<Option<ActiveReadSource>> {
+        require_pool_path_at(tr, namespace, serial, &components).await?;
+        let Some(resolved) = resolve_read_path_at(tr, namespace, components, true).await? else {
             return Ok(None);
         };
         let ResolvedPath::File {
@@ -614,16 +985,10 @@ impl ManagedCatalog {
         if placement.library_serial != serial {
             return Err(CatalogError::Corrupt("活动文件副本与带库路由不一致"));
         }
-        if let Some((_, fence)) = owner {
+        if let Some(fence) = fence {
             fence.require_volume(copy.volume_id)?;
         }
-        let source = read_source_at(&tr, serial, path, resolved).await?;
-        drop(tr);
-        let resolved = self
-            .hydrate_resolved(namespace, Some(source.resolved))
-            .await?
-            .expect("resolved path");
-        Ok(Some(ActiveReadSource { resolved, ..source }))
+        read_source_at(tr, serial, path, resolved).await.map(Some)
     }
 
     /// Finish only the original published SDK overlay. Its actual saved page
@@ -756,8 +1121,89 @@ impl ManagedCatalog {
         let tr = self.db.create_trx()?;
         let namespace =
             routing::require_expected_active_namespace(&tr, serial, Some(expected)).await?;
-        let pool = require_pool_path_at(&tr, namespace, serial, &components).await?;
-        let resolved = resolve_active_path_at_mode(&tr, namespace, components, false).await?;
+        Self::active_metadata_at(&tr, namespace, serial, components).await
+    }
+
+    /// Obtain ordinary GET metadata and, when present, its qualified loaded
+    /// owner from the same snapshot. Responses without a body skip drive
+    /// admission.
+    pub(crate) async fn admit_loaded_object_read(
+        &self,
+        serial: &str,
+        path: &[u8],
+        route: ActiveLibraryRoute,
+        logical_library: Option<Uuid>,
+        drives: &[&str],
+        needs_drive: impl FnOnce(&ResolvedPath) -> bool,
+    ) -> Result<(Option<ResolvedPath>, Result<Option<DriveReadOwner>>)> {
+        control::validate_physical_serial(serial)?;
+        let components = path_components(path)?;
+        let pool = path_pool(&components)?;
+        let tr = self.db.create_trx()?;
+        let namespace =
+            routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        let ((), metadata) = tokio::try_join!(
+            control::logical_libraries::require_business_pool_scope_at(
+                &tr,
+                namespace,
+                serial,
+                pool,
+                logical_library
+            ),
+            Self::active_metadata_at(&tr, namespace, serial, components),
+        )?;
+        if drives.is_empty() || !metadata.as_ref().is_some_and(needs_drive) {
+            return Ok((metadata, Ok(None)));
+        }
+        let loaded = async {
+            let Some(ResolvedPath::File {
+                copy, placement, ..
+            }) = &metadata
+            else {
+                return Ok(None);
+            };
+            for drive in drives {
+                control::validate_physical_serial(drive)?;
+            }
+            drive_ownership::require_readable_at(&tr, namespace, serial).await?;
+            let mut matching = Self::loaded_read_owners_at(&tr, namespace, serial, drives)
+                .await?
+                .into_iter()
+                .flatten()
+                .filter(|owner| owner.volume == copy.volume_id);
+            let Some(owner) = matching.next() else {
+                return Ok(None);
+            };
+            if matching.next().is_some() {
+                return Err(CatalogError::Corrupt("目标卷出现多台驱动器绑定"));
+            }
+            if placement.namespace != namespace {
+                return Err(CatalogError::Corrupt("已装载卷的副本不属于当前命名空间"));
+            }
+            tokio::try_join!(
+                drive_ownership::require_read_role(&tr, namespace, &owner.drive),
+                drive_ownership::require_pool_read_drive_at(
+                    &tr,
+                    namespace,
+                    serial,
+                    placement.pool_id,
+                    &owner.drive
+                )
+            )?;
+            Ok(Some(owner))
+        }
+        .await;
+        Ok((metadata, loaded))
+    }
+
+    async fn active_metadata_at(
+        tr: &Transaction,
+        namespace: Uuid,
+        serial: &str,
+        components: Vec<&[u8]>,
+    ) -> Result<Option<ResolvedPath>> {
+        let pool = require_pool_path_at(tr, namespace, serial, &components).await?;
+        let resolved = resolve_read_path_at(tr, namespace, components, false).await?;
         if let Some(ResolvedPath::File { placement, .. }) = &resolved
             && (placement.pool_id != pool || placement.library_serial != serial)
         {
@@ -784,7 +1230,7 @@ impl ManagedCatalog {
         let namespace =
             routing::require_expected_active_namespace(&tr, serial, Some(expected)).await?;
         let pool = require_pool_path_at(&tr, namespace, serial, &components).await?;
-        let resolved = resolve_active_path_at(&tr, namespace, components).await?;
+        let resolved = resolve_read_path_at(&tr, namespace, components, true).await?;
         if let Some(ResolvedPath::File { placement, .. }) = &resolved
             && (placement.pool_id != pool || placement.library_serial != serial)
         {
@@ -821,7 +1267,7 @@ impl ManagedCatalog {
         if expected.is_some() {
             require_pool_path_at(&tr, namespace, serial, &components).await?;
         }
-        let resolved = resolve_active_path_at(&tr, namespace, components).await?;
+        let resolved = resolve_read_path_at(&tr, namespace, components, true).await?;
         drop(tr);
         self.hydrate_resolved(namespace, resolved).await
     }
@@ -986,6 +1432,64 @@ fn plan_read(
     })
 }
 
+// The deterministic pool root supplies speculative lookup keys only. The
+// live directory edge, inode and directory head still decide which leaf
+// result is admissible in the same read version.
+pub(super) async fn resolve_read_path_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    components: Vec<&[u8]>,
+    load_attributes: bool,
+) -> Result<Option<ResolvedPath>> {
+    resolve_read_path_with_scan_at(tr, namespace, components, load_attributes, None).await
+}
+
+async fn resolve_read_path_with_scan_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    components: Vec<&[u8]>,
+    load_attributes: bool,
+    queued: Option<&QueuedVolumeScan<'_>>,
+) -> Result<Option<ResolvedPath>> {
+    if let [pool_name, name] = components.as_slice()
+        && let Ok(pool) = Uuid::try_parse_ascii(pool_name)
+    {
+        let hint = import_materialize::import_inode(namespace, pool, "/");
+        let (parent, leaf) = tokio::join!(
+            resolve_path_at_mode(tr, namespace, vec![*pool_name], true, false),
+            resolve_read_child_at(tr, namespace, hint, name, load_attributes, queued),
+        );
+        return match parent? {
+            Some(ResolvedPath::Directory { id, .. }) if id == hint => leaf,
+            Some(ResolvedPath::Directory { id, .. }) => {
+                resolve_read_child_at(tr, namespace, id, name, load_attributes, queued).await
+            }
+            Some(ResolvedPath::File { .. }) => Err(CatalogError::Invalid("路径中间分量不是目录")),
+            None => Ok(None),
+        };
+    }
+    resolve_active_path_with_scan_at(tr, namespace, components, load_attributes, queued).await
+}
+
+async fn resolve_read_child_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    parent: Uuid,
+    name: &[u8],
+    load_attributes: bool,
+    queued: Option<&QueuedVolumeScan<'_>>,
+) -> Result<Option<ResolvedPath>> {
+    if let Some(candidate) =
+        published_target_at(tr, namespace, parent, name, load_attributes).await?
+    {
+        return Ok(Some(candidate));
+    }
+    let Some((id, node)) = path_child_at(tr, namespace, parent, name, true).await? else {
+        return Ok(None);
+    };
+    resolve_node_at(tr, namespace, id, node, true, queued).await
+}
+
 pub(super) async fn resolve_active_path_at(
     tr: &Transaction,
     namespace: Uuid,
@@ -1000,6 +1504,16 @@ pub(super) async fn resolve_active_path_at_mode(
     components: Vec<&[u8]>,
     load_attributes: bool,
 ) -> Result<Option<ResolvedPath>> {
+    resolve_active_path_with_scan_at(tr, namespace, components, load_attributes, None).await
+}
+
+async fn resolve_active_path_with_scan_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    components: Vec<&[u8]>,
+    load_attributes: bool,
+    queued: Option<&QueuedVolumeScan<'_>>,
+) -> Result<Option<ResolvedPath>> {
     if let Some((&name, parents)) = components.split_last() {
         let parent = resolve_path_at_mode(tr, namespace, parents.to_vec(), true, false).await?;
         let parent = match parent {
@@ -1009,13 +1523,9 @@ pub(super) async fn resolve_active_path_at_mode(
             }
             None => return Ok(None),
         };
-        if let Some(candidate) =
-            published_target_at(tr, namespace, parent, name, load_attributes).await?
-        {
-            return Ok(Some(candidate));
-        }
+        return resolve_read_child_at(tr, namespace, parent, name, load_attributes, queued).await;
     }
-    resolve_path_at_mode(tr, namespace, components, true, load_attributes).await
+    resolve_path_with_scan_at(tr, namespace, components, true, queued).await
 }
 
 pub(super) async fn published_receipt_at(
@@ -1023,9 +1533,9 @@ pub(super) async fn published_receipt_at(
     namespace: Uuid,
     locator: active_batch::TargetLocator,
 ) -> Result<Option<(CommitReceipt, VolumePlacement)>> {
-    if !active_batch::published_at(tr, locator).await? {
+    let Some(prepared_digest) = active_batch::published_index_digest_at(tr, locator).await? else {
         return Ok(None);
-    }
+    };
     let mut intent_key = requests::epoch_prefix(b'I', namespace, locator.request_epoch);
     intent_key.extend_from_slice(locator.operation.as_bytes());
     let intent = tr
@@ -1052,27 +1562,25 @@ pub(super) async fn published_receipt_at(
     {
         return Err(CatalogError::Corrupt("已发布活动目标与批次或路由不一致"));
     }
-    let (observed_batch, index) = active_volume::observed_batch_at(
-        tr,
-        &receipt.library_serial,
-        locator.volume,
-        locator.generation,
-    )
-    .await?
-    .ok_or(CatalogError::Corrupt("已发布活动目标缺少物理索引证据"))?;
-    let proof = tr
-        .get(
-            &active_batch::prepared_batch_key(locator.volume, locator.generation),
-            true,
+    let index_proof = async {
+        let (observed_batch, index) = active_volume::observed_batch_at(
+            tr,
+            &receipt.library_serial,
+            locator.volume,
+            locator.generation,
         )
         .await?
-        .ok_or(CatalogError::Corrupt("已发布活动目标缺少准备证明"))?;
-    if observed_batch != locator.batch_id || proof[81..] != index.sha256 {
-        return Err(CatalogError::Corrupt("已发布活动目标索引摘要不一致"));
-    }
-    let placement = control::verified_placement(tr, locator.volume)
-        .await?
-        .ok_or(CatalogError::Corrupt("已发布活动目标缺少卷放置"))?;
+        .ok_or(CatalogError::Corrupt("已发布活动目标缺少物理索引证据"))?;
+        if observed_batch != locator.batch_id || prepared_digest != index.sha256 {
+            return Err(CatalogError::Corrupt("已发布活动目标索引摘要不一致"));
+        }
+        Ok(())
+    };
+    let ((), placement) = tokio::try_join!(index_proof, async {
+        // Preserve the physical proof's priority over placement errors.
+        Ok(control::verified_placement(tr, locator.volume).await)
+    })?;
+    let placement = placement?.ok_or(CatalogError::Corrupt("已发布活动目标缺少卷放置"))?;
     if placement.namespace != namespace || placement.library_serial != receipt.library_serial {
         return Err(CatalogError::Corrupt("已发布活动目标卷放置不一致"));
     }
@@ -1422,7 +1930,17 @@ pub(super) async fn resolve_path_at_mode(
     namespace: Uuid,
     components: Vec<&[u8]>,
     snapshot: bool,
-    load_attributes: bool,
+    _load_attributes: bool,
+) -> Result<Option<ResolvedPath>> {
+    resolve_path_with_scan_at(tr, namespace, components, snapshot, None).await
+}
+
+async fn resolve_path_with_scan_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    components: Vec<&[u8]>,
+    snapshot: bool,
+    queued: Option<&QueuedVolumeScan<'_>>,
 ) -> Result<Option<ResolvedPath>> {
     require_namespace_readable(tr, namespace).await?;
     if tr
@@ -1446,31 +1964,56 @@ pub(super) async fn resolve_path_at_mode(
         if node.kind != NodeKind::Directory {
             return Err(CatalogError::Invalid("路径中间分量不是目录"));
         }
-        let Some(child) = tr
-            .get(&child_key(namespace, id, component), snapshot)
-            .await?
+        let Some((child_id, child_node)) =
+            path_child_at(tr, namespace, id, component, snapshot).await?
         else {
-            if requests::prefix_has_rows(tr, &unavailable_volume_prefix(namespace)).await? {
-                return Err(CatalogError::Incomplete);
-            }
             return Ok(None);
         };
-        let child_id = uuid_from(&child)?;
-        if child_id.is_nil() {
-            return Err(CatalogError::Corrupt("目录项指向根节点"));
-        }
-        let raw = tr
-            .get(&node_key(namespace, child_id), snapshot)
-            .await?
-            .ok_or(CatalogError::Corrupt("目录项指向缺失 inode"))?;
-        let child_node = decode_node(&raw)?;
-        if child_node.parent != id || child_node.name != component {
-            return Err(CatalogError::Corrupt("目录项与 inode 不一致"));
-        }
         id = child_id;
         node = child_node;
     }
-    let _ = load_attributes;
+    resolve_node_at(tr, namespace, id, node, snapshot, queued).await
+}
+
+async fn path_child_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    parent: Uuid,
+    name: &[u8],
+    snapshot: bool,
+) -> Result<Option<(Uuid, Node)>> {
+    let Some(child) = tr
+        .get(&child_key(namespace, parent, name), snapshot)
+        .await?
+    else {
+        if requests::prefix_has_rows(tr, &unavailable_volume_prefix(namespace)).await? {
+            return Err(CatalogError::Incomplete);
+        }
+        return Ok(None);
+    };
+    let child_id = uuid_from(&child)?;
+    if child_id.is_nil() {
+        return Err(CatalogError::Corrupt("目录项指向根节点"));
+    }
+    let raw = tr
+        .get(&node_key(namespace, child_id), snapshot)
+        .await?
+        .ok_or(CatalogError::Corrupt("目录项指向缺失 inode"))?;
+    let child_node = decode_node(&raw)?;
+    if child_node.parent != parent || child_node.name != name {
+        return Err(CatalogError::Corrupt("目录项与 inode 不一致"));
+    }
+    Ok(Some((child_id, child_node)))
+}
+
+async fn resolve_node_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    id: Uuid,
+    node: Node,
+    snapshot: bool,
+    queued: Option<&QueuedVolumeScan<'_>>,
+) -> Result<Option<ResolvedPath>> {
     if node.kind == NodeKind::Directory {
         if tr.get(&head_key(namespace, id), snapshot).await?.is_some() {
             return Err(CatalogError::Corrupt("目录存在文件 head"));
@@ -1503,7 +2046,16 @@ pub(super) async fn resolve_path_at_mode(
             "文件 head 与物理副本版本或长度不一致",
         ));
     }
-    let placement = require_serving_copy_at(tr, namespace, &copy).await?;
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    let placement = if matches!(copy.origin, CopyOrigin::DeferredBody { .. }) {
+        deferred_serving_source_with_scan_at(tr, namespace, id, head.copy_id, &copy, queued)
+            .await?
+            .0
+    } else {
+        require_serving_copy_with_scan_at(tr, namespace, &copy, queued).await?
+    };
+    #[cfg(not(any(test, feature = "hardware-fault-tests")))]
+    let placement = require_serving_copy_with_scan_at(tr, namespace, &copy, queued).await?;
     let scan = VolumeScan {
         generation: copy.volume_generation,
         id: copy.volume_scan_id,
@@ -1541,7 +2093,7 @@ pub(super) async fn read_source_at(
     path: &[u8],
     resolved: ResolvedPath,
 ) -> Result<ActiveReadSource> {
-    read_source_core_at(tr, serial, path, resolved, None).await
+    read_source_core_at(tr, serial, path, resolved, None, None).await
 }
 pub(super) async fn read_retained_source_at(
     tr: &Transaction,
@@ -1551,14 +2103,15 @@ pub(super) async fn read_retained_source_at(
     authority: RetainedLedgerAuthority,
 ) -> Result<ActiveReadSource> {
     authority.require_at(tr, authority.owner()).await?;
-    read_source_core_at(tr, serial, path, resolved, Some(authority)).await
+    read_source_core_at(tr, serial, path, resolved, Some(authority), None).await
 }
-pub(super) async fn read_source_core_at(
+async fn read_source_core_at(
     tr: &Transaction,
     serial: &str,
     path: &[u8],
     resolved: ResolvedPath,
     ledger: Option<RetainedLedgerAuthority>,
+    queued: Option<&QueuedVolumeScan<'_>>,
 ) -> Result<ActiveReadSource> {
     let ResolvedPath::File {
         id,
@@ -1573,7 +2126,55 @@ pub(super) async fn read_source_core_at(
     if placement.library_serial != serial || copy.media.as_ref().is_some_and(|m| m.native_symlink) {
         return Err(CatalogError::Invalid("读取来源带库不符或为原生符号链接"));
     }
-    let baseline = require_volume_ready(tr, copy.volume_id, None).await?;
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    if matches!(copy.origin, CopyOrigin::DeferredBody { .. }) {
+        if ledger.is_some() {
+            return Err(CatalogError::Invalid("延迟正文欠账尚不支持保留账本读取"));
+        }
+        let (actual_placement, deferred, baseline) = deferred_serving_source_with_scan_at(
+            tr,
+            placement.namespace,
+            id,
+            head.copy_id,
+            copy,
+            queued,
+        )
+        .await?;
+        let binding = body_layouts::binding_at(tr, placement.namespace, id, head.copy_id)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let raw = tr
+            .get(&copy_key(placement.namespace, id, head.copy_id), false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        if actual_placement != *placement
+            || decode_copy(&raw)? != **copy
+            || !body_layouts::has_required_copy_at(tr, placement.namespace, id, head.copy_id)
+                .await?
+            || !binding.matches_copy(
+                placement.namespace,
+                id,
+                head.copy_id,
+                copy,
+                deferred.baseline,
+            )
+            || !binding.matches_deferred(&deferred)?
+        {
+            return Err(CatalogError::Corrupt("延迟正文发布副本或必需布局不同"));
+        }
+        return Ok(ActiveReadSource {
+            resolved,
+            path: path.to_vec(),
+            layout: Some(binding),
+            marker_upgrade: false,
+            snapshot: None,
+            location: body_layouts::BindingLocation::Ordinary,
+            ledger: None,
+            source: deferred.baseline,
+            baseline,
+        });
+    }
+    let (baseline, _) = ready_scan_for_copy_at(tr, copy, queued).await?;
     if copy.volume_scan_id != baseline.id || copy.volume_generation < baseline.generation {
         return Err(CatalogError::Corrupt("活动文件副本与导入基线不一致"));
     }
@@ -1593,21 +2194,29 @@ pub(super) async fn read_source_core_at(
     };
 
     let original_baseline = baseline_source.clone();
-    let global = body_layouts::binding_at(tr, placement.namespace, id, head.copy_id).await?;
-    let marker_upgrade = global.is_some()
-        && !body_layouts::has_required_copy_at(tr, placement.namespace, id, head.copy_id).await?;
-    if global.is_none() || marker_upgrade {
-        if let Some((locator, receipt, _)) =
-            published_file_receipt_at(tr, placement.namespace, id).await?
-        {
-            if receipt.copy_id == head.copy_id {
-                active_batch::require_declared_layout_at(tr, locator, &receipt, source).await?;
+    let layout = async {
+        let (global, required) =
+            body_layouts::binding_with_requirement_at(tr, placement.namespace, id, head.copy_id)
+                .await?;
+        let marker_upgrade = global.is_some() && !required;
+        if global.is_none() || marker_upgrade {
+            if let Some((locator, receipt, _)) =
+                published_file_receipt_at(tr, placement.namespace, id).await?
+            {
+                if receipt.copy_id == head.copy_id {
+                    active_batch::require_declared_layout_at(tr, locator, &receipt, source).await?;
+                }
             }
         }
-    }
-    let raw_copy = tr
-        .get(&copy_key(placement.namespace, id, head.copy_id), false)
-        .await?;
+        Ok::<_, CatalogError>((global, marker_upgrade))
+    };
+    let ((global, marker_upgrade), raw_copy) = tokio::try_join!(layout, async {
+        // The layout and publication checks take precedence over a copy read error.
+        Ok(tr
+            .get(&copy_key(placement.namespace, id, head.copy_id), false)
+            .await)
+    })?;
+    let raw_copy = raw_copy?;
     if let Some(authority) = &ledger {
         if !authority.matches_selection(placement.namespace, id, head, copy) {
             return Err(CatalogError::Corrupt("保留读取与原 child 选择不同"));

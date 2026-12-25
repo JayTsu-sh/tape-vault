@@ -197,6 +197,15 @@ HTTP/SDK 使用严格的 `media-import` change：`kind`、`pool`、`barcode`、`
 
 完整 13 项运维命令与 HTTP 层级、安全限制见 [管理模型](management-model.md)。单元测试和隔离 FDB 通过不等同于真实带库验收；现场状态及证据单独记录。
 
+## 受管追加的卷尾证明
+
+受管普通 PUT 优先使用 FDB 核验过的物理目录基线。独立键 `drive-append-tail/1/` 按命名空间 UUID、卷 UUID 各占 16 字节分隔，每卷至多一个值。值按大端顺序保存写驱 epoch（8 字节）、现行物理索引编码（50 字节，含代次、分区、位置、原文摘要和增量标志）和已确认的 DP EOD（8 字节）。卷尾指向下一条可追加记录。现有 writer 编码不变。旧节点不使用该键，缺少该键不能凭旧缓存授权追加。
+
+- 原写驱接管时，读写双方独立核验卷标、物理构造、前驱链与真实 EOD。按核验的物理卷尾与恢复确认同事务登记。只有设备、PR、执行许可与 VCR 也可连续核验时才保留可复用的卷会话。接管保留原任期的记录供核对，旧记录不能授权新任期追加。同代索引或卷尾冲突禁止覆盖。完成写驱退役时清除记录。
+- 普通写驱在 DP 提交及 S4 成功后，以严格 READ POSITION 核对实际末块，和新索引在同一事务登记。原业务发布及原回执规则不变。旧证明只有与当前精确索引、写驱任期和本地已验证卷会话全匹配时才能复用。未决预约、恢复标记或证据冲突禁止直接追加。
+- 使用前先在一致读版本核查执行权、索引、卷尾和预约。接管核验结束或已核验读取移动磁头后，直接定位实际 DP EOD 并核对分区、位置和介质连续性。原位连续写核实位置。写前登记容量时在原事务再次核对卷尾，保留逐命令守护、预约与物理持久化校验。
+- 该记录只证明受管普通提交的物理边界。它不能跨执行任期单独恢复目录，也不能解释未确认的裸正文。新装载、没有已核验目录或会话证据失效时，仍需按恢复协议取得物理基线。延迟索引的独立正文水位与欠账按 ADR 0009 处理。
+
 ## 上传
 
 ```sh
@@ -220,9 +229,23 @@ SDK `FdbClient::prepare_file(library, pool, path, source, condition, barcode, di
 
 需要跨调用保留原目录身份时，使用 `UploadJournal::create(library, pool, path, source, condition, barcode, directory)`：它仅在本地保存原意图和独立正文，不发 RPC；`UploadJournal::open(directory)` 只独占打开现有请求，不创建新请求。句柄不可克隆，提供已验证的 library、namespace、pool、path、operation、condition、size、sha256 和 prepared 只读访问。将同一句柄传给 `FdbClient::prepare_journal` 与 `upload_journal`；失败后继续持有并重试，不按路径重新选择操作。目录被移动、原路径放入另一份合法请求时，句柄仍只操作原目录、原 UUID 和原正文；原请求头被替换或修改则在 RPC 前拒绝。独占租约随句柄跨线程移动，其他写入者无法同时打开；释放句柄只关闭描述符，保留磁盘记录。`prepare_file` 和 `upload_saved` 便捷入口共用这一实现。
 
-一次 upload 调用仅发送一次可能到达服务端的 PUT。响应不确定时查询原 operation；不按路径内容推断归属，不新建 operation 或换卷重写。再次执行同一命令先查询原身份；已有成功结果可直接返回，未确认时核验并持久化保存的原正文后发送。未确认且保存正文损坏或缺失时保留目录并报错，不重新准备请求。该约束用于写入正确性，避免首次版本中的重复追加，不是历史兼容功能。
+一次 upload 调用仅发送一次可能到达服务端的 PUT。响应不确定时查询原 operation；不按路径内容推断归属，不新建 operation 或换卷重写。再次执行同一命令先查询原身份；已发布返回原回执，存在未结清物理尝试时只查询。允许原身份重试时，核验客户端已保存正文后发送。未确认且保存正文损坏或缺失时保留目录并报错，不重新准备请求。该约束用于写入正确性，避免首次版本中的重复追加，不是历史兼容功能。
 
-上传结果 GET 在元数据只读入口同样开放，不需要启用 writer、当前 owner 就绪或当前执行轮次。客户端继续提交保存的原身份与 namespace；服务端在同一 FDB 读版本核对 Active 路由、请求窗口及保留回执的原指纹，不读取当前路径，也不访问设备。原请求提交后，后续覆盖、删除、同内容重建及 owner 接管不会改变它的首次结果。没有终态的原请求与不同 operation 仍返回未确认；请求指纹不符返回冲突，namespace 不符拒绝。已完成的 upload 重试可以先从只读入口取得原回执并直接返回；尚未确认的请求不能在该入口执行 PUT。
+所有新文件 PUT（含原生、S3 及副本成员）免服务端本地正文持久化。优先有界直传，需回读时使用无目录项的匿名 tmpfs，空间不足拒绝。旧版封存仅兼容恢复。此规则不改变客户端状态文件、FUSE 日志、FDB 预约和回执、介质提交及校验要求。客户端保留可重放输入至最终确认。失权后先查询原身份，未确认时核验原尝试与真实落带结果，只有确认未执行或安全结清且允许重试才可重传。
+
+原生整文件入口对根目录新建、声明 SHA-256、长度至少 512 KiB 且不超过请求预算和摘要上限的普通上传采用有界流。短尾记录须在实际长度、SHA-256、EOF 都通过后才交给写驱。已写部分遇到断线或摘要错误时保留原尝试，禁止按收到的字节继续。小文件、子目录和覆盖保留易失缓冲路径。
+
+`GET /v1/fdb/uploads/{serial}` 增加 `mode=whole-v1`、`phase`、`operation`、`epoch`、`size`、`confirmed_bytes` 和 `retry_allowed`。原回执、请求窗口、写前预约和升级后的物理尝试按同一 FDB 读版本判定。查询结果不授予设备执行权，派发和写前准入各自复核。
+
+| HTTP | phase | confirmed_bytes | retry_allowed | 客户端处理 |
+|---|---|---:|---|---|
+| 202 | ready | 0 | true | 仅允许用原身份发送整文件，仍需通过当前条件检查 |
+| 202 | pending | 0 | false | 保留客户端正文，等待原尝试结清 |
+| 200 | published | 文件长度 | false | 使用原版本回执，不重传 |
+
+零字节文件以 phase 区分状态。旧服务缺少全部扩展字段时，SDK 对 202 返回 `LegacyUnconfirmed`，仍遵循旧版原身份重试合同。部分扩展字段、身份不符、状态矛盾或中间字节数均拒绝。整文件接口不接受区间 PUT。
+
+上传结果 GET 在元数据只读入口同样开放，不需要启用 writer、当前 owner 就绪或当前执行轮次。客户端继续提交保存的原身份与 namespace；服务端在同一 FDB 读版本核对 Active 路由、请求窗口及保留回执的原指纹，不读取当前路径，也不访问设备。原请求提交后，后续覆盖、删除、同内容重建及 owner 接管不会改变它的首次结果。未结清的物理尝试和仍在开放窗口内的未准入操作返回未确认。窗口已关闭且无尝试时拒绝派发。请求指纹或 namespace 不符时拒绝。已完成的 upload 重试可以先从只读入口取得原回执并直接返回；尚未确认的请求不能在该入口执行 PUT。
 
 目录查询以原逻辑请求指纹识别首次结果，指纹覆盖逻辑条件和条码约束，不包含执行 owner、物理卷、扫描或索引代数。物理写前预约采用当前格式 version=2，保留实际卷、代数、扫描、owner 和逻辑条码约束；预约事务在同一读版本核对条码约束与实际不可变卷放置；不匹配返回 PlacementMismatch，且不写预约、占用或配额。未指定条码仍可自动选带。同一已准入操作的物理身份仍须完全一致，只有执行围栏可按已验证的接管协议更新。终态同时保留实际物理收据指纹和原逻辑指纹，原始详细回执返回真实提交时的物理字段。
 
@@ -296,7 +319,7 @@ HEAD/GET 返回真实 LTFS 修改时间的 Last-Modified；对象列举返回 La
 
 读取 `tapers.s3.headers` 中保存的 Content-Type、Content-Encoding、Content-Language、Content-Disposition、Cache-Control、Expires 和 x-amz-meta-*。投影最多128个响应头、编码后最多8 KiB，拒绝非法字段、头注入、大小写重复或超限；正文长度和 ETag 不能由该属性覆盖。CRC32 与其正文 SHA-256 绑定可保存在投影中，格式须为标准 Base64 的四字节和32字节；回读只在绑定匹配当前内容时使用 CRC32，不能用旧属性替代当前内容摘要。投影在属性发布前生成，以 namespace 和完整属性摘要索引，导入封口时与完整属性核验。它与属性对象一同保留至命名空间回收；HEAD/list只读取小投影，不加载大属性正文。S3成功响应的Cache-Control仅来自已保存对象投影，不透传内部下载暂存接口的默认no-store，HEAD/GET保持一致。投影缺失或损坏返回失败，不从旧格式或大属性正文恢复。开发数据库按当前模型重建。
 
-需要转发时仅向配置的 S3 节点端口转发一次。整对象读取按[GET 的完成条件](s3.md#get-的完成条件)选择分块校验流式返回或整对象校验。最终核验失败时不得交付完整响应。HEAD、列举、条件失败、错池与非法范围不读带。只读 owner 拒绝修改；可写 owner 支持普通 PutObject、DeleteObject 及下述 RenameObject，全部使用 FDB 与受隔离的设备执行器，不进入旧 SQLite 写入队列。ListBuckets 的 CreationDate 使用池记录中的真实创建时间，以 UTC 毫秒精度返回，不使用占位日期。PutObject 支持创建/覆盖并替换对象元数据；DeleteObject 复用原版本条件的单节点 Unlink 持久任务，等待 LTFS 索引提交与 FDB 发布后返回204。PutObject 校验定长正文、MD5/SHA-256/CRC32 后调用既有 FDB 上传，磁带 S4 和目录发布完成才返回200。原 S3 替换属性在追加前以 QU 子域记录绑定 namespace、epoch、operation 和原逻辑请求指纹，带独立完整性校验，损坏不回退重建；原始 NodeMeta、MD5 和 S3 响应头随实际 LTFS 属性及提交回执发布。与现有属性共同保留至 namespace 清理。所有写入受实际上传暂存预算限制，HTTP断开后已开始的原任务继续持有资源至结束。multipart、CopyObject、批量删除等其他高级操作仍明确拒绝，支持范围见 [S3接口](s3.md)。
+需要转发时仅向配置的 S3 节点端口转发一次。整对象读取按[GET 的完成条件](s3.md#get-的完成条件)选择分块校验流式返回或整对象校验。最终核验失败时不得交付完整响应。HEAD、列举、条件失败、错池与非法范围不读带。只读 owner 拒绝修改；可写 owner 支持普通 PutObject、DeleteObject 及下述 RenameObject，全部使用 FDB 与受隔离的设备执行器，不进入旧 SQLite 写入队列。ListBuckets 的 CreationDate 使用池记录中的真实创建时间，以 UTC 毫秒精度返回，不使用占位日期。PutObject 支持创建/覆盖并替换对象元数据；DeleteObject 复用原版本条件的单节点 Unlink 持久任务，等待 LTFS 索引提交与 FDB 发布后返回204。PutObject 在 FDB 发布前完成定长正文和声明的 MD5/SHA-256/CRC32 核验，磁带 S4 和目录发布完成才返回200。原 S3 替换属性在追加前以 QU 子域记录绑定 namespace、epoch、operation 和原逻辑请求指纹，带独立完整性校验，损坏不回退重建；原始 NodeMeta、MD5 和 S3 响应头随实际 LTFS 属性及提交回执发布。与现有属性共同保留至 namespace 清理。所有写入受单次请求和缓冲预算限制，HTTP断开后已开始的原任务继续持有资源至结束。multipart、CopyObject、批量删除等其他高级操作仍明确拒绝，支持范围见 [S3接口](s3.md)。
 
 协议依据：[ListObjectsV2](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html)、[GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)、[HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html)。
 
@@ -305,7 +328,7 @@ HEAD/GET 返回真实 LTFS 修改时间的 Last-Modified；对象列举返回 La
 
 受管上传依据卷标签和已准入正文长度选择 WRITE 方式。记录大小为 512 KiB 的文件按正文长度选择 2/4/8 MiB 的固定块 WRITE(6)，至少四个完整批次时选择对应大小，默认最大 8 MiB。最后一批可使用少于最大批次的完整记录，恢复变长模式并核对预期带位后写不足一条记录的尾部及索引。进入及退出块模式均核验设备响应。小文件、其他记录大小或明确确认设备仍处于变长模式的模式选择拒绝沿用逐记录写入。`TAPE_RS_WRITE_BATCH_MIB=2/4/8` 可固定最大批次，`=0` 可关闭。SG 句柄初始申请 1 MiB 内核预留缓冲，正文定位前在原句柄命令互斥下按选定最大批次申请扩容至最多 8 MiB 并回读容量，申请不足沿用 SG 间接分配。短传输、命令结果未知或块模式/带位无法确认时冻结原写入尝试，保留原任务与物理预约，接管核验后恢复，禁止重发可能已部分成功的 WRITE。记录边界、哈希覆盖、DP 索引与 S4 发布协议保持原义。SCSI 语义依据 [IBM LTO SCSI Reference GA32-0928-06 第 4.11 节](https://www.ibm.com/support/pages/system/files/inline-files/%5BAPPROVED%5D%20LTO%20SCSI%20Reference%20GA32-0928-06.pdf#page=78)。
 
-逐 CDB 写入守护仍读取新 FDB 事务并核实 PR。独立的 owner、机械/管理屏障、pool 归属及原任务/物理尝试查询在同一一致读版本中并行，全部满足才允许发令。每次最多处理八个并发组成员查询。8 MiB 及以上的已封存上传使用两槽 2 MiB 预读队列，前一块写带时读取后续正文并生成原分块摘要；只有驱动器线程消费正文、发出 SCSI 命令和登记物理收据。预读未完成、中断或写入失败时关闭通道并结清线程，保留原暂存及故障恢复证据。 固定块批次直接从输入填充页对齐的传输缓冲，成功 WRITE 后将同一个缓冲交给独立摘要线程，驱动器同时填充或写入下一缓冲。两块缓冲循环使用，按写带顺序计算 LTFS 哈希，进入变长尾块前等待摘要线程结清；异常结果冻结原尝试。写入守护计时分别记录整个批次的 FDB 核验与 PR 核验次数和耗时。
+逐 CDB 写入守护仍读取新 FDB 事务并核实 PR。独立的 owner、机械/管理屏障、pool 归属及原任务/物理尝试查询在同一一致读版本中并行，全部满足才允许发令。每次最多处理八个并发组成员查询。8 MiB 及以上的普通上传使用两槽 2 MiB 预读队列，前一块写带时读取后续正文并生成原分块摘要；只有驱动器线程消费正文、发出 SCSI 命令和登记物理收据。预读未完成、中断或写入失败时关闭通道并结清线程，保留原预约及故障恢复证据。 固定块批次直接从输入填充页对齐的传输缓冲，成功 WRITE 后将同一个缓冲交给独立摘要线程，驱动器同时填充或写入下一缓冲。两块缓冲循环使用，按写带顺序计算 LTFS 哈希，进入变长尾块前等待摘要线程结清；异常结果冻结原尝试。写入守护计时分别记录整个批次的 FDB 核验与 PR 核验次数和耗时。
 
 `--fdb-s3` 取代仅表示只读的旧开关，不保留别名。`--fdb-owner-writable` 下支持 `PUT /<bucket>/<key>?renameObject`，返回成功时为 `200` 空正文；只读 owner 返回405。现有 pool bucket、匿名和 path-style 规则保持，不要求 AWS 目录桶名称。这是本项目扩展，AWS 仅对 S3 Express One Zone 目录桶提供该操作。[AWS API](https://docs.aws.amazon.com/AmazonS3/latest/API/API_RenameObject.html)、[请求示例](https://docs.aws.amazon.com/AmazonS3/latest/userguide/directory-buckets-objects-rename.html)。
 
