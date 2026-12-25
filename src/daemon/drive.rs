@@ -34,6 +34,7 @@ mod move_source;
 mod nodes;
 #[cfg(test)]
 pub(crate) mod offline_return;
+pub(super) mod probe;
 mod reclaim;
 pub use reclaim::BorrowedReclaimDrive;
 pub use reclaim::spawn_local_reclaim;
@@ -1305,25 +1306,13 @@ impl Worker {
                 return;
             }
         };
+        let schedule = Arc::new(probe::Schedule::default());
         let probe =
             super::multilib::DeviceProbe::spawn(format!("ltfsd-drive-probe-{}", self.drive), {
                 let open = open.clone();
                 let events = self.events.clone();
-                move |stop| {
-                    while !stop.load(Ordering::Acquire) {
-                        let eligible = open().is_ok();
-                        if events
-                            .send(NodeInput::Exec(ExecEvent::Capability {
-                                drives: usize::from(eligible),
-                                eligible,
-                            }))
-                            .is_err()
-                        {
-                            break;
-                        }
-                        std::thread::park_timeout(Duration::from_millis(100));
-                    }
-                }
+                let schedule = schedule.clone();
+                move |stop| schedule.run(&stop, open.as_ref(), &events)
             });
         let probe = match probe {
             Ok(probe) => probe,
@@ -1593,6 +1582,7 @@ impl Worker {
             };
             match request {
                 ExecRequest::AttachPermission { permission: permit } if permission.is_none() => {
+                    let _ = permit.drive_probe.set(schedule.clone());
                     self.files.set_permission(permit.clone());
                     permission = Some(permit);
                 }

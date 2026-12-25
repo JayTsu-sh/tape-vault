@@ -745,6 +745,35 @@ impl Coordinator {
         })
     }
 
+    #[cfg(feature = "fdb")]
+    fn drive_probe_role(
+        &self,
+        ctl: &ControlState,
+        now: Instant,
+    ) -> Option<super::drive::probe::Role> {
+        use super::drive::probe::Role;
+        let owner = ctl.executor.as_ref()?;
+        if !ctl.executor_ready
+            || !owner.fenced
+            || self.up < 2
+            || now < self.cooldown_until
+            || !self.fresh(ctl, self.id, now)
+            || !self.fresh(ctl, owner.node, now)
+            || ctl.candidates.get(&self.id)?.instance != self.instance
+            || ctl.candidates.get(&owner.node)?.instance != ctl.executor_instance
+            || !self.capability_refreshed(ctl, now)
+        {
+            return None;
+        }
+        if owner.node == self.id {
+            self.permission
+                .allows(owner.round, Phase::Serving)
+                .then_some(Role::Serving(owner.round))
+        } else {
+            Some(Role::Standby(owner.round))
+        }
+    }
+
     pub(super) fn tick(
         &mut self,
         node: &mut RawNode<RaftStorageView>,
@@ -905,6 +934,15 @@ impl Coordinator {
                     self.next_report = now + (self.cfg.validity / 4).min(Duration::from_secs(1));
                 }
             }
+        }
+        #[cfg(feature = "fdb")]
+        if let Some(probe) = self.permission.drive_probe.get() {
+            let role = if directory_ready && node.raft.leader_id != 0 {
+                self.drive_probe_role(ctl, now)
+            } else {
+                None
+            };
+            probe.update(role, self.cfg.validity, now);
         }
         self.schedule(node, ctl, directory_ready);
     }
@@ -1387,6 +1425,35 @@ mod placement_tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.root).unwrap();
         }
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn adaptive_probing_requires_fresh_identity_and_a_serving_owner() {
+        use crate::daemon::drive::probe::Role;
+        let mut case = Case::new();
+        let c = &mut case.coordinator;
+        let ctl = &mut case.control;
+        let now = Instant::now();
+        assert_eq!(c.drive_probe_role(ctl, now), None);
+        c.up = 2;
+        assert_eq!(c.drive_probe_role(ctl, now), Some(Role::Standby(42)));
+        assert_eq!(c.drive_probe_role(ctl, now + c.cfg.validity * 2), None);
+        ctl.executor_ready = false;
+        assert_eq!(c.drive_probe_role(ctl, now), None);
+        ctl.executor_ready = true;
+        ctl.executor_instance = 2;
+        assert_eq!(c.drive_probe_role(ctl, now), None);
+        ctl.executor_instance = 1;
+        ctl.executor.as_mut().unwrap().node = c.id;
+        assert_eq!(c.drive_probe_role(ctl, now), None);
+        assert!(c.permission.renew(42, Phase::Serving, now + c.cfg.validity));
+        assert_eq!(c.drive_probe_role(ctl, now), Some(Role::Serving(42)));
+        c.permission.close(42);
+        assert_eq!(c.drive_probe_role(ctl, now), None);
+        ctl.executor.as_mut().unwrap().node = 1;
+        c.invalidate_capability();
+        assert_eq!(c.drive_probe_role(ctl, now), None);
     }
 
     #[test]
