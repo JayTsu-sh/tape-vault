@@ -1,48 +1,81 @@
-# 真实带库测试设计与执行
+# Tape Vault 测试中心
 
-[功能设计](physical-library-functional.md) · [HA 设计](physical-library-ha.md) · [性能设计](physical-library-performance.md) · [版本计划](plans/test-execution-plan-template.md) · [执行报告](reports/test-execution-report-template.md)
+从[产品规格](specs/functional-specification.md)（[HTML](specs/functional-specification.html)）选择需求，查[验收条件与对应场景](views/coverage.md)，再从[业务目录](views/catalog.md)进入唯一正文。设计覆盖最终交付目标。版本是否具备执行条件、缺陷和实测结论只进入计划及报告。
 
-## 先选设计，再制定版本计划
+## 先选测试范围
 
-|资产|维护内容|更新时机|
+|目的|入口|选测方式|
 |---|---|---|
-|设计库|稳定编号、业务目的、拓扑和前置、测试数据、步骤、逐步预期、证据和收尾|需求、契约或风险发生变化时|
-|执行计划|目标提交与部署证据、实际参数、交付状态、授权窗口、选测理由与依赖|每轮开测前复制模板，变更时保留原范围及调整原因|
-|执行报告|按原编号、分支、拓扑、轮次记录实际现象、证据、缺陷、恢复结果|执行后填写，复测另起一行，不覆盖历史|
+|提测冒烟|[G0](views/smoke.md)|默认按 G0 检查基础链路，G1～G3 仍可独立筛选|
+|快速检查业务能力|[功能快速全覆盖 Functional Quick](views/functional-quick.md)|按[需求映射](specs/functional-quick.md)跨门级抽取核心、拒绝及必要恢复路径，保留全部必要层。表内标明裁剪的参数|
+|功能完整回归|[功能清单](views/functional.md)|全部功能属性场景加快速集合引用的保护与恢复场景，展开全部分支|
+|专项验收|[可靠性与 HA](views/reliability.md) · [性能与长稳](views/performance.md)|按故障矩阵或负载模型单独计划。快速集合不证明长稳和性能达标|
 
-首次使用从计划模板的交付清单开始。计划与报告副本保留在各自目录，分别命名为 `版本-环境-轮次.md`。跨环境复用设计，不复制测试步骤或回写现场结果。引用设计时记录其提交或草稿快照，新增条目同步更新计划清单。工具命令与产品语义有变化时按目标版本帮助和规范核对，不把命令存在当成实带验收。
+从项目根目录逐层预览。每行命令独立生成候选，合并时按编号、层和时点去重，保留不同参数轮次。脚本仅打印计划。默认风险上限 R0，调整预算不授予设备操作权限。
 
-## 主表口径
+```powershell
+python -B docs/testing/scripts/generate_plan.py --suite functional-quick --tier T0
+python -B docs/testing/scripts/generate_plan.py --suite functional-quick --tier T1
+python -B docs/testing/scripts/generate_plan.py --suite functional-quick --tier T2 --drives 2
+python -B docs/testing/scripts/generate_plan.py --suite functional-quick --tier T3 --drives 1
+python -B docs/testing/scripts/generate_plan.py --suite functional-quick --tier T4 --drives 1 --cap 独占槽
+python -B docs/testing/scripts/generate_plan.py --suite functional-quick --tier T4 --drives 2
+python -B docs/testing/scripts/generate_plan.py --suite functional-full --tier T1
+```
 
-|设计册|主编号数|P0|P1|通用|仅单驱|双驱及以上|
-|---|---:|---:|---:|---:|---:|---:|
-|[功能](physical-library-functional.md)|219|160|59|192|5|22|
-|[HA](physical-library-ha.md)|152|124|28|126|0|26|
-|[性能](physical-library-performance.md)|12|4|8|10|0|2|
-|合计|383|288|95|328|5|50|
+只看可在软件闭环的场景可加 `--scope software`。要提前验证实带场景可在 T0～T3 加 `--scope hardware`。按需求聚焦可加 `--req F07-002`。计划末尾列出本次筛选缺少的层和路径，其他层已有证据须按版本与环境单独核销。耗时未标定时不承诺窗口。
 
-P0 覆盖核心路径及安全边界，P1 补充兼容、并发与其他边界。仅单驱依赖唯一物理驱动器。多路径按序列号去重。通用仅说明驱动数量，仍须核对逻辑库、槽、介质、协议、注入点和授权。性能 W/R 基线只使用一个实际驱动器。X 专项按各自拓扑独立采样。
+## 先选环境，再排真机窗口
 
-主编号分别为 FT、Q、HA、PERF 系列。历史别名和条件分支随父用例登记，独立记录证据，不增加主表分母。一项可分多轮，但每个拓扑内每个主编号仅计一次。跨拓扑报表按“编号 × 拓扑”另计并注明口径。对照分支缺少结果不能判整项通过。
+[选测总表与跨层证据](views/execution.md) 按最终需要的环境为每个主编号归类一次。按实际可用资源，从下表选择入口。
 
-## 业务到设计的追踪
-
-|业务|功能设计|HA 或性能对照|
+|资源|可以先完成什么|还要确认什么|
 |---|---|---|
-|发现、纳管、整库交还|FT-ONB、FT-HOF|HA-ONB、HA-HOF、HA-PR-18|
-|库、驱动与逻辑资源|FT-LIB、FT-LOG、FT-POOL|HA-PHY、HA-DRV、HA-CHG、HA-PR|
-|格式化和分池|FT-TAPE、FT-FMT、FT-ASG、FT-LTFS|HA-FMT、HA-ASG，逐卷追踪原操作|
-|出库、入库和盘点|FT-MOVE、FT-EXP、FT-INB、FT-IE 条件分支|HA-EXP、HA-INB、HA-IE 条件分支|
-|文件、对象与挂载|FT-FILE、FT-S3、FT-FUSE|HA-READ、HA-WRITE、HA-S3、PERF-R/W|
-|调度、回收与副本|FT-IO、Q、FT-REC、FT-REP|HA-CHG-12、HA-READ-08、HA-WRITE-13、介质阶段分支|
-|任务、通知与服务连续性|FT-TASK、FT-EVT、各原任务回执|HA-VIP、HA-RAFT、HA-COM、任务接续及故障时间线|
-|EE 互通与完整生命周期|FT-EE、FT-E2E、FT-IEFLOW|HA-HOF、HA-ONB|
-|索引、容量与回收安全|FT-IDX、FT-CAP、FT-REC|HA-IDX、HA-REC、HA-PUT、HA-REP|
-|管理与规模|FT-CLI、FT-META|HA-DR、HA-SLO、PERF-X|
+|[软件环境](views/select-software.md)|T0 协议向量、T1 隔离 FDB 事务、参数校验、目录与修订|确认测试只使用离线夹具或隔离命名空间|
+|[模拟器或 HOLO/VTL](views/select-simulation.md)|T2 精确故障窗口、T3 多进程与虚拟设备集成|模型不支持目标能力时记录阻塞，禁止用模拟结果推断真机行为|
+|[真实带库](views/select-hardware.md)|先做左栏离线、事务和模拟预验，现场只安排 T4 列|核对实际路径、PR、介质、命令轨迹、持久性或性能。现场只读检查可不装带|
 
-## 执行边界
+若只想看当前环境所有可提前执行的分支，使用[按层清单](views/environments.md)。需要估算轮次时查[参数与时点](views/branch-coverage.md)。按层出现多次的场景，主编号只计一次。
 
-1. 以当前交付清单、ADR、CLI、实际构建和接入能力逐项核对。设计可以先行。未实现或未进入目标版本的功能保留设计并暂缓，不能直接当成环境阻塞。已交付但受现场限制的项目保留阻塞原因。未确认项不得当作已交付。
-2. 首次纳管和已上线操作分开。优先只读准入、基准读写和身份核验。后续变更、故障和性能测试各用独占窗口。恢复未完成时停止同一资源的后续操作。
-3. 仅在目标主机、设备、介质、库存和授权已核对时接触真实设备。写带、装卸、移动、入池、导入导出与故障注入须先说明影响。初始化、强制格式化、回收中重初始化及擦除均需逐卷明确确认。测试文档不授予任何操作权限。
-4. 原操作未结清时禁止换卷、清预留、重发未知命令或用新任务覆盖旧证据。记录安全性和可恢复性两个结论。日志、命令输出、带时间的文字均可，截图可选。证据中隐去凭据及令牌。
+底层专项可直接查看 [SCSI 与地址映射](cases/21-scsi-protocol.md) 和 [LTFS 输入与布局](cases/22-ltfs-validation.md)。自动化关联记录可复用的函数及证据缺口，未执行不计通过。
+
+## 按目标进入
+
+|需要做什么|入口|
+|---|---|
+|按功能查找与评审|[业务领域](views/catalog.md) · [功能](views/functional.md) · [可靠性与 HA](views/reliability.md) · [性能与长稳](views/performance.md)|
+|检查设计缺口|[验收要求](specs/acceptance.md) · [不变量定义](specs/invariants.md) · [不变量映射](views/invariants.md) · [故障矩阵](views/fault-matrix.md)|
+|确定本轮范围|[分层冒烟](views/smoke.md) · [环境视图](views/environments.md) · [自动化关联](views/automation.md) · [计划模板](templates/test-plan.md)|
+|准备与实施|[环境与排期](operations/environment.md) · [数据集](specs/datasets.md) · [设备及昆腾操作](operations/hardware.md) · [故障注入](operations/fault-injection.md) · [协议边界](operations/scsi-ltfs-boundary.md)|
+|取证和复核|[证据规则](operations/evidence.md) · [性能计时与离线自检](operations/performance.md) · [报告模板](templates/test-report.md)|
+|维护体系|[设计规范](test-design.md)|
+
+**执行红线**　文档和计划不授权真实操作。默认仅离线验证。设备、主机、介质、库存、许可及恢复路径确认后方可进行批准的操作。写入、装卸、移动、导入导出、故障注入等需先说明影响。格式化、擦除和回收初始化必须逐卷明确确认。原尝试未结清时保留原身份、绑定、预约、代次与检查点，不换卷、清预留或盲目重发。
+
+## 快速选测
+
+从仓库根目录执行。第一条列出隔离 FDB 冒烟候选，第二条演示单驱实带窗口。命令只输出 Markdown，不连接设备，不运行用例。
+
+```sh
+python -B docs/testing/scripts/generate_plan.py --tier T1 --gate G0
+python -B docs/testing/scripts/generate_plan.py --tier T4 --drives 1 --max-risk 3 --minutes 240 --costs docs/testing/templates/execution-costs.csv
+```
+
+复制[成本模板](templates/execution-costs.csv)到本轮记录空间，按[成本输入](operations/environment.md#成本输入)填写后更换路径。示例值不计入预算。按场景与必要层去重查看[冒烟统计](views/smoke.md)，按函数查看[自动化关联](views/automation.md)。同层的多个函数可能仅覆盖部分断言，运行结果单独记录。
+
+## 维护流程
+
+性能采样与自测只维护在本目录的 [scripts/](scripts/)，无需在仓库根 tools/ 保留副本。自动化映射按[场景、层级与分支](specs/automation.md)维护。新增 G0-CI 项时，即使暂时找不到对应测试，也要登记待补断言。
+
+1. 在规格及验收清单定义预期，核对现行 ADR、接口与硬件约束。在 `cases/` 修改对应领域正文，公共动作仅改 `operations/`，数据配方及自动化函数关联维护在 `specs/`。
+2. 从仓库根目录使用 Python 3.10+ 执行下列命令。前两项重建派生文档，后两项只做离线校验。不要手改 `views/` 或规格 HTML。
+3. 人工确认变更触发了目标路径、证据足够且未重复计数。按版本冻结计划，脱敏保存每层每轮报告。统计主编号按 ID 去重，视图、时点与验证层有交集，不可直接相加。
+
+```sh
+python -B docs/testing/scripts/render_spec_html.py
+python -B docs/testing/scripts/generate_views.py
+python -B docs/testing/scripts/validate_cases.py
+python -B docs/testing/scripts/test_scripts.py
+```
+
+快速示例可查看 [FORMAT 在途](cases/05-pool-media.md#ha-fmt-02)、[完成未确认](cases/05-pool-media.md#ha-fmt-03)、[跨池认领](cases/05-pool-media.md#ft-asg-07)、[单驱等待者退出](cases/13-scheduling.md#ft-seq-04) 与 [长稳](cases/20-endurance.md)。

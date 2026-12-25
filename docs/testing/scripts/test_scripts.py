@@ -1,0 +1,214 @@
+"""Offline regression checks for the catalog and planner."""
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+
+from catalog import ROOT, catalog, mappings, rows
+from functional_quick import Quick, SOURCE
+from generate_plan import plan, reason, costs
+from generate_views import automation, counts, missing, views
+from validate_cases import check_case, check_mappings, links, validate
+
+
+class Tests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.cs = catalog()
+        cls.by = {c.id:c for c in cls.cs}
+
+    def test_catalog(self):
+        self.assertEqual(validate()[2], [])
+
+    def test_deterministic(self):
+        self.assertEqual(views(self.cs), views(catalog()))
+
+    def test_unique_final_scope(self):
+        docs = views(self.cs)
+        for c in self.cs:
+            files = [s for s in ('software','simulation','hardware')
+                     if c.link in docs[ROOT/f'views/select-{s}.md']]
+            self.assertEqual(files,[c.scope],c.id)
+        self.assertEqual(self.by['FT-SG-05'].scope,'software')
+        self.assertEqual(self.by['HA-CROSS-01'].scope,'simulation')
+        self.assertEqual(self.by['HA-REP-03'].scope,'hardware')
+
+    def test_evidence_checks(self):
+        c = self.by['HA-FMT-02']
+        for patch in [{'T4 取证':''},{'T4 取证':c.evidence('T2')},
+                      {'T4 时点':'M9'},{'T0 分支':'无效'}]:
+            self.assertTrue(check_case(replace(c,fields={**c.fields,**patch})))
+
+    def test_hardware_branch_subset(self):
+        c = self.by['HA-REC-04']
+        args = SimpleNamespace(costs=None,gate='all',tier='T4',req=[],drives=2,cap=[],
+                               max_risk=4,minutes=None,buffer=20,scope='hardware')
+        real = plan([c],args)
+        self.assertIn('合法后继重新实读',real)
+        self.assertNotIn('第四次拒绝',real)
+        args.tier = 'T2'
+        pre = plan([c],args)
+        self.assertIn('第四次拒绝',pre)
+        self.assertIn(c.evidence('T4'),pre)
+        self.assertNotIn(self.by['HA-CHILD-01'].link,plan([c,self.by['HA-CHILD-01']],args))
+
+    def test_restricted_timing(self):
+        c = self.by['HA-HOF-10']
+        self.assertIn('M1',c.points_at('T2'))
+        self.assertNotIn('M1',c.points_at('T4'))
+        with TemporaryDirectory() as d:
+            p = Path(d)/'cost.csv'
+            p.write_text('id,tier,point,setup,run,verify,restore,human,drive,changer,source\n'
+                         'HA-HOF-10,T4,M1,0,1,0,0,1,1,0,估算：错误层\n',encoding='utf-8')
+            with self.assertRaises(ValueError):
+                costs(p,[c])
+
+    def test_bad_reference(self):
+        p = Path(__file__).resolve()
+        self.assertTrue(links({p:'[bad](#unknown)'}))
+
+    def test_unsafe(self):
+        c = self.by['HA-FMT-02']
+        self.assertTrue(check_case(replace(c,fields={k:v for k,v in c.fields.items()
+                                                    if k!='操作限制'})))
+
+    def test_missing_precommand(self):
+        group = [c for c in self.cs if 'F07-002' in c.req and 'M2' not in c.points]
+        self.assertIn('M2',missing(group,'T2 T4','M1 M2 M3'))
+
+    def test_wrong_level(self):
+        c = self.by['HA-FMT-02']
+        self.assertTrue(check_case(replace(c,levels=['T9'])))
+        self.assertTrue(reason(c,'T1',1,[],4))
+
+    def test_drive_boundary(self):
+        self.assertTrue(reason(self.by['FT-IO-02'],'T4',1,[],4))
+        self.assertFalse(reason(self.by['FT-IO-02'],'T4',2,[],4))
+        self.assertTrue(reason(self.by['FT-SEQ-04'],'T4',2,[],4))
+
+    def test_simulated_topology(self):
+        c = self.by['HA-FMT-10']
+        self.assertTrue(reason(c,'T2',1,[],0))
+        self.assertFalse(reason(c,'T2',2,[],0))
+        self.assertTrue(reason(c,'T4',2,[],0))
+        self.assertFalse(reason(self.by['FT-IO-02'],'T3',2,[],3))
+
+    def test_shared(self):
+        c = self.by['HA-IE-04']
+        self.assertTrue(reason(c,'T4',2,['共享槽'],4))
+        self.assertFalse(reason(c,'T4',2,['受控共享槽'],4))
+
+    def test_risk(self):
+        self.assertTrue(reason(self.by['HA-FMT-02'],'T4',1,[],3))
+
+    def test_budget(self):
+        args = SimpleNamespace(costs=None,gate='G0',tier='T4',req=[],drives=1,cap=[],
+                               max_risk=0,minutes=10,buffer=20)
+        cases = [self.by['HA-PHY-01']]
+        self.assertIn('无已标定样本',plan(cases,args))
+        with TemporaryDirectory() as d:
+            args.costs = Path(d)/'cost.csv'
+            header = 'id,tier,point,setup,run,verify,restore,human,drive,changer,source\n'
+            row = 'HA-PHY-01,T4,连续观测,5,5,3,2,15,0,0,估算：演练\n'
+            args.costs.write_text(header+row,encoding='utf-8')
+            out = plan(cases,args)
+            self.assertIn('18 分',out)
+            self.assertIn('已超预算',out)
+            self.assertIn('HA-PHY-01',out)
+            args.costs.write_text(header+row+row,encoding='utf-8')
+            with self.assertRaises(ValueError):
+                costs(args.costs)
+
+    def test_cost_inputs(self):
+        f = ROOT/'templates/execution-costs.csv'
+        header, row, *_ = f.read_text(encoding='utf-8-sig').splitlines()
+        with TemporaryDirectory() as d:
+            path = Path(d)/'sample.csv'
+            for bad in (row.replace('HA-PHY-01','BAD-ID'),row.replace('T4','T2'),
+                        row.replace('连续观测','M4'),row.replace('示例：',''),row+',extra'):
+                with self.subTest(bad=bad):
+                    path.write_text(header+'\n'+bad,encoding='utf8')
+                    with self.assertRaises(ValueError):
+                        costs(path)
+            path.write_text('id,tier\n',encoding='utf8')
+            with self.assertRaises(ValueError):
+                costs(path)
+            path.write_text(header+'\n'+row.replace('示例：','实测：'),encoding='utf-8-sig')
+            self.assertEqual(len(costs(path)),1)
+
+    def test_sample_is_not_a_budget(self):
+        args = SimpleNamespace(costs=ROOT/'templates/execution-costs.csv',gate='G0',
+                               tier='T4',req=[],drives=1,cap=[],max_risk=3,minutes=1,buffer=20)
+        out = plan(self.cs,args)
+        self.assertIn('不计入预算',out)
+        self.assertIn('无已标定样本',out)
+        self.assertNotIn('已超预算',out)
+
+    def test_mapping_granularity(self):
+        refs = mappings()
+        cli = [r for r in refs if r.case=='FT-CLI-01' and r.tier=='T0']
+        self.assertGreaterEqual(len(cli),2)
+        doc = automation(self.cs,refs)
+        for r in cli:
+            self.assertIn(r.function,doc)
+        self.assertFalse(check_mappings(self.cs,refs))
+        for bad in (cli[0], replace(cli[0],function='unknown_func'),
+                    replace(cli[0],tier='T9'),replace(cli[0],environment='忽略')):
+            self.assertTrue(check_mappings(self.cs,refs+[bad]))
+        self.assertTrue(check_mappings(self.cs,[r for r in refs if r.case!='FT-BOOT-01']))
+
+    def quick_plan(self, **changes):
+        args = dict(suite='functional-quick', gate='G0', req=[], cap=[], tier='T1',
+                    drives=1, max_risk=0, costs=None, buffer=20, minutes=None)
+        return plan(self.cs, SimpleNamespace(**{**args, **changes}))
+
+    def test_quick_contract(self):
+        q = Quick(self.cs)
+        self.assertFalse(q.gaps(q.items()))
+        self.assertNotEqual(q.cases(), {c.id for c in self.cs if c.gate=='G1'})
+        source = rows(SOURCE)
+        for invalid in [source[1:], source+source[:1]]:
+            with self.assertRaises(ValueError):
+                Quick(self.cs, invalid)
+        for f,col,value in [('F01-001',1,'FT-POOL-01'), ('F07-002',2,'—'),
+                            ('F18-003',3,'bad'), ('F14-003',3,'断链'), ('F20-001',3,'全部')]:
+            invalid = rows(SOURCE)
+            next(r for r in invalid if r[0]==f)[col] = value
+            with self.assertRaises(ValueError):
+                Quick(self.cs, invalid)
+
+    def test_quick_shared_and_unknown(self):
+        result = self.quick_plan(req=['F10-002','F20-006'])
+        self.assertEqual(result.count('[FT-S3-03]'),1)
+        self.assertIn('不能承诺窗口', result)
+        self.assertIn('HA-READ-10 T2/T3/T4',result)
+        self.assertIn('专项 ·',self.quick_plan(req=['F20-001']))
+
+    def test_quick_subset_and_full(self):
+        short = self.quick_plan(req=['F18-003'])
+        self.assertIn('reclaim→rescan',short)
+        self.assertNotIn('set→set',short)
+        self.assertIn('set→set',self.quick_plan(req=['F18-003'],suite='functional-full'))
+        docs = views(self.cs)
+        for i in Quick(self.cs).cases():
+            self.assertIn(self.by[i].link,docs[ROOT/'views/functional.md'])
+
+    def test_quick_topology_and_risk(self):
+        self.assertIn('超过操作风险预算',self.quick_plan(tier='T4',req=['F07-002']))
+        self.assertIn('缺少能力 独占槽',self.quick_plan(tier='T2',req=['F08-001']))
+        self.assertIn('[FT-MOVE-02]',self.quick_plan(tier='T2',req=['F08-001'],cap=['独占槽']))
+        for drives, yes, no in [(1,'FT-IO-01','FT-IO-02'),(2,'FT-IO-02','FT-IO-01')]:
+            result = self.quick_plan(tier='T4',drives=drives,max_risk=4)
+            self.assertIn(f'[{yes}]',result)
+            self.assertNotIn(f'[{no}]',result)
+
+    def test_smoke_counts(self):
+        sample = [self.by['FT-BOOT-01'],self.by['FT-BOOT-01'],self.by['FT-SEC-03']]
+        self.assertEqual(counts(sample),'去重主场景 2 个 / 分层执行项 3 行')
+        g0 = [c for c in self.cs if c.gate=='G0']
+        self.assertIn(counts(g0), views(self.cs)[ROOT/'views/smoke.md'])
+
+
+if __name__=='__main__':
+    unittest.main()

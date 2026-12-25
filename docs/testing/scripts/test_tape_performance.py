@@ -51,9 +51,13 @@ class Handler(BaseHTTPRequestHandler):
 class TestIO(unittest.TestCase):
     def test_documented_commands(self):
         """解析性能册中的命令，不执行外部命令或真实上传。"""
-        doc = Path(__file__).resolve().parents[1] / "docs/testing/physical-library-performance.md"
+        root = Path(__file__).resolve().parents[1]
+        card = (root / "operations/performance.md").read_text(encoding="utf8")
+        cases = (root / "cases/19-performance.md").read_text(encoding="utf8")
+        before, after = card.split("## 证据与判定", 1)
+        self.assertIn("TOOL=docs/testing/scripts/tape_performance.py", before)
         calls = []
-        for line in doc.read_text(encoding="utf8").splitlines():
+        for line in (before + cases + after).splitlines():
             if line.startswith('sample "$DATASET"'):
                 args = ["run", *shlex.split(line)[1:], "--endpoint", "http://127.0.0.1",
                         "--bucket", "test"]
