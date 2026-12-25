@@ -7,12 +7,30 @@ from generate_views import views, missing
 from render_spec_html import DST, render
 
 
+WINDOWS = {
+    'HA-CROSS-01': (['连续观测'], ['连续观测']),
+    'HA-CROSS-05': (['M2'], ['M2']),
+    'HA-S3-02': (list(POINTS), ['M3', 'M4', 'M5', 'M6']),
+}
+
+
 def check_case(c):
     errors = []
     f = c.fields
-    if c.id.startswith(('FT-DUAL-', 'PERF-CROSS-', 'HA-CROSS-04', 'HA-CROSS-02')):
+    if c.id.startswith(('FT-DUAL-', 'PERF-CROSS-', 'HA-CROSS-', 'FT-CROSS-03')):
         if c.topology != '跨物理库' or 'T4' not in c.levels or 'F13-004' not in c.req:
             errors.append('双库用例须绑定跨物理库拓扑、T4 实带和 F13-004')
+    if c.id in WINDOWS:
+        points, physical = WINDOWS[c.id]
+        if (c.points != points or c.levels != ['T2','T3','T4']
+                or any(c.points_at(t) != points for t in ('T2','T3'))
+                or c.points_at('T4') != physical):
+            errors.append('故障窗口与约定的分层范围不符')
+        if any(not f.get(k,'').strip() for k in ('注入前状态','命中证据')):
+            errors.append('缺注入前状态或命中证据')
+        barriers = {k.removesuffix(' 屏障') for k,v in f.items() if k.endswith(' 屏障') and v.strip()}
+        if barriers != set(points):
+            errors.append('故障时点和注入屏障不匹配')
     for value, options in [(c.gate,'G0 G1 G2 G3'.split()),(c.risk,'R0 R1 R2 R3 R4'.split()),
                            (c.priority,'P0 P1 P2 P3'.split()),(c.auto,['人工','半自动','自动']),
                            (c.topology,TOPO)]:
@@ -128,6 +146,8 @@ def validate():
     cs = catalog()
     errors = [e for c in cs for e in check_case(c)]
     ids = Counter(c.id for c in cs)
+    for key in WINDOWS.keys() - ids.keys():
+        errors.append(f'缺少故障窗口用例 {key}')
     specs = Counter(f for f,_ in requirements())
     rules = rows(ROOT/'specs/acceptance.md')
     if Counter(row[0] for row in rules)!=specs:

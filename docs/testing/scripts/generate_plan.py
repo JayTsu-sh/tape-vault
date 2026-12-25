@@ -108,7 +108,9 @@ def plan(cs, args):
                 c.evidence('T4') if c.scope=='hardware' else '无需实带')
             params = quick.branches(c,args.tier) if quick else c.branches_at(args.tier)
             branches = '<br>'+'、'.join(params) if params else ''
-            selected.append(f'|{c.link}|{c.title}{branches}|{point}|{c.risk} · {c.topology}|{cost}|{c.evidence(args.tier)}|{later}|')
+            barrier = c.fields.get(point+' 屏障')
+            timing_note = f'{point}<br>{barrier}' if barrier else point
+            selected.append(f'|{c.link}|{c.title}{branches}|{timing_note}|{c.risk} · {c.topology}|{cost}|{c.evidence(args.tier)}|{later}|')
     if not quick and args.req and not selected and not skipped:
         raise ValueError('指定范围没有匹配项')
     planned = ceil(total*(100+args.buffer)/100)

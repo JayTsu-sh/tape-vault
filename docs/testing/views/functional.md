@@ -2,7 +2,7 @@
 
 [测试入口](../README.md) · [设计规范](../test-design.md) · 自动生成，请修改对应来源。
 
-去重主场景 379 个 / 分层执行项 667 行 · P0 210 · P1 160 · P2 9
+去重主场景 379 个 / 分层执行项 668 行 · P0 210 · P1 160 · P2 9
 
 含全部功能属性及[快速集合](functional-quick.md)引用的保护与恢复场景，执行正文全部分支。
 
@@ -262,7 +262,7 @@
 |[FT-E2E-07](../cases/11-replication.md#ft-e2e-07)|副本异常到健康恢复|功能、异常|P0 / G1|T4|双驱及以上|R2|
 |[HA-REP-03](../cases/11-replication.md#ha-rep-03)|跨物理库单库失联与恢复|可靠性、业务恢复|P0 / G1|T3 T4|跨物理库|R3|
 |[HA-REP-05](../cases/11-replication.md#ha-rep-05)|多副本改名删除的可见性|可靠性、业务恢复|P0 / G1|T2 T3|双驱及以上|R2|
-|[FT-CROSS-03](../cases/11-replication.md#ft-cross-03)|双库当前版本均不可用|功能、边界|P0 / G2|T2 T3|跨物理库|R2|
+|[FT-CROSS-03](../cases/11-replication.md#ft-cross-03)|双库当前版本均不可用|功能、边界|P0 / G2|T2 T3 T4|跨物理库|R3|
 |[FT-DUAL-01](../cases/11-replication.md#ft-dual-01)|双库各一成员创建父池|功能|P0 / G1|T1 T3 T4|跨物理库|R3|
 |[FT-DUAL-02](../cases/11-replication.md#ft-dual-02)|单文件一次归档至两库并按 A、B 独立读回|功能|P0 / G1|T1 T2 T3 T4|跨物理库|R2|
 |[FT-DUAL-03](../cases/11-replication.md#ft-dual-03)|多文件连续追加保持两侧历史可读|功能|P0 / G2|T1 T3 T4|跨物理库|R2|

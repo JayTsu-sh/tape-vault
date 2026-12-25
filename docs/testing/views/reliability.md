@@ -1,10 +1,10 @@
-# 可靠性 · 316 个场景（视图可重叠）
+# 可靠性 · 318 个场景（视图可重叠）
 
 [测试入口](../README.md) · [设计规范](../test-design.md) · 自动生成，请修改对应来源。
 
-去重主场景 316 个 / 分层执行项 621 行 · P0 248 · P1 68
+去重主场景 318 个 / 分层执行项 628 行 · P0 250 · P1 68
 
-M1 24 · M2 18 · M3 46 · M4 22 · M5 19 · M6 27 · M7 36 · 连续观测 88
+M1 25 · M2 19 · M3 47 · M4 23 · M5 20 · M6 28 · M7 37 · 连续观测 89
 
 |用例|场景|属性|优先级 / 选测|必要层|拓扑|风险|
 |---|---|---|---|---|---|---|
@@ -175,7 +175,7 @@ M1 24 · M2 18 · M3 46 · M4 22 · M5 19 · M6 27 · M7 36 · 连续观测 88
 |[HA-WRITE-08](../cases/07-archive-read.md#ha-write-08)|客户端确认成功后断电|可靠性、业务恢复|P0 / G1|T2 T3 T4|通用|R2|
 |[HA-WRITE-09](../cases/07-archive-read.md#ha-write-09)|Owner 网络隔离但 FC 正常|可靠性、业务恢复|P0 / G1|T2 T3 T4|通用|R2|
 |[HA-WRITE-10](../cases/07-archive-read.md#ha-write-10)|Drive 1 写入中断|可靠性、异常|P0 / G1|T2 T3|双驱及以上|R2|
-|[HA-WRITE-11](../cases/07-archive-read.md#ha-write-11)|接管后恢复写入|可靠性、业务恢复|P0 / G1|T2 T3|通用|R2|
+|[HA-WRITE-11](../cases/07-archive-read.md#ha-write-11)|服务端接管原写入与客户端重提边界|可靠性、业务恢复|P0 / G1|T2 T3|通用|R2|
 |[HA-WRITE-14](../cases/07-archive-read.md#ha-write-14)|Owner 切换期间 FDB 不可用|可靠性、业务恢复|P0 / G1|T2 T3|通用|R2|
 |[HA-WRITE-15](../cases/07-archive-read.md#ha-write-15)|共享批次回执未知|可靠性、异常|P0 / G1|T2 T3|通用|R2|
 |[HA-WRITE-16](../cases/07-archive-read.md#ha-write-16)|写入期间仅 FDB 中断|可靠性、异常|P0 / G1|T2 T3|通用|R2|
@@ -203,6 +203,7 @@ M1 24 · M2 18 · M3 46 · M4 22 · M5 19 · M6 27 · M7 36 · 连续观测 88
 |[HA-HTTP-06](../cases/08-s3.md#ha-http-06)|RenameObject 成功响应丢失|可靠性、恢复|P0 / G2|T1 T2|通用|R2|
 |[HA-STREAM-01](../cases/08-s3.md#ha-stream-01)|末帧交付前客户端断开|可靠性、恢复|P0 / G2|T2 T3|通用|R2|
 |[HA-STREAM-02](../cases/08-s3.md#ha-stream-02)|末块已读但结果丢失|可靠性、恢复|P0 / G2|T2 T3|通用|R2|
+|[HA-S3-02](../cases/08-s3.md#ha-s3-02)|普通 S3 PUT 结果未知后的原操作核实与条件重提交|可靠性、时序|P0 / G2|T2 T3 T4|通用|R3|
 |[HA-FUSE-01](../cases/09-fuse.md#ha-fuse-01)|挂载端未决写与改名恢复|可靠性、业务恢复|P0 / G1|T2|通用|R1|
 |[HA-MOUNT-02](../cases/09-fuse.md#ha-mount-02)|flush 受理时断网|可靠性、恢复|P0 / G2|T2 T3|通用|R2|
 |[HA-MOUNT-03](../cases/09-fuse.md#ha-mount-03)|fsync 等待时执行端失权|可靠性、恢复|P0 / G2|T2 T3 T4|通用|R2|
@@ -227,7 +228,8 @@ M1 24 · M2 18 · M3 46 · M4 22 · M5 19 · M6 27 · M7 36 · 连续观测 88
 |[HA-REP-04](../cases/11-replication.md#ha-rep-04)|跨节点转发与慢成员恢复|可靠性、业务恢复|P0 / G1|T2 T3|双驱及以上|R2|
 |[HA-REP-05](../cases/11-replication.md#ha-rep-05)|多副本改名删除的可见性|可靠性、业务恢复|P0 / G1|T2 T3|双驱及以上|R2|
 |[HA-REP-06](../cases/11-replication.md#ha-rep-06)|多副本父请求的分阶段恢复|可靠性、时序|P0 / G2|T2 T3 T4|双驱及以上|R2|
-|[HA-CROSS-01](../cases/11-replication.md#ha-cross-01)|单库失联时多路写准入|可靠性、恢复|P0 / G2|T2 T3|跨物理库|R2|
+|[HA-CROSS-01](../cases/11-replication.md#ha-cross-01)|单库已失联后并发新建与覆盖准入|可靠性、恢复|P0 / G2|T2 T3 T4|跨物理库|R3|
+|[HA-CROSS-05](../cases/11-replication.md#ha-cross-05)|目标成员已预约、首个正文 WRITE 前失联|可靠性、时序|P0 / G2|T2 T3 T4|跨物理库|R3|
 |[HA-CROSS-02](../cases/11-replication.md#ha-cross-02)|补提交途中再次失去原故障库|可靠性、恢复|P0 / G2|T2 T3 T4|跨物理库|R3|
 |[HA-CROSS-04](../cases/11-replication.md#ha-cross-04)|双库成员失权与父发布前后切换|可靠性、时序|P0 / G2|T2 T3 T4|跨物理库|R3|
 |[FT-DUAL-09](../cases/11-replication.md#ft-dual-09)|单库交还 EE 期间另一库独立业务与父池保护|功能、可靠性|P0 / G2|T2 T3 T4|跨物理库|R3|

@@ -31,8 +31,36 @@ class Tests(unittest.TestCase):
                      if c.link in docs[ROOT/f'views/select-{s}.md']]
             self.assertEqual(files,[c.scope],c.id)
         self.assertEqual(self.by['FT-SG-05'].scope,'software')
-        self.assertEqual(self.by['HA-CROSS-01'].scope,'simulation')
+        self.assertEqual(self.by['HA-CROSS-01'].scope,'hardware')
         self.assertEqual(self.by['HA-REP-03'].scope,'hardware')
+
+    def test_admission_and_reservation_windows(self):
+        admission = self.by['HA-CROSS-01']
+        reserved = self.by['HA-CROSS-05']
+        self.assertTrue(check_case(replace(admission,points=['M2'])))
+        self.assertTrue(check_case(replace(reserved,points=['连续观测'])))
+        for key in ('注入前状态','M2 屏障','命中证据'):
+            fields = reserved.fields.copy()
+            del fields[key]
+            self.assertTrue(check_case(replace(reserved,fields=fields)))
+        for c in (admission,reserved,self.by['FT-CROSS-03']):
+            self.assertIn('T4',c.levels)
+            self.assertTrue(reason(c,'T4',2,[],3))
+            self.assertFalse(reason(c,'T4',2,['跨物理库'],3))
+
+    def test_s3_retry_windows(self):
+        c = self.by['HA-S3-02']
+        self.assertTrue(check_case(replace(c,fields={**c.fields,'T4 时点':'M1 M6'})))
+        self.assertTrue(check_case(replace(c,fields={**c.fields,'M6 屏障':''})))
+        args = SimpleNamespace(costs=None,gate='G2',tier='T4',req=[],drives=1,cap=[],
+                               max_risk=3,minutes=None,buffer=20,scope='all')
+        for tier, count in [('T2',7),('T3',7),('T4',4)]:
+            args.tier = tier
+            output = plan([c],args)
+            self.assertEqual(output.count(c.link),count)
+            for point in c.points:
+                self.assertEqual(c.fields[point+' 屏障'] in output,point in c.points_at(tier))
+        self.assertFalse({'HA-CROSS-05','HA-S3-02'} & Quick(self.cs).cases())
 
     def test_evidence_checks(self):
         c = self.by['HA-FMT-02']

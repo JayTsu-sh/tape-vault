@@ -695,7 +695,7 @@ MOVE 结果丢失、证据不足不再发令。要求 T2 T4 · 时点 M1 M2 M3 M
 
 ## [F10-003 对象内容与条件](../specs/functional-specification.md#f10-003)
 
-条件优先级、过期版本与重复删除、物化前后条件读取一致；条件覆盖、改名与删除的回执窗口。要求 T1 T2 T4 · 时点 M1 M5 M6 · 无结构缺项，语义待审
+条件优先级、过期版本与重复删除、物化前后条件读取一致；条件覆盖、改名与删除的回执窗口。区分服务端原操作恢复和普通 S3 按原条件新提交，未决禁止重发，迟到结果不得影响新操作。要求 T1 T2 T3 T4 · 时点 M1 M2 M3 M4 M5 M6 M7 · 无结构缺项，语义待审
 
 |用例|场景|属性|优先级 / 选测|必要层|拓扑|风险|
 |---|---|---|---|---|---|---|
@@ -713,6 +713,7 @@ MOVE 结果丢失、证据不足不再发令。要求 T2 T4 · 时点 M1 M2 M3 M
 |[HA-HTTP-04](../cases/08-s3.md#ha-http-04)|条件覆盖已发布但 HTTP 断开|可靠性、恢复|P0 / G2|T1 T3|通用|R2|
 |[HA-HTTP-05](../cases/08-s3.md#ha-http-05)|删除结果未知后同名重建|可靠性、恢复|P0 / G2|T1 T2|通用|R2|
 |[HA-HTTP-06](../cases/08-s3.md#ha-http-06)|RenameObject 成功响应丢失|可靠性、恢复|P0 / G2|T1 T2|通用|R2|
+|[HA-S3-02](../cases/08-s3.md#ha-s3-02)|普通 S3 PUT 结果未知后的原操作核实与条件重提交|可靠性、时序|P0 / G2|T2 T3 T4|通用|R3|
 
 <a id="f10-004"></a>
 
@@ -742,6 +743,7 @@ MOVE 结果丢失、证据不足不再发令。要求 T2 T4 · 时点 M1 M2 M3 M
 |[FT-UP-01](../cases/08-s3.md#ft-up-01)|摘要头长度与多值冲突|功能、边界|P1 / G1|T0 T1|通用|R1|
 |[HA-UP-02](../cases/08-s3.md#ha-up-02)|声明长度未收齐时保护旧版本|可靠性、恢复|P1 / G1|T1 T2|通用|R1|
 |[HA-UP-03](../cases/08-s3.md#ha-up-03)|失败上传退出与同键重试隔离|可靠性、恢复|P1 / G1|T1 T2|通用|R1|
+|[HA-S3-02](../cases/08-s3.md#ha-s3-02)|普通 S3 PUT 结果未知后的原操作核实与条件重提交|可靠性、时序|P0 / G2|T2 T3 T4|通用|R3|
 
 <a id="f10-006"></a>
 
@@ -990,6 +992,7 @@ MOVE 结果丢失、证据不足不再发令。要求 T2 T4 · 时点 M1 M2 M3 M
 |[HA-REP-01](../cases/11-replication.md#ha-rep-01)|快成员已持久而慢成员失权|可靠性、业务恢复|P0 / G1|T2 T3|双驱及以上|R2|
 |[HA-REP-02](../cases/11-replication.md#ha-rep-02)|成员回执未知与取消竞争|可靠性、异常、并发|P0 / G1|T2 T3|双驱及以上|R2|
 |[HA-REP-06](../cases/11-replication.md#ha-rep-06)|多副本父请求的分阶段恢复|可靠性、时序|P0 / G2|T2 T3 T4|双驱及以上|R2|
+|[HA-CROSS-05](../cases/11-replication.md#ha-cross-05)|目标成员已预约、首个正文 WRITE 前失联|可靠性、时序|P0 / G2|T2 T3 T4|跨物理库|R3|
 |[FT-DUAL-02](../cases/11-replication.md#ft-dual-02)|单文件一次归档至两库并按 A、B 独立读回|功能|P0 / G1|T1 T2 T3 T4|跨物理库|R2|
 |[FT-DUAL-03](../cases/11-replication.md#ft-dual-03)|多文件连续追加保持两侧历史可读|功能|P0 / G2|T1 T3 T4|跨物理库|R2|
 |[FT-DUAL-04](../cases/11-replication.md#ft-dual-04)|并发多文件归档不串成员回执|功能|P0 / G2|T2 T3 T4|跨物理库|R2|
@@ -1019,14 +1022,15 @@ MOVE 结果丢失、证据不足不再发令。要求 T2 T4 · 时点 M1 M2 M3 M
 
 ## [F13-004 跨物理库故障域](../specs/functional-specification.md#f13-004)
 
-两座独立库各一成员建池，单次父归档双侧实写、同节点与异节点执行、逐成员指定读、追加覆盖及单侧容量边界。异构双向失联不降副本，检查并发准入、在途失权、落带未确认、发布切换、再失联、交还隔离与历史召回。要求 T1 T2 T3 T4 · 时点 M2 M3 M4 M5 M6 M7 · 无结构缺项，语义待审
+两座独立库各一成员建池，单次父归档双侧实写、同节点与异节点执行、逐成员指定读、追加覆盖及单侧容量边界。异构双向失联不降副本，检查故障后并发准入、目标成员预约完成而首个正文 WRITE 未发时失联、在途失权、落带未确认、发布切换、再失联、交还隔离与历史召回。双库当前版本均不可读时明确失败，禁止退回可读旧版，恢复任一健康同版成员后可读。要求 T1 T2 T3 T4 · 时点 M2 M3 M4 M5 M6 M7 · 无结构缺项，语义待审
 
 |用例|场景|属性|优先级 / 选测|必要层|拓扑|风险|
 |---|---|---|---|---|---|---|
 |[HA-REP-03](../cases/11-replication.md#ha-rep-03)|跨物理库单库失联与恢复|可靠性、业务恢复|P0 / G1|T3 T4|跨物理库|R3|
-|[HA-CROSS-01](../cases/11-replication.md#ha-cross-01)|单库失联时多路写准入|可靠性、恢复|P0 / G2|T2 T3|跨物理库|R2|
+|[HA-CROSS-01](../cases/11-replication.md#ha-cross-01)|单库已失联后并发新建与覆盖准入|可靠性、恢复|P0 / G2|T2 T3 T4|跨物理库|R3|
+|[HA-CROSS-05](../cases/11-replication.md#ha-cross-05)|目标成员已预约、首个正文 WRITE 前失联|可靠性、时序|P0 / G2|T2 T3 T4|跨物理库|R3|
 |[HA-CROSS-02](../cases/11-replication.md#ha-cross-02)|补提交途中再次失去原故障库|可靠性、恢复|P0 / G2|T2 T3 T4|跨物理库|R3|
-|[FT-CROSS-03](../cases/11-replication.md#ft-cross-03)|双库当前版本均不可用|功能、边界|P0 / G2|T2 T3|跨物理库|R2|
+|[FT-CROSS-03](../cases/11-replication.md#ft-cross-03)|双库当前版本均不可用|功能、边界|P0 / G2|T2 T3 T4|跨物理库|R3|
 |[FT-DUAL-01](../cases/11-replication.md#ft-dual-01)|双库各一成员创建父池|功能|P0 / G1|T1 T3 T4|跨物理库|R3|
 |[FT-DUAL-02](../cases/11-replication.md#ft-dual-02)|单文件一次归档至两库并按 A、B 独立读回|功能|P0 / G1|T1 T2 T3 T4|跨物理库|R2|
 |[FT-DUAL-03](../cases/11-replication.md#ft-dual-03)|多文件连续追加保持两侧历史可读|功能|P0 / G2|T1 T3 T4|跨物理库|R2|
@@ -1253,7 +1257,7 @@ VIP 唯一、分区和旧端回归。要求 T2 T3 · 时点 M7 · 无结构缺�
 |[HA-IE-06](../cases/06-media-movement.md#ha-ie-06)|共享 I/E · 在位代次变化|可靠性、共享槽|P0 / G3|T2 T4|受控共享槽|R3|
 |[HA-WRITE-09](../cases/07-archive-read.md#ha-write-09)|Owner 网络隔离但 FC 正常|可靠性、业务恢复|P0 / G1|T2 T3 T4|通用|R2|
 |[HA-WRITE-10](../cases/07-archive-read.md#ha-write-10)|Drive 1 写入中断|可靠性、异常|P0 / G1|T2 T3|双驱及以上|R2|
-|[HA-WRITE-11](../cases/07-archive-read.md#ha-write-11)|接管后恢复写入|可靠性、业务恢复|P0 / G1|T2 T3|通用|R2|
+|[HA-WRITE-11](../cases/07-archive-read.md#ha-write-11)|服务端接管原写入与客户端重提边界|可靠性、业务恢复|P0 / G1|T2 T3|通用|R2|
 |[HA-WRITE-14](../cases/07-archive-read.md#ha-write-14)|Owner 切换期间 FDB 不可用|可靠性、业务恢复|P0 / G1|T2 T3|通用|R2|
 |[HA-WRITE-16](../cases/07-archive-read.md#ha-write-16)|写入期间仅 FDB 中断|可靠性、异常|P0 / G1|T2 T3|通用|R2|
 |[HA-RAFT-01](../cases/14-ha-fencing.md#ha-raft-01)|Leader 正常退出|可靠性、围栏与接管|P0 / G0|T2 T3|通用|R0|

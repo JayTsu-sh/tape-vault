@@ -1,4 +1,4 @@
-# 领域目录 · 619 个主编号
+# 领域目录 · 621 个主编号
 
 [测试入口](../README.md) · [设计规范](../test-design.md) · 自动生成，请修改对应来源。
 
@@ -11,10 +11,10 @@
 |[存储池与磁带](../cases/05-pool-media.md)|69|46|
 |[出入库与介质移动](../cases/06-media-movement.md)|64|51|
 |[归档读取与版本](../cases/07-archive-read.md)|52|15|
-|[S3对象接口](../cases/08-s3.md)|48|6|
+|[S3对象接口](../cases/08-s3.md)|49|7|
 |[FUSE文件系统](../cases/09-fuse.md)|25|4|
 |[LTFS索引与外部互通](../cases/10-ltfs.md)|25|24|
-|[多副本保护](../cases/11-replication.md)|30|19|
+|[多副本保护](../cases/11-replication.md)|31|22|
 |[容量与回收](../cases/12-capacity-reclaim.md)|22|18|
 |[调度与资源控制](../cases/13-scheduling.md)|21|16|
 |[集群高可用与围栏](../cases/14-ha-fencing.md)|52|12|
@@ -297,7 +297,7 @@
 |[HA-WRITE-08](../cases/07-archive-read.md#ha-write-08)|客户端确认成功后断电|可靠性、业务恢复|P0 / G1|T2 T3 T4|通用|R2|
 |[HA-WRITE-09](../cases/07-archive-read.md#ha-write-09)|Owner 网络隔离但 FC 正常|可靠性、业务恢复|P0 / G1|T2 T3 T4|通用|R2|
 |[HA-WRITE-10](../cases/07-archive-read.md#ha-write-10)|Drive 1 写入中断|可靠性、异常|P0 / G1|T2 T3|双驱及以上|R2|
-|[HA-WRITE-11](../cases/07-archive-read.md#ha-write-11)|接管后恢复写入|可靠性、业务恢复|P0 / G1|T2 T3|通用|R2|
+|[HA-WRITE-11](../cases/07-archive-read.md#ha-write-11)|服务端接管原写入与客户端重提边界|可靠性、业务恢复|P0 / G1|T2 T3|通用|R2|
 |[HA-WRITE-14](../cases/07-archive-read.md#ha-write-14)|Owner 切换期间 FDB 不可用|可靠性、业务恢复|P0 / G1|T2 T3|通用|R2|
 |[HA-WRITE-15](../cases/07-archive-read.md#ha-write-15)|共享批次回执未知|可靠性、异常|P0 / G1|T2 T3|通用|R2|
 |[HA-WRITE-16](../cases/07-archive-read.md#ha-write-16)|写入期间仅 FDB 中断|可靠性、异常|P0 / G1|T2 T3|通用|R2|
@@ -357,6 +357,7 @@
 |[HA-HTTP-06](../cases/08-s3.md#ha-http-06)|RenameObject 成功响应丢失|可靠性、恢复|P0 / G2|T1 T2|通用|R2|
 |[HA-STREAM-01](../cases/08-s3.md#ha-stream-01)|末帧交付前客户端断开|可靠性、恢复|P0 / G2|T2 T3|通用|R2|
 |[HA-STREAM-02](../cases/08-s3.md#ha-stream-02)|末块已读但结果丢失|可靠性、恢复|P0 / G2|T2 T3|通用|R2|
+|[HA-S3-02](../cases/08-s3.md#ha-s3-02)|普通 S3 PUT 结果未知后的原操作核实与条件重提交|可靠性、时序|P0 / G2|T2 T3 T4|通用|R3|
 |[FT-FUSE-01](../cases/09-fuse.md#ft-fuse-01)|默认只读挂载|功能|P1 / G2|T1 T3|通用|R2|
 |[FT-FUSE-02](../cases/09-fuse.md#ft-fuse-02)|创建、偏移写、追加与截断|功能|P0 / G1|T1 T4|通用|R2|
 |[FT-FUSE-03](../cases/09-fuse.md#ft-fuse-03)|链接与扩展属性|功能|P1 / G2|T1 T3|通用|R2|
@@ -423,9 +424,10 @@
 |[HA-REP-04](../cases/11-replication.md#ha-rep-04)|跨节点转发与慢成员恢复|可靠性、业务恢复|P0 / G1|T2 T3|双驱及以上|R2|
 |[HA-REP-05](../cases/11-replication.md#ha-rep-05)|多副本改名删除的可见性|可靠性、业务恢复|P0 / G1|T2 T3|双驱及以上|R2|
 |[HA-REP-06](../cases/11-replication.md#ha-rep-06)|多副本父请求的分阶段恢复|可靠性、时序|P0 / G2|T2 T3 T4|双驱及以上|R2|
-|[HA-CROSS-01](../cases/11-replication.md#ha-cross-01)|单库失联时多路写准入|可靠性、恢复|P0 / G2|T2 T3|跨物理库|R2|
+|[HA-CROSS-01](../cases/11-replication.md#ha-cross-01)|单库已失联后并发新建与覆盖准入|可靠性、恢复|P0 / G2|T2 T3 T4|跨物理库|R3|
+|[HA-CROSS-05](../cases/11-replication.md#ha-cross-05)|目标成员已预约、首个正文 WRITE 前失联|可靠性、时序|P0 / G2|T2 T3 T4|跨物理库|R3|
 |[HA-CROSS-02](../cases/11-replication.md#ha-cross-02)|补提交途中再次失去原故障库|可靠性、恢复|P0 / G2|T2 T3 T4|跨物理库|R3|
-|[FT-CROSS-03](../cases/11-replication.md#ft-cross-03)|双库当前版本均不可用|功能、边界|P0 / G2|T2 T3|跨物理库|R2|
+|[FT-CROSS-03](../cases/11-replication.md#ft-cross-03)|双库当前版本均不可用|功能、边界|P0 / G2|T2 T3 T4|跨物理库|R3|
 |[FT-DUAL-01](../cases/11-replication.md#ft-dual-01)|双库各一成员创建父池|功能|P0 / G1|T1 T3 T4|跨物理库|R3|
 |[FT-DUAL-02](../cases/11-replication.md#ft-dual-02)|单文件一次归档至两库并按 A、B 独立读回|功能|P0 / G1|T1 T2 T3 T4|跨物理库|R2|
 |[FT-DUAL-03](../cases/11-replication.md#ft-dual-03)|多文件连续追加保持两侧历史可读|功能|P0 / G2|T1 T3 T4|跨物理库|R2|

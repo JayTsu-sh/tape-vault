@@ -2,7 +2,7 @@
 
 [测试入口](../README.md) · [设计规范](../test-design.md) · 自动生成，请修改对应来源。
 
-主场景 619 个，必要层组合 1126 个。已显式列名的 29 个主场景共 117 个参数分支。明确 M 时点 192 个（按编号与时点去重）。未拆分的步骤不推算为单分支。层、参数、时点不作笛卡尔积，实际轮次按环境与计划登记。
+主场景 621 个，必要层组合 1134 个。已显式列名的 31 个主场景共 122 个参数分支。明确 M 时点 199 个（按编号与时点去重）。未拆分的步骤不推算为单分支。层、参数、时点不作笛卡尔积，实际轮次按环境与计划登记。
 
 |编号|业务|必要层|时点|逐项判定的参数分支|
 |---|---|---|---|---|
@@ -91,7 +91,7 @@
 |[HA-WRITE-08](../cases/07-archive-read.md#ha-write-08)|客户端确认成功后断电|T2 T3 T4|M7|见步骤|
 |[HA-WRITE-09](../cases/07-archive-read.md#ha-write-09)|Owner 网络隔离但 FC 正常|T2 T3 T4|M3|见步骤|
 |[HA-WRITE-10](../cases/07-archive-read.md#ha-write-10)|Drive 1 写入中断|T2 T3|M3|见步骤|
-|[HA-WRITE-11](../cases/07-archive-read.md#ha-write-11)|接管后恢复写入|T2 T3|M3|新 PUT 易失正文丢失<br>旧版已封存兼容恢复|
+|[HA-WRITE-11](../cases/07-archive-read.md#ha-write-11)|服务端接管原写入与客户端重提边界|T2 T3|M3|新 PUT 易失正文丢失<br>旧版已封存兼容恢复|
 |[HA-WRITE-14](../cases/07-archive-read.md#ha-write-14)|Owner 切换期间 FDB 不可用|T2 T3|M3|见步骤|
 |[HA-WRITE-15](../cases/07-archive-read.md#ha-write-15)|共享批次回执未知|T2 T3|M4|见步骤|
 |[HA-WRITE-16](../cases/07-archive-read.md#ha-write-16)|写入期间仅 FDB 中断|T2 T3|M3|见步骤|
@@ -116,6 +116,7 @@
 |[HA-HTTP-06](../cases/08-s3.md#ha-http-06)|RenameObject 成功响应丢失|T1 T2|M6|见步骤|
 |[HA-STREAM-01](../cases/08-s3.md#ha-stream-01)|末帧交付前客户端断开|T2 T3|M3|见步骤|
 |[HA-STREAM-02](../cases/08-s3.md#ha-stream-02)|末块已读但结果丢失|T2 T3|M4|见步骤|
+|[HA-S3-02](../cases/08-s3.md#ha-s3-02)|普通 S3 PUT 结果未知后的原操作核实与条件重提交|T2 T3 T4|M1 M2 M3 M4 M5 M6 M7|见步骤|
 |[FT-CACHE-03](../cases/09-fuse.md#ft-cache-03)|只读挂载与不可写缓存根|T2|无|只读挂载<br>缓存根不可写|
 |[HA-MOUNT-02](../cases/09-fuse.md#ha-mount-02)|flush 受理时断网|T2 T3|M1|见步骤|
 |[HA-MOUNT-03](../cases/09-fuse.md#ha-mount-03)|fsync 等待时执行端失权|T2 T3 T4|M3|见步骤|
@@ -135,7 +136,8 @@
 |[HA-REP-03](../cases/11-replication.md#ha-rep-03)|跨物理库单库失联与恢复|T3 T4|连续观测|A 故障、B 健康<br>B 故障、A 健康|
 |[HA-REP-04](../cases/11-replication.md#ha-rep-04)|跨节点转发与慢成员恢复|T2 T3|M3|见步骤|
 |[HA-REP-06](../cases/11-replication.md#ha-rep-06)|多副本父请求的分阶段恢复|T2 T3 T4|M1 M2 M5 M6 M7|见步骤|
-|[HA-CROSS-01](../cases/11-replication.md#ha-cross-01)|单库失联时多路写准入|T2 T3|M2|见步骤|
+|[HA-CROSS-01](../cases/11-replication.md#ha-cross-01)|单库已失联后并发新建与覆盖准入|T2 T3 T4|连续观测|A 故障、B 健康<br>B 故障、A 健康|
+|[HA-CROSS-05](../cases/11-replication.md#ha-cross-05)|目标成员已预约、首个正文 WRITE 前失联|T2 T3 T4|M2|失联后恢复<br>发令前取消<br>接管后旧执行者恢复|
 |[HA-CROSS-02](../cases/11-replication.md#ha-cross-02)|补提交途中再次失去原故障库|T2 T3 T4|M7|A 故障、B 健康<br>B 故障、A 健康|
 |[FT-DUAL-02](../cases/11-replication.md#ft-dual-02)|单文件一次归档至两库并按 A、B 独立读回|T1 T2 T3 T4|无|同节点<br>异节点|
 |[FT-DUAL-06](../cases/11-replication.md#ft-dual-06)|双库改名与删除的目录及引用保护|T1 T3 T4|无|改名<br>删除|
