@@ -6,7 +6,7 @@ SPECIAL = {f'F20-00{i}' for i in range(1, 6)}
 # Guard against accidentally dropping mandatory negative paths during selection edits.
 PROTECTED = set("""F02-001 F02-004 F02-005 F03-001 F05-001 F06-001 F06-004 F06-005
 F07-002 F08-001 F08-002 F08-003 F09-001 F09-002 F10-003 F10-004 F10-005 F10-008
-F12-001 F12-005 F13-002 F14-002 F16-002 F17-003""".split())
+F12-001 F12-005 F13-002 F13-004 F14-002 F16-002 F17-003""".split())
 
 
 class Quick:
@@ -45,6 +45,9 @@ class Quick:
         missing = self.names.keys() - self.paths.keys() - self.special.keys()
         if missing:
             raise ValueError('快速集合缺需求 '+' '.join(sorted(missing)))
+        core, reject = self.paths['F13-004']
+        if not {'FT-DUAL-01','FT-DUAL-02'}.issubset(core) or 'FT-DUAL-08' not in reject:
+            raise ValueError('跨库快速集合须包含双库建池、双写双读及单侧无可写卷保护')
 
     def cases(self, req=()):
         return {i for f, groups in self.paths.items() if not req or f in req

@@ -2,7 +2,7 @@
 
 [测试入口](../README.md) · [设计规范](../test-design.md) · 自动生成，请修改对应来源。
 
-去重主场景 606 个 / 分层执行项 1087 行 · 跨层场景 441 个
+去重主场景 616 个 / 分层执行项 1116 行 · 跨层场景 451 个
 
 ## T0 · 61 条
 
@@ -70,7 +70,7 @@
 |[FT-SEC-05](../cases/18-security.md#ft-sec-05)|扩展属性超限与原值保护|功能、边界、输入安全|P1 / G2|T0|通用|R0|
 |[FT-POOL-10](../cases/05-pool-media.md#ft-pool-10)|介质过滤与容量告警策略边界|功能、边界|P1 / G2|T0 T1|通用|R1|
 
-## T1 · 245 条
+## T1 · 252 条
 
 |用例|场景|属性|优先级 / 选测|必要层|拓扑|风险|
 |---|---|---|---|---|---|---|
@@ -121,8 +121,15 @@
 |[FT-INB-13](../cases/06-media-movement.md#ft-inb-13)|入库后的资源隔离|功能、可靠性|P0 / G1|T1 T3|独占槽|R3|
 |[FT-INB-08](../cases/06-media-movement.md#ft-inb-08)|条码不可读|功能、可靠性|P1 / G2|T1 T2|独占槽|R3|
 |[HA-TASK-02](../cases/16-task-recovery.md#ha-task-02)|同库管理任务双向互斥与跨库并行|可靠性、并发|P0 / G1|T1 T2|跨物理库|R1|
+|[FT-DUAL-02](../cases/11-replication.md#ft-dual-02)|单文件一次归档至两库并按 A、B 独立读回|功能|P0 / G1|T1 T2 T3 T4|跨物理库|R2|
+|[FT-DUAL-01](../cases/11-replication.md#ft-dual-01)|双库各一成员创建父池|功能|P0 / G1|T1 T3 T4|跨物理库|R3|
 |[HA-LOCK-01](../cases/16-task-recovery.md#ha-lock-01)|同库持锁执行端崩溃时竞争|可靠性、恢复|P0 / G2|T1 T2|跨物理库|R1|
 |[HA-LOCK-02](../cases/16-task-recovery.md#ha-lock-02)|旧释放回调与后继占用竞争|可靠性、恢复|P0 / G2|T1 T2|跨物理库|R1|
+|[FT-DUAL-03](../cases/11-replication.md#ft-dual-03)|多文件连续追加保持两侧历史可读|功能|P0 / G2|T1 T3 T4|跨物理库|R2|
+|[FT-DUAL-05](../cases/11-replication.md#ft-dual-05)|覆盖写期间的双库版本切换|功能|P0 / G2|T1 T2 T4|跨物理库|R2|
+|[FT-DUAL-06](../cases/11-replication.md#ft-dual-06)|双库改名与删除的目录及引用保护|功能|P0 / G2|T1 T3 T4|跨物理库|R2|
+|[FT-DUAL-07](../cases/11-replication.md#ft-dual-07)|A 卷容量不足换卷，B 仍有余量|功能|P0 / G2|T1 T2 T4|跨物理库|R3|
+|[FT-DUAL-08](../cases/11-replication.md#ft-dual-08)|A 无可写卷时禁止仅由 B 完成|功能|P0 / G2|T1 T2 T4|跨物理库|R3|
 |[FT-CLI-01](../cases/01-cluster.md#ft-cli-01)|参数、作用域与失效身份|功能、异常|P1 / G0|T0 T1|通用|R0|
 |[FT-S3-01](../cases/08-s3.md#ft-s3-01)|桶映射及区域查询|功能|P1 / G0|T1|通用|R0|
 |[FT-BOOT-01](../cases/01-cluster.md#ft-boot-01)|启动配置冲突与命名空间隔离|功能、异常|P1 / G0|T0 T1|通用|R1|
@@ -320,7 +327,7 @@
 |[FT-LAG-02](../cases/15-fdb-recovery.md#ft-lag-02)|恢复隔离下误解除保护|功能、边界|P0 / G3|T1 T2|通用|R1|
 |[HA-LAG-03](../cases/15-fdb-recovery.md#ha-lag-03)|旧恢复轮次迟到核验|可靠性、恢复|P0 / G3|T1 T2|通用|R1|
 
-## T2 · 328 条
+## T2 · 333 条
 
 |用例|场景|属性|优先级 / 选测|必要层|拓扑|风险|
 |---|---|---|---|---|---|---|
@@ -424,11 +431,16 @@
 |[FT-INB-08](../cases/06-media-movement.md#ft-inb-08)|条码不可读|功能、可靠性|P1 / G2|T1 T2|独占槽|R3|
 |[FT-INB-12](../cases/06-media-movement.md#ft-inb-12)|接收期间客户端退出|功能、可靠性|P1 / G2|T2 T4|独占槽|R3|
 |[HA-TASK-02](../cases/16-task-recovery.md#ha-task-02)|同库管理任务双向互斥与跨库并行|可靠性、并发|P0 / G1|T1 T2|跨物理库|R1|
+|[FT-DUAL-02](../cases/11-replication.md#ft-dual-02)|单文件一次归档至两库并按 A、B 独立读回|功能|P0 / G1|T1 T2 T3 T4|跨物理库|R2|
 |[HA-LOCK-01](../cases/16-task-recovery.md#ha-lock-01)|同库持锁执行端崩溃时竞争|可靠性、恢复|P0 / G2|T1 T2|跨物理库|R1|
 |[HA-LOCK-02](../cases/16-task-recovery.md#ha-lock-02)|旧释放回调与后继占用竞争|可靠性、恢复|P0 / G2|T1 T2|跨物理库|R1|
 |[HA-CROSS-01](../cases/11-replication.md#ha-cross-01)|单库失联时多路写准入|可靠性、恢复|P0 / G2|T2 T3|跨物理库|R2|
 |[HA-CROSS-02](../cases/11-replication.md#ha-cross-02)|补提交途中再次失去 B 库|可靠性、恢复|P0 / G2|T2 T3|跨物理库|R2|
 |[FT-CROSS-03](../cases/11-replication.md#ft-cross-03)|双库当前版本均不可用|功能、边界|P0 / G2|T2 T3|跨物理库|R2|
+|[FT-DUAL-04](../cases/11-replication.md#ft-dual-04)|并发多文件归档不串成员回执|功能|P0 / G2|T2 T3 T4|跨物理库|R2|
+|[FT-DUAL-05](../cases/11-replication.md#ft-dual-05)|覆盖写期间的双库版本切换|功能|P0 / G2|T1 T2 T4|跨物理库|R2|
+|[FT-DUAL-07](../cases/11-replication.md#ft-dual-07)|A 卷容量不足换卷，B 仍有余量|功能|P0 / G2|T1 T2 T4|跨物理库|R3|
+|[FT-DUAL-08](../cases/11-replication.md#ft-dual-08)|A 无可写卷时禁止仅由 B 完成|功能|P0 / G2|T1 T2 T4|跨物理库|R3|
 |[HA-RAFT-01](../cases/14-ha-fencing.md#ha-raft-01)|Leader 正常退出|可靠性、围栏与接管|P0 / G0|T2 T3|通用|R0|
 |[HA-VIP-01](../cases/14-ha-fencing.md#ha-vip-01)|正常 VIP 接管|可靠性、围栏与接管|P1 / G0|T2 T3|通用|R0|
 |[HA-PUT-01](../cases/07-archive-read.md#ha-put-01)|预约已提交但尚未发令|可靠性、业务恢复|P0 / G0|T2 T3|通用|R2|
@@ -653,7 +665,7 @@
 |[HA-CASCADE-02](../cases/14-ha-fencing.md#ha-cascade-02)|设备完成未确认再失去 FDB|可靠性、恢复|P0 / G3|T2 T3|通用|R3|
 |[HA-CASCADE-03](../cases/14-ha-fencing.md#ha-cascade-03)|VIP 已切换而 PR 尚未取得|可靠性、恢复|P0 / G3|T2 T3 T4|通用|R3|
 
-## T3 · 174 条
+## T3 · 181 条
 
 |用例|场景|属性|优先级 / 选测|必要层|拓扑|风险|
 |---|---|---|---|---|---|---|
@@ -692,9 +704,16 @@
 |[FT-IE-08](../cases/06-media-movement.md#ft-ie-08)|共享 I/E · 恢复|功能、共享槽|P0 / G2|T3 T4|受控共享槽|R3|
 |[FT-INB-13](../cases/06-media-movement.md#ft-inb-13)|入库后的资源隔离|功能、可靠性|P0 / G1|T1 T3|独占槽|R3|
 |[HA-REP-03](../cases/11-replication.md#ha-rep-03)|跨物理库单库失联与恢复|可靠性、业务恢复|P0 / G1|T3 T4|跨物理库|R2|
+|[FT-DUAL-02](../cases/11-replication.md#ft-dual-02)|单文件一次归档至两库并按 A、B 独立读回|功能|P0 / G1|T1 T2 T3 T4|跨物理库|R2|
+|[FT-DUAL-01](../cases/11-replication.md#ft-dual-01)|双库各一成员创建父池|功能|P0 / G1|T1 T3 T4|跨物理库|R3|
 |[HA-CROSS-01](../cases/11-replication.md#ha-cross-01)|单库失联时多路写准入|可靠性、恢复|P0 / G2|T2 T3|跨物理库|R2|
 |[HA-CROSS-02](../cases/11-replication.md#ha-cross-02)|补提交途中再次失去 B 库|可靠性、恢复|P0 / G2|T2 T3|跨物理库|R2|
 |[FT-CROSS-03](../cases/11-replication.md#ft-cross-03)|双库当前版本均不可用|功能、边界|P0 / G2|T2 T3|跨物理库|R2|
+|[FT-DUAL-03](../cases/11-replication.md#ft-dual-03)|多文件连续追加保持两侧历史可读|功能|P0 / G2|T1 T3 T4|跨物理库|R2|
+|[FT-DUAL-04](../cases/11-replication.md#ft-dual-04)|并发多文件归档不串成员回执|功能|P0 / G2|T2 T3 T4|跨物理库|R2|
+|[FT-DUAL-06](../cases/11-replication.md#ft-dual-06)|双库改名与删除的目录及引用保护|功能|P0 / G2|T1 T3 T4|跨物理库|R2|
+|[PERF-CROSS-01](../cases/19-performance.md#perf-cross-01)|跨库双副本写吞吐与并行效率|性能|P1 / G3|T3 T4|跨物理库|R2|
+|[PERF-CROSS-02](../cases/19-performance.md#perf-cross-02)|跨库快慢成员互换与父发布等待|性能|P1 / G3|T3 T4|跨物理库|R3|
 |[HA-RAFT-01](../cases/14-ha-fencing.md#ha-raft-01)|Leader 正常退出|可靠性、围栏与接管|P0 / G0|T2 T3|通用|R0|
 |[HA-VIP-01](../cases/14-ha-fencing.md#ha-vip-01)|正常 VIP 接管|可靠性、围栏与接管|P1 / G0|T2 T3|通用|R0|
 |[HA-PUT-01](../cases/07-archive-read.md#ha-put-01)|预约已提交但尚未发令|可靠性、业务恢复|P0 / G0|T2 T3|通用|R2|
@@ -832,7 +851,7 @@
 |[HA-CASCADE-02](../cases/14-ha-fencing.md#ha-cascade-02)|设备完成未确认再失去 FDB|可靠性、恢复|P0 / G3|T2 T3|通用|R3|
 |[HA-CASCADE-03](../cases/14-ha-fencing.md#ha-cascade-03)|VIP 已切换而 PR 尚未取得|可靠性、恢复|P0 / G3|T2 T3 T4|通用|R3|
 
-## T4 · 279 条
+## T4 · 289 条
 
 |用例|场景|属性|优先级 / 选测|必要层|拓扑|风险|
 |---|---|---|---|---|---|---|
@@ -957,6 +976,16 @@
 |[FT-INB-05](../cases/06-media-movement.md#ft-inb-05)|多盘入库|功能、可靠性|P1 / G2|T2 T4|独占槽|R3|
 |[FT-INB-12](../cases/06-media-movement.md#ft-inb-12)|接收期间客户端退出|功能、可靠性|P1 / G2|T2 T4|独占槽|R3|
 |[HA-REP-03](../cases/11-replication.md#ha-rep-03)|跨物理库单库失联与恢复|可靠性、业务恢复|P0 / G1|T3 T4|跨物理库|R2|
+|[FT-DUAL-02](../cases/11-replication.md#ft-dual-02)|单文件一次归档至两库并按 A、B 独立读回|功能|P0 / G1|T1 T2 T3 T4|跨物理库|R2|
+|[FT-DUAL-01](../cases/11-replication.md#ft-dual-01)|双库各一成员创建父池|功能|P0 / G1|T1 T3 T4|跨物理库|R3|
+|[FT-DUAL-03](../cases/11-replication.md#ft-dual-03)|多文件连续追加保持两侧历史可读|功能|P0 / G2|T1 T3 T4|跨物理库|R2|
+|[FT-DUAL-04](../cases/11-replication.md#ft-dual-04)|并发多文件归档不串成员回执|功能|P0 / G2|T2 T3 T4|跨物理库|R2|
+|[FT-DUAL-05](../cases/11-replication.md#ft-dual-05)|覆盖写期间的双库版本切换|功能|P0 / G2|T1 T2 T4|跨物理库|R2|
+|[FT-DUAL-06](../cases/11-replication.md#ft-dual-06)|双库改名与删除的目录及引用保护|功能|P0 / G2|T1 T3 T4|跨物理库|R2|
+|[FT-DUAL-07](../cases/11-replication.md#ft-dual-07)|A 卷容量不足换卷，B 仍有余量|功能|P0 / G2|T1 T2 T4|跨物理库|R3|
+|[FT-DUAL-08](../cases/11-replication.md#ft-dual-08)|A 无可写卷时禁止仅由 B 完成|功能|P0 / G2|T1 T2 T4|跨物理库|R3|
+|[PERF-CROSS-01](../cases/19-performance.md#perf-cross-01)|跨库双副本写吞吐与并行效率|性能|P1 / G3|T3 T4|跨物理库|R2|
+|[PERF-CROSS-02](../cases/19-performance.md#perf-cross-02)|跨库快慢成员互换与父发布等待|性能|P1 / G3|T3 T4|跨物理库|R3|
 |[HA-PHY-01](../cases/14-ha-fencing.md#ha-phy-01)|机房与业务隔离|可靠性、围栏与接管|P0 / G0|T4|通用|R0|
 |[HA-PHY-02](../cases/14-ha-fencing.md#ha-phy-02)|逐路径对应实物|可靠性、围栏与接管|P0 / G0|T4|通用|R0|
 |[HA-PHY-03](../cases/14-ha-fencing.md#ha-phy-03)|库存与介质清单|可靠性、围栏与接管|P0 / G0|T4|通用|R0|

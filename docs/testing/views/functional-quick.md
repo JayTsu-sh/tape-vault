@@ -2,7 +2,7 @@
 
 [测试入口](../README.md) · [设计规范](../test-design.md) · 自动生成，请修改对应来源。
 
-适用 82 项需求，另列 5 项专项。去重后 115 个场景，214 个场景×层级执行项，按时点展开 214 行。其中 57 个场景须实带，57 个可先预验。
+适用 82 项需求，另列 5 项专项。去重后 118 个场景，224 个场景×层级执行项，按时点展开 224 行。其中 60 个场景须实带，60 个可先预验。
 
 按[选取规则](../specs/functional-quick.md)跨门级取代表路径。先查能力表，再按层执行下方清单。各层独立取证，同一编号同层只跑一次。参数、介质轮次另计。仅表示设计范围，耗时待标定。
 
@@ -14,7 +14,7 @@
 |---|---|---|
 |软件可完成|28|[FT-BOOT-01](../cases/01-cluster.md#ft-boot-01)、[FT-CLI-01](../cases/01-cluster.md#ft-cli-01)、[FT-LOG-01](../cases/03-logical-library.md#ft-log-01)、[FT-LOG-02](../cases/03-logical-library.md#ft-log-02)、[FT-DRV-01](../cases/04-drive-changer.md#ft-drv-01)、[FT-ASG-07](../cases/05-pool-media.md#ft-asg-07)、[FT-ASG-13](../cases/05-pool-media.md#ft-asg-13)、[FT-ASG-14](../cases/05-pool-media.md#ft-asg-14)、[FT-ASG-17](../cases/05-pool-media.md#ft-asg-17)、[FT-POOL-01](../cases/05-pool-media.md#ft-pool-01)、[FT-POOL-03](../cases/05-pool-media.md#ft-pool-03)、[FT-POOL-04](../cases/05-pool-media.md#ft-pool-04)、[FT-POOL-05](../cases/05-pool-media.md#ft-pool-05)、[FT-POOL-10](../cases/05-pool-media.md#ft-pool-10)、[FT-IEFLOW-03](../cases/06-media-movement.md#ft-ieflow-03)、[FT-FILE-04](../cases/07-archive-read.md#ft-file-04)、[FT-S3-03](../cases/08-s3.md#ft-s3-03)、[FT-S3-06](../cases/08-s3.md#ft-s3-06)、[FT-S3-27](../cases/08-s3.md#ft-s3-27)、[FT-LTFS-01](../cases/10-ltfs.md#ft-ltfs-01)、[FT-TASK-01](../cases/16-task-recovery.md#ft-task-01)、[FT-TASK-02](../cases/16-task-recovery.md#ft-task-02)、[FT-TASK-03](../cases/16-task-recovery.md#ft-task-03)、[FT-EVT-02](../cases/17-observability.md#ft-evt-02)、[FT-EVT-04](../cases/17-observability.md#ft-evt-04)、[FT-EVT-05](../cases/17-observability.md#ft-evt-05)、[FT-SEC-01](../cases/18-security.md#ft-sec-01)、[FT-MAP-01](../cases/21-scsi-protocol.md#ft-map-01)|
 |需模拟或虚拟库|30|[HA-STOP-01](../cases/01-cluster.md#ha-stop-01)、[HA-LOG-01](../cases/03-logical-library.md#ha-log-01)、[FT-TAPE-02](../cases/05-pool-media.md#ft-tape-02)、[FT-MOVE-01](../cases/06-media-movement.md#ft-move-01)、[FT-IEFLOW-02](../cases/06-media-movement.md#ft-ieflow-02)、[FT-FILE-03](../cases/07-archive-read.md#ft-file-03)、[FT-FILE-06](../cases/07-archive-read.md#ft-file-06)、[HA-PUT-05](../cases/07-archive-read.md#ha-put-05)、[HA-PUT-06](../cases/07-archive-read.md#ha-put-06)、[HA-PUT-08](../cases/07-archive-read.md#ha-put-08)、[HA-READ-12](../cases/07-archive-read.md#ha-read-12)、[FT-S3-08](../cases/08-s3.md#ft-s3-08)、[FT-S3-11](../cases/08-s3.md#ft-s3-11)、[FT-S3-20](../cases/08-s3.md#ft-s3-20)、[FT-S3-28](../cases/08-s3.md#ft-s3-28)、[FT-FUSE-03](../cases/09-fuse.md#ft-fuse-03)、[FT-FUSE-11](../cases/09-fuse.md#ft-fuse-11)、[FT-REP-01](../cases/11-replication.md#ft-rep-01)、[FT-REP-05](../cases/11-replication.md#ft-rep-05)、[HA-REP-05](../cases/11-replication.md#ha-rep-05)、[FT-IO-11](../cases/13-scheduling.md#ft-io-11)、[HA-RAFT-06](../cases/14-ha-fencing.md#ha-raft-06)、[HA-VIP-01](../cases/14-ha-fencing.md#ha-vip-01)、[HA-CASCADE-06](../cases/14-ha-fencing.md#ha-cascade-06)、[HA-DR-01](../cases/15-fdb-recovery.md#ha-dr-01)、[HA-DR-02](../cases/15-fdb-recovery.md#ha-dr-02)、[FT-LAG-02](../cases/15-fdb-recovery.md#ft-lag-02)、[FT-FDB-01](../cases/15-fdb-recovery.md#ft-fdb-01)、[HA-TASK-02](../cases/16-task-recovery.md#ha-task-02)、[HA-EVT-01](../cases/17-observability.md#ha-evt-01)|
-|须实带验收|57|[FT-HOF-02](../cases/02-library-lifecycle.md#ft-hof-02)、[FT-HOF-03](../cases/02-library-lifecycle.md#ft-hof-03)、[FT-HOF-10](../cases/02-library-lifecycle.md#ft-hof-10)、[FT-LIB-02](../cases/02-library-lifecycle.md#ft-lib-02)、[FT-ONB-01](../cases/02-library-lifecycle.md#ft-onb-01)、[FT-ONB-02](../cases/02-library-lifecycle.md#ft-onb-02)、[FT-ONB-03](../cases/02-library-lifecycle.md#ft-onb-03)、[FT-ONB-11](../cases/02-library-lifecycle.md#ft-onb-11)、[FT-LIB-03](../cases/04-drive-changer.md#ft-lib-03)、[FT-CHG-01](../cases/04-drive-changer.md#ft-chg-01)、[HA-CHG-04](../cases/04-drive-changer.md#ha-chg-04)、[HA-DRV-01](../cases/04-drive-changer.md#ha-drv-01)、[FT-ASG-01](../cases/05-pool-media.md#ft-asg-01)、[FT-TAPE-01](../cases/05-pool-media.md#ft-tape-01)、[FT-TAPE-04](../cases/05-pool-media.md#ft-tape-04)、[FT-TAPE-05](../cases/05-pool-media.md#ft-tape-05)、[FT-TAPE-06](../cases/05-pool-media.md#ft-tape-06)、[FT-FMT-02](../cases/05-pool-media.md#ft-fmt-02)、[FT-FMT-05](../cases/05-pool-media.md#ft-fmt-05)、[FT-MOVE-02](../cases/06-media-movement.md#ft-move-02)、[FT-INB-02](../cases/06-media-movement.md#ft-inb-02)、[FT-INB-09](../cases/06-media-movement.md#ft-inb-09)、[FT-IE-04](../cases/06-media-movement.md#ft-ie-04)、[FT-FILE-01](../cases/07-archive-read.md#ft-file-01)、[FT-FILE-02](../cases/07-archive-read.md#ft-file-02)、[FT-FILE-05](../cases/07-archive-read.md#ft-file-05)、[HA-PUT-03](../cases/07-archive-read.md#ha-put-03)、[HA-READ-10](../cases/07-archive-read.md#ha-read-10)、[FT-S3-02](../cases/08-s3.md#ft-s3-02)、[FT-S3-10](../cases/08-s3.md#ft-s3-10)、[FT-S3-13](../cases/08-s3.md#ft-s3-13)、[FT-S3-29](../cases/08-s3.md#ft-s3-29)、[FT-FUSE-02](../cases/09-fuse.md#ft-fuse-02)、[FT-FUSE-07](../cases/09-fuse.md#ft-fuse-07)、[FT-EE-06](../cases/10-ltfs.md#ft-ee-06)、[FT-EE-07](../cases/10-ltfs.md#ft-ee-07)、[FT-IDX-01](../cases/10-ltfs.md#ft-idx-01)、[FT-IDX-02](../cases/10-ltfs.md#ft-idx-02)、[FT-IDX-04](../cases/10-ltfs.md#ft-idx-04)、[FT-IDX-05](../cases/10-ltfs.md#ft-idx-05)、[FT-IDX-08](../cases/10-ltfs.md#ft-idx-08)、[HA-IDX-02](../cases/10-ltfs.md#ha-idx-02)、[FT-REP-02](../cases/11-replication.md#ft-rep-02)、[FT-REP-06](../cases/11-replication.md#ft-rep-06)、[FT-REP-07](../cases/11-replication.md#ft-rep-07)、[HA-REP-03](../cases/11-replication.md#ha-rep-03)、[FT-CAP-01](../cases/12-capacity-reclaim.md#ft-cap-01)、[FT-CAP-02](../cases/12-capacity-reclaim.md#ft-cap-02)、[FT-REC-01](../cases/12-capacity-reclaim.md#ft-rec-01)、[FT-REC-06](../cases/12-capacity-reclaim.md#ft-rec-06)、[FT-REC-09](../cases/12-capacity-reclaim.md#ft-rec-09)、[HA-REC-04](../cases/12-capacity-reclaim.md#ha-rec-04)、[FT-IO-01](../cases/13-scheduling.md#ft-io-01)、[FT-IO-02](../cases/13-scheduling.md#ft-io-02)、[Q-01](../cases/13-scheduling.md#q-01)、[HA-PR-01](../cases/14-ha-fencing.md#ha-pr-01)、[HA-PR-10](../cases/14-ha-fencing.md#ha-pr-10)|
+|须实带验收|60|[FT-HOF-02](../cases/02-library-lifecycle.md#ft-hof-02)、[FT-HOF-03](../cases/02-library-lifecycle.md#ft-hof-03)、[FT-HOF-10](../cases/02-library-lifecycle.md#ft-hof-10)、[FT-LIB-02](../cases/02-library-lifecycle.md#ft-lib-02)、[FT-ONB-01](../cases/02-library-lifecycle.md#ft-onb-01)、[FT-ONB-02](../cases/02-library-lifecycle.md#ft-onb-02)、[FT-ONB-03](../cases/02-library-lifecycle.md#ft-onb-03)、[FT-ONB-11](../cases/02-library-lifecycle.md#ft-onb-11)、[FT-LIB-03](../cases/04-drive-changer.md#ft-lib-03)、[FT-CHG-01](../cases/04-drive-changer.md#ft-chg-01)、[HA-CHG-04](../cases/04-drive-changer.md#ha-chg-04)、[HA-DRV-01](../cases/04-drive-changer.md#ha-drv-01)、[FT-ASG-01](../cases/05-pool-media.md#ft-asg-01)、[FT-TAPE-01](../cases/05-pool-media.md#ft-tape-01)、[FT-TAPE-04](../cases/05-pool-media.md#ft-tape-04)、[FT-TAPE-05](../cases/05-pool-media.md#ft-tape-05)、[FT-TAPE-06](../cases/05-pool-media.md#ft-tape-06)、[FT-FMT-02](../cases/05-pool-media.md#ft-fmt-02)、[FT-FMT-05](../cases/05-pool-media.md#ft-fmt-05)、[FT-MOVE-02](../cases/06-media-movement.md#ft-move-02)、[FT-INB-02](../cases/06-media-movement.md#ft-inb-02)、[FT-INB-09](../cases/06-media-movement.md#ft-inb-09)、[FT-IE-04](../cases/06-media-movement.md#ft-ie-04)、[FT-FILE-01](../cases/07-archive-read.md#ft-file-01)、[FT-FILE-02](../cases/07-archive-read.md#ft-file-02)、[FT-FILE-05](../cases/07-archive-read.md#ft-file-05)、[HA-PUT-03](../cases/07-archive-read.md#ha-put-03)、[HA-READ-10](../cases/07-archive-read.md#ha-read-10)、[FT-S3-02](../cases/08-s3.md#ft-s3-02)、[FT-S3-10](../cases/08-s3.md#ft-s3-10)、[FT-S3-13](../cases/08-s3.md#ft-s3-13)、[FT-S3-29](../cases/08-s3.md#ft-s3-29)、[FT-FUSE-02](../cases/09-fuse.md#ft-fuse-02)、[FT-FUSE-07](../cases/09-fuse.md#ft-fuse-07)、[FT-EE-06](../cases/10-ltfs.md#ft-ee-06)、[FT-EE-07](../cases/10-ltfs.md#ft-ee-07)、[FT-IDX-01](../cases/10-ltfs.md#ft-idx-01)、[FT-IDX-02](../cases/10-ltfs.md#ft-idx-02)、[FT-IDX-04](../cases/10-ltfs.md#ft-idx-04)、[FT-IDX-05](../cases/10-ltfs.md#ft-idx-05)、[FT-IDX-08](../cases/10-ltfs.md#ft-idx-08)、[HA-IDX-02](../cases/10-ltfs.md#ha-idx-02)、[FT-REP-02](../cases/11-replication.md#ft-rep-02)、[FT-REP-06](../cases/11-replication.md#ft-rep-06)、[FT-REP-07](../cases/11-replication.md#ft-rep-07)、[HA-REP-03](../cases/11-replication.md#ha-rep-03)、[FT-DUAL-01](../cases/11-replication.md#ft-dual-01)、[FT-DUAL-02](../cases/11-replication.md#ft-dual-02)、[FT-DUAL-08](../cases/11-replication.md#ft-dual-08)、[FT-CAP-01](../cases/12-capacity-reclaim.md#ft-cap-01)、[FT-CAP-02](../cases/12-capacity-reclaim.md#ft-cap-02)、[FT-REC-01](../cases/12-capacity-reclaim.md#ft-rec-01)、[FT-REC-06](../cases/12-capacity-reclaim.md#ft-rec-06)、[FT-REC-09](../cases/12-capacity-reclaim.md#ft-rec-09)、[HA-REC-04](../cases/12-capacity-reclaim.md#ha-rec-04)、[FT-IO-01](../cases/13-scheduling.md#ft-io-01)、[FT-IO-02](../cases/13-scheduling.md#ft-io-02)、[Q-01](../cases/13-scheduling.md#q-01)、[HA-PR-01](../cases/14-ha-fencing.md#ha-pr-01)、[HA-PR-10](../cases/14-ha-fencing.md#ha-pr-10)|
 
 ## 环境筛选
 
@@ -22,11 +22,11 @@
 
 |环境|执行层|去重场景|执行项|同层缺项与原因|
 |---|---|---|---|---|
-|软件|T0 T1|78|82|无|
-|模拟器|T2|37|37|缺少能力 共享槽 · FT-IEFLOW-02<br>缺少能力 独占槽 · FT-INB-02、FT-INB-09、FT-MOVE-01、FT-MOVE-02<br>缺少能力 跨物理库 · HA-TASK-02|
-|HOLO/VTL|T3|27|27|缺少能力 共享槽 · FT-IE-04<br>需隔离为唯一可调度驱动 · FT-IO-01、FT-REP-05、Q-01<br>缺少能力 跨物理库 · HA-REP-03|
-|实带单驱|T4|41|41|需要独立驱动器 · FT-CHG-01、FT-IO-02、FT-REC-01、FT-REC-06、FT-REC-09、FT-REP-06、FT-REP-07、HA-DRV-01、HA-REC-04、HA-REP-03<br>缺少能力 外部互通 · FT-EE-06、FT-EE-07<br>缺少能力 共享槽 · FT-IE-04<br>缺少能力 独占槽 · FT-INB-02、FT-INB-09、FT-MOVE-02|
-|实带双驱|T4|48|48|缺少能力 外部互通 · FT-EE-06、FT-EE-07<br>缺少能力 共享槽 · FT-IE-04<br>缺少能力 独占槽 · FT-INB-02、FT-INB-09、FT-MOVE-02<br>需隔离为唯一可调度驱动 · FT-IO-01、Q-01<br>缺少能力 跨物理库 · HA-REP-03|
+|软件|T0 T1|81|85|无|
+|模拟器|T2|37|37|缺少能力 跨物理库 · FT-DUAL-02、FT-DUAL-08、HA-TASK-02<br>缺少能力 共享槽 · FT-IEFLOW-02<br>缺少能力 独占槽 · FT-INB-02、FT-INB-09、FT-MOVE-01、FT-MOVE-02|
+|HOLO/VTL|T3|27|27|缺少能力 跨物理库 · FT-DUAL-01、FT-DUAL-02、HA-REP-03<br>缺少能力 共享槽 · FT-IE-04<br>需隔离为唯一可调度驱动 · FT-IO-01、FT-REP-05、Q-01|
+|实带单驱|T4|41|41|需要独立驱动器 · FT-CHG-01、FT-DUAL-01、FT-DUAL-02、FT-DUAL-08、FT-IO-02、FT-REC-01、FT-REC-06、FT-REC-09、FT-REP-06、FT-REP-07、HA-DRV-01、HA-REC-04、HA-REP-03<br>缺少能力 外部互通 · FT-EE-06、FT-EE-07<br>缺少能力 共享槽 · FT-IE-04<br>缺少能力 独占槽 · FT-INB-02、FT-INB-09、FT-MOVE-02|
+|实带双驱|T4|48|48|缺少能力 跨物理库 · FT-DUAL-01、FT-DUAL-02、FT-DUAL-08、HA-REP-03<br>缺少能力 外部互通 · FT-EE-06、FT-EE-07<br>缺少能力 共享槽 · FT-IE-04<br>缺少能力 独占槽 · FT-INB-02、FT-INB-09、FT-MOVE-02<br>需隔离为唯一可调度驱动 · FT-IO-01、Q-01|
 
 ## 能力与安全路径
 
@@ -87,7 +87,7 @@
 |F13-001|历史副本接入|[FT-REP-01](../cases/11-replication.md#ft-rep-01) T3|—|
 |F13-002|原成员提交|[FT-REP-02](../cases/11-replication.md#ft-rep-02) T1/T4|[FT-REP-05](../cases/11-replication.md#ft-rep-05) T1/T3|
 |F13-003|健康成员读取|[FT-REP-07](../cases/11-replication.md#ft-rep-07) T1/T4|—|
-|F13-004|跨物理库故障域|[HA-REP-03](../cases/11-replication.md#ha-rep-03) T3/T4|—|
+|F13-004|跨物理库故障域|[FT-DUAL-01](../cases/11-replication.md#ft-dual-01) T1/T3/T4<br>[FT-DUAL-02](../cases/11-replication.md#ft-dual-02) T1/T2/T3/T4<br>[HA-REP-03](../cases/11-replication.md#ha-rep-03) T3/T4|[FT-DUAL-08](../cases/11-replication.md#ft-dual-08) T1/T2/T4|
 |F13-005|跨节点正文转发|[FT-REP-06](../cases/11-replication.md#ft-rep-06) T1/T4|—|
 |F13-006|副本生命周期|[HA-REP-05](../cases/11-replication.md#ha-rep-05) T2/T3|—|
 |F14-001|可用容量和换卷|[FT-CAP-01](../cases/12-capacity-reclaim.md#ft-cap-01) T1/T4<br>[FT-CAP-02](../cases/12-capacity-reclaim.md#ft-cap-02) T1/T4|—|
@@ -131,7 +131,7 @@
 |[FT-SEC-01](../cases/18-security.md#ft-sec-01)|畸形索引不能部分发布|通用 R2|无 · 按正文|离线回放原始输入和合法对照，保存解析错误、资源峰值及零发布记录|无需|
 |[FT-IEFLOW-03](../cases/06-media-movement.md#ft-ieflow-03)|物理库共享槽总量边界|共享槽 R3|无 · 0 槽、256 槽、257 槽|解析完整与变异地址页，核地址全集和拒绝原因，不发设备命令|无需|
 
-## T1 · 76 项
+## T1 · 79 项
 
 |用例|场景|拓扑与风险|时点与参数|本层断言及证据|仍需实带|
 |---|---|---|---|---|---|
@@ -172,6 +172,7 @@
 |[FT-IO-02](../cases/13-scheduling.md#ft-io-02)|同池双驱并行写|双驱及以上 R2|无 · 按正文|用同一决策读版本查队列、候选和占用，记录冲突事务及准入次序|需实际驱动位置与时序，按 SN 对齐 READ、WRITE、装卸、排队和完成时间|
 |[FT-REP-06](../cases/11-replication.md#ft-rep-06)|慢成员与取消竞争|双驱及以上 R2|无 · 按正文|核对原成员及父子回执，缺必要证明不得完成父发布|用独立实体成员核实实际落带和故障边界，逐卷记录身份、有效版本与实读摘要|
 |[FT-REP-07](../cases/11-replication.md#ft-rep-07)|损坏成员与同版健康副本|双驱及以上 R2|无 · 按正文|核对原成员及父子回执，缺必要证明不得完成父发布|用独立实体成员核实实际落带和故障边界，逐卷记录身份、有效版本与实读摘要|
+|[FT-DUAL-02](../cases/11-replication.md#ft-dual-02)|单文件一次归档至两库并按 A、B 独立读回|跨物理库 R2|无 · 同节点、异节点|原父子回执与两份证明的事务先后|同节点与异节点各自的双驱 WRITE 重叠、两个卷的独立 READ|
 |[FT-CAP-01](../cases/12-capacity-reclaim.md#ft-cap-01)|最后可用容量并发预约|通用 R2|无 · 按正文|对照源引用、容量预约与子任务谱系，未决时保持原保护|真实末端容量、EOM 与残差由驱动报告，核原卷尾部、收尾空间及换卷记录|
 |[FT-CAP-02](../cases/12-capacity-reclaim.md#ft-cap-02)|提前 EOM 与短写|通用 R2|无 · 按正文|对照源引用、容量预约与子任务谱系，未决时保持原保护|真实末端容量、EOM 与残差由驱动报告，核原卷尾部、收尾空间及换卷记录|
 |[FT-FILE-01](../cases/07-archive-read.md#ft-file-01)|原生准备与首次上传|通用 R2|无 · 按正文|核对固定读版本、路径、布局、摘要与原回执，冲突不产生第二次发布|真实带上核对定位、命令范围、介质身份、持久证明与独立版本读回|
@@ -203,6 +204,8 @@
 |[FT-EE-06](../cases/10-ltfs.md#ft-ee-06)|归档后交还 EE 独立读取|外部互通 R3|无 · 按正文|对照原预约、索引代次与同步记录，缺持久证明时保持保护|外部介质互通须由独立 LTFS/EE 环境比对真实索引、路径、版本与内容摘要|
 |[FT-EE-07](../cases/10-ltfs.md#ft-ee-07)|外部新增后刷新|外部互通 R3|无 · 按正文|对照原预约、索引代次与同步记录，缺持久证明时保持保护|外部介质互通须由独立 LTFS/EE 环境比对真实索引、路径、版本与内容摘要|
 |[FT-MOVE-01](../cases/06-media-movement.md#ft-move-01)|在线已分池卷出库保护|独占槽 R3|无 · 按正文|在线卷的池归属与预约保持|无需|
+|[FT-DUAL-01](../cases/11-replication.md#ft-dual-01)|双库各一成员创建父池|跨物理库 R3|无 · 按正文|建池原请求、成员就绪与共同发布修订|面板双 SN、卷标和两侧历史文件独立实读|
+|[FT-DUAL-08](../cases/11-replication.md#ft-dual-08)|A 无可写卷时禁止仅由 B 完成|跨物理库 R3|无 · 按正文|准入拒绝或等待、原成员与恢复提交|两库均在线的库存、B 正文写次数与恢复后双读|
 |[FT-ONB-01](../cases/02-library-lifecycle.md#ft-onb-01)|空清单启动与只读发现|通用 R3|无 · 按正文|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
 |[FT-ONB-02](../cases/02-library-lifecycle.md#ft-onb-02)|装载卷或外部预留阻止首次纳管|通用 R3|无 · 按正文|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
 |[FT-ONB-03](../cases/02-library-lifecycle.md#ft-onb-03)|首次整库纳管与上线门槛|通用 R3|无 · 按正文|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
@@ -212,7 +215,7 @@
 |[FT-ASG-01](../cases/05-pool-media.md#ft-asg-01)|新池选单卷|通用 R4|无 · 按正文|只验池归属、容量增量与预约互斥；对照双方 UUID、修订和原回执|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
 |[FT-TAPE-02](../cases/05-pool-media.md#ft-tape-02)|初始化确认门槛|通用 R4|无 · 按正文|核缺确认时无成员或初始化任务|无需|
 
-## T2 · 43 项
+## T2 · 45 项
 
 |用例|场景|拓扑与风险|时点与参数|本层断言及证据|仍需实带|
 |---|---|---|---|---|---|
@@ -229,6 +232,7 @@
 |[HA-LOG-01](../cases/03-logical-library.md#ha-log-01)|资源修订竞争与应答丢失|通用 R1|M6 · 按正文|在修订读取与提交间冻结，放行迟到回调，核正反映射不回退|无需|
 |[HA-STOP-01](../cases/01-cluster.md#ha-stop-01)|停机排空与撤址确认身份|通用 R1|连续观测 · 按正文|在退出屏障采集停机顺序、未决句柄和接任状态，验证安全排空|无需|
 |[HA-REP-05](../cases/11-replication.md#ha-rep-05)|多副本改名删除的可见性|双驱及以上 R2|连续观测 · 按正文|按成员暂停并回放旧回执，核写入次数、成员绑定及父版本可见性|无需|
+|[FT-DUAL-02](../cases/11-replication.md#ft-dual-02)|单文件一次归档至两库并按 A、B 独立读回|跨物理库 R2|无 · 同节点、异节点|首侧持久后暂停，检查父发布屏障|同节点与异节点各自的双驱 WRITE 重叠、两个卷的独立 READ|
 |[FT-FUSE-07](../cases/09-fuse.md#ft-fuse-07)|关闭后未确认的日志恢复|通用 R2|无 · 按正文|用独立缓存目录及可控 I/O 失败点，核 errno、原日志、残片与重挂读回|实驱屏障与挂载确认对时，独立客户端复核持久版本及字节；缓存命中不能证明落带|
 |[FT-FUSE-11](../cases/09-fuse.md#ft-fuse-11)|跨池缓存身份与残片隔离|通用 R2|无 · 按正文|用独立缓存目录及可控 I/O 失败点，核 errno、原日志、残片与重挂读回|无需|
 |[HA-CASCADE-06](../cases/14-ha-fencing.md#ha-cascade-06)|预约后节点失联叠加多数派丢失|通用 R2|M2 · 按正文|预约后切断多数派，采集零新命令证据|无需|
@@ -246,6 +250,7 @@
 |[FT-INB-09](../cases/06-media-movement.md#ft-inb-09)|同条码异卷|独占槽 R3|无 · 按正文|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|真实入库核 I/E、目的槽和卷 UUID，按面板与命令轨迹排除错卷或重复搬入|
 |[FT-MOVE-01](../cases/06-media-movement.md#ft-move-01)|在线已分池卷出库保护|独占槽 R3|无 · 按正文|采集拒绝状态及零 MOVE 命令|无需|
 |[FT-MOVE-02](../cases/06-media-movement.md#ft-move-02)|离线卷移至独占 I/E 再归位|独占槽 R3|无 · 按正文|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|实物移动须对照元素地址、前后槽位、条码及 MOVE 次数，未决不盲目再搬|
+|[FT-DUAL-08](../cases/11-replication.md#ft-dual-08)|A 无可写卷时禁止仅由 B 完成|跨物理库 R3|无 · 按正文|可写候选为空及 B 先完成两种调度轨迹|两库均在线的库存、B 正文写次数与恢复后双读|
 |[FT-HOF-02](../cases/02-library-lifecycle.md#ft-hof-02)|装载卷原位交还|通用 R3|无 · 按正文|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
 |[FT-HOF-03](../cases/02-library-lifecycle.md#ft-hof-03)|写入进行中拒绝交还|通用 R3|无 · 按正文|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
 |[FT-HOF-10](../cases/02-library-lifecycle.md#ft-hof-10)|按原交还 UUID 重新取得|通用 R3|无 · 按正文|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -260,7 +265,7 @@
 |[FT-FMT-05](../cases/05-pool-media.md#ft-fmt-05)|已有数据默认保护|通用 R4|无 · 按正文|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
 |[FT-TAPE-02](../cases/05-pool-media.md#ft-tape-02)|初始化确认门槛|通用 R4|无 · 按正文|捕获拒绝路径，模拟 FORMAT 零次|无需|
 
-## T3 · 32 项
+## T3 · 34 项
 
 |用例|场景|拓扑与风险|时点与参数|本层断言及证据|仍需实带|
 |---|---|---|---|---|---|
@@ -270,6 +275,7 @@
 |[FT-REP-05](../cases/11-replication.md#ft-rep-05)|驱动数少于必要副本数|仅单驱 R2|无 · 按正文|限制虚拟驱动数，核等待或拒绝原因及必要成员齐备前无成功|无需|
 |[FT-IO-02](../cases/13-scheduling.md#ft-io-02)|同池双驱并行写|双驱及以上 R2|无 · 按正文|在指定虚拟拓扑回放排队，核命令重叠、串行搬移和业务完成次序|需实际驱动位置与时序，按 SN 对齐 READ、WRITE、装卸、排队和完成时间|
 |[HA-REP-05](../cases/11-replication.md#ha-rep-05)|多副本改名删除的可见性|双驱及以上 R2|连续观测 · 按正文|在独立虚拟成员上记录推进、转发、故障隔离及逐成员内容和父版本|无需|
+|[FT-DUAL-02](../cases/11-replication.md#ft-dual-02)|单文件一次归档至两库并按 A、B 独立读回|跨物理库 R2|无 · 同节点、异节点|双虚拟库异节点接收字节、摘要与回执|同节点与异节点各自的双驱 WRITE 重叠、两个卷的独立 READ|
 |[HA-REP-03](../cases/11-replication.md#ha-rep-03)|跨物理库单库失联与恢复|跨物理库 R2|连续观测 · 按正文|两个独立虚拟库隔离 B，核 A 可读、原成员不减配、恢复后不重写|真实双库实测独立路径失联，核各成员持久证据和复读摘要，同库双驱不可替代|
 |[FT-FILE-03](../cases/07-archive-read.md#ft-file-03)|覆盖后查询原始回执|通用 R2|无 · 按正文|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|无需|
 |[FT-FILE-05](../cases/07-archive-read.md#ft-file-05)|原生文件、S3 与 FUSE 跨入口版本一致性|通用 R2|无 · 按正文|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|真实带上核对定位、命令范围、介质身份、持久证明与独立版本读回|
@@ -296,8 +302,9 @@
 |[FT-IO-01](../cases/13-scheduling.md#ft-io-01)|单驱冷读等待原写批结清后换带|仅单驱 R3|无 · 按正文|在指定虚拟拓扑回放排队，核命令重叠、串行搬移和业务完成次序|需实际驱动位置与时序，按 SN 对齐 READ、WRITE、装卸、排队和完成时间|
 |[Q-01](../cases/13-scheduling.md#q-01)|核实装载来源后显式归槽，再召回同一卷|仅单驱 R3|无 · 按正文|在指定虚拟拓扑回放排队，核命令重叠、串行搬移和业务完成次序|需实际驱动位置与时序，按 SN 对齐 READ、WRITE、装卸、排队和完成时间|
 |[FT-IE-04](../cases/06-media-movement.md#ft-ie-04)|共享 I/E · 暂存与归槽|共享槽 R3|无 · 按正文|使用匹配布局的虚拟库，核库存、预约与批次交接；不证明真实门周期|实际共享站需核门周期或机械布局、站锁、在位代次与盘点，虚拟槽不能证明有人取放|
+|[FT-DUAL-01](../cases/11-replication.md#ft-dual-01)|双库各一成员创建父池|跨物理库 R3|无 · 按正文|双虚拟库各自导入清单和零初始化轨迹|面板双 SN、卷标和两侧历史文件独立实读|
 
-## T4 · 57 项
+## T4 · 60 项
 
 |用例|场景|拓扑与风险|时点与参数|本层断言及证据|仍需实带|
 |---|---|---|---|---|---|
@@ -307,6 +314,7 @@
 |[FT-IO-02](../cases/13-scheduling.md#ft-io-02)|同池双驱并行写|双驱及以上 R2|无 · 按正文|需实际驱动位置与时序，按 SN 对齐 READ、WRITE、装卸、排队和完成时间|本层验收|
 |[FT-REP-06](../cases/11-replication.md#ft-rep-06)|慢成员与取消竞争|双驱及以上 R2|无 · 按正文|用独立实体成员核实实际落带和故障边界，逐卷记录身份、有效版本与实读摘要|本层验收|
 |[FT-REP-07](../cases/11-replication.md#ft-rep-07)|损坏成员与同版健康副本|双驱及以上 R2|无 · 按正文|用独立实体成员核实实际落带和故障边界，逐卷记录身份、有效版本与实读摘要|本层验收|
+|[FT-DUAL-02](../cases/11-replication.md#ft-dual-02)|单文件一次归档至两库并按 A、B 独立读回|跨物理库 R2|无 · 同节点、异节点|同节点与异节点各自的双驱 WRITE 重叠、两个卷的独立 READ|本层验收|
 |[HA-REP-03](../cases/11-replication.md#ha-rep-03)|跨物理库单库失联与恢复|跨物理库 R2|连续观测 · 按正文|真实双库实测独立路径失联，核各成员持久证据和复读摘要，同库双驱不可替代|本层验收|
 |[FT-CAP-01](../cases/12-capacity-reclaim.md#ft-cap-01)|最后可用容量并发预约|通用 R2|无 · 按正文|真实末端容量、EOM 与残差由驱动报告，核原卷尾部、收尾空间及换卷记录|本层验收|
 |[FT-CAP-02](../cases/12-capacity-reclaim.md#ft-cap-02)|提前 EOM 与短写|通用 R2|无 · 按正文|真实末端容量、EOM 与残差由驱动报告，核原卷尾部、收尾空间及换卷记录|本层验收|
@@ -341,6 +349,8 @@
 |[FT-INB-02](../cases/06-media-movement.md#ft-inb-02)|原卷取走后重新放入|独占槽 R3|无 · 按正文|真实入库核 I/E、目的槽和卷 UUID，按面板与命令轨迹排除错卷或重复搬入|本层验收|
 |[FT-INB-09](../cases/06-media-movement.md#ft-inb-09)|同条码异卷|独占槽 R3|无 · 按正文|真实入库核 I/E、目的槽和卷 UUID，按面板与命令轨迹排除错卷或重复搬入|本层验收|
 |[FT-MOVE-02](../cases/06-media-movement.md#ft-move-02)|离线卷移至独占 I/E 再归位|独占槽 R3|无 · 按正文|实物移动须对照元素地址、前后槽位、条码及 MOVE 次数，未决不盲目再搬|本层验收|
+|[FT-DUAL-01](../cases/11-replication.md#ft-dual-01)|双库各一成员创建父池|跨物理库 R3|无 · 按正文|面板双 SN、卷标和两侧历史文件独立实读|本层验收|
+|[FT-DUAL-08](../cases/11-replication.md#ft-dual-08)|A 无可写卷时禁止仅由 B 完成|跨物理库 R3|无 · 按正文|两库均在线的库存、B 正文写次数与恢复后双读|本层验收|
 |[FT-HOF-02](../cases/02-library-lifecycle.md#ft-hof-02)|装载卷原位交还|通用 R3|无 · 按正文|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|本层验收|
 |[FT-HOF-03](../cases/02-library-lifecycle.md#ft-hof-03)|写入进行中拒绝交还|通用 R3|无 · 按正文|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|本层验收|
 |[FT-HOF-10](../cases/02-library-lifecycle.md#ft-hof-10)|按原交还 UUID 重新取得|通用 R3|无 · 按正文|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|本层验收|

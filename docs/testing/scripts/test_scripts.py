@@ -203,6 +203,20 @@ class Tests(unittest.TestCase):
             self.assertIn(f'[{yes}]',result)
             self.assertNotIn(f'[{no}]',result)
 
+    def test_dual_library(self):
+        args = dict(req=['F13-004'],tier='T4',max_risk=4)
+        for drives,caps in [(1,['跨物理库']),(2,[]),(2,['跨物理库'])]:
+            result = self.quick_plan(**args,drives=drives,cap=caps)
+            for i in ('FT-DUAL-01','FT-DUAL-02','FT-DUAL-08'):
+                self.assertEqual(f'[{i}]' in result, drives==2 and bool(caps))
+        self.assertIn('同节点、异节点',result)
+        self.assertNotIn('[PERF-CROSS-01]',result)
+        self.assertTrue(check_case(replace(self.by['FT-DUAL-02'],topology='双驱及以上')))
+        source = rows(SOURCE)
+        next(r for r in source if r[0]=='F13-004')[1] = 'HA-REP-03'
+        with self.assertRaises(ValueError):
+            Quick(self.cs,source)
+
     def test_smoke_counts(self):
         sample = [self.by['FT-BOOT-01'],self.by['FT-BOOT-01'],self.by['FT-SEC-03']]
         self.assertEqual(counts(sample),'去重主场景 2 个 / 分层执行项 3 行')

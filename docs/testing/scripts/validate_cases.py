@@ -10,6 +10,9 @@ from render_spec_html import DST, render
 def check_case(c):
     errors = []
     f = c.fields
+    if c.id.startswith(('FT-DUAL-', 'PERF-CROSS-')):
+        if c.topology != '跨物理库' or 'T4' not in c.levels or 'F13-004' not in c.req:
+            errors.append('双库用例须绑定跨物理库拓扑、T4 实带和 F13-004')
     for value, options in [(c.gate,'G0 G1 G2 G3'.split()),(c.risk,'R0 R1 R2 R3 R4'.split()),
                            (c.priority,'P0 P1 P2 P3'.split()),(c.auto,['人工','半自动','自动']),
                            (c.topology,TOPO)]:

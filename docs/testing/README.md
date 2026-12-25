@@ -25,6 +25,14 @@ python -B docs/testing/scripts/generate_plan.py --suite functional-full --tier T
 
 只看可在软件闭环的场景可加 `--scope software`。要提前验证实带场景可在 T0～T3 加 `--scope hardware`。按需求聚焦可加 `--req F07-002`。计划末尾列出本次筛选缺少的层和路径，其他层已有证据须按版本与环境单独核销。耗时未标定时不承诺窗口。
 
+### 两座独立物理库的双副本池
+
+按[双库共用流程](cases/11-replication.md#dual-library)核对两座库的 SN、两套驱动和两份介质身份。快速集合先建池、双写双读，再核单侧无可写卷和单库失联。完整功能回归另查连续追加、并发、覆盖、改名删除及单侧换带。[跨库性能](cases/19-performance.md#perf-cross-01)另排。下例仅预览资源需求，风险预算不代表操作授权。
+
+```powershell
+python -B docs/testing/scripts/generate_plan.py --suite functional-quick --req F13-004 --tier T4 --drives 2 --cap 跨物理库 --max-risk 3
+```
+
 ## 先选环境，再排真机窗口
 
 [选测总表与跨层证据](views/execution.md) 按最终需要的环境为每个主编号归类一次。按实际可用资源，从下表选择入口。

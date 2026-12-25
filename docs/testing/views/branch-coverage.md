@@ -2,7 +2,7 @@
 
 [测试入口](../README.md) · [设计规范](../test-design.md) · 自动生成，请修改对应来源。
 
-主场景 606 个，必要层组合 1087 个。已显式列名的 22 个主场景共 102 个参数分支。明确 M 时点 188 个（按编号与时点去重）。未拆分的步骤不推算为单分支。层、参数、时点不作笛卡尔积，实际轮次按环境与计划登记。
+主场景 616 个，必要层组合 1116 个。已显式列名的 26 个主场景共 110 个参数分支。明确 M 时点 188 个（按编号与时点去重）。未拆分的步骤不推算为单分支。层、参数、时点不作笛卡尔积，实际轮次按环境与计划登记。
 
 |编号|业务|必要层|时点|逐项判定的参数分支|
 |---|---|---|---|---|
@@ -136,6 +136,8 @@
 |[HA-REP-06](../cases/11-replication.md#ha-rep-06)|多副本父请求的分阶段恢复|T2 T3 T4|M1 M2 M5 M6 M7|见步骤|
 |[HA-CROSS-01](../cases/11-replication.md#ha-cross-01)|单库失联时多路写准入|T2 T3|M2|见步骤|
 |[HA-CROSS-02](../cases/11-replication.md#ha-cross-02)|补提交途中再次失去 B 库|T2 T3|M7|见步骤|
+|[FT-DUAL-02](../cases/11-replication.md#ft-dual-02)|单文件一次归档至两库并按 A、B 独立读回|T1 T2 T3 T4|无|同节点<br>异节点|
+|[FT-DUAL-06](../cases/11-replication.md#ft-dual-06)|双库改名与删除的目录及引用保护|T1 T3 T4|无|改名<br>删除|
 |[FT-REC-09](../cases/12-capacity-reclaim.md#ft-rec-09)|长索引历史与跨域引用阻止销毁|T1 T2 T4|无|完整长链<br>断链<br>未核旧引用<br>异域引用<br>预算不足|
 |[HA-REC-01](../cases/12-capacity-reclaim.md#ha-rec-01)|目的持久后迁移回执丢失|T2 T4|M4|见步骤|
 |[HA-REC-02](../cases/12-capacity-reclaim.md#ha-rec-02)|最终初始化前切换|T2 T4|M2|见步骤|
@@ -180,6 +182,8 @@
 |[HA-WATCH-03](../cases/17-observability.md#ha-watch-03)|重连后旧批迟到 ACK|T1 T2|M7|见步骤|
 |[HA-EVENT-01](../cases/17-observability.md#ha-event-01)|注入提交结果未知|T1 T2|M6|见步骤|
 |[FT-EVENT-03](../cases/17-observability.md#ft-event-03)|多字节 JSON 与非法 UUID|T0 T1|无|8191<br>8192<br>8193<br>非法 UUID<br>UTF-8 截断|
+|[PERF-CROSS-01](../cases/19-performance.md#perf-cross-01)|跨库双副本写吞吐与并行效率|T3 T4|无|单文件<br>多文件|
+|[PERF-CROSS-02](../cases/19-performance.md#perf-cross-02)|跨库快慢成员互换与父发布等待|T3 T4|无|A 慢<br>B 慢|
 |[END-03](../cases/20-endurance.md#end-03)|切换恢复后的孤儿任务与迟到响应|T2|M3 M7|见步骤|
 |[FT-SG-05](../cases/21-scsi-protocol.md#ft-sg-05)|身份与预留命令有符号残差|T0|无|负残差<br>零残差<br>正常短传<br>全残差<br>残差超长|
 |[FT-BLOCK-02](../cases/21-scsi-protocol.md#ft-block-02)|固定块按块数计数|T0|无|零长度<br>整块<br>多块<br>非整块<br>块长为零|
