@@ -350,6 +350,70 @@ class WriteReport(unittest.TestCase):
         self.assertEqual(row["valid"], 1)
         self.assertEqual(row["rounds"][0]["pair"], self.data["pairs"].index(rounds[-1]) + 1)
 
+    def multi_with_two_barriers(self):
+        pair = next(p for p in example(self.root)["pairs"] if p["workload"] == "multi")
+        self.data["pairs"] = [pair]
+        run = pair["managed"]
+        add_midpoint_barrier(self.root, run)
+        for client in run["clients"]:
+            client.update(end_ns=12 * SECOND, queue_ns=0)
+        return run["clients"]
+
+    def test_missing_key_or_size_cannot_hide_impossible_order(self):
+        for field, explicit_null in (("key", False), ("bytes", False), ("bytes", True)):
+            with self.subTest(field=field, explicit_null=explicit_null):
+                clients = self.multi_with_two_barriers()
+                if explicit_null:
+                    clients[-1][field] = None
+                else:
+                    del clients[-1][field]
+                clients[0].update(start_ns=9 * SECOND, end_ns=10 * SECOND)
+                row = self.report()["windows"]["multi"]
+                self.assertIs(row["meets_90pct"], False)
+                self.assertIn(field, row["invalid"][0]["reason"])
+                self.assertIn("同一时间线", row["invalid"][0]["reason"])
+                clients[0].update(start_ns=0, end_ns=12 * SECOND)
+                row = self.report()["windows"]["multi"]
+                self.assertIsNone(row["meets_90pct"])
+                self.assertEqual(row["valid"], 0)
+
+    def test_missing_later_size_cannot_hide_excess_early_successes(self):
+        clients = self.multi_with_two_barriers()
+        del clients[-1]["bytes"]
+        for client in clients[:5]:
+            client["end_ns"] = 5 * SECOND
+        row = self.report()["windows"]["multi"]
+        self.assertIs(row["meets_90pct"], False)
+        self.assertIn("累计成功字节", row["invalid"][0]["reason"])
+        clients[4]["end_ns"] = 12 * SECOND
+        row = self.report()["windows"]["multi"]
+        self.assertIsNone(row["meets_90pct"])
+        self.assertEqual(row["valid"], 0)
+
+    def test_known_bytes_still_bound_early_successes_with_ambiguous_mixed_sizes(self):
+        pair = next(p for p in example(self.root)["pairs"] if p["workload"] == "mixed")
+        self.data["pairs"] = [pair]
+        run = pair["managed"]
+        # 前 64 条 WRITE 仅覆盖 512 MiB。两份缺记录的文件无法区分大小。
+        path = self.root / run["trace"]
+        lines = path.read_text().splitlines(keepends=True)
+        lines[0] = lines[0].replace("518/518", "522/522")
+        lines[131:131] = commands((4.481, 4.485, SYNC), (4.485, 4.490, POS))
+        path.write_text("".join(lines))
+        clients = run["clients"]
+        for client in clients[-2:]:
+            del client["parts"], client["bytes"], client["get"]["bytes"]
+            client.pop("part_windows", None)
+        for client in clients[:3]:
+            client["end_ns"] = 5 * SECOND
+        row = self.report()["windows"]["mixed"]
+        self.assertIs(row["meets_90pct"], False)
+        self.assertIn("累计成功字节", row["invalid"][0]["reason"])
+        clients[2]["end_ns"] = 20 * SECOND
+        row = self.report()["windows"]["mixed"]
+        self.assertIsNone(row["meets_90pct"])
+        self.assertEqual(row["valid"], 0)
+
     def test_each_part_must_start_by_the_write_covering_its_first_byte(self):
         self.data = example(self.root)
         # 最迟第 8 秒开始写。纯分段的第二段起点在第 2 个槽位，

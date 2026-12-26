@@ -146,11 +146,15 @@ def check_client(client):
         get = client["get"]
         fields = ("key", "version", "sha256", "bytes")
         # 任一可比较字段的错版或内容错误都不能被另一个缺失字段掩盖。
-        if any(k in get and k in client and get[k] != client[k] for k in fields):
+        if any(k in get and k in client and get[k] != client[k]
+               and (k != "bytes" or (get[k] is not None and client[k] is not None))
+               for k in fields):
             raise EvidenceFailure("版本 GET 与 PUT 的标识、版本、长度或 SHA-256 不符")
         for record in (client, get):
             label(record["key"])
             label(record["version"])
+            if record.get("bytes") is None:
+                raise ValueError("缺少 bytes")
             integer(record["bytes"], 1)
             if not re.fullmatch("[0-9a-f]{64}", label(record["sha256"])):
                 raise EvidenceFailure("版本 GET 或 PUT 的 SHA-256 无效")
@@ -282,7 +286,34 @@ def fits_write_order(trace, clients, supply, first, last):
     return bool(states[-1])
 
 
-def check_confirmations(trace, clients, supply, workload, shape_ok, problems):
+def timing_files(clients, workload):
+    """只为排除不可能的时序推导唯一匹配的文件布局，不补齐原始证据。"""
+    files = []
+    for client in clients:
+        length = client.get("bytes")
+        matches = {(size, count) for size, count in WORKLOADS[workload]
+                   if (length is None or length == size) and client.get("parts", count) == count}
+        if len(matches) != 1:
+            return None
+        size, count = matches.pop()
+        # 缺少分段信息时仍核对整文件，只有确定的分段起点才能收紧时限。
+        parts = client.get("part_windows")
+        starts = []
+        if count > 1 and isinstance(parts, list) and len(parts) <= count:
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                offset, start = part.get("offset"), part.get("start_ns")
+                if (type(offset) is int and 0 <= offset < size and offset % FILE == 0
+                        and type(start) is int and client["start_ns"] <= start < client["end_ns"]):
+                    starts.append(part)
+        files.append(dict(bytes=size, parts=count, part_windows=starts, end_ns=client["end_ns"]))
+    if sorted((c["bytes"], c["parts"]) for c in files) == WORKLOADS[workload]:
+        return files
+    return None
+
+
+def check_confirmations(trace, clients, supply, workload, problems):
     (record, _), metrics, checkpoints, _ = trace
     shared = metrics["barriers"] == 1
     earliest = min((end for _, _, end in supply.values()), default=None)
@@ -298,20 +329,21 @@ def check_confirmations(trace, clients, supply, workload, shape_ok, problems):
     last = max(c["end_ns"] for c in clients) - metrics["durable_ns"]
     if first > last:
         problems.append(("clients", EvidenceFailure("供数窗口短于持久化及验位窗口")))
-    if (any(type(c.get("bytes")) is not int for c in clients)
-            or sorted(c["bytes"] for c in clients) != [size for size, _ in WORKLOADS[workload]]):
-        return
+    files = timing_files(clients, workload)
+    # 无法确定完整布局时，只累计长度已知的成功文件，仍可证明是否超限。
     verified = confirmed = cursor = 0
-    for client in sorted(clients, key=lambda c: c["end_ns"]):
+    for client in sorted(files or clients, key=lambda c: c["end_ns"]):
         elapsed = client["end_ns"] - first
         while cursor < len(checkpoints) and checkpoints[cursor][0] <= elapsed:
             verified = record * checkpoints[cursor][1]
             cursor += 1
-        confirmed += client["bytes"]
+        size = client.get("bytes")
+        if type(size) is int and 0 < size < 2**63:
+            confirmed += size
         if confirmed > verified:
             problems.append(("clients", EvidenceFailure("累计成功字节超过持久化验位上限")))
             return
-    if shape_ok and not fits_write_order(trace, clients, supply, first, last):
+    if files is not None and not fits_write_order(trace, files, supply, first, last):
         problems.append(("clients", EvidenceFailure("各文件供数、WRITE 和验位无法匹配同一时间线")))
 
 
@@ -322,7 +354,6 @@ def matched_windows(root, runs, workload, expected, seen):
     elapsed = None
     supply = {}
     clients = []
-    shape_ok = False
     try:
         clients = runs[1]["clients"]
         if not isinstance(clients, list):
@@ -342,7 +373,6 @@ def matched_windows(root, runs, workload, expected, seen):
         if clients and len(supply) == len(clients):
             elapsed = elapsed_ns(clients)
         check_workload(clients, workload)
-        shape_ok = True
     except (KeyError, TypeError, ValueError) as error:
         problems.append(("clients", error))
 
@@ -365,7 +395,7 @@ def matched_windows(root, runs, workload, expected, seen):
         except (OSError, KeyError, ValueError, TypeError) as error:
             problems.append((name, error))
     if "managed" in traces:
-        check_confirmations(traces["managed"], clients, supply, workload, shape_ok, problems)
+        check_confirmations(traces["managed"], clients, supply, workload, problems)
     if problems:
         failure = any(isinstance(error, EvidenceFailure) for _, error in problems)
         reason = "，".join(f"{source} {error}" for source, error in problems)
@@ -379,7 +409,7 @@ def matched_windows(root, runs, workload, expected, seen):
 def check_workload(clients, workload):
     if len({c["key"] for c in clients}) != len(clients):
         raise EvidenceFailure("重复文件不能计入有效正文")
-    if sorted((c["bytes"], integer(c["parts"], 1)) for c in clients) != WORKLOADS[workload]:
+    if sorted((integer(c["bytes"], 1), integer(c["parts"], 1)) for c in clients) != WORKLOADS[workload]:
         raise ValueError("客户端文件或分段不匹配")
     if workload == "multi" and peak_concurrency(clients) < 2:
         raise ValueError("多文件缺少并发 PUT 观测")
