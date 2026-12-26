@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 
+import tape_write_report as report
 from test_tape_body_rate import commands
 
 
@@ -708,6 +709,15 @@ class WriteReport(unittest.TestCase):
 
     def test_parts_require_complete_ordered_256_mib_intervals_for_range_and_mixed(self):
         self.data = example(self.root)
+        pair = next(p for p in self.data["pairs"] if p["workload"] == "range")
+        client = pair["managed"]["clients"][0]
+        for count in (True, 1.0):
+            with self.subTest(count=count):
+                client["parts"] = count
+                row = report.windows(self.root, [pair], self.data["drift_ppm"], set())["range"]
+                self.assertEqual(row["valid"], 0)
+                self.assertIsNone(row["meets_90pct"])
+        client["parts"] = 8
         for workload in ("range", "mixed"):
             rounds = [p for p in self.data["pairs"] if p["workload"] == workload]
             missing, overlap, short = [p["managed"]["clients"][-1]["part_windows"] for p in rounds]

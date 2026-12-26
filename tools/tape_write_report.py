@@ -175,7 +175,8 @@ def check_client(client):
                 except ValueError as error:
                     incomplete.append(f"{source} {field} {error}")
     parts, end = client.get("part_windows"), client.get("end_ns")
-    if client.get("parts") == 1 and parts:
+    count = client.get("parts")
+    if type(count) is int and count == 1 and parts:
         failures.append("普通文件不能含非空 part_windows")
     if isinstance(parts, list) and type(end) is int and 0 <= end < 2**63:
         if any(isinstance(p, dict) and type(p.get("start_ns")) is int
