@@ -19,6 +19,8 @@ pub enum Phase {
 }
 
 mod activity;
+#[cfg(feature = "fdb")]
+mod move_stop;
 pub(super) use activity::ActivityUpdate;
 pub use activity::{DeviceActivityGuard, DeviceActivityState};
 
@@ -26,6 +28,8 @@ pub use activity::{DeviceActivityGuard, DeviceActivityState};
 pub struct Permission {
     state: Mutex<Option<Grant>>,
     activity: activity::ActivityRegistry,
+    #[cfg(feature = "fdb")]
+    move_stop: Mutex<Option<move_stop::Stop>>,
     #[cfg(feature = "fdb")]
     pub(super) drive_probe: std::sync::OnceLock<Arc<super::drive::probe::Schedule>>,
 }
@@ -37,7 +41,7 @@ struct Grant {
     deadline: Instant,
     closed: bool,
     classifying_failure: bool,
-    commands: Vec<Instant>,
+    commands: Vec<(Instant, bool)>,
 }
 
 impl Permission {
@@ -87,7 +91,27 @@ impl Permission {
                     && g.phase == Phase::Serving
                     && !g.closed
                     && g.deadline > now
-                    && g.commands.iter().any(|deadline| *deadline > now)
+                    && g.commands.iter().any(|(deadline, _)| *deadline > now)
+            })
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(super) fn active_move(&self, now: Instant) -> Option<(u64, Instant)> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|g| {
+                g.phase == Phase::Serving
+                    && !g.closed
+                    && g.deadline > now
+                    && g.commands
+                        .iter()
+                        .any(|(deadline, moving)| *moving && *deadline > now)
+            })
+            .and_then(|g| match g.commands.as_slice() {
+                [(deadline, true)] => Some((g.round, *deadline)),
+                _ => None,
             })
     }
 
@@ -187,6 +211,7 @@ struct InFlightCommand<'a> {
     permission: &'a Permission,
     round: u64,
     deadline: Instant,
+    moving: bool,
 }
 
 impl Drop for InFlightCommand<'_> {
@@ -200,7 +225,7 @@ impl Drop for InFlightCommand<'_> {
             && let Some(index) = grant
                 .commands
                 .iter()
-                .position(|deadline| *deadline == self.deadline)
+                .position(|entry| *entry == (self.deadline, self.moving))
         {
             grant.commands.swap_remove(index);
         }
@@ -215,6 +240,8 @@ pub struct GuardedTransport {
     round: u64,
     #[cfg(feature = "fdb")]
     pub(super) fence_nexus: Option<crate::scsi::reservation::FcPrNexus>,
+    #[cfg(feature = "fdb")]
+    move_intent: std::cell::Cell<Option<crate::managed_catalog::ChangerMoveIntent>>,
     command_unconfirmed: Arc<AtomicBool>,
 }
 
@@ -230,6 +257,8 @@ impl GuardedTransport {
             round,
             #[cfg(feature = "fdb")]
             fence_nexus: None,
+            #[cfg(feature = "fdb")]
+            move_intent: Default::default(),
             command_unconfirmed: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -242,6 +271,8 @@ impl GuardedTransport {
             permission: Arc::clone(&self.permission),
             round: self.round,
             fence_nexus: self.fence_nexus,
+            #[cfg(feature = "fdb")]
+            move_intent: Default::default(),
             command_unconfirmed: Arc::clone(&self.command_unconfirmed),
         }
     }
@@ -326,8 +357,10 @@ impl GuardedTransport {
             .filter(|grant| grant.phase == Phase::Serving)
             .map(|grant| {
                 let deadline = now + Duration::from_millis(u64::from(timeout_ms));
-                grant.commands.push(deadline);
+                let moving = cdb.len() == 12 && cdb[0] == opcode::MOVE_MEDIUM;
+                grant.commands.push((deadline, moving));
                 InFlightCommand {
+                    moving,
                     permission: &self.permission,
                     round: self.round,
                     deadline,
@@ -399,6 +432,10 @@ impl ScsiTransport for GuardedTransport {
         self.check_before_dispatch(cdb)?;
         let command = self.begin_command(cdb, timeout_ms, None)?;
         let result = self.inner.execute_no_data(cdb, timeout_ms);
+        #[cfg(feature = "fdb")]
+        if let Some(movement) = command.as_ref().filter(|c| c.moving) {
+            self.complete_interrupted_move(movement.deadline, cdb, &result);
+        }
         drop(command);
         self.check_completion(cdb, 0, &result);
         let result = result?;

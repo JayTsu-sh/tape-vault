@@ -6,9 +6,9 @@ use crate::changer::commands::MediumChanger;
 use crate::changer::element::{ElementAddressMap, ElementStatus, ElementType};
 use crate::error::Result;
 use crate::managed_catalog::{
-    CatalogError, ChangerRescanSample, DeviceClaim, DriveRecall, LibraryOnboardPhase,
-    ManagementRequest, ONBOARD_CHECK_WINDOW, ONBOARD_PROOF_TIMEOUT, OnboardCheck,
-    OnboardCheckStart, RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan,
+    CatalogError, ChangerMoveIntent, ChangerRescanSample, DeviceClaim, DriveRecall,
+    LibraryOnboardPhase, ManagementRequest, ONBOARD_CHECK_WINDOW, ONBOARD_PROOF_TIMEOUT,
+    OnboardCheck, OnboardCheckStart, RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan,
 };
 use crate::scsi::reservation::{self, FenceOutcome};
 use crate::scsi::transport::ScsiTransport;
@@ -26,6 +26,8 @@ mod assign;
 mod device;
 mod intake;
 mod media_move;
+mod probe;
+pub(super) use probe::PortProbe;
 mod reclaim;
 pub(super) mod shared_ie;
 mod shared_ie_door;
@@ -80,7 +82,7 @@ pub fn spawn_changer_actor_with_shared_ie(
         true,
         shared_ie,
         Vec::new(),
-        open,
+        move |_| open(),
     )?;
     Ok(runtime)
 }
@@ -103,7 +105,7 @@ pub fn spawn_changer_actor_with_handle(
         true,
         None,
         Vec::new(),
-        open,
+        move |_| open(),
     )
 }
 
@@ -116,7 +118,7 @@ pub(super) fn spawn_changer_actor_with_placement(
     local_placement: bool,
     shared_ie: Option<SharedIeGatewayConfig>,
     drive_statuses: Vec<SharedStatus>,
-    open: impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
+    open: impl Fn(&PortProbe) -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
 ) -> Result<(LibraryRuntime, std::thread::JoinHandle<()>)> {
     for drive in &drives {
         super::drive::scope(&control.serial, drive)?;
@@ -495,17 +497,55 @@ impl Worker {
         });
         if reload.is_none() {
             let observed = reservation::read_handoff_status(&device)?;
+            let mut scope = match scope {
+                Some(path) if path.is_bound_to(&device)? => Some(path),
+                _ => None,
+            };
+            let mut stopped = None;
+            if let Some((old, _, path, intent)) =
+                permit.stopped_move().filter(|(old, ..)| *old < round)
+            {
+                let prior = DeviceClaim {
+                    node: self.node,
+                    round: old,
+                };
+                let key = prior.reservation().0;
+                if observed.keys == [key]
+                    && observed.holder == Some((key, reservation::PR_TYPE_EXCLUSIVE_ACCESS))
+                {
+                    let proof =
+                        reservation::complete_fc_registration_evidence(&device, observed.clone())?;
+                    if proof.scope != Some(path)
+                        || !proof.confirms(key, Some(path))
+                        || !path.is_bound_to(&device)?
+                        || control
+                            .catalog
+                            .predecessor_nexus(
+                                &control.serial,
+                                control.route,
+                                &control.serial,
+                                prior,
+                            )
+                            .await
+                            .map_err(catalog)?
+                            != Some(path)
+                        || !permit.allows(round, Phase::Fencing)
+                    {
+                        return Err(unavailable("无法核实原搬带轮次的独占预留或 FC 路径"));
+                    }
+                    scope = Some(path);
+                    stopped = Some((prior, intent));
+                }
+            }
             let plan = control
                 .catalog
-                .begin_recall_changer_on_target(
+                .begin_changer_fence(
                     &control.serial,
                     control.route,
                     claim,
                     &observed,
-                    match scope {
-                        Some(path) if path.is_bound_to(&device)? => Some(path),
-                        _ => None,
-                    },
+                    scope,
+                    stopped,
                 )
                 .await
                 .map_err(catalog)?;
@@ -1116,7 +1156,15 @@ impl Worker {
                     let old = plan.eviction.as_ref().expect("归槽计划");
                     log::info!("冷读 {} 开始归槽 {}", recall.id, old.barcode);
                     reservation::verify_holder(&active.device, active.claim.reservation())?;
-                    robot.move_medium_once(plan.destination, old.home)?;
+                    active.device.with_move_intent(
+                        ChangerMoveIntent {
+                            operation: recall.id,
+                            command: None,
+                            source: plan.destination,
+                            destination: old.home,
+                        },
+                        || robot.move_medium_once(plan.destination, old.home),
+                    )?;
                 }
             }
             RecallPhase::Returning { plan, .. }
@@ -1160,7 +1208,15 @@ impl Worker {
                 {
                     log::info!("冷读 {} 开始向驱动器 {} 移带", recall.id, plan.drive);
                     reservation::verify_holder(&active.device, active.claim.reservation())?;
-                    robot.move_medium_once(plan.source, plan.destination)?;
+                    active.device.with_move_intent(
+                        ChangerMoveIntent {
+                            operation: recall.id,
+                            command: None,
+                            source: plan.source,
+                            destination: plan.destination,
+                        },
+                        || robot.move_medium_once(plan.source, plan.destination),
+                    )?;
                 }
             }
             RecallPhase::Moving { plan, changer }
@@ -1309,7 +1365,7 @@ impl Worker {
 
     fn run(
         self,
-        open: Arc<OpenChanger>,
+        open: Arc<probe::Open>,
         inbox: mpsc::Receiver<ExecRequest>,
         ready: mpsc::Sender<std::io::Result<()>>,
     ) {
@@ -1338,26 +1394,27 @@ impl Worker {
                 return;
             }
         };
+        let probe_permission = Arc::new(std::sync::OnceLock::<Arc<Permission>>::new());
         let probe = super::multilib::DeviceProbe::spawn(
             format!("ltfsd-changer-probe-{}", self.control.serial),
             {
                 let open = open.clone();
                 let events = self.events.clone();
                 let control = self.control.clone();
+                let permission = probe_permission.clone();
+                let node = self.node;
                 move |stop| {
+                    let mut recheck = probe::Recheck::default();
                     let mut next_placement_check = Instant::now();
                     let mut last_placement = None;
                     while !stop.load(Ordering::Acquire) {
-                        let eligible = open().is_ok();
-                        if events
-                            .send(NodeInput::Exec(ExecEvent::Capability {
-                                // Like the gateway, advertise one eligibility slot.
-                                // The runtime itself owns zero data drives.
-                                drives: usize::from(eligible),
-                                eligible,
-                            }))
-                            .is_err()
-                        {
+                        let observation = recheck.observe(
+                            open.as_ref(),
+                            permission.get().map(Arc::as_ref),
+                            node,
+                            &control,
+                        );
+                        if events.send(NodeInput::Exec(observation)).is_err() {
                             break;
                         }
                         if let Some(runtime) = &placement_runtime
@@ -1385,7 +1442,9 @@ impl Worker {
                                 }
                             }
                         }
-                        std::thread::park_timeout(Duration::from_millis(250));
+                        if !recheck.confirm_now {
+                            std::thread::park_timeout(Duration::from_millis(250));
+                        }
                     }
                 }
             },
@@ -1398,6 +1457,9 @@ impl Worker {
             }
         };
         let _ = ready.send(Ok(()));
+        // Only independent probes report timeouts to placement. The fence
+        // and handoff paths receive the original device error unchanged.
+        let open: Arc<OpenChanger> = Arc::new(move || open(&PortProbe::default()));
         let mut permission: Option<Arc<Permission>> = None;
         let mut active: Option<Active> = None;
         let mut last_release_check = Instant::now();
@@ -1453,6 +1515,7 @@ impl Worker {
                 Ok(ExecRequest::AttachPermission { permission: permit })
                     if permission.is_none() =>
                 {
+                    let _ = probe_permission.set(permit.clone());
                     permission = Some(permit)
                 }
                 Ok(ExecRequest::Takeover { round }) => {
@@ -1849,19 +1912,28 @@ mod onboard_tests {
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟机械手与驱动器"]
     async fn successor_settles_original_recall_while_library_release_drains() {
-        exercise_release_and_reload(false, false).await;
+        Box::pin(exercise_release_and_reload(false, false, false)).await;
     }
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟设备"]
     async fn reload_lost_register_reply_fences_successor_even_without_a_holder() {
-        exercise_release_and_reload(true, false).await;
+        Box::pin(exercise_release_and_reload(true, false, false)).await;
     }
     #[tokio::test]
     #[ignore = "隔离 FDB 和模拟设备"]
     async fn reload_lost_authority_after_reserve_cannot_publish() {
-        exercise_release_and_reload(false, true).await;
+        Box::pin(exercise_release_and_reload(false, true, false)).await;
     }
-    async fn exercise_release_and_reload(register_took_effect: bool, lost_after_reserve: bool) {
+    #[tokio::test]
+    #[ignore = "隔离 FDB 和模拟机械手，执行中触发 88h 超时"]
+    async fn same_node_rechecks_interrupted_recall_without_repeating_move() {
+        Box::pin(exercise_release_and_reload(false, false, true)).await;
+    }
+    async fn exercise_release_and_reload(
+        register_took_effect: bool,
+        lost_after_reserve: bool,
+        same_node: bool,
+    ) {
         use crate::logical_library::{CreateLogicalLibrary, LogicalLibraryResources};
         use crate::managed_catalog::{
             DriveReadOwner, LibraryHandoffPhase, LogicalLibraryCreation, PoolRecord,
@@ -1905,6 +1977,9 @@ mod onboard_tests {
         let mut original = worker.fence(1, &permit, &open(1)).await.unwrap();
         assert!(permit.renew(1, Phase::Execution, deadline));
         worker.recover(&mut original, &permit).await.unwrap();
+        if same_node {
+            probe::recovery_tests::track_activity(&permit);
+        }
         assert!(permit.renew(1, Phase::Serving, deadline));
 
         let data_lun = devices.drive_as(0, 1);
@@ -2023,6 +2098,13 @@ mod onboard_tests {
                 .await
                 .unwrap()
         );
+        if same_node {
+            Box::pin(probe::recovery_tests::recheck_recall(
+                &worker, original, permit, devices,
+            ))
+            .await;
+            return;
+        }
         worker.tick(&mut original, &permit).await.unwrap();
         assert_eq!(devices.move_commands(), 1);
         assert_eq!(devices.loaded_barcode(0).as_deref(), Some("T002L8"));
@@ -2039,6 +2121,14 @@ mod onboard_tests {
             }
         );
 
+        // A MOVE in this round has completed physically, but no clean stop
+        // proof exists. A new successful INQUIRY cannot authorize local rekey.
+        assert!(
+            catalog
+                .changer_reentry_blocked(&serial, route, claim)
+                .await
+                .unwrap()
+        );
         let release = Uuid::new_v4();
         catalog
             .begin_drive_ha_release(&serial, route, release)
@@ -2055,6 +2145,12 @@ mod onboard_tests {
         let mut successor = worker.fence(2, &permit, &open(2)).await.unwrap();
         assert!(permit.renew(2, Phase::Execution, deadline));
         worker.recover(&mut successor, &permit).await.unwrap();
+        assert!(
+            !catalog
+                .changer_reentry_blocked(&serial, route, claim)
+                .await
+                .unwrap()
+        );
         assert!(permit.renew(2, Phase::Serving, deadline));
         assert!(matches!(
             catalog.drive_ha_admitting(&serial, route).await,

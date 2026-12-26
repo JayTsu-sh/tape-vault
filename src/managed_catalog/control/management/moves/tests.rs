@@ -33,6 +33,60 @@ fn plan() -> MovePlan {
     }
 }
 #[test]
+fn interrupted_home_requires_matching_move_and_completed_unload() {
+    let request = request(Uuid::new_v4(), "SIMLIB0001", "homeslot");
+    let mut home = plan();
+    home.destination = home.source.clone();
+    home.source = MoveLocation {
+        address: 1,
+        kind: MoveLocationKind::Drive,
+        drive_serial: Some("SIMDRV0000".into()),
+    };
+    let prior = DeviceClaim { node: 1, round: 41 };
+    let command = Uuid::new_v4();
+    let intent = crate::managed_catalog::ChangerMoveIntent {
+        operation: request.operation(),
+        command: Some(command),
+        source: 1,
+        destination: home.destination.address,
+    };
+    let task = json!({"status":"running","request":request.value(),"owner_epoch":41,
+        "execution":{"version":1,"plan":home,"phase":"moving","error":null,"command":command,
+        "unload":{"claim":{"node":2,"round":17},"command":Uuid::new_v4(),"volume":null,"writer_epoch":null,"settled":true}}});
+    assert!(matching_checkpoint(&task, prior, intent, command).unwrap());
+    for (field, value) in [
+        ("/status", json!("succeeded")),
+        ("/owner_epoch", json!(42)),
+        ("/execution/command", json!(Uuid::new_v4())),
+        ("/execution/unload/settled", json!(false)),
+        ("/execution/error", json!("unknown")),
+    ] {
+        let mut bad = task.clone();
+        *bad.pointer_mut(field).unwrap() = value;
+        assert!(
+            !matches!(matching_checkpoint(&bad, prior, intent, command), Ok(true)),
+            "{field}"
+        );
+    }
+    for wrong in [
+        crate::managed_catalog::ChangerMoveIntent {
+            operation: Uuid::new_v4(),
+            ..intent
+        },
+        crate::managed_catalog::ChangerMoveIntent {
+            source: 2,
+            ..intent
+        },
+        crate::managed_catalog::ChangerMoveIntent {
+            destination: 1002,
+            ..intent
+        },
+    ] {
+        assert!(!matching_checkpoint(&task, prior, wrong, command).unwrap());
+    }
+}
+
+#[test]
 fn terminal_drive_receipts_require_preflight_exit() {
     let request = request(Uuid::new_v4(), "SIMLIB0001", "homeslot");
     let mut home = plan();

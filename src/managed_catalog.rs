@@ -84,8 +84,8 @@ pub(crate) use control::management::shared_ie::{
     SharedIeLayoutIntent, SharedIeObservation, StationTask,
 };
 pub(crate) use drive_ownership::recall::{
-    DriveRecall, RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan, RecallRequest,
-    WriteRecall,
+    ChangerMoveIntent, DriveRecall, RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan,
+    RecallRequest, WriteRecall,
 };
 pub(crate) use drive_ownership::{
     DeviceFencePlan, DriveReadOwner, InitialPrMutation, InitialRegistrationUpdate,

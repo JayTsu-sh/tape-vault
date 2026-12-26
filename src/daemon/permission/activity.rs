@@ -201,11 +201,13 @@ impl Drop for DeviceActivityGuard<'_> {
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if s.closed || s.round != self.round || s.depth == 0 {
+        if s.round != self.round || s.depth == 0 {
             return;
         }
+        // Revocation stops publication immediately. Local stop verification
+        // still needs the last live guard to drain, including a blocked begin.
         s.depth -= 1;
-        if s.depth == 0 {
+        if !s.closed && s.depth == 0 {
             if let Some(sequence) = s.sequence.checked_add(1) {
                 s.sequence = sequence;
                 s.enqueue(false);
@@ -339,6 +341,35 @@ mod tests {
         assert!(matches!(events.try_recv(), Ok(NodeInput::ActivityReady)));
     }
 
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn closed_round_drains_local_guards_without_publishing_idle() {
+        let registry = ActivityRegistry::default();
+        registry.enable(1, 11);
+        registry.serving(3);
+        assert!(!next(&registry).busy);
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                registry
+                    .begin(3, Instant::now() + Duration::from_secs(2), || true)
+                    .unwrap()
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            assert!(next(&registry).busy);
+            registry.observe(Some(&proof(2, true)));
+            let outer = waiting.join().unwrap();
+            let inner = registry.begin(3, deadline, || true).unwrap();
+            registry.close(3);
+            assert!(registry.busy(3));
+            assert!(registry.begin(3, deadline, || true).is_err());
+            drop(inner);
+            assert!(registry.busy(3));
+            drop(outer);
+            assert!(!registry.busy(3));
+            assert!(registry.next().is_none());
+        });
+    }
+
     #[test]
     fn ownership_loss_wakes_a_waiter_without_starting_io() {
         let registry = ActivityRegistry::default();
@@ -362,5 +393,7 @@ mod tests {
             ));
         });
         assert!(registry.next().is_none());
+        #[cfg(feature = "fdb")]
+        assert!(!registry.busy(3));
     }
 }

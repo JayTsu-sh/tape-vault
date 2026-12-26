@@ -834,7 +834,7 @@ fn parse_full_status(raw: &[u8]) -> Result<PrStatus> {
 }
 
 #[cfg(feature = "fdb")]
-#[derive(Clone, Copy, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FcPrNexus {
     pub(crate) initiator: u64,
     pub(crate) target: u64,

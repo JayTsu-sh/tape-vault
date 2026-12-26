@@ -120,6 +120,47 @@ async fn original(tr: &Transaction, serial: &str, request: &ManagementRequest) -
     }
     Ok(task)
 }
+/// A timed-out probe is never evidence that this MOVE ran or succeeded.
+pub(in crate::managed_catalog) async fn matches_interrupted_move(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    prior: DeviceClaim,
+    intent: crate::managed_catalog::ChangerMoveIntent,
+    command: Uuid,
+) -> Result<bool> {
+    let Some(task) = pending_at(tr, ns, serial).await? else {
+        return Ok(false);
+    };
+    matching_checkpoint(&task, prior, intent, command)
+}
+
+fn matching_checkpoint(
+    task: &Value,
+    prior: DeviceClaim,
+    intent: crate::managed_catalog::ChangerMoveIntent,
+    command: Uuid,
+) -> Result<bool> {
+    if task["request"]["change"]["kind"] != "media-move"
+        || task["owner_epoch"] != prior.round
+        || task["status"] != "running"
+    {
+        return Ok(false);
+    }
+    let request = ManagementRequest::parse(task["request"].clone())?;
+    let execution = MoveExecution::parse(task["execution"].clone(), &request)?;
+    Ok(request.operation() == intent.operation
+        && intent.command == Some(command)
+        && (execution.plan.source.kind != MoveLocationKind::Drive || execution.unload_settled())
+        && execution.phase == MovePhase::Moving
+        && execution.command == Some(command)
+        && execution.unissued_move.is_none()
+        && !execution.cancel_requested
+        && execution.error.is_none()
+        && execution.plan.source.address == intent.source
+        && execution.plan.destination.address == intent.destination)
+}
+
 pub(in crate::managed_catalog::control) async fn pending_at(
     tr: &Transaction,
     ns: Uuid,

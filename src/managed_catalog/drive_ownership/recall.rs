@@ -166,6 +166,57 @@ pub(crate) enum RecallPhase {
     },
 }
 
+/// In-memory reference to an existing checkpoint. Never persisted independently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChangerMoveIntent {
+    pub(crate) operation: Uuid,
+    pub(crate) command: Option<Uuid>,
+    pub(crate) source: u16,
+    pub(crate) destination: u16,
+}
+
+impl ChangerMoveIntent {
+    async fn require_pending(
+        self,
+        tr: &Transaction,
+        ns: Uuid,
+        serial: &str,
+        prior: DeviceClaim,
+    ) -> Result<()> {
+        let matches = match self.command {
+            Some(command) => {
+                control::management::moves::matches_interrupted_move(
+                    tr, ns, serial, prior, self, command,
+                )
+                .await?
+            }
+            None => pending(tr, ns, serial).await?.is_some_and(|recall| {
+                if recall.id != self.operation {
+                    return false;
+                }
+                match recall.phase {
+                    RecallPhase::Moving { plan, changer } => {
+                        changer == prior
+                            && (self.source, self.destination) == (plan.source, plan.destination)
+                    }
+                    RecallPhase::Returning { plan, changer } => {
+                        changer == prior
+                            && plan.eviction.is_some_and(|old| {
+                                (self.source, self.destination) == (plan.destination, old.home)
+                            })
+                    }
+                    _ => false,
+                }
+            }),
+        };
+        if matches {
+            Ok(())
+        } else {
+            Err(CatalogError::OwnerFenced)
+        }
+    }
+}
+
 impl DriveRecall {
     pub(crate) fn matches_read_movement(&self, request: &RecallRequest) -> bool {
         request.write.is_none()
@@ -1307,6 +1358,54 @@ impl ManagedCatalog {
             .await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn changer_reentry_blocked(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        prior: DeviceClaim,
+    ) -> Result<bool> {
+        self.changer_reentry_after_move(serial, route, prior, None)
+            .await
+    }
+
+    /// Only used after a negative capability and a successful reopen.
+    /// True means an independent stop proof is still required on this node.
+    pub(crate) async fn changer_reentry_after_move(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        prior: DeviceClaim,
+        intent: Option<ChangerMoveIntent>,
+    ) -> Result<bool> {
+        prior.validate()?;
+        let tr = self.db.create_trx()?;
+        tr.set_option(foundationdb::options::TransactionOption::Timeout(250))?;
+        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+        if ready_changer_at(&tr, ns, serial).await? != Some(prior) {
+            return Ok(false);
+        }
+        // An explicit reload has its own release proof and admission path.
+        if control::management::handoff::read_at(&tr, ns, serial, None)
+            .await?
+            .is_some_and(|h| h.phase == LibraryHandoffPhase::Acquiring)
+        {
+            return Ok(false);
+        }
+        let key = super::quiesced_device_key(ns, serial, serial);
+        let saved = super::load_quiesced_device(&tr, &key).await?;
+        if let Some(intent) = intent {
+            if saved.as_ref().is_some_and(|s| s.prior != prior) {
+                return Err(CatalogError::OwnerFenced);
+            }
+            if saved.is_none() {
+                intent.require_pending(&tr, ns, serial, prior).await?;
+            }
+        }
+        Ok(saved.is_none_or(|saved| saved.prior != prior))
+    }
+
+    #[cfg(test)]
     pub(crate) async fn begin_recall_changer_on_target(
         &self,
         serial: &str,
@@ -1314,6 +1413,19 @@ impl ManagedCatalog {
         claim: DeviceClaim,
         observed: &PrStatus,
         scope: Option<super::FcPrNexus>,
+    ) -> Result<super::DeviceFencePlan> {
+        self.begin_changer_fence(serial, route, claim, observed, scope, None)
+            .await
+    }
+
+    pub(crate) async fn begin_changer_fence(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        observed: &PrStatus,
+        scope: Option<super::FcPrNexus>,
+        stopped: Option<(DeviceClaim, ChangerMoveIntent)>,
     ) -> Result<super::DeviceFencePlan> {
         claim.validate()?;
         self.db
@@ -1353,6 +1465,32 @@ impl ManagedCatalog {
                             }
                             Some(old) if old.ready && old.claim.round < claim.round => {
                                 let prior = if old.claim.node == claim.node {
+                                    if let Some((prior, intent)) = stopped {
+                                        if prior != old.claim
+                                            || scope.is_none()
+                                            || inventory_changer_at(&tr, ns, serial).await?
+                                                != Some(prior)
+                                        {
+                                            return Err(CatalogError::OwnerFenced);
+                                        }
+                                        intent.require_pending(&tr, ns, serial, prior).await?;
+                                        let key = super::quiesced_device_key(ns, serial, serial);
+                                        if super::load_quiesced_device(&tr, &key).await?.is_some() {
+                                            return Err(CatalogError::OwnerFenced);
+                                        }
+                                        // Publish the stop proof only with admission of the
+                                        // new fence. Any mismatch rolls back both writes.
+                                        write(
+                                            &tr,
+                                            &key,
+                                            &super::QuiescedDevice {
+                                                prior,
+                                                targets: vec![],
+                                                target_issues: vec![],
+                                                target_paths: vec![],
+                                            },
+                                        )?;
+                                    }
                                     super::admit_quiesced_rekey(
                                         &tr, ns, serial, serial, old.claim, claim, observed,
                                     )

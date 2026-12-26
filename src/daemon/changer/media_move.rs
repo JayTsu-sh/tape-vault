@@ -701,7 +701,15 @@ impl Worker {
                 return Err(unavailable("MOVE 前地址 map 已改变，保留原搬带计划"));
             }
             log::info!("机械手执行搬带任务 {operation}，条码 {}", plan.barcode);
-            robot.move_medium_once(plan.source.address, plan.destination.address)
+            active.device.with_move_intent(
+                crate::managed_catalog::ChangerMoveIntent {
+                    operation,
+                    command: Some(command),
+                    source: plan.source.address,
+                    destination: plan.destination.address,
+                },
+                || robot.move_medium_once(plan.source.address, plan.destination.address),
+            )
         };
         match issue() {
             Err(error) if submission.unissued(&error) && job.drive_return.is_some() => {
