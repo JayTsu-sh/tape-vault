@@ -29,6 +29,8 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+#[cfg(test)]
+mod admission_tests;
 mod drive_write;
 mod rename;
 mod replica;
@@ -421,13 +423,17 @@ async fn buckets(s: &FdbS3) -> S3Result<BTreeMap<String, Bucket>> {
     Ok(all)
 }
 
-async fn ordinary_bucket(s: &mut FdbS3, name: &str) -> S3Result<Bucket> {
-    if !name.strip_prefix("pool-").is_some_and(|hash| {
+fn ordinary_bucket_name(name: &str) -> bool {
+    name.strip_prefix("pool-").is_some_and(|hash| {
         hash.len() == 56
             && hash
                 .bytes()
                 .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    }) {
+    })
+}
+
+async fn ordinary_bucket(s: &mut FdbS3, name: &str) -> S3Result<Bucket> {
+    if !ordinary_bucket_name(name) {
         return Err(S3Error::new(404, "NoSuchBucket", "指定 bucket 不存在"));
     }
     let found = s
@@ -516,7 +522,8 @@ async fn dispatch(State(s): State<FdbS3>, req: Request) -> Response {
         }
     }
 }
-async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
+async fn dispatch_inner(s: FdbS3, mut req: Request) -> S3Result<Response> {
+    let peer = req.extensions_mut().remove::<super::PutPeer>();
     let q = query(req.uri().query().unwrap_or(""))?;
     let is_rename = q.contains_key("renameObject");
     let drive_mutation = s.drive_writes && matches!(req.method().as_str(), "DELETE" | "PUT");
@@ -554,11 +561,89 @@ async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
         .unwrap_or((req.uri().path().trim_start_matches('/'), ""));
     let bucket = bucket.to_owned();
     let key = key.to_owned();
-    let permit = s
-        .requests
-        .acquire()
-        .ok_or_else(|| S3Error::new(503, "SlowDown", "S3 并发请求已达上限"))?;
+    let forwarded = req.headers().contains_key(http::proxy::FORWARDED_HEADER);
+    let operation = req.headers().contains_key(replica::OPERATION);
+    let permit =
+        if req.method() == "PUT" && !is_rename && !forwarded && ordinary_bucket_name(&bucket) {
+            if !s.drive_writes {
+                return Err(S3Error::new(405, "MethodNotAllowed", "此带库当前为只读"));
+            }
+            if operation {
+                return Err(S3Error::new(
+                    400,
+                    "InvalidArgument",
+                    "归档操作 UUID 需要多副本池",
+                ));
+            }
+            if key.is_empty() {
+                return Err(S3Error::new(
+                    501,
+                    "NotImplemented",
+                    "对象请求需要对象键且不支持此查询参数",
+                ));
+            }
+            object_path(&key)?;
+            write::preflight(&mut req, s.storage.download_bytes)?;
+            let Some(permit) = acquire_put(&s.requests, peer).await? else {
+                let mut response = error_response(503, "SlowDown", "S3 上传等待已达上限", false);
+                response.headers_mut().insert(header::RETRY_AFTER, 1.into());
+                return Ok(response);
+            };
+            permit
+        } else {
+            s.requests.acquire().ok_or_else(|| {
+                if req.method() == "PUT" && (forwarded || operation) {
+                    unavailable("S3 并发请求已达上限，请核实原操作结果")
+                } else {
+                    S3Error::new(503, "SlowDown", "S3 并发请求已达上限")
+                }
+            })?
+        };
     dispatch_bucket_request(s, req, q, bucket, key, permit).await
+}
+
+async fn acquire_put(
+    requests: &RequestLimit,
+    peer: Option<super::PutPeer>,
+) -> S3Result<Option<OwnedSemaphorePermit>> {
+    use futures_util::FutureExt;
+    use nix::libc;
+    let mut admission = std::pin::pin!(requests.acquire_put());
+    let Some(peer) = peer else {
+        return Ok(admission.await);
+    };
+    if let Some(immediate) = admission.as_mut().now_or_never() {
+        return Ok(immediate);
+    }
+    // Hyper deliberately stops reading while the body is unpolled (notably
+    // with Expect). Check only socket hangup, including before accepting a
+    // wakeup, without consuming any bytes or initiating 100 Continue.
+    let check = || {
+        let mut fd = libc::pollfd {
+            fd: peer.0,
+            events: libc::POLLRDHUP,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: fd is one writable pollfd. No socket ownership is taken.
+            match unsafe { libc::poll(&mut fd, 1, 0) } {
+                0 => return Ok(()),
+                -1 if nix::errno::Errno::last() == nix::errno::Errno::EINTR => continue,
+                -1 => return Err(unavailable("无法核实上传连接状态")),
+                _ => return Err(S3Error::new(400, "IncompleteBody", "上传连接已中断")),
+            }
+        }
+    };
+    loop {
+        check()?;
+        tokio::select! {
+            permit = &mut admission => {
+                check()?;
+                return Ok(permit);
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+        }
+    }
 }
 
 async fn dispatch_bucket_request(

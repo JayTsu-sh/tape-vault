@@ -102,7 +102,12 @@ fn serve_router_case(listen: &str, app: Router, title_case: bool) -> std::io::Re
 }
 
 async fn serve_connection(
-    conn: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    conn: impl tokio::io::AsyncRead
+    + tokio::io::AsyncWrite
+    + std::os::fd::AsRawFd
+    + Unpin
+    + Send
+    + 'static,
     app: Router,
     title_case: bool,
 ) {
@@ -113,10 +118,19 @@ async fn serve_connection(
         .max_header_size(32 * 1024)
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(30));
-    if let Err(e) = http
-        .serve_connection(TokioIo::new(conn), TowerToHyperService::new(app))
-        .await
-    {
+    let service = TowerToHyperService::new(app);
+    #[cfg(feature = "fdb")]
+    let service = {
+        use hyper::service::{Service, service_fn};
+        let peer = s3::PutPeer(conn.as_raw_fd());
+        service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+            if !title_case && req.method() == hyper::Method::PUT {
+                req.extensions_mut().insert(peer);
+            }
+            service.call(req)
+        })
+    };
+    if let Err(e) = http.serve_connection(TokioIo::new(conn), service).await {
         warn!("HTTP 连接出错: {}", e);
     }
 }

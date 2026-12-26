@@ -289,14 +289,33 @@ async fn wait_mutation(s: &FdbS3, serial: &str, request: &NodeMutationRequest) -
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 }
+#[derive(Clone)]
 struct UploadHeaders {
     length: u64,
     md5: Option<Vec<u8>>,
-    sha: Option<String>,
+    sha: Option<[u8; 32]>,
     checksum: UploadChecksum,
     saved: BTreeMap<String, String>,
 }
+// Validate locally before consuming an admission slot. The original
+// request carries these bounded values through routing, never its body.
+pub(super) fn preflight(req: &mut Request, max_bytes: u64) -> S3Result<()> {
+    let headers = UploadHeaders::parse(req.headers())?;
+    if headers.length > max_bytes {
+        return Err(S3Error::new(413, "EntityTooLarge", "上传超过本地暂存预算"));
+    }
+    req.extensions_mut().insert(headers);
+    Ok(())
+}
+
 impl UploadHeaders {
+    fn take(req: &mut Request) -> S3Result<Self> {
+        match req.extensions_mut().remove::<Self>() {
+            Some(headers) => Ok(headers),
+            None => Self::parse(req.headers()),
+        }
+    }
+
     fn parse(headers: &HeaderMap) -> S3Result<Self> {
         let length = header_text(headers, "content-length")?
             .ok_or_else(|| {
@@ -319,12 +338,22 @@ impl UploadHeaders {
         let checksum = UploadChecksum::parse(headers)?;
         let sha = header_text(headers, "x-amz-content-sha256")?
             .filter(|v| *v != "UNSIGNED-PAYLOAD")
-            .map(str::to_owned);
-        if sha
-            .as_ref()
-            .is_some_and(|v| v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|text| {
+                if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(S3Error::new(400, "InvalidDigest", "SHA-256 无效"));
+                }
+                let mut digest = [0; 32];
+                for (offset, byte) in digest.iter_mut().enumerate() {
+                    *byte = u8::from_str_radix(&text[offset * 2..offset * 2 + 2], 16)
+                        .map_err(|_| invalid("SHA-256 无效"))?;
+                }
+                Ok(digest)
+            })
+            .transpose()?;
+        if let (Some(digest), UploadChecksum::Sha256(other)) = (sha, checksum)
+            && digest != other
         {
-            return Err(S3Error::new(400, "InvalidDigest", "SHA-256 无效"));
+            return Err(S3Error::new(400, "BadDigest", "上传 SHA-256 声明不一致"));
         }
         let mut saved = BTreeMap::new();
         for (name, value) in headers {
@@ -379,11 +408,11 @@ pub(super) fn direct_request(
 // The legacy deferred/replica protocols require aligned lengths. Ordinary
 // S4 permits a final short record, released only after EOF verification.
 fn stream_request(
-    req: Request,
+    mut req: Request,
     max_bytes: u64,
     aligned: bool,
 ) -> S3Result<Result<DirectUpload, Request>> {
-    let mut headers = UploadHeaders::parse(req.headers())?;
+    let mut headers = UploadHeaders::take(&mut req)?;
     if headers.length < crate::tape::commands::BATCH_RECORD_BYTES as u64
         || headers.length > max_bytes.min(crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES)
         || aligned
@@ -391,31 +420,15 @@ fn stream_request(
                 .length
                 .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
     {
+        req.extensions_mut().insert(headers);
         return Ok(Err(req));
     }
-    let sha_header = headers
-        .sha
-        .as_ref()
-        .map(|text| {
-            let mut digest = [0; 32];
-            for (offset, byte) in digest.iter_mut().enumerate() {
-                *byte = u8::from_str_radix(&text[offset * 2..offset * 2 + 2], 16)
-                    .map_err(|_| invalid("SHA-256 无效"))?;
-            }
-            Ok::<_, S3Error>(digest)
-        })
-        .transpose()?;
     let sha_checksum = match headers.checksum {
         UploadChecksum::Sha256(digest) => Some(digest),
         _ => None,
     };
-    if sha_header
-        .zip(sha_checksum)
-        .is_some_and(|(left, right)| left != right)
-    {
-        return Err(S3Error::new(400, "BadDigest", "上传 SHA-256 声明不一致"));
-    }
-    let Some(digest) = sha_header.or(sha_checksum) else {
+    let Some(digest) = headers.sha.or(sha_checksum) else {
+        req.extensions_mut().insert(headers);
         return Ok(Err(req));
     };
     headers.checksum.save_crc32(&mut headers.saved, &digest);
@@ -545,9 +558,9 @@ pub(super) struct StagedUpload {
 pub(super) async fn stage(
     context: &RuntimeContext,
     storage: crate::daemon::media_read::ReadStorageBudget,
-    req: Request,
+    mut req: Request,
 ) -> S3Result<StagedUpload> {
-    let mut headers = UploadHeaders::parse(req.headers())?;
+    let mut headers = UploadHeaders::take(&mut req)?;
     if headers.length > storage.download_bytes {
         return Err(S3Error::new(413, "EntityTooLarge", "上传超过本地暂存预算"));
     }
@@ -593,14 +606,7 @@ pub(super) async fn stage(
     let digest: [u8; 32] = sha.finalize().into();
     let md5 = md5.finalize();
     if headers.md5.as_deref().is_some_and(|v| v != md5.as_slice())
-        || headers.sha.as_ref().is_some_and(|v| {
-            !v.eq_ignore_ascii_case(
-                &digest
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>(),
-            )
-        })
+        || headers.sha.is_some_and(|v| v != digest)
         || !headers.checksum.matches(&digest, crc32.finalize())
     {
         return Err(S3Error::new(400, "BadDigest", "上传正文摘要不匹配"));

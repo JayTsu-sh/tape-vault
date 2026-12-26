@@ -4,17 +4,44 @@ use super::super::MAX_CONNECTIONS;
 use std::io;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Duration, Instant, timeout_at};
 
 pub struct RequestLimit {
-    limit: Mutex<usize>,
+    capacity: Mutex<Capacity>,
     permits: Arc<Semaphore>,
+    waiting: Semaphore,
+    turn: tokio::sync::Mutex<()>,
+}
+
+struct Capacity {
+    limit: usize,
+    // Shrinking cannot revoke an outstanding permit. Retire any excess
+    // as it comes back, before admitting another request.
+    issued: usize,
+}
+
+impl Capacity {
+    fn acquire(&mut self, permits: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
+        if self.issued > self.limit {
+            self.issued -= permits.forget_permits(self.issued - self.limit);
+            if self.issued > self.limit {
+                return None;
+            }
+        }
+        permits.clone().try_acquire_owned().ok()
+    }
 }
 
 impl Default for RequestLimit {
     fn default() -> Self {
         Self {
-            limit: Mutex::new(Self::DEFAULT),
-            permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            capacity: Mutex::new(Capacity {
+                limit: Self::DEFAULT,
+                issued: Self::DEFAULT,
+            }),
+            permits: Arc::new(Semaphore::new(Self::DEFAULT)),
+            waiting: Semaphore::new(MAX_CONNECTIONS),
+            turn: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -23,7 +50,7 @@ impl RequestLimit {
     pub const DEFAULT: usize = 8;
 
     pub fn current(&self) -> usize {
-        *self.limit.lock().unwrap()
+        self.capacity.lock().unwrap().limit
     }
 
     pub fn set(&self, value: usize) -> io::Result<usize> {
@@ -33,24 +60,98 @@ impl RequestLimit {
                 "S3 在途请求上限须为 1 到 256",
             ));
         }
-        Ok(std::mem::replace(&mut *self.limit.lock().unwrap(), value))
+        let mut capacity = self.capacity.lock().unwrap();
+        if value > capacity.issued {
+            self.permits.add_permits(value - capacity.issued);
+            capacity.issued = value;
+        }
+        Ok(std::mem::replace(&mut capacity.limit, value))
     }
 
     pub(super) fn acquire(&self) -> Option<OwnedSemaphorePermit> {
-        // Serialize the check and acquisition with other admissions and reloads.
-        // Concurrent releases can only increase availability. Shrinking does not
-        // revoke existing permits or create a second pool of slots.
-        let limit = self.limit.lock().unwrap();
-        if MAX_CONNECTIONS - self.permits.available_permits() >= *limit {
-            return None;
+        self.capacity.lock().unwrap().acquire(&self.permits)
+    }
+
+    pub(super) async fn acquire_put(&self) -> Option<OwnedSemaphorePermit> {
+        let _queued = {
+            let mut capacity = self.capacity.lock().unwrap();
+            let waiting = MAX_CONNECTIONS - self.waiting.available_permits();
+            if waiting == 0
+                && let Some(permit) = capacity.acquire(&self.permits)
+            {
+                return Some(permit);
+            }
+            if waiting >= capacity.limit {
+                return None;
+            }
+            self.waiting.try_acquire().ok()?
+        };
+        let deadline = Instant::now() + Duration::from_millis(100);
+        // Only the FIFO head can claim a slot. Dropping this future cancels
+        // both waits and returns any slot granted before its next poll.
+        let _turn = timeout_at(deadline, self.turn.lock()).await.ok()?;
+        loop {
+            let permit = timeout_at(deadline, self.permits.clone().acquire_owned())
+                .await
+                .ok()?
+                .ok()?;
+            let mut capacity = self.capacity.lock().unwrap();
+            // timeout_at may return a ready permit even after the timer fired.
+            if Instant::now() >= deadline {
+                return None;
+            }
+            if capacity.issued == capacity.limit {
+                return Some(permit);
+            }
+            permit.forget();
+            capacity.issued -= 1;
         }
-        self.permits.clone().try_acquire_owned().ok()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn expired_put_cannot_claim_a_concurrent_release() {
+        let gate = RequestLimit::default();
+        gate.set(1).unwrap();
+        let active = gate.acquire().unwrap();
+        let mut put = Box::pin(gate.acquire_put());
+        assert!(put.as_mut().now_or_never().is_none());
+        // Both timer and permit are ready before the waiter is polled again.
+        tokio::time::sleep(Duration::from_millis(105)).await;
+        drop(active);
+        assert!(put.await.is_none());
+        let _next = gate.acquire_put().await.unwrap();
+        assert!(gate.acquire().is_none());
+    }
+
+    #[tokio::test]
+    async fn reload_wakes_only_the_oldest_put_and_preserves_the_new_limit() {
+        let gate = RequestLimit::default();
+        gate.set(2).unwrap();
+        let a = gate.acquire().unwrap();
+        let b = gate.acquire().unwrap();
+        let mut first = Box::pin(gate.acquire_put());
+        let mut second = Box::pin(gate.acquire_put());
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(second.as_mut().now_or_never().is_none());
+        gate.set(3).unwrap();
+        assert!(second.as_mut().now_or_never().is_none());
+        let admitted = first.await.expect("扩容后无需等待旧请求完成");
+        gate.set(1).unwrap();
+        drop(a);
+        drop(b);
+        assert!(second.as_mut().now_or_never().is_none());
+        assert!(gate.acquire().is_none());
+        drop(admitted);
+        drop(second); // The client cancelled after wakeup but before dispatch.
+        let _only = gate.acquire().unwrap();
+        assert!(gate.acquire().is_none());
+    }
 
     #[test]
     fn cloned_routers_share_default_slots_until_response_drop() {
