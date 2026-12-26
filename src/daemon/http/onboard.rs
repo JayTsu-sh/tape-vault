@@ -3064,7 +3064,7 @@ fn spawn_library_actors(
             .iter()
             .map(|runtime| runtime.status.clone())
             .collect(),
-        move || {
+        move |probe| {
             let _device_locks = &actor_locks;
             let port =
                 futures_executor::block_on(changer_catalog.onboard_changer_port(&changer_serial))
@@ -3075,7 +3075,8 @@ fn spawn_library_actors(
             // This opener also supplies the capability poll. INQUIRY alone
             // cannot qualify an executor for an FC reservation domain.
             if let Some(port) = &spec.changer_target_port
-                && !crate::scsi::reservation::FcPrNexus::try_read(device.as_ref())?
+                && !probe
+                    .nexus(device.as_ref())?
                     .is_some_and(|n| *port == format!("0x{:016x}", n.target))
             {
                 return Err(TapeError::NotReady(

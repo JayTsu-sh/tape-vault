@@ -63,11 +63,17 @@ pub(super) fn fc_target_naa(header: &[u8; 4], body: &[u8]) -> Option<u64> {
     (header[..3] == [0x01, 0x93, 0] && naa[0] >> 4 == 5).then(|| u64::from_be_bytes(naa))
 }
 
+pub(crate) const FC_PORT_VPD_TIMEOUT_MS: u32 = 10_000;
+
 #[cfg(feature = "fdb")]
 fn read_fc_port_vpd(dev: &dyn ScsiTransport, page: u8, kind: u8) -> Result<Option<Vec<u8>>> {
     const ALLOCATION: u16 = 4096;
     let mut data = vec![0; usize::from(ALLOCATION)];
-    let reply = match dev.execute_read(&cdb::inquiry_vpd(page, ALLOCATION), &mut data, 10_000) {
+    let reply = match dev.execute_read(
+        &cdb::inquiry_vpd(page, ALLOCATION),
+        &mut data,
+        FC_PORT_VPD_TIMEOUT_MS,
+    ) {
         Ok(reply) => reply,
         Err(crate::error::TapeError::ScsiCommand {
             status: 2,
