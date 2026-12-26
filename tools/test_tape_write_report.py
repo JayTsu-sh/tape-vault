@@ -59,7 +59,9 @@ def example(root):
             for client in managed["clients"]:
                 if client["parts"] > 1:
                     client["part_windows"] = [
-                        dict(start_ns=i * 1000, end_ns=SECOND) for i in range(client["parts"])
+                        dict(offset=j * 256 * MIB, bytes=256 * MIB,
+                             start_ns=j * 1000, end_ns=SECOND)
+                        for j in range(client["parts"])
                     ]
             managed["buffer_peak_bytes"] = 16 * MIB
             managed["copies"] = {"receive": {"necessary": dict(bytes=2048 * MIB, calls=256)}}
@@ -156,6 +158,20 @@ class WriteReport(unittest.TestCase):
         self.assertEqual(row["valid"], 1)
         self.assertIsNone(row["meets_90pct"])
 
+    def test_successful_file_versions_count_once_across_rounds_and_workloads(self):
+        self.data = example(self.root)
+        pairs = self.data["pairs"]
+        original = pairs[0]["managed"]["clients"][0]
+        pairs[1]["managed"]["clients"][0] = original
+        multi = next(p for p in pairs if p["workload"] == "multi")
+        multi["managed"]["clients"][0] = original
+        row = self.report()["windows"]
+        for workload in ("single256", "multi"):
+            self.assertEqual(row[workload]["valid"], 2)
+            self.assertIsNot(row[workload]["meets_90pct"], True)
+            self.assertIn("重复", row[workload]["invalid"][0]["reason"])
+        self.assertEqual(row["single256"]["payload_bytes"], 512 * MIB)
+
     def test_missing_barrier_incomplete_trace_and_wrong_transfer_never_pass(self):
         for old, new in ((SYNC, "10 01 00 00 00 00"), (WRITE, "0a 01 00 00 08 00"),
                          ("SAM_STAT_GOOD", "SAM_STAT_BUSY"), ("70/70", "70/71"),
@@ -199,6 +215,57 @@ class WriteReport(unittest.TestCase):
         row = self.report()["windows"]["single256"]
         self.assertIs(row["meets_90pct"], False)
         self.assertIn("命令失败", row["invalid"][0]["reason"])
+
+    def test_incomplete_client_does_not_hide_other_failures_in_the_same_round(self):
+        self.data = example(self.root)
+        rounds = [p for p in self.data["pairs"] if p["workload"] == "multi"]
+        for pair in rounds:
+            del pair["managed"]["clients"][0]["end_ns"]
+        rounds[0]["managed"]["clients"][1]["get"]["version"] = "stale"
+        rounds[1]["managed"]["clients"][1]["status"] = "failed"
+        rounds[2]["managed"]["clients"][1]["status"] = "unknown"
+        rounds[2]["managed"]["clients"][2]["get"]["sha256"] = "b" * 64
+        rounds[2]["after"]["verified"] = False
+        row = self.report()["windows"]["multi"]
+        self.assertIs(row["meets_90pct"], False)
+        first, second, third = row["invalid"]
+        self.assertIn("GET", first["reason"])
+        self.assertIn("failed", second["reason"])
+        for detail in ("end_ns", "unknown", "GET", "after"):
+            self.assertIn(detail, third["reason"])
+
+    def test_missing_fields_cannot_hide_independently_checkable_failures(self):
+        first, second, third = [pair["managed"]["clients"][0] for pair in self.data["pairs"]]
+        del first["bytes"]
+        first["get"]["version"] = "stale"
+        del second["parts"]
+        second["end_ns"] = 5 * SECOND
+        del third["sha256"]
+        third["get"]["bytes"] = 1
+        row = self.report()["windows"]["single256"]
+        self.assertIs(row["meets_90pct"], False)
+        errors = row["invalid"]
+        self.assertIn("GET", errors[0]["reason"])
+        self.assertIn("持久化", errors[1]["reason"])
+        self.assertIn("GET", errors[2]["reason"])
+
+    def test_missing_control_does_not_hide_impossible_client_duration(self):
+        pair = self.data["pairs"][0]
+        del pair["before"]
+        pair["managed"]["clients"][0].update(end_ns=1)
+        row = self.report()["windows"]["single256"]
+        self.assertIs(row["meets_90pct"], False)
+        self.assertIn("持久化", row["invalid"][0]["reason"])
+
+    def test_a_long_last_put_does_not_cover_early_success_of_other_members(self):
+        self.data = example(self.root)
+        pair = next(p for p in self.data["pairs"] if p["workload"] == "multi")
+        for client in pair["managed"]["clients"][:-1]:
+            client.update(end_ns=1)
+        row = self.report()["windows"]["multi"]
+        self.assertEqual(row["valid"], 2)
+        self.assertIs(row["meets_90pct"], False)
+        self.assertIn("持久化", row["invalid"][0]["reason"])
 
     def test_small_hot_p95_counts_unsuccessful_requests_after_every_success(self):
         def bucket(concurrency, mix, failures, delay):
@@ -315,17 +382,29 @@ class WriteReport(unittest.TestCase):
         for pair in self.data["pairs"]:
             if pair["workload"] == "multi":
                 for i, client in enumerate(pair["managed"]["clients"]):
-                    client.update(start_ns=i * 3 * SECOND, end_ns=i * 3 * SECOND + 10000)
+                    client.update(start_ns=i * 20 * SECOND, end_ns=(i + 1) * 20 * SECOND)
             elif pair["workload"] == "range":
                 pair["managed"]["clients"][0].pop("part_windows", None)
             elif pair["workload"] == "mixed":
-                pair["managed"]["clients"][-1]["part_windows"] = [
-                    dict(start_ns=i * SECOND, end_ns=(i + 1) * SECOND) for i in range(4)
-                ]
+                for i, part in enumerate(pair["managed"]["clients"][-1]["part_windows"]):
+                    part.update(start_ns=i * SECOND, end_ns=(i + 1) * SECOND)
         windows = self.report()["windows"]
         for workload in ("multi", "range", "mixed"):
             self.assertEqual(windows[workload]["valid"], 0, workload)
             self.assertIsNone(windows[workload]["meets_90pct"])
+
+    def test_parts_require_complete_ordered_256_mib_intervals_for_range_and_mixed(self):
+        self.data = example(self.root)
+        for workload in ("range", "mixed"):
+            rounds = [p for p in self.data["pairs"] if p["workload"] == workload]
+            missing, overlap, short = [p["managed"]["clients"][-1]["part_windows"] for p in rounds]
+            del missing[0]["offset"]
+            overlap[1]["offset"] = 0
+            short[-1]["bytes"] -= 1
+        windows = self.report()["windows"]
+        for workload in ("range", "mixed"):
+            self.assertEqual(windows[workload]["valid"], 0)
+            self.assertIsNone(windows[workload]["payload_bytes"])
 
     def test_example_separates_single_multi_range_mixed_and_small_sizes(self):
         self.data = example(self.root)

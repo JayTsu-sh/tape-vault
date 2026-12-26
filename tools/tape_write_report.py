@@ -67,12 +67,12 @@ def trace_lines(path):
 
 
 def window(path, run, expected, managed):
-    record = integer(run["record_bytes"], 1)
     first = last = barrier = verified = None
+    last_write_start = minimum_commit = None
     ready = False
     layout = []
     calls = Counter()
-    physical = write_ns = longest = barriers = barrier_ns = group_gap_ns = 0
+    records = write_ns = longest = barriers = barrier_ns = group_gap_ns = 0
     for cdb, start, end, ok in completed(trace_lines(path), label(run["address"]), nanoseconds):
         if not ok or cdb[0] == 0x1b:
             raise EvidenceFailure("命令失败或跟踪包含装卸")
@@ -81,6 +81,9 @@ def window(path, run, expected, managed):
             ready = True
             if barrier is not None and verified is None:
                 verified = end
+                # 每份成功正文至少跨越所在组的末条 WRITE 和随后的屏障、验位。
+                bound = end - last_write_start
+                minimum_commit = bound if minimum_commit is None else min(minimum_commit, bound)
         elif cdb[0] == 0x0a:
             if not ready or cdb[1] != 1 or end <= start:
                 raise ValueError("须有初始验位和有效固定块 WRITE")
@@ -90,10 +93,10 @@ def window(path, run, expected, managed):
                 group_gap_ns += start - last
             count = integer(int.from_bytes(cdb[2:5], "big"), 1)
             layout.append(count)
-            physical += record * count
+            records += count
             if first is None:
                 first = start
-            last = end
+            last_write_start, last = start, end
             write_ns += end - start
             longest = max(longest, end - start)
             barrier = verified = None
@@ -112,9 +115,11 @@ def window(path, run, expected, managed):
             ready = False
         elif cdb[0] not in NON_MOTION:
             raise ValueError("无法核实辅助命令对带位的影响")
-    if physical != expected or barrier is None or (managed and verified is None):
+    record = integer(run["record_bytes"], 1)
+    if records * record != expected or barrier is None or (managed and verified is None):
         raise ValueError("正文总量不符或缺少屏障、验位")
     return (record, layout), dict(span_ns=last - first,
+                                  min_commit_ns=minimum_commit,
                                   durable_ns=(verified if managed else barrier) - first,
                                   gap_ns=last - first - write_ns, barriers=barriers,
                                   group_gap_ns=group_gap_ns, barrier_ns=barrier_ns,
@@ -129,15 +134,23 @@ def label(value):
 
 
 def check_client(client):
-    size = integer(client["bytes"], 1)
     if client["status"] == "ok":
         get = client["get"]
-        sha = label(client["sha256"])
-        version = label(client["version"])
-        if (get["key"] != label(client["key"])
-                or not re.fullmatch("[0-9a-f]{64}", sha) or get["sha256"] != sha
-                or get["version"] != version or integer(get["bytes"]) != size):
-            raise EvidenceFailure("版本 GET 与 PUT 的版本、长度或 SHA-256 不符")
+        fields = ("key", "version", "sha256", "bytes")
+        # 任一可比较字段的错版或内容错误都不能被另一个缺失字段掩盖。
+        if any(k in get and k in client and get[k] != client[k] for k in fields):
+            raise EvidenceFailure("版本 GET 与 PUT 的标识、版本、长度或 SHA-256 不符")
+        for record in (client, get):
+            label(record["key"])
+            label(record["version"])
+            integer(record["bytes"], 1)
+            if not re.fullmatch("[0-9a-f]{64}", label(record["sha256"])):
+                raise EvidenceFailure("版本 GET 或 PUT 的 SHA-256 无效")
+    else:
+        integer(client["bytes"], 1)
+
+
+def client_duration(client):
     return integer(integer(client["end_ns"]) - integer(client["start_ns"]), 1)
 
 
@@ -215,18 +228,40 @@ def app_copies(runs, payload):
 
 def matched_windows(root, runs, workload, expected, seen):
     # 条件、漂移或其他观测缺失不能掩盖已知的数据与可靠性错误。
-    traces = []
-    invalid = None
+    problems = []
+    traces = {}
+    elapsed = None
+    durations = {}
     try:
-        elapsed = client_window(runs[1]["clients"], workload)
-    except EvidenceFailure:
-        raise
+        clients = runs[1]["clients"]
+        if not isinstance(clients, list):
+            raise ValueError("缺少客户端记录")
+        for index, client in enumerate(clients, 1):
+            try:
+                if client["status"] != "ok":
+                    raise EvidenceFailure(f"PUT 未成功，状态 {client['status']}")
+                check_client(client)
+            except (KeyError, TypeError, ValueError) as error:
+                problems.append((f"客户端 {index}", error))
+            try:
+                if client["status"] == "ok":
+                    durations[index] = client_duration(client)
+            except (KeyError, TypeError, ValueError) as error:
+                problems.append((f"客户端 {index}", error))
+        if clients and len(durations) == len(clients):
+            elapsed = elapsed_ns(clients)
+        if not problems:
+            check_workload(clients, workload)
     except (KeyError, TypeError, ValueError) as error:
-        invalid = error
-    for index, run in enumerate(runs):
+        problems.append(("clients", error))
+
+    for name, run in zip(("before", "managed", "after"), runs):
         try:
             if run["verified"] is not True:
                 raise EvidenceFailure("未核实位置、命令残差或可靠性")
+        except (KeyError, TypeError, ValueError) as error:
+            problems.append((name, error))
+        try:
             path = (root / label(run["trace"])).resolve()
             if not path.is_relative_to(root):
                 raise ValueError("跟踪文件须位于清单目录内")
@@ -235,24 +270,33 @@ def matched_windows(root, runs, workload, expected, seen):
             if identity in seen:
                 raise ValueError("同一跟踪不能重复计样")
             seen.add(identity)
-            traces.append(window(path, run, expected, managed=index == 1))
-        except EvidenceFailure:
-            raise
+            traces[name] = window(path, run, expected, managed=name == "managed")
         except (OSError, KeyError, ValueError, TypeError) as error:
-            # 无效的前置样本不能阻止检查受管写及后置对照的命令错误。
-            invalid = invalid or error
-    if invalid:
-        raise invalid
-    if not traces[0][0] == traces[1][0] == traces[2][0]:
+            problems.append((name, error))
+    if "managed" in traces:
+        managed = traces["managed"][1]
+        for index, duration in durations.items():
+            if duration < managed["min_commit_ns"]:
+                problems.append((f"客户端 {index}", EvidenceFailure("请求短于最短持久化及验位时长")))
+        if elapsed is not None:
+            # 同一屏障的所有文件均须等到末次验位。只比较时长，绝不对齐两台机器的时钟。
+            if managed["barriers"] == 1:
+                observed = min(c["end_ns"] for c in clients) - min(c["start_ns"] for c in clients)
+            else:
+                observed = elapsed
+            if observed < managed["durable_ns"]:
+                problems.append(("clients", EvidenceFailure("客户端窗口短于持久化及验位窗口")))
+    if problems:
+        failure = any(isinstance(error, EvidenceFailure) for _, error in problems)
+        reason = "，".join(f"{source} {error}" for source, error in problems)
+        raise (EvidenceFailure if failure else ValueError)(reason)
+    before, managed, after = traces["before"], traces["managed"], traces["after"]
+    if not before[0] == managed[0] == after[0]:
         raise ValueError("对照记录或批次不匹配")
-    return traces[0][0], traces[0][1]["span_ns"], traces[1][1], traces[2][1]["span_ns"], elapsed
+    return before[0], before[1]["span_ns"], managed[1], after[1]["span_ns"], elapsed
 
 
-def client_window(clients, workload):
-    for client in clients:
-        if client["status"] != "ok":
-            raise EvidenceFailure("PUT 未成功")
-        check_client(client)
+def check_workload(clients, workload):
     if len({c["key"] for c in clients}) != len(clients):
         raise EvidenceFailure("重复文件不能计入有效正文")
     if sorted((c["bytes"], integer(c["parts"], 1)) for c in clients) != WORKLOADS[workload]:
@@ -265,20 +309,25 @@ def client_window(clients, workload):
         parts = client.get("part_windows")
         if not isinstance(parts, list) or len(parts) != client["parts"]:
             raise ValueError("缺少各分段的请求窗口")
+        offset = 0
         for part in parts:
+            if integer(part["offset"]) != offset or integer(part["bytes"], 1) != FILE:
+                raise ValueError("分段须按偏移连续覆盖，每段 256 MiB")
+            offset += part["bytes"]
             if not (client["start_ns"] <= integer(part["start_ns"])
                     < integer(part["end_ns"]) <= client["end_ns"]):
                 raise ValueError("分段窗口超出文件请求窗口")
+        if offset != client["bytes"]:
+            raise ValueError("分段未覆盖整个文件")
         if peak_concurrency(parts) < 2:
             raise ValueError("分段缺少并发观测")
         if workload == "mixed" and not any(
                 part["start_ns"] < other["end_ns"] and other["start_ns"] < part["end_ns"]
                 for other in clients if other["parts"] == 1 for part in parts):
             raise ValueError("混合负载缺少普通 PUT 与分段的重叠窗口")
-    return elapsed_ns(clients)
 
 
-def windows(root, pairs, drift_ppm):
+def windows(root, pairs, drift_ppm, versions):
     groups = defaultdict(list)
     for index, pair in enumerate(pairs, 1):
         groups[label(pair["workload"])].append((index, pair))
@@ -297,8 +346,6 @@ def windows(root, pairs, drift_ppm):
                 actual, pre, managed, post, elapsed = matched_windows(
                     root, runs, workload, expected, seen)
                 item.update(before_ns=pre, after_ns=post, drift=(pre - post) / post)
-                if elapsed < managed["durable_ns"]:
-                    raise EvidenceFailure("客户端窗口短于持久化及验位窗口")
                 signatures = [label(run["conditions"]) for run in runs]
                 if conditions is None and len(set(signatures)) == 1:
                     conditions = signatures[0]
@@ -309,9 +356,13 @@ def windows(root, pairs, drift_ppm):
                 layout = actual
                 if abs(pre - post) * 1_000_000 > drift_ppm * post:
                     raise ValueError("后置对照漂移超限")
+                identities = {(c["key"], c["version"]) for c in pair["managed"]["clients"]}
+                if versions.intersection(identities):
+                    raise ValueError("同一文件版本不能跨轮次或档位重复计样")
                 rows.append(dict(**item, **managed, **diagnostics(pair["managed"]), client_ns=elapsed,
                                  payload=expected))
                 valid_runs.append(pair["managed"])
+                versions.update(identities)
             except (OSError, KeyError, ValueError, TypeError) as error:
                 failed |= isinstance(error, EvidenceFailure)
                 invalid.append(dict(**item, reason=str(error)))
@@ -351,7 +402,8 @@ def small_files(bucket, versions):
     counts = Counter()
     success = []
     for client in clients:
-        duration = check_client(client)
+        check_client(client)
+        duration = client_duration(client)
         status = client["status"]
         if client["bytes"] != size or status not in ("ok", "failed", "unknown", "timeout", "rejected"):
             raise ValueError("小文件大小或状态不符")
@@ -410,7 +462,7 @@ def analyze(path):
     if len({(r["bytes"], r["concurrency"], r["mix"], r["hot"]) for r in small}) != len(small):
         raise ValueError("同一小文件档须合并全部样本")
     return dict(environment=environment, hardware_acceptance=None, drift_ppm=drift,
-                windows=windows(path.parent, pairs, drift), small=small)
+                windows=windows(path.parent, pairs, drift, versions), small=small)
 
 
 def main():
