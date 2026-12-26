@@ -36,11 +36,14 @@ def sample(root, label, seconds, blocks=32):
                 record_bytes=512 * 1024)
 
 
-def add_midpoint_barrier(root, run):
+def add_group_barrier(root, run, writes=128):
     path = root / run["trace"]
     lines = path.read_text().splitlines(keepends=True)
     lines[0] = lines[0].replace("518/518", "522/522")
-    lines[259:259] = commands((6.981, 6.985, SYNC), (6.985, 6.990, POS))
+    index = 3 + 2 * writes
+    next_write = 2 + 10 * writes / 256
+    lines[index:index] = commands((next_write - 0.019, next_write - 0.015, SYNC),
+                                  (next_write - 0.015, next_write - 0.010, POS))
     path.write_text("".join(lines))
 
 
@@ -264,6 +267,28 @@ class WriteReport(unittest.TestCase):
         self.assertIn("持久化", errors[1]["reason"])
         self.assertIn("GET", errors[2]["reason"])
 
+    def test_bad_digest_remains_a_failure_alongside_missing_put_or_get_fields(self):
+        for source, field in (("PUT", "bytes"), ("GET", "version"),
+                              ("PUT", "sha256"), ("PUT", "get")):
+            with self.subTest(source=source, field=field):
+                client = put(256 * MIB)
+                self.data["pairs"][0]["managed"]["clients"] = [client]
+                get = client["get"]
+                client["sha256"] = get["sha256"] = "x"
+                record = client if source == "PUT" else get
+                del record[field]
+                row = self.report()["windows"]["single256"]
+                self.assertIs(row["meets_90pct"], False)
+                reason = row["invalid"][0]["reason"]
+                self.assertIn("SHA-256", reason)
+                self.assertIn(field.lower(), reason.lower())
+                for record in (client, get):
+                    if "sha256" in record:
+                        record["sha256"] = "a" * 64
+                row = self.report()["windows"]["single256"]
+                self.assertIsNone(row["meets_90pct"])
+                self.assertEqual(row["valid"], 2)
+
     def test_missing_control_does_not_hide_impossible_client_duration(self):
         pair = self.data["pairs"][0]
         del pair["before"]
@@ -341,7 +366,7 @@ class WriteReport(unittest.TestCase):
         for pair, start, end in zip(rounds, (9 * SECOND, 8_750_000_001, 8_750_000_000),
                                     (10 * SECOND, 12 * SECOND, 12 * SECOND)):
             run = pair["managed"]
-            add_midpoint_barrier(self.root, run)
+            add_group_barrier(self.root, run)
             for client in run["clients"]:
                 client.update(start_ns=shift, end_ns=shift + 12 * SECOND, queue_ns=0)
             run["clients"][0].update(start_ns=shift + start, end_ns=shift + end)
@@ -350,11 +375,11 @@ class WriteReport(unittest.TestCase):
         self.assertEqual(row["valid"], 1)
         self.assertEqual(row["rounds"][0]["pair"], self.data["pairs"].index(rounds[-1]) + 1)
 
-    def multi_with_two_barriers(self):
-        pair = next(p for p in example(self.root)["pairs"] if p["workload"] == "multi")
+    def clients_with_two_barriers(self, workload="multi", writes=128):
+        pair = next(p for p in example(self.root)["pairs"] if p["workload"] == workload)
         self.data["pairs"] = [pair]
         run = pair["managed"]
-        add_midpoint_barrier(self.root, run)
+        add_group_barrier(self.root, run, writes)
         for client in run["clients"]:
             client.update(end_ns=12 * SECOND, queue_ns=0)
         return run["clients"]
@@ -362,7 +387,7 @@ class WriteReport(unittest.TestCase):
     def test_missing_key_or_size_cannot_hide_impossible_order(self):
         for field, explicit_null in (("key", False), ("bytes", False), ("bytes", True)):
             with self.subTest(field=field, explicit_null=explicit_null):
-                clients = self.multi_with_two_barriers()
+                clients = self.clients_with_two_barriers()
                 if explicit_null:
                     clients[-1][field] = None
                 else:
@@ -378,7 +403,7 @@ class WriteReport(unittest.TestCase):
                 self.assertEqual(row["valid"], 0)
 
     def test_missing_later_size_cannot_hide_excess_early_successes(self):
-        clients = self.multi_with_two_barriers()
+        clients = self.clients_with_two_barriers()
         del clients[-1]["bytes"]
         for client in clients[:5]:
             client["end_ns"] = 5 * SECOND
@@ -390,17 +415,26 @@ class WriteReport(unittest.TestCase):
         self.assertIsNone(row["meets_90pct"])
         self.assertEqual(row["valid"], 0)
 
+    def test_mixed_timing_uses_the_remaining_file_even_when_its_size_and_parts_are_missing(self):
+        for unknown, explicit_null in ((0, False), (4, True)):
+            with self.subTest(unknown=unknown, explicit_null=explicit_null):
+                clients = self.clients_with_two_barriers("mixed")
+                if explicit_null:
+                    clients[unknown].update(parts=None, bytes=None)
+                else:
+                    del clients[unknown]["parts"], clients[unknown]["bytes"]
+                clients[1].update(start_ns=9 * SECOND, end_ns=10 * SECOND)
+                row = self.report()["windows"]["mixed"]
+                self.assertIs(row["meets_90pct"], False)
+                self.assertIn("同一时间线", row["invalid"][0]["reason"])
+                clients[1].update(start_ns=0, end_ns=12 * SECOND)
+                row = self.report()["windows"]["mixed"]
+                self.assertIsNone(row["meets_90pct"])
+                self.assertEqual(row["valid"], 0)
+
     def test_known_bytes_still_bound_early_successes_with_ambiguous_mixed_sizes(self):
-        pair = next(p for p in example(self.root)["pairs"] if p["workload"] == "mixed")
-        self.data["pairs"] = [pair]
-        run = pair["managed"]
         # 前 64 条 WRITE 仅覆盖 512 MiB。两份缺记录的文件无法区分大小。
-        path = self.root / run["trace"]
-        lines = path.read_text().splitlines(keepends=True)
-        lines[0] = lines[0].replace("518/518", "522/522")
-        lines[131:131] = commands((4.481, 4.485, SYNC), (4.485, 4.490, POS))
-        path.write_text("".join(lines))
-        clients = run["clients"]
+        clients = self.clients_with_two_barriers("mixed", writes=64)
         for client in clients[-2:]:
             del client["parts"], client["bytes"], client["get"]["bytes"]
             client.pop("part_windows", None)
@@ -409,7 +443,13 @@ class WriteReport(unittest.TestCase):
         row = self.report()["windows"]["mixed"]
         self.assertIs(row["meets_90pct"], False)
         self.assertIn("累计成功字节", row["invalid"][0]["reason"])
-        clients[2]["end_ns"] = 20 * SECOND
+        clients[2]["end_ns"] = 12 * SECOND
+        clients[3]["end_ns"] = 5 * SECOND
+        row = self.report()["windows"]["mixed"]
+        self.assertIs(row["meets_90pct"], False)
+        self.assertIn("累计成功字节", row["invalid"][0]["reason"])
+        # 两项成功时，下标 3 的请求可能是普通文件，不能仅因大小缺失就判失败。
+        clients[1]["end_ns"] = 12 * SECOND
         row = self.report()["windows"]["mixed"]
         self.assertIsNone(row["meets_90pct"])
         self.assertEqual(row["valid"], 0)
@@ -434,7 +474,7 @@ class WriteReport(unittest.TestCase):
         rounds = [p for p in self.data["pairs"] if p["workload"] == "multi"]
         for pair, early, end in zip(rounds, (7, 5, 4), (3 * SECOND, 5 * SECOND, 4_990_000_000)):
             run = pair["managed"]
-            add_midpoint_barrier(self.root, run)
+            add_group_barrier(self.root, run)
             for client in run["clients"]:
                 client["queue_ns"] = 0
             for client in run["clients"][:early]:
