@@ -57,10 +57,11 @@ def example(root):
                 for j, n in enumerate(parts)
             ]
             for client in managed["clients"]:
+                client["queue_ns"] = 100_000_000
                 if client["parts"] > 1:
                     client["part_windows"] = [
                         dict(offset=j * 256 * MIB, bytes=256 * MIB,
-                             start_ns=j * 1000, end_ns=SECOND)
+                             start_ns=100_000_000 + j * 1000, end_ns=SECOND)
                         for j in range(client["parts"])
                     ]
             managed["buffer_peak_bytes"] = 16 * MIB
@@ -257,6 +258,46 @@ class WriteReport(unittest.TestCase):
         self.assertIs(row["meets_90pct"], False)
         self.assertIn("持久化", row["invalid"][0]["reason"])
 
+    def test_queue_wait_cannot_cover_durability_but_stays_in_client_time(self):
+        client = self.data["pairs"][0]["managed"]["clients"][0]
+        client.update(queue_ns=100_000_000, end_ns=7 * SECOND)
+        row = self.report()["windows"]["single256"]
+        self.assertIs(row["meets_90pct"], False)
+        self.assertEqual(row["valid"], 2)
+        client["end_ns"] += client["queue_ns"]
+        row = self.report()["windows"]["single256"]
+        self.assertTrue(row["meets_90pct"])
+        self.assertEqual(row["rounds"][0]["client_ns"], 7_100_000_000)
+
+    def test_range_cannot_use_file_open_time_before_offset_zero(self):
+        self.data = example(self.root)
+        rounds = [pair for pair in self.data["pairs"] if pair["workload"] == "range"]
+        first, second, last = [pair["managed"]["clients"][0] for pair in rounds]
+        for part in first["part_windows"]:
+            part.update(start_ns=20 * SECOND - 1_000_000, end_ns=20 * SECOND)
+        second["part_windows"][0].update(start_ns=8 * SECOND + 1, end_ns=10 * SECOND)
+        last["part_windows"][0].update(start_ns=8 * SECOND, end_ns=10 * SECOND)
+        last["queue_ns"] = 100_000_000
+        row = self.report()["windows"]["range"]
+        self.assertIs(row["meets_90pct"], False)
+        self.assertEqual(row["valid"], 1)
+        self.assertEqual(row["rounds"][0]["client_ns"], 20 * SECOND)
+
+    def test_shared_barrier_must_fit_after_every_member_can_supply_data(self):
+        self.data = example(self.root)
+        multi = next(p for p in self.data["pairs"] if p["workload"] == "multi")
+        clients = multi["managed"]["clients"]
+        clients[0]["end_ns"] = 12 * SECOND + 100_000_000
+        clients[-1]["start_ns"] = 10 * SECOND
+        mixed = next(p for p in self.data["pairs"] if p["workload"] == "mixed")
+        mixed["managed"]["clients"][0]["end_ns"] = 12 * SECOND + 100_000_000
+        mixed["managed"]["clients"][-1]["part_windows"][-1].update(
+            start_ns=10 * SECOND + 100_000_000, end_ns=11 * SECOND)
+        windows = self.report()["windows"]
+        for name in ("multi", "mixed"):
+            self.assertIs(windows[name]["meets_90pct"], False)
+            self.assertEqual(windows[name]["valid"], 2)
+
     def test_a_long_last_put_does_not_cover_early_success_of_other_members(self):
         self.data = example(self.root)
         pair = next(p for p in self.data["pairs"] if p["workload"] == "multi")
@@ -266,6 +307,25 @@ class WriteReport(unittest.TestCase):
         self.assertEqual(row["valid"], 2)
         self.assertIs(row["meets_90pct"], False)
         self.assertIn("持久化", row["invalid"][0]["reason"])
+
+    def test_confirmed_bytes_never_exceed_bytes_verified_by_each_barrier(self):
+        self.data = example(self.root)
+        rounds = [p for p in self.data["pairs"] if p["workload"] == "multi"]
+        for pair, early, end in zip(rounds, (7, 5, 4), (3 * SECOND, 5 * SECOND, 4_990_000_000)):
+            run = pair["managed"]
+            path = self.root / run["trace"]
+            lines = path.read_text().splitlines(keepends=True)
+            lines[0] = lines[0].replace("518/518", "522/522")
+            lines[259:259] = commands((6.981, 6.985, SYNC), (6.985, 6.990, POS))
+            path.write_text("".join(lines))
+            for client in run["clients"]:
+                client["queue_ns"] = 0
+            for client in run["clients"][:early]:
+                client["end_ns"] = end
+        row = self.report()["windows"]["multi"]
+        self.assertIs(row["meets_90pct"], False)
+        self.assertEqual(row["valid"], 1)
+        self.assertEqual(row["rounds"][0]["pair"], self.data["pairs"].index(rounds[-1]) + 1)
 
     def test_small_hot_p95_counts_unsuccessful_requests_after_every_success(self):
         def bucket(concurrency, mix, failures, delay):
@@ -391,7 +451,10 @@ class WriteReport(unittest.TestCase):
         windows = self.report()["windows"]
         for workload in ("multi", "range", "mixed"):
             self.assertEqual(windows[workload]["valid"], 0, workload)
-            self.assertIsNone(windows[workload]["meets_90pct"])
+        # 八次串行成功不能共享一道屏障。两个分段档只缺少并发证据。
+        self.assertIs(windows["multi"]["meets_90pct"], False)
+        self.assertIsNone(windows["range"]["meets_90pct"])
+        self.assertIsNone(windows["mixed"]["meets_90pct"])
 
     def test_parts_require_complete_ordered_256_mib_intervals_for_range_and_mixed(self):
         self.data = example(self.root)

@@ -69,6 +69,7 @@ def trace_lines(path):
 def window(path, run, expected, managed):
     first = last = barrier = verified = None
     last_write_start = minimum_commit = None
+    checkpoints = []
     ready = False
     layout = []
     calls = Counter()
@@ -81,6 +82,7 @@ def window(path, run, expected, managed):
             ready = True
             if barrier is not None and verified is None:
                 verified = end
+                checkpoints.append((end - first, records))
                 # 每份成功正文至少跨越所在组的末条 WRITE 和随后的屏障、验位。
                 bound = end - last_write_start
                 minimum_commit = bound if minimum_commit is None else min(minimum_commit, bound)
@@ -124,7 +126,7 @@ def window(path, run, expected, managed):
                                   gap_ns=last - first - write_ns, barriers=barriers,
                                   group_gap_ns=group_gap_ns, barrier_ns=barrier_ns,
                                   slowest_ns=longest, writes=len(layout), pr_in=calls[0x5e],
-                                  inquiry=calls[0x12], position=calls[0x34])
+                                  inquiry=calls[0x12], position=calls[0x34]), checkpoints
 
 
 def label(value):
@@ -226,12 +228,55 @@ def app_copies(runs, payload):
     return {stage: {kind: normalized(totals[stage, kind]) for kind in kinds} for stage in stages}
 
 
+def supply_window(client):
+    """按客户端时钟估计首字节和最后一段最早可供数的时刻。"""
+    client_duration(client)
+    ready = client["start_ns"]
+    if client.get("queue_ns") is not None:
+        ready += integer(client["queue_ns"])
+    parts = client.get("part_windows")
+    latest = ready
+    if isinstance(parts, list) and parts and parts[0]["offset"] == 0:
+        ready = max(ready, integer(parts[0]["start_ns"]))
+        latest = max(ready, max(integer(part["start_ns"]) for part in parts))
+    return ready, latest, client["end_ns"]
+
+
+def check_confirmations(trace, clients, supply, workload, problems):
+    (record, _), metrics, checkpoints = trace
+    shared = metrics["barriers"] == 1
+    earliest = min((end for _, _, end in supply.values()), default=None)
+    for index, (_, latest, end) in supply.items():
+        if (earliest if shared else end) - latest < metrics["min_commit_ns"]:
+            problems.append((f"客户端 {index}", EvidenceFailure("供数后窗口短于最短持久化及验位时长")))
+    if len(supply) != len(clients) or len(clients) != len(WORKLOADS[workload]):
+        return
+    # 只比较各自时钟的时长。假定最早供数时立即写入，所得累计字节是成功上限。
+    first = min(ready for ready, _, _ in supply.values())
+    if max(c["end_ns"] for c in clients) - first < metrics["durable_ns"]:
+        problems.append(("clients", EvidenceFailure("供数窗口短于持久化及验位窗口")))
+    if (any(type(c.get("bytes")) is not int for c in clients)
+            or sorted(c["bytes"] for c in clients) != [size for size, _ in WORKLOADS[workload]]):
+        return
+    verified = confirmed = cursor = 0
+    for client in sorted(clients, key=lambda c: c["end_ns"]):
+        elapsed = client["end_ns"] - first
+        while cursor < len(checkpoints) and checkpoints[cursor][0] <= elapsed:
+            verified = record * checkpoints[cursor][1]
+            cursor += 1
+        confirmed += client["bytes"]
+        if confirmed > verified:
+            problems.append(("clients", EvidenceFailure("累计成功字节超过持久化验位上限")))
+            break
+
+
 def matched_windows(root, runs, workload, expected, seen):
     # 条件、漂移或其他观测缺失不能掩盖已知的数据与可靠性错误。
     problems = []
     traces = {}
     elapsed = None
-    durations = {}
+    supply = {}
+    clients = []
     try:
         clients = runs[1]["clients"]
         if not isinstance(clients, list):
@@ -245,10 +290,10 @@ def matched_windows(root, runs, workload, expected, seen):
                 problems.append((f"客户端 {index}", error))
             try:
                 if client["status"] == "ok":
-                    durations[index] = client_duration(client)
+                    supply[index] = supply_window(client)
             except (KeyError, TypeError, ValueError) as error:
                 problems.append((f"客户端 {index}", error))
-        if clients and len(durations) == len(clients):
+        if clients and len(supply) == len(clients):
             elapsed = elapsed_ns(clients)
         if not problems:
             check_workload(clients, workload)
@@ -274,18 +319,7 @@ def matched_windows(root, runs, workload, expected, seen):
         except (OSError, KeyError, ValueError, TypeError) as error:
             problems.append((name, error))
     if "managed" in traces:
-        managed = traces["managed"][1]
-        for index, duration in durations.items():
-            if duration < managed["min_commit_ns"]:
-                problems.append((f"客户端 {index}", EvidenceFailure("请求短于最短持久化及验位时长")))
-        if elapsed is not None:
-            # 同一屏障的所有文件均须等到末次验位。只比较时长，绝不对齐两台机器的时钟。
-            if managed["barriers"] == 1:
-                observed = min(c["end_ns"] for c in clients) - min(c["start_ns"] for c in clients)
-            else:
-                observed = elapsed
-            if observed < managed["durable_ns"]:
-                problems.append(("clients", EvidenceFailure("客户端窗口短于持久化及验位窗口")))
+        check_confirmations(traces["managed"], clients, supply, workload, problems)
     if problems:
         failure = any(isinstance(error, EvidenceFailure) for _, error in problems)
         reason = "，".join(f"{source} {error}" for source, error in problems)
