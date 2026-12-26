@@ -5200,5 +5200,5 @@ fn write_bytes_in_blocks(drive: &TapeDrive<'_>, data: &[u8], block_size: usize) 
 #[cfg(all(test, feature = "fdb"))]
 mod commit_tests;
 
-#[cfg(all(feature = "fdb", test))]
+#[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
 mod segment_recovery;

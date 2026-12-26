@@ -1587,7 +1587,8 @@ impl PreparedRollingUpload {
         volume: &mut LtfsVolume<'_>,
         previous_view: &crate::ltfs::index::LtfsIndex,
         cap: usize,
-        reservation: crate::scsi::reservation::ReservationKey,
+        catalog: &ManagedCatalog,
+        group: &[BodyAppendAdmission],
     ) -> Result<crate::managed_catalog::PreparedDeferredMember> {
         if self.source.is_direct() {
             volume.set_hash_policy(crate::ltfs::volume::HashPolicy {
@@ -1596,13 +1597,12 @@ impl PreparedRollingUpload {
             });
         }
         self.source.require_live()?;
-        volume.append_deferred_managed_file(
-            &self.path,
+        catalog.append_group_member(
+            volume,
+            group,
             &mut self.reader,
             self.metadata.as_ref(),
-            self.intent.expected_size,
             cap,
-            reservation,
         )?;
         let digests = self
             .reader
@@ -1817,7 +1817,13 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         let mut previous_view = volume.index().clone();
         let mut members = Vec::with_capacity(uploads.len());
         for prepared in inputs {
-            members.push(prepared.append(&mut volume, &previous_view, cap, reservation)?);
+            members.push(prepared.append(
+                &mut volume,
+                &previous_view,
+                cap,
+                catalog,
+                &admissions[..=members.len()],
+            )?);
             previous_view = volume.staged_index().clone();
         }
         while let Some(next) = rolling.as_deref_mut() {
@@ -1830,7 +1836,13 @@ pub(in crate::daemon) async fn append_deferred_active_group(
                 .ok_or_else(|| TapeError::Catalog("滚动正文组属性预算不足".into()))?;
             start.block = prepared.admission.end_block();
             admissions.push(prepared.admission.clone());
-            members.push(prepared.append(&mut volume, &previous_view, cap, reservation)?);
+            members.push(prepared.append(
+                &mut volume,
+                &previous_view,
+                cap,
+                catalog,
+                &admissions[..=members.len()],
+            )?);
             previous_view = volume.staged_index().clone();
         }
         catalog

@@ -10,6 +10,7 @@ use crate::ltfs::volume::{
 };
 use crate::scsi::reservation::ReservationKey;
 
+mod interrupted;
 mod ip_maintenance;
 pub(in crate::managed_catalog) use ip_maintenance::require_deferred_maintenance_history_at;
 
@@ -714,10 +715,15 @@ impl ManagedCatalog {
                 .create_trx()
                 .map_err(CatalogError::from)
                 .map_err(catalog)?;
-            let members = load_ordered_group(&tr, intent)
-                .await
-                .map_err(catalog)?
-                .ok_or_else(|| catalog(CatalogError::Incomplete))?;
+            let Some(members) = load_ordered_group(&tr, intent).await.map_err(catalog)? else {
+                let pending = interrupted::load_at(&tr, intent, route, writer_epoch, reservation)
+                    .await
+                    .map_err(catalog)?;
+                drop(tr);
+                return Err(crate::error::TapeError::RecoveryRestricted {
+                    reason: interrupted::inspect(&pending, reservation, device)?,
+                });
+            };
             let raw = tr
                 .get(&key_for(intent), false)
                 .await

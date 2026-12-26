@@ -16,7 +16,8 @@ pub(crate) use durable::{
 };
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(in crate::managed_catalog) use durable::{
-    DeferredBodySource, confirmed_deferred_member_at, deferred_body_source_at,
+    DeferredBodySource, confirmed_deferred_member_at, confirmed_deferred_receipt_at,
+    deferred_body_source_at,
 };
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(in crate::managed_catalog) use durable::{

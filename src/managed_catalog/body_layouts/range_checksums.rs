@@ -108,6 +108,7 @@ pub(crate) struct VerifiedDeferredDigests {
     size: u64,
     whole: [u8; 32],
     hashes: Vec<[u8; 32]>,
+    pub(in crate::managed_catalog) segment_seal: Option<[u8; 32]>,
 }
 
 #[cfg(any(test, feature = "hardware-fault-tests"))]
@@ -130,6 +131,7 @@ pub(crate) struct DeferredUploadDigests<R> {
     chunks: UploadChunkDigests<R>,
     whole: Sha256,
     expected: [u8; 32],
+    pub(in crate::managed_catalog) segment_seal: Option<[u8; 32]>,
 }
 
 #[cfg(any(test, feature = "hardware-fault-tests"))]
@@ -145,8 +147,33 @@ impl<R: Read> DeferredUploadDigests<R> {
             chunks: UploadChunkDigests::new(reader, size, digest),
             whole: Sha256::new(),
             expected,
+            segment_seal: None,
         })
     }
+    pub(in crate::managed_catalog) fn starts_at(&self, size: u64, digest: ContentDigest) -> bool {
+        self.chunks.offset == 0
+            && self.chunks.length == size
+            && digest == ContentDigest::Sha256(self.expected)
+    }
+
+    /// The full chunk hash is already finalized by UploadChunkDigests. Between
+    /// chunk boundaries, finalize a copy of its in-progress SHA state only.
+    pub(in crate::managed_catalog) fn chunk_prefix(&self) -> [u8; 32] {
+        if self.chunks.offset == self.chunks.length
+            || self.chunks.offset.is_multiple_of(RANGE_CHUNK_BYTES)
+        {
+            *self.chunks.digests.last().expect("complete upload chunk")
+        } else {
+            self.chunks
+                .hash
+                .as_ref()
+                .expect("deferred SHA enabled")
+                .clone()
+                .finalize()
+                .into()
+        }
+    }
+
     pub(crate) fn finish(self) -> Result<VerifiedDeferredDigests> {
         let size = self.chunks.length;
         let hashes = self.chunks.finish()?;
@@ -159,6 +186,7 @@ impl<R: Read> DeferredUploadDigests<R> {
             size,
             whole: self.expected,
             hashes,
+            segment_seal: self.segment_seal,
         })
     }
 }

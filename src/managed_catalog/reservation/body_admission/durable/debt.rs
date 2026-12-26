@@ -726,6 +726,22 @@ pub(crate) struct PreparedDeferredMember {
     digests: body_layouts::VerifiedDeferredDigests,
 }
 
+async fn require_segments_at(
+    tr: &Transaction,
+    admissions: &[&BodyAppendAdmission],
+    members: &[PreparedDeferredMember],
+) -> Result<()> {
+    let proofs = segment_proof::load_at(tr, admissions).await?;
+    if members
+        .iter()
+        .zip(&proofs)
+        .any(|(member, proof)| member.digests.segment_seal != proof.seal)
+    {
+        return Err(CatalogError::Corrupt("延迟正文分段证明与上传时不同"));
+    }
+    Ok(())
+}
+
 impl PreparedDeferredMember {
     /// Bound variable metadata before reserving any original range. JSON
     /// encoding of a byte digest takes at most 129 bytes, and the fixed
@@ -1087,6 +1103,9 @@ impl ManagedCatalog {
             super::super::require_exact_group_at(&tr, &admissions)
                 .await
                 .map_err(catalog)?;
+            require_segments_at(&tr, &admissions, members)
+                .await
+                .map_err(catalog)?;
             for member in members {
                 member
                     .evidence
@@ -1118,6 +1137,9 @@ impl ManagedCatalog {
             super::super::require_exact_group_at(&tr, &admissions)
                 .await
                 .map_err(catalog)?;
+            require_segments_at(&tr, &admissions, members)
+                .await
+                .map_err(catalog)?;
             for member in members {
                 member
                     .debt
@@ -1126,6 +1148,7 @@ impl ManagedCatalog {
                     .map_err(catalog)?;
             }
             store_group_manifest(&tr, &refs).await.map_err(catalog)?;
+            segment_proof::clear_at(&tr, &first.evidence.admission.original);
             tr.commit()
                 .await
                 .map_err(foundationdb::FdbError::from)

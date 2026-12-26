@@ -1352,6 +1352,78 @@ fn deferred_body_execution_publishes_before_full_and_settles_original() {
 }
 
 #[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟原组半写后换执行者"]
+fn interrupted_group_rechecks_real_prefix_and_keeps_every_member_pending() {
+    run_body_fixture(BodyCase::Interrupted(Interruption::Partial));
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟整块和下一块首条记录落带后接管"]
+fn interrupted_group_checks_original_chunk_and_record_prefix_after_takeover() {
+    run_body_fixture(BodyCase::Interrupted(Interruption::SegmentProof(5)));
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟卷尾落在首个 2 MiB 块内"]
+fn interrupted_group_checks_first_chunk_after_record_1() {
+    run_body_fixture(BodyCase::Interrupted(Interruption::SegmentProof(1)));
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟卷尾落在首个 2 MiB 块内"]
+fn interrupted_group_checks_first_chunk_after_record_2() {
+    run_body_fixture(BodyCase::Interrupted(Interruption::SegmentProof(2)));
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟卷尾落在首个 2 MiB 块内"]
+fn interrupted_group_checks_first_chunk_after_record_3() {
+    run_body_fixture(BodyCase::Interrupted(Interruption::SegmentProof(3)));
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟跨 64 MiB 的卷尾"]
+fn interrupted_group_checks_prefix_across_segment_pages() {
+    run_body_fixture(BodyCase::Interrupted(Interruption::SegmentProof(129)));
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟登记前临时摘要丢失"]
+fn interrupted_group_requires_original_segments_before_barrier() {
+    run_body_fixture(BodyCase::MissingPage);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟临时摘要写入冲突"]
+fn interrupted_group_fails_on_conflicting_segment_write() {
+    run_body_fixture(BodyCase::ChangedPage);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟首条 WRITE 前接管"]
+fn interrupted_group_empty_eod_does_not_authorize_cancellation() {
+    run_body_fixture(BodyCase::Interrupted(Interruption::BeforeWrite));
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟完整正文未发屏障"]
+fn interrupted_group_before_barrier_freezes_full_tail() {
+    run_body_fixture(BodyCase::Interrupted(Interruption::BeforeBarrier));
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟原屏障超时"]
+fn interrupted_group_unknown_barrier_never_reissues_it() {
+    run_body_fixture(BodyCase::Interrupted(Interruption::UnknownBarrier));
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟屏障后末块核验失败"]
+fn interrupted_group_unknown_end_never_infers_durability() {
+    run_body_fixture(BodyCase::Interrupted(Interruption::UnknownEnd));
+}
+
+#[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟介质执行普通流式 PUT 与 S4"]
 fn ordinary_stream_publishes_unaligned_body_after_s4() {
     run_body_fixture(BodyCase::Direct);
@@ -1365,9 +1437,54 @@ fn segments_remount_and_resume_without_rewriting_confirmed_prefix() {
 #[derive(Clone, Copy, PartialEq)]
 enum BodyCase {
     Deferred,
+    Interrupted(Interruption),
+    MissingPage,
+    ChangedPage,
     Direct,
     Segments,
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Interruption {
+    BeforeWrite,
+    Partial,
+    SegmentProof(u32),
+    BeforeBarrier,
+    UnknownBarrier,
+    UnknownEnd,
+}
+
+/// Fragment input independently of the physical record size. Stop supplying
+/// the second chunk until the first one is visible in a separate FDB read.
+struct ProbeUpload<'a> {
+    catalog: &'a ManagedCatalog,
+    remaining: &'a [u8],
+    midstream: Option<Vec<u8>>,
+}
+
+impl std::io::Read for ProbeUpload<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining.len() == 1 << 20
+            && let Some(key) = self.midstream.take()
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                let tr = self.catalog.db.create_trx().unwrap();
+                if let Some(raw) = futures_executor::block_on(tr.get(&key, false)).unwrap() {
+                    assert_eq!(raw.len(), 41 + 4 * 32);
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "missing midstream segment"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        let n = buf.len().min(70_003);
+        self.remaining.read(&mut buf[..n])
+    }
+}
+
 fn run_body_fixture(case: BodyCase) {
     // Run the combined media paths with the same bounded stack as a drive
     // actor. The large debug futures include real FDB operations and LTFS state.
@@ -1384,6 +1501,41 @@ fn run_body_fixture(case: BodyCase) {
         .unwrap()
         .join()
         .unwrap();
+}
+
+async fn reject_damaged_group_receipt(
+    c: &ManagedCatalog,
+    intent: &ActiveFileIntent,
+    route: ActiveLibraryRoute,
+    damage: Option<Vec<u8>>,
+) {
+    let request = intent.request();
+    let tr = c.db.create_trx().unwrap();
+    let key = damage
+        .clone()
+        .unwrap_or_else(|| op_key(intent.namespace, intent.request_epoch, intent.operation_id));
+    let saved = tr.get(&key, false).await.unwrap().unwrap();
+    if damage.is_some() {
+        tr.clear(&key);
+    } else {
+        // Both S4 and deferred successes use 73 bytes. The fingerprint
+        // excludes the discriminator, so a flipped bit still decodes.
+        let mut ordinary = saved.to_vec();
+        assert_eq!(ordinary[0], 2);
+        ordinary[0] = 0;
+        tr.set(&key, &ordinary);
+    }
+    tr.commit().await.unwrap();
+    assert!(c.active_upload_result(&request, route).await.is_err());
+    assert!(c.active_upload_progress(&request, route).await.is_err());
+    assert!(
+        c.active_upload_receipt(&request, route, 1 << 20)
+            .await
+            .is_err()
+    );
+    let tr = c.db.create_trx().unwrap();
+    tr.set(&key, &saved);
+    tr.commit().await.unwrap();
 }
 
 async fn run_body_execution(case: BodyCase) {
@@ -1418,6 +1570,13 @@ async fn run_body_execution(case: BodyCase) {
         (NoFault, false, true, false, false, false, true),
         (NoFault, true, false, false, false, false, true),
     ] {
+        if matches!(
+            case,
+            BodyCase::Interrupted(_) | BodyCase::MissingPage | BodyCase::ChangedPage
+        ) && (!group || hot)
+        {
+            continue;
+        }
         let (serial, route, pool) = fixture(&c).await;
         let namespace = route.route.namespace;
         let drive = format!("DRV-{namespace}");
@@ -1552,7 +1711,7 @@ async fn run_body_execution(case: BodyCase) {
         c.verify_append_tail(&serial, route, epoch, head, eod)
             .await
             .unwrap();
-        if case != BodyCase::Deferred {
+        if matches!(case, BodyCase::Direct | BodyCase::Segments) {
             let mut data = vec![0x5a; (8 << 20) + 17];
             data[4 << 20] = 0xa5;
             let spec = ActiveUploadSpec {
@@ -1748,7 +1907,34 @@ async fn run_body_execution(case: BodyCase) {
                 3
             };
             for member in 0..member_count {
-                let data = vec![0x40 + member as u8; (member % 2 + 1) * start.block_size as usize];
+                let blocks = if member == 1
+                    && case == BodyCase::Interrupted(Interruption::SegmentProof(129))
+                {
+                    132
+                } else if member == 1
+                    && (hot
+                        || matches!(
+                            case,
+                            BodyCase::MissingPage
+                                | BodyCase::ChangedPage
+                                | BodyCase::Interrupted(Interruption::SegmentProof(_))
+                        ))
+                {
+                    // Short final range chunk after one complete chunk.
+                    6
+                } else if matches!(case, BodyCase::Interrupted(_)) {
+                    2
+                } else {
+                    member % 2 + 1
+                };
+                let mut data = vec![0x40 + member as u8; blocks * start.block_size as usize];
+                if blocks > 4 {
+                    for (index, record) in
+                        data.chunks_exact_mut(start.block_size as usize).enumerate()
+                    {
+                        record[0] = index as u8;
+                    }
+                }
                 let spec = ActiveUploadSpec {
                     pool_id: pool.id,
                     path: format!("/group-{member}").into_bytes(),
@@ -1831,6 +2017,336 @@ async fn run_body_execution(case: BodyCase) {
                     .unwrap(),
                 Some(intents[0].clone())
             );
+            if let BodyCase::Interrupted(stage) = case {
+                use crate::scsi::cdb::opcode;
+                use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+                let (attempts, records) = match stage {
+                    Interruption::BeforeWrite => (0, 0),
+                    Interruption::Partial | Interruption::SegmentProof(_) => {
+                        let count = if let Interruption::SegmentProof(n) = stage {
+                            2 + n
+                        } else {
+                            3
+                        };
+                        device.inject(Fault {
+                            opcode: opcode::WRITE_6,
+                            action: FaultAction::HostError(0x03),
+                            after: count,
+                            remaining: 1,
+                        });
+                        (2, u64::from(count))
+                    }
+                    _ => (3, 6),
+                };
+                let first_page = admissions[0].fixture_segment_key(1, 0);
+                let next_page = admissions[0].fixture_segment_key(1, 2 << 20);
+                for (index, intent) in intents.iter().take(attempts).enumerate() {
+                    let mut input = ProbeUpload {
+                        catalog: &c,
+                        remaining: &sources[index],
+                        midstream: (index == 1 && stage == Interruption::SegmentProof(5))
+                            .then(|| first_page.clone()),
+                    };
+                    let mut reader = crate::managed_catalog::DeferredUploadDigests::new(
+                        &mut input,
+                        intent.expected_size,
+                        intent.expected_digest,
+                    )
+                    .unwrap();
+                    let result = if matches!(stage, Interruption::SegmentProof(_)) {
+                        c.append_group_member(
+                            &mut volume,
+                            &admissions[..=index],
+                            &mut reader,
+                            None,
+                            0,
+                        )
+                    } else {
+                        volume.append_deferred_managed_file(
+                            &intent.ltfs_path().unwrap(),
+                            &mut reader,
+                            None,
+                            intent.expected_size,
+                            0,
+                            reservation,
+                        )
+                    };
+                    assert_eq!(
+                        result.is_err(),
+                        matches!(stage, Interruption::Partial | Interruption::SegmentProof(_))
+                            && index == 1
+                    );
+                    assert!(input.midstream.is_none());
+                }
+                let hashes = if stage == Interruption::SegmentProof(5) {
+                    (1..=4)
+                        .map(|n| {
+                            <[u8; 32]>::from(Sha256::digest(
+                                &sources[1][..n * start.block_size as usize],
+                            ))
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                if stage == Interruption::SegmentProof(5) {
+                    use crate::managed_catalog::BodyAppendAdmission;
+                    BodyAppendAdmission::fixture_replay_segment(&admissions[..2], &c, &hashes)
+                        .await
+                        .unwrap();
+                    let mut different = hashes.clone();
+                    different[2][0] ^= 1;
+                    assert!(
+                        BodyAppendAdmission::fixture_replay_segment(
+                            &admissions[..2],
+                            &c,
+                            &different
+                        )
+                        .await
+                        .is_err()
+                    );
+                    assert!(c.reserve_active_deferred_group(&admissions).await.is_err());
+                }
+                if matches!(
+                    stage,
+                    Interruption::UnknownBarrier | Interruption::UnknownEnd
+                ) {
+                    let (opcode, after, expected_stage) = if stage == Interruption::UnknownBarrier {
+                        (opcode::WRITE_FILEMARKS_6, 0, "body_barrier")
+                    } else {
+                        (opcode::READ_POSITION, 1, "body_position_after")
+                    };
+                    device.inject(Fault {
+                        opcode,
+                        action: FaultAction::HostError(0x03),
+                        after,
+                        remaining: 1,
+                    });
+                    let error = volume
+                        .persist_original_body_append(reservation, eod + records)
+                        .unwrap_err();
+                    assert!(
+                        matches!(&error, crate::error::TapeError::CommitFailed { stage, .. } if stage == expected_stage),
+                        "{error:?}"
+                    );
+                }
+                drop(volume);
+                // The observed records survived the reset. No barrier or
+                // body proof was acknowledged.
+                library.with_cartridge_mut(barcode, |tape| {
+                    let dp = &mut tape.partitions[1];
+                    assert_eq!(dp.objects.len() as u64, eod + records);
+                    dp.flushed = dp.objects.len();
+                });
+                library.reset_drive(0);
+                owner.claim.round += 1;
+                let tr = c.db.create_trx().unwrap();
+                store(
+                    &tr,
+                    &owner_key(namespace, &serial, &drive),
+                    Record {
+                        claim: owner.claim,
+                        phase: Phase::Reading { volume: volume_id },
+                        densities: 1,
+                        write_densities: 1,
+                        write_after_unix_ms: None,
+                        recall_mount: None,
+                        identity_wait: false,
+                    },
+                )
+                .unwrap();
+                tr.commit().await.unwrap();
+                let key = owner.claim.reservation();
+                device.fixture_set_execution_guard(Some((owner.claim.round, 43)));
+                fence(&device, key).unwrap();
+                let next = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
+                let before = device.command_log().len();
+                assert!(
+                    Box::pin(c.checkpoint_published_deferred_body(
+                        &intents[0],
+                        route,
+                        epoch,
+                        reservation,
+                        &device,
+                    ))
+                    .await
+                    .is_err()
+                );
+                assert_eq!(before, device.command_log().len());
+                for _ in 0..2 {
+                    let error = Box::pin(c.checkpoint_published_deferred_body(
+                        &intents[0],
+                        route,
+                        next,
+                        key,
+                        &device,
+                    ))
+                    .await
+                    .unwrap_err();
+                    let crate::error::TapeError::RecoveryRestricted { reason } = error else {
+                        panic!("{error:?}");
+                    };
+                    assert!(reason.contains(&format!("EOD={}", eod + records)));
+                    if records == 6 {
+                        assert!(reason.contains("3/3"));
+                    }
+                    if let Interruption::SegmentProof(n) = stage {
+                        assert!(
+                            reason.contains(&format!("分段证明匹配 {} 字节", n * start.block_size)),
+                            "{reason}"
+                        );
+                        assert!(reason.contains("已读但缺证 0 字节"), "{reason}");
+                    }
+                    if stage == Interruption::Partial {
+                        let prefix = Sha256::digest(&sources[1][..start.block_size as usize]);
+                        assert!(reason.contains(&format!("{prefix:x}")));
+                    }
+                }
+                if stage == Interruption::SegmentProof(5) {
+                    use crate::error::TapeError;
+                    use crate::managed_catalog::BodyAppendAdmission;
+                    let recover = || {
+                        Box::pin(c.checkpoint_published_deferred_body(
+                            &intents[0],
+                            route,
+                            next,
+                            key,
+                            &device,
+                        ))
+                    };
+                    // Simulate a stale asynchronous worker even for an identical page.
+                    assert!(
+                        BodyAppendAdmission::fixture_replay_segment(&admissions[..2], &c, &hashes)
+                            .await
+                            .is_err()
+                    );
+                    let tr = c.db.create_trx().unwrap();
+                    let first = tr.get(&first_page, false).await.unwrap().unwrap().to_vec();
+                    let tail = tr.get(&next_page, false).await.unwrap().unwrap().to_vec();
+                    assert_eq!(first.len(), 41 + 4 * 32);
+                    assert_eq!(tail.len(), 41 + 2 * 32);
+                    assert_eq!(first[41..], *hashes.as_flattened());
+                    assert_eq!(&tail[73..], &Sha256::digest(&sources[1][2 << 20..])[..]);
+                    tr.clear(&next_page);
+                    tr.commit().await.unwrap();
+                    let error = recover().await.unwrap_err();
+                    assert!(
+                        matches!(&error, TapeError::RecoveryRestricted { reason } if reason.contains("分段证明匹配 2097152 字节，已读但缺证 524288 字节")),
+                        "{error:?}"
+                    );
+                    let tr = c.db.create_trx().unwrap();
+                    tr.clear(&first_page);
+                    tr.commit().await.unwrap();
+                    let error = recover().await.unwrap_err();
+                    assert!(
+                        matches!(&error, TapeError::RecoveryRestricted { reason } if reason.contains("缺少前缀承诺")),
+                        "{error:?}"
+                    );
+                    let mut unknown = first.clone();
+                    unknown[32] = 2;
+                    let mut corrupt = first.clone();
+                    corrupt[42] ^= 1;
+                    let before_invalid = device.command_log().len();
+                    for value in [
+                        None,
+                        Some(&first[..first.len() - 1]),
+                        Some(&unknown[..]),
+                        Some(&corrupt[..]),
+                        Some(&tail[..]),
+                    ] {
+                        let tr = c.db.create_trx().unwrap();
+                        tr.set(&next_page, &tail);
+                        if let Some(value) = value {
+                            tr.set(&first_page, value);
+                        }
+                        tr.commit().await.unwrap();
+                        assert!(matches!(recover().await, Err(TapeError::Catalog(_))));
+                    }
+                    let another_member = admissions[0].fixture_segment_key(2, 0);
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&first_page, &first);
+                    tr.set(&another_member, &tail);
+                    tr.commit().await.unwrap();
+                    assert!(matches!(recover().await, Err(TapeError::Catalog(_))));
+                    assert_eq!(before_invalid, device.command_log().len());
+                    let tr = c.db.create_trx().unwrap();
+                    tr.clear(&another_member);
+                    tr.commit().await.unwrap();
+                }
+                if let Interruption::SegmentProof(n) = stage {
+                    // A byte change in the final observed record also matters
+                    // when the corresponding chunk was never fully written.
+                    library.with_cartridge_mut(barcode, |tape| {
+                        let LogicalObject::Record(record) =
+                            &mut tape.partitions[1].objects[(eod + u64::from(n) + 1) as usize]
+                        else {
+                            panic!("missing partial record")
+                        };
+                        record[1] ^= 1;
+                    });
+                    let error = Box::pin(c.checkpoint_published_deferred_body(
+                        &intents[0],
+                        route,
+                        next,
+                        key,
+                        &device,
+                    ))
+                    .await
+                    .unwrap_err();
+                    assert!(
+                        matches!(error, crate::error::TapeError::ReadIntegrity(_)),
+                        "{error:?}"
+                    );
+                }
+                if stage == Interruption::Partial {
+                    // A changed byte in the first complete member must block
+                    // recovery even when both the tail and second member match.
+                    library.with_cartridge_mut(barcode, |tape| {
+                        let LogicalObject::Record(record) =
+                            &mut tape.partitions[1].objects[eod as usize]
+                        else {
+                            panic!("missing first record")
+                        };
+                        record[0] ^= 1;
+                    });
+                    let error = Box::pin(c.checkpoint_published_deferred_body(
+                        &intents[0],
+                        route,
+                        next,
+                        key,
+                        &device,
+                    ))
+                    .await
+                    .unwrap_err();
+                    assert!(
+                        matches!(error, crate::error::TapeError::ReadIntegrity(_)),
+                        "{error:?}"
+                    );
+                }
+                let commands = device.command_log();
+                assert!(commands[before..].contains(&opcode::READ_6));
+                assert!(!commands[before..].iter().any(|&opcode| matches!(
+                    opcode,
+                    opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
+                )));
+                for intent in &intents {
+                    assert_eq!(
+                        c.cancel_active_file_reservation(intent).await.unwrap(),
+                        PublishOutcome::StaleOwner
+                    );
+                    let mut takeover = intent.clone();
+                    takeover.owner_epoch = next;
+                    assert!(c.cancel_recovering_active_file(&takeover).await.is_err());
+                    assert_eq!(
+                        c.active_upload_progress(&intent.request(), route)
+                            .await
+                            .unwrap(),
+                        crate::managed_catalog::ActiveUploadProgress::Pending,
+                    );
+                }
+                std::fs::remove_dir_all(root).unwrap();
+                return;
+            }
             let before = device.command_log().len();
             let mut previous = volume.index().clone();
             let mut members = Vec::new();
@@ -1853,15 +2369,40 @@ async fn run_body_execution(case: BodyCase) {
                     intent.expected_digest,
                 )
                 .unwrap();
-                volume
-                    .append_deferred_managed_file(
-                        &path,
-                        &mut reader,
-                        None,
-                        intent.expected_size,
-                        8,
-                        reservation,
-                    )
+                if member == 1 && case == BodyCase::ChangedPage {
+                    let key = admissions[0].fixture_segment_key(member, 0);
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&key, b"conflict");
+                    tr.commit().await.unwrap();
+                    assert!(
+                        c.append_group_member(
+                            &mut volume,
+                            &admissions[..=member],
+                            &mut reader,
+                            None,
+                            8
+                        )
+                        .is_err()
+                    );
+                    assert_eq!(
+                        c.db.create_trx()
+                            .unwrap()
+                            .get(&key, false)
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .as_ref(),
+                        b"conflict"
+                    );
+                    assert!(
+                        !device.command_log()[before..]
+                            .contains(&crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)
+                    );
+                    assert!(c.publish_deferred_group(&intents[0]).await.is_err());
+                    std::fs::remove_dir_all(root).unwrap();
+                    return;
+                }
+                c.append_group_member(&mut volume, &admissions[..=member], &mut reader, None, 8)
                     .unwrap();
                 let digests = reader.finish().unwrap();
                 let prepared =
@@ -1913,9 +2454,44 @@ async fn run_body_execution(case: BodyCase) {
                         .is_none()
                 );
             }
+            let temporary_page = admissions[0].fixture_segment_key(1, 0);
+            assert_eq!(
+                c.db.create_trx()
+                    .unwrap()
+                    .get(&temporary_page, false)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                hot || case == BodyCase::MissingPage
+            );
+            if case == BodyCase::MissingPage {
+                let tr = c.db.create_trx().unwrap();
+                tr.clear(&temporary_page);
+                tr.commit().await.unwrap();
+                assert!(
+                    c.register_deferred_group(&mut volume, &members)
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    !device.command_log()[before..]
+                        .contains(&crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)
+                );
+                assert!(c.publish_deferred_group(&intents[0]).await.is_err());
+                std::fs::remove_dir_all(root).unwrap();
+                return;
+            }
             c.register_deferred_group(&mut volume, &members)
                 .await
                 .unwrap();
+            assert!(
+                c.db.create_trx()
+                    .unwrap()
+                    .get(&temporary_page, false)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             assert!(c.reserve_active_deferred_group(&admissions).await.is_err());
             assert!(
                 c.extend_active_deferred_group(
@@ -1973,7 +2549,45 @@ async fn run_body_execution(case: BodyCase) {
                     c.publish_deferred_group(&intents[0]).await.unwrap(),
                     vec![PublishOutcome::Applied(1); member_count]
                 );
-                // The transaction committed but its upload reply was lost.
+                let sibling = &intents[1];
+                let tr = c.db.create_trx().unwrap();
+                let copy_id = reservation::receipt_stub(sibling).copy_id;
+                let binding = body_layouts::binding_at(&tr, namespace, sibling.file_id, copy_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                drop(tr);
+                let [layout, _] = binding.fixture_plan_proof_keys();
+                for damage in [
+                    Some(layout),
+                    Some(head_key(namespace, sibling.file_id)),
+                    None,
+                ] {
+                    reject_damaged_group_receipt(&c, &intents[0], route, damage).await;
+                }
+                // A lost upload reply must be resolved against the entire
+                // original publication. The first member's terminal row is
+                // intact, but the second member's digest page no longer agrees.
+                c.fixture_toggle_deferred_digest_page(&intents[1])
+                    .await
+                    .unwrap();
+                let request = intents[0].request();
+                assert!(c.active_upload_result(&request, route).await.is_err());
+                assert!(c.active_upload_progress(&request, route).await.is_err());
+                assert!(
+                    c.active_upload_receipt(&request, route, 1 << 20)
+                        .await
+                        .is_err()
+                );
+                c.fixture_toggle_deferred_digest_page(&intents[1])
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(c.active_upload_receipt(&request, route, 1 << 20).await.unwrap(),
+                        crate::managed_catalog::UploadReceiptOutcome::Committed(original)
+                        if original.version == 1 && original.receipt.file_id == request.file_id
+                    )
+                );
                 // Replay publication using the original group and reservations.
                 assert_eq!(
                     c.publish_deferred_group(&intents[0]).await.unwrap(),
@@ -2044,6 +2658,7 @@ async fn run_body_execution(case: BodyCase) {
                     .unwrap()
                     .is_none()
             );
+            reject_damaged_group_receipt(&c, &intents[0], route, None).await;
             let mounted = LtfsVolume::mount(&device).unwrap();
             for (source, intent) in sources.iter().zip(&intents) {
                 assert_eq!(
