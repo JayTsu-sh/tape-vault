@@ -1486,6 +1486,7 @@ impl std::io::Read for ProbeUpload<'_> {
 }
 
 fn run_body_fixture(case: BodyCase) {
+    let _ = env_logger::try_init();
     // Run the combined media paths with the same bounded stack as a drive
     // actor. The large debug futures include real FDB operations and LTFS state.
     std::thread::Builder::new()
@@ -1508,6 +1509,11 @@ async fn reject_damaged_group_receipt(
     intent: &ActiveFileIntent,
     route: ActiveLibraryRoute,
     damage: Option<Vec<u8>>,
+    checkpoint: Option<(
+        u64,
+        crate::scsi::reservation::ReservationKey,
+        &dyn crate::scsi::transport::ScsiTransport,
+    )>,
 ) {
     let request = intent.request();
     let tr = c.db.create_trx().unwrap();
@@ -1533,6 +1539,22 @@ async fn reject_damaged_group_receipt(
             .await
             .is_err()
     );
+    if let Some((epoch, reservation, device)) = checkpoint {
+        assert!(c.publish_deferred_group(intent).await.is_err());
+        if damage.is_some() {
+            assert!(
+                Box::pin(c.checkpoint_published_deferred_body(
+                    intent,
+                    route,
+                    epoch,
+                    reservation,
+                    device,
+                ))
+                .await
+                .is_err()
+            );
+        }
+    }
     let tr = c.db.create_trx().unwrap();
     tr.set(&key, &saved);
     tr.commit().await.unwrap();
@@ -2557,14 +2579,49 @@ async fn run_body_execution(case: BodyCase) {
                     .unwrap()
                     .unwrap();
                 drop(tr);
-                let [layout, _] = binding.fixture_plan_proof_keys();
+                let [layout, progress] = binding.fixture_plan_proof_keys();
                 for damage in [
                     Some(layout),
+                    Some(progress),
+                    Some(binding.fixture_chunk_key(0)),
+                    Some(binding.fixture_required_copy_key()),
+                    Some(reservation::file_key_for(namespace, sibling.file_id)),
+                    Some(node_key(namespace, sibling.file_id)),
+                    Some(volume_key(
+                        volume_id,
+                        sibling.volume_scan_id,
+                        namespace,
+                        sibling.file_id,
+                        copy_id,
+                    )),
                     Some(head_key(namespace, sibling.file_id)),
                     None,
                 ] {
-                    reject_damaged_group_receipt(&c, &intents[0], route, damage).await;
+                    reject_damaged_group_receipt(
+                        &c,
+                        &intents[0],
+                        route,
+                        damage,
+                        Some((epoch, reservation, &device)),
+                    )
+                    .await;
                 }
+                // The original single extent must have exactly one chunk,
+                // even if chunk zero and the completed progress marker agree.
+                let extra = binding.fixture_chunk_key(1);
+                let tr = c.db.create_trx().unwrap();
+                assert!(tr.get(&extra, false).await.unwrap().is_none());
+                tr.set(&extra, b"extra");
+                tr.commit().await.unwrap();
+                assert!(
+                    c.active_upload_result(&intents[0].request(), route)
+                        .await
+                        .is_err()
+                );
+                assert!(c.publish_deferred_group(&intents[0]).await.is_err());
+                let tr = c.db.create_trx().unwrap();
+                tr.clear(&extra);
+                tr.commit().await.unwrap();
                 // A lost upload reply must be resolved against the entire
                 // original publication. The first member's terminal row is
                 // intact, but the second member's digest page no longer agrees.
@@ -2658,7 +2715,7 @@ async fn run_body_execution(case: BodyCase) {
                     .unwrap()
                     .is_none()
             );
-            reject_damaged_group_receipt(&c, &intents[0], route, None).await;
+            reject_damaged_group_receipt(&c, &intents[0], route, None, None).await;
             let mounted = LtfsVolume::mount(&device).unwrap();
             for (source, intent) in sources.iter().zip(&intents) {
                 assert_eq!(

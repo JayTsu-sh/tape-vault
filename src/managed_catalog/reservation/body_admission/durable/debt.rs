@@ -527,21 +527,12 @@ impl IndexDebt {
             if terminal_saved.as_ref() != terminal {
                 return Err(CatalogError::Corrupt("延迟正文原请求成功回执不同"));
             }
-            let binding = body_layouts::binding_at(tr, namespace, receipt.file_id, receipt.copy_id)
-                .await?
-                .ok_or(CatalogError::Incomplete)?;
-            if !binding.matches_deferred(&source)?
-                || !body_layouts::has_required_copy_at(
-                    tr,
-                    namespace,
-                    receipt.file_id,
-                    receipt.copy_id,
-                )
-                .await?
-            {
-                return Err(CatalogError::Corrupt("延迟正文原发布布局缺失或不同"));
-            }
-            body_layouts::require_deferred_digests_at(tr, &binding, &digests).await?;
+            body_layouts::deferred_layout_at(
+                tr,
+                &source,
+                body_layouts::DeferredLayoutAction::Require,
+            )
+            .await?;
             let len = attributes.bytes().ok_or(CatalogError::Incomplete)?.len();
             upload_receipts::require_at(
                 tr,
@@ -608,8 +599,8 @@ impl IndexDebt {
             upload_receipts::prepare_at(tr, receipt, permit, &placement.barcode, attributes, false)
                 .await?
                 .ok_or(CatalogError::Incomplete)?;
-        let binding = body_layouts::stage_deferred_layout_at(tr, &source).await?;
-        body_layouts::require_deferred_digests_at(tr, &binding, &digests).await?;
+        body_layouts::deferred_layout_at(tr, &source, body_layouts::DeferredLayoutAction::Stage)
+            .await?;
         source.register_publication_at(tr).await?;
         original_receipt.apply(tr);
         for (key, value) in logical_rows {
@@ -1205,10 +1196,6 @@ impl ManagedCatalog {
             attrs.push(value);
         }
         let tr = self.db.create_trx()?;
-        let current = load_ordered_group(&tr, leader)
-            .await?
-            .ok_or(CatalogError::Incomplete)?;
-        require_same_group(members, &current)?;
         let mut published = 0;
         for (evidence, debt) in members {
             let source = DeferredBodySource::from_evidence(evidence, debt)?;
@@ -1219,7 +1206,20 @@ impl ManagedCatalog {
         if published != 0 && published != members.len() {
             return Err(CatalogError::Corrupt("原延迟正文组仅发布部分成员"));
         }
-        if published == 0 && members[0].0.admission.is_grouped() {
+        let first = &members.first().ok_or(CatalogError::Incomplete)?.0;
+        let current = if published != 0 && first.admission.is_grouped() {
+            // Check the same live reservations (or settlement history) as a
+            // lost-reply query, even if a sibling's original claim vanished.
+            let request = leader.request();
+            let attempt = active_file_attempt_at(&tr, &request).await?;
+            confirmed_group_at(&tr, &request, &first.receipt, attempt.as_ref()).await?
+        } else {
+            load_ordered_group(&tr, leader)
+                .await?
+                .ok_or(CatalogError::Incomplete)?
+        };
+        require_same_group(members, &current)?;
+        if published == 0 && first.admission.is_grouped() {
             super::super::require_exact_group_at(
                 &tr,
                 &members

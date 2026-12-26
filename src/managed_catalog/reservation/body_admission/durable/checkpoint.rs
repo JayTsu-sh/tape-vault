@@ -363,20 +363,9 @@ pub(super) async fn require_published_at(
         &copy,
     )
     .await?;
-    let binding = body_layouts::binding_at(tr, ns, source.receipt.file_id, source.receipt.copy_id)
-        .await?
-        .ok_or(CatalogError::Incomplete)?;
-    if !binding.matches_deferred(&source)?
-        || !body_layouts::has_required_copy_at(
-            tr,
-            ns,
-            source.receipt.file_id,
-            source.receipt.copy_id,
-        )
-        .await?
-    {
-        return Err(CatalogError::Corrupt("原延迟索引检查点缺少原正文布局"));
-    }
+    let binding =
+        body_layouts::deferred_layout_at(tr, &source, body_layouts::DeferredLayoutAction::Require)
+            .await?;
     let digests = body_layouts::load_deferred_digests_at(tr, &binding).await?;
     debt.require_digest_root(evidence, &digests)?;
     Ok(())
