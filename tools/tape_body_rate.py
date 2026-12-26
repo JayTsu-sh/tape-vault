@@ -19,7 +19,7 @@ RESULT = re.compile(
 CDB_LENGTHS = {0: 6, 1: 10, 2: 10, 4: 16, 5: 12}
 
 
-def completed(lines, address):
+def completed(lines, address, timestamp=float):
     """同一驱动器内按下发和完成配对。缺事件或并发无法区分时拒绝计算。"""
     pending = None
     previous = None
@@ -37,21 +37,22 @@ def completed(lines, address):
         cdb = bytes.fromhex(raw)
         if not cdb or CDB_LENGTHS.get(cdb[0] >> 5) != len(cdb):
             raise ValueError("缺少完整的标准 CDB 或命令长度不支持")
-        if previous is not None and float(ts) < previous:
+        ts = timestamp(ts)
+        if previous is not None and ts < previous:
             raise ValueError("同驱时间倒退")
-        previous = float(ts)
+        previous = ts
         if phase == "start":
             if pending is not None:
                 raise ValueError("同驱并发或缺少完成记录")
-            pending = (cdb, float(ts))
+            pending = (cdb, ts)
         else:
-            if pending is None or pending[0] != cdb or pending[1] > float(ts):
+            if pending is None or pending[0] != cdb or pending[1] > ts:
                 raise ValueError("无法配对命令")
             result = RESULT.search(line, match.end())
             if result is None:
                 raise ValueError("缺少完整的命令完成状态")
             ok = result.groups() == ("DRIVER_OK", "DID_OK", "COMMAND_COMPLETE", "SAM_STAT_GOOD")
-            yield cdb, pending[1], float(ts), ok
+            yield cdb, pending[1], ts, ok
             pending = None
     if pending is not None:
         raise ValueError("跟踪截断")

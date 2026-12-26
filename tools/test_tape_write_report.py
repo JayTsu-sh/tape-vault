@@ -1,0 +1,351 @@
+"""合成 SCSI 和客户端记录，不访问服务或设备。"""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from test_tape_body_rate import commands
+
+
+MIB = 1 << 20
+POS = "34 00 00 00 00 00 00 00 00 00"
+WRITE = "0a 01 00 00 10 00"
+SYNC = "10 00 00 00 00 00"
+SECOND = 10**9
+
+
+def put(size, end=20 * SECOND, parts=1, key="test"):
+    get = dict(key=key, bytes=size, version="v1", sha256="a" * 64)
+    return dict(**get, get=get, parts=parts, status="ok", start_ns=0, end_ns=end)
+
+
+def sample(root, label, seconds, blocks=32):
+    start = 2
+    end = start + seconds
+    events = [(0, 1, POS)]
+    for i in range(blocks):
+        events.append((start + seconds * i / blocks, start + seconds * (i + 0.5) / blocks
+                       if i + 1 < blocks else end, WRITE))
+    events.extend([(end, end + 1, SYNC), (end + 1, end + 2, POS)])
+    trace = label + ".trace"
+    header = f"# entries-in-buffer/entries-written: {2*len(events)}/{2*len(events)}\n"
+    (root / trace).write_text(header + "".join(commands(*events)))
+    return dict(trace=trace, address="1:0:2:0", conditions="fixture-a", verified=True,
+                record_bytes=512 * 1024)
+
+
+def experiment(root):
+    rounds = []
+    for i, seconds in enumerate((5, 10, 15)):
+        managed = sample(root, f"m{i}", seconds)
+        managed["clients"] = [put(256 * MIB, key=f"single256-{i}")]
+        rounds.append(dict(workload="single256", before=sample(root, f"b{i}", 9),
+                           managed=managed, after=sample(root, f"a{i}", 9)))
+    return dict(environment="synthetic", drift_ppm=10000, pairs=rounds)
+
+
+def example(root):
+    data = experiment(root)
+    for name, parts in (("single2g", [1]), ("multi", [1] * 8),
+                        ("range", [8]), ("mixed", [1, 1, 1, 1, 4])):
+        for i in range(3):
+            managed = sample(root, f"{name}-m{i}", 10, 256)
+            managed["clients"] = [
+                put((2048 if name == "single2g" else 256 * n) * MIB, parts=n, key=f"{name}-{i}-{j}")
+                for j, n in enumerate(parts)
+            ]
+            for client in managed["clients"]:
+                if client["parts"] > 1:
+                    client["part_windows"] = [
+                        dict(start_ns=i * 1000, end_ns=SECOND) for i in range(client["parts"])
+                    ]
+            managed["buffer_peak_bytes"] = 16 * MIB
+            managed["copies"] = {"receive": {"necessary": dict(bytes=2048 * MIB, calls=256)}}
+            data["pairs"].append(dict(workload=name, managed=managed,
+                                      before=sample(root, f"{name}-b{i}", 9, 256),
+                                      after=sample(root, f"{name}-a{i}", 9, 256)))
+    data["small"] = []
+    for size in (4096, 65536, 524288, MIB):
+        clients = [dict(**put(size, SECOND, key=f"small-{size}-{n}"), queue_ns=0, admitted=True)
+                   for n in range(19)]
+        clients.append(dict(status="rejected", reason="queue_full", admitted=False, bytes=size,
+                            start_ns=0, end_ns=1000, queue_ns=0))
+        data["small"].append(dict(bytes=size, concurrency=20, hot=True, mix="burst",
+                                  expected=20, clients=clients))
+    return data
+
+
+class WriteReport(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.data = experiment(self.root)
+
+    def run_cli(self):
+        path = self.root / "input.json"
+        path.write_text(json.dumps(self.data))
+        return subprocess.run([sys.executable, "-B", Path(__file__).with_name("tape_write_report.py"),
+                               path], text=True, capture_output=True)
+
+    def report(self):
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_matched_windows_keep_gaps_and_separate_barrier_verification_and_put(self):
+        out = self.report()
+        self.assertEqual(out["environment"], "synthetic")
+        self.assertIsNone(out["hardware_acceptance"])
+        row = out["windows"]["single256"]
+        self.assertEqual(row["valid"], 3)
+        self.assertEqual(row["payload_bytes"], 805306368)
+        self.assertAlmostEqual(row["body_MB_s"], 26.8435456)
+        self.assertAlmostEqual(row["durable_MB_s"], 22.3696213333)
+        self.assertAlmostEqual(row["client_MB_s"], 13.4217728)
+        self.assertEqual(row["ratio"], 0.9)
+        self.assertTrue(row["meets_90pct"])
+
+    def test_group_barrier_and_wait_stay_inside_body_window(self):
+        path = self.root / "m0.trace"
+        data = path.read_text().splitlines(keepends=True)
+        data[0] = data[0].replace("70/70", "74/74")
+        data[35:35] = commands((4.43, 4.46, SYNC), (4.46, 4.48, POS))
+        path.write_text("".join(data))
+        row = self.report()["windows"]["single256"]
+        self.assertTrue(row["meets_90pct"])
+        first = row["rounds"][0]
+        self.assertEqual(first["barriers"], 2)
+        self.assertEqual(first["barrier_ns"], 1030000000)
+        self.assertEqual(first["group_gap_ns"], 78125000)
+        self.assertEqual(first["span_ns"], 5 * SECOND)
+
+    def test_position_changes_and_spurious_barriers_invalidate_the_write_window(self):
+        path = self.root / "m0.trace"
+        original = path.read_text()
+        rewind = "01 00 00 00 00 00"
+        locate = "92 01 " + "00 " * 13 + "00"
+        for offset, cdb in ((0, SYNC), (0, locate), (-4, rewind), (-2, rewind), (-2, locate),
+                            (-2, SYNC), (-2, "11 00 00 00 01 00")):
+            with self.subTest(offset=offset, cdb=cdb):
+                lines = original.splitlines(keepends=True)
+                lines[0] = lines[0].replace("70/70", "72/72")
+                index = offset if offset else 1
+                when = {0: 0, -4: 7, -2: 8}[offset]
+                lines[index:index] = commands((when, when, cdb))
+                path.write_text("".join(lines))
+                row = self.report()["windows"]["single256"]
+                self.assertEqual(row["valid"], 2)
+                self.assertIsNot(row["meets_90pct"], True)
+
+    def test_no_cherry_picking_drift_invalid_or_unmatched_pairs(self):
+        rounds = self.data["pairs"]
+        rounds[0]["before"]["conditions"] = "different-drive"
+        rounds[1]["after"] = sample(self.root, "drift", 10)
+        row = self.report()["windows"]["single256"]
+        self.assertEqual(row["valid"], 1)
+        self.assertEqual(row["samples"], 3)
+        self.assertEqual(len(row["invalid"]), 2)
+        self.assertIn("条件", row["invalid"][0]["reason"])
+        self.assertAlmostEqual(row["invalid"][1]["drift"], -0.1)
+        self.assertIsNone(row["meets_90pct"])
+        self.data["pairs"] = rounds[2:] * 3
+        row = self.report()["windows"]["single256"]
+        self.assertEqual(row["valid"], 1)
+        self.assertIsNone(row["meets_90pct"])
+
+    def test_missing_barrier_incomplete_trace_and_wrong_transfer_never_pass(self):
+        for old, new in ((SYNC, "10 01 00 00 00 00"), (WRITE, "0a 01 00 00 08 00"),
+                         ("SAM_STAT_GOOD", "SAM_STAT_BUSY"), ("70/70", "70/71"),
+                         ("2.000000:", "3.000000:")):
+            with self.subTest(new=new):
+                path = self.root / "m0.trace"
+                original = path.read_text()
+                self.assertIn(old, original)
+                path.write_text(original.replace(old, new))
+                row = self.report()["windows"]["single256"]
+                path.write_text(original)
+                self.assertEqual(row["valid"], 2)
+                self.assertFalse(row["meets_90pct"])
+
+    def test_wrong_version_or_digest_fails_even_with_three_good_rounds(self):
+        for key, value in (("version", "stale"), ("sha256", "b" * 64), ("bytes", 1)):
+            with self.subTest(key=key):
+                extra = sample(self.root, "m3", 9)
+                extra["clients"] = [put(256 * MIB)]
+                extra["clients"][0]["get"][key] = value
+                self.data["pairs"][3:] = [dict(workload="single256", managed=extra,
+                                              before=sample(self.root, "b3", 9),
+                                              after=sample(self.root, "a3", 9))]
+                row = self.report()["windows"]["single256"]
+                self.assertEqual(row["valid"], 3)
+                self.assertIs(row["meets_90pct"], False)
+                self.assertIn("GET", row["invalid"][0]["reason"])
+
+    def test_invalid_control_cannot_hide_a_bad_get_or_command_error(self):
+        pair = self.data["pairs"][0]
+        pair["after"] = sample(self.root, "drift", 10)
+        pair["managed"]["clients"][0]["get"]["version"] = "stale"
+        row = self.report()["windows"]["single256"]
+        self.assertIs(row["meets_90pct"], False)
+        self.assertIn("GET", row["invalid"][0]["reason"])
+        pair["managed"]["clients"][0] = put(256 * MIB)
+        pair["before"]["conditions"] = "mismatch"
+        pair["before"]["trace"] = "missing"
+        managed = self.root / pair["managed"]["trace"]
+        managed.write_text(managed.read_text().replace("SAM_STAT_GOOD", "SAM_STAT_BUSY"))
+        row = self.report()["windows"]["single256"]
+        self.assertIs(row["meets_90pct"], False)
+        self.assertIn("命令失败", row["invalid"][0]["reason"])
+
+    def test_small_hot_p95_counts_unsuccessful_requests_after_every_success(self):
+        def bucket(concurrency, mix, failures, delay):
+            clients = [put(4096, delay, key=f"{mix}-{i}") for i in range(20 - len(failures))]
+            clients.extend(dict(bytes=4096, status=s, start_ns=0, end_ns=SECOND) for s in failures)
+            return dict(bytes=4096, concurrency=concurrency, mix=mix, hot=True,
+                        expected=20, clients=clients)
+
+        self.data = dict(environment="synthetic", small=[
+            bucket(20, "pure", ["timeout"], 5 * SECOND),
+            bucket(20, "mixed", ["failed", "unknown"], SECOND),
+            bucket(20, "slow", [], 5 * SECOND + 1),
+        ])
+        pure, mixed, slow = self.report()["small"]
+        self.assertEqual(pure["samples"], 20)
+        self.assertEqual(pure["p50_ns"], 5 * SECOND)
+        self.assertEqual(pure["p95_ns"], 5 * SECOND)
+        self.assertIsNone(pure["p99_ns"])
+        self.assertEqual(pure["completed_s"], 3.8)
+        self.assertTrue(pure["meets_5s"])
+        self.assertIsNone(mixed["p95_ns"])
+        self.assertFalse(mixed["meets_5s"])
+        self.assertEqual(mixed["counts"]["unknown"], 1)
+        self.assertFalse(slow["meets_5s"])
+
+    def test_small_files_require_distinct_versions_and_real_concurrency(self):
+        self.data = dict(environment="synthetic", small=[example(self.root)["small"][0]])
+        bucket = self.data["small"][0]
+        clients = bucket["clients"]
+        clients[1] = clients[0]
+        self.assertEqual(self.run_cli().returncode, 2)
+        clients[1] = put(4096, SECOND, key="second")
+        bucket["concurrency"] = 1
+        self.assertEqual(self.run_cli().returncode, 2)
+        for i, client in enumerate(clients):
+            client.update(start_ns=i * SECOND, end_ns=(i + 1) * SECOND)
+        self.assertTrue(self.report()["small"][0]["meets_5s"])
+        self.data["small"].append(dict(bucket, mix="other"))
+        self.assertEqual(self.run_cli().returncode, 2)
+
+    def test_rejection_reason_waiting_and_unobserved_metrics(self):
+        one = put(65536, SECOND)
+        one.update(admitted=True, queue_ns=0, yields=1)
+        rejected = dict(status="rejected", reason="queue_timeout", admitted=False, queue_ns=10**8,
+                        start_ns=0, end_ns=10**8, bytes=65536, yields=0)
+        bucket = dict(bytes=65536, concurrency=2, mix="burst", expected=2, hot=True,
+                      clients=[one, rejected], buffer_peak_bytes=65536, inflight_peak_bytes=1234)
+        self.data = dict(environment="synthetic", small=[bucket])
+        row, = self.report()["small"]
+        self.assertEqual(row["admitted"], 1)
+        self.assertEqual(row["rejections"], {"queue_timeout": 1})
+        self.assertEqual(row["max_queue_ns"], 10**8)
+        self.assertEqual(row["yields"], 1)
+        self.assertEqual(row["buffer_peak_bytes"], 65536)
+        self.assertEqual(row["inflight_peak_bytes"], 1234)
+        self.assertIsNone(row["rss_peak_bytes"])
+        del one["queue_ns"], one["admitted"], one["yields"]
+        row, = self.report()["small"]
+        for key in ("admitted", "max_queue_ns", "queue_ns", "yields"):
+            self.assertIsNone(row[key])
+
+    def test_application_copies_per_effective_gib_preserve_missing_and_measured_zero(self):
+        for i, pair in enumerate(self.data["pairs"]):
+            pair["managed"].update(buffer_peak_bytes=(i + 1) * MIB, copies={
+                "receive": {"necessary": dict(bytes=128 * MIB, calls=4),
+                            "extra": dict(bytes=0, calls=0)},
+                "digest": {"extra": dict(bytes=16, calls=1)},
+            })
+        del self.data["pairs"][0]["managed"]["copies"]["digest"]
+        row = self.report()["windows"]["single256"]
+        self.assertEqual(row["buffer_peak_bytes"], 3 * MIB)
+        copies = row["copies"]
+        self.assertEqual(copies["receive"]["necessary"]["bytes_per_GiB"], 512 * MIB)
+        self.assertEqual(copies["receive"]["necessary"]["calls_per_GiB"], 16)
+        self.assertEqual(copies["receive"]["extra"]["calls_per_GiB"], 0)
+        for stage in ("reorder", "digest", "submit"):
+            self.assertIsNone(copies[stage]["extra"])
+
+    def test_malformed_incomplete_or_nonfinite_input_is_not_a_report(self):
+        pair = self.data["pairs"][0]
+        cold = dict(bytes=MIB, concurrency=1, mix="pure", hot=False,
+                    expected=1, clients=[put(MIB, SECOND)])
+        for fields in (dict(pairs=[pair], drift_ppm=float("nan")),
+                       dict(pairs=[pair], drift_ppm=-1),
+                       dict(small=[dict(cold, buffer_peak_bytes=float("inf"))]),
+                       dict(small=[dict(cold, rss_peak_bytes=True)]),
+                       dict(small=[dict(cold, expected=2)]), dict(small=[cold, cold]), {}):
+            with self.subTest(fields=list(fields)):
+                self.data = dict(environment="synthetic", **fields)
+                result = self.run_cli()
+                self.assertEqual(result.returncode, 2)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(result.stdout, "")
+        self.data = dict(environment="software", small=[cold])
+        self.assertIsNone(self.report()["small"][0]["meets_5s"])
+
+    def test_one_nanosecond_below_target_and_cross_round_layout_change(self):
+        last = self.root / "m2.trace"
+        last.write_text(last.read_text().replace("17.000000:", "17.000000001:"))
+        row = self.report()["windows"]["single256"]
+        self.assertEqual(row["valid"], 3)
+        self.assertFalse(row["meets_90pct"])
+        for name in ("before", "managed", "after"):
+            run = self.data["pairs"][2][name]
+            run["record_bytes"] //= 2
+            path = self.root / run["trace"]
+            path.write_text(path.read_text().replace(WRITE, "0a 01 00 00 20 00"))
+        row = self.report()["windows"]["single256"]
+        self.assertEqual(row["valid"], 2)
+        self.assertIsNone(row["meets_90pct"])
+
+    def test_concurrency_requires_overlapping_requests_and_observed_parts(self):
+        self.data = example(self.root)
+        for pair in self.data["pairs"]:
+            if pair["workload"] == "multi":
+                for i, client in enumerate(pair["managed"]["clients"]):
+                    client.update(start_ns=i * 3 * SECOND, end_ns=i * 3 * SECOND + 10000)
+            elif pair["workload"] == "range":
+                pair["managed"]["clients"][0].pop("part_windows", None)
+            elif pair["workload"] == "mixed":
+                pair["managed"]["clients"][-1]["part_windows"] = [
+                    dict(start_ns=i * SECOND, end_ns=(i + 1) * SECOND) for i in range(4)
+                ]
+        windows = self.report()["windows"]
+        for workload in ("multi", "range", "mixed"):
+            self.assertEqual(windows[workload]["valid"], 0, workload)
+            self.assertIsNone(windows[workload]["meets_90pct"])
+
+    def test_example_separates_single_multi_range_mixed_and_small_sizes(self):
+        self.data = example(self.root)
+        out = self.report()
+        self.assertEqual(len(out["windows"]), 5)
+        self.assertEqual([s["bytes"] for s in out["small"]], [4096, 65536, 524288, MIB])
+        for name in ("single2g", "multi", "range", "mixed"):
+            row = out["windows"][name]
+            self.assertEqual(row["payload_bytes"], 6442450944)
+            self.assertTrue(row["meets_90pct"])
+        multi = next(p for p in self.data["pairs"] if p["workload"] == "multi")
+        clients = multi["managed"]["clients"]
+        clients[-1] = clients[0]
+        self.assertFalse(self.report()["windows"]["multi"]["meets_90pct"])
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--example":
+        directory = Path(sys.argv[2])
+        directory.mkdir()
+        (directory / "input.json").write_text(json.dumps(example(directory), indent=2))
+    else:
+        unittest.main()
