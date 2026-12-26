@@ -96,8 +96,15 @@ async fn ordinary_put_admission() {
     unsupported
         .headers_mut()
         .insert(header::RANGE, "bytes=0-0".parse().unwrap());
-    let mut invalid_key = put();
-    *invalid_key.uri_mut() = format!("/{bucket}/a//b").parse().unwrap();
+    let put_key = |key: &str| {
+        let mut request = put();
+        *request.uri_mut() = format!("/{bucket}/{key}").parse().unwrap();
+        request
+    };
+    // Decoded UTF-8 fills 255 bytes in one component, or 2048 bytes in
+    // 1023 components including the leading slash of the pool-relative path.
+    let max_name = "%E4%B8%AD".repeat(85);
+    let max_path = format!("{}%E4%B8%AD", "a/".repeat(1022));
     let mut too_large = put();
     too_large
         .headers_mut()
@@ -120,7 +127,14 @@ async fn ordinary_put_admission() {
         (missing_length, 411, "MissingContentLength"),
         (invalid_digest, 400, "InvalidDigest"),
         (unsupported, 501, "NotImplemented"),
-        (invalid_key, 400, "InvalidArgument"),
+        (put_key("a//b"), 400, "InvalidArgument"),
+        (put_key(&format!("{max_name}a")), 400, "InvalidArgument"),
+        (put_key(&format!("{max_path}a")), 400, "InvalidArgument"),
+        (
+            put_key(&format!("{}a", "a/".repeat(1023))),
+            400,
+            "InvalidArgument",
+        ),
         (too_large, 413, "EntityTooLarge"),
         (forwarded, 503, "ServiceUnavailable"),
         (replica, 503, "ServiceUnavailable"),
@@ -154,19 +168,21 @@ async fn ordinary_put_admission() {
     }
     // 8068 ASCII bytes plus the serialized keys and CRC32 binding fill
     // exactly 8192 bytes, so this request still reaches admission.
-    let full = service
-        .call(crc_metadata(8068))
-        .now_or_never()
-        .expect("queue full")
-        .unwrap();
-    assert_eq!(full.status(), 503);
-    assert_eq!(full.headers()[header::RETRY_AFTER], "1");
-    let body = axum::body::to_bytes(full.into_body(), 1024).await.unwrap();
-    assert!(
-        std::str::from_utf8(&body)
-            .unwrap()
-            .contains("<Code>SlowDown</Code>")
-    );
+    for request in [crc_metadata(8068), put_key(&max_name), put_key(&max_path)] {
+        let full = service
+            .call(request)
+            .now_or_never()
+            .expect("queue full")
+            .unwrap();
+        assert_eq!(full.status(), 503);
+        assert_eq!(full.headers()[header::RETRY_AFTER], "1");
+        let body = axum::body::to_bytes(full.into_body(), 1024).await.unwrap();
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains("<Code>SlowDown</Code>")
+        );
+    }
     drop(queued);
 
     // The HTTP/1 server must not solicit a body, even on the deadline path.

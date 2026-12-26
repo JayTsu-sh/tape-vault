@@ -595,7 +595,8 @@ async fn dispatch_inner(s: FdbS3, mut req: Request) -> S3Result<Response> {
                 "对象请求需要对象键且不支持此查询参数",
             ));
         }
-        object_path(&key)?;
+        crate::managed_catalog::validate_pool_relative_path(object_path(&key)?.as_bytes())
+            .map_err(catalog_error)?;
         write::preflight(&mut req, s.storage.download_bytes)?;
         let Some(permit) = acquire_put(&s.requests, peer).await? else {
             let mut response = error_response(503, "SlowDown", "S3 上传等待已达上限", false);

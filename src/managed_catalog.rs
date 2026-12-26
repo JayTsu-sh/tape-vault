@@ -319,15 +319,22 @@ impl CatalogError {
 
 pub type Result<T> = std::result::Result<T, CatalogError>;
 
-/// Public paths are relative to a pool's virtual root. Pool IDs are never
-/// written as physical LTFS directory components.
-pub fn pool_catalog_path(pool: Uuid, path: &[u8]) -> Result<Vec<u8>> {
-    if pool.is_nil()
-        || path.len() > MAX_POOL_PATH_BYTES
+pub(crate) fn validate_pool_relative_path(path: &[u8]) -> Result<()> {
+    if path.len() > MAX_POOL_PATH_BYTES
         || lookup::path_components(path)?.len() >= usize::from(MAX_DEPTH)
     {
         return Err(CatalogError::Invalid("池或池内路径无效"));
     }
+    Ok(())
+}
+
+/// Public paths are relative to a pool's virtual root. Pool IDs are never
+/// written as physical LTFS directory components.
+pub fn pool_catalog_path(pool: Uuid, path: &[u8]) -> Result<Vec<u8>> {
+    if pool.is_nil() {
+        return Err(CatalogError::Invalid("池或池内路径无效"));
+    }
+    validate_pool_relative_path(path)?;
     let mut full = format!("/{pool}").into_bytes();
     if path != b"/" {
         full.extend_from_slice(path);
