@@ -235,6 +235,12 @@ class WriteReport(unittest.TestCase):
         for detail in ("end_ns", "unknown", "GET", "after"):
             self.assertIn(detail, third["reason"])
 
+        rounds[2]["managed"]["clients"] = None
+        self.data["pairs"] = [rounds[2]]
+        row = self.report()["windows"]["multi"]
+        self.assertIs(row["meets_90pct"], False)
+        self.assertIn("after", row["invalid"][0]["reason"])
+
     def test_missing_fields_cannot_hide_independently_checkable_failures(self):
         first, second, third = [pair["managed"]["clients"][0] for pair in self.data["pairs"]]
         del first["bytes"]

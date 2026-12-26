@@ -249,7 +249,7 @@ def check_confirmations(trace, clients, supply, workload, problems):
     for index, (_, latest, end) in supply.items():
         if (earliest if shared else end) - latest < metrics["min_commit_ns"]:
             problems.append((f"客户端 {index}", EvidenceFailure("供数后窗口短于最短持久化及验位时长")))
-    if len(supply) != len(clients) or len(clients) != len(WORKLOADS[workload]):
+    if not supply or len(supply) != len(clients) or len(clients) != len(WORKLOADS[workload]):
         return
     # 只比较各自时钟的时长。假定最早供数时立即写入，所得累计字节是成功上限。
     first = min(ready for ready, _, _ in supply.values())
