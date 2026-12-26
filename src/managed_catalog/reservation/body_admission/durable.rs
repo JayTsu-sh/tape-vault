@@ -411,6 +411,11 @@ pub(in crate::managed_catalog) async fn confirmed_deferred_member_at(
     attempt: Option<&ActiveFileIntent>,
 ) -> Result<()> {
     let group = confirmed_group_at(tr, request, receipt, attempt).await?;
+    let live_window = if attempt.is_some() {
+        Some(requests::window(tr, receipt.namespace).await?)
+    } else {
+        None
+    };
     for (proof, debt) in &group {
         let member = &proof.admission.original;
         if attempt.is_none()
@@ -419,7 +424,7 @@ pub(in crate::managed_catalog) async fn confirmed_deferred_member_at(
         {
             return Err(CatalogError::Corrupt("已结清副本组仍有目标占用"));
         }
-        checkpoint::require_published_at(tr, proof, debt, receipt.namespace).await?;
+        checkpoint::require_published_at(tr, proof, debt, receipt.namespace, live_window).await?;
     }
     Ok(())
 }

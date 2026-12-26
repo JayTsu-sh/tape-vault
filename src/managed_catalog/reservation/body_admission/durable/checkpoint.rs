@@ -231,6 +231,7 @@ async fn require_member_at(
     route: ActiveLibraryRoute,
     writer_epoch: u64,
     reservation: ReservationKey,
+    window: RequestWindow,
 ) -> Result<()> {
     let intent = &evidence.admission.original;
     let ns = volume_write_binding::require_deferred_checkpoint_writer_at(
@@ -260,7 +261,7 @@ async fn require_member_at(
         return Err(CatalogError::Corrupt("原延迟索引检查点预约或卷范围缺失"));
     }
     require_available(tr, intent, Some(&evidence.admission), true).await?;
-    require_published_at(tr, evidence, debt, ns).await
+    require_published_at(tr, evidence, debt, ns, Some(window)).await
 }
 
 async fn require_at(
@@ -281,8 +282,9 @@ async fn require_at(
         )
         .await?;
     }
+    let window = requests::window(tr, members[0].0.receipt.namespace).await?;
     for (evidence, debt) in members {
-        require_member_at(tr, evidence, debt, route, writer_epoch, reservation).await?;
+        require_member_at(tr, evidence, debt, route, writer_epoch, reservation, window).await?;
     }
     Ok(())
 }
@@ -318,6 +320,7 @@ pub(super) async fn require_published_at(
     evidence: &DurableBodyEvidence,
     debt: &IndexDebt,
     ns: Uuid,
+    live_window: Option<RequestWindow>,
 ) -> Result<()> {
     let source = DeferredBodySource::from_evidence(evidence, debt)?;
     let copy = source.copy()?;
@@ -355,7 +358,7 @@ pub(super) async fn require_published_at(
     if decode_copy(&raw_copy)? != copy {
         return Err(CatalogError::Corrupt("原延迟索引检查点副本不同"));
     }
-    lookup::deferred_serving_source_at(
+    let (placement, _, _) = lookup::deferred_serving_source_at(
         tr,
         ns,
         source.receipt.file_id,
@@ -363,6 +366,15 @@ pub(super) async fn require_published_at(
         &copy,
     )
     .await?;
+    if let Some(window) = live_window {
+        // A Q reservation prevents advancing the retention floor. Settled
+        // history has no such pin and must survive terminal compaction.
+        if !(window.first_retained..=window.accepting).contains(&source.receipt.request_epoch) {
+            return Err(CatalogError::Corrupt("未结清原预约不在请求保留窗口内"));
+        }
+        debt.require_receipt_at(tr, evidence, copy.version, &placement.barcode)
+            .await?;
+    }
     let binding =
         body_layouts::deferred_layout_at(tr, &source, body_layouts::DeferredLayoutAction::Require)
             .await?;
@@ -524,7 +536,7 @@ async fn require_completed_at(
         {
             return Err(CatalogError::Corrupt("已结清延迟正文组仍有原成员预约"));
         }
-        require_published_at(tr, evidence, debt, ns).await?;
+        require_published_at(tr, evidence, debt, ns, None).await?;
     }
     Ok(Some(history))
 }

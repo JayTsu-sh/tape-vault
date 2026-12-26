@@ -136,6 +136,21 @@ pub(super) fn recover_ordered_members(
     })
 }
 
+impl DurableBodyEvidence {
+    fn deferred_terminal(&self, version: u64) -> (Vec<u8>, Vec<u8>) {
+        let receipt = &self.receipt;
+        let op = op_key(
+            receipt.namespace,
+            receipt.request_epoch,
+            receipt.operation_id,
+        );
+        let mut terminal = requests::terminal_value(&receipt_fingerprint(receipt), Some(version));
+        terminal[0] = 2;
+        terminal.extend_from_slice(&cancellation_fingerprint(&self.admission.original));
+        (op, terminal)
+    }
+}
+
 impl IndexDebt {
     #[cfg(test)]
     fn confirm(
@@ -424,6 +439,33 @@ impl IndexDebt {
         Ok(())
     }
 
+    /// Verify the exact terminal and original receipt without re-entering the
+    /// full group lookup through upload_receipts::retained_at.
+    pub(super) async fn require_receipt_at(
+        &self,
+        tr: &Transaction,
+        evidence: &DurableBodyEvidence,
+        version: u64,
+        barcode: &str,
+    ) -> Result<()> {
+        let (op, terminal) = evidence.deferred_terminal(version);
+        let attributes = NodeAttributes::from_file(&self.file)?;
+        let len = attributes.bytes().ok_or(CatalogError::Incomplete)?.len();
+        let manifest = AttributeManifest {
+            digest: attributes.digest(),
+            len: len as u32,
+            chunks: len.div_ceil(CHUNK_SIZE) as u16,
+        };
+        let (saved, receipt) = tokio::join!(
+            tr.get(&op, false),
+            upload_receipts::require_at(tr, &evidence.receipt, barcode, manifest),
+        );
+        if saved?.as_deref() != Some(terminal.as_slice()) {
+            return Err(CatalogError::Corrupt("延迟正文原请求成功回执不同"));
+        }
+        receipt
+    }
+
     // Experimental single-member logical publication. The original Q and
     // volume-range claim remain held until a future checkpoint settles them;
     // no second append or ordinary S4 recovery is authorized by this method.
@@ -463,11 +505,6 @@ impl IndexDebt {
             receipt.file_id,
             receipt.copy_id,
         );
-        let op = op_key(namespace, receipt.request_epoch, receipt.operation_id);
-        let mut terminal =
-            requests::terminal_value(&receipt_fingerprint(receipt), Some(copy.version));
-        terminal[0] = 2; // Explicit experimental deferred success; ordinary decoders reject.
-        terminal.extend_from_slice(&cancellation_fingerprint(intent));
         let node_bytes = encode_node(&Node {
             kind: NodeKind::File,
             directory_version: None,
@@ -523,30 +560,17 @@ impl IndexDebt {
                     return Err(CatalogError::Corrupt("延迟正文原发布逻辑记录缺失或不同"));
                 }
             }
-            let terminal_saved = tr.get(&op, false).await?.ok_or(CatalogError::Incomplete)?;
-            if terminal_saved.as_ref() != terminal {
-                return Err(CatalogError::Corrupt("延迟正文原请求成功回执不同"));
-            }
+            self.require_receipt_at(tr, evidence, copy.version, &placement.barcode)
+                .await?;
             body_layouts::deferred_layout_at(
                 tr,
                 &source,
                 body_layouts::DeferredLayoutAction::Require,
             )
             .await?;
-            let len = attributes.bytes().ok_or(CatalogError::Incomplete)?.len();
-            upload_receipts::require_at(
-                tr,
-                receipt,
-                &placement.barcode,
-                AttributeManifest {
-                    digest: attributes.digest(),
-                    len: len as u32,
-                    chunks: len.div_ceil(CHUNK_SIZE) as u16,
-                },
-            )
-            .await?;
             return Ok(PublishOutcome::AlreadyApplied(copy.version));
         }
+        let (op, terminal) = evidence.deferred_terminal(copy.version);
         // For a new publication this check also authorizes the exact original
         // replica member request. A receipt-backed replay above remains valid
         // after its parent archive has reached a terminal state.

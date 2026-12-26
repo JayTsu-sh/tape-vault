@@ -32,7 +32,7 @@ pub(super) struct Record {
     attributes_digest: [u8; 32],
 }
 
-fn record_key(namespace: Uuid, epoch: u64, operation: Uuid) -> Vec<u8> {
+pub(super) fn record_key(namespace: Uuid, epoch: u64, operation: Uuid) -> Vec<u8> {
     let mut out = management::prefix(namespace, b'u');
     out.extend_from_slice(&epoch.to_be_bytes());
     out.extend_from_slice(operation.as_bytes());

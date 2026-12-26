@@ -1504,11 +1504,16 @@ fn run_body_fixture(case: BodyCase) {
         .unwrap();
 }
 
+enum GroupFault {
+    Missing(Vec<u8>),
+    WrongKind(Vec<u8>),
+}
+
 async fn reject_damaged_group_receipt(
     c: &ManagedCatalog,
     intent: &ActiveFileIntent,
     route: ActiveLibraryRoute,
-    damage: Option<Vec<u8>>,
+    damage: GroupFault,
     checkpoint: Option<(
         u64,
         crate::scsi::reservation::ReservationKey,
@@ -1517,19 +1522,19 @@ async fn reject_damaged_group_receipt(
 ) {
     let request = intent.request();
     let tr = c.db.create_trx().unwrap();
-    let key = damage
-        .clone()
-        .unwrap_or_else(|| op_key(intent.namespace, intent.request_epoch, intent.operation_id));
-    let saved = tr.get(&key, false).await.unwrap().unwrap();
-    if damage.is_some() {
-        tr.clear(&key);
+    let key = match &damage {
+        GroupFault::Missing(key) | GroupFault::WrongKind(key) => key,
+    };
+    let saved = tr.get(key, false).await.unwrap().unwrap();
+    if matches!(damage, GroupFault::Missing(_)) {
+        tr.clear(key);
     } else {
         // Both S4 and deferred successes use 73 bytes. The fingerprint
         // excludes the discriminator, so a flipped bit still decodes.
         let mut ordinary = saved.to_vec();
         assert_eq!(ordinary[0], 2);
         ordinary[0] = 0;
-        tr.set(&key, &ordinary);
+        tr.set(key, &ordinary);
     }
     tr.commit().await.unwrap();
     assert!(c.active_upload_result(&request, route).await.is_err());
@@ -1541,22 +1546,21 @@ async fn reject_damaged_group_receipt(
     );
     if let Some((epoch, reservation, device)) = checkpoint {
         assert!(c.publish_deferred_group(intent).await.is_err());
-        if damage.is_some() {
-            assert!(
-                Box::pin(c.checkpoint_published_deferred_body(
-                    intent,
-                    route,
-                    epoch,
-                    reservation,
-                    device,
-                ))
-                .await
-                .is_err()
-            );
-        }
+
+        assert!(
+            Box::pin(c.checkpoint_published_deferred_body(
+                intent,
+                route,
+                epoch,
+                reservation,
+                device,
+            ))
+            .await
+            .is_err()
+        );
     }
     let tr = c.db.create_trx().unwrap();
-    tr.set(&key, &saved);
+    tr.set(key, &saved);
     tr.commit().await.unwrap();
 }
 
@@ -2580,22 +2584,33 @@ async fn run_body_execution(case: BodyCase) {
                     .unwrap();
                 drop(tr);
                 let [layout, progress] = binding.fixture_plan_proof_keys();
+                use GroupFault::{Missing, WrongKind};
+                let terminal = |member: &ActiveFileIntent| {
+                    op_key(namespace, member.request_epoch, member.operation_id)
+                };
                 for damage in [
-                    Some(layout),
-                    Some(progress),
-                    Some(binding.fixture_chunk_key(0)),
-                    Some(binding.fixture_required_copy_key()),
-                    Some(reservation::file_key_for(namespace, sibling.file_id)),
-                    Some(node_key(namespace, sibling.file_id)),
-                    Some(volume_key(
+                    Missing(terminal(sibling)),
+                    WrongKind(terminal(sibling)),
+                    Missing(upload_receipts::record_key(
+                        namespace,
+                        sibling.request_epoch,
+                        sibling.operation_id,
+                    )),
+                    Missing(layout),
+                    Missing(progress),
+                    Missing(binding.fixture_chunk_key(0)),
+                    Missing(binding.fixture_required_copy_key()),
+                    Missing(reservation::file_key_for(namespace, sibling.file_id)),
+                    Missing(node_key(namespace, sibling.file_id)),
+                    Missing(volume_key(
                         volume_id,
                         sibling.volume_scan_id,
                         namespace,
                         sibling.file_id,
                         copy_id,
                     )),
-                    Some(head_key(namespace, sibling.file_id)),
-                    None,
+                    Missing(head_key(namespace, sibling.file_id)),
+                    WrongKind(terminal(&intents[0])),
                 ] {
                     reject_damaged_group_receipt(
                         &c,
@@ -2715,7 +2730,18 @@ async fn run_body_execution(case: BodyCase) {
                     .unwrap()
                     .is_none()
             );
-            reject_damaged_group_receipt(&c, &intents[0], route, None, None).await;
+            reject_damaged_group_receipt(
+                &c,
+                &intents[0],
+                route,
+                GroupFault::WrongKind(op_key(
+                    namespace,
+                    intents[0].request_epoch,
+                    intents[0].operation_id,
+                )),
+                None,
+            )
+            .await;
             let mounted = LtfsVolume::mount(&device).unwrap();
             for (source, intent) in sources.iter().zip(&intents) {
                 assert_eq!(
