@@ -36,6 +36,14 @@ def sample(root, label, seconds, blocks=32):
                 record_bytes=512 * 1024)
 
 
+def add_midpoint_barrier(root, run):
+    path = root / run["trace"]
+    lines = path.read_text().splitlines(keepends=True)
+    lines[0] = lines[0].replace("518/518", "522/522")
+    lines[259:259] = commands((6.981, 6.985, SYNC), (6.985, 6.990, POS))
+    path.write_text("".join(lines))
+
+
 def experiment(root):
     rounds = []
     for i, seconds in enumerate((5, 10, 15)):
@@ -314,16 +322,55 @@ class WriteReport(unittest.TestCase):
         self.assertIs(row["meets_90pct"], False)
         self.assertIn("持久化", row["invalid"][0]["reason"])
 
+    def test_missing_length_does_not_hide_success_before_first_verified_position(self):
+        self.data = example(self.root)
+        pair = next(p for p in self.data["pairs"] if p["workload"] == "multi")
+        clients = pair["managed"]["clients"]
+        clients[0]["end_ns"] = 3 * SECOND
+        del clients[-1]["bytes"]
+        row = self.report()["windows"]["multi"]
+        self.assertIs(row["meets_90pct"], False)
+        self.assertIn("首次验位", row["invalid"][0]["reason"])
+
+    def test_all_files_require_a_common_first_write_time_and_contiguous_slots(self):
+        self.data = example(self.root)
+        rounds = [p for p in self.data["pairs"] if p["workload"] == "multi"]
+        # The last 256 MiB starts at 8.750 s. The two verified positions
+        # are at 4.990 s and 12 s, relative to the first WRITE.
+        shift = 500 * SECOND
+        for pair, start, end in zip(rounds, (9 * SECOND, 8_750_000_001, 8_750_000_000),
+                                    (10 * SECOND, 12 * SECOND, 12 * SECOND)):
+            run = pair["managed"]
+            add_midpoint_barrier(self.root, run)
+            for client in run["clients"]:
+                client.update(start_ns=shift, end_ns=shift + 12 * SECOND, queue_ns=0)
+            run["clients"][0].update(start_ns=shift + start, end_ns=shift + end)
+        row = self.report()["windows"]["multi"]
+        self.assertIs(row["meets_90pct"], False)
+        self.assertEqual(row["valid"], 1)
+        self.assertEqual(row["rounds"][0]["pair"], self.data["pairs"].index(rounds[-1]) + 1)
+
+    def test_each_part_must_start_by_the_write_covering_its_first_byte(self):
+        self.data = example(self.root)
+        # 最迟第 8 秒开始写。纯分段的第二段起点在第 2 个槽位，
+        # 混合时允许将四个普通文件都排到前面，最迟占第 6 个槽位。
+        for name, limit in (("range", 9_250_000_000), ("mixed", 14_250_000_000)):
+            rounds = [p for p in self.data["pairs"] if p["workload"] == name]
+            for pair, delay in zip(rounds, (-1, 0, 1)):
+                part = pair["managed"]["clients"][-1]["part_windows"][1]
+                part.update(start_ns=limit + delay, end_ns=15 * SECOND)
+        windows = self.report()["windows"]
+        for name in ("range", "mixed"):
+            self.assertIs(windows[name]["meets_90pct"], False)
+            self.assertEqual(windows[name]["valid"], 2)
+            self.assertIn("同一时间线", windows[name]["invalid"][0]["reason"])
+
     def test_confirmed_bytes_never_exceed_bytes_verified_by_each_barrier(self):
         self.data = example(self.root)
         rounds = [p for p in self.data["pairs"] if p["workload"] == "multi"]
         for pair, early, end in zip(rounds, (7, 5, 4), (3 * SECOND, 5 * SECOND, 4_990_000_000)):
             run = pair["managed"]
-            path = self.root / run["trace"]
-            lines = path.read_text().splitlines(keepends=True)
-            lines[0] = lines[0].replace("518/518", "522/522")
-            lines[259:259] = commands((6.981, 6.985, SYNC), (6.985, 6.990, POS))
-            path.write_text("".join(lines))
+            add_midpoint_barrier(self.root, run)
             for client in run["clients"]:
                 client["queue_ns"] = 0
             for client in run["clients"][:early]:

@@ -70,6 +70,8 @@ def window(path, run, expected, managed):
     first = last = barrier = verified = None
     last_write_start = minimum_commit = None
     checkpoints = []
+    issues = []
+    record = run.get("record_bytes")
     ready = False
     layout = []
     calls = Counter()
@@ -98,6 +100,10 @@ def window(path, run, expected, managed):
             records += count
             if first is None:
                 first = start
+            # 只记每个 256 MiB 边界所在 WRITE 的发令时刻，每轮最多八个。
+            if managed and type(record) is int:
+                while len(issues) * FILE < min(expected, records * record):
+                    issues.append(start - first)
             last_write_start, last = start, end
             write_ns += end - start
             longest = max(longest, end - start)
@@ -117,7 +123,7 @@ def window(path, run, expected, managed):
             ready = False
         elif cdb[0] not in NON_MOTION:
             raise ValueError("无法核实辅助命令对带位的影响")
-    record = integer(run["record_bytes"], 1)
+    integer(record, 1)
     if records * record != expected or barrier is None or (managed and verified is None):
         raise ValueError("正文总量不符或缺少屏障、验位")
     return (record, layout), dict(span_ns=last - first,
@@ -126,7 +132,7 @@ def window(path, run, expected, managed):
                                   gap_ns=last - first - write_ns, barriers=barriers,
                                   group_gap_ns=group_gap_ns, barrier_ns=barrier_ns,
                                   slowest_ns=longest, writes=len(layout), pr_in=calls[0x5e],
-                                  inquiry=calls[0x12], position=calls[0x34]), checkpoints
+                                  inquiry=calls[0x12], position=calls[0x34]), checkpoints, issues
 
 
 def label(value):
@@ -242,8 +248,42 @@ def supply_window(client):
     return ready, latest, client["end_ns"]
 
 
-def check_confirmations(trace, clients, supply, workload, problems):
-    (record, _), metrics, checkpoints = trace
+def fits_write_order(trace, clients, supply, first, last):
+    """每个已排文件子集，保留首条 WRITE 在客户端时钟上的所有可行区间。"""
+    (record, _), _, checkpoints, issues = trace
+    # 单文件可有额外同步，仍须等完整文件的尾部验位。多文件以完整成员组提交。
+    if len(clients) == 1:
+        checkpoints = checkpoints[-1:]
+    if len(checkpoints) > len(clients):
+        return False
+    # 固定负载至多八个文件。同一下界只需保留最大的上界。
+    states = [{} for _ in range(1 << len(clients))]
+    states[0][first] = last
+    for mask in range(len(states) - 1):
+        intervals = states[mask]
+        if not intervals:
+            continue
+        base = sum(c["bytes"] for i, c in enumerate(clients) if mask & (1 << i))
+        verified, tail = next((t, n * record) for t, n in checkpoints if n * record > base)
+        for i, client in enumerate(clients):
+            if mask & (1 << i) or base + client["bytes"] > tail:
+                continue
+            lower = supply[i + 1][0] - issues[base // FILE]
+            if client["parts"] > 1:
+                for part in client["part_windows"]:
+                    slot = (base + part["offset"]) // FILE
+                    lower = max(lower, part["start_ns"] - issues[slot])
+            upper = client["end_ns"] - verified
+            choices = states[mask | (1 << i)]
+            for low, high in intervals.items():
+                start, end = max(low, lower), min(high, upper)
+                if start <= end:
+                    choices[start] = max(choices.get(start, end), end)
+    return bool(states[-1])
+
+
+def check_confirmations(trace, clients, supply, workload, shape_ok, problems):
+    (record, _), metrics, checkpoints, _ = trace
     shared = metrics["barriers"] == 1
     earliest = min((end for _, _, end in supply.values()), default=None)
     for index, (_, latest, end) in supply.items():
@@ -253,7 +293,10 @@ def check_confirmations(trace, clients, supply, workload, problems):
         return
     # 只比较各自时钟的时长。假定最早供数时立即写入，所得累计字节是成功上限。
     first = min(ready for ready, _, _ in supply.values())
-    if max(c["end_ns"] for c in clients) - first < metrics["durable_ns"]:
+    if earliest - first < checkpoints[0][0]:
+        problems.append(("clients", EvidenceFailure("首次验位前已报告成功")))
+    last = max(c["end_ns"] for c in clients) - metrics["durable_ns"]
+    if first > last:
         problems.append(("clients", EvidenceFailure("供数窗口短于持久化及验位窗口")))
     if (any(type(c.get("bytes")) is not int for c in clients)
             or sorted(c["bytes"] for c in clients) != [size for size, _ in WORKLOADS[workload]]):
@@ -267,7 +310,9 @@ def check_confirmations(trace, clients, supply, workload, problems):
         confirmed += client["bytes"]
         if confirmed > verified:
             problems.append(("clients", EvidenceFailure("累计成功字节超过持久化验位上限")))
-            break
+            return
+    if shape_ok and not fits_write_order(trace, clients, supply, first, last):
+        problems.append(("clients", EvidenceFailure("各文件供数、WRITE 和验位无法匹配同一时间线")))
 
 
 def matched_windows(root, runs, workload, expected, seen):
@@ -277,6 +322,7 @@ def matched_windows(root, runs, workload, expected, seen):
     elapsed = None
     supply = {}
     clients = []
+    shape_ok = False
     try:
         clients = runs[1]["clients"]
         if not isinstance(clients, list):
@@ -295,8 +341,8 @@ def matched_windows(root, runs, workload, expected, seen):
                 problems.append((f"客户端 {index}", error))
         if clients and len(supply) == len(clients):
             elapsed = elapsed_ns(clients)
-        if not problems:
-            check_workload(clients, workload)
+        check_workload(clients, workload)
+        shape_ok = True
     except (KeyError, TypeError, ValueError) as error:
         problems.append(("clients", error))
 
@@ -319,7 +365,7 @@ def matched_windows(root, runs, workload, expected, seen):
         except (OSError, KeyError, ValueError, TypeError) as error:
             problems.append((name, error))
     if "managed" in traces:
-        check_confirmations(traces["managed"], clients, supply, workload, problems)
+        check_confirmations(traces["managed"], clients, supply, workload, shape_ok, problems)
     if problems:
         failure = any(isinstance(error, EvidenceFailure) for _, error in problems)
         reason = "，".join(f"{source} {error}" for source, error in problems)
