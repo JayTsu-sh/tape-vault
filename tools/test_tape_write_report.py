@@ -352,7 +352,7 @@ class WriteReport(unittest.TestCase):
         pair = next(p for p in self.data["pairs"] if p["workload"] == "multi")
         clients = pair["managed"]["clients"]
         clients[0]["end_ns"] = 3 * SECOND
-        del clients[-1]["bytes"]
+        del clients[-1]["bytes"], clients[-1]["get"]["bytes"]
         row = self.report()["windows"]["multi"]
         self.assertIs(row["meets_90pct"], False)
         self.assertIn("首次验位", row["invalid"][0]["reason"])
@@ -404,7 +404,7 @@ class WriteReport(unittest.TestCase):
 
     def test_missing_later_size_cannot_hide_excess_early_successes(self):
         clients = self.clients_with_two_barriers()
-        del clients[-1]["bytes"]
+        del clients[-1]["bytes"], clients[-1]["get"]["bytes"]
         for client in clients[:5]:
             client["end_ns"] = 5 * SECOND
         row = self.report()["windows"]["multi"]
@@ -419,6 +419,8 @@ class WriteReport(unittest.TestCase):
         for unknown, explicit_null in ((0, False), (4, True)):
             with self.subTest(unknown=unknown, explicit_null=explicit_null):
                 clients = self.clients_with_two_barriers("mixed")
+                del clients[unknown]["get"]["bytes"]
+                clients[unknown].pop("part_windows", None)
                 if explicit_null:
                     clients[unknown].update(parts=None, bytes=None)
                 else:
@@ -430,6 +432,49 @@ class WriteReport(unittest.TestCase):
                 clients[1].update(start_ns=0, end_ns=12 * SECOND)
                 row = self.report()["windows"]["mixed"]
                 self.assertIsNone(row["meets_90pct"])
+                self.assertEqual(row["valid"], 0)
+
+    def mixed_with_two_missing_lengths(self):
+        clients = self.clients_with_two_barriers("mixed", writes=64)
+        for client in clients[-2:]:
+            del client["parts"], client["bytes"]
+        clients[-1]["end_ns"] = 5 * SECOND
+        return clients
+
+    def test_only_the_same_file_version_get_can_constrain_missing_mixed_lengths(self):
+        clients = self.mixed_with_two_missing_lengths()
+        # 首次验位只覆盖 512 MiB。末项回读 1 GiB，不能按普通文件确认。
+        del clients[-2]["get"]["bytes"], clients[-1]["part_windows"]
+        row = self.report()["windows"]["mixed"]
+        self.assertIs(row["meets_90pct"], False)
+        self.assertIn("累计成功字节", row["invalid"][0]["reason"])
+        get = clients[-1]["get"]
+        for field in ("key", "version", "bytes"):
+            with self.subTest(missing=field):
+                value = get.pop(field)
+                row = self.report()["windows"]["mixed"]
+                self.assertIsNone(row["meets_90pct"])
+                self.assertEqual(row["valid"], 0)
+                get[field] = value
+
+    def test_mixed_part_coverage_rules_out_a_short_file_even_without_part_timestamps(self):
+        clients = self.mixed_with_two_missing_lengths()
+        large = clients[-1]
+        windows = large["part_windows"]
+        bare = [dict(offset=p["offset"], bytes=p["bytes"]) for p in windows]
+        for evidence, parts in (("both", windows), ("parts", windows), ("bare", bare[:2]),
+                                ("tail", bare[-1:]), ("prefix", bare[:1]), ("none", [])):
+            with self.subTest(evidence=evidence):
+                if evidence != "both":
+                    for client in clients[-2:]:
+                        client["get"].pop("bytes", None)
+                large["part_windows"] = parts
+                row = self.report()["windows"]["mixed"]
+                if evidence in ("prefix", "none"):
+                    self.assertIsNone(row["meets_90pct"])
+                else:
+                    self.assertIs(row["meets_90pct"], False)
+                    self.assertIn("累计成功字节", row["invalid"][0]["reason"])
                 self.assertEqual(row["valid"], 0)
 
     def test_known_bytes_still_bound_early_successes_with_ambiguous_mixed_sizes(self):

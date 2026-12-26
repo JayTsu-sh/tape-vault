@@ -262,9 +262,14 @@ def supply_window(client):
         ready += integer(client["queue_ns"])
     parts = client.get("part_windows")
     latest = ready
-    if isinstance(parts, list) and parts and parts[0]["offset"] == 0:
-        ready = max(ready, integer(parts[0]["start_ns"]))
-        latest = max(ready, max(integer(part["start_ns"]) for part in parts))
+    if isinstance(parts, list):
+        for part in parts:
+            start = part.get("start_ns") if isinstance(part, dict) else None
+            if type(start) is not int or not client["start_ns"] <= start < client["end_ns"]:
+                continue
+            if part.get("offset") == 0:
+                ready = max(ready, start)
+            latest = max(latest, start)
     return ready, latest, client["end_ns"]
 
 
@@ -317,14 +322,45 @@ def timing_file(client, size, count):
     return dict(bytes=size, parts=count, part_windows=starts, end_ns=client["end_ns"])
 
 
+def timing_length(client):
+    """原记录缺长度时，仅同一文件版本的回读能提供确切长度。"""
+    size = client.get("bytes")
+    if type(size) is int and 0 < size < 2**63:
+        return size
+    get = client.get("get")
+    if isinstance(get, dict):
+        try:
+            if all(label(client.get(k)) == get.get(k) for k in ("key", "version")):
+                return integer(get.get("bytes"), 1)
+        except ValueError:
+            pass
+    return None
+
+
+def part_coverage(client):
+    """仅按已知分段末端确定长度下限，缺少时间戳时也不累加重复区间。"""
+    parts = client.get("part_windows")
+    covered = 0
+    if isinstance(parts, list):
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            offset, size = part.get("offset"), part.get("bytes")
+            if (type(offset) is int and offset >= 0 and type(size) is int and size > 0
+                    and offset + size < 2**63):
+                covered = max(covered, offset + size)
+    return covered
+
+
 def timing_layouts(clients, workload):
     """只枚举符合已知字段的整组布局，不补齐原始证据。"""
     expected = WORKLOADS[workload]
+    evidence = [(timing_length(c), c.get("parts"), part_coverage(c)) for c in clients]
     # 混合档只有一个大文件，轮换其归属即可覆盖五种布局。其余档位布局唯一。
     for index in range(len(expected) if workload == "mixed" else 1):
         layout = expected[index:] + expected[:index]
-        if all(c.get("bytes") in (None, size) and c.get("parts") in (None, count)
-               for c, (size, count) in zip(clients, layout)):
+        if all(length in (None, size) and parts in (None, count) and covered <= size
+               for (length, parts, covered), (size, count) in zip(evidence, layout)):
             yield [timing_file(c, *shape) for c, shape in zip(clients, layout)]
 
 
@@ -335,9 +371,7 @@ def within_verified_bytes(files, first, checkpoints, record):
         while cursor < len(checkpoints) and checkpoints[cursor][0] <= elapsed:
             verified = record * checkpoints[cursor][1]
             cursor += 1
-        size = client.get("bytes")
-        if type(size) is int and 0 < size < 2**63:
-            confirmed += size
+        confirmed += timing_length(client) or part_coverage(client)
         if confirmed > verified:
             return False
     return True
