@@ -44,17 +44,26 @@ mod upload;
 const MAX_CONNECTIONS: usize = 256;
 const MAX_BLOCKING_THREADS: usize = 40;
 
+#[derive(Clone, Copy)]
+enum ListenerKind {
+    Native,
+    #[cfg(feature = "fdb")]
+    S3,
+    #[cfg(feature = "fdb")]
+    SharedIe,
+}
+
 pub(crate) fn serve_router(listen: &str, app: Router) -> std::io::Result<()> {
-    serve_router_case(listen, app, true)
+    serve_http_listener(listen, app, ListenerKind::Native)
 }
 
 #[cfg(feature = "fdb")]
 pub(super) fn serve_s3_router(listen: &str, app: Router) -> std::io::Result<()> {
     // S3 SDK 对 x-amz-meta-* 的映射解析依赖小写字段名。
-    serve_router_case(listen, app, false)
+    serve_http_listener(listen, app, ListenerKind::S3)
 }
 
-fn serve_router_case(listen: &str, app: Router, title_case: bool) -> std::io::Result<()> {
+fn serve_http_listener(listen: &str, app: Router, kind: ListenerKind) -> std::io::Result<()> {
     // 绑定与运行时创建在调用线程完成，启动失败仍同步返回给调用方。
     let listener = TcpListener::bind(listen)?;
     listener.set_nonblocking(true)?;
@@ -93,7 +102,7 @@ fn serve_router_case(listen: &str, app: Router, title_case: bool) -> std::io::Re
                     let app = app.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        serve_connection(conn, app, title_case).await;
+                        serve_connection(conn, app, kind).await;
                     });
                 }
             });
@@ -109,11 +118,11 @@ async fn serve_connection(
     + Send
     + 'static,
     app: Router,
-    title_case: bool,
+    kind: ListenerKind,
 ) {
     let mut http = hyper::server::conn::http1::Builder::new();
     http.keep_alive(false)
-        .title_case_headers(title_case)
+        .title_case_headers(matches!(kind, ListenerKind::Native))
         .max_buf_size(32 * 1024)
         .max_header_size(32 * 1024)
         .timer(TokioTimer::new())
@@ -122,9 +131,11 @@ async fn serve_connection(
     #[cfg(feature = "fdb")]
     let service = {
         use hyper::service::{Service, service_fn};
-        let peer = s3::PutPeer(conn.as_raw_fd());
+        let peer = matches!(kind, ListenerKind::S3).then(|| s3::PutPeer(conn.as_raw_fd()));
         service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-            if !title_case && req.method() == hyper::Method::PUT {
+            if let Some(peer) = peer
+                && req.method() == hyper::Method::PUT
+            {
                 req.extensions_mut().insert(peer);
             }
             service.call(req)
@@ -231,9 +242,12 @@ mod tests {
                 runtime.block_on(async move {
                     let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                     let (conn, _) = listener.accept().await.unwrap();
-                    tokio::time::timeout(Duration::from_secs(3), serve_connection(conn, app, true))
-                        .await
-                        .unwrap();
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        serve_connection(conn, app, ListenerKind::Native),
+                    )
+                    .await
+                    .unwrap();
                 });
             });
             let mut conn = TcpStream::connect(address).unwrap();

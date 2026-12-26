@@ -71,6 +71,21 @@ async fn ordinary_put_admission() {
     assert!(queued.as_mut().now_or_never().is_none());
     // Local errors and other request classes must not be converted into a
     // retryable ordinary upload, even when both budgets are exhausted.
+    let crc_metadata = |length| {
+        let mut request = put();
+        request.headers_mut().insert(
+            "x-amz-checksum-crc32",
+            "jNwWgw==".parse().unwrap(), // CRC32 of "x".
+        );
+        request
+            .headers_mut()
+            .insert("x-amz-meta-x", "a".repeat(length).parse().unwrap());
+        request
+    };
+    let mut invalid_bucket = put();
+    *invalid_bucket.uri_mut() = "/bad/key".parse().unwrap();
+    let mut invalid_replica = put();
+    *invalid_replica.uri_mut() = "/replica-not-a-uuid/key".parse().unwrap();
     let mut missing_length = put();
     missing_length.headers_mut().remove(header::CONTENT_LENGTH);
     let mut invalid_digest = put();
@@ -97,14 +112,18 @@ async fn ordinary_put_admission() {
         "x-tapers-operation",
         Uuid::new_v4().to_string().parse().unwrap(),
     );
-    for (request, status) in [
-        (missing_length, 411),
-        (invalid_digest, 400),
-        (unsupported, 501),
-        (invalid_key, 400),
-        (too_large, 413),
-        (forwarded, 503),
-        (replica, 503),
+    for (request, status, code) in [
+        (crc_metadata(8130), 400, "MetadataTooLarge"),
+        (crc_metadata(8069), 400, "MetadataTooLarge"),
+        (invalid_bucket, 404, "NoSuchBucket"),
+        (invalid_replica, 404, "NoSuchBucket"),
+        (missing_length, 411, "MissingContentLength"),
+        (invalid_digest, 400, "InvalidDigest"),
+        (unsupported, 501, "NotImplemented"),
+        (invalid_key, 400, "InvalidArgument"),
+        (too_large, 413, "EntityTooLarge"),
+        (forwarded, 503, "ServiceUnavailable"),
+        (replica, 503, "ServiceUnavailable"),
     ] {
         let response = service
             .call(request)
@@ -117,9 +136,9 @@ async fn ordinary_put_admission() {
             .await
             .unwrap();
         assert!(
-            !std::str::from_utf8(&body)
+            std::str::from_utf8(&body)
                 .unwrap()
-                .contains("<Code>SlowDown</Code>")
+                .contains(&format!("<Code>{code}</Code>"))
         );
     }
     for method in ["GET", "HEAD", "DELETE"] {
@@ -133,8 +152,10 @@ async fn ordinary_put_admission() {
         assert_eq!(response.status(), 503);
         assert!(!response.headers().contains_key(header::RETRY_AFTER));
     }
+    // 8068 ASCII bytes plus the serialized keys and CRC32 binding fill
+    // exactly 8192 bytes, so this request still reaches admission.
     let full = service
-        .call(put())
+        .call(crc_metadata(8068))
         .now_or_never()
         .expect("queue full")
         .unwrap();
@@ -154,7 +175,11 @@ async fn ordinary_put_admission() {
         "PUT /{bucket}/key HTTP/1.1\r\nHost: test\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n"
     );
     let (mut client, server) = connection().await;
-    let mut serving = Box::pin(http::serve_connection(server, router.clone(), false));
+    let mut serving = Box::pin(http::serve_connection(
+        server,
+        router.clone(),
+        http::ListenerKind::S3,
+    ));
     client.write_all(headers.as_bytes()).await.unwrap();
     assert!(
         timeout(Duration::from_millis(5), &mut serving)
@@ -167,7 +192,11 @@ async fn ordinary_put_admission() {
         .expect("断开连接必须撤销等待");
 
     let (mut client, server) = connection().await;
-    let serving = tokio::spawn(http::serve_connection(server, router.clone(), false));
+    let serving = tokio::spawn(http::serve_connection(
+        server,
+        router.clone(),
+        http::ListenerKind::S3,
+    ));
     let start = tokio::time::Instant::now();
     client.write_all(headers.as_bytes()).await.unwrap();
     let mut response = String::new();
@@ -183,14 +212,26 @@ async fn ordinary_put_admission() {
     assert!(response.contains("retry-after: 1\r\n"));
     assert!(response.contains("<Code>SlowDown</Code>"));
     serving.await.unwrap();
-    drop(active);
-    // A complete, eagerly sent HTTP/1 upload gets the catalog's own error
-    // after the overload ends. No request reaches a tape executor.
+    // An eager client sends its whole body while both the active permit
+    // and the TCP connection remain held. Confirm the queue is occupied,
+    // then let the request reach the catalog without touching a drive.
     let (mut client, server) = connection().await;
-    let serving = tokio::spawn(http::serve_connection(server, router, false));
+    let mut serving = Box::pin(http::serve_connection(
+        server,
+        router,
+        http::ListenerKind::S3,
+    ));
     let complete =
         format!("PUT /{bucket}/key HTTP/1.1\r\nHost: test\r\nContent-Length: 1\r\n\r\nx");
     client.write_all(complete.as_bytes()).await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(5), &mut serving)
+            .await
+            .is_err()
+    );
+    assert!(matches!(limit.acquire_put().now_or_never(), Some(None)));
+    drop(active);
+    let serving = tokio::spawn(serving);
     let mut response = String::new();
     timeout(Duration::from_secs(6), client.read_to_string(&mut response))
         .await

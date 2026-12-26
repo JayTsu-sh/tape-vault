@@ -1,16 +1,15 @@
 //! One admission budget per S3 listener. The existing owned permit stays
 //! attached to the response or forwarded operation until it is dropped.
 use super::super::MAX_CONNECTIONS;
+use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Duration, Instant, timeout_at};
 
 pub struct RequestLimit {
     capacity: Mutex<Capacity>,
     permits: Arc<Semaphore>,
-    waiting: Semaphore,
-    turn: tokio::sync::Mutex<()>,
 }
 
 struct Capacity {
@@ -18,6 +17,35 @@ struct Capacity {
     // Shrinking cannot revoke an outstanding permit. Retire any excess
     // as it comes back, before admitting another request.
     issued: usize,
+    waiting: VecDeque<Arc<Notify>>,
+}
+
+// Registration reserves one queue place and establishes its FIFO position
+// together. Cancellation, timeout and successful dispatch all remove it.
+struct WaitingPut<'a> {
+    capacity: &'a Mutex<Capacity>,
+    turn: Arc<Notify>,
+}
+
+impl Drop for WaitingPut<'_> {
+    fn drop(&mut self) {
+        let next = {
+            let mut capacity = self.capacity.lock().unwrap();
+            let queue = &mut capacity.waiting;
+            let Some(index) = queue.iter().position(|turn| Arc::ptr_eq(turn, &self.turn)) else {
+                return;
+            };
+            queue.remove(index);
+            if index != 0 {
+                return;
+            }
+            queue.front().cloned()
+        };
+        if let Some(next) = next {
+            // notify_one also remembers the turn if its task has not yet polled.
+            next.notify_one();
+        }
+    }
 }
 
 impl Capacity {
@@ -38,10 +66,9 @@ impl Default for RequestLimit {
             capacity: Mutex::new(Capacity {
                 limit: Self::DEFAULT,
                 issued: Self::DEFAULT,
+                waiting: VecDeque::new(),
             }),
             permits: Arc::new(Semaphore::new(Self::DEFAULT)),
-            waiting: Semaphore::new(MAX_CONNECTIONS),
-            turn: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -73,23 +100,35 @@ impl RequestLimit {
     }
 
     pub(super) async fn acquire_put(&self) -> Option<OwnedSemaphorePermit> {
-        let _queued = {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let (queued, first) = {
             let mut capacity = self.capacity.lock().unwrap();
-            let waiting = MAX_CONNECTIONS - self.waiting.available_permits();
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let waiting = capacity.waiting.len();
             if waiting == 0
                 && let Some(permit) = capacity.acquire(&self.permits)
             {
                 return Some(permit);
             }
-            if waiting >= capacity.limit {
+            // Leave at least one connection for non-waiting requests.
+            // During shrink, include outstanding permits above the new limit.
+            if waiting >= capacity.limit || capacity.issued + waiting >= MAX_CONNECTIONS - 1 {
                 return None;
             }
-            self.waiting.try_acquire().ok()?
+            let queued = WaitingPut {
+                capacity: &self.capacity,
+                turn: Arc::new(Notify::new()),
+            };
+            capacity.waiting.push_back(queued.turn.clone());
+            (queued, waiting == 0)
         };
-        let deadline = Instant::now() + Duration::from_millis(100);
-        // Only the FIFO head can claim a slot. Dropping this future cancels
-        // both waits and returns any slot granted before its next poll.
-        let _turn = timeout_at(deadline, self.turn.lock()).await.ok()?;
+        if !first {
+            timeout_at(deadline, queued.turn.notified()).await.ok()?;
+        }
+        // Only the FIFO head waits for a permit. Dropping the acquire future
+        // also returns a permit granted before its next poll.
         loop {
             let permit = timeout_at(deadline, self.permits.clone().acquire_owned())
                 .await
@@ -113,6 +152,53 @@ impl RequestLimit {
 mod tests {
     use super::*;
     use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn waiting_puts_leave_room_for_other_http_requests() {
+        for (active, queued) in [(8, 8), (128, 127), (254, 1), (255, 0), (256, 0)] {
+            let gate = RequestLimit::default();
+            gate.set(active).unwrap();
+            let permits: Vec<_> = (0..active).map(|_| gate.acquire().unwrap()).collect();
+            let mut waiters = Vec::new();
+            for _ in 0..queued {
+                let mut put = Box::pin(gate.acquire_put());
+                assert!(put.as_mut().now_or_never().is_none());
+                waiters.push(put);
+            }
+            assert!(
+                matches!(gate.acquire_put().now_or_never(), Some(None)),
+                "limit {active}"
+            );
+            drop(waiters);
+            drop(permits);
+            assert!(gate.acquire().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_middle_waiter_and_woken_head_preserves_fifo() {
+        let gate = RequestLimit::default();
+        gate.set(3).unwrap();
+        let active = gate.acquire().unwrap();
+        let _others = [gate.acquire().unwrap(), gate.acquire().unwrap()];
+        let mut first = Box::pin(gate.acquire_put());
+        let mut middle = Box::pin(gate.acquire_put());
+        let mut third = Box::pin(gate.acquire_put());
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(middle.as_mut().now_or_never().is_none());
+        assert!(third.as_mut().now_or_never().is_none());
+        drop(middle);
+        let mut last = Box::pin(gate.acquire_put());
+        assert!(last.as_mut().now_or_never().is_none());
+        drop(active);
+        drop(first);
+        assert!(last.as_mut().now_or_never().is_none());
+        let admitted = third.await.unwrap();
+        assert!(gate.acquire().is_none());
+        drop(admitted);
+        drop(last.await.unwrap());
+        assert!(gate.acquire().is_some());
+    }
 
     #[tokio::test]
     async fn expired_put_cannot_claim_a_concurrent_release() {

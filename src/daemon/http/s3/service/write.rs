@@ -297,10 +297,25 @@ struct UploadHeaders {
     checksum: UploadChecksum,
     saved: BTreeMap<String, String>,
 }
+
+fn require_metadata_budget(saved: &BTreeMap<String, String>) -> S3Result<()> {
+    if saved.len() > 128 || serde_json::to_vec(saved).expect("string map").len() > 8192 {
+        return Err(S3Error::new(400, "MetadataTooLarge", "对象元数据超过预算"));
+    }
+    Ok(())
+}
+
 // Validate locally before consuming an admission slot. The original
 // request carries these bounded values through routing, never its body.
 pub(super) fn preflight(req: &mut Request, max_bytes: u64) -> S3Result<()> {
     let headers = UploadHeaders::parse(req.headers())?;
+    if matches!(headers.checksum, UploadChecksum::Crc32(_)) {
+        // Both stored checksum fields have fixed Base64 lengths. Measure
+        // their exact JSON cost without binding a provisional digest.
+        let mut preview = headers.saved.clone();
+        headers.checksum.save_crc32(&mut preview, &[0; 32]);
+        require_metadata_budget(&preview)?;
+    }
     if headers.length > max_bytes {
         return Err(S3Error::new(413, "EntityTooLarge", "上传超过本地暂存预算"));
     }
@@ -377,9 +392,7 @@ impl UploadHeaders {
                 );
             }
         }
-        if saved.len() > 128 || serde_json::to_vec(&saved).expect("string map").len() > 8192 {
-            return Err(S3Error::new(400, "MetadataTooLarge", "对象元数据超过预算"));
-        }
+        require_metadata_budget(&saved)?;
         Ok(Self {
             length,
             md5,
@@ -432,14 +445,7 @@ fn stream_request(
         return Ok(Err(req));
     };
     headers.checksum.save_crc32(&mut headers.saved, &digest);
-    if headers.saved.len() > 128
-        || serde_json::to_vec(&headers.saved)
-            .expect("string map")
-            .len()
-            > 8192
-    {
-        return Err(S3Error::new(400, "MetadataTooLarge", "对象元数据超过预算"));
-    }
+    require_metadata_budget(&headers.saved)?;
     Ok(Ok(DirectUpload {
         headers,
         digest,
@@ -612,14 +618,7 @@ pub(super) async fn stage(
         return Err(S3Error::new(400, "BadDigest", "上传正文摘要不匹配"));
     }
     headers.checksum.save_crc32(&mut headers.saved, &digest);
-    if headers.saved.len() > 128
-        || serde_json::to_vec(&headers.saved)
-            .expect("string map")
-            .len()
-            > 8192
-    {
-        return Err(S3Error::new(400, "MetadataTooLarge", "对象元数据超过预算"));
-    }
+    require_metadata_budget(&headers.saved)?;
     file.flush()
         .await
         .map_err(|err| unavailable(err.to_string()))?;

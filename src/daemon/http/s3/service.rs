@@ -423,19 +423,27 @@ async fn buckets(s: &FdbS3) -> S3Result<BTreeMap<String, Bucket>> {
     Ok(all)
 }
 
-fn ordinary_bucket_name(name: &str) -> bool {
-    name.strip_prefix("pool-").is_some_and(|hash| {
+fn replica_pool(name: &str) -> Option<Uuid> {
+    let id = name.strip_prefix("replica-")?;
+    Uuid::parse_str(id)
+        .ok()
+        .filter(|pool| pool.to_string() == id)
+}
+
+fn require_ordinary_bucket_name(name: &str) -> S3Result<()> {
+    if !name.strip_prefix("pool-").is_some_and(|hash| {
         hash.len() == 56
             && hash
                 .bytes()
                 .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    })
+    }) {
+        return Err(S3Error::new(404, "NoSuchBucket", "指定 bucket 不存在"));
+    }
+    Ok(())
 }
 
 async fn ordinary_bucket(s: &mut FdbS3, name: &str) -> S3Result<Bucket> {
-    if !ordinary_bucket_name(name) {
-        return Err(S3Error::new(404, "NoSuchBucket", "指定 bucket 不存在"));
-    }
+    require_ordinary_bucket_name(name)?;
     let found = s
         .catalog
         .indexed_s3_bucket(name, (!s.dynamic_routes).then_some(s.routes.as_ref()))
@@ -563,42 +571,47 @@ async fn dispatch_inner(s: FdbS3, mut req: Request) -> S3Result<Response> {
     let key = key.to_owned();
     let forwarded = req.headers().contains_key(http::proxy::FORWARDED_HEADER);
     let operation = req.headers().contains_key(replica::OPERATION);
-    let permit =
-        if req.method() == "PUT" && !is_rename && !forwarded && ordinary_bucket_name(&bucket) {
-            if !s.drive_writes {
-                return Err(S3Error::new(405, "MethodNotAllowed", "此带库当前为只读"));
-            }
-            if operation {
-                return Err(S3Error::new(
-                    400,
-                    "InvalidArgument",
-                    "归档操作 UUID 需要多副本池",
-                ));
-            }
-            if key.is_empty() {
-                return Err(S3Error::new(
-                    501,
-                    "NotImplemented",
-                    "对象请求需要对象键且不支持此查询参数",
-                ));
-            }
-            object_path(&key)?;
-            write::preflight(&mut req, s.storage.download_bytes)?;
-            let Some(permit) = acquire_put(&s.requests, peer).await? else {
-                let mut response = error_response(503, "SlowDown", "S3 上传等待已达上限", false);
-                response.headers_mut().insert(header::RETRY_AFTER, 1.into());
-                return Ok(response);
-            };
-            permit
-        } else {
-            s.requests.acquire().ok_or_else(|| {
-                if req.method() == "PUT" && (forwarded || operation) {
-                    unavailable("S3 并发请求已达上限，请核实原操作结果")
-                } else {
-                    S3Error::new(503, "SlowDown", "S3 并发请求已达上限")
-                }
-            })?
+    let ordinary_put = req.method() == "PUT"
+        && !is_rename
+        && !forwarded
+        && !bucket.is_empty()
+        && replica_pool(&bucket).is_none();
+    let permit = if ordinary_put {
+        require_ordinary_bucket_name(&bucket)?;
+        if !s.drive_writes {
+            return Err(S3Error::new(405, "MethodNotAllowed", "此带库当前为只读"));
+        }
+        if operation {
+            return Err(S3Error::new(
+                400,
+                "InvalidArgument",
+                "归档操作 UUID 需要多副本池",
+            ));
+        }
+        if key.is_empty() {
+            return Err(S3Error::new(
+                501,
+                "NotImplemented",
+                "对象请求需要对象键且不支持此查询参数",
+            ));
+        }
+        object_path(&key)?;
+        write::preflight(&mut req, s.storage.download_bytes)?;
+        let Some(permit) = acquire_put(&s.requests, peer).await? else {
+            let mut response = error_response(503, "SlowDown", "S3 上传等待已达上限", false);
+            response.headers_mut().insert(header::RETRY_AFTER, 1.into());
+            return Ok(response);
         };
+        permit
+    } else {
+        s.requests.acquire().ok_or_else(|| {
+            if req.method() == "PUT" && (forwarded || operation) {
+                unavailable("S3 并发请求已达上限，请核实原操作结果")
+            } else {
+                S3Error::new(503, "SlowDown", "S3 并发请求已达上限")
+            }
+        })?
+    };
     dispatch_bucket_request(s, req, q, bucket, key, permit).await
 }
 
@@ -654,10 +667,7 @@ async fn dispatch_bucket_request(
     key: String,
     permit: OwnedSemaphorePermit,
 ) -> S3Result<Response> {
-    if let Some(id) = bucket.strip_prefix("replica-")
-        && let Ok(pool) = Uuid::parse_str(id)
-        && pool.to_string() == id
-    {
+    if let Some(pool) = replica_pool(&bucket) {
         s.refresh_replica_routes(pool).await?;
         if !key.is_empty() {
             s.refresh_devices(None);
