@@ -2,9 +2,13 @@
 //! control/read/prepare request or combine competing logical identities.
 use super::*;
 use crate::managed_catalog::ActiveFileRequest;
+use crate::scsi::buffer::TransferBuffer;
+use crate::tape::commands::BATCH_RECORD_BYTES as RECORD;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+const QUEUED_RECORDS: usize = 2;
 
 #[derive(Debug)]
 pub enum WriteBody {
@@ -44,17 +48,22 @@ impl WriteBody {
     }
 
     pub(in crate::daemon) fn stream() -> (Self, DirectSender) {
-        let (sender, receiver) = tokio::sync::mpsc::channel(2);
+        let (sender, receiver) = tokio::sync::mpsc::channel(QUEUED_RECORDS);
         let cancelled = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(tokio::sync::Notify::new());
         let reader = DirectReader {
             receiver,
-            block: std::io::Cursor::new(Vec::new()),
+            stopped: stopped.clone(),
+            block: DirectRecord::default(),
+            transfer: false,
             eof: false,
             cancelled: cancelled.clone(),
         };
         (
             Self::Stream(DirectBody {
                 reader: Arc::new(Mutex::new(Some(reader))),
+                input: sender.downgrade(),
+                stopped,
                 cancelled: cancelled.clone(),
             }),
             DirectSender {
@@ -66,25 +75,134 @@ impl WriteBody {
     }
 }
 
+/// Retain the original HTTP pages until the drive fills an aligned buffer.
+/// Bound the page references too: one-byte frames can pin whole allocations.
+/// On first-record overflow we don't yet have a consumer. Start its final
+/// transfer here so admission still requires a complete record.
+#[derive(Default)]
+pub(in crate::daemon) struct DirectRecord {
+    frames: std::collections::VecDeque<bytes::Bytes>,
+    len: usize,
+    aligned: Option<TransferBuffer>,
+    // A prefix may fill the private transfer, but cannot complete a read.
+    continues: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::daemon) enum RecordDestination {
+    Drive(u64),
+    WholeRecords,
+}
+
+impl DirectRecord {
+    pub(in crate::daemon) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(in crate::daemon) fn take_ready(
+        &mut self,
+        data: &mut bytes::Bytes,
+        remaining: u64,
+        destination: RecordDestination,
+    ) -> std::io::Result<Option<Self>> {
+        const MAX_FRAMES: usize = 128;
+        // Even if the reader, both queue slots and the producer all
+        // hold pieces of one record, it pins at most MAX_FRAMES slices.
+        const PIECE_FRAMES: usize = MAX_FRAMES / (QUEUED_RECORDS + 2);
+        let position = match destination {
+            RecordDestination::Drive(length) => length - remaining - data.len() as u64,
+            RecordDestination::WholeRecords => self.len as u64,
+        };
+        let offset = (position % RECORD as u64) as usize;
+        let n = (RECORD - offset).min(data.len());
+        if self.frames.len() == MAX_FRAMES {
+            let bytes = match destination {
+                // Forwarding and deferred uploads consume whole records.
+                RecordDestination::WholeRecords => RECORD,
+                RecordDestination::Drive(length) => {
+                    crate::daemon::media_write::direct_transfer_bytes(length)
+                }
+            };
+            let mut aligned = TransferBuffer::try_new(bytes)
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+            let copied = self.read_into(aligned.as_mut_slice());
+            self.len = copied;
+            self.aligned = Some(aligned);
+        }
+        let frame = data.split_to(n);
+        if let Some(aligned) = &mut self.aligned {
+            aligned.as_mut_slice()[self.len..self.len + n].copy_from_slice(&frame);
+        } else {
+            self.frames.push_back(frame);
+        }
+        self.len += n;
+        // Never release the record's last fragment before verified EOF.
+        if remaining == 0 && data.is_empty() {
+            return Ok(None);
+        }
+        if offset + n == RECORD {
+            return Ok(Some(std::mem::take(self)));
+        }
+        if position >= RECORD as u64 && self.frames.len() == PIECE_FRAMES {
+            self.continues = true;
+            return Ok(Some(std::mem::take(self)));
+        }
+        Ok(None)
+    }
+
+    pub(in crate::daemon) fn into_frames(mut self) -> impl Iterator<Item = bytes::Bytes> {
+        self.freeze();
+        self.frames.into_iter()
+    }
+
+    fn freeze(&mut self) {
+        if let Some(aligned) = self.aligned.take() {
+            self.frames
+                .push_back(bytes::Bytes::from_owner(aligned).slice(..self.len));
+        }
+    }
+
+    fn read_into(&mut self, out: &mut [u8]) -> usize {
+        use bytes::Buf;
+        let mut n = 0;
+        while n < out.len()
+            && let Some(frame) = self.frames.front_mut()
+        {
+            let count = (out.len() - n).min(frame.len());
+            frame.copy_to_slice(&mut out[n..n + count]);
+            n += count;
+            if frame.is_empty() {
+                self.frames.pop_front();
+            }
+        }
+        self.len -= n;
+        n
+    }
+}
+
 pub(in crate::daemon) struct DirectSender {
-    sender: tokio::sync::mpsc::Sender<Option<Vec<u8>>>,
+    sender: tokio::sync::mpsc::Sender<Option<DirectRecord>>,
     cancelled: Arc<AtomicBool>,
     verified: bool,
 }
 
 impl DirectSender {
+    #[cfg(test)]
     pub(in crate::daemon) async fn send_record(&self, record: Vec<u8>) -> std::io::Result<()> {
-        if record.len() != crate::tape::commands::BATCH_RECORD_BYTES {
+        if record.len() != RECORD {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "直接上传正文记录长度无效",
             ));
         }
-        self.send_chunk(record).await
+        let mut block = DirectRecord::default();
+        block.len = record.len();
+        block.frames.push_back(record.into());
+        self.send_chunk(block).await
     }
 
-    pub(in crate::daemon) async fn send_chunk(&self, record: Vec<u8>) -> std::io::Result<()> {
-        if record.is_empty() || record.len() > crate::tape::commands::BATCH_RECORD_BYTES {
+    pub(in crate::daemon) async fn send_chunk(&self, record: DirectRecord) -> std::io::Result<()> {
+        if record.is_empty() || record.len > RECORD {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "无效的流式正文长度",
@@ -114,6 +232,8 @@ impl Drop for DirectSender {
 
 #[derive(Clone)]
 pub struct DirectBody {
+    input: tokio::sync::mpsc::WeakSender<Option<DirectRecord>>,
+    stopped: Arc<tokio::sync::Notify>,
     reader: Arc<Mutex<Option<DirectReader>>>,
     cancelled: Arc<AtomicBool>,
 }
@@ -125,14 +245,23 @@ impl std::fmt::Debug for DirectBody {
 }
 
 impl DirectBody {
+    // Never hold a strong sender while waiting for input: a disconnect
+    // must still wake the reader. This observation grants no I/O authority.
+    pub(in crate::daemon) fn has_queued_input(&self) -> bool {
+        self.input
+            .upgrade()
+            .is_some_and(|sender| sender.capacity() < sender.max_capacity())
+    }
+
+    // A failed WRITE can finish before the next HTTP frame arrives. Wake
+    // the sole reader even when the sender is still waiting on the network.
+    pub(in crate::daemon) fn stop_reading(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.stopped.notify_one();
+    }
+
     pub(in crate::daemon) fn require_live(&self) -> std::io::Result<()> {
-        if self.cancelled.load(Ordering::Acquire) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "直接上传已取消",
-            ));
-        }
-        Ok(())
+        require_live(&self.cancelled)
     }
 
     /// No original media reservation may be created for an empty or already
@@ -143,10 +272,10 @@ impl DirectBody {
         let reader = slot
             .as_mut()
             .ok_or_else(|| std::io::Error::other("直接上传正文只能消费一次"))?;
-        if reader.block.get_ref().is_empty() {
+        if reader.block.is_empty() {
             match futures_executor::block_on(tokio::task::unconstrained(reader.receiver.recv())) {
-                Some(Some(record)) if record.len() == crate::tape::commands::BATCH_RECORD_BYTES => {
-                    reader.block = std::io::Cursor::new(record)
+                Some(Some(record)) if record.len == RECORD && !record.continues => {
+                    reader.block = record
                 }
                 _ => {
                     return Err(std::io::Error::new(
@@ -159,22 +288,99 @@ impl DirectBody {
         self.require_live()
     }
 
-    pub(in crate::daemon) fn open(&self) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+    fn take_reader(&self) -> std::io::Result<DirectReader> {
         self.prime()?;
         self.reader
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .take()
-            .map(|reader| Box::new(reader) as Box<dyn std::io::Read + Send>)
             .ok_or_else(|| std::io::Error::other("直接上传正文只能消费一次"))
+    }
+
+    pub(in crate::daemon) fn open_transfer(
+        &self,
+    ) -> std::io::Result<(Box<dyn std::io::Read + Send>, Option<TransferBuffer>)> {
+        let mut reader = self.take_reader()?;
+        reader.transfer = true;
+        let first = reader.block.aligned.take();
+        if first.is_some() {
+            reader.block.len = 0;
+        }
+        Ok((Box::new(reader), first))
+    }
+
+    pub(in crate::daemon) fn open(&self) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        let mut reader = self.take_reader()?;
+        reader.block.freeze();
+        Ok(Box::new(reader))
     }
 }
 
 struct DirectReader {
-    receiver: tokio::sync::mpsc::Receiver<Option<Vec<u8>>>,
-    block: std::io::Cursor<Vec<u8>>,
+    stopped: Arc<tokio::sync::Notify>,
+    receiver: tokio::sync::mpsc::Receiver<Option<DirectRecord>>,
+    block: DirectRecord,
+    transfer: bool,
     eof: bool,
     cancelled: Arc<AtomicBool>,
+}
+
+fn require_live(cancelled: &AtomicBool) -> std::io::Result<()> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "直接上传已取消",
+        ));
+    }
+    Ok(())
+}
+
+impl DirectReader {
+    fn receive(&mut self) -> std::io::Result<()> {
+        // The drive actor runs synchronous tape I/O within a Tokio runtime.
+        // A cooperative yield would need that runtime to poll the actor again.
+        let next = futures_executor::block_on(tokio::task::unconstrained(async {
+            tokio::select! {
+                biased;
+                _ = self.stopped.notified() => None,
+                data = self.receiver.recv() => data,
+            }
+        }));
+        match next {
+            Some(Some(mut block)) => {
+                block.freeze();
+                self.block = block;
+            }
+            Some(None) if !self.block.continues => self.eof = true,
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "直接上传未收到已核验 EOF",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    // The caller owns the transfer exclusively. No part of a fragmented
+    // record is returned until its final, verified piece has arrived.
+    fn fill_record(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let mut n = 0;
+        loop {
+            n += self.block.read_into(&mut out[n..]);
+            if !self.block.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "直传记录超过写缓冲",
+                ));
+            }
+            if !self.block.continues {
+                return Ok(n);
+            }
+            self.receive()?;
+            require_live(&self.cancelled)?;
+        }
+    }
 }
 
 impl std::io::Read for DirectReader {
@@ -182,34 +388,24 @@ impl std::io::Read for DirectReader {
         if self.eof || buffer.is_empty() {
             return Ok(0);
         }
-        loop {
-            if self.cancelled.load(Ordering::Acquire) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "直接上传已取消",
-                ));
-            }
-            let read = self.block.read(buffer)?;
-            if read != 0 {
-                return Ok(read);
-            }
-            // The drive actor runs synchronous tape I/O within a Tokio
-            // runtime. A cooperative yield here would require that runtime
-            // to poll again while this blocking reader still holds it.
-            match futures_executor::block_on(tokio::task::unconstrained(self.receiver.recv())) {
-                Some(Some(bytes)) => self.block = std::io::Cursor::new(bytes),
-                Some(None) => {
-                    self.eof = true;
-                    return Ok(0);
-                }
-                None => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "直接上传未收到已核验 EOF",
-                    ));
-                }
-            }
+        require_live(&self.cancelled)?;
+        if self.block.is_empty() {
+            self.receive()?;
+            require_live(&self.cancelled)?;
         }
+        if self.block.continues {
+            if self.transfer {
+                return self.fill_record(buffer);
+            }
+            // Legacy Read callers may offer sub-record destinations. Keep
+            // their incomplete record private until all pieces are verified.
+            let mut record = TransferBuffer::try_new(RECORD)
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+            self.block.len = self.fill_record(record.as_mut_slice())?;
+            self.block.aligned = Some(record);
+            self.block.freeze();
+        }
+        Ok(self.block.read_into(buffer))
     }
 }
 

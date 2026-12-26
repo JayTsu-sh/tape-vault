@@ -40,6 +40,8 @@ pub mod shared_ie_gateway;
 pub(super) mod test_readiness;
 #[cfg(feature = "fdb")]
 mod upload;
+#[cfg(all(test, feature = "fdb"))]
+pub(super) use upload::receive_stream;
 
 const MAX_CONNECTIONS: usize = 256;
 const MAX_BLOCKING_THREADS: usize = 40;

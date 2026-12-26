@@ -1553,7 +1553,12 @@ async fn run_body_execution(case: BodyCase) {
             .await
             .unwrap();
         if case != BodyCase::Deferred {
-            let mut data = vec![0x5a; (8 << 20) + 17];
+            let extra = if case == BodyCase::Direct {
+                crate::tape::commands::BATCH_RECORD_BYTES
+            } else {
+                0
+            };
+            let mut data = vec![0x5a; (8 << 20) + extra + 17];
             data[4 << 20] = 0xa5;
             let spec = ActiveUploadSpec {
                 pool_id: pool.id,
@@ -1630,8 +1635,15 @@ async fn run_body_execution(case: BodyCase) {
             )
             .await
             .unwrap();
+            let label = volume.label().clone();
+            let path = intent.ltfs_path().unwrap();
+            let data = bytes::Bytes::from(data);
             Box::pin(crate::daemon::media_write::fixture_stream_commit(
-                &c, volume, intent, data, route,
+                &c,
+                volume,
+                intent,
+                data.clone(),
+                route,
             ))
             .await;
             assert_eq!(
@@ -1647,6 +1659,48 @@ async fn run_body_execution(case: BodyCase) {
             assert_eq!(
                 c.active_upload_result(&request, route).await.unwrap(),
                 Some(PublishOutcome::AlreadyApplied(1))
+            );
+            // Read through the published version and FDB layout. No LTFS
+            // index lookup or access to the producer's original input.
+            let catalog_path = pool_catalog_path(pool.id, &spec.path).unwrap();
+            let source = Box::pin(c.resolve_active_read_source_for_drive(
+                &serial,
+                &catalog_path,
+                route,
+                &owner,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+            let layout = source.body_layout(&c, 1 << 20).await.unwrap().unwrap();
+            let binding = source.layout_binding().unwrap();
+            c.require_current_read_copy(&serial, route, &owner, binding)
+                .await
+                .unwrap();
+            let checksums = c
+                .read_range_checksums(binding, 0, spec.size)
+                .await
+                .unwrap()
+                .unwrap();
+            let expected: Vec<[u8; 32]> = data
+                .chunks(2 << 20)
+                .map(|chunk| Sha256::digest(chunk).into())
+                .collect();
+            assert_eq!(checksums.digests, expected);
+            let mut actual = Vec::new();
+            crate::ltfs::volume::read_extent_plan_to_writer(
+                &device,
+                &label,
+                &path,
+                spec.size,
+                layout.extents().iter().cloned().map(Ok),
+                &mut actual,
+            )
+            .unwrap();
+            assert_eq!(actual, data);
+            assert_eq!(
+                ContentDigest::Sha256(Sha256::digest(&actual).into()),
+                spec.digest
             );
             std::fs::remove_dir_all(root).unwrap();
             return;

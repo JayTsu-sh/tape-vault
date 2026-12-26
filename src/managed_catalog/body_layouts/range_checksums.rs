@@ -34,25 +34,27 @@ impl<R: Read> UploadChunkDigests<R> {
         }
     }
 
+    pub(crate) fn length(&self) -> u64 {
+        self.length
+    }
+
     pub(crate) fn finish(self) -> Result<Vec<[u8; 32]>> {
         if self.hash.is_some() && self.offset != self.length {
             return Err(CatalogError::Invalid("写入分块摘要长度不符"));
         }
         Ok(self.digests)
     }
-}
 
-impl<R: Read> Read for UploadChunkDigests<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let len = self.inner.read(buffer)?;
+    /// The admitted first record can already occupy the destination of
+    /// the first WRITE. Hash it in place without a second read or copy.
+    pub(crate) fn observe(&mut self, mut data: &[u8]) -> std::io::Result<()> {
         if let Some(hash) = self.hash.as_mut() {
-            if len as u64 > self.length - self.offset {
+            if data.len() as u64 > self.length - self.offset {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "上传正文超过原长度",
                 ));
             }
-            let mut data = &buffer[..len];
             while !data.is_empty() {
                 let left = RANGE_CHUNK_BYTES - self.offset % RANGE_CHUNK_BYTES;
                 let count = data.len().min(left as usize);
@@ -64,6 +66,14 @@ impl<R: Read> Read for UploadChunkDigests<R> {
                 data = &data[count..];
             }
         }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for UploadChunkDigests<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let len = self.inner.read(buffer)?;
+        self.observe(&buffer[..len])?;
         Ok(len)
     }
 }

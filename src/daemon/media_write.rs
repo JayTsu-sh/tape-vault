@@ -71,12 +71,35 @@ impl From<PathBuf> for UploadSource {
     }
 }
 
+fn write_batch_cap_mib() -> usize {
+    match std::env::var("TAPE_RS_WRITE_BATCH_MIB").as_deref() {
+        Ok("0") => 0,
+        Ok("2") => 2,
+        Ok("4") => 4,
+        _ => 8,
+    }
+}
+
+pub(in crate::daemon) fn direct_transfer_bytes(length: u64) -> usize {
+    use crate::tape::commands::BATCH_RECORD_BYTES;
+    let fixed = crate::ltfs::volume::managed_write_batch_bytes(
+        BATCH_RECORD_BYTES as u32,
+        length,
+        write_batch_cap_mib(),
+    );
+    upload_prefetch::batch_bytes(BATCH_RECORD_BYTES, length, fixed)
+}
+
 impl UploadSource {
-    pub(in crate::daemon) fn is_direct(&self) -> bool {
+    fn direct(&self) -> Option<&crate::daemon::executor::write_queue::DirectBody> {
         match self {
-            Self::Spool(_) => false,
-            Self::Direct(_) => true,
+            Self::Spool(_) => None,
+            Self::Direct(body) => Some(body),
         }
+    }
+
+    pub(in crate::daemon) fn is_direct(&self) -> bool {
+        self.direct().is_some()
     }
 
     // Reclaim only accepts rewindable local input.
@@ -1807,12 +1830,7 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         .await
         .map_err(|e| catalog_error("延迟正文组原预约", e))?;
     armed();
-    let cap = match std::env::var("TAPE_RS_WRITE_BATCH_MIB").as_deref() {
-        Ok("0") => 0,
-        Ok("2") => 2,
-        Ok("4") => 4,
-        _ => 8,
-    };
+    let cap = write_batch_cap_mib();
     let result = async {
         let mut previous_view = volume.index().clone();
         let mut members = Vec::with_capacity(uploads.len());
@@ -1888,18 +1906,40 @@ pub(crate) async fn fixture_stream_commit(
     catalog: &ManagedCatalog,
     volume: LtfsVolume<'_>,
     intent: ActiveFileIntent,
-    data: Vec<u8>,
+    data: bytes::Bytes,
     route: crate::managed_catalog::ActiveLibraryRoute,
 ) {
     use crate::daemon::executor::write_queue::WriteBody;
     let (body, sender) = WriteBody::stream();
+    let ContentDigest::Sha256(expected) = intent.expected_digest else {
+        unreachable!()
+    };
     let producer = std::thread::spawn(move || {
-        futures_executor::block_on(async {
-            for chunk in data.chunks(crate::tape::commands::BATCH_RECORD_BYTES) {
-                sender.send_chunk(chunk.to_vec()).await.unwrap();
-            }
-            sender.finish().await.unwrap();
+        // Exercise overflow on the first records and typical frame sizes
+        // afterwards. Both sizes cross physical and digest boundaries.
+        let size = data.len() as u64;
+        let mut data = data;
+        let frames = std::iter::from_fn(move || {
+            let len = if size - (data.len() as u64) < 2 << 20 {
+                2039
+            } else {
+                65539
+            };
+            (!data.is_empty()).then(|| Ok::<_, std::io::Error>(data.split_to(len.min(data.len()))))
         });
+        let body = axum::body::Body::from_stream(futures_util::stream::iter(frames));
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(crate::daemon::http::receive_stream(
+                body,
+                sender,
+                size,
+                expected,
+                std::time::Duration::from_secs(30),
+            ))
+            .unwrap();
     });
     body.prime_direct().unwrap();
     let file_id = intent.file_id;
@@ -2061,17 +2101,16 @@ async fn commit_active_media_batch_in<'a>(
             reserved.map_err(|error| pool_gate_error("写前预约", pool_id, error))?,
             &[PublishOutcome::Registered],
         )?;
+        let (reader, first) = match upload.source.direct() {
+            Some(body) => body.open_transfer()?,
+            None => (upload.source.open_body()?, None),
+        };
         let mut spool = UploadChunkDigests::new(
-            upload.source.open_body()?,
+            reader,
             upload.intent.expected_size,
             upload.intent.expected_digest,
         );
-        let batch_cap_mib = match std::env::var("TAPE_RS_WRITE_BATCH_MIB").as_deref() {
-            Ok("0") => 0,
-            Ok("2") => 2,
-            Ok("4") => 4,
-            _ => 8,
-        };
+        let batch_cap_mib = write_batch_cap_mib();
         // S3 streams do not know MD5 until EOF. Compute it on the exact
         // written bytes even when no Content-MD5 header was supplied.
         let original_hashes = volume.hash_policy();
@@ -2081,7 +2120,8 @@ async fn commit_active_media_batch_in<'a>(
                 sha256: true,
             });
         }
-        let digests = if upload.intent.expected_size >= upload_prefetch::PREFETCH_MIN_BYTES
+        let digests = if (first.is_some()
+            || upload.intent.expected_size >= upload_prefetch::PREFETCH_MIN_BYTES)
             && (volume.block_size() as usize) <= 8 << 20
         {
             let record = volume.block_size();
@@ -2090,15 +2130,22 @@ async fn commit_active_media_batch_in<'a>(
                 upload.intent.expected_size,
                 batch_cap_mib,
             );
-            upload_prefetch::append(spool, record as usize, fixed, |reader| {
-                volume.append_managed_blocks(
-                    path,
-                    reader,
-                    metadata.as_ref(),
-                    upload.intent.expected_size,
-                    batch_cap_mib,
-                )
-            })?
+            upload_prefetch::append(
+                spool,
+                upload.source.direct(),
+                record as usize,
+                fixed,
+                first,
+                |reader| {
+                    volume.append_managed_blocks(
+                        path,
+                        reader,
+                        metadata.as_ref(),
+                        upload.intent.expected_size,
+                        batch_cap_mib,
+                    )
+                },
+            )?
         } else {
             volume.append_managed_file(
                 path,
