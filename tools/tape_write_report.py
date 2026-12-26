@@ -174,6 +174,16 @@ def check_client(client):
                         label(value)
                 except ValueError as error:
                     incomplete.append(f"{source} {field} {error}")
+    parts, end = client.get("part_windows"), client.get("end_ns")
+    if client.get("parts") == 1 and parts:
+        failures.append("普通文件不能含非空 part_windows")
+    if isinstance(parts, list) and type(end) is int and 0 <= end < 2**63:
+        if any(isinstance(p, dict) and type(p.get("start_ns")) is int
+               and end <= p["start_ns"] < 2**63 for p in parts):
+            failures.append("分段发起时间不早于文件成功时间")
+    length = timing_length(client)
+    if length is not None and part_coverage(client) > length:
+        failures.append("分段覆盖超过已知文件长度")
     if failures or incomplete:
         raise (EvidenceFailure if failures else ValueError)("，".join(failures + incomplete))
 
@@ -371,7 +381,7 @@ def within_verified_bytes(files, first, checkpoints, record):
         while cursor < len(checkpoints) and checkpoints[cursor][0] <= elapsed:
             verified = record * checkpoints[cursor][1]
             cursor += 1
-        confirmed += timing_length(client) or part_coverage(client)
+        confirmed += max(timing_length(client) or 0, part_coverage(client))
         if confirmed > verified:
             return False
     return True

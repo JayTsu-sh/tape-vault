@@ -308,6 +308,19 @@ class WriteReport(unittest.TestCase):
         self.assertTrue(row["meets_90pct"])
         self.assertEqual(row["rounds"][0]["client_ns"], 7_100_000_000)
 
+    def test_range_starting_at_or_after_file_success_is_a_failure_even_with_missing_fields(self):
+        self.data = example(self.root)
+        clients = [p["managed"]["clients"][0] for p in self.data["pairs"] if p["workload"] == "range"]
+        for delay, client in enumerate(clients[:2]):
+            client["part_windows"][-1].update(start_ns=client["end_ns"] + delay,
+                                              end_ns=client["end_ns"] + SECOND)
+        del clients[1]["start_ns"], clients[1]["bytes"], clients[1]["part_windows"][-1]["end_ns"]
+        row = self.report()["windows"]["range"]
+        self.assertIs(row["meets_90pct"], False)
+        self.assertEqual(row["valid"], 1)
+        for item in row["invalid"]:
+            self.assertIn("分段发起", item["reason"])
+
     def test_range_cannot_use_file_open_time_before_offset_zero(self):
         self.data = example(self.root)
         rounds = [pair for pair in self.data["pairs"] if pair["workload"] == "range"]
@@ -384,6 +397,27 @@ class WriteReport(unittest.TestCase):
             client.update(end_ns=12 * SECOND, queue_ns=0)
         return run["clients"]
 
+    def test_ordinary_file_cannot_hide_early_success_with_extra_part_windows(self):
+        self.data = example(self.root)
+        run = next(p["managed"] for p in self.data["pairs"] if p["workload"] == "multi")
+        add_group_barrier(self.root, run)
+        clients = run["clients"]
+        for client in clients:
+            client.update(end_ns=12 * SECOND, queue_ns=0)
+        clients[0].update(start_ns=9 * SECOND, end_ns=10 * SECOND)
+        extra = dict(offset=256 * MIB, bytes=256 * MIB, start_ns=0, end_ns=1)
+        clients[-1]["part_windows"] = [extra]
+        row = self.report()["windows"]["multi"]
+        self.assertIs(row["meets_90pct"], False)
+        self.assertIn("分段覆盖", row["invalid"][0]["reason"])
+        clients[0].update(start_ns=0, end_ns=12 * SECOND)
+        extra["offset"] = 0
+        row = self.report()["windows"]["multi"]
+        self.assertIs(row["meets_90pct"], False)
+        self.assertIn("普通文件", row["invalid"][0]["reason"])
+        clients[-1]["part_windows"] = []
+        self.assertTrue(self.report()["windows"]["multi"]["meets_90pct"])
+
     def test_missing_key_or_size_cannot_hide_impossible_order(self):
         for field, explicit_null in (("key", False), ("bytes", False), ("bytes", True)):
             with self.subTest(field=field, explicit_null=explicit_null):
@@ -440,6 +474,20 @@ class WriteReport(unittest.TestCase):
             del client["parts"], client["bytes"]
         clients[-1]["end_ns"] = 5 * SECOND
         return clients
+
+    def test_short_version_get_cannot_reduce_confirmed_bytes_below_part_coverage(self):
+        clients = self.mixed_with_two_missing_lengths()
+        clients[-1]["get"]["bytes"] = 256 * MIB
+        row = self.report()["windows"]["mixed"]
+        self.assertIs(row["meets_90pct"], False)
+        reason = row["invalid"][0]["reason"]
+        self.assertIn("累计成功字节", reason)
+        self.assertIn("分段覆盖", reason)
+        # 即使确认在末次验位之后，回读长度仍与分段覆盖矛盾。
+        clients[-1]["end_ns"] = 12 * SECOND
+        row = self.report()["windows"]["mixed"]
+        self.assertIs(row["meets_90pct"], False)
+        self.assertIn("分段覆盖", row["invalid"][0]["reason"])
 
     def test_only_the_same_file_version_get_can_constrain_missing_mixed_lengths(self):
         clients = self.mixed_with_two_missing_lengths()
