@@ -914,21 +914,37 @@ impl Worker {
         if uploads.is_empty() {
             return Ok(results);
         }
-        let mut late = Vec::new();
-        Box::pin(self.commit_group(
-            active, permit, head, file_count, &uploads, &barcode, slots, writes, &mut late, rolling,
+        let published = Box::pin(self.commit_group(
+            active,
+            permit,
+            head,
+            file_count,
+            &uploads,
+            &barcode,
+            slots,
+            writes,
+            &mut positions,
+            rolling,
         ))
         .await?;
         results.resize(
             writes.len(),
             Err(ReadError::Busy("原滚动上传未获发布结果".into())),
         );
-        for (index, intent) in positions
-            .into_iter()
-            .zip(uploads.into_iter().map(|upload| upload.intent))
-            .chain(late)
-        {
-            let request = intent.request();
+        // The deferred publication transaction already returned the versions
+        // in admission order, including rolling members. Replaying each one
+        // here would revalidate the entire group once per member.
+        if let Some(versions) = published {
+            if versions.len() != positions.len() {
+                return Err(ReadError::Lost("延迟正文组发布回执数量不符".into()));
+            }
+            for (index, version) in positions.into_iter().zip(versions) {
+                results[index] = Ok(version);
+            }
+            return Ok(results);
+        }
+        for (index, upload) in positions.into_iter().zip(uploads) {
+            let request = upload.intent.request();
             let outcome = control
                 .catalog
                 .active_upload_result(&request, control.route)
@@ -953,9 +969,9 @@ impl Worker {
         barcode: &str,
         slots: u64,
         writes: &mut Vec<QueuedWrite>,
-        late: &mut Vec<(usize, ActiveFileIntent)>,
+        positions: &mut Vec<usize>,
         mut rolling: Option<&mut RollingWriteQueue<'_>>,
-    ) -> std::result::Result<(), ReadError> {
+    ) -> std::result::Result<Option<Vec<u64>>, ReadError> {
         // Only a newly verified and published write may renew this label proof.
         active.recalled_label = None;
         let read_session = active.read_session.take();
@@ -1301,9 +1317,9 @@ impl Worker {
                     }
                     let index = writes.len();
                     writes.push(write);
-                    intents.borrow_mut().push(intent.clone());
+                    intents.borrow_mut().push(intent);
                     seen.borrow_mut().push(true);
-                    late.push((index, intent));
+                    positions.push(index);
                     log::info!(
                         "滚动正文加入原批次 volume={} files={}",
                         head.volume_id,
@@ -1311,7 +1327,7 @@ impl Worker {
                     );
                     Ok(Some(prepared))
                 };
-                let (index, session) =
+                let (index, session, versions) =
                     Box::pin(crate::daemon::media_write::append_deferred_active_group(
                         &control.catalog,
                         volume,
@@ -1326,7 +1342,7 @@ impl Worker {
                     .await
                     .map_err(lost)?;
                 active.deferred_session = session;
-                return Ok(index);
+                return Ok((index, Some(versions)));
             }
             if uploads.iter().any(|upload| upload.source.is_direct())
                 && (deferred
@@ -1365,7 +1381,7 @@ impl Worker {
             {
                 active.recalled_label = witness;
             }
-            Ok(index)
+            Ok((index, None))
         }
         .await;
         let final_intents = intents.borrow();
@@ -1413,10 +1429,15 @@ impl Worker {
             && (!(reused_label || confirmed_eod.is_some()) || result.is_ok())
             && let Some(owner) = &active.owner
         {
-            self.note_tape_io(owner, permit, &tracked, result.as_ref().ok().copied())
-                .await;
+            self.note_tape_io(
+                owner,
+                permit,
+                &tracked,
+                result.as_ref().ok().map(|(index, _)| *index),
+            )
+            .await;
         }
-        result.map(|_| ())
+        result.map(|(_, versions)| versions)
     }
 }
 

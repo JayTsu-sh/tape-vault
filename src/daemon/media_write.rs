@@ -1694,6 +1694,7 @@ pub(in crate::daemon) async fn append_deferred_active_group(
 ) -> Result<(
     ActiveIndexIdentity,
     Option<Box<crate::ltfs::volume::DeferredVolumeSession>>,
+    Vec<u64>,
 )> {
     let intent = &uploads
         .first()
@@ -1855,24 +1856,27 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         if outcomes.len() != admissions.len() {
             return Err(TapeError::Catalog("延迟正文组发布成员数不同".into()));
         }
-        for outcome in outcomes {
-            expect_outcome(
-                "延迟正文 FDB 发布",
-                outcome,
-                &[
-                    PublishOutcome::Applied(1),
-                    PublishOutcome::AlreadyApplied(1),
-                ],
-            )?;
-        }
-        Ok(())
+        outcomes
+            .into_iter()
+            .map(|outcome| match outcome {
+                PublishOutcome::Applied(version) | PublishOutcome::AlreadyApplied(version)
+                    if version == 1 =>
+                {
+                    Ok(version)
+                }
+                _ => Err(TapeError::Catalog(format!(
+                    "延迟正文 FDB 发布结果异常：{outcome:?}"
+                ))),
+            })
+            .collect::<Result<Vec<_>>>()
     }
     .await;
-    if let Err(error) = result {
-        volume.retain_deferred_body_attempt(reservation);
-        return Err(error);
-    }
-    Ok((previous, volume.into_deferred_session().map(Box::new)))
+    let versions = result.inspect_err(|_| volume.retain_deferred_body_attempt(reservation))?;
+    Ok((
+        previous,
+        volume.into_deferred_session().map(Box::new),
+        versions,
+    ))
 }
 
 /// Ordinary drive owners use the durable body range for eligible single-file
