@@ -1472,13 +1472,31 @@ fn deferred_body_execution_publishes_before_full_and_settles_original() {
 #[test]
 #[ignore = "isolated FDB and simulated tape"]
 fn capacity_swap_forces_published_body_and_ip_before_unload_receipt() {
-    run_body_fixture(BodyCase::CapacitySwap(false));
+    run_body_fixture(BodyCase::CapacitySwap(None));
 }
 
 #[test]
 #[ignore = "isolated FDB and simulated tape"]
 fn capacity_swap_retains_original_when_forced_index_write_fails() {
-    run_body_fixture(BodyCase::CapacitySwap(true));
+    run_body_fixture(BodyCase::CapacitySwap(Some(
+        crate::scsi::cdb::opcode::WRITE_6,
+    )));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn capacity_swap_retains_original_when_forced_mam_write_fails() {
+    run_body_fixture(BodyCase::CapacitySwap(Some(
+        crate::scsi::cdb::opcode::WRITE_ATTRIBUTE,
+    )));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn capacity_swap_retains_original_when_unload_result_is_unknown() {
+    run_body_fixture(BodyCase::CapacitySwap(Some(
+        crate::scsi::cdb::opcode::LOAD_UNLOAD,
+    )));
 }
 
 #[test]
@@ -1525,6 +1543,42 @@ fn ordinary_http_and_s3_8mib_plus_one_publish_deferred_original_versions() {
 
 #[test]
 #[ignore = "isolated FDB and simulated tape"]
+fn ordinary_http_and_s3_512kib_publish_deferred_original_versions() {
+    run_body_fixture(BodyCase::WorkerSingleton(512 << 10));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn ordinary_http_and_s3_1mib_publish_deferred_original_versions() {
+    run_body_fixture(BodyCase::WorkerSingleton(1 << 20));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn ordinary_http_and_s3_8mib_publish_deferred_original_versions() {
+    run_body_fixture(BodyCase::WorkerSingleton(8 << 20));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn ordinary_http_and_s3_16mib_publish_deferred_original_versions() {
+    run_body_fixture(BodyCase::WorkerSingleton(16 << 20));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn ordinary_http_and_s3_32mib_publish_deferred_original_versions() {
+    run_body_fixture(BodyCase::WorkerSingleton(32 << 20));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn ordinary_http_and_s3_2gib_publish_deferred_original_versions() {
+    run_body_fixture(BodyCase::WorkerSingleton(2 << 30));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
 fn ordinary_http_and_s3_empty_singletons_publish_deferred_original_versions() {
     run_body_fixture(BodyCase::WorkerSingleton(0));
 }
@@ -1563,6 +1617,12 @@ fn short_body_barrier_unknown_retains_original_attempt_without_publication() {
 #[ignore = "isolated FDB and simulated tape; ordinary aligned overwrite and implicit parent publication"]
 fn ordinary_http_and_s3_conditions_and_implicit_parents_publish_deferred() {
     run_body_fixture(BodyCase::WorkerConditions);
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape; native unlink and S3 delete/recreate"]
+fn ordinary_http_and_s3_delete_recreate_preserve_original_receipts() {
+    run_body_fixture(BodyCase::WorkerDeleteRecreate);
 }
 
 #[test]
@@ -1930,8 +1990,9 @@ enum BodyCase {
     FrontierUnpublished,
     WorkerSingleton(usize),
     CapacitySelection,
-    CapacitySwap(bool),
+    CapacitySwap(Option<u8>),
     WorkerConditions,
+    WorkerDeleteRecreate,
     WorkerRange,
     LargeInterrupted,
     ExactShortProof(usize, Option<u8>),
@@ -2090,6 +2151,7 @@ async fn run_body_execution(case: BodyCase) {
             | BodyCase::CapacitySelection
             | BodyCase::CapacitySwap(_)
             | BodyCase::WorkerConditions
+            | BodyCase::WorkerDeleteRecreate
             | BodyCase::WorkerRange
             | BodyCase::LargeInterrupted
             | BodyCase::ExactShortProof(_, _)
@@ -2245,6 +2307,7 @@ async fn run_body_execution(case: BodyCase) {
             case,
             BodyCase::WorkerSingleton(_)
                 | BodyCase::WorkerConditions
+                | BodyCase::WorkerDeleteRecreate
                 | BodyCase::CapacitySwap(_)
                 | BodyCase::WorkerRange
         ) {
@@ -2376,6 +2439,7 @@ async fn run_body_execution(case: BodyCase) {
                     case,
                     BodyCase::WorkerSingleton(_)
                         | BodyCase::WorkerConditions
+                        | BodyCase::WorkerDeleteRecreate
                         | BodyCase::CapacitySwap(_)
                         | BodyCase::WorkerRange
                 ) {
@@ -2387,6 +2451,7 @@ async fn run_body_execution(case: BodyCase) {
                     case,
                     BodyCase::WorkerSingleton(_)
                         | BodyCase::WorkerConditions
+                        | BodyCase::WorkerDeleteRecreate
                         | BodyCase::CapacitySwap(_)
                         | BodyCase::WorkerRange
                 ) {
@@ -2754,7 +2819,7 @@ async fn run_body_execution(case: BodyCase) {
                             .unwrap();
                     }
                     drop(volume);
-                    if let BodyCase::CapacitySwap(fail) = case {
+                    if let BodyCase::CapacitySwap(fault) = case {
                         drop(_lane);
                         use crate::managed_catalog::{
                             RecallCandidate, RecallCandidateKind, RecallPhase, RecallRequest,
@@ -2860,9 +2925,9 @@ async fn run_body_execution(case: BodyCase) {
                         );
                         let trace = device.fixture_command_log_handle();
                         let before = trace.lock().unwrap().len();
-                        if fail {
+                        if let Some(opcode) = fault {
                             device.inject(Fault {
-                                opcode: opcode::WRITE_6,
+                                opcode,
                                 action: FaultAction::HostError(7),
                                 after: 0,
                                 remaining: 1,
@@ -2896,16 +2961,53 @@ async fn run_body_execution(case: BodyCase) {
                                 .unwrap(),
                             Some(PublishOutcome::AlreadyApplied(1))
                         );
-                        if fail {
+                        if fault == Some(opcode::LOAD_UNLOAD) {
+                            assert!(result.is_err());
+                            assert!(
+                                matches!(&observed.phase, RecallPhase::Unthreading { plan: retained } if retained == &plan)
+                            );
+                            assert_eq!(observed.id, offered.id);
+                            assert!(observed.unload_rejection.is_none());
+                            assert_eq!(
+                                commands[before..]
+                                    .iter()
+                                    .filter(|&&op| op == opcode::LOAD_UNLOAD)
+                                    .count(),
+                                1
+                            );
+                            let final_index = c
+                                .observed_active_volume_index(&serial, volume_id)
+                                .await
+                                .unwrap();
+                            assert!(final_index.generation > head.generation);
+                            assert!(!final_index.incremental);
+                            let returning = RecallPhase::Returning {
+                                plan: plan.clone(),
+                                changer,
+                            };
+                            assert!(
+                                !c.advance_drive_recall(
+                                    &serial, route, changer, &observed, &returning
+                                )
+                                .await
+                                .unwrap_or(false)
+                            );
+                            assert_eq!(
+                                c.pending_drive_recall(&serial, route).await.unwrap(),
+                                Some(observed)
+                            );
+                        } else if fault.is_some() {
                             assert!(result.is_err());
                             assert_eq!(observed, offered);
                             assert!(!commands[before..].contains(&opcode::LOAD_UNLOAD));
-                            assert_eq!(
-                                c.observed_active_volume_index(&serial, volume_id)
-                                    .await
-                                    .unwrap(),
-                                head
-                            );
+                            if fault == Some(opcode::WRITE_6) {
+                                assert_eq!(
+                                    c.observed_active_volume_index(&serial, volume_id)
+                                        .await
+                                        .unwrap(),
+                                    head
+                                );
+                            }
                             let tr = c.db.create_trx().unwrap();
                             assert!(
                                 volume_write_binding::require_settled_eviction(
@@ -3077,6 +3179,7 @@ async fn run_body_execution(case: BodyCase) {
         if let Some(size) = match case {
             BodyCase::WorkerSingleton(size) => Some(size),
             BodyCase::WorkerConditions => Some(8 << 20),
+            BodyCase::WorkerDeleteRecreate => Some(150 << 10),
             BodyCase::WorkerRange => Some(24 << 20),
             _ => None,
         } {
@@ -3096,6 +3199,7 @@ async fn run_body_execution(case: BodyCase) {
                 size,
                 case == BodyCase::WorkerConditions,
                 case == BodyCase::WorkerRange,
+                case == BodyCase::WorkerDeleteRecreate,
             ))
             .await;
             std::fs::remove_dir_all(root).unwrap();

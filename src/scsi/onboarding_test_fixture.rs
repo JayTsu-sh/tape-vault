@@ -481,7 +481,7 @@ impl SimLibrary {
             faults: Mutex::new(Vec::new()),
             log: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
-            timing: Mutex::new(None),
+            timing: Arc::new(Mutex::new(None)),
             session_epoch: std::sync::atomic::AtomicU64::new(0),
             handle_id: uuid::Uuid::new_v4(),
             handle_continuous: std::sync::atomic::AtomicBool::new(true),
@@ -508,7 +508,7 @@ impl SimLibrary {
             faults: Mutex::new(Vec::new()),
             log: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
-            timing: Mutex::new(None),
+            timing: Arc::new(Mutex::new(None)),
             session_epoch: std::sync::atomic::AtomicU64::new(0),
             handle_id: uuid::Uuid::new_v4(),
             handle_continuous: std::sync::atomic::AtomicBool::new(true),
@@ -650,7 +650,7 @@ pub struct SimTransport {
     faults: Mutex<Vec<Fault>>,
     log: Arc<Mutex<Vec<u8>>>,
     #[cfg(test)]
-    timing: Mutex<Option<(std::time::Instant, Vec<SimCommandTiming>)>>,
+    timing: SimTimingHandle,
     session_epoch: std::sync::atomic::AtomicU64,
     handle_id: uuid::Uuid,
     handle_continuous: std::sync::atomic::AtomicBool,
@@ -661,6 +661,9 @@ pub struct SimTransport {
     execution_guard: Mutex<Option<(u64, usize)>>,
     identity: String,
 }
+
+#[cfg(test)]
+pub(crate) type SimTimingHandle = Arc<Mutex<Option<(std::time::Instant, Vec<SimCommandTiming>)>>>;
 
 /// Optional command timing for isolated simulator acceptance.
 #[cfg(test)]
@@ -747,6 +750,11 @@ impl SimTransport {
     #[cfg(test)]
     pub(crate) fn start_timing(&self, origin: std::time::Instant) {
         *self.timing.lock().unwrap() = Some((origin, Vec::new()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_timing_handle(&self) -> SimTimingHandle {
+        self.timing.clone()
     }
 
     #[cfg(test)]

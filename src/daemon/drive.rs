@@ -2526,6 +2526,7 @@ pub(crate) async fn fixture_http_deferred_singleton(
     size: usize,
     conditions: bool,
     range_mode: bool,
+    recreate: bool,
 ) {
     use axum::body::Body;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -2544,6 +2545,8 @@ pub(crate) async fn fixture_http_deferred_singleton(
         raw
     };
     let trace = raw.fixture_command_log_handle();
+    raw.start_timing(Instant::now());
+    let timing = raw.fixture_timing_handle();
     let local_node = u64::from(owner.claim.node);
     let context = Arc::new(RuntimeContext {
         status: Arc::new(Mutex::new(RaftNodeStatus {
@@ -2744,6 +2747,38 @@ pub(crate) async fn fixture_http_deferred_singleton(
         .iter()
         .filter(|&&op| op == crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)
         .count();
+    let trace_start = || timing.lock().unwrap().as_ref().unwrap().1.len();
+    let assert_body_commands = |start| {
+        use crate::scsi::cdb::{self, opcode};
+        let guard = timing.lock().unwrap();
+        let commands = &guard.as_ref().unwrap().1[start..];
+        let writes: Vec<_> = commands
+            .iter()
+            .filter(|c| c.cdb[0] == opcode::WRITE_6)
+            .collect();
+        assert_eq!(
+            writes.iter().map(|c| c.requested_bytes).sum::<usize>(),
+            size
+        );
+        assert!(writes.iter().all(|c| {
+            c.status == Some(0)
+                && c.transferred_bytes == Some(c.requested_bytes)
+                && c.requested_bytes <= 8 << 20
+        }));
+        let barriers: Vec<_> = commands
+            .iter()
+            .filter(|c| c.cdb[0] == opcode::WRITE_FILEMARKS_6)
+            .collect();
+        assert_eq!(barriers.len(), usize::from(size != 0));
+        assert!(barriers.iter().all(|c| c.cdb == cdb::write_filemarks(0)));
+        assert!(!commands.iter().any(|c| c.cdb[0] == opcode::WRITE_ATTRIBUTE));
+        println!(
+            "foreground PUT size={size}, writes={}, barriers={}",
+            writes.len(),
+            barriers.len()
+        );
+    };
+    let native_start = trace_start();
     if range_mode {
         let range_url = format!("/v1/fdb/range-uploads/{serial}?{query}");
         let span = size / 3;
@@ -2935,6 +2970,9 @@ pub(crate) async fn fixture_http_deferred_singleton(
             "{status} {}",
             String::from_utf8_lossy(&bytes)
         );
+    }
+    if !range_mode {
+        assert_body_commands(native_start);
     }
     assert_eq!(
         catalog
@@ -3133,6 +3171,7 @@ pub(crate) async fn fixture_http_deferred_singleton(
             before_invalid.iter().filter(|&&op| op == opcode).count()
         );
     }
+    let s3_start = trace_start();
     let response = s3.call(put_s3(Some(&digest))).await.unwrap();
     assert_eq!(response.headers()["x-amz-checksum-crc32"], crc32);
     let status = response.status();
@@ -3140,6 +3179,8 @@ pub(crate) async fn fixture_http_deferred_singleton(
         .await
         .unwrap();
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+
+    assert_body_commands(s3_start);
 
     for key in ["native-aligned", "s3-aligned"] {
         let uri = format!("/{bucket}/{key}");
@@ -3513,7 +3554,281 @@ pub(crate) async fn fixture_http_deferred_singleton(
         );
     }
     assert_eq!(std::fs::read_dir(files.spool_dir()).unwrap().count(), 0);
-    let final_index = await_idle(settled.generation + if conditions { 4 } else { 1 }).await;
+    let mut final_index = await_idle(settled.generation + if conditions { 4 } else { 1 }).await;
+    if recreate {
+        let receipt_url = format!("/v1/fdb/upload-receipts/{serial}?{query}");
+        let original_receipt = || {
+            let request = axum::http::Request::builder()
+                .uri(&receipt_url)
+                .header("x-tapers-fdb-write", metadata)
+                .body(Body::empty())
+                .unwrap();
+            let response = native.call(request);
+            async move {
+                let response = response.await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                    .await
+                    .unwrap();
+                assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+                bytes
+            }
+        };
+        let original = original_receipt().await;
+        let native_object = format!("/{bucket}/native-aligned");
+        let namespace = route.route.namespace.to_string();
+        let operation = uuid::Uuid::new_v4();
+        let node_request = |uri: String, body: Body| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("x-tapers-catalog-namespace", &namespace)
+                .body(body)
+                .unwrap()
+        };
+        let prepare_unlink = native
+            .call(node_request(
+                format!("/v1/fdb/nodes/{serial}/prepare"),
+                Body::from(serde_json::json!({
+                    "version":1, "pool":pool, "operation":operation,
+                    "path":path, "expected_version":1,
+                    "time":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos,true),
+                    "mutation":{"kind":"unlink"},
+                }).to_string()),
+            ))
+            .await.unwrap();
+        let status = prepare_unlink.status();
+        let bytes = axum::body::to_bytes(prepare_unlink.into_body(), 8192)
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+        let prepared: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let accepted = native
+            .call(node_request(
+                format!("/v1/fdb/nodes/{serial}/requests"),
+                Body::from(prepared["request"].to_string()),
+            ))
+            .await
+            .unwrap();
+        let status = accepted.status();
+        let bytes = axum::body::to_bytes(accepted.into_body(), 8192)
+            .await
+            .unwrap();
+        assert!(
+            status.is_success(),
+            "{status} {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let accepted: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let epoch = accepted["epoch"].as_u64().unwrap();
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                let response = native
+                    .call(
+                        axum::http::Request::builder()
+                            .uri(format!(
+                                "/v1/fdb/nodes/{serial}/requests/{epoch}/{operation}"
+                            ))
+                            .header("x-tapers-catalog-namespace", &namespace)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200);
+                let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                    .await
+                    .unwrap();
+                let receipt: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                if receipt["status"] == "completed" {
+                    assert_eq!(receipt["result"]["deleted"], true);
+                    break;
+                }
+                assert_ne!(receipt["status"], "rejected", "{receipt}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let object_request = |method: &str, uri: &str| {
+            axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            s3.call(object_request("DELETE", &s3_url))
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        for uri in [&native_object, &s3_url] {
+            assert_eq!(
+                s3.call(object_request("HEAD", uri)).await.unwrap().status(),
+                404
+            );
+            assert_eq!(
+                s3.call(object_request("GET", uri)).await.unwrap().status(),
+                404
+            );
+        }
+        let assert_listed = |expected: bool| {
+            let s3 = s3.clone();
+            let uri = format!("/{bucket}?list-type=2");
+            async move {
+                let response = s3
+                    .call(
+                        axum::http::Request::builder()
+                            .uri(uri)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200);
+                let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                    .await
+                    .unwrap();
+                let list = String::from_utf8_lossy(&bytes);
+                for key in ["native-aligned", "s3-aligned"] {
+                    assert_eq!(
+                        list.contains(&format!("<Key>{key}</Key>")),
+                        expected,
+                        "{list}"
+                    );
+                }
+            }
+        };
+        assert_listed(false).await;
+        assert_eq!(original_receipt().await, original);
+        let replay = native.call(put_native()).await.unwrap();
+        let status = replay.status();
+        let bytes = axum::body::to_bytes(replay.into_body(), 8192)
+            .await
+            .unwrap();
+        assert!(
+            status.is_success(),
+            "{status} {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["version"],
+            1
+        );
+        assert_eq!(
+            s3.call(object_request("HEAD", &native_object))
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+
+        let deletion_index = catalog
+            .observed_active_volume_index(&serial, owner.volume)
+            .await
+            .unwrap();
+        assert!(deletion_index.generation > final_index.generation);
+        let replacement = bytes::Bytes::from_static(b"new appearance after unlink");
+        let replacement_sha = format!("{:x}", Sha256::digest(&replacement));
+        let prepare_recreate = |previous: Option<u64>| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(&prepare_url)
+                .body(Body::from(
+                    serde_json::json!({
+                        "operation":uuid::Uuid::new_v4(), "size":replacement.len(),
+                        "previous":previous, "barcode":null, "sha256":replacement_sha,
+                    })
+                    .to_string(),
+                ))
+                .unwrap()
+        };
+        assert!(
+            !native
+                .call(prepare_recreate(Some(1)))
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        let response = native.call(prepare_recreate(None)).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let prepared: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            s3.call(object_request("HEAD", &native_object))
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        let response = native
+            .call(
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(&native_url)
+                    .header("content-length", replacement.len())
+                    .header("x-tapers-fdb-write", prepared["metadata"].as_str().unwrap())
+                    .body(Body::from(replacement.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&bytes));
+        let first_recreate = await_idle(deletion_index.generation + 1).await;
+        let s3_put = |name: &str, value: &str| {
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri(&s3_url)
+                .header("content-length", replacement.len())
+                .header("x-amz-content-sha256", &replacement_sha)
+                .header(name, value)
+                .body(Body::from(replacement.clone()))
+                .unwrap()
+        };
+        assert_eq!(
+            s3.call(s3_put("if-match", "*")).await.unwrap().status(),
+            412
+        );
+        assert_eq!(
+            s3.call(s3_put("if-none-match", "*"))
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        let replay = native.call(put_native()).await.unwrap();
+        assert!(replay.status().is_success());
+        for uri in [&native_object, &s3_url] {
+            let response = s3.call(object_request("HEAD", uri)).await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                response.headers()["content-length"],
+                replacement.len().to_string()
+            );
+            let response = s3.call(object_request("GET", uri)).await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), replacement.len())
+                    .await
+                    .unwrap(),
+                replacement
+            );
+        }
+        assert_listed(true).await;
+        assert_eq!(original_receipt().await, original);
+        final_index = await_idle(first_recreate.generation + 1).await;
+    }
+
     let (done, stopped) = mpsc::channel();
     send.send(ExecRequest::Shutdown { done: Some(done) })
         .unwrap();
@@ -3526,7 +3841,12 @@ pub(crate) async fn fixture_http_deferred_singleton(
         final_index
     );
     let old_ip = mounted.recovery().ip.last_index.as_ref().unwrap();
-    assert_eq!(old_ip.index.generation, initial_index.generation);
+    if recreate {
+        assert!(old_ip.index.generation > initial_index.generation);
+        assert!(old_ip.index.generation < final_index.generation);
+    } else {
+        assert_eq!(old_ip.index.generation, initial_index.generation);
+    }
     use crate::ltfs::mam::{Mam, vcr_matches};
     let vcr = Mam::with_partition(&device, 0)
         .read_vcr_deferred()

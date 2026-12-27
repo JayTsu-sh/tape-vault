@@ -94,6 +94,12 @@ async fn ordinary_put_admission() {
     missing_length.headers_mut().remove(header::CONTENT_LENGTH);
     let mut absent_sha = put();
     absent_sha.headers_mut().remove("x-amz-content-sha256");
+    let mut md5_only = put();
+    md5_only.headers_mut().remove("x-amz-content-sha256");
+    md5_only.headers_mut().insert(
+        "content-md5",
+        "ndTkYSaMgDT1yFZOFVxnpg==".parse().unwrap(), // MD5 of "x".
+    );
     let mut unsigned_sha = put();
     unsigned_sha
         .headers_mut()
@@ -140,6 +146,7 @@ async fn ordinary_put_admission() {
         (invalid_replica, 404, "NoSuchBucket"),
         (missing_length, 411, "MissingContentLength"),
         (absent_sha, 400, "InvalidDigest"),
+        (md5_only, 400, "InvalidDigest"),
         (unsigned_sha, 400, "InvalidDigest"),
         (invalid_sha, 400, "InvalidDigest"),
         (invalid_digest, 400, "InvalidDigest"),

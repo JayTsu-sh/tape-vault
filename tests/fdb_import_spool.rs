@@ -5040,15 +5040,15 @@ async fn staged_import_synthetic(project_file: bool, seal: bool, check: StagedIm
                 .output()
                 .unwrap();
             assert_eq!(boot.status.code(), Some(2));
+            // The retired Raft/SQLite file-serving mode no longer passes
+            // the CLI's explicit FDB-mode validation.
+            let rejected = String::from_utf8_lossy(&boot.stderr);
             assert!(
-                String::from_utf8_lossy(&boot.stderr)
-                    .contains("已切换到 FDB，禁止启动旧 Raft/SQLite 文件服务"),
-                "{}",
-                String::from_utf8_lossy(&boot.stderr)
+                rejected.contains("--client-listen")
+                    && rejected.contains("--fdb-metadata-readonly"),
+                "{rejected}"
             );
-            assert!(!daemon_dir.join("spool").exists());
-            assert!(!daemon_dir.join("directory.db").exists());
-            fs::remove_dir_all(daemon_dir).unwrap();
+            assert!(!daemon_dir.exists());
             use base64::Engine as _;
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();

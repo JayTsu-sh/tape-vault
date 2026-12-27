@@ -238,6 +238,13 @@ pub(crate) enum DriveAppendBoundary {
     Mounted(u64),
 }
 
+#[derive(PartialEq, Eq)]
+enum StoredAppendTail {
+    Missing,
+    Current,
+    Older,
+}
+
 // A new owner may renew the proof only after independently checking the
 // physical boundary. Never erase a contradictory same-generation observation.
 async fn check_mounted_tail(
@@ -246,10 +253,16 @@ async fn check_mounted_tail(
     epoch: u64,
     head: ActiveIndexIdentity,
     eod: u64,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, StoredAppendTail)> {
     let volume = head.volume_uuid;
     let expected = append_tail(epoch, head, eod)?;
-    if let Some(raw) = tr.get(&append_tail_key(ns, volume), false).await? {
+    let saved = tr.get(&append_tail_key(ns, volume), false).await?;
+    let state = match saved.as_deref() {
+        None => StoredAppendTail::Missing,
+        Some(raw) if raw == expected.as_slice() => StoredAppendTail::Current,
+        Some(_) => StoredAppendTail::Older,
+    };
+    if let Some(raw) = saved {
         if raw.len() != expected.len() {
             return Err(CatalogError::Corrupt("追加卷尾记录长度错误"));
         }
@@ -267,7 +280,7 @@ async fn check_mounted_tail(
             return Err(CatalogError::Corrupt("已确认的 FDB 卷尾与恢复证据冲突"));
         }
     }
-    Ok(expected)
+    Ok((expected, state))
 }
 
 /// A controlled volume review can run while ordinary writer admission is
@@ -302,7 +315,7 @@ pub(super) async fn record_deferred_append_tail_at(
     head: ActiveIndexIdentity,
     eod: u64,
 ) -> Result<()> {
-    let tail = check_mounted_tail(tr, ns, epoch, head, eod).await?;
+    let (tail, _) = check_mounted_tail(tr, ns, epoch, head, eod).await?;
     tr.set(&append_tail_key(ns, head.volume_uuid), &tail);
     Ok(())
 }
@@ -1321,7 +1334,7 @@ impl ManagedCatalog {
                         if active_volume::observed_at(&tr, serial, volume).await?.1 != head {
                             return Err(CatalogError::Incomplete);
                         }
-                        let tail = check_mounted_tail(&tr, ns, epoch, head, eod).await?;
+                        let (tail, _) = check_mounted_tail(&tr, ns, epoch, head, eod).await?;
                         tr.set(&append_tail_key(ns, volume), &tail);
                         writer.recovering = false;
                         store_writer(&tr, ns, volume, &writer)
@@ -1433,9 +1446,9 @@ impl ManagedCatalog {
                             .await?
                             .filter(|writer| writer.epoch == epoch)
                             .ok_or(CatalogError::OwnerFenced)?;
-                        // Revalidate the witness after positioning. Keep the old
-                        // durable boundary until a new S4 replaces it, including
-                        // on an unknown transaction result and retry.
+                        // Revalidate the witness after positioning. A retained
+                        // synchronous metadata S4 may already be observed while
+                        // the durable append cursor still names its predecessor.
                         if writer.recovering {
                             return Err(CatalogError::Incomplete);
                         }
@@ -1452,7 +1465,54 @@ impl ManagedCatalog {
                                 }
                             }
                             DriveAppendBoundary::Mounted(eod) => {
-                                check_mounted_tail(&tr, ns, epoch, previous, eod).await?;
+                                let (tail, state) =
+                                    check_mounted_tail(&tr, ns, epoch, previous, eod).await?;
+                                if state != StoredAppendTail::Current {
+                                    // A newly bound writer has no append cursor.
+                                    // Its exact clean mount authenticates the
+                                    // observed import or later settled index.
+                                    // An existing older cursor can only advance
+                                    // over an independently recorded legacy S4.
+                                    if state == StoredAppendTail::Older {
+                                        let (kind, index) = active_volume::history_at(
+                                            &tr,
+                                            serial,
+                                            volume,
+                                            previous.generation,
+                                        )
+                                        .await?;
+                                        if index != previous
+                                            || !matches!(
+                                                kind,
+                                                active_volume::IndexKind::NodeMutation(_)
+                                                    | active_volume::IndexKind::NodeDiscard(_)
+                                                    | active_volume::IndexKind::NodeRename(_)
+                                                    | active_volume::IndexKind::NodeRenameDiscard(
+                                                        _
+                                                    )
+                                                    | active_volume::IndexKind::ReclaimMetadata(_)
+                                                    | active_volume::IndexKind::ReclaimRecovery(_)
+                                            )
+                                        {
+                                            return Err(CatalogError::Incomplete);
+                                        }
+                                    }
+                                    // Neither a fresh nor an older cursor may
+                                    // bypass an unresolved original operation.
+                                    reservation::require_no_deferred_at(&tr, ns, volume).await?;
+                                    control::node_attempts::require_no_node_pending_at(&tr, volume)
+                                        .await?;
+                                    if !reservation::volume_reservations_empty(
+                                        &tr,
+                                        volume,
+                                        previous.generation,
+                                    )
+                                    .await?
+                                    {
+                                        return Err(CatalogError::Incomplete);
+                                    }
+                                    tr.set(&append_tail_key(ns, volume), &tail);
+                                }
                             }
                         }
                         writer.space = Some(WriteSpace {
