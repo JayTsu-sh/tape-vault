@@ -5943,7 +5943,7 @@ async fn onboarding_preserves_tapes_in_drives_and_storage_slots() {
             let restarted = ClusterHarness::start_from_fdb_in_dir(
                 root,
                 catalog.clone(),
-                topology,
+                topology.clone(),
                 Arc::new(|_| Ok(Vec::new())),
                 Some(&suffix),
             )
@@ -5994,6 +5994,70 @@ async fn onboarding_preserves_tapes_in_drives_and_storage_slots() {
             assert_eq!(status, 503, "{body}");
             assert_eq!(body["error"], "带库当前没有可服务驱动器");
             assert_eq!(library.loaded_barcode(0).as_deref(), Some("CART01L8"));
+
+            // Direct fixture placement has no drive SVALID source. Even an
+            // explicitly requested return after restart must leave it in place.
+            let addr = restarted.follower_addr();
+            let admin = format!("/libraries/{serial}/admin");
+            let (status, context) =
+                http_request(addr, "GET", &format!("{admin}/context"), &[], None).await;
+            assert_eq!(status, 200, "{context}");
+            let namespace = context["namespace"].as_str().unwrap();
+            let headers = [("x-tapers-catalog-namespace", namespace)];
+            let epoch = context["window"]["accepting"].as_u64().unwrap();
+            submit_and_wait_rescan(addr, &admin, &headers, &json!({
+                "version":1,"library":serial,"namespace":namespace,"epoch":epoch,"operation":Uuid::new_v4(),
+                "change":{"kind":"library-rescan"}
+            })).await;
+            let before = topology.command_log().len();
+            let operation = Uuid::new_v4();
+            let (status, queued) = http_request(
+                addr,
+                "POST",
+                &format!("{admin}/tapes/CART01L8/move"),
+                &headers,
+                Some(&json!({
+                    "version":1,"library":serial,"namespace":namespace,"epoch":epoch,"operation":operation,
+                    "change":{"kind":"media-move","barcode":"CART01L8","pool":null,"volume":null,
+                        "revision":null,"destination":"homeslot"}
+                })),
+            )
+            .await;
+            assert_eq!(status, 202, "{queued}");
+            let task_path = format!("{admin}/tasks/{epoch}/{operation}");
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let (status, task) =
+                        http_request(addr, "GET", &task_path, &headers, None).await;
+                    assert_eq!(status, 200, "{task}");
+                    match task["status"].as_str() {
+                        Some("failed") => {
+                            assert_eq!(task["result"]["effects"], "not_started");
+                            assert!(
+                                task["result"]["error"]
+                                    .as_str()
+                                    .unwrap()
+                                    .contains("没有可信home"),
+                                "{task}"
+                            );
+                            break;
+                        }
+                        Some("queued") => tokio::time::sleep(Duration::from_millis(50)).await,
+                        _ => panic!("没有可信 home 的归槽被执行：{task}"),
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            let commands = topology.command_log();
+            assert!(commands[before..].iter().all(|(_, _, op)| !matches!(
+                *op,
+                tape_rs::scsi::cdb::opcode::LOAD_UNLOAD | tape_rs::scsi::cdb::opcode::MOVE_MEDIUM
+            )));
+            assert_eq!(library.loaded_barcode(0).as_deref(), Some("CART01L8"));
+            let (status, ready) =
+                http_request(addr, "GET", &format!("/readyz?library={serial}"), &[], None).await;
+            assert_eq!(status, 503, "{ready}");
             restarted.shutdown();
         } else {
             cluster.shutdown();
@@ -6004,8 +6068,21 @@ async fn onboarding_preserves_tapes_in_drives_and_storage_slots() {
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn onboarding_preloaded_tape_can_return_to_home_and_be_assigned_and_validated() {
+    exercise_preloaded_home_return(false).await;
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn onboarding_preloaded_tape_unknown_unload_survives_restart_without_reissue() {
+    exercise_preloaded_home_return(true).await;
+}
+
+async fn exercise_preloaded_home_return(unload_fails: bool) {
     use tape_rs::changer::commands::MediumChanger;
-    use tape_rs::scsi::{cdb::opcode, onboarding_test_fixture::SimCartridge};
+    use tape_rs::scsi::{
+        cdb::opcode,
+        onboarding_test_fixture::{Fault, FaultAction, SimCartridge},
+    };
 
     let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
     boot_fdb();
@@ -6014,7 +6091,7 @@ async fn onboarding_preloaded_tape_can_return_to_home_and_be_assigned_and_valida
     let serial = format!("PRELOAD-RETURN-{suffix}");
     let drive = format!("DRIVE-{suffix}");
     let barcode = "CART01L8";
-    let library = SimLibrary::with_serials(serial.clone(), vec![drive], 2, 1);
+    let library = SimLibrary::with_serials(serial.clone(), vec![drive.clone()], 2, 1);
     library
         .insert_cartridge(SimCartridge::blank(barcode, 1 << 30), 0)
         .unwrap();
@@ -6026,8 +6103,23 @@ async fn onboarding_preloaded_tape_can_return_to_home_and_be_assigned_and_valida
         .unwrap();
     library.enable_changer_pr();
     let topology = SimTopology::new();
-    attach_sim_library(&topology, &library, 10, &[None]);
-    let cluster = ClusterHarness::start_zero_library(catalog, topology.clone()).await;
+    for node in 1..=3 {
+        topology.attach_changer(node, "/dev/sg10", &library, node as u32, None);
+        let fixture = library.clone();
+        topology.attach_custom(node, "/dev/sg11", Some(drive.clone()), None, move || {
+            let transport = fixture.drive_as(0, node as u32);
+            if unload_fails {
+                transport.inject(Fault {
+                    opcode: opcode::LOAD_UNLOAD,
+                    action: FaultAction::HostError(3),
+                    after: 0,
+                    remaining: 0,
+                });
+            }
+            Ok(Box::new(transport))
+        });
+    }
+    let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology.clone()).await;
     let addr = cluster.follower_addr();
     let (status, admitted) = http_request(
         addr,
@@ -6067,6 +6159,60 @@ async fn onboarding_preloaded_tape_can_return_to_home_and_be_assigned_and_valida
     .await;
     assert_eq!(status, 202, "{queued}");
     let task_path = assert_task(operation);
+    if unload_fails {
+        let original_unload = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let (_, task) = http_request(addr, "GET", &task_path, &headers, None).await;
+                let execution = &task["execution"];
+                if execution["phase"] == "unloading" && execution["error"].is_string() {
+                    break execution["unload"].clone();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let root = cluster.shutdown_keep_data();
+        let restarted = ClusterHarness::start_from_fdb_in_dir(
+            root,
+            catalog,
+            topology.clone(),
+            Arc::new(|_| Ok(Vec::new())),
+            Some(&suffix),
+        )
+        .await;
+        let addr = restarted.follower_addr();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let (status, task) = http_request(addr, "GET", &task_path, &headers, None).await;
+                if status == 200 {
+                    assert_eq!(task["status"], "running", "{task}");
+                    let unload = &task["execution"]["unload"];
+                    assert_eq!(unload["command"], original_unload["command"]);
+                    assert_eq!(unload["settled"], false);
+                    if unload["claim"] != original_unload["claim"] {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (status, ready) =
+            http_request(addr, "GET", &format!("/readyz?library={serial}"), &[], None).await;
+        assert_eq!(status, 503, "{ready}");
+        assert_eq!(library.loaded_barcode(0).as_deref(), Some(barcode));
+        restarted.shutdown();
+        let log = topology.command_log();
+        let executed: Vec<_> = log[before..]
+            .iter()
+            .map(|(_, _, op)| *op)
+            .filter(|op| matches!(*op, opcode::LOAD_UNLOAD | opcode::MOVE_MEDIUM))
+            .collect();
+        assert_eq!(executed, [opcode::LOAD_UNLOAD]);
+        return;
+    }
     wait_for_admin_task(addr, &task_path, &headers, Duration::from_secs(20)).await;
     let (_, moved) = http_request(addr, "GET", &task_path, &headers, None).await;
     assert_eq!(moved["result"]["from"], map.dt_start);
