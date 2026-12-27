@@ -12,6 +12,7 @@ use crate::scsi::transport::{ScsiTransport, retry_unit_attention};
 // LTO-9 首次装带可能执行最长两小时的介质优化；实机 LE 的 LOAD 同样使用7200000ms。
 // IBM TS4300 Media optimization：不要用普通机械操作的五分钟限制中断初始化。
 const LOAD_TIMEOUT_MS: u32 = 7_200_000;
+pub(crate) const UNLOAD_TIMEOUT_MS: u32 = 300_000;
 
 /// LOG SENSE 响应缓冲区长度（大多数 log page ≤ 8 KiB）。
 const LOG_SENSE_BUF_LEN: usize = 8 * 1024;
@@ -338,7 +339,7 @@ impl<'a> TapeDrive<'a> {
         let cdb_bytes = cdb::load_unload(false);
         retry_unit_attention("UNLOAD", || {
             self.device
-                .execute_no_data(&cdb_bytes, 300_000)?
+                .execute_no_data(&cdb_bytes, UNLOAD_TIMEOUT_MS)?
                 .require_good()
         })?;
         info!("弹出完成");
@@ -348,7 +349,11 @@ impl<'a> TapeDrive<'a> {
     /// A durable caller handles ambiguous completion without reissuing the CDB.
     #[cfg(feature = "fdb")]
     pub(crate) fn set_threaded_once(&self, load: bool) -> Result<()> {
-        let timeout = if load { LOAD_TIMEOUT_MS } else { 300_000 };
+        let timeout = if load {
+            LOAD_TIMEOUT_MS
+        } else {
+            UNLOAD_TIMEOUT_MS
+        };
         self.device
             .execute_no_data(&cdb::load_unload(load), timeout)?
             .require_good()

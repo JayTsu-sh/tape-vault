@@ -1323,11 +1323,15 @@ pub(super) enum Phase {
         prior: Option<DeviceClaim>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prior_volume: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        prior_unassigned: bool,
     },
     Reading {
         volume: Uuid,
     },
     Idle,
+    /// A present cartridge has no managed volume or read owner.
+    UnassignedLoaded,
     Inspecting {
         volume: Uuid,
     },
@@ -1373,7 +1377,7 @@ impl Record {
             Phase::Fencing { prior_volume, .. } => {
                 prior_volume.or(self.recall_mount.map(|m| m.volume))
             }
-            Phase::Idle => None,
+            Phase::Idle | Phase::UnassignedLoaded => None,
         }
     }
 }
@@ -1516,6 +1520,7 @@ async fn legacy_fencing_without_dispatch_marker_cannot_reuse_only_the_prior_hold
             phase: Phase::Fencing {
                 prior: Some(prior),
                 prior_volume: None,
+                prior_unassigned: false,
             },
             identity_wait: false,
             recall_mount: None,
@@ -1574,6 +1579,7 @@ pub(crate) struct ReadFence {
     pub(crate) reclaim: bool,
     pub(crate) paused: bool,
     pub(crate) returning_source: bool,
+    pub(crate) may_retain_unassigned: bool,
 }
 
 fn reclaim_owner(original: Record, volume: Uuid, verified_pause: Option<Uuid>) -> Result<Record> {
@@ -1604,6 +1610,7 @@ fn paused_reclaim_takeover_requires_bound_label_before_draining() {
         phase: Phase::Fencing {
             prior: Some(DeviceClaim { node: 1, round: 41 }),
             prior_volume: Some(volume),
+            prior_unassigned: false,
         },
         densities: 1,
         write_densities: 1,
@@ -2293,7 +2300,12 @@ impl ManagedCatalog {
                                 &tr, ns, serial, route, drive,
                             )
                             .await?;
-                        let Phase::Fencing { prior, .. } = record.phase else {
+                        let Phase::Fencing {
+                            prior,
+                            prior_unassigned,
+                            ..
+                        } = record.phase
+                        else {
                             return Err(CatalogError::OwnerFenced);
                         };
                         finish_device_fence(&tr, ns, serial, drive, claim, prior).await?;
@@ -2303,6 +2315,10 @@ impl ManagedCatalog {
                             reclaim,
                             paused: record.identity_wait,
                             returning_source,
+                            may_retain_unassigned: prior_unassigned
+                                || library_registry::pending_onboard_at(&tr, serial)
+                                    .await?
+                                    .is_some_and(|onboard| onboard.namespace == ns),
                         })
                     }
                     .await,
@@ -2339,7 +2355,12 @@ impl ManagedCatalog {
                             let owner = current(&tr, &owner_key(ns, serial, device)).await?;
                             if !owner.is_some_and(|owner| {
                                 owner.claim == claim
-                                    && matches!(owner.phase, Phase::Idle | Phase::Reading { .. })
+                                    && matches!(
+                                        owner.phase,
+                                        Phase::Idle
+                                            | Phase::Reading { .. }
+                                            | Phase::UnassignedLoaded
+                                    )
                             }) {
                                 return Err(CatalogError::OwnerFenced);
                             }
@@ -2418,7 +2439,7 @@ impl ManagedCatalog {
                             ).await?,
                             Some(Record {
                                 claim: saved,
-                                phase: Phase::Reading { .. } | Phase::Inspecting { .. } | Phase::Idle,
+                                phase: Phase::Reading { .. } | Phase::Inspecting { .. } | Phase::Idle | Phase::UnassignedLoaded,
                                 ..
                             }) => {
                                 let prior = if saved.node == claim.node {
@@ -2457,7 +2478,13 @@ impl ManagedCatalog {
                             &key,
                             Record {
                                 claim,
-                                phase: Phase::Fencing { prior: plan.prior(), prior_volume: previous.and_then(Record::loaded_volume) },
+                                phase: Phase::Fencing {
+                                    prior: plan.prior(),
+                                    prior_volume: previous.and_then(Record::loaded_volume),
+                                    prior_unassigned: previous.is_some_and(|record| matches!(
+                                        record.phase, Phase::UnassignedLoaded | Phase::Fencing { prior_unassigned: true, .. }
+                                    )),
+                                },
                                 densities: 0,
                                 write_densities: 0,
                                 write_after_unix_ms: None,

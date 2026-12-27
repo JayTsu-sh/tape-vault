@@ -137,6 +137,7 @@ pub fn read_status(dev: &dyn ScsiTransport) -> Result<PrStatus> {
 /// 发现阶段区分首次读失败与已取得部分 PR 证据后的失败。
 pub(crate) fn read_discovery_status(
     dev: &dyn ScsiTransport,
+    observe_keys: impl FnOnce(&PrStatus),
 ) -> (Result<PrStatus>, bool, Option<PrStatus>) {
     let raw = match pr_in(dev, SA_IN_READ_KEYS) {
         Ok(raw) => raw,
@@ -146,6 +147,7 @@ pub(crate) fn read_discovery_status(
         Ok(keys) => keys,
         Err(e) => return (Err(e), false, None),
     };
+    observe_keys(&keys);
     let result = pr_in(dev, SA_IN_READ_RESERVATION).and_then(|raw| parse_reservation(&keys, &raw));
     match result {
         Ok(holder) => (Ok(PrStatus { holder, ..keys }), false, None),

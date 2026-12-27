@@ -293,6 +293,47 @@ fn submit_all(client: &FdbClient, requests: Vec<PathBuf>, wait: bool) -> Result<
     }
     Ok(())
 }
+fn resolve_homeslot_library(
+    client: &FdbClient,
+    control: &mut Client,
+    selector: &str,
+    id: Uuid,
+    logical: Option<Uuid>,
+) -> Result<(String, Option<Uuid>)> {
+    let response = control.libraries()?;
+    let libraries = response["items"].as_array().ok_or("带库清单无效")?;
+    if libraries
+        .iter()
+        .any(|entry| entry["library_serial"].as_str() == Some(selector))
+    {
+        return Ok((selector.to_owned(), logical));
+    }
+
+    let mut matches = None;
+    if logical.is_none_or(|logical| logical == id) {
+        let logical_id = id.to_string();
+        for entry in libraries {
+            let Some(namespace) = entry["namespace"].as_str() else {
+                continue;
+            };
+            let serial = entry["library_serial"].as_str().ok_or("带库序列号缺失")?;
+            match client.logical_library(serial, namespace.parse()?, &logical_id) {
+                Ok(_) if matches.is_some() => {
+                    return Err("带库选择器不唯一，请指定物理带库和 --logical-library".into());
+                }
+                Ok(_) => matches = Some((serial.to_owned(), Some(id))),
+                Err(ClientError::Rejected {
+                    status: 404,
+                    ref body,
+                }) if serde_json::from_str::<Value>(body)
+                    .is_ok_and(|value| value["error"] == "logical_library_not_found") => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    matches.ok_or_else(|| "未找到匹配的物理带库或逻辑带库 UUID".into())
+}
+
 fn run(
     client: &FdbClient,
     control: &mut Client,
@@ -315,7 +356,14 @@ fn run(
         let original = PreparedManagementRequest::load(&path)?;
         let v = original.value();
         if v["change"]["kind"] != action.kind()
-            || library.is_some_and(|s| v["library"] != s)
+            || library.is_some_and(|selector| {
+                v["library"] != selector
+                    && !(matches!(action, Action::Move { .. })
+                        && v["change"]["destination"] == "homeslot"
+                        && Uuid::parse_str(selector).is_ok_and(|id| {
+                            !id.is_nil() && v["change"]["logical_library"] == json!(id)
+                        }))
+            })
             || pool.is_some_and(|p| v["change"]["pool"] != p)
             || logical.is_some_and(|id| v["change"]["logical_library"] != json!(id))
         {
@@ -347,7 +395,20 @@ fn run(
         }
         _ => {}
     }
-    let library = super::pool::library_from_client(control, library)?;
+    let (library, logical) = match library {
+        Some(selector) if matches!(&action, Action::Move { location: Some(location), .. } if location == "homeslot") => {
+            match Uuid::parse_str(selector) {
+                Ok(id) if !id.is_nil() => {
+                    resolve_homeslot_library(client, control, selector, id, logical)?
+                }
+                _ => (selector.to_owned(), logical),
+            }
+        }
+        selector => (
+            super::pool::library_from_client(control, selector)?,
+            logical,
+        ),
+    };
     let (namespace, pool) = if let Some(selector) = pool {
         let (ns, p) = if let Some(logical) = logical {
             let context = client.management_context(&library)?;

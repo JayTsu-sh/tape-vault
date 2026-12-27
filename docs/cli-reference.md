@@ -275,7 +275,7 @@ ctl tape move TAPE001L8 -l LIBRARY_SERIAL -L ieslot \
   --request /var/lib/tape-client/move-ie.json
 ```
 
-上述为未分池带；已分池带必须附加所属 `-p POOL`。去 I/E 前已分池带须先设为 offline，策略操作见下一节。
+归槽时，`-l` 可填写物理带库序列号或逻辑带库 UUID。介质和驱动器尚未划分时，使用物理带库序列号并省略 `--logical-library`。已划分资源可以使用所属逻辑带库 UUID，或同时传入物理序列号和 `--logical-library UUID`。上述为未分池带；已分池带必须附加所属 `-p POOL`。去 I/E 前已分池带须先设为 offline，策略操作见下一节。
 
 `homeslot` 回到可信原存储槽，`ieslot` 移到可用 I/E 槽，不接受任意整数槽地址。执行前核验条码、实际位置、address map、home、目的槽空闲及当前所有权；已知 home 被占、无效或来源冲突时拒绝。move 不隐式分池或导入目录；从驱动器移出可能先执行正常关闭和退带。
 
@@ -502,9 +502,11 @@ FDB namespace 模式默认只读；显式提供 `--fdb-journal-dir` 才启用持
 
 生产配置按节点固定，带库按真实设备序列号绑定。`--fdb-metadata-readonly`、`--fdb-owner-readonly` 与 `--fdb-owner-writable` 分别对应不同服务能力。正常停止使用部署单位的 `systemctl stop tape-rs-physical.service`，由服务完成提交、退带和释放预留；停机宽限不是机械 CDB 超时。
 
-新增物理带库时，通过 `ltfsctl library discover` 只读发现候选物理带库，再用 `ltfsctl library onboard <CHANGER_SERIAL>` 提交幂等在线纳管并通过 `ltfsctl library onboard-status <CHANGER_SERIAL>` 查询进度与终态回执。部署步骤见[在线纳管物理带库](foundationdb.md#在线纳管物理带库)。
+新增物理带库时，通过 `ltfsctl library discover` 查看各节点可见的机械手与纳管候选，再用 `ltfsctl library onboard <CHANGER_SERIAL>` 提交幂等在线纳管并通过 `ltfsctl library onboard-status <CHANGER_SERIAL>` 查询进度与终态回执。部署步骤见[在线纳管物理带库](foundationdb.md#在线纳管物理带库)。
 
-脚本可使用 `ltfsctl library discover --json`。标准输出为一个 JSON 对象，包含候选库 `candidates` 和节点错误 `node_errors`。默认输出为表格。
+默认表格显示可见机械手、节点设备路径和探测状态。可见性来自 Linux sysfs，无需打开 SG 设备；序列号缺失时显示为未知。FDB 受管目录中的机械手显示为已纳管，未完成主动探测的机械手显示为待验证。各节点并发运行主动探测和 sysfs 枚举。主动探测失败时仍可返回该节点的 sysfs 观测。
+
+脚本可使用 `ltfsctl library discover --json`。JSON 保留 `candidates` 和 `node_errors`，并通过 `visible_changers` 返回 sysfs 观测（有记录时）。`candidates` 继续提供主动探测所得的未纳管候选库及纳管资格。主动探测仍受节点设备访问控制。表格的 `PR_STATUS` 列显示 `registered` 表示本集群已纳管，显示 `reserved` 表示未纳管带库探测到外部预留。只探测到外部注册键时显示 `外部注册`。`clear` 表示确认无占用，`unknown` 表示未确认。JSON `pr_status` 保留设备明细，包括 `holder_key`、`holder_type` 和 `keys`。提交 CLI 纳管时传入候选库的 `changer_serial`，服务会自动选择控制端口。
 
 ## 常用操作流程
 

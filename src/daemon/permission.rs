@@ -508,6 +508,44 @@ impl GuardedTransport {
         }
         Ok(pending)
     }
+
+    /// A stopped path can take time to revalidate. Enforce the caller's
+    /// submission deadline after that wait and the command registration.
+    #[cfg(feature = "fdb")]
+    pub(super) fn execute_no_data_before(
+        &self,
+        cdb: &[u8],
+        timeout_ms: u32,
+        submit_before: Instant,
+    ) -> Result<Option<ScsiResult>> {
+        if Instant::now() >= submit_before {
+            return Ok(None);
+        }
+        let mut pending = self.check_before_dispatch(cdb)?;
+        let command = self.begin_command(cdb, timeout_ms, None, Some(&mut pending))?;
+        if Instant::now() >= submit_before {
+            return Ok(None);
+        }
+        self.submit_no_data(cdb, timeout_ms, command).map(Some)
+    }
+
+    fn submit_no_data(
+        &self,
+        cdb: &[u8],
+        timeout_ms: u32,
+        command: Option<InFlightCommand<'_>>,
+    ) -> Result<ScsiResult> {
+        let result = self.inner.execute_no_data(cdb, timeout_ms);
+        #[cfg(feature = "fdb")]
+        if let Some(movement) = command.as_ref().filter(|c| c.moving) {
+            self.complete_interrupted_move(movement.deadline, cdb, &result);
+        }
+        self.check_completion(cdb, 0, &result);
+        let result = result?;
+        self.check(cdb)?;
+        drop(command);
+        Ok(result)
+    }
 }
 
 impl ScsiTransport for GuardedTransport {
@@ -545,16 +583,7 @@ impl ScsiTransport for GuardedTransport {
     fn execute_no_data(&self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult> {
         let mut pending = self.check_before_dispatch(cdb)?;
         let command = self.begin_command(cdb, timeout_ms, None, Some(&mut pending))?;
-        let result = self.inner.execute_no_data(cdb, timeout_ms);
-        #[cfg(feature = "fdb")]
-        if let Some(movement) = command.as_ref().filter(|c| c.moving) {
-            self.complete_interrupted_move(movement.deadline, cdb, &result);
-        }
-        self.check_completion(cdb, 0, &result);
-        let result = result?;
-        self.check(cdb)?;
-        drop(command);
-        Ok(result)
+        self.submit_no_data(cdb, timeout_ms, command)
     }
 
     fn execute_read(&self, cdb: &[u8], buf: &mut [u8], timeout_ms: u32) -> Result<ScsiResult> {
@@ -1249,6 +1278,53 @@ mod tests {
             };
             assert!(matches!(result, Err(TapeError::OwnershipLost { .. })));
         }
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn no_data_deadline_expired_during_path_wait_does_not_submit() {
+        struct DeadlinePath(Instant, Arc<AtomicBool>);
+        impl ScsiTransport for DeadlinePath {
+            fn identity(&self) -> &str {
+                "TEST"
+            }
+            fn wait_for_device_path(&self, _: Instant) -> Result<bool> {
+                self.1.store(true, Ordering::Release);
+                std::thread::sleep(
+                    self.0.saturating_duration_since(Instant::now()) + Duration::from_millis(1),
+                );
+                Ok(false)
+            }
+            fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+                panic!("expired submission must not issue a CDB");
+            }
+            fn execute_read(&self, _: &[u8], _: &mut [u8], _: u32) -> Result<ScsiResult> {
+                unreachable!()
+            }
+            fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+                unreachable!()
+            }
+        }
+        let permit = Arc::new(Permission::default());
+        assert!(permit.renew(1, Phase::Execution, Instant::now() + Duration::from_secs(5)));
+        let submit_before = Instant::now() + Duration::from_millis(200);
+        let waited = Arc::new(AtomicBool::new(false));
+        let guarded = GuardedTransport::new(
+            Box::new(DeadlinePath(submit_before, Arc::clone(&waited))),
+            Arc::clone(&permit),
+            1,
+        );
+        assert!(
+            guarded
+                .execute_no_data_before(&[0x92], 1000, submit_before)
+                .unwrap()
+                .is_none()
+        );
+        assert!(waited.load(Ordering::Acquire));
+        let state = permit.state.lock().unwrap();
+        let grant = state.as_ref().unwrap();
+        assert!(grant.commands.is_empty());
+        assert_eq!(grant.pending_paths, 0);
     }
 
     #[test]

@@ -1128,6 +1128,7 @@ impl ManagedCatalog {
             }
             let mut import=TapeImport{request,route,refresh:None,actor:actor.clone()};
             if task["status"]=="queued" {
+                management::moves::onboard_homes::require_returned_at(&tr, ns, serial, import.barcode()).await?;
                 let pool=decode_pool(import.pool(),&tr.get(&pool_key(route.route.namespace,import.pool()),false).await?.ok_or(CatalogError::Invalid("目标池不存在"))?)?;
                 require_pool_library(&tr,route.route.namespace,import.pool(),serial).await?;
                 reclaim::require_pool_write_at(&tr,route.route.namespace,import.pool()).await?;

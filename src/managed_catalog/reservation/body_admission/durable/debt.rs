@@ -247,7 +247,11 @@ impl IndexDebt {
             parents,
             file,
         };
-        let replayed = debt.replay(evidence, verified, base)?;
+        // The fingerprints above come from these exact immutable views.
+        // Replay the directory mutation and compare the complete result; no
+        // need to serialize the same two views again during fresh capture.
+        debt.validate_base(evidence, verified, base)?;
+        let replayed = debt.replay_delta(base)?;
         if replayed != *staged {
             return Err(CatalogError::Invalid("单文件索引欠账包含其他目录变化"));
         }
@@ -308,11 +312,27 @@ impl IndexDebt {
         verified: ActiveIndexIdentity,
         base: &LtfsIndex,
     ) -> Result<LtfsIndex> {
+        self.validate_base(evidence, verified, base)?;
+        if view_fingerprint(base)? != self.base_view {
+            return Err(CatalogError::Invalid("索引欠账基线或 UID 水位不符"));
+        }
+        let view = self.replay_delta(base)?;
+        if view_fingerprint(&view)? != self.after_view {
+            return Err(CatalogError::Corrupt("索引欠账原恢复目录指纹不同"));
+        }
+        Ok(view)
+    }
+
+    fn validate_base(
+        &self,
+        evidence: &DurableBodyEvidence,
+        verified: ActiveIndexIdentity,
+        base: &LtfsIndex,
+    ) -> Result<()> {
         self.validate(evidence)?;
         let original = &evidence.admission;
         if verified != original.index
             || base.incremental != verified.incremental
-            || view_fingerprint(base)? != self.base_view
             || base.volume_uuid != original.index.volume_uuid
             || base.generation != original.index.generation
             || base.self_location != original.index.location
@@ -321,6 +341,13 @@ impl IndexDebt {
         {
             return Err(CatalogError::Invalid("索引欠账基线或 UID 水位不符"));
         }
+        Ok(())
+    }
+
+    // Both callers validate the base first. Fresh capture computes the two
+    // fingerprints and compares the reconstruction to the exact staged view.
+    // Persisted replay separately verifies both fingerprints.
+    fn replay_delta(&self, base: &LtfsIndex) -> Result<LtfsIndex> {
         let mut view = base.clone();
         let mut directory = &mut view.root;
         let mut new_uids = Vec::new();
@@ -370,9 +397,6 @@ impl IndexDebt {
         }
         directory.files.push(self.file.clone());
         view.highest_file_uid = self.after_uid;
-        if view_fingerprint(&view)? != self.after_view {
-            return Err(CatalogError::Corrupt("索引欠账原恢复目录指纹不同"));
-        }
         Ok(view)
     }
 
@@ -705,7 +729,14 @@ fn digest_root(receipt: &CommitReceipt, digests: &[[u8; 32]]) -> Result<[u8; 32]
 // Fingerprint the complete materialized logical base in a streaming fashion.
 // This is distinct from the verified physical XML/construct SHA in the
 // original admission. Neither can be substituted for the other.
+#[cfg(test)]
+thread_local! {
+    static VIEW_FINGERPRINT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn view_fingerprint(index: &LtfsIndex) -> Result<[u8; 32]> {
+    #[cfg(test)]
+    VIEW_FINGERPRINT_CALLS.with(|calls| calls.set(calls.get() + 1));
     let loc =
         |location: crate::ltfs::index::IndexLocation| (location.partition, location.start_block);
     let mut hash = Sha256::new();
@@ -2009,12 +2040,31 @@ mod tests {
             .require_written(&volume, &path, &prepared.receipt)
             .unwrap();
         let (evidence, debt) = IndexDebt::confirm(written, &mut volume, &digests).unwrap();
+        let before = VIEW_FINGERPRINT_CALLS.with(std::cell::Cell::get);
+        let captured = IndexDebt::capture(
+            &evidence,
+            admission.index,
+            volume.index(),
+            volume.staged_index(),
+            &digests,
+        )
+        .unwrap();
+        assert_eq!(captured, debt);
+        assert_eq!(
+            VIEW_FINGERPRINT_CALLS.with(std::cell::Cell::get) - before,
+            2
+        );
         let bytes = debt.encode(&evidence).unwrap();
         assert_ne!(key_for(&intent), evidence.key());
         let decoded = IndexDebt::decode(&evidence, &bytes).unwrap();
+        let before = VIEW_FINGERPRINT_CALLS.with(std::cell::Cell::get);
         let replayed = decoded
             .replay(&evidence, admission.index, volume.index())
             .unwrap();
+        assert_eq!(
+            VIEW_FINGERPRINT_CALLS.with(std::cell::Cell::get) - before,
+            2
+        );
         assert_eq!(replayed.root, volume.staged_index().root);
         assert_eq!(
             replayed.highest_file_uid,

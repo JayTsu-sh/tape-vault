@@ -75,6 +75,10 @@ pub(super) struct UnloadCheck {
 }
 
 impl UnloadCheck {
+    const FRESH_MICROS: i64 = 1_000_000;
+    pub(super) const FRESH_FOR: std::time::Duration =
+        std::time::Duration::from_micros(Self::FRESH_MICROS as u64);
+
     pub(super) fn pending(command: Uuid) -> Self {
         Self {
             command,
@@ -86,8 +90,39 @@ impl UnloadCheck {
     // Both actors use the same FDB version domain. No cross-node wall clock
     // can cause an expired grant to become valid again.
     pub(super) fn current_owner(self, version: i64) -> Option<DeviceClaim> {
-        let age = version.checked_sub(self.verified_version?)?;
-        self.verified_by.filter(|_| (0..1_000_000).contains(&age))
+        self.fresh_owner(version, false).map(|(owner, _)| owner)
+    }
+
+    // Untagged versions on old unassigned-home grants were taken after
+    // capture. Old consumers see the tagged version as expired or overflow.
+    // Shared I/E continues to use the original nonnegative version domain.
+    pub(super) fn encode_sample_version(sampled: i64) -> Option<i64> {
+        i64::MIN
+            .checked_add(sampled)
+            .filter(|encoded| *encoded <= -Self::FRESH_MICROS)
+    }
+
+    pub(super) fn fresh_owner(
+        self,
+        version: i64,
+        unassigned: bool,
+    ) -> Option<(DeviceClaim, std::time::Duration)> {
+        let stored_version = self.verified_version?;
+        let sampled = match unassigned {
+            true if stored_version <= -Self::FRESH_MICROS => {
+                stored_version.checked_sub(i64::MIN)?
+            }
+            false if stored_version >= 0 => stored_version,
+            _ => return None,
+        };
+        Some((self.verified_by?, Self::remaining(sampled, version)?))
+    }
+
+    pub(super) fn remaining(sampled: i64, version: i64) -> Option<std::time::Duration> {
+        let age = u64::try_from(version.checked_sub(sampled)?).ok()?;
+        Self::FRESH_FOR
+            .checked_sub(std::time::Duration::from_micros(age))
+            .filter(|remaining| !remaining.is_zero())
     }
 }
 
@@ -367,6 +402,23 @@ mod tests {
         assert_eq!(check.current_owner(2000), Some(owner));
         assert_eq!(check.current_owner(1_001_999), Some(owner));
         assert_eq!(check.current_owner(1_002_000), None);
+        assert_eq!(check.fresh_owner(2000, true), None);
+
+        let tagged = UnloadCheck::encode_sample_version(2000).unwrap();
+        check.verified_version = Some(tagged);
+        assert_eq!(check.current_owner(2000), None);
+        assert_eq!(check.fresh_owner(1999, true), None);
+        assert_eq!(
+            check.fresh_owner(1_001_999, true),
+            Some((owner, std::time::Duration::from_micros(1)))
+        );
+        assert_eq!(check.fresh_owner(1_002_000, true), None);
+        // Older consumers subtract the persisted version directly.
+        assert!(0_i64.checked_sub(tagged).is_none_or(|age| age >= 1_000_000));
+        assert!(2000_i64.checked_sub(tagged).is_none());
+        assert_eq!(UnloadCheck::encode_sample_version(-1), None);
+        assert_eq!(UnloadCheck::encode_sample_version(i64::MAX), None);
+
         check.verified_version = None;
         assert_eq!(check.current_owner(2000), None);
     }

@@ -298,7 +298,7 @@ enum LibraryCmd {
         #[command(flatten)]
         output: inventory::ListOutput,
     },
-    /// 跨节点只读扫描尚未纳管的候选物理带库
+    /// 跨节点只读发现可见机械手和纳管候选库
     Discover {
         #[command(flatten)]
         output: inventory::ListOutput,
@@ -335,9 +335,6 @@ struct LibraryOnboardArgs {
     /// 带库显示名称（可选）
     #[arg(long)]
     name: Option<String>,
-    /// 首次纳管的 FC 目标端口 WWPN（可选）
-    #[arg(long)]
-    changer_target_port: Option<String>,
     /// 启用阻塞后的自动续跑（首次纳管缺省关闭）
     #[arg(long)]
     auto_resume: bool,
@@ -1001,7 +998,7 @@ fn main() {
                     &cmd.changer_serial,
                     LibraryOnboardOptions {
                         name: cmd.name,
-                        changer_target_port: cmd.changer_target_port,
+                        changer_target_port: None,
                         auto_resume: cmd.auto_resume.then_some(true),
                     },
                 )?;

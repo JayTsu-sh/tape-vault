@@ -73,8 +73,8 @@ pub(crate) use control::management::handoff::drive::{
     DeviceAcquireEvidence, DeviceAcquireWork, DeviceReleaseWork,
 };
 pub(crate) use control::management::moves::{
-    ChangerMove, DriveMoveRecovery, LegacyMoveReconciliation, RejectedUnload, UnloadAdmission,
-    UnloadHold,
+    ChangerMove, DriveMoveRecovery, LegacyMoveReconciliation, OnboardHome, RejectedUnload,
+    UnloadAdmission, UnloadAdmissionOutcome, UnloadHold, UnloadObservation,
 };
 pub(crate) use control::management::shared_ie::{
     CleanupReason, DispatchPhase, DoorDecision, DoorPhase, DoorRequest, DoorScope,
