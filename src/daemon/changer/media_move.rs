@@ -206,7 +206,13 @@ impl Worker {
             let revision = active.device.changer_inventory_revision();
             let snapshot = self.capture_inventory(active, permit)?;
             let ready = snapshot
-                .plan(request, Some(plan), None, &job.shared_ie_addresses)
+                .plan(
+                    request,
+                    Some(plan),
+                    job.onboard_home.as_ref(),
+                    None,
+                    &job.shared_ie_addresses,
+                )
                 .is_ok_and(|fresh| {
                     fresh.source == plan.source && fresh.destination == plan.destination
                 });
@@ -420,6 +426,7 @@ impl Worker {
             match snapshot.plan(
                 request,
                 job.home.as_ref(),
+                job.onboard_home.as_ref(),
                 job.resources.as_ref(),
                 &job.shared_ie_addresses,
             ) {

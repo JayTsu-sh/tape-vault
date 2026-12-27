@@ -9,6 +9,8 @@ pub(crate) use drive::{
 };
 mod legacy_reconciliation;
 pub(crate) use legacy_reconciliation::LegacyMoveReconciliation;
+pub(in crate::managed_catalog::control) mod onboard_homes;
+pub(crate) use onboard_homes::OnboardHome;
 mod plan;
 pub(in crate::managed_catalog) use drive::require_move_drive_record;
 pub(super) use drive::require_prepare_at;
@@ -293,7 +295,7 @@ pub(in crate::managed_catalog::control) async fn home_claims_in(
         return Ok(Vec::new());
     }
     let prefix = home_prefix(ns, serial);
-    let mut claims = Vec::new();
+    let mut claims = onboard_homes::claims_in(tr, ns, serial, slots).await?;
     let mut after = None;
     loop {
         let page = read_page(tr, &prefix, after.as_deref(), 100, false).await?;
@@ -613,9 +615,16 @@ async fn require_move_scope(
     request: &ManagementRequest,
     plan: &MovePlan,
 ) -> Result<()> {
-    if unscoped_home_request(request)
-        && logical_libraries::logical_business_enabled_at(tr, serial).await?
+    let physical_home = unscoped_home_request(request);
+    if physical_home
+        && let Some(home) = onboard_homes::home_at(tr, ns, serial, &plan.barcode).await?
+        && !home.matches_plan(plan)
     {
+        return Err(CatalogError::Invalid(
+            "归槽计划与纳管时指派的原驱动器或槽位不符",
+        ));
+    }
+    if physical_home && logical_libraries::logical_business_enabled_at(tr, serial).await? {
         let source = plan
             .source
             .drive_serial
@@ -846,6 +855,7 @@ pub(crate) struct ChangerMove {
     pub(crate) drive_return: Option<shared_ie::DriveReturnBinding>,
     pub(crate) execution: Option<MoveExecution>,
     pub(crate) home: Option<MovePlan>,
+    pub(crate) onboard_home: Option<OnboardHome>,
     pub(crate) resources: Option<crate::logical_library::LogicalLibraryResources>,
     pub(crate) shared_ie_addresses: Vec<u16>,
 }
@@ -960,6 +970,11 @@ impl ManagedCatalog {
             let request = ManagementRequest::parse(task["request"].clone())?;
             let execution = MoveExecution::parse(task["execution"].clone(), &request)?;
             let drive_return = shared_ie::drive_return_binding_at(&tr, serial, &request).await?;
+            let onboard_home = if unscoped_home_request(&request) {
+                onboard_homes::home_at(&tr, ns, serial, &execution.plan.barcode).await?
+            } else {
+                None
+            };
             let recall_mount = if execution.unload_settled() {
                 drive::settled_owner_at(&tr, ns, serial, &execution)
                     .await?
@@ -977,6 +992,7 @@ impl ManagedCatalog {
                 drive_return,
                 execution: Some(execution),
                 home: None,
+                onboard_home,
                 resources: None,
                 shared_ie_addresses: Vec::new(),
             }));
@@ -996,6 +1012,11 @@ impl ManagedCatalog {
             .as_str()
             .expect("barcode");
         let home = home_at(&tr, ns, serial, barcode).await?;
+        let onboard_home = if unscoped_home_request(&request) {
+            onboard_homes::home_at(&tr, ns, serial, barcode).await?
+        } else {
+            None
+        };
         let resources = if unscoped_home_request(&request) {
             // First planning still captures fresh inventory. The preparation
             // transaction rechecks the exact drive and home resource claims.
@@ -1012,6 +1033,7 @@ impl ManagedCatalog {
             drive_return,
             execution: None,
             home,
+            onboard_home,
             resources,
             shared_ie_addresses,
         }))
@@ -1877,6 +1899,7 @@ impl ManagedCatalog {
                                 // Keeping the move's reservation would block allocating
                                 // this unassigned tape and storage slot to a logical library.
                                 clear_home_at(&tr, ns, serial, &plan.barcode);
+                                onboard_homes::release_at(&tr, ns, serial, plan).await?;
                             }
                         }
                         task["status"] = json!("succeeded");

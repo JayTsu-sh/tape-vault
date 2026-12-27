@@ -593,23 +593,42 @@ pub(super) async fn eligible_homes(
             candidates.push(address);
         }
     }
+    if let HomeSearch::First(Some(preferred)) = search
+        && let Ok(index) = candidates.binary_search(&preferred)
+    {
+        candidates[..=index].rotate_right(1);
+    }
+    let limit = if matches!(search, HomeSearch::First(_)) {
+        1
+    } else {
+        candidates.len()
+    };
+    available_storage_homes(tr, ns, serial, logical, &candidates, limit).await
+}
+
+pub(in crate::managed_catalog::control) async fn available_storage_homes(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    logical: Option<Uuid>,
+    candidates: &[u16],
+    limit: usize,
+) -> Result<Vec<u16>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     // Both claim indexes are keyed by barcode. Scan each once for this transaction.
     let (native, managed) = tokio::try_join!(
-        native_device::home_claims_in(tr, ns, serial, &candidates),
-        moves::home_claims_in(tr, ns, serial, &candidates),
+        native_device::home_claims_in(tr, ns, serial, candidates),
+        moves::home_claims_in(tr, ns, serial, candidates),
     )?;
     let claims: BTreeSet<_> = native
         .into_iter()
         .chain(managed)
         .map(|(addr, _)| addr)
         .collect();
-    if let HomeSearch::First(Some(preferred)) = search
-        && let Ok(index) = candidates.binary_search(&preferred)
-    {
-        candidates[..=index].rotate_right(1);
-    }
     let mut homes = Vec::new();
-    for address in candidates {
+    for &address in candidates {
         if !claims.contains(&address)
             && tr
                 .get(&physical_key(serial, b'h', &address.to_be_bytes()), false)
@@ -624,7 +643,7 @@ pub(super) async fn eligible_homes(
             match selected_pool::require_home_available(tr, ns, serial, address, None).await {
                 Ok(()) => {
                     homes.push(address);
-                    if matches!(search, HomeSearch::First(_)) {
+                    if homes.len() == limit {
                         break;
                     }
                 }

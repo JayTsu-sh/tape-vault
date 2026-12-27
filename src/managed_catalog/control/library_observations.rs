@@ -2070,7 +2070,8 @@ impl ManagedCatalog {
                         }
                         crate::managed_catalog::library_registry::require_device_onboard_advance_at(&tr,serial,serial).await?;
                         use crate::managed_catalog::library_registry as registry;
-                        if registry::pending_onboard_at(&tr,serial).await?.is_some() {
+                        let onboarding = registry::pending_onboard_at(&tr,serial).await?.is_some();
+                        if onboarding {
                             let raw=tr.get(&registry::library_key(serial),false).await?.ok_or(CatalogError::OwnerFenced)?;
                             let library=registry::decode_library(&raw)?;
                             if !library.device_models.get(serial).is_some_and(|(vendor, product)| {
@@ -2099,6 +2100,11 @@ impl ManagedCatalog {
                             )
                             .await
                             .map_err(notifications::atomic_error)?;
+                        }
+                        if onboarding {
+                            management::moves::onboard_homes::record_at(&tr, ns, serial, value, rows)
+                                .await
+                                .map_err(notifications::atomic_error)?;
                         }
                         record_inventory(&tr, serial, ns, claim.round, value, CHANGER_INVENTORY, InventoryElements::Captured(placements))
                             .await
