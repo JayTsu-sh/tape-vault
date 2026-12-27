@@ -495,6 +495,7 @@ async fn verify_independent_worker_fault(
             .body(Body::from(content.to_vec()))
             .unwrap()
     };
+    let healthy_before = healthy_trace.lock().unwrap().len();
     assert_eq!(
         s3.call(s3_put("file-1", &previous)).await.unwrap().status(),
         200
@@ -601,11 +602,26 @@ async fn verify_independent_worker_fault(
     }
     // Healthy independent work publishes while both predecessor and same-key
     // dependent are still outstanding. The dependent cannot write or publish.
+    let independent_before = healthy_trace.lock().unwrap().len();
+    assert!(
+        healthy_trace.lock().unwrap()[healthy_before..independent_before]
+            .iter()
+            .filter(|&&op| op == opcode::WRITE_6)
+            .count()
+            >= 2
+    );
     tokio::select! {
         _ = &mut predecessor => panic!("predecessor completed without its suffix"),
         _ = &mut dependent => panic!("dependent completed before predecessor settled"),
         result = s3.call(s3_put("file-4", &independent)) => assert_eq!(result.unwrap().status(), 200),
     }
+    assert!(
+        healthy_trace.lock().unwrap()[independent_before..]
+            .iter()
+            .filter(|&&op| op == opcode::WRITE_6)
+            .count()
+            >= 2
+    );
     let response = native.call(progress_request(&originals[2])).await.unwrap();
     let bytes = axum::body::to_bytes(response.into_body(), 8192)
         .await
@@ -627,6 +643,7 @@ async fn verify_independent_worker_fault(
     assert_eq!(progress["phase"], "pending");
     assert_eq!(progress["retry_allowed"], false);
     // Failed-volume requests and original replay cannot reissue media CDBs.
+    let failed_commands = failed_trace.lock().unwrap().clone();
     for original in &originals {
         assert!(
             !native
@@ -637,6 +654,7 @@ async fn verify_independent_worker_fault(
                 .is_success()
         );
     }
+    assert_eq!(*failed_trace.lock().unwrap(), failed_commands);
     for (original, expected_phase) in originals.iter().zip(["pending", "ready", "ready"]) {
         let response = native.call(progress_request(original)).await.unwrap();
         assert_eq!(response.status(), 202);
@@ -706,6 +724,11 @@ async fn verify_independent_worker_fault(
         .owner
         .unwrap();
     assert_eq!(resident.volume, *failed_volume);
+    let original_claim = DeviceClaim {
+        node: 1,
+        round: 101,
+    };
+    assert_eq!(resident.claim, original_claim);
     for node in [1, 2] {
         assert!(
             catalog
@@ -715,11 +738,8 @@ async fn verify_independent_worker_fault(
         );
     }
     assert_eq!(media[0].loaded_barcode(0).as_deref(), Some("DR0001L8"));
-    let key = DeviceClaim {
-        node: 1,
-        round: 101,
-    }
-    .reservation();
+    assert_eq!(*failed_trace.lock().unwrap(), failed_commands);
+    let key = original_claim.reservation();
     reservation::verify_holder(&media[0].drive_as(0, 1), key).unwrap();
     let commands = failed_trace.lock().unwrap();
     let commands = &commands[before..];
@@ -730,13 +750,4 @@ async fn verify_independent_worker_fault(
     assert!(!commands.contains(&opcode::WRITE_FILEMARKS_6));
     assert!(!commands.contains(&opcode::LOAD_UNLOAD));
     assert!(!commands.contains(&opcode::PERSISTENT_RESERVE_OUT));
-    assert!(
-        healthy_trace
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|&&op| op == opcode::WRITE_6)
-            .count()
-            >= 2
-    );
 }
