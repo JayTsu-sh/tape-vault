@@ -2698,6 +2698,7 @@ pub(crate) async fn fixture_http_cold_range_resume(
         library: control.serial.clone(),
         drive: owner.drive.clone(),
         context: context.clone(),
+        read_control: Some(control.clone()),
     };
     let catalog = control.catalog.clone();
     let serial = control.serial.clone();
@@ -3033,6 +3034,7 @@ pub(crate) async fn fixture_http_deferred_singleton(
         library: control.serial.clone(),
         drive: owner.drive.clone(),
         context: context.clone(),
+        read_control: Some(control.clone()),
     };
     let catalog = control.catalog.clone();
     let serial = control.serial.clone();

@@ -344,7 +344,7 @@ impl ManagedCatalog {
                             )
                             .await?;
                             if let Some(volume) = owner.as_ref().and_then(|owner| owner.loaded_volume()) {
-                                volume_write_binding::require_deferred_release_at(&tr, ns, volume).await?;
+                                volume_write_binding::require_deferred_release_work_at(&tr, ns, volume).await?;
                             }
                             match owner.map(|record| record.phase) {
                                 Some(Phase::UnassignedLoaded) => {

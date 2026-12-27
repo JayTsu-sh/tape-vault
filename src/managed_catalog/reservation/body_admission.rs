@@ -561,6 +561,14 @@ pub(in crate::managed_catalog) async fn require_no_deferred_at(
     {
         return Err(CatalogError::PoolBusy);
     }
+    require_no_deferred_body_at(tr, namespace, volume).await
+}
+
+pub(in crate::managed_catalog) async fn require_no_deferred_body_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    volume: Uuid,
+) -> Result<()> {
     let prefix = volume_prefix_for(namespace, volume);
     let rows = read_page(tr, &prefix, None, 2, false).await?;
     match rows.items.as_slice() {

@@ -997,7 +997,10 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
     let hook: LockDevicesHook = Arc::new(move |cfg| {
         if cfg.changer_serial == target {
             entered.try_send(()).unwrap();
-            let result = paused.lock().unwrap().recv_timeout(Duration::from_secs(180));
+            let result = paused
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(180));
             assert!(
                 matches!(result, Err(mpsc::RecvTimeoutError::Disconnected)),
                 "A 读写超时"

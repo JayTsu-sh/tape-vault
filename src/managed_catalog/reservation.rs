@@ -30,7 +30,7 @@ pub(in crate::managed_catalog) use body_admission::{
     require_deferred_maintenance_history_at, require_history_plan_at,
 };
 pub(in crate::managed_catalog) use body_admission::{
-    require_no_deferred_at, require_no_live_frontier_at,
+    require_no_deferred_at, require_no_deferred_body_at, require_no_live_frontier_at,
 };
 
 #[cfg(feature = "fdb")]

@@ -1025,6 +1025,7 @@ mod tests {
                 client_addrs: Default::default(),
                 wait_timeout: Duration::from_secs(10),
             }),
+            read_control: None,
         };
         let registry = http::DynamicLibraryRegistry::from_static(
             BTreeMap::from([(serial.clone(), route)]),

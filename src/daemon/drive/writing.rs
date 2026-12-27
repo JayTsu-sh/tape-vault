@@ -625,7 +625,10 @@ impl Worker {
             // A previous physical attempt must be reconciled by its owner.
             return Err(ReadError::Lost("原上传已有持久化写带记录，等待恢复".into()));
         }
-        let owner = active.owner.as_ref().expect("matched deferred upload volume");
+        let owner = active
+            .owner
+            .as_ref()
+            .expect("matched deferred upload volume");
         let mut admission = super::super::executor::DeviceActivityAdmission::begin(control, owner)
             .await
             .map_err(|error| ReadError::Busy(error.to_string()))?;
@@ -660,7 +663,8 @@ impl Worker {
                 .try_recv()
                 .map_err(|error| ReadError::Failed(error.to_string()))?
                 .map(|_| ())
-        }.await;
+        }
+        .await;
         admission.set_commands_confirmed(active.device.commands_confirmed());
         result
     }
@@ -788,9 +792,10 @@ impl Worker {
         let mut admission = if force {
             None
         } else {
-            let mut admission = super::super::executor::DeviceActivityAdmission::begin(control, &owner)
-                .await
-                .map_err(catalog)?;
+            let mut admission =
+                super::super::executor::DeviceActivityAdmission::begin(control, &owner)
+                    .await
+                    .map_err(catalog)?;
             admission.set_commands_confirmed(false);
             Some(admission)
         };
@@ -894,7 +899,8 @@ impl Worker {
                 );
             }
             Ok(())
-        }.await;
+        }
+        .await;
         if let Some(admission) = &mut admission {
             admission.set_commands_confirmed(active.device.commands_confirmed());
         }
@@ -982,12 +988,13 @@ impl Worker {
                         )
                         .await?
                     else {
-                        active.deferred_session = volume.into_deferred_session().map(|mut session| {
-                            if let Some((files, bytes)) = usage {
-                                session.record_first_group_usage(files, bytes);
-                            }
-                            Box::new(session)
-                        });
+                        active.deferred_session =
+                            volume.into_deferred_session().map(|mut session| {
+                                if let Some((files, bytes)) = usage {
+                                    session.record_first_group_usage(files, bytes);
+                                }
+                                Box::new(session)
+                            });
                         return Ok(None);
                     };
                     checked.verify_proof()?;
@@ -1034,7 +1041,8 @@ impl Worker {
                 started.elapsed().as_micros()
             );
             Ok(true)
-        }.await;
+        }
+        .await;
         admission.set_commands_confirmed(active.device.commands_confirmed());
         result
     }

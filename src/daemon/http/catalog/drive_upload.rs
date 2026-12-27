@@ -142,7 +142,11 @@ async fn write_inner(
     mut request: Request,
     drives: &[DriveHandle],
     _budget: crate::daemon::media_read::ReadStorageBudget,
-    range_permit: Option<(OwnedSemaphorePermit, UploadWindow, tokio::sync::oneshot::Sender<()>)>,
+    range_permit: Option<(
+        OwnedSemaphorePermit,
+        UploadWindow,
+        tokio::sync::oneshot::Sender<()>,
+    )>,
 ) -> Response {
     let range_only = range_permit.is_some();
     let serial = &intent.library_serial;
@@ -254,10 +258,11 @@ async fn write_inner(
     let catalog = ctx.catalog.clone();
     let context = drive.context.clone();
     let timeout = context.wait_timeout;
-    let admission = match DeviceActivityAdmission::begin_on_route(&catalog, serial, route, &owner).await {
-        Ok(admission) => admission,
-        Err(error) => return catalog_error(error),
-    };
+    let admission =
+        match DeviceActivityAdmission::begin_on_route(&catalog, serial, route, &owner).await {
+            Ok(admission) => admission,
+            Err(error) => return catalog_error(error),
+        };
     let work = tokio::spawn(async move {
         let _permit = permit;
         write_local(
@@ -377,7 +382,9 @@ async fn write_local(
         at: std::time::Instant::now(),
     };
     if let Some(admitted) = admitted {
-        admitted.send(()).map_err(|_| ReadError::Busy("区间会话协商已取消".into()))?;
+        admitted
+            .send(())
+            .map_err(|_| ReadError::Busy("区间会话协商已取消".into()))?;
     }
     let (source, sender) = match window {
         Some(window) => WriteBody::stream_with_window(window),
