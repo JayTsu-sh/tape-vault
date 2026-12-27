@@ -4,14 +4,16 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::TcpListener;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use tape_rs::client::Client;
 use tape_rs::daemon::discovery::{
     DiscoveryFilter, NodeDeviceDiscovery, NodeDiscoveryReport, SimTopology,
 };
-use tape_rs::daemon::http::discover::{ClusterDiscoveryResponse, DiscoverConfig, discover_router};
+use tape_rs::daemon::http::discover::{
+    ClusterDiscoveryResponse, DiscoverConfig, aggregate_cluster_discovery, discover_router,
+};
 use tape_rs::error::Result;
 use tape_rs::scsi::cdb::opcode;
 use tape_rs::scsi::onboarding_test_fixture::{Fault, FaultAction, SimLibrary};
@@ -60,6 +62,95 @@ fn fetch_discover(addr: &str) -> ClusterDiscoveryResponse {
         .admin_get("/admin/libraries/discover")
         .expect("GET /admin/libraries/discover 应返回 200 OK");
     serde_json::from_value(value).expect("响应应符合 ClusterDiscoveryResponse 结构")
+}
+
+fn attach_blocked_path(
+    topology: &SimTopology,
+    serial: Option<String>,
+    port: Option<&str>,
+) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    topology.attach_custom(1, "/dev/sg0", serial, port, move || {
+        started_tx.send(()).unwrap();
+        let _ = release_rx.lock().unwrap().recv();
+        Err(tape_rs::error::TapeError::NotReady("模拟路径不可用".into()))
+    });
+    (started_rx, release_tx)
+}
+
+fn discover_with_blocked_path(
+    topology: &SimTopology,
+    started_rx: mpsc::Receiver<()>,
+    release_tx: mpsc::Sender<()>,
+) -> NodeDiscoveryReport {
+    let (report_tx, report_rx) = mpsc::channel();
+    let discovery = topology.discovery_for(1);
+    let budget = Duration::from_secs(1);
+    let worker = std::thread::spawn(move || {
+        let report = discovery.discover_until(&DiscoveryFilter::default(), Instant::now() + budget);
+        report_tx.send(report).unwrap();
+    });
+    let started = started_rx.recv_timeout(Duration::from_secs(2));
+    let report = report_rx.recv_timeout(Duration::from_secs(2));
+    let _ = release_tx.send(());
+    worker.join().unwrap();
+
+    started.expect("先开始探测故障路径");
+    report.expect("故障路径仍阻塞时应返回健康设备").unwrap()
+}
+
+#[test]
+fn node_discovery_reports_healthy_devices_while_an_earlier_path_is_blocked() {
+    let library = SimLibrary::with_serials("CH-HEALTHY", vec!["DR-HEALTHY".into()], 4, 1);
+    library.enable_changer_pr();
+    let topology = SimTopology::new();
+    let (started, release) = attach_blocked_path(&topology, None, None);
+    topology.attach_changer(1, "/dev/sg1", &library, 1, None);
+    topology.attach_drive(1, "/dev/sg2", &library, 0, 1, None);
+
+    let report = discover_with_blocked_path(&topology, started, release);
+    assert_eq!(report.changers.len(), 1);
+    assert_eq!(report.changers[0].serial, "CH-HEALTHY");
+    assert_eq!(report.changers[0].dvcid_drive_serials, ["DR-HEALTHY"]);
+    assert!(report.changers[0].pr.is_clear());
+    assert_eq!(report.drives.len(), 1);
+    assert_eq!(report.drives[0].serial, "DR-HEALTHY");
+    assert!(report.drives[0].pr.is_clear());
+    assert_eq!(report.unresolved_devices.len(), 1);
+    assert_eq!(report.unresolved_devices[0].device_path, "/dev/sg0");
+}
+
+#[test]
+fn timed_out_confirmed_fc_alias_remains_visible_and_blocks_onboarding() {
+    const PRIMARY_PORT: &str = "0x500507630f001111";
+    const ALTERNATE_PORT: &str = "0x500507630f002222";
+    let library = SimLibrary::with_serials("CH-FC", vec!["DR-FC".into()], 4, 1);
+    library.enable_changer_pr();
+    let topology = SimTopology::new();
+    topology.attach_changer(1, "/dev/sg1", &library, 1, Some(PRIMARY_PORT));
+    let (started, release) =
+        attach_blocked_path(&topology, Some("CH-FC".into()), Some(ALTERNATE_PORT));
+    topology.attach_drive(1, "/dev/sg2", &library, 0, 1, None);
+
+    let report = discover_with_blocked_path(&topology, started, release);
+    let result = aggregate_cluster_discovery(vec![(1, None, report)], vec![], &BTreeSet::new());
+    let candidate = &result.candidates[0];
+    assert_eq!(candidate.changer_serial, "CH-FC");
+    assert_eq!(candidate.drive_serials, ["DR-FC"]);
+    let alternate = candidate.nodes[0]
+        .changer_path_details
+        .iter()
+        .find(|path| path.fc_target_port.as_deref() == Some(ALTERNATE_PORT))
+        .expect("已核实归属的备用路径应保留在候选库报告中");
+    assert!(alternate.dvcid_error.is_some());
+    assert!(!alternate.dvcid_unavailable);
+    assert!(alternate.pr.as_ref().unwrap().error.is_some());
+    assert!(!alternate.pr_unavailable);
+    assert!(!candidate.eligible);
+    #[cfg(feature = "fdb")]
+    assert!(tape_rs::daemon::http::onboard::validate_preflight(&result, "CH-FC", None).is_err());
 }
 
 #[test]
