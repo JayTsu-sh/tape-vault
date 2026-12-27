@@ -18,7 +18,7 @@ HTTP 客户端可直接发送空正文的 `POST /libraries/SERIAL/admin/library/
 
 兼容客户端可以继续提交包含 `version`、`library`、`namespace`、`epoch`、`operation` 和 `change: {"kind":"library-rescan"}` 的完整 JSON，并携带 `x-tapers-catalog-namespace`。同一原请求返回原任务及原回执，新的完整请求也受同库在途检查约束。
 
-所有扫描受理节点升级后，同库单任务限制才对集群所有入口生效。升级前已登记的扫描任务沿原队列执行。元数据只读入口允许查询任务，提交由 owner 服务受理。 元数据只读端点返回 HTTP 503、`error: "writer_route_unavailable"`、`dispatched: false` 和 `reason: "metadata_only"`。SDK 在本次提交中跳过已确认只读的端点，继续尝试其他端点。所有端点都明确只读时立即返回拒绝。
+所有扫描受理节点升级后，同库单任务限制才对集群所有入口生效。升级前已登记的扫描任务沿原队列执行。元数据只读入口允许查询任务，提交由 owner 服务受理。 元数据只读端点返回 HTTP 503、`error: "writer_route_unavailable"`、`dispatched: false` 和 `reason: "metadata_only"`。SDK 在本次提交中跳过已确认只读的端点，继续尝试其他端点。所有端点都明确只读时立即返回拒绝。 空正文请求若在读取管理窗口时遇到临时 FDB 故障，服务端同样返回 `dispatched: false`，SDK 可以尝试其他端点。开始入队后，结果不确定的请求须先核对任务记录。
 
 执行时先持久化 `running`，再采样完整库存。成功时在同一个 FDB 事务中提交库存、巡检和任务终态。失败时保留设备诊断及尝试时间，沿用上一次完整库存和 `last_success`。当前 owner 提交回执未确认时保留原样本，优先确认原提交。
 

@@ -90,6 +90,27 @@ async fn changer_rescan_rolls_back_inventory_when_receipt_transaction_fails() {
         .await
         .unwrap();
     let routes = BTreeMap::from([(serial.clone(), route)]);
+    // Reserve a loopback address whose listener never serves FoundationDB.
+    let unresponsive = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let id = Uuid::new_v4().simple().to_string();
+    let unavailable_cluster = std::env::temp_dir().join(format!("rescan-{id}.cluster"));
+    std::fs::write(
+        &unavailable_cluster,
+        format!(
+            "unavailable:{id}@{}
+",
+            unresponsive.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+    let unavailable_catalog =
+        Arc::new(ManagedCatalog::open(Some(unavailable_cluster.to_str().unwrap())).unwrap());
+    unavailable_catalog
+        .db
+        .set_option(foundationdb::options::DatabaseOption::TransactionTimeout(
+            200,
+        ))
+        .unwrap();
     let mut servers = Vec::new();
     let mut addresses = Vec::new();
     for router in [
@@ -105,6 +126,15 @@ async fn changer_rescan_rolls_back_inventory_when_receipt_transaction_fails() {
         .unwrap(),
         drive_ha_router(
             catalog.clone(),
+            routes.clone(),
+            Default::default(),
+            None,
+            Vec::new(),
+            Default::default(),
+        )
+        .unwrap(),
+        drive_ha_router(
+            unavailable_catalog,
             routes,
             Default::default(),
             None,
@@ -137,15 +167,22 @@ async fn changer_rescan_rolls_back_inventory_when_receipt_transaction_fails() {
             if serde_json::from_str::<Value>(&body).is_ok_and(|value|
                 value["dispatched"] == false && value["reason"] == "metadata_only"))
     );
-    let (first, second) = tokio::join!(submit(&[0, 1]), submit(&[2]));
+    let (first, second) = tokio::join!(submit(&[3, 0, 1]), submit(&[2]));
+    std::fs::remove_file(&unavailable_cluster).unwrap();
     let id = match (first.unwrap().unwrap(), second.unwrap().unwrap()) {
         (LibraryRescanSubmission::Accepted(id), LibraryRescanSubmission::InProgress(existing))
         | (LibraryRescanSubmission::InProgress(existing), LibraryRescanSubmission::Accepted(id)) => {
             assert_eq!(id, existing);
             id
         }
-        _ => panic!("同库并发提交应只受理一次"),
+        _ => panic!("读取窗口超时后应切换到健康节点，同库并发提交只受理一次"),
     };
+    let tasks = catalog
+        .list_management_tasks(&serial, route, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(tasks.items.len(), 1);
+    assert_eq!(tasks.items[0]["operation"], json!(id.operation));
     let request = catalog
         .begin_next_changer_rescan(&serial, route, claim)
         .await

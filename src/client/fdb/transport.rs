@@ -366,10 +366,6 @@ impl FdbClient {
                         {
                             return Ok(response);
                         }
-                        // Preserve an explicit refusal even with a zero retry budget.
-                        if transient.is_none() {
-                            transient = Some(response);
-                        }
                     }
                     Ok(Ok(response)) if retain_transient(&response) => {
                         transient = Some(response);

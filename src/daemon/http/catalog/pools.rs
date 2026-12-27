@@ -581,7 +581,7 @@ pub(super) async fn rescan(
             .await
         {
             Ok(window) => window,
-            Err(error) => return failure(error),
+            Err(error) => return rescan_window_failure(error),
         };
         let id = match ManagementTaskId::new(
             expected.route.namespace,
@@ -621,6 +621,23 @@ pub(super) async fn rescan(
         Ok(RescanAdmission::InProgress(task)) => rescan_conflict(&task),
         Err(error) => failure(error),
     }
+}
+
+fn rescan_window_failure(error: CatalogError) -> Response {
+    let fdb_error = match error.domain() {
+        CatalogError::Client(error) => Some(*error),
+        CatalogError::Fdb(error) => error.get_fdb_error(),
+        _ => None,
+    };
+    // The window lookup is read-only and may time out before FDB is reachable.
+    // The caller must use ordinary failure handling once admission has begun.
+    const FDB_TRANSACTION_TIMED_OUT: i32 = 1031;
+    if fdb_error.is_some_and(|error| {
+        error.code() == FDB_TRANSACTION_TIMED_OUT || error.is_retryable_not_committed()
+    }) {
+        return nodes::writer_unavailable(&error.domain().to_string());
+    }
+    failure(error)
 }
 
 pub(super) fn rescan_metadata_only() -> Response {
@@ -986,6 +1003,50 @@ pub(super) async fn cancel(
 #[cfg(test)]
 mod backoff_tests {
     use super::*;
+    #[tokio::test]
+    async fn rescan_window_failure_marks_only_temporary_fdb_errors_as_undispatched() {
+        for (error, status, kind) in [
+            (
+                CatalogError::Client(foundationdb::FdbError::from_code(1031)),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_route_unavailable",
+            ),
+            (
+                CatalogError::Client(foundationdb::FdbError::from_code(1007)),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_route_unavailable",
+            ),
+            (
+                CatalogError::Invalid("参数无效"),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                CatalogError::Corrupt("管理窗口损坏"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "catalog_corrupt",
+            ),
+            (
+                CatalogError::Incomplete,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "catalog_unavailable",
+            ),
+        ] {
+            let response = rescan_window_failure(error);
+            assert_eq!(response.status(), status);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"], kind);
+            if kind == "writer_route_unavailable" {
+                assert_eq!(body["dispatched"], false);
+            } else {
+                assert!(body.get("dispatched").is_none());
+            }
+        }
+    }
+
     #[test]
     fn move_body_requires_explicit_nulls_and_rejects_duplicate_fields() {
         let body = json!({"version":1,"library":"LIB1","namespace":Uuid::new_v4().to_string(),"epoch":1,"operation":Uuid::new_v4().to_string(),"change":{"kind":"media-move","barcode":"TEST01L8","destination":"ieslot","pool":null,"volume":null,"revision":null}});

@@ -1369,6 +1369,89 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn rescan_reports_connection_failure_when_only_some_endpoints_are_metadata_only() {
+        use axum::{Router, http::StatusCode, routing::post};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let requests = attempts.clone();
+        let app = Router::new().route(
+            "/libraries/LIB/admin/library/rescan",
+            post(move || async move {
+                requests.fetch_add(1, Ordering::Relaxed);
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    r#"{"error":"writer_route_unavailable","dispatched":false,"reason":"metadata_only"}"#,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // Keep this address reserved without listening so connect is refused.
+        let unused = tokio::net::TcpSocket::new_v4().unwrap();
+        unused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let unreachable = unused.local_addr().unwrap().to_string();
+        for retry in [Duration::ZERO, Duration::from_millis(400)] {
+            for readonly_first in [true, false] {
+                let before = attempts.load(Ordering::Relaxed);
+                let mut endpoints = [address.clone(), unreachable.clone()];
+                if !readonly_first {
+                    endpoints.reverse();
+                }
+                let result = tokio::task::spawn_blocking(move || {
+                    FdbClient::new(endpoints)
+                        .unwrap()
+                        .with_timeouts(retry, Duration::from_secs(1))
+                        .rescan_library("LIB")
+                })
+                .await
+                .unwrap();
+                assert!(
+                    matches!(result, Err(ClientError::NoLeader(_))),
+                    "{result:?}"
+                );
+                assert_eq!(attempts.load(Ordering::Relaxed), before + 1);
+            }
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn rescan_does_not_retry_a_catalog_unavailable_response_without_dispatch_proof() {
+        use super::super::tests::{response, server};
+
+        let (address, worker) = server(
+            response(503, r#"{"error":"catalog_unavailable","retryable":true}"#),
+            Duration::ZERO,
+        );
+        let fallback = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        fallback.set_nonblocking(true).unwrap();
+        let result = FdbClient::new([address, fallback.local_addr().unwrap().to_string()])
+            .unwrap()
+            .with_timeouts(Duration::from_secs(2), Duration::from_secs(1))
+            .rescan_library("LIB");
+        assert!(
+            matches!(result, Err(ClientError::Indeterminate(_))),
+            "{result:?}"
+        );
+        assert!(
+            worker
+                .join()
+                .unwrap()
+                .starts_with(b"POST /libraries/LIB/admin/library/rescan ")
+        );
+        assert_eq!(
+            fallback.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
     #[test]
     fn rescan_treats_unverifiable_success_as_indeterminate_without_resubmitting() {
         use super::super::tests::{response, server};
