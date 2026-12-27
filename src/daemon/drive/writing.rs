@@ -18,9 +18,6 @@ use std::collections::VecDeque;
 #[cfg(feature = "fdb")]
 pub(super) fn deferred_request_selected(volume: uuid::Uuid, request: &ActiveFileRequest) -> bool {
     crate::daemon::media_write::deferred_put_name_selected(volume, &request.name)
-        && (crate::daemon::media_write::deferred_experiment_enabled(volume)
-            || request.parent_path == b"/")
-        && request.expected_version.is_none()
         && request.expected_size <= crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
         && matches!(
             request.expected_digest,
@@ -30,8 +27,6 @@ pub(super) fn deferred_request_selected(volume: uuid::Uuid, request: &ActiveFile
 
 fn deferred_write_selected(volume: uuid::Uuid, write: &QueuedWrite) -> bool {
     deferred_request_selected(volume, &write.request)
-        && (write.queue.independent
-            || crate::daemon::media_write::deferred_experiment_enabled(volume))
 }
 
 #[cfg(feature = "fdb")]
@@ -571,13 +566,7 @@ impl Worker {
             #[cfg(feature = "fdb")]
             if cfg!(feature = "hardware-fault-tests")
                 && let Some((_, volume)) = before
-                && (!deferred_write_selected(volume, &first)
-                    || self
-                        .control
-                        .catalog
-                        .has_s3_upload_parents(&first.request)
-                        .await
-                        .unwrap_or(true))
+                && !deferred_write_selected(volume, &first)
                 && let Err(error) =
                     Box::pin(self.checkpoint_ip_maintenance_if_due(active, permit, true, || true))
                         .await
@@ -602,7 +591,11 @@ impl Worker {
             #[cfg(feature = "fdb")]
             if deferred_single && group[0].request.parent_path.as_slice() == b"/" {
                 let volume = active.owner.as_ref().expect("selected volume").volume;
-                if deferred_write_selected(volume, &group[0]) {
+                let experimental = crate::daemon::media_write::deferred_experiment_enabled(volume);
+                if deferred_write_selected(volume, &group[0])
+                    && group[0].request.expected_version.is_none()
+                    && (group[0].queue.independent || experimental)
+                {
                     let mut bytes = group[0].request.expected_size;
                     let (member_limit, byte_limit) = deferred_group_budget(
                         crate::daemon::media_write::deferred_two_group_enabled(volume)
@@ -618,7 +611,9 @@ impl Worker {
                         let Some(next) = pending.front() else {
                             break;
                         };
-                        if next.request.parent_path.as_slice() != b"/"
+                        if (!next.queue.independent && !experimental)
+                            || next.request.expected_version.is_some()
+                            || next.request.parent_path.as_slice() != b"/"
                             || !deferred_request_selected(volume, &next.request)
                             || bytes
                                 .checked_add(next.request.expected_size)
@@ -697,6 +692,7 @@ impl Worker {
                             && let Some(write) =
                                 queue.take_ready_with_member_limit(&[], files, |request| {
                                     request.parent_path.as_slice() == b"/"
+                                        && request.expected_version.is_none()
                                         && request.namespace == prior_request.namespace
                                         && request.pool_id == prior_request.pool_id
                                         && request.barcode == prior_request.barcode
@@ -709,7 +705,8 @@ impl Worker {
                         }
                         let can_continue = continuation_budget.is_some_and(|(volume, _, bytes)| {
                             pending.front().is_some_and(|next| {
-                                next.request.parent_path.as_slice() == b"/"
+                                next.request.expected_version.is_none()
+                                    && next.request.parent_path.as_slice() == b"/"
                                     && deferred_request_selected(volume, &next.request)
                                     && next.request.expected_size <= bytes
                             })
@@ -1203,13 +1200,7 @@ impl Worker {
                 }
                 #[cfg(feature = "fdb")]
                 if !cfg!(feature = "hardware-fault-tests")
-                    && (!deferred_write_selected(owner.volume, write)
-                        || control
-                            .catalog
-                            .has_s3_upload_parents(request)
-                            .await
-                            .map_err(catalog)
-                            .map_err(lost)?)
+                    && !deferred_write_selected(owner.volume, write)
                     && control
                         .catalog
                         .deferred_ip_maintenance_due(
@@ -1348,23 +1339,17 @@ impl Worker {
         let tracked = crate::daemon::executor::monitor::Tracked::new(&active.device, "write");
         #[cfg(feature = "fdb")]
         let deferred = {
-            let mut selected =
-                crate::daemon::media_write::deferred_experiment_enabled(head.volume_id)
-                    || positions
-                        .iter()
-                        .all(|&index| writes[index].queue.independent);
+            let mut selected = uploads.len() == 1
+                || crate::daemon::media_write::deferred_experiment_enabled(head.volume_id)
+                || positions
+                    .iter()
+                    .all(|&index| writes[index].queue.independent);
             for upload in uploads {
                 if !deferred_request_selected(upload.intent.volume_id, &upload.intent.request())
                     || !crate::managed_catalog::BodyAppendAdmission::eligible_deferred(
                         &upload.intent,
                     )
                     || upload.intent.expected_size > crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
-                    || control
-                        .catalog
-                        .has_s3_upload_parents(&upload.intent.request())
-                        .await
-                        .map_err(catalog)
-                        .map_err(lost)?
                 {
                     selected = false;
                     break;

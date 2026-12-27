@@ -1976,11 +1976,13 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         .map_err(|e| catalog_error("延迟正文文件数", e))?;
     if count != index_file_count(volume.index())
         || index_file_count(volume.staged_index())
-            .checked_add(uploads.len() as u64)
+            .checked_add(
+                paths
+                    .iter()
+                    .filter(|path| volume.staged_index().find_file(path).is_none())
+                    .count() as u64,
+            )
             .is_none_or(|total| total > policy.file_limit)
-        || paths
-            .iter()
-            .any(|path| volume.staged_index().find_file(path).is_some())
     {
         return Err(TapeError::Refused {
             reason: "延迟正文现有目录或文件数不满足准入".into(),
@@ -2117,9 +2119,15 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         }
         outcomes
             .into_iter()
-            .map(|outcome| match outcome {
+            .zip(&admissions)
+            .map(|(outcome, admission)| match outcome {
                 PublishOutcome::Applied(version) | PublishOutcome::AlreadyApplied(version)
-                    if version == 1 =>
+                    if Some(version)
+                        == admission
+                            .original()
+                            .expected_version
+                            .unwrap_or(0)
+                            .checked_add(1) =>
                 {
                     Ok(version)
                 }

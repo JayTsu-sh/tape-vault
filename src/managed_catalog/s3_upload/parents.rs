@@ -638,8 +638,59 @@ pub(in crate::managed_catalog) async fn publish_at(
     {
         return Err(CatalogError::Invalid("S3 隐含目录的原祖先或路径已改变"));
     }
+    publish_plan_at(tr, ns, plan, evidence.epoch, evidence.directories).await
+}
+
+/// Publish the exact planned directories from the original durable body's
+/// authenticated directory mutation. No physical index generation is assigned.
+pub(in crate::managed_catalog) async fn publish_deferred_at(
+    tr: &Transaction,
+    receipt: &CommitReceipt,
+    parents: &[crate::ltfs::index::DirectoryNode],
+) -> Result<()> {
+    let Some(plan) = for_receipt(tr, receipt).await? else {
+        return Ok(());
+    };
+    if !plan.baseline(tr, receipt.namespace).await? || parents.len() <= plan.dirs.len() {
+        return Err(CatalogError::Invalid("S3 隐含目录的原祖先或路径已改变"));
+    }
+    let shells = &parents[parents.len() - plan.dirs.len()..];
+    let directories = plan
+        .dirs
+        .iter()
+        .zip(shells)
+        .map(|((name, _), node)| {
+            let recorded = (node.meta.file_uid, node.meta.creation_time.clone());
+            if node.name != *name
+                || !node.xattrs.is_empty()
+                || node.meta != new_directory_meta(&recorded)
+            {
+                return Err(CatalogError::Invalid("S3 隐含目录属性与原欠账不一致"));
+            }
+            Ok(recorded)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    publish_plan_at(
+        tr,
+        receipt.namespace,
+        plan,
+        receipt.request_epoch,
+        directories,
+    )
+    .await?;
+    forget_plan(tr, receipt);
+    Ok(())
+}
+
+async fn publish_plan_at(
+    tr: &Transaction,
+    ns: Uuid,
+    plan: Parents,
+    epoch: u64,
+    directories: Vec<(u64, String)>,
+) -> Result<()> {
     let claim = plan.claim(ns)?;
-    let expected = claim_value(evidence.epoch, plan.operation);
+    let expected = claim_value(epoch, plan.operation);
     if tr.get(&claim, false).await?.as_deref() != Some(expected.as_slice()) {
         return Err(CatalogError::Corrupt("S3 隐含目录预约缺失"));
     }
@@ -658,9 +709,7 @@ pub(in crate::managed_catalog) async fn publish_at(
     tr.set(&base_key, &encode_node(&base));
     let count = plan.dirs.len();
     let mut parent = plan.base;
-    for (position, ((name, id), attrs)) in
-        plan.dirs.into_iter().zip(evidence.directories).enumerate()
-    {
+    for (position, ((name, id), attrs)) in plan.dirs.into_iter().zip(directories).enumerate() {
         let name = name.into_bytes();
         let attributes = NodeAttributes::new(new_directory_meta(&attrs), Vec::new(), None)?;
         tr.set(&child_key(ns, parent, &name), id.as_bytes());

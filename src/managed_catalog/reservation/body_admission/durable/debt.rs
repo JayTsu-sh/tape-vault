@@ -1,4 +1,4 @@
-//! Replayable directory mutation for one original aligned, new-file append.
+//! Replayable directory mutation for one original file append.
 //! This record describes directory changes, with no physical index generation
 //! or location assigned to them until the actual checkpoint is written.
 use super::*;
@@ -72,6 +72,10 @@ pub(super) struct IndexDebt {
     pub(super) digest_pages: Vec<[u8; 32]>,
     before_uid: u64,
     after_uid: u64,
+    // A replacement on this physical volume removes one file from the
+    // directory. An overwrite placed on another volume is a new physical file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prior_file_uid: Option<u64>,
     // Complete directory metadata along the exact path, without children.
     parents: Vec<DirectoryNode>,
     pub(super) file: FileNode,
@@ -244,6 +248,7 @@ impl IndexDebt {
             after_view: view_fingerprint(staged)?,
             before_uid: base.highest_file_uid,
             after_uid: staged.highest_file_uid,
+            prior_file_uid: base.find_file(&path).map(|node| node.meta.file_uid),
             parents,
             file,
         };
@@ -301,6 +306,9 @@ impl IndexDebt {
             || self.digest_root == [0; 32]
             || self.before_uid == 0
             || self.after_uid <= self.before_uid
+            || self
+                .prior_file_uid
+                .is_some_and(|uid| uid == 0 || uid > self.before_uid)
         {
             return Err(CatalogError::Corrupt("索引欠账与原正文及元数据证明不符"));
         }
@@ -379,15 +387,23 @@ impl IndexDebt {
             directory = &mut directory.subdirs[index];
         }
         if directory
-            .files
+            .subdirs
             .iter()
-            .any(|file| file.name == self.file.name)
-            || directory
-                .subdirs
-                .iter()
-                .any(|child| child.name == self.file.name)
+            .any(|child| child.name == self.file.name)
         {
             return Err(CatalogError::Invalid("索引欠账目标路径已存在"));
+        }
+        let prior = directory
+            .files
+            .iter()
+            .find(|file| file.name == self.file.name);
+        if prior.map(|file| file.meta.file_uid) != self.prior_file_uid {
+            return Err(CatalogError::Invalid("索引欠账原覆盖节点不同"));
+        }
+        if prior.is_some() {
+            // The complete original base fingerprint protects the replaced
+            // node and its old physical extents. LTFS allocates a fresh UID.
+            directory.files.retain(|file| file.name != self.file.name);
         }
         new_uids.push(self.file.meta.file_uid);
         new_uids.sort_unstable();
@@ -402,6 +418,10 @@ impl IndexDebt {
         directory.files.push(self.file.clone());
         view.highest_file_uid = self.after_uid;
         Ok(view)
+    }
+
+    pub(super) fn added_files(&self) -> u64 {
+        u64::from(self.prior_file_uid.is_none())
     }
 
     #[cfg(test)]
@@ -576,13 +596,8 @@ impl IndexDebt {
             || placement.library_serial != receipt.library_serial
             || Some(placement.pool_id) != receipt.pool_id
             || attributes.digest() != receipt.metadata_digest.ok_or(CatalogError::Incomplete)?
-            || s3_upload::parents::for_receipt(tr, receipt)
-                .await?
-                .is_some()
         {
-            return Err(CatalogError::Invalid(
-                "实验延迟正文发布要求原单文件及现有逻辑父目录",
-            ));
+            return Err(CatalogError::Invalid("延迟正文发布要求原池及文件属性"));
         }
         let published = tr.get(&source.publication_key(), false).await?;
         if control::replicated_pools::archive::authorize_deferred_member(
@@ -601,19 +616,24 @@ impl IndexDebt {
             if published.as_ref() != source.publication_value()? {
                 return Err(CatalogError::Corrupt("延迟正文原发布记录不同"));
             }
-            for (key, expected) in logical_rows {
-                if tr.get(key, false).await?.as_deref() != Some(expected) {
-                    return Err(CatalogError::Corrupt("延迟正文原发布逻辑记录缺失或不同"));
+            if active_file_attempt_at(tr, &intent.request())
+                .await?
+                .is_some()
+            {
+                for (key, expected) in logical_rows {
+                    if tr.get(key, false).await?.as_deref() != Some(expected) {
+                        return Err(CatalogError::Corrupt("延迟正文原发布逻辑记录缺失或不同"));
+                    }
                 }
+                body_layouts::deferred_layout_at(
+                    tr,
+                    &source,
+                    body_layouts::DeferredLayoutAction::Require,
+                )
+                .await?;
             }
             self.require_receipt_at(tr, evidence, copy.version, &placement.barcode)
                 .await?;
-            body_layouts::deferred_layout_at(
-                tr,
-                &source,
-                body_layouts::DeferredLayoutAction::Require,
-            )
-            .await?;
             return Ok(PublishOutcome::AlreadyApplied(copy.version));
         }
         let (op, terminal) = evidence.deferred_terminal(copy.version);
@@ -643,17 +663,10 @@ impl IndexDebt {
         if saved != *intent || !parent_matches_at(tr, intent).await? {
             return Err(CatalogError::Corrupt("延迟正文原预约或父目录不同"));
         }
-        let parent = tr
-            .get(&node_key(namespace, receipt.parent), false)
-            .await?
-            .ok_or(CatalogError::Incomplete)?;
-        if decode_node(&parent)?.kind != NodeKind::Directory {
-            return Err(CatalogError::Invalid("延迟正文逻辑父目录不存在"));
-        }
-        for (key, _) in &logical_rows {
-            if tr.get(key, false).await?.is_some() {
-                return Ok(PublishOutcome::OperationConflict);
-            }
+        if !active_batch::target_matches_baseline(tr, receipt).await?
+            || tr.get(&reverse, false).await?.is_some()
+        {
+            return Ok(PublishOutcome::OperationConflict);
         }
         for key in [
             active_batch::path_claim_key_for(namespace, receipt.parent, &receipt.name),
@@ -671,12 +684,14 @@ impl IndexDebt {
                 .ok_or(CatalogError::Incomplete)?;
         body_layouts::deferred_layout_at(tr, &source, body_layouts::DeferredLayoutAction::Stage)
             .await?;
+        s3_upload::parents::publish_deferred_at(tr, receipt, &self.parents).await?;
         source.register_publication_at(tr).await?;
         original_receipt.apply(tr);
         for (key, value) in logical_rows {
             tr.set(key, value);
         }
         tr.set(&op, &terminal);
+        namespace_visibility::publish(tr, namespace);
         Ok(PublishOutcome::Applied(copy.version))
     }
 
@@ -2134,6 +2149,80 @@ mod tests {
         let mut changed = decoded;
         changed.file.extents[0].start_block += 1;
         assert!(changed.encode(&evidence).is_err());
+    }
+
+    #[test]
+    fn replacement_debt_replays_the_exact_original_node_and_fresh_uid() {
+        let library = SimLibrary::new(1, 2, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("D00302L8", 8 << 30), 0)
+            .unwrap();
+        library.load_into_drive("D00302L8", 0).unwrap();
+        let device = library.drive(0);
+        mkltfs(&device, &MkltfsOptions::default()).unwrap();
+        let reservation = ReservationKey::new(1, 1);
+        fence(&device, reservation).unwrap();
+        let mut volume = LtfsVolume::mount(&device).unwrap();
+        volume.set_reservation_guard(Some(reservation));
+        let (mut intent, route, _) = super::super::super::tests::original();
+        let path = intent.ltfs_path().unwrap();
+        let old = vec![0x19; volume.block_size() as usize];
+        volume
+            .append_managed_file(&path, &mut &old[..], None, old.len() as u64, 8)
+            .unwrap();
+        volume.sync_batch().unwrap();
+        let original = volume.index().find_file(&path).unwrap().clone();
+        let start = volume.body_append_start().unwrap();
+        let data = vec![0x3a; start.block_size as usize];
+        intent.volume_id = start.index.volume_uuid;
+        intent.volume_generation = start.index.generation + 1;
+        intent.expected_version = Some(1);
+        intent.expected_size = data.len() as u64;
+        intent.expected_digest = ContentDigest::Sha256(Sha256::digest(&data).into());
+        let admission =
+            BodyAppendAdmission::new_deferred(route, Uuid::new_v4(), &start, &intent).unwrap();
+        let mut reader = body_layouts::DeferredUploadDigests::new(
+            &data[..],
+            intent.expected_size,
+            intent.expected_digest,
+        )
+        .unwrap();
+        volume
+            .append_managed_file(&path, &mut reader, None, intent.expected_size, 8)
+            .unwrap();
+        let digests = reader.finish().unwrap();
+        let prepared =
+            crate::managed_catalog::prepare_active_file(&volume, &path, &intent).unwrap();
+        let written = admission
+            .require_written(&volume, &path, &prepared.receipt)
+            .unwrap();
+        let (evidence, debt) = IndexDebt::confirm(written, &mut volume, &digests).unwrap();
+        let replayed = debt
+            .replay(&evidence, admission.index, volume.index())
+            .unwrap();
+        assert_eq!(replayed, *volume.staged_index());
+        assert_eq!(volume.index().find_file(&path).unwrap(), &original);
+        let replacement = replayed.find_file(&path).unwrap();
+        assert_ne!(replacement.meta.file_uid, original.meta.file_uid);
+        assert_ne!(replacement.extents, original.extents);
+        assert_eq!(
+            DeferredBodySource::from_evidence(&evidence, &debt)
+                .unwrap()
+                .copy()
+                .unwrap()
+                .version,
+            2
+        );
+        let mut inconsistent =
+            IndexDebt::decode(&evidence, &debt.encode(&evidence).unwrap()).unwrap();
+        inconsistent.prior_file_uid = None;
+        assert!(inconsistent.replay_delta(volume.index()).is_err());
+        let mut changed_base = volume.index().clone();
+        changed_base.root.files[0].meta.readonly = true;
+        assert!(
+            debt.replay(&evidence, admission.index, &changed_base)
+                .is_err()
+        );
     }
 
     #[test]

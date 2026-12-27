@@ -1430,6 +1430,13 @@ fn short_body_barrier_unknown_retains_original_attempt_without_publication() {
     ));
 }
 
+#[cfg(not(feature = "hardware-fault-tests"))]
+#[test]
+#[ignore = "isolated FDB and simulated tape; ordinary aligned overwrite and implicit parent publication"]
+fn ordinary_http_and_s3_conditions_and_implicit_parents_publish_deferred() {
+    run_body_fixture(BodyCase::WorkerConditions);
+}
+
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟原组半写后换执行者"]
 fn interrupted_group_rechecks_real_prefix_and_keeps_every_member_pending() {
@@ -1789,6 +1796,7 @@ enum BodyCase {
     FrontierUnpublished,
     WorkerQueued,
     WorkerSingleton(usize),
+    WorkerConditions,
     ExactShortProof(usize, Option<u8>),
     CommonHot,
     CommonDpFull,
@@ -1943,6 +1951,7 @@ async fn run_body_execution(case: BodyCase) {
         case,
         BodyCase::WorkerQueued
             | BodyCase::WorkerSingleton(_)
+            | BodyCase::WorkerConditions
             | BodyCase::ExactShortProof(_, _)
             | BodyCase::CommonHot
             | BodyCase::CommonDpFull
@@ -2033,7 +2042,10 @@ async fn run_body_execution(case: BodyCase) {
             .insert_cartridge(SimCartridge::blank(barcode, 8 << 30), 0)
             .unwrap();
         library.load_into_drive(barcode, 0).unwrap();
-        let device = if matches!(case, BodyCase::WorkerQueued | BodyCase::WorkerSingleton(_)) {
+        let device = if matches!(
+            case,
+            BodyCase::WorkerQueued | BodyCase::WorkerSingleton(_) | BodyCase::WorkerConditions
+        ) {
             library.drive_as(0, 1)
         } else {
             library.drive(0)
@@ -2138,12 +2150,18 @@ async fn run_body_execution(case: BodyCase) {
             Record {
                 claim: owner.claim,
                 phase: Phase::Reading { volume: volume_id },
-                densities: if matches!(case, BodyCase::WorkerSingleton(_)) {
+                densities: if matches!(
+                    case,
+                    BodyCase::WorkerSingleton(_) | BodyCase::WorkerConditions
+                ) {
                     crate::tape::recall_density(0x5e)
                 } else {
                     1
                 },
-                write_densities: if matches!(case, BodyCase::WorkerSingleton(_)) {
+                write_densities: if matches!(
+                    case,
+                    BodyCase::WorkerSingleton(_) | BodyCase::WorkerConditions
+                ) {
                     crate::tape::recall_density(0x5e)
                 } else {
                     1
@@ -2377,7 +2395,11 @@ async fn run_body_execution(case: BodyCase) {
             std::fs::remove_dir_all(root).unwrap();
             return;
         }
-        if let BodyCase::WorkerSingleton(size) = case {
+        if let Some(size) = match case {
+            BodyCase::WorkerSingleton(size) => Some(size),
+            BodyCase::WorkerConditions => Some(8 << 20),
+            _ => None,
+        } {
             drop(volume);
             Box::pin(crate::daemon::drive::fixture_http_deferred_singleton(
                 crate::daemon::executor::DeviceCatalog {
@@ -2392,6 +2414,7 @@ async fn run_body_execution(case: BodyCase) {
                 crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
                 library,
                 size,
+                case == BodyCase::WorkerConditions,
             ))
             .await;
             std::fs::remove_dir_all(root).unwrap();

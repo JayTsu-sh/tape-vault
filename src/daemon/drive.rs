@@ -2609,6 +2609,7 @@ pub(crate) async fn fixture_http_deferred_singleton(
     files: Arc<FileService>,
     library: crate::scsi::onboarding_test_fixture::SimLibrary,
     size: usize,
+    conditions: bool,
 ) {
     use axum::body::Body;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -2972,22 +2973,288 @@ pub(crate) async fn fixture_http_deferred_singleton(
     assert!(!list.contains("<Key>waiting-for-index</Key>"));
     let replay = native.call(put_native()).await.unwrap();
     assert!(replay.status().is_success());
-    assert_eq!(std::fs::read_dir(files.spool_dir()).unwrap().count(), 0);
-    let final_index = tokio::time::timeout(Duration::from_secs(120), async {
-        loop {
-            let index = catalog
-                .observed_active_volume_index(&serial, owner.volume)
+
+    // Each subsequent original in the conditions fixture waits for ordinary
+    // idle maintenance. It never induces a synchronous index checkpoint.
+    let await_idle = |generation| {
+        let catalog = catalog.clone();
+        let serial = serial.clone();
+        let volume = owner.volume;
+        async move {
+            tokio::time::timeout(Duration::from_secs(120), async {
+                loop {
+                    let index = catalog
+                        .observed_active_volume_index(&serial, volume)
+                        .await
+                        .unwrap();
+                    if index.generation >= generation {
+                        assert_eq!(index.generation, generation);
+                        break index;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    if conditions {
+        await_idle(settled.generation + 1).await;
+        // The same ordinary-build actor must handle overwrite, conditional
+        // rejection and private implicit parent plans through deferred publication.
+        let replacement = bytes::Bytes::from(vec![0x38; crate::tape::commands::BATCH_RECORD_BYTES]);
+        let replacement_sha = format!("{:x}", Sha256::digest(&replacement));
+        let head = s3
+            .call(
+                axum::http::Request::builder()
+                    .method("HEAD")
+                    .uri(&s3_url)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let etag = head.headers()["etag"].to_str().unwrap().to_owned();
+        let put = |url: &str, condition: Option<(&str, &str)>| {
+            let mut builder = axum::http::Request::builder()
+                .method("PUT")
+                .uri(url)
+                .header("content-length", replacement.len())
+                .header("x-amz-content-sha256", &replacement_sha);
+            if let Some((name, value)) = condition {
+                builder = builder.header(name, value);
+            }
+            builder.body(Body::from(replacement.clone())).unwrap()
+        };
+        for condition in [("if-none-match", "*"), ("if-match", "\"does-not-match\"")] {
+            let before = trace
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&op| op == crate::scsi::cdb::opcode::WRITE_6)
+                .count();
+            let response = s3.call(put(&s3_url, Some(condition))).await.unwrap();
+            assert_eq!(response.status(), 412);
+            let after = trace
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&op| op == crate::scsi::cdb::opcode::WRITE_6)
+                .count();
+            assert_eq!(before, after);
+        }
+        let response = s3
+            .call(put(&s3_url, Some(("if-match", &etag))))
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+        await_idle(settled.generation + 2).await;
+        let failed_url = format!("/{bucket}/unpublished/parent/aligned");
+        let failed = s3
+            .call(
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(&failed_url)
+                    .header("content-length", replacement.len())
+                    .header("x-amz-content-sha256", &replacement_sha)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(!failed.status().is_success());
+        for path in [
+            "/unpublished",
+            "/unpublished/parent",
+            "/unpublished/parent/aligned",
+        ] {
+            let catalog_path =
+                crate::managed_catalog::pool_catalog_path(pool, path.as_bytes()).unwrap();
+            assert!(
+                catalog
+                    .resolve_active_attributes_for_route(&serial, &catalog_path, route, 1 << 20)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        let nested_url = format!("/{bucket}/implicit/parent/aligned");
+        let response = s3
+            .call(put(&nested_url, Some(("if-none-match", "*"))))
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+        for (key, url, version) in [
+            ("s3-aligned", s3_url.as_str(), 2),
+            ("implicit/parent/aligned", nested_url.as_str(), 1),
+        ] {
+            let response = s3
+                .call(
+                    axum::http::Request::builder()
+                        .uri(url)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
                 .await
                 .unwrap();
-            if index != settled {
-                break index;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(response.status(), 200);
+            let actual = axum::body::to_bytes(response.into_body(), replacement.len())
+                .await
+                .unwrap();
+            assert_eq!(actual, replacement);
+            let catalog_path =
+                crate::managed_catalog::pool_catalog_path(pool, format!("/{key}").as_bytes())
+                    .unwrap();
+            let source = catalog
+                .resolve_active_read_source_for_drive(&serial, &catalog_path, route, &owner)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(source.metadata().head.version, version);
+            assert!(matches!(
+                source.copy().origin,
+                crate::managed_catalog::CopyOrigin::DeferredBody { .. }
+            ));
         }
-    })
-    .await
-    .unwrap();
-    assert_eq!(final_index.generation, settled.generation + 1);
+        await_idle(settled.generation + 3).await;
+        let prepare_replacement = native.call(axum::http::Request::builder()
+        .method("POST").uri(&prepare_url)
+        .body(Body::from(serde_json::json!({
+            "operation":uuid::Uuid::new_v4(), "size":replacement.len() * 2,
+            "previous":1, "barcode":null,
+            "sha256":format!("{:x}", Sha256::new().chain_update(&replacement).chain_update(&replacement).finalize()),
+        }).to_string())).unwrap()).await.unwrap();
+        assert_eq!(prepare_replacement.status(), 200);
+        let prepared: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(prepare_replacement.into_body(), 8192)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let replacement_metadata = prepared["metadata"].as_str().unwrap();
+        let identity: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(replacement_metadata).unwrap()).unwrap();
+        let request_identity = crate::managed_catalog::ActiveFileRequest {
+            namespace: identity["namespace"].as_str().unwrap().parse().unwrap(),
+            parent: identity["parent"].as_str().unwrap().parse().unwrap(),
+            parent_path: b"/".to_vec(),
+            name: b"native-aligned".to_vec(),
+            file_id: identity["file"].as_str().unwrap().parse().unwrap(),
+            expected_version: Some(1),
+            operation_id: identity["operation"].as_str().unwrap().parse().unwrap(),
+            request_epoch: identity["epoch"].as_u64().unwrap(),
+            library_serial: serial.clone(),
+            pool_id: Some(pool),
+            barcode: None,
+            expected_size: (replacement.len() * 2) as u64,
+            expected_digest: crate::managed_catalog::ContentDigest::Sha256(
+                Sha256::new()
+                    .chain_update(&replacement)
+                    .chain_update(&replacement)
+                    .finalize()
+                    .into(),
+            ),
+        };
+        let (release, wait) = tokio::sync::oneshot::channel();
+        use futures_util::StreamExt;
+        let second_record = replacement.clone();
+        let stream = futures_util::stream::iter([Ok::<_, std::io::Error>(replacement.clone())])
+            .chain(futures_util::stream::once(async move {
+                wait.await.unwrap();
+                Ok::<_, std::io::Error>(second_record)
+            }));
+        let request = axum::http::Request::builder()
+            .method("PUT")
+            .uri(&native_url)
+            .header("content-length", replacement.len() * 2)
+            .header("x-tapers-fdb-write", replacement_metadata)
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let old_path = crate::managed_catalog::pool_catalog_path(pool, path.as_bytes()).unwrap();
+        let before = catalog
+            .resolve_active_read_source_for_drive(&serial, &old_path, route, &owner)
+            .await
+            .unwrap()
+            .unwrap();
+        let check_old = async {
+            // Hold the final record until FDB confirms the replacement's original
+            // reservation. The old appearance is still authoritative at this point.
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    if catalog
+                        .active_file_attempt(&request_identity, route)
+                        .await
+                        .unwrap()
+                        .is_some()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let during = catalog
+                .resolve_active_read_source_for_drive(&serial, &old_path, route, &owner)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(during.metadata().head, before.metadata().head);
+            release.send(()).unwrap();
+        };
+        let (response, ()) = tokio::join!(native.call(request), check_old);
+        let response = response.unwrap();
+        let status = response.status();
+        let response_body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&response_body));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&response_body).unwrap()["version"],
+            2
+        );
+        let after = catalog
+            .resolve_active_read_source_for_drive(&serial, &old_path, route, &owner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.metadata().head.version, 2);
+        let original_replay = native.call(put_native()).await.unwrap();
+        let original_status = original_replay.status();
+        let original_body = axum::body::to_bytes(original_replay.into_body(), 8192)
+            .await
+            .unwrap();
+        assert!(
+            original_status.is_success(),
+            "{original_status} {}",
+            String::from_utf8_lossy(&original_body)
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&original_body).unwrap()["version"],
+            1
+        );
+        assert_eq!(
+            catalog
+                .resolve_active_read_source_for_drive(&serial, &old_path, route, &owner)
+                .await
+                .unwrap()
+                .unwrap()
+                .metadata()
+                .head,
+            after.metadata().head
+        );
+    }
+    assert_eq!(std::fs::read_dir(files.spool_dir()).unwrap().count(), 0);
+    let final_index = await_idle(settled.generation + if conditions { 4 } else { 1 }).await;
     let (done, stopped) = mpsc::channel();
     send.send(ExecRequest::Shutdown { done: Some(done) })
         .unwrap();

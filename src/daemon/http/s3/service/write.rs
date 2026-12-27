@@ -749,11 +749,7 @@ pub(super) async fn put(
     };
     use crate::daemon::executor::write_queue::WriteBody;
     let operation = Uuid::new_v4();
-    let direct = if original.is_none() && parent.is_empty() {
-        stream_request(req, s.storage.download_bytes, false)?
-    } else {
-        Err(req)
-    };
+    let direct = stream_request(req, s.storage.download_bytes, false)?;
     let mut pump = None;
     let (body, length, digest, md5, checksum, saved) = match direct {
         Ok(mut input) => {

@@ -1072,7 +1072,6 @@ impl ManagedCatalog {
                     .await?;
                 }
                 if sealed_reclaim.is_some()
-                    || s3_upload::parents::for_receipt(tr, &stub).await?.is_some()
                     || tr
                         .get(
                             &active_batch::batch_key(intent.volume_id, intent.volume_generation),

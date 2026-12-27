@@ -81,12 +81,13 @@ fn validate_body_start(
 
 impl BodyAppendAdmission {
     pub(crate) fn eligible(intent: &ActiveFileIntent) -> bool {
-        intent.expected_size != 0 && Self::eligible_deferred(intent)
+        intent.expected_size != 0
+            && intent.expected_version.is_none()
+            && Self::eligible_deferred(intent)
     }
 
     pub(crate) fn eligible_deferred(intent: &ActiveFileIntent) -> bool {
         volume_write_binding::is_drive_epoch(intent.owner_epoch)
-            && intent.expected_version.is_none()
             && matches!(intent.expected_digest, ContentDigest::Sha256(_))
     }
 
@@ -222,7 +223,7 @@ impl BodyAppendAdmission {
     }
 
     #[cfg(feature = "fdb")]
-    pub(super) fn original(&self) -> &ActiveFileIntent {
+    pub(crate) fn original(&self) -> &ActiveFileIntent {
         &self.original
     }
 

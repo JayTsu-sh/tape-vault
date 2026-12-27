@@ -679,7 +679,7 @@ impl ManagedCatalog {
                 &intent.library_serial,
                 description.base.into(),
                 &history,
-                members.len() as u64,
+                members.iter().map(|(_, debt)| debt.added_files()).sum(),
             )
             .await?;
             if has_frontier {
