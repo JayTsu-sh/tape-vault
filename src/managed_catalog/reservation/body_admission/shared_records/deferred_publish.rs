@@ -7,7 +7,7 @@ fn corrupt() -> CatalogError {
     CatalogError::Corrupt("延迟共享原组发布证明不同")
 }
 
-fn source_key(namespace: Uuid, volume: Uuid, epoch: u64, operation: Uuid) -> Vec<u8> {
+pub(super) fn source_key(namespace: Uuid, volume: Uuid, epoch: u64, operation: Uuid) -> Vec<u8> {
     [
         PREFIX,
         b"shared-deferred-source/1/",
@@ -90,23 +90,44 @@ fn logical_rows(member: &PreparedMember) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     ])
 }
 
-struct Group {
-    pending: DeferredSharedReservation,
-    proof: DeferredSharedBodyProof,
-    members: Vec<PreparedMember>,
+pub(super) struct Group {
+    pub(super) pending: DeferredSharedReservation,
+    pub(super) proof: DeferredSharedBodyProof,
+    pub(super) members: Vec<PreparedMember>,
+    pub(super) settled: bool,
+    pub(super) after_view: [u8; 32],
 }
 
 impl Group {
-    async fn load_at(tr: &Transaction, namespace: Uuid, volume: Uuid, group: Uuid) -> Result<Self> {
+    pub(super) async fn load_at(
+        tr: &Transaction,
+        namespace: Uuid,
+        volume: Uuid,
+        group: Uuid,
+    ) -> Result<Self> {
         let mut key = volume_prefix_for(namespace, volume);
         key.extend_from_slice(group.as_bytes());
-        let raw = tr.get(&key, false).await?.ok_or_else(corrupt)?;
-        let rows = read_page(tr, &volume_prefix_for(namespace, volume), None, 2, false).await?;
-        if rows.next.is_some()
-            || !matches!(rows.items.as_slice(), [(saved_key, value)] if *saved_key == key && value.as_slice() == raw.as_ref())
-        {
-            return Err(corrupt());
-        }
+        let live = tr.get(&key, false).await?;
+        let saved = tr
+            .get(
+                &shared_phase_key(namespace, volume, group, b"settled-original/"),
+                false,
+            )
+            .await?;
+        let (raw, settled) = match (live, saved) {
+            (Some(raw), None) => {
+                let rows =
+                    read_page(tr, &volume_prefix_for(namespace, volume), None, 2, false).await?;
+                if rows.next.is_some()
+                    || !matches!(rows.items.as_slice(), [(saved_key, value)] if *saved_key == key && value.as_slice() == raw.as_ref())
+                {
+                    return Err(corrupt());
+                }
+                (raw, false)
+            }
+            (None, Some(raw)) => (raw, true),
+            _ => return Err(corrupt()),
+        };
         let pending = DeferredSharedReservation::decode(&raw)?;
         if pending.0.key() != key
             || pending.plan().group() != group
@@ -115,7 +136,9 @@ impl Group {
         {
             return Err(corrupt());
         }
-        pending.0.require_original_claims(tr).await?;
+        if !settled {
+            pending.0.require_original_claims(tr).await?;
+        }
         let issue = tr
             .get(&pending.phase_key(b"issued/"), false)
             .await?
@@ -131,11 +154,32 @@ impl Group {
         let proof = DeferredSharedBodyProof::decode(&pending, &issue, &body)?;
         let debt = deferred_debt::Debt::load_at(tr, &pending, &proof).await?;
         let members = debt.prepared_members(&pending, &proof)?;
-        Ok(Self {
+        let group = Self {
             pending,
             proof,
             members,
-        })
+            settled,
+            after_view: debt.after_view()?,
+        };
+        if settled {
+            deferred_checkpoint::require_settled_at(tr, &group).await?;
+            for member in &group.members {
+                let intent = &member.intent;
+                if matching_at(tr, &member.source.receipt).await?.is_some()
+                    || tr
+                        .get(&super::super::volume_key(intent), false)
+                        .await?
+                        .is_some()
+                    || tr.get(&path_key(intent), false).await?.as_deref()
+                        == Some(super::super::super::claim_value(intent).as_slice())
+                    || tr.get(&file_key(intent), false).await?.as_deref()
+                        == Some(super::super::super::claim_value(intent).as_slice())
+                {
+                    return Err(corrupt());
+                }
+            }
+        }
+        Ok(group)
     }
 
     fn publication(&self) -> Vec<u8> {
@@ -147,7 +191,7 @@ impl Group {
         .concat()
     }
 
-    async fn require_published(&self, tr: &Transaction) -> Result<()> {
+    pub(super) async fn require_published(&self, tr: &Transaction) -> Result<()> {
         if tr
             .get(&self.pending.phase_key(b"published/"), false)
             .await?
@@ -165,46 +209,60 @@ impl Group {
                 return Err(corrupt());
             }
             source.require_publication_at(tr).await?;
-            for (key, value) in logical_rows(member)? {
-                if tr.get(&key, false).await?.as_deref() != Some(value.as_slice()) {
-                    return Err(corrupt());
+            if !self.settled {
+                for (key, value) in logical_rows(member)? {
+                    if tr.get(&key, false).await?.as_deref() != Some(value.as_slice()) {
+                        return Err(corrupt());
+                    }
                 }
             }
-            let (key, value) = terminal(member);
-            if tr.get(&key, false).await?.as_deref() != Some(value.as_slice()) {
-                return Err(corrupt());
-            }
-            let binding = body_layouts::deferred_layout_at(
-                tr,
-                source,
-                body_layouts::DeferredLayoutAction::Require,
-            )
-            .await?;
+            let binding = if self.settled {
+                body_layouts::CopyLayoutBinding::from_deferred(source)?.0
+            } else {
+                body_layouts::deferred_layout_at(
+                    tr,
+                    source,
+                    body_layouts::DeferredLayoutAction::Require,
+                )
+                .await?
+            };
             if body_layouts::load_deferred_digests_at(tr, &binding).await? != member.digests {
                 return Err(corrupt());
             }
-            let placement = control::verified_placement(tr, receipt.volume_id)
-                .await?
-                .ok_or_else(corrupt)?;
-            if placement.namespace != receipt.namespace
-                || placement.library_serial != receipt.library_serial
-                || Some(placement.pool_id) != receipt.pool_id
-            {
-                return Err(corrupt());
+            if !self.settled {
+                Self::require_retained_member_at(tr, member).await?;
             }
-            let len = member.attributes.bytes().ok_or_else(corrupt)?.len();
-            upload_receipts::require_at(
-                tr,
-                receipt,
-                &placement.barcode,
-                AttributeManifest {
-                    digest: member.attributes.digest(),
-                    len: len as u32,
-                    chunks: len.div_ceil(CHUNK_SIZE) as u16,
-                },
-            )
-            .await?;
         }
+        Ok(())
+    }
+
+    async fn require_retained_member_at(tr: &Transaction, member: &PreparedMember) -> Result<()> {
+        let receipt = &member.source.receipt;
+        let (key, value) = terminal(member);
+        if tr.get(&key, false).await?.as_deref() != Some(value.as_slice()) {
+            return Err(corrupt());
+        }
+        let placement = control::verified_placement(tr, receipt.volume_id)
+            .await?
+            .ok_or_else(corrupt)?;
+        if placement.namespace != receipt.namespace
+            || placement.library_serial != receipt.library_serial
+            || Some(placement.pool_id) != receipt.pool_id
+        {
+            return Err(corrupt());
+        }
+        let len = member.attributes.bytes().ok_or_else(corrupt)?.len();
+        upload_receipts::require_at(
+            tr,
+            receipt,
+            &placement.barcode,
+            AttributeManifest {
+                digest: member.attributes.digest(),
+                len: len as u32,
+                chunks: len.div_ceil(CHUNK_SIZE) as u16,
+            },
+        )
+        .await?;
         Ok(())
     }
 }
@@ -290,10 +348,15 @@ pub(in crate::managed_catalog) async fn confirmed_shared_receipt_at(
         .find(|member| member.intent.request() == *request)
         .ok_or_else(corrupt)?;
     if receipt_fingerprint(&member.source.receipt) != receipt_fingerprint(receipt)
-        || attempt != Some(&member.intent)
+        || if group.settled {
+            attempt.is_some()
+        } else {
+            attempt != Some(&member.intent)
+        }
     {
         return Err(corrupt());
     }
+    Group::require_retained_member_at(tr, member).await?;
     Ok(true)
 }
 
@@ -321,7 +384,6 @@ impl ManagedCatalog {
                 .await?;
         }
         let tr = self.db.create_trx()?;
-        Self::require_deferred_shared_attempt_at(&tr, &requested).await?;
         let group = Group::load_at(
             &tr,
             first.namespace,
@@ -335,8 +397,14 @@ impl ManagedCatalog {
         let key = requested.phase_key(b"published/");
         if tr.get(&key, false).await?.is_some() {
             group.require_published(&tr).await?;
+            if group.settled {
+                for member in &group.members {
+                    Group::require_retained_member_at(&tr, member).await?;
+                }
+            }
             return Ok(vec![PublishOutcome::AlreadyApplied(1); group.members.len()]);
         }
+        Self::require_deferred_shared_attempt_at(&tr, &requested).await?;
         let placement = control::verified_placement(&tr, first.volume_id)
             .await?
             .ok_or_else(corrupt)?;

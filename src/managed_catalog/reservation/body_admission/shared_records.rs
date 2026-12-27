@@ -6,7 +6,11 @@
 //! blocks ordinary recovery until the same group's S4 index is confirmed.
 #![allow(dead_code)]
 #[cfg(test)]
+mod deferred_checkpoint;
+#[cfg(test)]
 mod deferred_debt;
+#[cfg(test)]
+pub(in crate::managed_catalog) use deferred_checkpoint::require_shared_history_plan_at;
 #[cfg(test)]
 mod deferred_publish;
 use super::*;
@@ -712,15 +716,7 @@ impl DeferredSharedReservation {
 
     fn phase_key(&self, phase: &[u8]) -> Vec<u8> {
         let first = self.plan().members[0].intent();
-        [
-            PREFIX,
-            b"shared-deferred/1/",
-            phase,
-            first.namespace.as_bytes(),
-            first.volume_id.as_bytes(),
-            self.plan().group.as_bytes(),
-        ]
-        .concat()
+        shared_phase_key(first.namespace, first.volume_id, self.plan().group(), phase)
     }
 
     fn fingerprint(&self) -> [u8; 32] {
@@ -734,6 +730,19 @@ impl DeferredSharedReservation {
     pub(crate) fn proof(&self) -> &SharedRecordProof {
         self.0.proof()
     }
+}
+
+#[cfg(test)]
+fn shared_phase_key(namespace: Uuid, volume: Uuid, group: Uuid, phase: &[u8]) -> Vec<u8> {
+    [
+        PREFIX,
+        b"shared-deferred/1/",
+        phase,
+        namespace.as_bytes(),
+        volume.as_bytes(),
+        group.as_bytes(),
+    ]
+    .concat()
 }
 
 /// Immutable completed body-only proof. Its original hash binds every member,

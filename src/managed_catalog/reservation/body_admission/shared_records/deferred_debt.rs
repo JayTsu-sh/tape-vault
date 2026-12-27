@@ -319,6 +319,11 @@ impl Debt {
         Ok(prepared)
     }
 
+    pub(super) fn after_view(&self) -> Result<[u8; 32]> {
+        let manifest: Manifest = serde_json::from_slice(&self.manifest).map_err(|_| corrupt())?;
+        Ok(manifest.after_view)
+    }
+
     pub(super) fn replay(
         &self,
         pending: &DeferredSharedReservation,

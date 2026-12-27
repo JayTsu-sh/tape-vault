@@ -26,6 +26,11 @@ pub(crate) struct SealedDeferredCheckpoint {
 }
 
 impl SealedDeferredCheckpoint {
+    #[cfg(test)]
+    pub(crate) fn fixture(prepared: PreparedDeferredCheckpoint) -> Self {
+        Self { prepared }
+    }
+
     pub(crate) fn prepared(&self) -> &PreparedDeferredCheckpoint {
         &self.prepared
     }
@@ -555,6 +560,10 @@ pub(in crate::managed_catalog) async fn require_history_plan_at(
     tr: &Transaction,
     history: &active_volume::DeferredCheckpointHistory,
 ) -> Result<()> {
+    #[cfg(test)]
+    if super::super::shared_records::require_shared_history_plan_at(tr, history).await? {
+        return Ok(());
+    }
     read_history_plan_at(tr, history).await.map(|_| ())
 }
 

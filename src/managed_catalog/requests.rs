@@ -890,6 +890,27 @@ pub(super) async fn purge_expired_page(
     Ok(rows.len())
 }
 
+/// Exercise the real retention transaction in isolated drive-route fixtures,
+/// whose legacy whole-library maintenance API deliberately refuses the route.
+#[cfg(test)]
+pub(super) async fn fixture_expire_request_window_at(
+    tr: &Transaction,
+    namespace: Uuid,
+) -> Result<usize> {
+    let initial = window(tr, namespace).await?;
+    let WindowOutcome::Advanced(rotated) =
+        maintenance::rotate(tr, namespace, initial.accepting).await?
+    else {
+        return Err(CatalogError::Incomplete);
+    };
+    let WindowOutcome::Advanced(_) =
+        advance_floor_at(tr, namespace, initial.first_retained, rotated.accepting).await?
+    else {
+        return Err(CatalogError::Incomplete);
+    };
+    purge_expired_page(tr, namespace, MAX_PAGE).await
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
