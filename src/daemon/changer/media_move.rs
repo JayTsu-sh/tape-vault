@@ -185,6 +185,7 @@ impl Worker {
             && let Some(command) = execution.unload_check_command()
         {
             let plan = &execution.plan;
+            reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
             let current = catalog
                 .prepare_changer_move(serial, route, claim, request, plan)
                 .await

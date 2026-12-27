@@ -118,14 +118,17 @@ fn unassigned_phase(phase: Phase) -> Phase {
 fn matches_loaded(record: Record, volume: Option<Uuid>, plan: &MovePlan) -> bool {
     record.phase == loaded_phase(volume, record.phase)
         && (record.phase != Phase::UnassignedLoaded
-            || (!record.identity_wait && plan.destination.kind == MoveLocationKind::Storage))
+            || (!record.identity_wait
+                && record.recall_mount.is_none()
+                && plan.destination.kind == MoveLocationKind::Storage))
 }
 
 fn matches_drained(record: Record, step: DriveUnload, plan: &MovePlan) -> bool {
     record.claim == step.claim
         && record.phase == drained_phase(step.volume, record.phase)
         && (record.phase != Phase::UnassignedLoaded
-            || plan.destination.kind == MoveLocationKind::Storage)
+            || (record.recall_mount.is_none()
+                && plan.destination.kind == MoveLocationKind::Storage))
 }
 
 pub(super) async fn require_unassigned_loaded(
@@ -138,7 +141,7 @@ pub(super) async fn require_unassigned_loaded(
         .await?
         .ok_or(CatalogError::PoolBusy)?;
     match record.phase {
-        Phase::UnassignedLoaded => Ok(()),
+        Phase::UnassignedLoaded if record.recall_mount.is_none() => Ok(()),
         Phase::Fencing { .. } => Err(CatalogError::PoolBusy),
         _ => Err(CatalogError::Invalid("驱动器没有待归槽的未分池磁带")),
     }
