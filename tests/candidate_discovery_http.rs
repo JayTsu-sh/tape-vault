@@ -248,6 +248,91 @@ fn degrades_to_200_with_node_errors_when_peers_are_down_busy_or_time_out() {
 }
 
 #[test]
+fn local_active_overload_skips_authoritative_inventory_and_keeps_peer_and_sysfs_results() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tape_rs::daemon::discovery::VisibleChangerPath;
+
+    struct LocalVisibility;
+    impl NodeDeviceDiscovery for LocalVisibility {
+        fn discover(&self, _: &DiscoveryFilter) -> Result<NodeDiscoveryReport> {
+            Ok(NodeDiscoveryReport::default())
+        }
+
+        fn visible_changers(&self, _: std::time::Instant) -> Result<Vec<VisibleChangerPath>> {
+            Ok(vec![VisibleChangerPath {
+                device_path: "/dev/sg1".into(),
+                serial: Some("CH-MANAGED-LOCAL".into()),
+                serial_conflict: false,
+                serial_invalidated: false,
+                identity: None,
+                vendor: "IBM".into(),
+                product: "3573-TL".into(),
+                fc_target_port: None,
+                lun: Some(1),
+            }])
+        }
+    }
+
+    let (local_listener, local_addr) = bind_peer();
+    let (peer_listener, peer_addr) = bind_peer();
+    let peers = HashMap::from([(1, local_addr.clone()), (2, peer_addr)]);
+    let topology = SimTopology::new();
+    let lib = SimLibrary::with_serials("CH-PEER", vec!["DR-PEER".into()], 2, 1);
+    lib.enable_changer_pr();
+    topology.attach_changer(2, "/dev/sg1", &lib, 1, None);
+    topology.attach_drive(2, "/dev/sg2", &lib, 0, 1, None);
+    serve_discover(
+        peer_listener,
+        DiscoverConfig::new(
+            2,
+            peers.clone(),
+            Arc::new(topology.discovery_for(2)),
+            Arc::new(BTreeSet::new),
+        ),
+    )
+    .unwrap();
+
+    let inventory_calls = Arc::new(AtomicUsize::new(0));
+    let local = DiscoverConfig::new(1, peers, Arc::new(LocalVisibility), Arc::new(BTreeSet::new))
+        .with_authoritative_managed_serials({
+            let inventory_calls = Arc::clone(&inventory_calls);
+            Arc::new(move || {
+                inventory_calls.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Ok(BTreeSet::from(["CH-MANAGED-LOCAL".into()])) })
+            })
+        });
+    let occupied = local
+        .local_scans
+        .clone()
+        .try_acquire_many_owned(local.local_scans.available_permits().try_into().unwrap())
+        .unwrap();
+    serve_discover(local_listener, local).unwrap();
+
+    let overloaded = fetch_discover(&local_addr);
+    assert_eq!(inventory_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(overloaded.scanned_nodes, [2]);
+    assert_eq!(overloaded.node_errors.len(), 1);
+    assert_eq!(overloaded.node_errors[0].node_id, 1);
+    assert_eq!(overloaded.node_errors[0].code, "busy");
+    assert_eq!(overloaded.visible_changers.len(), 1);
+    let visible = &overloaded.visible_changers[0];
+    assert_eq!(visible.changer_serial.as_deref(), Some("CH-MANAGED-LOCAL"));
+    assert_eq!(visible.managed, None);
+    assert_eq!(visible.paths[&1][0].device_path, "/dev/sg1");
+    assert_eq!(overloaded.candidates.len(), 1);
+    assert_eq!(overloaded.candidates[0].changer_serial, "CH-PEER");
+    assert!(!overloaded.candidates[0].eligible);
+    assert!(overloaded.onboard_targets.is_empty());
+
+    drop(occupied);
+    let resumed = fetch_discover(&local_addr);
+    assert_eq!(inventory_calls.load(Ordering::Relaxed), 1);
+    assert!(resumed.node_errors.is_empty());
+    assert_eq!(resumed.visible_changers[0].managed, Some(true));
+    assert!(resumed.candidates[0].eligible);
+}
+
+#[test]
 fn discovery_requires_equivalent_fc_evidence_before_disregarding_peer_read_failures() {
     let port = "0x500507630f001111";
     for (other_port, pr_commands_before_failure, extra_drive, eligible, expected_blocker) in [

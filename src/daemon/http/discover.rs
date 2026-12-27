@@ -1062,10 +1062,11 @@ async fn collect_active_discovery(
             });
         }
     }
-    let managed_res = config.resolve_managed_inventory().await;
-    match &managed_res {
-        Ok(managed) => match local_scans.clone().try_acquire_owned() {
-            Ok(permit) => {
+    let local_permit = local_scans.clone().try_acquire_owned();
+    let catalog_skipped = local_permit.is_err() && config.authoritative_managed_inventory.is_some();
+    let (managed, managed_changers) = match local_permit {
+        Ok(permit) => match config.resolve_managed_inventory().await {
+            Ok(managed) => {
                 let discovery = Arc::clone(&config.discovery);
                 let filter = DiscoveryFilter {
                     managed_serials: managed.devices.clone(),
@@ -1082,21 +1083,30 @@ async fn collect_active_discovery(
                             })?;
                     Ok((node_id, endpoint, report, hints))
                 });
+                (managed.devices, Some(managed.changers))
             }
-            Err(_) => errors.push(NodeDiscoveryError {
+            Err(message) => {
+                errors.push(NodeDiscoveryError {
+                    node_id,
+                    endpoint,
+                    code: "catalog_unavailable".into(),
+                    message,
+                });
+                ((config.managed_serials)(), None)
+            }
+        },
+        Err(_) => {
+            errors.push(NodeDiscoveryError {
                 node_id,
                 endpoint,
                 code: "busy".into(),
                 message: "本节点设备发现并发已满".into(),
-            }),
-        },
-        Err(message) => errors.push(NodeDiscoveryError {
-            node_id,
-            endpoint,
-            code: "catalog_unavailable".into(),
-            message: message.clone(),
-        }),
-    }
+            });
+            let managed = (config.managed_serials)();
+            let managed_changers = (!catalog_skipped).then(|| managed.clone());
+            (managed, managed_changers)
+        }
+    };
     let mut serial_hints = BTreeMap::new();
     while let Some(result) = scans.join_next().await {
         match result {
@@ -1118,10 +1128,6 @@ async fn collect_active_discovery(
     // Completion order is independent of the stable per-node presentation order.
     reports.sort_by_key(|(node, _, _)| *node);
     errors.sort_by_key(|error| error.node_id);
-    let (managed, managed_changers) = match managed_res {
-        Ok(inventory) => (inventory.devices, Some(inventory.changers)),
-        Err(_) => ((config.managed_serials)(), None),
-    };
     let invalid_ie: BTreeSet<_> = reports
         .iter()
         .flat_map(|(_, _, report)| &report.changers)
@@ -1130,6 +1136,14 @@ async fn collect_active_discovery(
         .collect();
     let mut result = aggregate_cluster_discovery(reports, errors, &managed);
     for candidate in &mut result.candidates {
+        if catalog_skipped {
+            candidate.eligible = false;
+            candidate.blocking_reasons.push(BlockingReason {
+                code: "catalog_unavailable".into(),
+                message: "本节点设备发现并发已满，未核验权威受管清单".into(),
+                device_serial: Some(candidate.changer_serial.clone()),
+            });
+        }
         if invalid_ie.contains(&candidate.changer_serial) {
             candidate.eligible = false;
             candidate.blocking_reasons.push(BlockingReason {
