@@ -8195,7 +8195,19 @@ async fn fc_acquire_retains_path_for_next_takeover() {
     };
     let (body, replay) = tokio::task::spawn_blocking(move || {
         let client = FdbClient::new([addr.to_string()]).unwrap();
-        let first = client.submit_library_release(&prepared).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let first = loop {
+            match client.submit_library_release(&prepared) {
+                Ok(receipt) => break receipt,
+                Err(tape_rs::client::ClientError::Rejected { status: 409, body })
+                    if serde_json::from_str::<Value>(&body).is_ok_and(|v| v["error"] == "busy")
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => panic!("交还确认失败：{error}"),
+            }
+        };
         let replay = client.submit_library_release(&prepared).unwrap();
         prepared.preview.basis.replica_scope = "00".repeat(32);
         let mismatch = client.submit_library_release(&prepared).unwrap_err();
