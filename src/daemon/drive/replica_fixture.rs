@@ -16,9 +16,18 @@ type Fixture = (
     u64,
 );
 
-pub(crate) async fn fixture_replica_http(
+type ObservedMember = (
+    Uuid,
+    String,
+    Uuid,
+    u64,
+    Arc<Mutex<Vec<u8>>>,
+    Arc<FileService>,
+);
+
+pub(crate) async fn fixture_multi_drive_http(
     catalog: Arc<ManagedCatalog>,
-    parent: Uuid,
+    parent: Option<Uuid>,
     routes: BTreeMap<String, crate::managed_catalog::ActiveLibraryRoute>,
     fixtures: Vec<Fixture>,
     root: PathBuf,
@@ -26,13 +35,29 @@ pub(crate) async fn fixture_replica_http(
     let _ = env_logger::try_init();
     let mut drives = Vec::new();
     let mut workers = Vec::new();
-    let mut members = Vec::new();
+    let mut members: Vec<ObservedMember> = Vec::new();
     let mut observed_media = Vec::new();
     for (control, owner, epoch, pool, library, generation) in fixtures {
         let (events, _received) = mpsc::channel();
         let (send, requests) = mpsc::channel();
         let (ready, initialized) = mpsc::channel();
         let raw = library.drive_as(0, u32::from(owner.claim.node));
+        if parent.is_none() && observed_media.is_empty() {
+            use crate::scsi::{
+                cdb::opcode,
+                onboarding_test_fixture::{Fault, FaultAction},
+            };
+            raw.inject(Fault {
+                opcode: opcode::WRITE_6,
+                action: FaultAction::CheckCondition {
+                    sense_key: 3,
+                    asc: 12,
+                    ascq: 0,
+                },
+                after: 1,
+                remaining: 1,
+            });
+        }
         observed_media.push(library.clone());
         let trace = raw.fixture_command_log_handle();
         let local_node = u64::from(owner.claim.node);
@@ -117,6 +142,7 @@ pub(crate) async fn fixture_replica_http(
         )
         .unwrap(),
     );
+    let first_drive = drives[0].drive.clone();
     let s3 = TowerToHyperService::new(super::super::http::s3::drive_write_router(
         catalog.clone(),
         routes.clone(),
@@ -125,6 +151,26 @@ pub(crate) async fn fixture_replica_http(
         drives,
         Default::default(),
     ));
+    let Some(parent) = parent else {
+        verify_independent_worker_fault(
+            &native,
+            &s3,
+            &catalog,
+            &routes,
+            &first_drive,
+            &members,
+            &observed_media,
+        )
+        .await;
+        for (send, worker, _received) in workers {
+            let (done, stopped) = mpsc::channel();
+            send.send(ExecRequest::Shutdown { done: Some(done) })
+                .unwrap();
+            stopped.recv_timeout(Duration::from_secs(120)).unwrap();
+            worker.join().unwrap();
+        }
+        return;
+    };
     let url = format!("/replica-{parent}/s3");
     let data = vec![0x5a; 150 << 10];
     let sha = format!("{:x}", Sha256::digest(&data));
@@ -414,4 +460,294 @@ pub(crate) async fn fixture_replica_http(
         stopped.recv_timeout(Duration::from_secs(120)).unwrap();
         worker.join().unwrap();
     }
+}
+
+// Public logical requests on two independent pools, using the same router
+// and real drive actors. The simulator reports current medium error on the
+// second modifying CDB of file 2. FDB owns the original upload result.
+async fn verify_independent_worker_fault(
+    native: &TowerToHyperService<axum::Router>,
+    s3: &TowerToHyperService<axum::Router>,
+    catalog: &ManagedCatalog,
+    routes: &BTreeMap<String, crate::managed_catalog::ActiveLibraryRoute>,
+    failed_drive: &str,
+    members: &[ObservedMember],
+    media: &[crate::scsi::onboarding_test_fixture::SimLibrary],
+) {
+    use crate::scsi::cdb::opcode;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let (failed_pool, failed_serial, failed_volume, failed_base, failed_trace, _) = &members[0];
+    let (healthy_pool, healthy_serial, _, _, healthy_trace, _) = &members[1];
+    let data = vec![0x3a; 1 << 20];
+    let previous = vec![0x5a; data.len()];
+    let independent = vec![0x6b; data.len()];
+    let sha = format!("{:x}", Sha256::digest(&data));
+    let bucket = super::super::http::s3::bucket_name(healthy_serial, &healthy_pool.to_string());
+    let s3_put = |name: &str, content: &[u8]| {
+        axum::http::Request::builder()
+            .method("PUT")
+            .uri(format!("/{bucket}/{name}"))
+            .header("content-length", content.len())
+            .header(
+                "x-amz-content-sha256",
+                format!("{:x}", Sha256::digest(content)),
+            )
+            .body(Body::from(content.to_vec()))
+            .unwrap()
+    };
+    let healthy_before = healthy_trace.lock().unwrap().len();
+    assert_eq!(
+        s3.call(s3_put("file-1", &previous)).await.unwrap().status(),
+        200
+    );
+    let query = |name: &str| {
+        format!(
+            "pool={failed_pool}&path={}",
+            URL_SAFE_NO_PAD.encode(format!("/{name}"))
+        )
+    };
+    let prepare = |name: &str| {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/v1/fdb/uploads/{failed_serial}/prepare?{}",
+                query(name)
+            ))
+            .body(Body::from(
+                serde_json::json!({
+                    "operation":Uuid::new_v4(), "size":data.len(), "previous":null,
+                    "barcode":null, "sha256":sha,
+                })
+                .to_string(),
+            ))
+            .unwrap()
+    };
+    let mut originals = Vec::new();
+    // File 5 depends on file 2's path. Both conditions are fixed before
+    // file 2 reaches the device; file 3 is independent but still unbound.
+    for name in ["file-2", "file-3", "file-2"] {
+        let response = native.call(prepare(name)).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+        let prepared: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        originals.push((name, prepared["metadata"].as_str().unwrap().to_owned()));
+    }
+    let put = |(name, metadata): &(&str, String)| {
+        axum::http::Request::builder()
+            .method("PUT")
+            .uri(format!("/v1/fdb/files/{failed_serial}?{}", query(name)))
+            .header("content-length", data.len())
+            .header("x-tapers-fdb-write", metadata)
+            .body(Body::from(data.clone()))
+            .unwrap()
+    };
+    let progress_request = |(name, metadata): &(&str, String)| {
+        axum::http::Request::builder()
+            .uri(format!("/v1/fdb/uploads/{failed_serial}?{}", query(name)))
+            .header("x-tapers-fdb-write", metadata)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let before = failed_trace.lock().unwrap().len();
+    use futures_util::StreamExt;
+    let (release, withheld) = tokio::sync::oneshot::channel();
+    let first = bytes::Bytes::copy_from_slice(&data[..512 << 10]);
+    let last = bytes::Bytes::copy_from_slice(&data[512 << 10..]);
+    let mut request = put(&originals[0]);
+    *request.body_mut() = Body::from_stream(
+        futures_util::stream::once(async { Ok::<_, std::io::Error>(first) }).chain(
+            futures_util::stream::once(async {
+                withheld.await.unwrap();
+                Ok(last)
+            }),
+        ),
+    );
+    let predecessor = native.call(request);
+    tokio::pin!(predecessor);
+    // Wait for the original FDB reservation while leaving its second record
+    // unavailable. No successful receipt or completed predecessor can exist.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                _ = &mut predecessor => panic!("predecessor completed before its final record"),
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            let response = native.call(progress_request(&originals[0])).await.unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            let progress: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if progress["phase"] == "pending" {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let (intake, accepted) = tokio::sync::oneshot::channel();
+    let dependent_bytes = bytes::Bytes::copy_from_slice(&data);
+    let mut request = put(&originals[2]);
+    *request.body_mut() = Body::from_stream(futures_util::stream::once(async {
+        intake.send(()).unwrap();
+        Ok::<_, std::io::Error>(dependent_bytes)
+    }));
+    let dependent = native.call(request);
+    tokio::pin!(dependent);
+    tokio::select! {
+        result = &mut dependent => panic!("dependent finished before predecessor settled: {:?}", result.unwrap().status()),
+        result = tokio::time::timeout(Duration::from_secs(10), accepted) => result.unwrap().unwrap(),
+    }
+    // Healthy independent work publishes while both predecessor and same-key
+    // dependent are still outstanding. The dependent cannot write or publish.
+    let independent_before = healthy_trace.lock().unwrap().len();
+    assert!(
+        healthy_trace.lock().unwrap()[healthy_before..independent_before]
+            .iter()
+            .filter(|&&op| op == opcode::WRITE_6)
+            .count()
+            >= 2
+    );
+    tokio::select! {
+        _ = &mut predecessor => panic!("predecessor completed without its suffix"),
+        _ = &mut dependent => panic!("dependent completed before predecessor settled"),
+        result = s3.call(s3_put("file-4", &independent)) => assert_eq!(result.unwrap().status(), 200),
+    }
+    assert!(
+        healthy_trace.lock().unwrap()[independent_before..]
+            .iter()
+            .filter(|&&op| op == opcode::WRITE_6)
+            .count()
+            >= 2
+    );
+    let response = native.call(progress_request(&originals[2])).await.unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    let progress: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(progress["phase"], "ready");
+    release.send(()).unwrap();
+    let (failure, dependent_failure) = tokio::join!(predecessor, dependent);
+    let failure = failure.unwrap();
+    assert!(!dependent_failure.unwrap().status().is_success());
+    assert!(!failure.status().is_success());
+    let response = native.call(progress_request(&originals[0])).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&bytes));
+    let progress: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(progress["phase"], "pending");
+    assert_eq!(progress["retry_allowed"], false);
+    // Failed-volume requests and original replay cannot reissue media CDBs.
+    let failed_commands = failed_trace.lock().unwrap().clone();
+    for original in &originals {
+        assert!(
+            !native
+                .call(put(original))
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+    }
+    assert_eq!(*failed_trace.lock().unwrap(), failed_commands);
+    for (original, expected_phase) in originals.iter().zip(["pending", "ready", "ready"]) {
+        let response = native.call(progress_request(original)).await.unwrap();
+        assert_eq!(response.status(), 202);
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let progress: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(progress["phase"], expected_phase);
+        assert_eq!(progress["retry_allowed"], expected_phase == "ready");
+    }
+    for (name, expected) in [("file-1", &previous), ("file-4", &independent)] {
+        let response = s3
+            .call(
+                axum::http::Request::builder()
+                    .uri(format!("/{bucket}/{name}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), data.len())
+                .await
+                .unwrap()
+                .as_ref(),
+            expected.as_slice()
+        );
+    }
+    let failed_bucket =
+        super::super::http::s3::bucket_name(failed_serial, &failed_pool.to_string());
+    for name in ["file-2", "file-3"] {
+        assert_eq!(
+            s3.call(
+                axum::http::Request::builder()
+                    .method("HEAD")
+                    .uri(format!("/{failed_bucket}/{name}"))
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+            404
+        );
+    }
+    assert_eq!(
+        catalog
+            .observed_active_volume_index(failed_serial, *failed_volume)
+            .await
+            .unwrap()
+            .generation,
+        *failed_base
+    );
+    let route = routes[failed_serial];
+    assert!(
+        catalog
+            .active_drive_read_owner(failed_serial, route, failed_drive)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let resident = catalog
+        .drive_read_status(failed_serial, route, failed_drive)
+        .await
+        .unwrap()
+        .owner
+        .unwrap();
+    assert_eq!(resident.volume, *failed_volume);
+    let original_claim = DeviceClaim {
+        node: 1,
+        round: 101,
+    };
+    assert_eq!(resident.claim, original_claim);
+    for node in [1, 2] {
+        assert!(
+            catalog
+                .drive_path_write_eligible(failed_serial, route, failed_drive, node)
+                .await
+                .unwrap()
+        );
+    }
+    assert_eq!(media[0].loaded_barcode(0).as_deref(), Some("DR0001L8"));
+    assert_eq!(*failed_trace.lock().unwrap(), failed_commands);
+    let key = original_claim.reservation();
+    reservation::verify_holder(&media[0].drive_as(0, 1), key).unwrap();
+    let commands = failed_trace.lock().unwrap();
+    let commands = &commands[before..];
+    assert_eq!(
+        commands.iter().filter(|&&op| op == opcode::WRITE_6).count(),
+        2
+    );
+    assert!(!commands.contains(&opcode::WRITE_FILEMARKS_6));
+    assert!(!commands.contains(&opcode::LOAD_UNLOAD));
+    assert!(!commands.contains(&opcode::PERSISTENT_RESERVE_OUT));
 }

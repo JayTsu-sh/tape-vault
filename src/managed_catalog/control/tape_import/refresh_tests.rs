@@ -9048,7 +9048,7 @@ fn direct_replica_members_publish_parent_only_after_both_and_recover_deferred_in
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(Box::pin(run_direct_replica_members(false, false)))
+                .block_on(Box::pin(run_direct_replica_members(false, false, false)))
         })
         .unwrap()
         .join()
@@ -9065,7 +9065,7 @@ fn ordinary_replica_http_and_s3_publish_only_original_member_proofs() {
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(Box::pin(run_direct_replica_members(true, false)))
+                .block_on(Box::pin(run_direct_replica_members(true, false, false)))
         })
         .unwrap()
         .join()
@@ -9082,14 +9082,31 @@ fn large_replica_parent_requires_complete_original_digest_pages() {
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(Box::pin(run_direct_replica_members(false, true)))
+                .block_on(Box::pin(run_direct_replica_members(false, true, false)))
         })
         .unwrap()
         .join()
         .unwrap();
 }
 
-async fn run_direct_replica_members(api: bool, large: bool) {
+#[test]
+#[ignore = "isolated FDB, public HTTP/S3 and two simulated drive actors"]
+fn ordinary_http_write_fault_leaves_independent_drive_writable() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(Box::pin(run_direct_replica_members(true, false, true)))
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn run_direct_replica_members(api: bool, large: bool, independent_fault: bool) {
     use crate::ltfs::{
         mkltfs::{MkltfsOptions, mkltfs},
         volume::LtfsVolume,
@@ -9225,14 +9242,16 @@ async fn run_direct_replica_members(api: bool, large: bool) {
         routes.insert(serial.clone(), route);
         media.push((serial, route, pool.id, library, owner, epoch, barcode, base));
     }
-    c.fixture_attach_replica_members(CreateReplicatedPool {
-        version: 1,
-        id: parent,
-        name: format!("direct-{parent}"),
-        created_at_millis: 1,
-        members,
-    })
-    .await;
+    if !independent_fault {
+        c.fixture_attach_replica_members(CreateReplicatedPool {
+            version: 1,
+            id: parent,
+            name: format!("direct-{parent}"),
+            created_at_millis: 1,
+            members,
+        })
+        .await;
+    }
     if api {
         let catalog = std::sync::Arc::new(c);
         let mut fixtures = Vec::new();
@@ -9258,8 +9277,14 @@ async fn run_direct_replica_members(api: bool, large: bool) {
                 base.generation,
             ));
         }
-        crate::daemon::drive::fixture_replica_http(catalog, parent, routes, fixtures, root.clone())
-            .await;
+        crate::daemon::drive::fixture_multi_drive_http(
+            catalog,
+            (!independent_fault).then_some(parent),
+            routes,
+            fixtures,
+            root.clone(),
+        )
+        .await;
         std::fs::remove_dir_all(root).unwrap();
         return;
     }

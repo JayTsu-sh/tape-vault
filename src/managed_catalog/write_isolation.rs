@@ -883,5 +883,112 @@ mod tests {
         let tr = c.db.create_trx().unwrap();
         assert!(drive_eligible_at(&tr, &drive, 2).await.unwrap());
         assert!(!volume_eligible_at(&tr, volume).await.unwrap());
+        // A fresh fault racing an explicit review must always leave the
+        // device restricted, whether recovery or the report commits first.
+        c.record_write_isolation(
+            &serial,
+            route,
+            &owner,
+            None,
+            Uuid::new_v4(),
+            WriteFault::Drive,
+            &error,
+            None,
+        )
+        .await
+        .unwrap();
+        let reviewed = c.active_write_restriction(&device).await.unwrap().unwrap();
+        let fresh_event = Uuid::new_v4();
+        let (_, reported) = tokio::join!(
+            c.reenter_write_resource(&serial, route, &owner, &reviewed, &recovery),
+            c.record_write_isolation(
+                &serial,
+                route,
+                &owner,
+                None,
+                fresh_event,
+                WriteFault::Drive,
+                &error,
+                None,
+            ),
+        );
+        reported.unwrap();
+        let restricted = c.active_write_restriction(&device).await.unwrap().unwrap();
+        assert_eq!(restricted.event, fresh_event);
+        assert!(restricted.resolution.is_none());
+        assert!(
+            !c.drive_path_write_eligible(&serial, route, &drive, 2)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            c.drive_read_status(&serial, route, &drive)
+                .await
+                .unwrap()
+                .owner,
+            Some(owner.clone())
+        );
+
+        // Reopen the catalog and model an independently observed, externally
+        // moved cartridge. The restriction follows the volume to a healthy
+        // physical drive, while the original device remains disabled.
+        let reopened = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let moved = DriveReadOwner {
+            drive: other.clone(),
+            claim: DeviceClaim { node: 2, round: 11 },
+            volume,
+        };
+        let tr = reopened.db.create_trx().unwrap();
+        for (drive, claim, phase) in [
+            (&owner.drive, owner.claim, drive_ownership::Phase::Idle),
+            (
+                &other,
+                moved.claim,
+                drive_ownership::Phase::Reading { volume },
+            ),
+        ] {
+            drive_ownership::store(
+                &tr,
+                &drive_ownership::owner_key(ns, &serial, drive),
+                drive_ownership::Record {
+                    claim,
+                    phase,
+                    densities: 1,
+                    write_densities: 1,
+                    write_after_unix_ms: None,
+                    recall_mount: None,
+                    identity_wait: false,
+                },
+            )
+            .unwrap();
+        }
+        tr.commit().await.unwrap();
+        assert!(
+            reopened
+                .drive_path_write_eligible(&serial, route, &other, 2)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !reopened
+                .drive_path_write_eligible(&serial, route, &drive, 2)
+                .await
+                .unwrap()
+        );
+        assert!(
+            reopened
+                .active_drive_read_owner(&serial, route, &other)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            reopened
+                .drive_read_status(&serial, route, &other)
+                .await
+                .unwrap()
+                .owner,
+            Some(moved)
+        );
     }
 }
