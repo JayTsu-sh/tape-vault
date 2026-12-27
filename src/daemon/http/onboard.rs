@@ -5761,6 +5761,7 @@ mod tests {
         for (command, after, confirmed, eligible) in [
             (opcode::INQUIRY, 0, true, true),
             (opcode::INQUIRY, 0, false, false),
+            (opcode::INQUIRY, 1, true, false),
             (opcode::MODE_SENSE_10, 0, true, true),
             (opcode::READ_ELEMENT_STATUS, 0, true, false),
             (opcode::PERSISTENT_RESERVE_IN, 1, true, false),
@@ -5806,7 +5807,10 @@ mod tests {
                 assert_eq!(actual.changer_target_port.as_deref(), Some(healthy));
                 assert_eq!(actual.drive_serials, [drive]);
             } else {
-                assert!(actual.is_err(), "{command:#x} {confirmed}");
+                assert!(
+                    actual.is_err(),
+                    "{command:#x} after={after} confirmed={confirmed}"
+                );
             }
         }
     }

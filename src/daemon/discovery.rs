@@ -681,7 +681,7 @@ fn open_targets_with_explicit_paths(
             target.sg_identity.as_ref(),
             scoped_changer_read,
             || {},
-            || {},
+            |_| {},
         ) {
             Ok(Some(probed)) => probed,
             Ok(None) if !requested => continue,
@@ -2422,6 +2422,13 @@ struct ProbeTarget {
 type ProbeOpen = Box<dyn FnOnce() -> Result<Box<dyn ScsiTransport + Send>>>;
 type ProbedIdentity = (Box<dyn ScsiTransport + Send>, InquiryStandard, String);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdentityProbeStage {
+    Open,
+    StandardInquiry,
+    UnitSerial,
+}
+
 fn probe_target_identity(
     path: &str,
     open: ProbeOpen,
@@ -2429,11 +2436,11 @@ fn probe_target_identity(
     sg_identity: Option<&SgPathIdentity>,
     scoped_changer_read: bool,
     on_cache_conflict: impl FnOnce(),
-    on_unavailable: impl Fn(),
+    on_unavailable: impl Fn(IdentityProbeStage),
 ) -> Result<Option<ProbedIdentity>> {
-    let failed_inquiry = |command: &'static str, error: TapeError| {
+    let failed_inquiry = |stage, command: &'static str, error: TapeError| {
         if probe_unavailable(&error) {
-            on_unavailable();
+            on_unavailable(stage);
         }
         if matches!(
             error,
@@ -2452,11 +2459,11 @@ fn probe_target_identity(
         }
     };
     let dev = open().map_err(|error| {
-        if probe_unavailable(&error) {
-            on_unavailable();
-        }
         if scoped_changer_read && probe_unavailable(&error) {
-            return failed_inquiry("打开设备", error);
+            return failed_inquiry(IdentityProbeStage::Open, "打开设备", error);
+        }
+        if probe_unavailable(&error) {
+            on_unavailable(IdentityProbeStage::Open);
         }
         if matches!(
             error,
@@ -2467,8 +2474,9 @@ fn probe_target_identity(
             TapeError::NotReady(format!("打开设备 {path} 失败：{error}"))
         }
     })?;
-    let inquiry =
-        standard_inquiry(dev.as_ref()).map_err(|error| failed_inquiry("标准 INQUIRY", error))?;
+    let inquiry = standard_inquiry(dev.as_ref()).map_err(|error| {
+        failed_inquiry(IdentityProbeStage::StandardInquiry, "标准 INQUIRY", error)
+    })?;
     if sg_identity
         .and_then(|id| id.peripheral_type)
         .is_some_and(|kind| kind != inquiry.peripheral_type)
@@ -2489,8 +2497,10 @@ fn probe_target_identity(
             Ok(None)
         };
     }
-    let serial = read_unit_serial_checked(dev.as_ref(), inquiry.peripheral_type)
-        .map_err(|error| failed_inquiry("VPD 0x80 INQUIRY", error))?;
+    let serial =
+        read_unit_serial_checked(dev.as_ref(), inquiry.peripheral_type).map_err(|error| {
+            failed_inquiry(IdentityProbeStage::UnitSerial, "VPD 0x80 INQUIRY", error)
+        })?;
     if let Some(cached) = cached
         && cached != serial
     {
@@ -2966,7 +2976,7 @@ fn discover_with_scope(
         };
 
         let mut cache_conflict = false;
-        let unavailable = std::cell::Cell::new(false);
+        let unavailable = std::cell::Cell::new(None);
         let (dev, inq, serial) = match probe_target_identity(
             &target.device_path,
             Box::new(move || {
@@ -2980,7 +2990,7 @@ fn discover_with_scope(
             target.sg_identity.as_ref(),
             false,
             || cache_conflict = true,
-            || unavailable.set(true),
+            |stage| unavailable.set(Some(stage)),
         ) {
             Ok(Some(probed)) => probed,
             Ok(None) => {
@@ -3005,13 +3015,14 @@ fn discover_with_scope(
                     unresolved_devices.push(unresolved_device());
                 }
                 if let Some(serial) = target.cached_serial {
-                    // Preserve an already verified FC identity through a transport
-                    // outage. Initial discovery still requires an uncontended lock.
+                    // Initial discovery can omit a previously verified alias only
+                    // before it receives any live identity and with no lock conflict.
                     let offline = target.serial_confirmed
-                        && unavailable.get()
+                        && unavailable.get().is_some()
                         && target.fc_target_port.as_ref().is_ok_and(Option::is_some)
                         && (owns_lock(&serial)
                             || attached.is_none()
+                                && unavailable.get() != Some(IdentityProbeStage::UnitSerial)
                                 && !cached_lock.1
                                 && target.sg_identity.as_ref().is_none_or(|id| {
                                     id.peripheral_type == Some(PERIPHERAL_TYPE_CHANGER)
