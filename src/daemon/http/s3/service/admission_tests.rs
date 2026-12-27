@@ -88,6 +88,27 @@ async fn ordinary_put_admission() {
             .contains("<Code>ServiceUnavailable</Code>")
     );
 
+    for operation in ["invalid", "00000000-0000-0000-0000-000000000000"] {
+        for request_bucket in [bucket.clone(), format!("replica-{}", Uuid::new_v4())] {
+            let mut request = put();
+            *request.uri_mut() = format!("/{request_bucket}/key").parse().unwrap();
+            request
+                .headers_mut()
+                .insert("x-tapers-operation", operation.parse().unwrap());
+            let response = service.call(request).now_or_never().unwrap().unwrap();
+            assert_eq!(response.status(), 400);
+            assert!(!response.headers().contains_key(header::RETRY_AFTER));
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert!(
+                std::str::from_utf8(&body)
+                    .unwrap()
+                    .contains("<Code>InvalidArgument</Code>")
+            );
+        }
+    }
+
     let mut unconsumed = put();
     *unconsumed.body_mut() = Body::from_stream(futures_util::stream::poll_fn(
         |_| -> std::task::Poll<Option<Result<bytes::Bytes, std::io::Error>>> {

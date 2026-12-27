@@ -716,13 +716,10 @@ pub(super) fn operation_identity(
     pool: Uuid,
     path: &str,
 ) -> S3Result<Option<(Uuid, [u8; 32])>> {
-    let Some(operation) = header_text(req.headers(), replica::OPERATION)? else {
+    let Some(operation) = supplied_upload_operation(req.headers(), "上传操作 UUID 无效")?
+    else {
         return Ok(None);
     };
-    let operation = Uuid::parse_str(operation)
-        .ok()
-        .filter(|id| !id.is_nil())
-        .ok_or_else(|| invalid("上传操作 UUID 无效"))?;
     let headers = UploadHeaders::parse(req.headers())?;
     let input = serde_json::to_vec(&(
         serial,

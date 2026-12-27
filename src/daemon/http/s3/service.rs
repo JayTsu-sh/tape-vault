@@ -599,6 +599,14 @@ async fn dispatch_inner(s: FdbS3, mut req: Request) -> S3Result<Response> {
         };
         write::preflight(&mut req, limit)?;
     }
+    if operation && req.method() == "PUT" && !is_rename && !key.is_empty() {
+        let invalid_message = if replica_pool(&bucket).is_some() {
+            "归档操作 UUID 无效"
+        } else {
+            "上传操作 UUID 无效"
+        };
+        supplied_upload_operation(req.headers(), invalid_message)?;
+    }
     // A caller-supplied operation can identify an unresolved original PUT.
     // Give only fresh ordinary uploads the short wait and safe retry hint.
     let permit = if ordinary_put && !operation {
@@ -1864,6 +1872,17 @@ fn decoded_object_path(key: &str) -> Result<String, S3Error> {
         ));
     }
     Ok(format!("/{key}"))
+}
+
+fn supplied_upload_operation(headers: &HeaderMap, invalid_message: &str) -> S3Result<Option<Uuid>> {
+    header_text(headers, replica::OPERATION)?
+        .map(|value| {
+            Uuid::parse_str(value)
+                .ok()
+                .filter(|id| !id.is_nil())
+                .ok_or_else(|| S3Error::new(400, "InvalidArgument", invalid_message))
+        })
+        .transpose()
 }
 
 fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, S3Error> {
