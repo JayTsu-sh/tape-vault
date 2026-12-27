@@ -64,17 +64,9 @@ pub(super) async fn dispatch(
     }
     let path = object_path(key)?;
     if req.method() == "PUT" {
-        let supplied_operation = header_text(req.headers(), OPERATION)?;
+        let supplied_operation = supplied_upload_operation(req.headers(), "归档操作 UUID 无效")?;
         let generated_operation = supplied_operation.is_none();
-        let operation = supplied_operation
-            .map(|value| {
-                Uuid::parse_str(value)
-                    .ok()
-                    .filter(|id| !id.is_nil())
-                    .ok_or_else(|| S3Error::new(400, "InvalidArgument", "归档操作 UUID 无效"))
-            })
-            .transpose()?
-            .unwrap_or_else(Uuid::new_v4);
+        let operation = supplied_operation.unwrap_or_else(Uuid::new_v4);
         let mut response = put(s, pool, path, operation, generated_operation, req, permit)
             .await
             .unwrap_or_else(|err| err.response(false));

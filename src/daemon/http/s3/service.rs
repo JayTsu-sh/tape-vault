@@ -576,7 +576,7 @@ async fn dispatch_inner(s: FdbS3, mut req: Request) -> S3Result<Response> {
         && !forwarded
         && !bucket.is_empty()
         && replica_pool(&bucket).is_none();
-    let permit = if ordinary_put {
+    if ordinary_put {
         require_ordinary_bucket_name(&bucket)?;
         if !s.drive_writes {
             return Err(S3Error::new(405, "MethodNotAllowed", "此带库当前为只读"));
@@ -591,24 +591,32 @@ async fn dispatch_inner(s: FdbS3, mut req: Request) -> S3Result<Response> {
         crate::managed_catalog::validate_pool_relative_path(object_path(&key)?.as_bytes())
             .map_err(catalog_error)?;
         write::preflight(&mut req, s.storage.download_bytes)?;
+    } else if req.method() == "PUT" && !is_rename && !key.is_empty() {
+        let limit = if replica_pool(&bucket).is_some() {
+            crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES
+        } else {
+            s.storage.download_bytes
+        };
+        write::preflight(&mut req, limit)?;
+    }
+    if operation && req.method() == "PUT" && !is_rename && !key.is_empty() {
+        let invalid_message = if replica_pool(&bucket).is_some() {
+            "归档操作 UUID 无效"
+        } else {
+            "上传操作 UUID 无效"
+        };
+        supplied_upload_operation(req.headers(), invalid_message)?;
+    }
+    // A caller-supplied operation can identify an unresolved original PUT.
+    // Give only fresh ordinary uploads the short wait and safe retry hint.
+    let permit = if ordinary_put && !operation {
         let Some(permit) = acquire_put(&s.requests, peer).await? else {
-            if operation {
-                return Err(unavailable("S3 上传等待已达上限，请核实原操作结果"));
-            }
             let mut response = error_response(503, "SlowDown", "S3 上传等待已达上限", false);
             response.headers_mut().insert(header::RETRY_AFTER, 1.into());
             return Ok(response);
         };
         permit
     } else {
-        if req.method() == "PUT" && !is_rename && !key.is_empty() {
-            let limit = if replica_pool(&bucket).is_some() {
-                crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES
-            } else {
-                s.storage.download_bytes
-            };
-            write::preflight(&mut req, limit)?;
-        }
         s.requests.acquire().ok_or_else(|| {
             if req.method() == "PUT" && (forwarded || operation) {
                 unavailable("S3 并发请求已达上限，请核实原操作结果")
@@ -1864,6 +1872,17 @@ fn decoded_object_path(key: &str) -> Result<String, S3Error> {
         ));
     }
     Ok(format!("/{key}"))
+}
+
+fn supplied_upload_operation(headers: &HeaderMap, invalid_message: &str) -> S3Result<Option<Uuid>> {
+    header_text(headers, replica::OPERATION)?
+        .map(|value| {
+            Uuid::parse_str(value)
+                .ok()
+                .filter(|id| !id.is_nil())
+                .ok_or_else(|| S3Error::new(400, "InvalidArgument", invalid_message))
+        })
+        .transpose()
 }
 
 fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, S3Error> {
