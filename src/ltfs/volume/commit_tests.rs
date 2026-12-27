@@ -292,7 +292,8 @@ fn deferred_mount_latches_conflict_and_does_not_issue_again() {
     for raw_status in [false, true] {
         let probe = DeferredMountProbe {
             inner: &device,
-            latched: std::cell::Cell::new(false),
+            expected_handle: device.guarded_handle_id(),
+            failure: std::cell::RefCell::new(None),
         };
         let result = probe.issue(|| {
             if raw_status {
@@ -309,12 +310,166 @@ fn deferred_mount_latches_conflict_and_does_not_issue_again() {
             }
         });
         assert!(result.is_err());
-        assert!(probe.latched.get());
+        assert!(probe.failure.borrow().is_some());
         assert!(
             probe
                 .issue(|| panic!("lost ownership must not issue a second command"))
                 .is_err()
         );
+    }
+}
+
+#[test]
+fn deferred_mount_preserves_first_path_requalification_failure() {
+    let library = crate::scsi::onboarding_test_fixture::SimLibrary::new(1, 2, 1);
+    let device = library.drive(0);
+    let probe = DeferredMountProbe {
+        inner: &device,
+        expected_handle: device.guarded_handle_id(),
+        failure: std::cell::RefCell::new(None),
+    };
+    let error = probe
+        .issue(|| {
+            Err(TapeError::OwnershipLost {
+                device: "simulated".into(),
+                detail: "路径已重新核验，发出磁带 READ 前须重新完成读取准入".into(),
+            })
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("路径已重新核验"));
+    assert!(probe.failure.borrow().is_some());
+    let repeated = probe
+        .issue(|| panic!("latched path failure must not issue again"))
+        .unwrap_err();
+    assert_eq!(error.to_string(), repeated.to_string());
+}
+
+#[test]
+fn deferred_mount_latches_changed_pinned_handle_without_further_dispatch() {
+    struct Handle(Cell<Option<uuid::Uuid>>);
+    impl ScsiTransport for Handle {
+        fn identity(&self) -> &str {
+            "simulated"
+        }
+        fn guarded_handle_id(&self) -> Option<uuid::Uuid> {
+            self.0.get()
+        }
+        fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+            panic!("unexpected command")
+        }
+        fn execute_read(&self, _: &[u8], _: &mut [u8], _: u32) -> Result<ScsiResult> {
+            panic!("unexpected command")
+        }
+        fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+            panic!("unexpected command")
+        }
+    }
+    let handle = uuid::Uuid::new_v4();
+    let transport = Handle(Cell::new(Some(handle)));
+    let probe = DeferredMountProbe {
+        inner: &transport,
+        expected_handle: Some(handle),
+        failure: RefCell::new(None),
+    };
+    let failure = probe
+        .issue(|| {
+            transport.0.set(None);
+            Err(TapeError::ReadIntegrity("原设备执行通道已改变，禁止发令"))
+        })
+        .unwrap_err();
+    assert!(failure.to_string().contains("禁止发令"));
+    assert_eq!(
+        probe
+            .issue(|| panic!("no later dispatch"))
+            .unwrap_err()
+            .to_string(),
+        failure.to_string()
+    );
+    let probe = DeferredMountProbe {
+        inner: &transport,
+        expected_handle: Some(handle),
+        failure: RefCell::new(None),
+    };
+    assert!(
+        probe
+            .issue(|| panic!("changed handle must be checked before dispatch"))
+            .is_err()
+    );
+}
+
+#[cfg(feature = "fdb")]
+#[test]
+fn deferred_recovery_mount_returns_original_failure_and_stops_actual_reads() {
+    use crate::ltfs::mkltfs::mkltfs;
+    use crate::scsi::onboarding_test_fixture::{SimCartridge, SimLibrary, SimTransport};
+    struct FaultingMount {
+        inner: SimTransport,
+        read_count: Cell<usize>,
+        fail_read: usize,
+        failed: Cell<bool>,
+    }
+    impl ScsiTransport for FaultingMount {
+        crate::scsi::transport::forward_fc_path!(inner);
+        fn identity(&self) -> &str {
+            self.inner.identity()
+        }
+        fn session_epoch(&self) -> Option<u64> {
+            self.inner.session_epoch()
+        }
+        fn medium_change_token(&self) -> Option<[u8; 32]> {
+            self.inner.medium_change_token()
+        }
+        fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
+            assert!(
+                !self.failed.get(),
+                "latched mount must issue no additional actual CDB"
+            );
+            self.inner.execute_no_data(cdb, timeout)
+        }
+        fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+            assert!(
+                !self.failed.get(),
+                "latched mount must issue no additional actual CDB"
+            );
+            if cdb.first() == Some(&crate::scsi::cdb::opcode::READ_6) {
+                self.read_count.set(self.read_count.get() + 1);
+                if self.read_count.get() == self.fail_read {
+                    self.failed.set(true);
+                    return Err(TapeError::OwnershipLost {
+                        device: "simulated".into(),
+                        detail: "路径已重新核验，发出磁带 READ 前须重新完成读取准入".into(),
+                    });
+                }
+            }
+            self.inner.execute_read(cdb, data, timeout)
+        }
+        fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+            panic!("mount recovery must not write")
+        }
+    }
+    let library = SimLibrary::new(1, 1, 1);
+    library
+        .insert_cartridge(SimCartridge::blank("L00001L8", 8 << 30), 0)
+        .unwrap();
+    library.load_into_drive("L00001L8", 0).unwrap();
+    let key = ReservationKey::new(1, 1);
+    let device = library.drive(0);
+    mkltfs(&device, &MkltfsOptions::default()).unwrap();
+    crate::scsi::reservation::fence(&device, key).unwrap();
+    // The first read is the volume label; a later read is in the recovered index path.
+    for fail_read in [1, 3] {
+        let fault = FaultingMount {
+            inner: library.drive(0),
+            read_count: Cell::new(0),
+            fail_read,
+            failed: Cell::new(false),
+        };
+        let result = LtfsVolume::mount_for_deferred_recovery(&fault, key);
+        let error = result
+            .err()
+            .expect("injected path failure must refuse the mount");
+        assert!(fault.failed.get());
+        assert!(error.to_string().contains("路径已重新核验"), "{error}");
     }
 }
 
