@@ -5,6 +5,8 @@ use super::*;
 
 mod checkpoint;
 mod debt;
+#[cfg(all(test, feature = "fdb"))]
+pub(in crate::managed_catalog) use debt::directory_overlay;
 mod range_resume;
 pub(in crate::managed_catalog) use range_resume::expired_range_record_keys_at;
 mod segment_proof;

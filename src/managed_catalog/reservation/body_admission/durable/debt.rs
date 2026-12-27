@@ -10,6 +10,8 @@ const MAX_VALUE_BYTES: usize = 64 * 1024;
 const MAX_GROUP_DEBT_BYTES: usize = 4 << 20;
 
 pub(super) mod checkpoint_common;
+#[cfg(test)]
+pub(in crate::managed_catalog) mod directory_overlay;
 pub(super) mod frontier;
 mod paged_manifest;
 #[cfg(test)]
@@ -575,6 +577,7 @@ impl IndexDebt {
             u64,
             crate::scsi::reservation::ReservationKey,
         )>,
+        #[cfg(test)] capture: Option<&mut Vec<(Vec<u8>, Vec<u8>)>>,
     ) -> Result<PublishOutcome> {
         let source = DeferredBodySource::from_evidence(evidence, self)?;
         let (initial_binding, _) = body_layouts::CopyLayoutBinding::from_deferred(&source)?;
@@ -583,6 +586,10 @@ impl IndexDebt {
         let receipt = &source.receipt;
         let intent = &evidence.admission.original;
         let namespace = receipt.namespace;
+        #[cfg(test)]
+        if capture.is_some() != evidence.admission.paged_visibility {
+            return Err(CatalogError::Invalid("实验分页目录准入与发布方式不同"));
+        }
         let copy = source.copy()?;
         let head = FileHead {
             version: copy.version,
@@ -629,13 +636,17 @@ impl IndexDebt {
             return Err(CatalogError::Invalid("延迟正文发布要求原池及文件属性"));
         }
         let published = tr.get(&source.publication_key(), false).await?;
-        if control::replicated_pools::archive::authorize_deferred_member(
+        let replica = control::replicated_pools::archive::authorize_deferred_member(
             tr,
             intent,
             published.is_some(),
         )
-        .await?
-        {
+        .await?;
+        #[cfg(test)]
+        if capture.is_some() && replica {
+            return Err(CatalogError::Invalid("实验分页目录不支持副本成员"));
+        }
+        if replica {
             control::tape_import::require_pool_readable(tr, namespace, placement.pool_id).await?;
         } else {
             control::tape_import::require_app_pool_readable(tr, namespace, placement.pool_id)
@@ -711,6 +722,42 @@ impl IndexDebt {
             upload_receipts::prepare_at(tr, receipt, permit, &placement.barcode, attributes, false)
                 .await?
                 .ok_or(CatalogError::Incomplete)?;
+        #[cfg(test)]
+        if let Some(rows) = capture {
+            if published.is_some()
+                || receipt.expected_version.is_some()
+                || s3_upload::parents::for_receipt(tr, receipt)
+                    .await?
+                    .is_some()
+                || receipt.size > MAX_UPLOAD_DIGEST_BYTES
+            {
+                return Err(CatalogError::Invalid(
+                    "实验分页目录仅支持已有父目录的新文件",
+                ));
+            }
+            body_layouts::deferred_layout_at(
+                tr,
+                &source,
+                body_layouts::DeferredLayoutAction::CheckStage,
+            )
+            .await?;
+            rows.extend(body_layouts::fixture_deferred_layout_rows(&source)?);
+            rows.extend(original_receipt.fixture_rows());
+            rows.push((source.publication_key(), source.publication_value()?));
+            rows.extend(
+                logical_rows
+                    .iter()
+                    .map(|(key, value)| (key.to_vec(), value.to_vec())),
+            );
+            rows.push((op, terminal));
+            // The experiment does not overlay existing canonical rows.
+            for (key, _) in rows.iter() {
+                if tr.get(key, false).await?.is_some() {
+                    return Err(CatalogError::Invalid("实验分页目录要求原目标记录未物化"));
+                }
+            }
+            return Ok(PublishOutcome::Applied(copy.version));
+        }
         body_layouts::deferred_layout_at(tr, &source, body_layouts::DeferredLayoutAction::Stage)
             .await?;
         s3_upload::parents::publish_deferred_at(tr, receipt, &self.parents).await?;
@@ -2105,7 +2152,14 @@ impl ManagedCatalog {
             let mut outcomes = Vec::with_capacity(members.len());
             for ((evidence, debt), attributes) in members.iter().zip(&attrs) {
                 let outcome = debt
-                    .publish_single_at(evidence, &tr, attributes, takeover)
+                    .publish_single_at(
+                        evidence,
+                        &tr,
+                        attributes,
+                        takeover,
+                        #[cfg(test)]
+                        None,
+                    )
                     .await?;
                 if !matches!(
                     outcome,

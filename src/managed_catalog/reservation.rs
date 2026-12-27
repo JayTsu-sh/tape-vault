@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 mod body_admission;
 pub(crate) use body_admission::BodyAppendAdmission;
 use body_admission::VerifiedBodyAppend;
+#[cfg(all(test, feature = "fdb"))]
+pub(in crate::managed_catalog) use body_admission::directory_overlay;
 #[cfg(feature = "fdb")]
 pub(crate) use body_admission::shared_records;
 #[cfg(feature = "fdb")]
@@ -736,7 +738,7 @@ impl ManagedCatalog {
         Ok(Self::original_result_at(&tr, intent, route).await?.0)
     }
 
-    async fn original_result_at(
+    pub(super) async fn original_result_at(
         tr: &Transaction,
         intent: &ActiveFileRequest,
         route: ActiveLibraryRoute,

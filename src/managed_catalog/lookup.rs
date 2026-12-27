@@ -2542,3 +2542,90 @@ mod tests {
         assert!(path_components(deep.as_bytes()).is_err());
     }
 }
+
+#[cfg(all(test, feature = "fdb"))]
+impl ManagedCatalog {
+    pub(in crate::managed_catalog) async fn fixture_directory_overlay_snapshot(
+        &self,
+        leader: &physical::ActiveFileIntent,
+        intents: &[physical::ActiveFileIntent],
+        paths: &[Vec<u8>],
+        root: &[u8],
+        route: ActiveLibraryRoute,
+        owner: &DriveReadOwner,
+        read_version: Option<i64>,
+    ) -> Result<(i64, [usize; 4])> {
+        let tr = self.db.create_trx()?;
+        if let Some(version) = read_version {
+            tr.set_read_version(version);
+        }
+        let version = tr.get_read_version().await?;
+        let serial = &leader.library_serial;
+        let fence = ReadCatalogFence::Drive(owner);
+        let namespace = fence.namespace(&tr, serial, route).await?;
+        if namespace != leader.namespace || intents.len() != paths.len() {
+            return Err(CatalogError::Invalid("实验分页目录读范围不同"));
+        }
+        reservation::directory_overlay::project_at(&tr, leader).await?;
+        let mut counts = [0; 4];
+        {
+            use futures_util::{StreamExt, stream};
+            let tr = &tr;
+            // Result replay authenticates the full original group for every
+            // request. Keep all lookups at this one pinned read version, but
+            // bound concurrent independent read futures to avoid holding the
+            // read version across a serial chain of group revalidations.
+            let mut pending = stream::iter(intents.iter().zip(paths))
+                .map(|(intent, path)| async move {
+                    let request = intent.request();
+                    let (metadata, source, (result, _)) = tokio::try_join!(
+                        Self::active_metadata_at(tr, namespace, serial, path_components(path)?),
+                        Self::active_read_source_at(
+                            tr, namespace, serial, path, path_components(path)?, Some(fence),
+                        ),
+                        Self::original_result_at(tr, &request, route),
+                    )?;
+                    if let Some(ref metadata) = metadata {
+                        if !matches!(metadata, ResolvedPath::File { id, head, copy, .. } if *id == intent.file_id && head.version == 1 && head.size == intent.expected_size && copy.content_digest == intent.expected_digest) {
+                            return Err(CatalogError::Corrupt("实验分页目录 HEAD 版本不同"));
+                        }
+                    }
+                    if let Some(ref source) = source {
+                        let metadata = source.metadata();
+                        if metadata.id != intent.file_id || metadata.head.version != 1
+                            || metadata.head.size != intent.expected_size
+                            || metadata.copy.content_digest != intent.expected_digest {
+                            return Err(CatalogError::Corrupt("实验分页目录 GET 版本不同"));
+                        }
+                    }
+                    let terminal = match result {
+                        Some(PublishOutcome::AlreadyApplied(1)) => 1,
+                        None => 0,
+                        _ => return Err(CatalogError::Corrupt("实验分页目录原结果不同")),
+                    };
+                    Ok::<_, CatalogError>((usize::from(metadata.is_some()), usize::from(source.is_some()), terminal))
+                })
+                .buffer_unordered(8);
+            while let Some(result) = pending.next().await {
+                let (head, get, terminal) = result?;
+                counts[0] += head;
+                counts[1] += get;
+                counts[3] += terminal;
+            }
+        }
+        let Some(ResolvedPath::Directory { id, .. }) =
+            resolve_active_path_at_mode(&tr, namespace, path_components(root)?, false).await?
+        else {
+            return Err(CatalogError::Incomplete);
+        };
+        let visible = list_active_children_at(&tr, namespace, id, None, 100).await?;
+        counts[2] = visible
+            .items
+            .iter()
+            .filter(|child| intents.iter().any(|intent| child.name == intent.name))
+            .count();
+        // Deliberately drop the RYW projection transaction, never commit it.
+        drop(tr);
+        Ok((version, counts))
+    }
+}

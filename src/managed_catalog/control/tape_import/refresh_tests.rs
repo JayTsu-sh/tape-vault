@@ -1860,6 +1860,12 @@ fn paged_body_registration_never_reissues_unknown_original_barrier() {
 }
 
 #[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；实验目录分页和单次可见切换"]
+fn paged_directory_overlay_is_invisible_until_original_marker() {
+    run_body_fixture(BodyCase::PagedDirectoryVisibility);
+}
+
+#[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；共享记录组原子准入和冻结恢复"]
 fn shared_record_admission_replays_original_and_freezes_all_members() {
     run_body_fixture(BodyCase::Shared);
@@ -2136,6 +2142,7 @@ enum BodyCase {
     PagedRegistrationTakeover,
     PagedBarrierReply,
     PagedUnknownBarrier,
+    PagedDirectoryVisibility,
     LegacyCompanion,
     Frontier,
     FrontierUnpublished,
@@ -2397,6 +2404,7 @@ async fn run_body_execution(case: BodyCase) {
                 | BodyCase::PagedRegistrationTakeover
                 | BodyCase::PagedBarrierReply
                 | BodyCase::PagedUnknownBarrier
+                | BodyCase::PagedDirectoryVisibility
                 | BodyCase::LegacyCompanion
                 | BodyCase::Frontier
                 | BodyCase::FrontierUnpublished
@@ -6060,6 +6068,7 @@ async fn run_body_execution(case: BodyCase) {
                     | BodyCase::PagedRegistrationTakeover
                     | BodyCase::PagedBarrierReply
                     | BodyCase::PagedUnknownBarrier
+                    | BodyCase::PagedDirectoryVisibility
             );
             let batch = Uuid::new_v4();
             let mut start = volume.body_append_start().unwrap();
@@ -6071,8 +6080,11 @@ async fn run_body_execution(case: BodyCase) {
                 BodyCase::PagedRegistrationTakeover
                     | BodyCase::PagedBarrierReply
                     | BodyCase::PagedUnknownBarrier
+                    | BodyCase::PagedDirectoryVisibility
             );
-            let new_group = if registration_paged {
+            let new_group = if case == BodyCase::PagedDirectoryVisibility {
+                crate::managed_catalog::BodyAppendAdmission::new_deferred_paged_visibility_group
+            } else if registration_paged {
                 crate::managed_catalog::BodyAppendAdmission::new_deferred_paged_registration_group
             } else if paged {
                 crate::managed_catalog::BodyAppendAdmission::new_deferred_paged_group
@@ -6748,6 +6760,206 @@ async fn run_body_execution(case: BodyCase) {
                 return;
             }
             use crate::managed_catalog::DeferredManifestFormat;
+            if case == BodyCase::PagedDirectoryVisibility {
+                c.register_deferred_group_with_manifest(
+                    &mut volume,
+                    &members,
+                    DeferredManifestFormat::PagedRegistration,
+                )
+                .await
+                .unwrap();
+                let leader = &intents[0];
+                let paths = intents
+                    .iter()
+                    .map(|intent| {
+                        pool_catalog_path(pool.id, intent.ltfs_path().unwrap().as_bytes()).unwrap()
+                    })
+                    .collect::<Vec<_>>();
+                let root_path = pool_catalog_path(pool.id, b"/").unwrap();
+                let commands = device.command_log();
+                assert!(
+                    matches!(c.fixture_stage_directory_overlay(leader, 1, true).await, Err(CatalogError::Client(error)) if error.code() == 1021)
+                );
+                c.fixture_stage_directory_overlay(leader, 1, false)
+                    .await
+                    .unwrap();
+                assert!(
+                    c.fixture_activate_directory_overlay(leader, route, epoch, reservation, false)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    c.fixture_directory_overlay_snapshot(
+                        leader, &intents, &paths, &root_path, route, &owner, None
+                    )
+                    .await
+                    .unwrap()
+                    .1,
+                    [0; 4]
+                );
+                assert!(c.publish_deferred_group(leader).await.is_err());
+                c.fixture_stage_directory_overlay(leader, member_count, false)
+                    .await
+                    .unwrap();
+                // A concurrent competing child invalidates the original
+                // conditions and blocks the single visibility marker.
+                let conflict = child_key(namespace, intents[1].parent, &intents[1].name);
+                let tr = c.db.create_trx().unwrap();
+                tr.set(&conflict, Uuid::new_v4().as_bytes());
+                tr.commit().await.unwrap();
+                assert!(
+                    c.fixture_activate_directory_overlay(leader, route, epoch, reservation, false)
+                        .await
+                        .is_err()
+                );
+                let tr = c.db.create_trx().unwrap();
+                tr.clear(&conflict);
+                tr.commit().await.unwrap();
+                assert_eq!(
+                    c.fixture_directory_overlay_snapshot(
+                        leader, &intents, &paths, &root_path, route, &owner, None
+                    )
+                    .await
+                    .unwrap()
+                    .1,
+                    [0; 4]
+                );
+                assert_eq!(device.command_log(), commands);
+                drop(volume);
+                library.reset_drive(0);
+                owner.claim.round += 1;
+                let tr = c.db.create_trx().unwrap();
+                store(
+                    &tr,
+                    &owner_key(namespace, &serial, &drive),
+                    Record {
+                        claim: owner.claim,
+                        phase: Phase::Reading { volume: volume_id },
+                        densities: 1,
+                        write_densities: 1,
+                        write_after_unix_ms: None,
+                        recall_mount: None,
+                        identity_wait: false,
+                    },
+                )
+                .unwrap();
+                tr.commit().await.unwrap();
+                let takeover_key = owner.claim.reservation();
+                device.fixture_set_execution_guard(Some((owner.claim.round, 43)));
+                fence(&device, takeover_key).unwrap();
+                let takeover = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
+                let before = device.command_log();
+                assert!(
+                    c.fixture_activate_directory_overlay(leader, route, epoch, reservation, false)
+                        .await
+                        .is_err()
+                );
+                let (old_version, old) = c
+                    .fixture_directory_overlay_snapshot(
+                        leader, &intents, &paths, &root_path, route, &owner, None,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(old, [0; 4]);
+                let restarted =
+                    ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap()))
+                        .unwrap();
+                // Model a committed marker whose reply was lost, with no
+                // original writer's in-memory plan available to the new owner.
+                assert!(
+                    matches!(restarted.fixture_activate_directory_overlay(leader, route, takeover, takeover_key, true).await, Err(CatalogError::Client(error)) if error.code() == 1021)
+                );
+                restarted
+                    .fixture_activate_directory_overlay(
+                        leader,
+                        route,
+                        takeover,
+                        takeover_key,
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                let (visible, old_snapshot) = tokio::join!(
+                    restarted.fixture_directory_overlay_snapshot(
+                        leader, &intents, &paths, &root_path, route, &owner, None,
+                    ),
+                    c.fixture_directory_overlay_snapshot(
+                        leader,
+                        &intents,
+                        &paths,
+                        &root_path,
+                        route,
+                        &owner,
+                        Some(old_version),
+                    ),
+                );
+                assert_eq!(visible.unwrap().1, [member_count; 4]);
+                assert_eq!(old_snapshot.unwrap().1, [0; 4]);
+                let first = c.fixture_directory_overlay_page_key(leader, 2);
+                let second = c.fixture_directory_overlay_page_key(leader, 3);
+                let tr = c.db.create_trx().unwrap();
+                let first_saved = tr.get(&first, false).await.unwrap().unwrap().to_vec();
+                let second_saved = tr.get(&second, false).await.unwrap().unwrap().to_vec();
+                drop(tr);
+                let mut changed = first_saved.clone();
+                *changed.last_mut().unwrap() ^= 1;
+                for mutations in [
+                    vec![(first.clone(), None)],
+                    vec![(first.clone(), Some(changed))],
+                    vec![
+                        (first.clone(), Some(second_saved.clone())),
+                        (second.clone(), Some(first_saved.clone())),
+                    ],
+                ] {
+                    let tr = c.db.create_trx().unwrap();
+                    for (key, value) in mutations {
+                        if let Some(value) = value {
+                            tr.set(&key, &value);
+                        } else {
+                            tr.clear(&key);
+                        }
+                    }
+                    tr.commit().await.unwrap();
+                    assert!(
+                        c.fixture_directory_overlay_snapshot(
+                            leader, &intents, &paths, &root_path, route, &owner, None,
+                        )
+                        .await
+                        .is_err()
+                    );
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&first, &first_saved);
+                    tr.set(&second, &second_saved);
+                    tr.commit().await.unwrap();
+                }
+                assert_eq!(
+                    c.fixture_directory_overlay_snapshot(
+                        leader, &intents, &paths, &root_path, route, &owner, None
+                    )
+                    .await
+                    .unwrap()
+                    .1,
+                    [member_count; 4]
+                );
+                // The local reader projection is not a materialization.
+                for (intent, path) in intents.iter().zip(&paths) {
+                    assert!(
+                        c.active_upload_result(&intent.request(), route)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert!(
+                        c.resolve_active_metadata_for_route(&serial, path, route)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+                assert_eq!(device.command_log(), before);
+                std::fs::remove_dir_all(root).unwrap();
+                return;
+            }
             if matches!(
                 case,
                 BodyCase::PagedRegistrationTakeover

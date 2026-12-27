@@ -10,6 +10,8 @@ const SUBTYPE: u8 = 10;
 const FRONTIER_SUBTYPE: u8 = 17;
 #[cfg(feature = "fdb")]
 mod durable;
+#[cfg(all(test, feature = "fdb"))]
+pub(in crate::managed_catalog) use durable::directory_overlay;
 #[cfg(feature = "fdb")]
 pub(crate) mod shared_records;
 #[cfg(feature = "fdb")]
@@ -53,6 +55,8 @@ pub(crate) struct BodyAppendAdmission {
     paged_group: bool,
     #[cfg(test)]
     paged_registration: bool,
+    #[cfg(test)]
+    paged_visibility: bool,
     frontier_group: bool,
     sequence: Option<u8>,
 }
@@ -147,6 +151,8 @@ impl BodyAppendAdmission {
             paged_group: false,
             #[cfg(test)]
             paged_registration: false,
+            #[cfg(test)]
+            paged_visibility: false,
             frontier_group: false,
             sequence: None,
         })
@@ -211,6 +217,25 @@ impl BodyAppendAdmission {
     ) -> Result<Self> {
         let mut admission = Self::new_deferred_paged_group(route, batch, start, intent)?;
         admission.paged_registration = true;
+        Ok(admission)
+    }
+
+    #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn new_deferred_paged_visibility_group(
+        route: ActiveLibraryRoute,
+        batch: Uuid,
+        start: &BodyBatchStart,
+        intent: &ActiveFileIntent,
+    ) -> Result<Self> {
+        if intent.expected_version.is_some()
+            || intent.expected_size == 0
+            || intent.expected_size > crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
+        {
+            return Err(CatalogError::Invalid("实验分页目录仅支持非空新文件"));
+        }
+        let mut admission =
+            Self::new_deferred_paged_registration_group(route, batch, start, intent)?;
+        admission.paged_visibility = true;
         Ok(admission)
     }
 
@@ -299,7 +324,13 @@ impl BodyAppendAdmission {
             1
         };
         #[cfg(test)]
-        let version = if self.paged_registration { 8 } else { version };
+        let version = if self.paged_visibility {
+            9
+        } else if self.paged_registration {
+            8
+        } else {
+            version
+        };
         let mut value = vec![version];
         value.extend_from_slice(self.batch.as_bytes());
         value.extend_from_slice(&routing::encode_active(self.route));
@@ -340,7 +371,7 @@ impl BodyAppendAdmission {
             Some(1) => bytes.len(),
             Some(2 | 3 | 4 | 5 | 6 | 7) => bytes.len().checked_sub(32).ok_or_else(corrupt)?,
             #[cfg(all(test, feature = "fdb"))]
-            Some(8) => bytes.len().checked_sub(32).ok_or_else(corrupt)?,
+            Some(8 | 9) => bytes.len().checked_sub(32).ok_or_else(corrupt)?,
             _ => return Err(corrupt()),
         };
         if !(header + 33..=header + 8192).contains(&payload_end) {
@@ -383,6 +414,8 @@ impl BodyAppendAdmission {
             4 => Self::new_deferred_paged_group(route, batch, &start, &original),
             #[cfg(all(test, feature = "fdb"))]
             8 => Self::new_deferred_paged_registration_group(route, batch, &start, &original),
+            #[cfg(all(test, feature = "fdb"))]
+            9 => Self::new_deferred_paged_visibility_group(route, batch, &start, &original),
             #[cfg(feature = "fdb")]
             5 => Self::new_deferred_frontier_group(route, batch, &start, &original),
             #[cfg(feature = "fdb")]
@@ -500,7 +533,9 @@ pub(super) fn validate_ordered_group(members: &[&BodyAppendAdmission]) -> Result
     let mut ltfs_paths = std::collections::HashSet::new();
     for (offset, member) in members.iter().enumerate() {
         #[cfg(test)]
-        if member.paged_registration != original.paged_registration {
+        if member.paged_registration != original.paged_registration
+            || member.paged_visibility != original.paged_visibility
+        {
             return Err(invalid());
         }
         let intent = &member.original;

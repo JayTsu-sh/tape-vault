@@ -109,6 +109,16 @@ pub(super) struct Preparation {
 }
 
 impl Preparation {
+    #[cfg(test)]
+    pub(super) fn fixture_rows(self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut rows = Vec::new();
+        if let Some(inline) = self.inline {
+            rows.push((inline_key(&self.key), inline));
+        }
+        rows.push((self.key, self.value));
+        rows
+    }
+
     pub(super) fn apply(self, tr: &Transaction) {
         if let Some(inline) = self.inline {
             tr.set(&inline_key(&self.key), &inline);

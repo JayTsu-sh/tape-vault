@@ -1399,6 +1399,8 @@ async fn install_global_binding_at(
 pub(in crate::managed_catalog) enum DeferredLayoutAction {
     Stage,
     Require,
+    #[cfg(test)]
+    CheckStage,
 }
 
 /// Publication and replay share the exact single-extent encoding. Only a
@@ -1439,6 +1441,12 @@ pub(in crate::managed_catalog) async fn deferred_layout_at(
     match (saved_binding?.as_deref(), saved_required?.as_deref()) {
         (Some(raw), Some(mark))
             if !object.items.is_empty() && raw == binding_bytes && mark == required_bytes => {}
+        #[cfg(test)]
+        (None, None) if matches!(action, DeferredLayoutAction::CheckStage) => {
+            if !object.items.is_empty() {
+                return Err(CatalogError::Corrupt("实验分页目录要求原布局尚未物化"));
+            }
+        }
         (None, None) if matches!(action, DeferredLayoutAction::Stage) => {
             if object.items.is_empty() {
                 for (key, value) in expected {
@@ -1451,6 +1459,31 @@ pub(in crate::managed_catalog) async fn deferred_layout_at(
         _ => return Err(CatalogError::Corrupt("延迟正文布局或必需绑定缺失或不同")),
     }
     Ok(binding)
+}
+
+#[cfg(all(test, feature = "fdb"))]
+pub(in crate::managed_catalog) fn fixture_deferred_layout_rows(
+    source: &reservation::DeferredBodySource,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let (binding, layout) = CopyLayoutBinding::from_deferred(source)?;
+    let namespace = binding.namespace;
+    let manifest = binding.manifest;
+    let binding_bytes = binding.encode()?;
+    Ok(vec![
+        (progress_key(namespace, manifest), progress(manifest, 1)),
+        (
+            chunk_key(namespace, manifest, 0),
+            layout.chunk(manifest, 0)?,
+        ),
+        (
+            binding_key(namespace, binding.file, binding.copy),
+            binding_bytes.clone(),
+        ),
+        (
+            required_copy_key(namespace, binding.file, binding.copy),
+            required_copy_value(&binding_bytes).to_vec(),
+        ),
+    ])
 }
 
 /// A separate immutable publication marker binds each inherited copy to the
