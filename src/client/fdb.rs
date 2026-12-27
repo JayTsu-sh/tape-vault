@@ -13,6 +13,7 @@ pub use progress::UploadProgress;
 mod ie_door;
 pub use ie_door::{IntakeCheckpoint, PreparedIntake, ReturnCheckpoint};
 mod inventory;
+mod library_acquire;
 mod library_handoff;
 mod library_onboard;
 mod library_tasks;

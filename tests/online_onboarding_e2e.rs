@@ -338,6 +338,7 @@ impl ClusterHarness {
             .merge(discover_router(discover_cfg.clone()))
             .merge(onboard_router(
                 OnboardConfig::new(catalog.clone(), discover_cfg, tx.clone())
+                    .with_acquire_writer(registry.clone())
                     .with_fc_switch_probe(registry.clone(), provider_factory),
             ));
 
@@ -618,9 +619,8 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
     sim_lib.enable_changer_pr();
 
     let topology = SimTopology::new();
-    attach_sim_library(&topology, &sim_lib, 10, &[None]);
 
-    let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
+    let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology.clone()).await;
     let addr = cluster.follower_addr();
 
     // 1. No local runtime or FDB registration for this library at startup.
@@ -643,6 +643,8 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
             .iter()
             .all(|item| item["library_serial"] != lib_serial)
     );
+
+    attach_sim_library(&topology, &sim_lib, 10, &[None]);
 
     // 2. Discover candidate library with full DVCID drive list.
     let (st, disc) = http_request(addr, "GET", "/admin/libraries/discover", &[], None).await;
@@ -705,21 +707,36 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
     // Clear external PR.
     reservation::release_and_unregister(&ext_drive, ext_key).unwrap();
 
-    // 4. Submit PUT {lib_serial}/onboarding to a follower node -> 202 Accepted.
-    let req_body = json!({
-        "name": "primary"
-    });
-    let (st, admit_body) = http_request(
-        addr,
-        "PUT",
-        &format!("/admin/libraries/{lib_serial}/onboarding"),
-        &[],
-        Some(&req_body),
-    )
-    .await;
-    assert_eq!(st, 202, "expected 202 Accepted: {admit_body}");
-    assert_eq!(admit_body["phase"], "onboarding");
-    assert_eq!(admit_body["changer_serial"], lib_serial);
+    // 4. Prepare at a follower and retain the same intent across submissions.
+    let acquire_path = format!("/admin/libraries/{lib_serial}/acquisition");
+    let (st, target) = http_request(addr, "GET", &acquire_path, &[], None).await;
+    assert_eq!(st, 200, "{target}");
+    assert_eq!(target["kind"], "initial");
+    let operation = Uuid::new_v4();
+    let req_body = json!({"name":"primary"});
+    let acquire =
+        json!({"serial":lib_serial,"operation":operation,"name":"primary","target":target});
+    let (st, admit_body) = http_request(addr, "PUT", &acquire_path, &[], Some(&acquire)).await;
+    assert!(matches!(st, 200 | 202), "{admit_body}");
+    assert_eq!(
+        admit_body["task_id"],
+        format!("onboard:{lib_serial}:{operation}")
+    );
+    let task_path = format!(
+        "/admin/library-tasks/{}",
+        admit_body["task_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        http_request(addr, "GET", &task_path, &[], None).await.0,
+        200
+    );
+    let (st, replay) = http_request(addr, "PUT", &acquire_path, &[], Some(&acquire)).await;
+    assert!(matches!(st, 200 | 202), "{replay}");
+    assert_eq!(replay["task_id"], admit_body["task_id"]);
+    let mut stale = acquire;
+    stale["operation"] = json!(Uuid::new_v4());
+    let (st, _) = http_request(addr, "PUT", &acquire_path, &[], Some(&stale)).await;
+    assert_eq!(st, 409);
 
     // 5. Wait for changer actor to fence & observe initial complete inventory -> online.
     let online_body = wait_onboard_online(addr, &lib_serial).await;
@@ -7998,28 +8015,68 @@ async fn fc_acquire_retains_path_for_next_takeover() {
         online["namespace"].as_str().unwrap(),
     )];
     let release = Uuid::new_v4();
-    for (operation, action, phase) in [
-        (release, json!({"action":"release"}), "released"),
-        (
-            Uuid::new_v4(),
-            json!({"action":"acquire","release":release}),
-            "online",
-        ),
-    ] {
-        let path = format!("/libraries/{serial}/admin/library/handoffs/{operation}");
-        let (st, body) = http_request(addr, "PUT", &path, &headers, Some(&action)).await;
-        assert!(matches!(st, 200 | 202), "{body}");
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            let (st, body) = http_request(addr, "GET", &path, &headers, None).await;
-            assert_eq!(st, 200, "{body}");
-            if body["phase"] == phase {
-                break;
-            }
-            assert!(Instant::now() < deadline, "{body}");
-            tokio::time::sleep(Duration::from_millis(150)).await;
+    let release_path = format!("/libraries/{serial}/admin/library/handoffs/{release}");
+    let (st, body) = http_request(
+        addr,
+        "PUT",
+        &release_path,
+        &headers,
+        Some(&json!({"action":"release"})),
+    )
+    .await;
+    assert!(matches!(st, 200 | 202), "{body}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (st, body) = http_request(addr, "GET", &release_path, &headers, None).await;
+        assert_eq!(st, 200, "{body}");
+        if body["phase"] == "released" {
+            break;
         }
+        assert!(Instant::now() < deadline, "{body}");
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
+    let acquire_path = format!("/admin/libraries/{serial}/acquisition");
+    let (st, target) = http_request(addr, "GET", &acquire_path, &[], None).await;
+    assert_eq!(st, 200, "{target}");
+    assert_eq!(target["kind"], "released");
+    assert_eq!(target["release"], release.to_string());
+    assert_eq!(target["namespace"], online["namespace"]);
+    let request = json!({"serial":serial,"operation":Uuid::new_v4(),"target":target});
+    let (st, body) = http_request(addr, "PUT", &acquire_path, &[], Some(&request)).await;
+    assert!(matches!(st, 200 | 202), "{body}");
+    let task_path = format!("/admin/library-tasks/{}", body["task_id"].as_str().unwrap());
+    assert_eq!(body["release"], release.to_string());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (st, body) = http_request(addr, "GET", &task_path, &[], None).await;
+        assert_eq!(st, 200, "{body}");
+        if body["phase"] == "online" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{body}");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let (st, replay) = http_request(addr, "PUT", &acquire_path, &[], Some(&request)).await;
+    assert_eq!(st, 200, "{replay}");
+    assert_eq!(replay["task_id"], body["task_id"]);
+    let mut stale = request;
+    stale["operation"] = json!(Uuid::new_v4());
+    let (st, _) = http_request(addr, "PUT", &acquire_path, &[], Some(&stale)).await;
+    assert_eq!(st, 409, "已用过的交还回执不能创建另一笔接回任务");
+    let (st, current) = http_request(addr, "GET", &acquire_path, &[], None).await;
+    assert_eq!(st, 200, "{current}");
+    let (st, result) = http_request(
+        addr,
+        "PUT",
+        &acquire_path,
+        &[],
+        Some(&json!({
+            "serial":serial, "operation":Uuid::new_v4(), "target":current
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "{result}");
+    assert_eq!(result["status"], "already_online");
     let changer = lib.changer_as(1);
     let previous = reservation::read_status(&changer)
         .unwrap()
