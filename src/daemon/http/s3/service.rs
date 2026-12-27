@@ -576,7 +576,7 @@ async fn dispatch_inner(s: FdbS3, mut req: Request) -> S3Result<Response> {
         && !forwarded
         && !bucket.is_empty()
         && replica_pool(&bucket).is_none();
-    let permit = if ordinary_put {
+    if ordinary_put {
         require_ordinary_bucket_name(&bucket)?;
         if !s.drive_writes {
             return Err(S3Error::new(405, "MethodNotAllowed", "此带库当前为只读"));
@@ -591,24 +591,24 @@ async fn dispatch_inner(s: FdbS3, mut req: Request) -> S3Result<Response> {
         crate::managed_catalog::validate_pool_relative_path(object_path(&key)?.as_bytes())
             .map_err(catalog_error)?;
         write::preflight(&mut req, s.storage.download_bytes)?;
+    } else if req.method() == "PUT" && !is_rename && !key.is_empty() {
+        let limit = if replica_pool(&bucket).is_some() {
+            crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES
+        } else {
+            s.storage.download_bytes
+        };
+        write::preflight(&mut req, limit)?;
+    }
+    // A caller-supplied operation can identify an unresolved original PUT.
+    // Give only fresh ordinary uploads the short wait and safe retry hint.
+    let permit = if ordinary_put && !operation {
         let Some(permit) = acquire_put(&s.requests, peer).await? else {
-            if operation {
-                return Err(unavailable("S3 上传等待已达上限，请核实原操作结果"));
-            }
             let mut response = error_response(503, "SlowDown", "S3 上传等待已达上限", false);
             response.headers_mut().insert(header::RETRY_AFTER, 1.into());
             return Ok(response);
         };
         permit
     } else {
-        if req.method() == "PUT" && !is_rename && !key.is_empty() {
-            let limit = if replica_pool(&bucket).is_some() {
-                crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES
-            } else {
-                s.storage.download_bytes
-            };
-            write::preflight(&mut req, limit)?;
-        }
         s.requests.acquire().ok_or_else(|| {
             if req.method() == "PUT" && (forwarded || operation) {
                 unavailable("S3 并发请求已达上限，请核实原操作结果")

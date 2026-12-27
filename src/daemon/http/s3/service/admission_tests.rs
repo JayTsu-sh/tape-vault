@@ -65,6 +65,29 @@ async fn ordinary_put_admission() {
     assert_eq!(next.await.unwrap().status(), 404);
 
     let active = limit.acquire().unwrap();
+    // An ordinary bucket can also carry an original operation UUID.
+    // A recovery request must never join the new PUT wait queue.
+    let mut original = put();
+    original.headers_mut().insert(
+        "x-tapers-operation",
+        Uuid::new_v4().to_string().parse().unwrap(),
+    );
+    let rejected = service
+        .call(original)
+        .now_or_never()
+        .expect("original PUT must not wait")
+        .unwrap();
+    assert_eq!(rejected.status(), 503);
+    assert!(!rejected.headers().contains_key(header::RETRY_AFTER));
+    let body = axum::body::to_bytes(rejected.into_body(), 1024)
+        .await
+        .unwrap();
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("<Code>ServiceUnavailable</Code>")
+    );
+
     let mut unconsumed = put();
     *unconsumed.body_mut() = Body::from_stream(futures_util::stream::poll_fn(
         |_| -> std::task::Poll<Option<Result<bytes::Bytes, std::io::Error>>> {
