@@ -2286,6 +2286,7 @@ mod tests {
         let third = prepare(3, "FAULT1L8").await.unwrap();
         let fourth = prepare(4, "OTHER1L8").await.unwrap();
         let fifth = prepare(5, "FAULT1L8").await.unwrap();
+        let racing = prepare(7, "FAULT1L8").await.unwrap();
         let owner = DriveReadOwner {
             drive: format!("DRV-{ns}"),
             claim: DeviceClaim { node: 1, round: 10 },
@@ -2334,18 +2335,37 @@ mod tests {
             received_sense_len: 8,
             message: "模拟介质错误".into(),
         };
-        c.record_write_isolation(
-            &serial,
-            route,
-            &owner,
-            None,
-            Uuid::new_v4(),
-            WriteFault::Volume,
-            &error,
-            None,
-        )
-        .await
-        .unwrap();
+        // Race the real reservation transaction against the isolation. An
+        // admission ordered first must retain its original attempt; otherwise
+        // the reservation must be rejected. Neither ordering allows WRITE.
+        let (reserved, isolated) = tokio::join!(
+            c.reserve_active_file(&racing),
+            c.record_write_isolation(
+                &serial,
+                route,
+                &owner,
+                None,
+                Uuid::new_v4(),
+                WriteFault::Volume,
+                &error,
+                None,
+            ),
+        );
+        isolated.unwrap();
+        let saved = c
+            .active_file_attempt(&racing.request(), route)
+            .await
+            .unwrap();
+        match reserved {
+            Ok(PublishOutcome::Registered) => assert_eq!(saved.as_ref(), Some(&racing)),
+            Err(_) => assert!(saved.is_none()),
+            other => panic!("unexpected racing reservation result: {other:?}"),
+        }
+        assert!(
+            c.check_active_write_group(&serial, route, 100, &[racing])
+                .await
+                .is_err()
+        );
         assert!(
             c.check_active_write_group(&serial, route, 100, &group)
                 .await
