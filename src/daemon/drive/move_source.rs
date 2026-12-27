@@ -433,8 +433,7 @@ impl Worker {
                 && (work.phase == MovePhase::Unloading
                     || unload_started.elapsed() >= std::time::Duration::from_secs(1))
             {
-                active.move_command = None;
-                if control
+                if !control
                     .catalog
                     .start_drive_unload(
                         serial,
@@ -447,7 +446,7 @@ impl Worker {
                     .await
                     .map_err(catalog)?
                 {
-                    active.move_command = Some((operation, command));
+                    active.move_command = None;
                 }
                 return Ok(true);
             }

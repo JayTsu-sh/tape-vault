@@ -482,6 +482,21 @@ impl ManagedCatalog {
                         }
                         policy.require_command(ns, &request)?;
                         require_move_scope(&tr, ns, serial, &request, &execution.plan).await?;
+                        if matches!(admission, UnloadAdmission::RecheckUnassigned)
+                            && execution.phase == MovePhase::Prepared
+                        {
+                            // A commit with an unknown result may already have restored
+                            // the original nomination before FoundationDB retries.
+                            return Ok(binding.is_none()
+                                && execution.unload_check_command() == Some(command)
+                                && current(&tr, &owner_key(ns, serial, drive))
+                                    .await?
+                                    .is_some_and(|record| {
+                                        record.claim == claim
+                                            && record.phase == Phase::UnassignedLoaded
+                                            && matches_loaded(record, None, &execution.plan)
+                                    }));
+                        }
                         // Retrying nomination after an unknown commit must never consume
                         // a confirmation without the separate label and writer checks.
                         if matches!(admission, UnloadAdmission::Nominate)
