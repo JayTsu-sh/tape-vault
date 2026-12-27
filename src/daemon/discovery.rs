@@ -2933,7 +2933,12 @@ struct DiscoveryWork {
     lane: Arc<DiscoveryLane>,
     index: usize,
     target: ProbeTarget,
-    results: mpsc::Sender<(usize, DiscoveryPathResult)>,
+    results: mpsc::Sender<(usize, DiscoveryPathUpdate)>,
+}
+
+enum DiscoveryPathUpdate {
+    Identity { serial: String, peripheral_type: u8 },
+    Complete(Box<DiscoveryPathResult>),
 }
 
 #[derive(Default)]
@@ -2998,11 +3003,22 @@ impl DiscoveryProbePool {
                     work.scan.lock_dir.as_deref(),
                     work.scan.deadline,
                     None,
+                    |serial, peripheral_type| {
+                        let _ = work.results.send((
+                            work.index,
+                            DiscoveryPathUpdate::Identity {
+                                serial: serial.to_owned(),
+                                peripheral_type,
+                            },
+                        ));
+                    },
                 )
             }));
             match result {
                 Ok(result) if remaining_discovery_timeout(work.scan.deadline, u32::MAX).is_ok() => {
-                    let _ = work.results.send((work.index, result));
+                    let _ = work
+                        .results
+                        .send((work.index, DiscoveryPathUpdate::Complete(Box::new(result))));
                 }
                 Ok(_) => {}
                 Err(_) => log::error!("设备 {} 的发现任务异常中断", work.lane.path),
@@ -3092,7 +3108,17 @@ fn discover_active_paths(
             None => results_rx.recv().ok(),
         };
         let Some((index, result)) = result else { break };
-        paths[index].1 = Some(result);
+        let (pending, complete) = &mut paths[index];
+        match result {
+            DiscoveryPathUpdate::Identity {
+                serial,
+                peripheral_type,
+            } => {
+                pending.confirmed_serial = Some(serial);
+                pending.unresolved.peripheral_type = Some(peripheral_type);
+            }
+            DiscoveryPathUpdate::Complete(result) => *complete = Some(*result),
+        }
     }
     pool.state
         .lock()
@@ -3176,6 +3202,7 @@ fn probe_discovery_path(
     lock_dir: Option<&Path>,
     deadline: Option<Instant>,
     attached: Option<&[String]>,
+    confirmed_identity: impl FnOnce(&str, u8),
 ) -> DiscoveryPathResult {
     if remaining_discovery_timeout(deadline, u32::MAX).is_err() {
         return DiscoveryPathResult::unfinished(target.pending_discovery_path());
@@ -3314,6 +3341,9 @@ fn probe_discovery_path(
         result.skipped = Some(serial);
         return result;
     }
+    // Preserve the proven association if a later PR or inventory read
+    // outlives the reporting window.
+    confirmed_identity(&serial, inq.peripheral_type);
     let (_probe_guard, lock_contended) = if target.cached_serial.as_deref() == Some(&serial) {
         cached_lock
     } else {
@@ -3478,7 +3508,16 @@ fn discover_with_scope(
         targets
             .into_iter()
             .take_while(|_| remaining_discovery_timeout(deadline, u32::MAX).is_ok())
-            .map(|target| probe_discovery_path(target, filter, lock_dir, deadline, Some(attached))),
+            .map(|target| {
+                probe_discovery_path(
+                    target,
+                    filter,
+                    lock_dir,
+                    deadline,
+                    Some(attached),
+                    |_, _| {},
+                )
+            }),
         true,
     )
 }

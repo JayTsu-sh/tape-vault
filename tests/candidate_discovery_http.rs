@@ -154,6 +154,89 @@ fn timed_out_confirmed_fc_alias_remains_visible_and_blocks_onboarding() {
 }
 
 #[test]
+fn alternate_fc_path_confirmed_during_scan_blocks_onboarding_after_pr_timeout() {
+    use tape_rs::scsi::device::ScsiResult;
+    use tape_rs::scsi::onboarding_test_fixture::SimTransport;
+    use tape_rs::scsi::transport::ScsiTransport;
+
+    struct BlockedPr {
+        inner: SimTransport,
+        started: mpsc::Sender<()>,
+        release: Arc<Mutex<mpsc::Receiver<()>>>,
+    }
+
+    impl ScsiTransport for BlockedPr {
+        fn identity(&self) -> &str {
+            self.inner.identity()
+        }
+
+        fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout_ms: u32) -> Result<ScsiResult> {
+            if cdb[0] == opcode::PERSISTENT_RESERVE_IN {
+                self.started.send(()).unwrap();
+                let _ = self.release.lock().unwrap().recv();
+            }
+            self.inner.execute_read(cdb, data, timeout_ms)
+        }
+
+        fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+            panic!("发现只允许读取")
+        }
+
+        fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+            panic!("发现只允许读取")
+        }
+    }
+
+    const PRIMARY_PORT: &str = "0x500507630f001111";
+    const ALTERNATE_PORT: &str = "0x500507630f002222";
+    let library = SimLibrary::with_serials("CH-COLD-FC", vec!["DR-COLD-FC".into()], 4, 1);
+    library.enable_changer_pr();
+    library.set_changer_pr_nexus(1, 0x5000000000000001, 1);
+    library.set_drive_pr_nexus(0, 1, 0x5000000000000001, 2);
+    let topology = SimTopology::new();
+    topology.attach_changer(1, "/dev/sg1", &library, 1, Some(PRIMARY_PORT));
+    topology.attach_drive(1, "/dev/sg2", &library, 0, 1, Some(PRIMARY_PORT));
+    #[cfg(feature = "fdb")]
+    {
+        let report = topology
+            .discovery_for(1)
+            .discover(&DiscoveryFilter::default())
+            .unwrap();
+        let result = aggregate_cluster_discovery(vec![(1, None, report)], vec![], &BTreeSet::new());
+        tape_rs::daemon::http::onboard::validate_preflight(&result, "CH-COLD-FC", None).unwrap();
+    }
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    topology.attach_custom(1, "/dev/sg0", None, Some(ALTERNATE_PORT), move || {
+        Ok(Box::new(BlockedPr {
+            inner: library.changer_as(2),
+            started: started_tx.clone(),
+            release: Arc::clone(&release_rx),
+        }))
+    });
+
+    let report = discover_with_blocked_path(&topology, started_rx, release_tx);
+    let result = aggregate_cluster_discovery(vec![(1, None, report)], vec![], &BTreeSet::new());
+    let candidate = &result.candidates[0];
+    assert_eq!(candidate.changer_serial, "CH-COLD-FC");
+    let alternate = candidate.nodes[0]
+        .changer_path_details
+        .iter()
+        .find(|path| path.fc_target_port.as_deref() == Some(ALTERNATE_PORT))
+        .expect("PR 探测超时应保留本轮实时确认的 FC 备用路径");
+    assert!(alternate.dvcid_error.is_some());
+    assert!(!alternate.dvcid_unavailable);
+    assert!(alternate.pr.as_ref().unwrap().error.is_some());
+    assert!(!alternate.pr_unavailable);
+    #[cfg(feature = "fdb")]
+    assert!(
+        tape_rs::daemon::http::onboard::validate_preflight(&result, "CH-COLD-FC", None).is_err()
+    );
+}
+
+#[test]
 fn multi_node_full_discovery_excludes_managed_library_and_stays_readonly() {
     let managed_lib = SimLibrary::with_serials("CH-MGD", vec!["DR-M1".into()], 4, 1);
     let candidate_lib =
