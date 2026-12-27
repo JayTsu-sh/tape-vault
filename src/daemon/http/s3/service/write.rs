@@ -316,7 +316,7 @@ pub(super) fn preflight(req: &mut Request, max_bytes: u64) -> S3Result<()> {
         headers.checksum.save_crc32(&mut preview, &[0; 32]);
         require_metadata_budget(&preview)?;
     }
-    if headers.length > max_bytes {
+    if headers.length > max_bytes.min(crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES) {
         return Err(S3Error::new(413, "EntityTooLarge", "上传超过本地暂存预算"));
     }
     req.extensions_mut().insert(headers);
@@ -384,6 +384,13 @@ impl UploadHeaders {
                 "上传必须预声明整文件 SHA-256",
             ));
         }
+        let declared = sha.or(match checksum {
+            UploadChecksum::Sha256(digest) => Some(digest),
+            _ => None,
+        });
+        if length == 0 && declared != Some(<[u8; 32]>::from(Sha256::digest([]))) {
+            return Err(S3Error::new(400, "BadDigest", "空对象 SHA-256 无效"));
+        }
         let mut saved = BTreeMap::new();
         for (name, value) in headers {
             if name.as_str().starts_with("x-amz-meta-")
@@ -426,38 +433,27 @@ pub(super) struct DirectUpload {
     request: Request,
 }
 
-pub(super) fn direct_request(
-    req: Request,
-    max_bytes: u64,
-) -> S3Result<Result<DirectUpload, Request>> {
-    stream_request(req, max_bytes, false)
+pub(super) fn direct_request(req: Request, max_bytes: u64) -> S3Result<DirectUpload> {
+    stream_request(req, max_bytes)
 }
 
 // Ordinary and replica writes permit a final short record, released only
 // after EOF verification.
-fn stream_request(
-    mut req: Request,
-    max_bytes: u64,
-    aligned: bool,
-) -> S3Result<Result<DirectUpload, Request>> {
+fn stream_request(mut req: Request, max_bytes: u64) -> S3Result<DirectUpload> {
     let mut headers = UploadHeaders::take(&mut req)?;
-    if headers.length > max_bytes.min(crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES)
-        || aligned
-            && (headers.length == 0
-                || !headers
-                    .length
-                    .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64))
-    {
-        req.extensions_mut().insert(headers);
-        return Ok(Err(req));
+    if headers.length > max_bytes.min(crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES) {
+        return Err(S3Error::new(413, "EntityTooLarge", "上传超过正文布局范围"));
     }
     let sha_checksum = match headers.checksum {
         UploadChecksum::Sha256(digest) => Some(digest),
         _ => None,
     };
     let Some(digest) = headers.sha.or(sha_checksum) else {
-        req.extensions_mut().insert(headers);
-        return Ok(Err(req));
+        return Err(S3Error::new(
+            400,
+            "InvalidDigest",
+            "上传必须预声明整文件 SHA-256",
+        ));
     };
     if headers.length == 0 && digest != <[u8; 32]>::from(Sha256::digest([])) {
         return Err(S3Error::new(400, "BadDigest", "空对象 SHA-256 无效"));
@@ -465,11 +461,10 @@ fn stream_request(
     headers.checksum.save_crc32(&mut headers.saved, &digest);
     require_metadata_budget(&headers.saved)?;
     use crate::daemon::executor::write_queue::RecordDestination;
-    Ok(Ok(DirectUpload {
-        destination: if aligned
-            || headers
-                .length
-                .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
+    Ok(DirectUpload {
+        destination: if headers
+            .length
+            .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
         {
             RecordDestination::WholeRecords
         } else {
@@ -478,7 +473,7 @@ fn stream_request(
         headers,
         digest,
         request: req,
-    }))
+    })
 }
 
 impl DirectUpload {
@@ -579,10 +574,6 @@ impl DirectUpload {
 pub(super) struct StagedUpload {
     pub file: std::fs::File,
     pub length: u64,
-    pub digest: [u8; 32],
-    pub md5: String,
-    pub checksum: UploadChecksum,
-    pub saved: BTreeMap<String, String>,
 }
 
 pub(super) async fn stage(
@@ -647,14 +638,7 @@ pub(super) async fn stage(
         .await
         .map_err(|err| unavailable(err.to_string()))?;
     let file = file.into_std().await;
-    Ok(StagedUpload {
-        file,
-        length,
-        digest,
-        md5: format!("{md5:x}"),
-        checksum: headers.checksum,
-        saved: headers.saved,
-    })
+    Ok(StagedUpload { file, length })
 }
 
 #[derive(Clone, Copy)]
@@ -756,37 +740,19 @@ pub(super) async fn put(
     };
     use crate::daemon::executor::write_queue::WriteBody;
     let operation = Uuid::new_v4();
-    let direct = stream_request(req, s.storage.download_bytes, false)?;
-    let mut pump = None;
-    let (body, length, digest, md5, checksum, saved) = match direct {
-        Ok(mut input) => {
-            let (body, sender) =
-                WriteBody::try_stream().map_err(|error| unavailable(error.to_string()))?;
-            let length = input.headers.length;
-            let digest = input.digest;
-            let md5 = input.headers.md5.as_ref().map(|bytes| {
-                bytes
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>()
-            });
-            let checksum = input.headers.checksum;
-            let saved = std::mem::take(&mut input.headers.saved);
-            pump = Some(input.pump(sender));
-            (body, length, digest, md5, checksum, saved)
-        }
-        Err(req) => {
-            let upload = stage(owner.context, s.storage, req).await?;
-            (
-                upload.file.into(),
-                upload.length,
-                upload.digest,
-                Some(upload.md5),
-                upload.checksum,
-                upload.saved,
-            )
-        }
-    };
+    let mut input = stream_request(req, s.storage.download_bytes)?;
+    let (body, sender) = WriteBody::try_stream().map_err(|error| unavailable(error.to_string()))?;
+    let length = input.headers.length;
+    let digest = input.digest;
+    let md5 = input.headers.md5.as_ref().map(|bytes| {
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    });
+    let checksum = input.headers.checksum;
+    let saved = std::mem::take(&mut input.headers.saved);
+    let pump = input.pump(sender);
     let _turn = match &nested {
         Some((prefix, _, (path, _))) if path != parent => Some(
             tokio::time::timeout_at(deadline, prefix.turn.lock())
@@ -893,7 +859,6 @@ pub(super) async fn put(
         }
     };
     let original_wire = http::upload::encode_intent(&request).map_err(invalid)?;
-    let direct_body = body.file().is_none();
     let arrival = crate::daemon::executor::write_queue::WriteArrival {
         independent: original.is_none() && parent.is_empty(),
         // A fresh server-created operation has passed logical_upload_at,
@@ -927,17 +892,13 @@ pub(super) async fn put(
             .recv()
             .map_err(|_| ReadError::Lost("写入回执已断开".into()))?
     });
-    let (input, result) = if let Some(pump) = pump {
-        tokio::select! {
+    let (input, result) = tokio::select! {
             biased;
             input = tokio::time::timeout_at(deadline, pump) => {
                 let input = input.unwrap_or_else(|_| Err(S3Error::new(408, "RequestTimeout", "上传正文超时")));
                 (input, writer.await)
             }
             result = &mut writer => (Err(unavailable("写驱提前结束接收")), result),
-        }
-    } else {
-        (Ok(()), writer.await)
     };
     let original_status = format!(
         "{}:{}:{}",
@@ -966,14 +927,12 @@ pub(super) async fn put(
                     original_wire,
                 ));
             }
-            if direct_body {
-                log::info!(
-                    "直接上传正文已发布 volume={} operation={} bytes={}",
-                    intent.volume_id,
-                    operation,
-                    length
-                );
-            }
+            log::info!(
+                "直接上传正文已发布 volume={} operation={} bytes={}",
+                intent.volume_id,
+                operation,
+                length
+            );
             version
         }
         Err(err) => {
@@ -1134,7 +1093,7 @@ mod tests {
                     .header("x-amz-content-sha256", http::upload::hex(&digest))
                     .body(http_body)
                     .unwrap();
-                let input = stream_request(req, u64::MAX, false).unwrap().unwrap();
+                let input = stream_request(req, u64::MAX).unwrap();
                 input.pump(sender).await.unwrap();
             }
             // The HTTP body has been dropped and the drive is still idle.
@@ -1184,7 +1143,7 @@ mod tests {
                 .header("x-amz-content-sha256", sha)
                 .body(Body::from_stream(stream))
                 .unwrap();
-            let input = stream_request(req, u64::MAX, false).unwrap().unwrap();
+            let input = stream_request(req, u64::MAX).unwrap();
             let pump = input.pump(sender);
             tokio::pin!(pump);
             // A stalled drive bounds outstanding page references. Keep
@@ -1247,12 +1206,8 @@ mod tests {
             if !valid {
                 payload[0] ^= 1;
             }
-            let input = match direct_request(request(&sha_hex, payload.clone()), data.len() as u64)
-                .unwrap()
-            {
-                Ok(input) => input,
-                Err(_) => panic!("direct input was not selected"),
-            };
+            let input =
+                direct_request(request(&sha_hex, payload.clone()), data.len() as u64).unwrap();
             let (body, sender) = WriteBody::stream();
             let crate::daemon::media_write::UploadSource::Direct(body) = body.media_source() else {
                 panic!("direct input")
@@ -1306,7 +1261,7 @@ mod tests {
             .unwrap();
         // Header admission must select the same streaming producer above the
         // original inline digest limit; receiving still verifies length/SHA.
-        assert!(stream_request(req, 128u64 << 30, false).unwrap().is_ok());
+        assert!(stream_request(req, 128u64 << 30).is_ok());
     }
 
     #[tokio::test]
@@ -1322,7 +1277,7 @@ mod tests {
                 .body(Body::from(payload))
                 .unwrap()
         };
-        assert!(direct_request(req(data.clone()), u64::MAX).unwrap().is_ok());
+        assert!(direct_request(req(data.clone()), u64::MAX).is_ok());
         for fault in 0..4 {
             let mut payload = data.clone();
             match fault {
@@ -1333,9 +1288,7 @@ mod tests {
                 3 => payload.push(1),
                 _ => {}
             }
-            let input = stream_request(req(payload), u64::MAX, false)
-                .unwrap()
-                .unwrap();
+            let input = stream_request(req(payload), u64::MAX).unwrap();
             let (body, sender) = crate::daemon::executor::write_queue::WriteBody::stream();
             let crate::daemon::media_write::UploadSource::Direct(body) = body.media_source() else {
                 panic!("stream")
@@ -1389,6 +1342,24 @@ mod tests {
             .headers_mut()
             .insert("x-amz-content-sha256", "11".repeat(32).parse().unwrap());
         assert!(preflight(&mut request, u64::MAX).is_ok());
+    }
+
+    #[test]
+    fn put_preflight_rejects_invalid_empty_sha_and_unrepresentable_length() {
+        for (length, code) in [
+            (0, "BadDigest"),
+            (
+                crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES + 1,
+                "EntityTooLarge",
+            ),
+        ] {
+            let mut request = Request::builder()
+                .header("content-length", length)
+                .header("x-amz-content-sha256", "11".repeat(32))
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(preflight(&mut request, u64::MAX).unwrap_err().code, code);
+        }
     }
 
     #[test]

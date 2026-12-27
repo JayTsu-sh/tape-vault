@@ -474,7 +474,7 @@ impl Worker {
         // A catalog read can move the tape. Keep the original FDB debt but
         // invalidate its position-dependent continuous write session.
         #[cfg(feature = "fdb")]
-        if !cfg!(feature = "hardware-fault-tests") {
+        {
             drive.deferred_session = None;
         }
         Ok(drive)
@@ -1898,9 +1898,7 @@ impl Worker {
                         let _ = reply.send(Err(result));
                         continue;
                     }
-                    use super::executor::write_queue::{
-                        QueuedWrite, RollingWriteQueue, collect_for,
-                    };
+                    use super::executor::write_queue::{QueuedWrite, RollingWriteQueue};
                     let first = QueuedWrite {
                         request: *intent,
                         body,
@@ -1908,36 +1906,21 @@ impl Worker {
                         reply,
                     };
                     #[cfg(feature = "fdb")]
-                    let adaptive_enabled = drive.owner.as_ref().is_some_and(|owner| {
-                        writing::deferred_request_selected(owner.volume, &first.request)
-                    }) && first.queue.independent;
+                    let adaptive_enabled = drive.owner.is_some()
+                        && writing::deferred_request_selected(&first.request)
+                        && first.queue.independent;
                     #[cfg(feature = "fdb")]
                     let writes = if adaptive_enabled {
-                        let volume = drive.owner.as_ref().expect("selected volume").volume;
                         vec![
                             adaptive.select_initial(first, &requests, (round, epoch), |request| {
-                                writing::deferred_request_selected(volume, request)
+                                writing::deferred_request_selected(request)
                             }),
                         ]
-                    } else if adaptive.is_empty() {
-                        collect_for(
-                            first,
-                            &requests,
-                            &mut deferred,
-                            self.files.policy(),
-                            (round, epoch),
-                        )
                     } else {
                         vec![first]
                     };
                     #[cfg(not(feature = "fdb"))]
-                    let writes = collect_for(
-                        first,
-                        &requests,
-                        &mut deferred,
-                        self.files.policy(),
-                        (round, epoch),
-                    );
+                    let writes = vec![first];
                     let binding = drive
                         .owner
                         .as_ref()
@@ -1952,12 +1935,7 @@ impl Worker {
                         )
                     });
                     #[cfg(not(feature = "fdb"))]
-                    let mut rolling = Some(RollingWriteQueue::new(
-                        &requests,
-                        &mut deferred,
-                        self.files.policy(),
-                        (round, epoch),
-                    ));
+                    let mut rolling = None;
                     if let Some(reason) = runtime.block_on(Box::pin(self.write_loaded(
                         drive,
                         permit,
@@ -2501,102 +2479,6 @@ mod onboard_proof_tests {
             }
         }
     }
-}
-
-/// Start the real request loop at a verified writer boundary supplied by the
-/// catalog/media fixture. Fencing and mounting are tested independently;
-/// every queued write still goes through the guarded Worker dispatch.
-#[cfg(all(test, feature = "hardware-fault-tests"))]
-pub(crate) fn fixture_queued_deferred_writes(
-    control: DeviceCatalog,
-    owner: DriveReadOwner,
-    epoch: u64,
-    files: Arc<FileService>,
-    library: crate::scsi::onboarding_test_fixture::SimLibrary,
-    inputs: Vec<(crate::managed_catalog::ActiveFileRequest, std::fs::File)>,
-) -> Vec<u8> {
-    use super::executor::write_queue::{WriteArrival, WriteBody};
-    let (events, received) = mpsc::channel();
-    let (send, requests) = mpsc::channel();
-    let mut replies = Vec::new();
-    for (request, file) in inputs {
-        let (reply, result) = mpsc::channel();
-        send.send(ExecRequest::WriteLoadedDrive {
-            round: owner.claim.round,
-            epoch,
-            intent: Box::new(request),
-            body: WriteBody::File(file),
-            queue: WriteArrival {
-                independent: true,
-                parent_plan_free: true,
-                at: Instant::now(),
-            },
-            reply,
-        })
-        .unwrap();
-        replies.push(result);
-    }
-    let (done, stopped) = mpsc::channel();
-    send.send(ExecRequest::Shutdown { done: Some(done) })
-        .unwrap();
-    let (ready, initialized) = mpsc::channel();
-    let raw = library.drive_as(0, u32::from(owner.claim.node));
-    let trace = raw.fixture_command_log_handle();
-    // Debug builds keep nested FDB/media futures on the worker thread.
-    let worker = std::thread::Builder::new()
-        .name("queued-deferred-fixture".into())
-        .stack_size(32 * 1024 * 1024)
-        .spawn(move || {
-            let permit = Arc::new(Permission::default());
-            let deadline = Instant::now() + Duration::from_secs(120);
-            for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
-                assert!(permit.renew(owner.claim.round, phase, deadline));
-            }
-            let node = owner.claim.node;
-            let open = Arc::new(move || -> Result<Box<dyn ScsiTransport + Send>> {
-                Ok(Box::new(library.drive_as(0, u32::from(node))))
-            });
-            let device = GuardedTransport::new(Box::new(raw), permit.clone(), owner.claim.round);
-            reservation::verify_holder(&device, owner.claim.reservation()).unwrap();
-            let mut active = Worker::fenced_drive(owner.claim, None, device);
-            active.writer = Some(epoch);
-            active.owner = Some(owner.clone());
-            active.onboarding_confirmed = true;
-            Worker {
-                control,
-                drive: owner.drive,
-                node,
-                files,
-                events,
-                writable: true,
-                shared_ie: None,
-            }
-            .run(open, requests, ready, Some((permit, active)));
-        })
-        .unwrap();
-    initialized
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap()
-        .unwrap();
-    for (i, reply) in replies.into_iter().enumerate() {
-        assert_eq!(
-            reply
-                .recv_timeout(Duration::from_secs(120))
-                .unwrap()
-                .unwrap_or_else(|error| panic!("upload {i}: {error:?}")),
-            1
-        );
-    }
-    stopped.recv_timeout(Duration::from_secs(120)).unwrap();
-    worker.join().unwrap();
-    for event in received.try_iter() {
-        assert!(
-            !matches!(event, NodeInput::Exec(ExecEvent::Lost { .. })),
-            "{event:?}"
-        );
-    }
-    let commands = trace.lock().unwrap().clone();
-    commands
 }
 
 /// Drive one original recall through its normal worker turn on simulated media.
@@ -3215,11 +3097,20 @@ pub(crate) async fn fixture_http_deferred_singleton(
             .unwrap()
             .contains(&crate::scsi::cdb::opcode::WRITE_ATTRIBUTE)
     );
+    let mut crc32 = crc32fast::Hasher::new();
+    for _ in 0..records {
+        crc32.update(&record);
+    }
+    crc32.update(&record[..tail]);
+    let crc32 = base64::engine::general_purpose::STANDARD.encode(crc32.finalize().to_be_bytes());
+    let before_invalid = trace.lock().unwrap().clone();
     let put_s3 = |sha: Option<&str>| {
         let mut req = axum::http::Request::builder()
             .method("PUT")
             .uri(&s3_url)
-            .header("content-length", size);
+            .header("content-length", size)
+            .header("x-amz-checksum-crc32", &crc32)
+            .header("x-amz-sdk-checksum-algorithm", "CRC32");
         if let Some(sha) = sha {
             req = req.header("x-amz-content-sha256", sha);
         }
@@ -3228,7 +3119,22 @@ pub(crate) async fn fixture_http_deferred_singleton(
     for sha in [None, Some("UNSIGNED-PAYLOAD"), Some("bad")] {
         assert_eq!(s3.call(put_s3(sha)).await.unwrap().status(), 400);
     }
+    for opcode in [
+        crate::scsi::cdb::opcode::WRITE_6,
+        crate::scsi::cdb::opcode::WRITE_FILEMARKS_6,
+    ] {
+        assert_eq!(
+            trace
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&op| op == opcode)
+                .count(),
+            before_invalid.iter().filter(|&&op| op == opcode).count()
+        );
+    }
     let response = s3.call(put_s3(Some(&digest))).await.unwrap();
+    assert_eq!(response.headers()["x-amz-checksum-crc32"], crc32);
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 8192)
         .await

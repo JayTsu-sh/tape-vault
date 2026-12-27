@@ -12,7 +12,6 @@ fn member_writer(s: &FdbS3) -> MemberWriter<'_> {
         &s.catalog,
         &s.routes,
         &s.loaded_drives,
-        s.storage,
         s.gateway.wait_timeout,
     )
 }
@@ -258,19 +257,7 @@ pub(super) async fn stream_members(
             senders.push(sender);
             body
         };
-        #[allow(unused_mut)]
-        let mut req = replica::member_request_with_body(parent, archive, member.pool, length, body);
-        #[cfg(feature = "hardware-fault-tests")]
-        if length != 0
-            && length.is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
-            && crate::daemon::media_write::deferred_put_name_selected(
-                destination.owner.volume,
-                format!(".tapers-replica-{parent}-{archive}").as_bytes(),
-            )
-        {
-            req.headers_mut()
-                .insert(member_http::DIRECT, "1".parse().expect("direct marker"));
-        }
+        let req = replica::member_request_with_body(parent, archive, member.pool, length, body);
         requests.push(send_request(s, member, destination, req, permit.clone()));
     }
     let timed_out = complete_fanout(
@@ -371,9 +358,7 @@ mod tests {
                 .header("x-amz-content-sha256", &sha)
                 .body(Body::from(data))
                 .unwrap();
-            let Ok(input) = write::direct_request(req, source.len() as u64).unwrap() else {
-                panic!("expected declared upload")
-            };
+            let input = write::direct_request(req, source.len() as u64).unwrap();
             let (left_tx, left) = member_stream();
             let (right_tx, right) = member_stream();
             let (result, left, right) = tokio::join!(
@@ -403,9 +388,7 @@ mod tests {
             )
             .body(Body::from(source.clone()))
             .unwrap();
-        let input = write::direct_request(req, source.len() as u64)
-            .unwrap()
-            .unwrap();
+        let input = write::direct_request(req, source.len() as u64).unwrap();
         let (failed, stopped) = member_stream();
         drop(stopped);
         let (first, left) = member_stream();
@@ -451,9 +434,7 @@ mod tests {
                 .header("x-amz-content-sha256", &sha)
                 .body(Body::from(payload))
                 .unwrap();
-            let Ok(input) = write::direct_request(req, data.len() as u64).unwrap() else {
-                panic!("direct input")
-            };
+            let input = write::direct_request(req, data.len() as u64).unwrap();
             let (left_tx, left) = member_stream();
             let (right_tx, right) = member_stream();
             let (result, left, right) = tokio::join!(
@@ -497,9 +478,7 @@ mod tests {
             .header("x-amz-content-sha256", "00".repeat(32))
             .body(Body::from(vec![0x5a; block]))
             .unwrap();
-        let Ok(input) = write::direct_request(req, block as u64).unwrap() else {
-            panic!("direct input")
-        };
+        let input = write::direct_request(req, block as u64).unwrap();
         let (left_tx, _left_body) = member_stream();
         let (right_tx, _right_body) = member_stream();
         let result = complete_fanout(

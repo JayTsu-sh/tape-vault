@@ -51,7 +51,7 @@ async fn write_inner(
     intent: ActiveFileRequest,
     mut request: Request,
     drives: &[DriveHandle],
-    budget: crate::daemon::media_read::ReadStorageBudget,
+    _budget: crate::daemon::media_read::ReadStorageBudget,
     range_permit: Option<(OwnedSemaphorePermit, UploadWindow)>,
 ) -> Response {
     let range_only = range_permit.is_some();
@@ -67,6 +67,18 @@ async fn write_inner(
             Err(_) => return unavailable("http_busy"),
         },
     };
+    if !supports_direct(&intent) {
+        return reply(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({"error":"upload_too_large"}),
+        );
+    }
+    if intent.expected_size == 0
+        && intent.expected_digest
+            != ContentDigest::Sha256(<[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest([])))
+    {
+        return invalid("空对象 SHA-256 无效");
+    }
     if let Some(response) = preflight(ctx, route, &intent).await {
         return response;
     }
@@ -162,7 +174,6 @@ async fn write_inner(
             writer_epoch,
             intent,
             request.into_body(),
-            budget,
             range_only,
             window,
         )
@@ -249,7 +260,6 @@ async fn write_local(
     writer_epoch: Option<u64>,
     intent: ActiveFileRequest,
     body: Body,
-    budget: crate::daemon::media_read::ReadStorageBudget,
     range_only: bool,
     window: Option<UploadWindow>,
 ) -> Result<u64, ReadError> {
@@ -260,50 +270,21 @@ async fn write_local(
     use crate::daemon::executor::write_queue::{WriteArrival, WriteBody};
     let timeout = context.wait_timeout;
     let size = intent.expected_size;
-    let stream = supports_direct(&intent);
-    #[cfg(feature = "fdb")]
-    let deferred =
-        crate::daemon::media_write::deferred_put_name_selected(owner.volume, &intent.name);
-    #[cfg(not(feature = "fdb"))]
-    let deferred = false;
-    #[cfg(feature = "fdb")]
-    let stream = stream
-        && (!crate::daemon::media_write::deferred_experiment_enabled(owner.volume)
-            || !crate::daemon::media_write::deferred_put_name_selected(owner.volume, &intent.name)
-            || deferred);
+    if !supports_direct(&intent) {
+        return Err(ReadError::Failed("上传超过正文布局范围".into()));
+    }
     let arrival = WriteArrival {
-        independent: (!range_only || deferred)
-            && intent.expected_version.is_none()
-            && intent.parent_path == b"/",
-        // The supplied original may be a replay. Intake progress alone
-        // establishes no plan-free parent identity.
+        independent: intent.expected_version.is_none() && intent.parent_path == b"/",
         parent_plan_free: false,
         at: std::time::Instant::now(),
     };
-    if range_only && !stream {
-        return Err(ReadError::Failed("并发区间会话需要直写路径".into()));
-    }
-    let (source, mut transfer) = if stream {
-        let (source, sender) = match window {
-            Some(window) => WriteBody::stream_with_window(window),
-            None => WriteBody::try_stream().map_err(|error| busy(&error))?,
-        };
-        (
-            source,
-            Some(Box::pin(http::upload::receive_stream(
-                body, sender, size, digest, timeout,
-            ))),
-        )
-    } else {
-        let file =
-            crate::local_read_storage::volatile_upload_file(size, budget).map_err(|e| busy(&e))?;
-        (
-            http::upload::receive(body, file, size, digest, timeout)
-                .await?
-                .into(),
-            None,
-        )
+    let (source, sender) = match window {
+        Some(window) => WriteBody::stream_with_window(window),
+        None => WriteBody::try_stream().map_err(|error| busy(&error))?,
     };
+    let mut transfer = Some(Box::pin(http::upload::receive_stream(
+        body, sender, size, digest, timeout,
+    )));
     if range_only {
         // A later range must not occupy the drive actor while the earliest
         // record is missing. Prime the same direct buffer off the actor;
@@ -351,7 +332,7 @@ async fn write_local(
     let mut writer = tokio::task::spawn_blocking(move || {
         // Selection already observed the current writer at the mounted owner.
         // The actor still rejects stale epochs and revalidates the admission.
-        let epoch = match writer_epoch.filter(|_| !range_only || deferred) {
+        let epoch = match writer_epoch {
             Some(epoch) => epoch,
             None => context.execute(|reply| ExecRequest::ClaimLoadedWriter {
                 round,

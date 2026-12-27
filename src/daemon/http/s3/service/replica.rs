@@ -141,7 +141,6 @@ async fn put(
     // Every member consumes the declared immutable body. A replay only
     // supplies pending members and must never cancel another gateway's job.
     let direct = write::direct_request(req, crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES)?;
-    let direct = direct.map_err(|_| S3Error::new(413, "EntityTooLarge", "上传超过正文布局范围"))?;
     let length = direct.length();
     let digest = direct.digest;
     let checksum = direct.checksum();

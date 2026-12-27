@@ -1487,49 +1487,42 @@ fn capacity_exhausted_writer_is_removed_from_new_upload_selection() {
     run_body_fixture(BodyCase::CapacitySelection);
 }
 
-#[cfg(not(feature = "hardware-fault-tests"))]
 #[test]
 #[ignore = "isolated FDB and simulated tape; normal fdb build, no experiment selection"]
 fn ordinary_http_and_s3_aligned_singletons_publish_deferred_original_versions() {
     run_body_fixture(BodyCase::WorkerSingleton(256 << 20));
 }
 
-#[cfg(not(feature = "hardware-fault-tests"))]
 #[test]
 #[ignore = "isolated FDB and simulated tape"]
 fn ordinary_http_and_s3_short_singletons_publish_deferred_original_versions() {
     run_body_fixture(BodyCase::WorkerSingleton(150 << 10));
 }
 
-#[cfg(not(feature = "hardware-fault-tests"))]
 #[test]
 #[ignore = "isolated FDB and simulated tape"]
 fn ordinary_http_and_s3_512kib_minus_one_publish_deferred_original_versions() {
     run_body_fixture(BodyCase::WorkerSingleton((512 << 10) - 1));
 }
 
-#[cfg(not(feature = "hardware-fault-tests"))]
 #[test]
 #[ignore = "isolated FDB and simulated tape"]
 fn ordinary_http_and_s3_512kib_plus_one_publish_deferred_original_versions() {
     run_body_fixture(BodyCase::WorkerSingleton((512 << 10) + 1));
 }
 
-#[cfg(not(feature = "hardware-fault-tests"))]
 #[test]
 #[ignore = "isolated FDB and simulated tape"]
 fn ordinary_http_and_s3_8mib_minus_one_publish_deferred_original_versions() {
     run_body_fixture(BodyCase::WorkerSingleton((8 << 20) - 1));
 }
 
-#[cfg(not(feature = "hardware-fault-tests"))]
 #[test]
 #[ignore = "isolated FDB and simulated tape"]
 fn ordinary_http_and_s3_8mib_plus_one_publish_deferred_original_versions() {
     run_body_fixture(BodyCase::WorkerSingleton((8 << 20) + 1));
 }
 
-#[cfg(not(feature = "hardware-fault-tests"))]
 #[test]
 #[ignore = "isolated FDB and simulated tape"]
 fn ordinary_http_and_s3_empty_singletons_publish_deferred_original_versions() {
@@ -1566,14 +1559,12 @@ fn short_body_barrier_unknown_retains_original_attempt_without_publication() {
     ));
 }
 
-#[cfg(not(feature = "hardware-fault-tests"))]
 #[test]
 #[ignore = "isolated FDB and simulated tape; ordinary aligned overwrite and implicit parent publication"]
 fn ordinary_http_and_s3_conditions_and_implicit_parents_publish_deferred() {
     run_body_fixture(BodyCase::WorkerConditions);
 }
 
-#[cfg(not(feature = "hardware-fault-tests"))]
 #[test]
 #[ignore = "isolated FDB; ordinary worker, native out-of-order Range and simulated tape"]
 fn ordinary_native_range_streams_continuous_prefix_and_publishes_complete_object() {
@@ -1659,13 +1650,13 @@ fn interrupted_group_unknown_end_never_infers_durability() {
 }
 
 #[test]
-#[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟介质执行普通流式 PUT 与 S4"]
-fn ordinary_stream_publishes_unaligned_body_after_s4() {
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟介质执行普通流式 PUT 与延迟索引"]
+fn ordinary_stream_publishes_unaligned_body_before_index_checkpoint() {
     run_body_fixture(BodyCase::Direct);
 }
 
 #[test]
-#[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟八路乱序直写与 S4"]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟八路乱序直写与延迟索引"]
 fn concurrent_ranges_publish_once_and_read_complete_version() {
     run_body_fixture(BodyCase::Range);
 }
@@ -1682,29 +1673,21 @@ fn segments_remount_and_resume_without_rewriting_confirmed_prefix() {
     run_body_fixture(BodyCase::Segments);
 }
 #[test]
-#[ignore = "isolated FDB + simulated tape; select fixture via TAPE_RS_DEFERRED_PUT_VOLUME=00000000-0000-4000-8000-000000000277"]
+#[ignore = "isolated FDB + simulated tape"]
 fn adaptive_rolling_direct_shares_original_group_barrier() {
     run_body_fixture(BodyCase::Adaptive);
 }
 
 #[test]
-#[ignore = "isolated FDB + simulated tape; select fixture via TAPE_RS_DEFERRED_PUT_VOLUME=00000000-0000-4000-8000-000000000279"]
+#[ignore = "isolated FDB + simulated tape"]
 fn mixed_ordinary_and_out_of_order_range_share_group_and_read_back() {
     run_body_fixture(BodyCase::Mixed);
 }
 
-#[cfg(not(feature = "hardware-fault-tests"))]
 #[test]
 #[ignore = "isolated FDB and simulated tape; stationary empty and short group members"]
 fn stationary_zero_and_short_members_share_group_and_read_back() {
     run_body_fixture(BodyCase::StationaryGroup);
-}
-
-#[cfg(feature = "hardware-fault-tests")]
-#[test]
-#[ignore = "isolated FDB + simulated tape; select fixture with both TAPE_RS_DEFERRED_PUT_VOLUME and TAPE_RS_DEFERRED_PAGED_V4_VOLUME=00000000-0000-4000-8000-000000000282"]
-fn gated_service_rolling_paged_group_publishes_seventeen_members() {
-    run_body_fixture(BodyCase::ExpandedService);
 }
 
 #[test]
@@ -1930,7 +1913,6 @@ enum BodyCase {
     Adaptive,
     Mixed,
     StationaryGroup,
-    ExpandedService,
     Deferred,
     Interrupted(Interruption),
     MissingPage,
@@ -1946,7 +1928,6 @@ enum BodyCase {
     LegacyCompanion,
     Frontier,
     FrontierUnpublished,
-    WorkerQueued,
     WorkerSingleton(usize),
     CapacitySelection,
     CapacitySwap(bool),
@@ -2105,8 +2086,7 @@ async fn run_body_execution(case: BodyCase) {
     use RegistrationFault::{CatalogUnavailable, LostAuthority, None as NoFault};
     let common = matches!(
         case,
-        BodyCase::WorkerQueued
-            | BodyCase::WorkerSingleton(_)
+        BodyCase::WorkerSingleton(_)
             | BodyCase::CapacitySelection
             | BodyCase::CapacitySwap(_)
             | BodyCase::WorkerConditions
@@ -2263,8 +2243,7 @@ async fn run_body_execution(case: BodyCase) {
         }
         let device = if matches!(
             case,
-            BodyCase::WorkerQueued
-                | BodyCase::WorkerSingleton(_)
+            BodyCase::WorkerSingleton(_)
                 | BodyCase::WorkerConditions
                 | BodyCase::CapacitySwap(_)
                 | BodyCase::WorkerRange
@@ -2277,10 +2256,6 @@ async fn run_body_execution(case: BodyCase) {
         let options = MkltfsOptions::default();
         #[cfg(feature = "hardware-fault-tests")]
         let options = match case {
-            BodyCase::WorkerQueued => MkltfsOptions {
-                volume_uuid: Some(Uuid::parse_str("00000000-0000-4000-8000-000000000280").unwrap()),
-                ..options
-            },
             BodyCase::Adaptive => MkltfsOptions {
                 volume_uuid: Some(Uuid::parse_str("00000000-0000-4000-8000-000000000277").unwrap()),
                 ..options
@@ -2291,10 +2266,6 @@ async fn run_body_execution(case: BodyCase) {
             },
             BodyCase::Performance => MkltfsOptions {
                 volume_uuid: Some(Uuid::parse_str("00000000-0000-4000-8000-000000000284").unwrap()),
-                ..options
-            },
-            BodyCase::ExpandedService => MkltfsOptions {
-                volume_uuid: Some(Uuid::parse_str("00000000-0000-4000-8000-000000000282").unwrap()),
                 ..options
             },
             _ => options,
@@ -3127,185 +3098,6 @@ async fn run_body_execution(case: BodyCase) {
                 case == BodyCase::WorkerRange,
             ))
             .await;
-            std::fs::remove_dir_all(root).unwrap();
-            return;
-        }
-        #[cfg(feature = "hardware-fault-tests")]
-        if case == BodyCase::WorkerQueued {
-            let c = std::sync::Arc::new(c);
-            let mut intents = Vec::new();
-            let mut sources = Vec::new();
-            let mut inputs = Vec::new();
-            for i in 0..17 {
-                let bytes = vec![i; 3 * crate::tape::commands::BATCH_RECORD_BYTES];
-                let spec = ActiveUploadSpec {
-                    pool_id: pool.id,
-                    path: format!("/queued-{i}").into_bytes(),
-                    operation_id: Uuid::new_v4(),
-                    expected_version: None,
-                    size: bytes.len() as u64,
-                    digest: ContentDigest::Sha256(Sha256::digest(&bytes).into()),
-                };
-                let intent = c
-                    .prepare_active_upload(&serial, route, epoch, barcode, &spec)
-                    .await
-                    .unwrap();
-                let path = root.join(format!("upload-{i}"));
-                std::fs::write(&path, &bytes).unwrap();
-                inputs.push((intent.request(), std::fs::File::open(path).unwrap()));
-                intents.push(intent);
-                sources.push(bytes);
-            }
-            // A queued retry of the first original request must return its
-            // existing receipt without admitting or writing another copy.
-            inputs.push((
-                intents[0].request(),
-                std::fs::File::open(root.join("upload-0")).unwrap(),
-            ));
-            let label = volume.label().clone();
-            drop(volume);
-            // The actual drive actor establishes its own guarded transport
-            // using the original catalog owner initiator.
-            let actor_device = library.drive_as(0, u32::from(owner.claim.node));
-            fence(&actor_device, reservation).unwrap();
-            let old_ip = library.cartridge(barcode).unwrap().partitions[0]
-                .objects
-                .clone();
-            let trace = crate::daemon::drive::fixture_queued_deferred_writes(
-                crate::daemon::executor::DeviceCatalog {
-                    catalog: c.clone(),
-                    serial: serial.clone(),
-                    route,
-                    storage: Default::default(),
-                },
-                owner.clone(),
-                epoch,
-                crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
-                library.clone(),
-                inputs,
-            );
-            let settled = c
-                .observed_active_volume_index(&serial, volume_id)
-                .await
-                .unwrap();
-            assert_eq!(settled.generation, base.generation + 2);
-            assert_eq!(
-                library.cartridge(barcode).unwrap().partitions[0].objects,
-                old_ip
-            );
-            assert_eq!(
-                c.active_volume_file_count(&serial, route, epoch, volume_id)
-                    .await
-                    .unwrap(),
-                17
-            );
-            for (leader, count) in [(&intents[0], 8), (&intents[8], 8)] {
-                assert_eq!(
-                    c.publish_deferred_group(leader).await.unwrap(),
-                    vec![PublishOutcome::AlreadyApplied(1); count]
-                );
-            }
-            use crate::scsi::cdb::opcode;
-            let first_write = trace.iter().position(|&op| op == opcode::WRITE_6).unwrap();
-            let final_write = trace
-                .iter()
-                .rposition(|&op| op == opcode::WRITE_FILEMARKS_6)
-                .unwrap();
-            assert!(!trace[first_write..=final_write].contains(&opcode::READ_6));
-            let physical = library.cartridge(barcode).unwrap();
-            c.verify_append_tail(
-                &serial,
-                route,
-                epoch,
-                settled,
-                physical.partitions[1].objects.len() as u64,
-            )
-            .await
-            .unwrap();
-            // Both original groups are contiguous before the first DP index.
-            let records = sources[..16]
-                .iter()
-                .flat_map(|body| body.chunks(crate::tape::commands::BATCH_RECORD_BYTES));
-            for (offset, body) in records.enumerate() {
-                assert_eq!(
-                    physical.partitions[1].objects[eod as usize + offset],
-                    LogicalObject::Record(body.to_vec())
-                );
-            }
-            assert_eq!(
-                physical.partitions[1].objects[eod as usize + 48],
-                LogicalObject::Filemark
-            );
-            println!(
-                "queued worker DP generations {} -> {}, writes={}, filemarks={}, reads after first WRITE={}",
-                base.generation,
-                settled.generation,
-                trace.iter().filter(|&&op| op == opcode::WRITE_6).count(),
-                trace
-                    .iter()
-                    .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
-                    .count(),
-                trace[first_write..=final_write]
-                    .iter()
-                    .filter(|&&op| op == opcode::READ_6)
-                    .count()
-            );
-            for intent in &intents {
-                assert!(
-                    c.active_file_attempt(&intent.request(), route)
-                        .await
-                        .unwrap()
-                        .is_none()
-                );
-                assert_eq!(
-                    c.active_upload_result(&intent.request(), route)
-                        .await
-                        .unwrap(),
-                    Some(PublishOutcome::AlreadyApplied(1))
-                );
-                assert!(
-                    matches!(c.active_upload_receipt(&intent.request(), route, 1 << 20).await.unwrap(), crate::managed_catalog::UploadReceiptOutcome::Committed(original) if original.version == 1)
-                );
-            }
-            for (intent, expected) in intents.iter().zip(&sources) {
-                let path = intent.ltfs_path().unwrap();
-                let catalog_path = pool_catalog_path(pool.id, path.as_bytes()).unwrap();
-                let source = Box::pin(c.resolve_active_read_source_for_drive(
-                    &serial,
-                    &catalog_path,
-                    route,
-                    &owner,
-                ))
-                .await
-                .unwrap()
-                .unwrap();
-                let layout = source.body_layout(&c, 1 << 20).await.unwrap().unwrap();
-                c.require_current_read_copy(
-                    &serial,
-                    route,
-                    &owner,
-                    source.layout_binding().unwrap(),
-                )
-                .await
-                .unwrap();
-                let mut actual = Vec::new();
-                crate::ltfs::volume::read_extent_plan_to_writer(
-                    &actor_device,
-                    &label,
-                    &path,
-                    intent.expected_size,
-                    layout.extents().iter().cloned().map(Ok),
-                    &mut actual,
-                )
-                .unwrap();
-                assert_eq!(&actual, expected);
-            }
-            assert!(
-                c.pending_deferred_body(&serial, route, epoch, volume_id, reservation)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
             std::fs::remove_dir_all(root).unwrap();
             return;
         }
@@ -4664,17 +4456,9 @@ async fn run_body_execution(case: BodyCase) {
             std::fs::remove_dir_all(root).unwrap();
             return;
         }
-        if matches!(
-            case,
-            BodyCase::Mixed | BodyCase::StationaryGroup | BodyCase::ExpandedService
-        ) {
+        if matches!(case, BodyCase::Mixed | BodyCase::StationaryGroup) {
             let mut inputs = Vec::new();
-            let members = if case == BodyCase::ExpandedService {
-                17
-            } else {
-                5
-            };
-            for index in 0..members {
+            for index in 0..5 {
                 let size = if case == BodyCase::StationaryGroup {
                     [0, 150 << 10, 0, (512 << 10) + 1, 0][index as usize]
                 } else {
@@ -4719,27 +4503,6 @@ async fn run_body_execution(case: BodyCase) {
                     .count(),
                 1
             );
-            if case == BodyCase::ExpandedService {
-                assert_eq!(
-                    c.fixture_group_manifest_version(&inputs[0].0)
-                        .await
-                        .unwrap(),
-                    3
-                );
-                assert_eq!(
-                    c.fixture_validate_group_manifest(&inputs[0].0)
-                        .await
-                        .unwrap(),
-                    17
-                );
-                assert_eq!(
-                    c.fixture_paged_group_rows(&inputs[0].0)
-                        .await
-                        .unwrap()
-                        .len(),
-                    6
-                );
-            }
             for (intent, data, _) in inputs {
                 let path = intent.ltfs_path().unwrap();
                 let catalog_path = pool_catalog_path(pool.id, path.as_bytes()).unwrap();
@@ -8775,7 +8538,6 @@ fn direct_replica_members_publish_parent_only_after_both_and_recover_deferred_in
         .unwrap();
 }
 
-#[cfg(not(feature = "hardware-fault-tests"))]
 #[test]
 #[ignore = "isolated FDB and actual native/S3 replica PUT on simulated drives"]
 fn ordinary_replica_http_and_s3_publish_only_original_member_proofs() {
@@ -9955,11 +9717,4 @@ impl std::io::Write for PerfDigest {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
-}
-
-#[cfg(feature = "hardware-fault-tests")]
-#[test]
-#[ignore = "isolated FDB + simulated drive worker; select fixture volume 00000000-0000-4000-8000-000000000280 in DEFERRED_PUT, FRONTIER, TWO_GROUP and DP_ONLY gates"]
-fn queued_worker_two_original_groups_and_budget_checkpoint() {
-    run_body_fixture(BodyCase::WorkerQueued);
 }

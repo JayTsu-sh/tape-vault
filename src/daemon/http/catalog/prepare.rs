@@ -71,6 +71,12 @@ pub(super) async fn prepare(
     let Some(size) = value["size"].as_u64() else {
         return invalid("size 无效");
     };
+    if size > crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES {
+        return reply(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({"error":"upload_too_large"}),
+        );
+    }
     let Some(sha) = value["sha256"]
         .as_str()
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))

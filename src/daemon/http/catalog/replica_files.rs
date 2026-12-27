@@ -160,7 +160,7 @@ pub(in crate::daemon) async fn upload_member(
     Path((id, operation, member)): Path<(Uuid, Uuid, Uuid)>,
     request: Request,
 ) -> Response {
-    let Some(budget) = ctx.upload_budget else {
+    let Some(_budget) = ctx.upload_budget else {
         return unavailable("未启用 FDB writer");
     };
     // Reconcile a possibly lost S4 response before considering this request body.
@@ -196,13 +196,7 @@ pub(in crate::daemon) async fn upload_member(
     let Some(drive) = drives.iter().find(|drive| drive.library == planned.serial) else {
         return unavailable("原副本写驱不可用");
     };
-    let writer = MemberWriter::new(
-        &ctx.catalog,
-        &routes,
-        &drives,
-        budget,
-        drive.context.wait_timeout,
-    );
+    let writer = MemberWriter::new(&ctx.catalog, &routes, &drives, drive.context.wait_timeout);
     let member = Member {
         parent: id,
         archive: operation,
