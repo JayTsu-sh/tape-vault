@@ -54,7 +54,7 @@ pub(crate) async fn fixture_multi_drive_http(
                     asc: 12,
                     ascq: 0,
                 },
-                after: 0,
+                after: 1,
                 remaining: 1,
             });
         }
@@ -464,7 +464,7 @@ pub(crate) async fn fixture_multi_drive_http(
 
 // Public logical requests on two independent pools, using the same router
 // and real drive actors. The simulator reports current medium error on the
-// first modifying CDB of file 2. FDB owns the original upload result.
+// second modifying CDB of file 2. FDB owns the original upload result.
 async fn verify_independent_worker_fault(
     native: &TowerToHyperService<axum::Router>,
     s3: &TowerToHyperService<axum::Router>,
@@ -478,7 +478,7 @@ async fn verify_independent_worker_fault(
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     let (failed_pool, failed_serial, failed_volume, failed_base, failed_trace, _) = &members[0];
     let (healthy_pool, healthy_serial, _, _, healthy_trace, _) = &members[1];
-    let data = vec![0x3a; 512 << 10];
+    let data = vec![0x3a; 1 << 20];
     let previous = vec![0x5a; data.len()];
     let independent = vec![0x6b; data.len()];
     let sha = format!("{:x}", Sha256::digest(&data));
@@ -551,7 +551,71 @@ async fn verify_independent_worker_fault(
             .unwrap()
     };
     let before = failed_trace.lock().unwrap().len();
-    let failure = native.call(put(&originals[0])).await.unwrap();
+    use futures_util::StreamExt;
+    let (release, withheld) = tokio::sync::oneshot::channel();
+    let first = bytes::Bytes::copy_from_slice(&data[..512 << 10]);
+    let last = bytes::Bytes::copy_from_slice(&data[512 << 10..]);
+    let mut request = put(&originals[0]);
+    *request.body_mut() = Body::from_stream(
+        futures_util::stream::once(async { Ok::<_, std::io::Error>(first) }).chain(
+            futures_util::stream::once(async {
+                withheld.await.unwrap();
+                Ok(last)
+            }),
+        ),
+    );
+    let predecessor = native.call(request);
+    tokio::pin!(predecessor);
+    // Wait for the original FDB reservation while leaving its second record
+    // unavailable. No successful receipt or completed predecessor can exist.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                _ = &mut predecessor => panic!("predecessor completed before its final record"),
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            let response = native.call(progress_request(&originals[0])).await.unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            let progress: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if progress["phase"] == "pending" {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let (intake, accepted) = tokio::sync::oneshot::channel();
+    let dependent_bytes = bytes::Bytes::copy_from_slice(&data);
+    let mut request = put(&originals[2]);
+    *request.body_mut() = Body::from_stream(futures_util::stream::once(async {
+        intake.send(()).unwrap();
+        Ok::<_, std::io::Error>(dependent_bytes)
+    }));
+    let dependent = native.call(request);
+    tokio::pin!(dependent);
+    tokio::select! {
+        result = &mut dependent => panic!("dependent finished before predecessor settled: {:?}", result.unwrap().status()),
+        result = tokio::time::timeout(Duration::from_secs(10), accepted) => result.unwrap().unwrap(),
+    }
+    // Healthy independent work publishes while both predecessor and same-key
+    // dependent are still outstanding. The dependent cannot write or publish.
+    tokio::select! {
+        _ = &mut predecessor => panic!("predecessor completed without its suffix"),
+        _ = &mut dependent => panic!("dependent completed before predecessor settled"),
+        result = s3.call(s3_put("file-4", &independent)) => assert_eq!(result.unwrap().status(), 200),
+    }
+    let response = native.call(progress_request(&originals[2])).await.unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    let progress: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(progress["phase"], "ready");
+    release.send(()).unwrap();
+    let (failure, dependent_failure) = tokio::join!(predecessor, dependent);
+    let failure = failure.unwrap();
+    assert!(!dependent_failure.unwrap().status().is_success());
     assert!(!failure.status().is_success());
     let response = native.call(progress_request(&originals[0])).await.unwrap();
     let status = response.status();
@@ -583,15 +647,6 @@ async fn verify_independent_worker_fault(
         assert_eq!(progress["phase"], expected_phase);
         assert_eq!(progress["retry_allowed"], expected_phase == "ready");
     }
-    // Independent healthy worker continues immediately, with full body
-    // publication and both its old and newly published objects readable.
-    assert_eq!(
-        s3.call(s3_put("file-4", &independent))
-            .await
-            .unwrap()
-            .status(),
-        200
-    );
     for (name, expected) in [("file-1", &previous), ("file-4", &independent)] {
         let response = s3
             .call(
@@ -670,7 +725,7 @@ async fn verify_independent_worker_fault(
     let commands = &commands[before..];
     assert_eq!(
         commands.iter().filter(|&&op| op == opcode::WRITE_6).count(),
-        1
+        2
     );
     assert!(!commands.contains(&opcode::WRITE_FILEMARKS_6));
     assert!(!commands.contains(&opcode::LOAD_UNLOAD));
