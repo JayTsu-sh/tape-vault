@@ -487,6 +487,8 @@ impl SimLibrary {
             handle_continuous: std::sync::atomic::AtomicBool::new(true),
             pinned_lane: std::sync::atomic::AtomicUsize::new(0),
             completed_mutation: Mutex::new(None),
+            #[cfg(test)]
+            expose_medium_token: true,
             execution_guard: Mutex::new(None),
             identity: "sim:changer".to_string(),
         }
@@ -512,6 +514,8 @@ impl SimLibrary {
             handle_continuous: std::sync::atomic::AtomicBool::new(true),
             pinned_lane: std::sync::atomic::AtomicUsize::new(0),
             completed_mutation: Mutex::new(None),
+            #[cfg(test)]
+            expose_medium_token: true,
             execution_guard: Mutex::new(None),
             identity: format!("sim:drive{}@i{}", idx, initiator),
         }
@@ -652,6 +656,8 @@ pub struct SimTransport {
     handle_continuous: std::sync::atomic::AtomicBool,
     pinned_lane: std::sync::atomic::AtomicUsize,
     completed_mutation: Mutex<Option<CompletedMediumMutation>>,
+    #[cfg(test)]
+    expose_medium_token: bool,
     execution_guard: Mutex<Option<(u64, usize)>>,
     identity: String,
 }
@@ -679,6 +685,12 @@ pub(crate) enum SimTransferDirection {
 }
 
 impl SimTransport {
+    #[cfg(test)]
+    pub(crate) fn fixture_without_medium_token(mut self) -> Self {
+        self.expose_medium_token = false;
+        self
+    }
+
     fn medium_token_at(&self, st: &LibState) -> Option<[u8; 32]> {
         let Target::Drive(drive) = self.target else {
             return None;
@@ -988,10 +1000,18 @@ impl ScsiTransport for SimTransport {
     }
 
     fn medium_change_token(&self) -> Option<[u8; 32]> {
+        #[cfg(test)]
+        if !self.expose_medium_token {
+            return None;
+        }
         self.medium_token_at(&lock(&self.lib))
     }
 
     fn supports_single_medium_mutation(&self) -> bool {
+        #[cfg(test)]
+        if !self.expose_medium_token {
+            return false;
+        }
         matches!(self.target, Target::Drive(_))
     }
 
@@ -1003,6 +1023,10 @@ impl ScsiTransport for SimTransport {
         current: [u8; 32],
         current_session: u64,
     ) -> bool {
+        #[cfg(test)]
+        if !self.expose_medium_token {
+            return false;
+        }
         // The exact handle must have executed the real drive command.
         // Merely observing a logged opcode and changed counters cannot prove
         // that a zero-count FILEMARKS actually flushed the medium.

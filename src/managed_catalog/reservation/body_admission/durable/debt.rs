@@ -1210,10 +1210,14 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn require_fro
     frontier::require_append_at(tr, prior, next).await
 }
 
-/// Proof of the exact last published group, bound to the original writer.
+/// Proof of the exact published frontier, bound to the original writer.
+#[derive(PartialEq, Eq)]
 pub(crate) struct PublishedDeferredGroup {
+    leader: ActiveFileIntent,
     base: crate::ltfs::volume::CommittedIndexConstruct,
     end: u64,
+    files: usize,
+    bytes: u64,
     source: [u8; 32],
     after: [u8; 32],
     reservation: crate::scsi::reservation::ReservationKey,
@@ -1224,6 +1228,12 @@ impl PublishedDeferredGroup {
     }
     pub(crate) fn body_end(&self) -> u64 {
         self.end
+    }
+    pub(crate) fn files(&self) -> usize {
+        self.files
+    }
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
     }
     pub(crate) fn source_proof(&self) -> [u8; 32] {
         self.source
@@ -1245,8 +1255,18 @@ impl ManagedCatalog {
         reservation: crate::scsi::reservation::ReservationKey,
     ) -> Result<PublishedDeferredGroup> {
         let tr = self.db.create_trx()?;
+        Self::published_deferred_group_at(&tr, leader, route, epoch, reservation).await
+    }
+
+    async fn published_deferred_group_at(
+        tr: &Transaction,
+        leader: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) -> Result<PublishedDeferredGroup> {
         volume_write_binding::require_deferred_checkpoint_writer_at(
-            &tr,
+            tr,
             &leader.library_serial,
             route,
             epoch,
@@ -1254,7 +1274,7 @@ impl ManagedCatalog {
             reservation,
         )
         .await?;
-        let (members, has_frontier) = load_ordered_group_with_frontier(&tr, leader)
+        let (members, has_frontier) = checkpoint_common::load_at(tr, leader)
             .await?
             .ok_or(CatalogError::Incomplete)?;
         let first = &members[0].0.admission;
@@ -1263,7 +1283,7 @@ impl ManagedCatalog {
             || first.route != route
             || first.reservation != reservation
             || leader.owner_epoch != epoch
-            || frontier::leaders_at(&tr, leader).await? != vec![leader.clone()]
+            || first.original != *leader
         {
             return Err(CatalogError::PoolBusy);
         }
@@ -1272,21 +1292,23 @@ impl ManagedCatalog {
             .map(|(proof, debt)| (proof, debt))
             .collect::<Vec<_>>();
         require_checkpoint_groups_at(
-            &tr,
-            &[members.iter().map(|(proof, _)| &proof.admission).collect()],
+            tr,
+            &checkpoint_common::groups(&members)
+                .map(|members| members.iter().map(|(proof, _)| &proof.admission).collect())
+                .collect::<Vec<_>>(),
         )
         .await?;
-        let window = requests::window(&tr, leader.namespace).await?;
+        let window = requests::window(tr, leader.namespace).await?;
         for (proof, debt) in &refs {
-            checkpoint::require_published_at(&tr, proof, debt, leader.namespace, Some(window))
+            checkpoint::require_published_at(tr, proof, debt, leader.namespace, Some(window))
                 .await?;
         }
         let index = first.index;
         first
             .require_current(
-                &tr,
+                tr,
                 leader,
-                active_volume::observed_at(&tr, &leader.library_serial, leader.volume_id)
+                active_volume::observed_at(tr, &leader.library_serial, leader.volume_id)
                     .await?
                     .1,
             )
@@ -1299,6 +1321,7 @@ impl ManagedCatalog {
             return Err(CatalogError::PoolBusy);
         }
         Ok(PublishedDeferredGroup {
+            leader: leader.clone(),
             base: crate::ltfs::volume::CommittedIndexConstruct {
                 volume_uuid: index.volume_uuid,
                 generation: index.generation,
@@ -1307,15 +1330,51 @@ impl ManagedCatalog {
                 incremental: index.incremental,
             },
             end: members.last().unwrap().0.admission.end_block,
-            source: ordered_source_proof(&refs)?,
+            files: members.len(),
+            bytes: members
+                .iter()
+                .try_fold(0u64, |total, (proof, _)| {
+                    total.checked_add(proof.admission.original.expected_size)
+                })
+                .ok_or(CatalogError::Invalid("原正文前沿容量溢出"))?,
+            source: checkpoint_common::source_proof(&refs)?,
             after: members.last().unwrap().1.after_view,
             reservation,
         })
     }
+
+    /// A physical closing-space check may find less usable capacity than
+    /// the original logical debit. Only lower the observed budget while
+    /// the exact original published frontier still owns every reservation.
+    pub(crate) async fn reduce_deferred_write_space(
+        &self,
+        prior: &PublishedDeferredGroup,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        remaining: u64,
+    ) -> Result<()> {
+        let tr = self.db.create_trx()?;
+        let current =
+            Self::published_deferred_group_at(&tr, &prior.leader, route, epoch, prior.reservation)
+                .await?;
+        if current != *prior {
+            return Err(CatalogError::PoolBusy);
+        }
+        volume_write_binding::reduce_deferred_write_space_at(
+            &tr,
+            prior.leader.namespace,
+            epoch,
+            prior.base.into(),
+            remaining,
+        )
+        .await?;
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(())
+    }
 }
 
-pub(super) fn retire_frontier_at(tr: &Transaction, intent: &ActiveFileIntent) {
-    frontier::retire_at(tr, intent);
+pub(super) async fn retire_frontier_at(tr: &Transaction, intent: &ActiveFileIntent) -> Result<()> {
+    frontier::retire_at(tr, intent).await
 }
 
 pub(super) fn require_same_group(

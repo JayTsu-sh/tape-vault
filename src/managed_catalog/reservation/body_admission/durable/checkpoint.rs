@@ -708,7 +708,7 @@ impl ManagedCatalog {
             )
             .await?;
             if has_frontier {
-                super::debt::retire_frontier_at(&tr, &members[0].0.admission.original);
+                super::debt::retire_frontier_at(&tr, &members[0].0.admission.original).await?;
             }
             // Retire every exact original reservation in the same transaction
             // as the group physical history, never a successful prefix.

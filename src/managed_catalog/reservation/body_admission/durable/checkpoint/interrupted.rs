@@ -94,11 +94,7 @@ pub(super) async fn load_following_at(
     reservation: ReservationKey,
 ) -> Result<Option<Pending>> {
     let first = &members.first().ok_or(CatalogError::Incomplete)?.0.admission;
-    if !first.frontier_group
-        || members
-            .iter()
-            .any(|(proof, _)| proof.admission.batch != first.batch)
-    {
+    if !first.frontier_group {
         return Ok(None);
     }
     // A settled historical group may be queried while an unrelated original
@@ -114,12 +110,12 @@ pub(super) async fn load_following_at(
         // Historical receipt or unrelated next physical generation.
         return Ok(None);
     }
-    let split = all
-        .iter()
-        .position(|member| member.batch != first.batch)
-        .unwrap_or(all.len());
+    let split = members.len();
     if split == all.len() {
         return Ok(None);
+    }
+    if split > all.len() {
+        return Err(CatalogError::Corrupt("原正文前沿范围不足"));
     }
     let expected = members
         .iter()
@@ -240,11 +236,11 @@ pub(super) fn inspect(
         },
     )?;
     if verified < *published_members {
-        return Err(TapeError::ReadIntegrity("首组已发布正文缺失或不完整"));
+        return Err(TapeError::ReadIntegrity("此前各已发布正文组缺失或不完整"));
     }
     if *published_members != 0 && end == unpublished_start {
         return Ok(format!(
-            "首组已发布正文完整成员摘要匹配 {published_members}/{published_members}，次组 EOD={end}，未观察到正文，无法排除迟到命令，保留两组预约"
+            "此前已发布正文完整成员摘要匹配 {published_members}/{published_members}，后续原组 EOD={end}，未观察到正文，无法排除迟到命令，保留全部原组预约"
         ));
     }
     if records == 0 {
@@ -268,7 +264,7 @@ pub(super) fn inspect(
     };
     if *published_members != 0 {
         return Ok(format!(
-            "首组已发布正文完整成员摘要匹配 {published_members}/{published_members}，次组 EOD={end}，完整成员摘要匹配 {}/{}{partial}，持久性未确认，保留两组预约",
+            "此前已发布正文完整成员摘要匹配 {published_members}/{published_members}，后续原组 EOD={end}，完整成员摘要匹配 {}/{}{partial}，持久性未确认，保留全部原组预约",
             verified - published_members,
             group.len() - published_members
         ));

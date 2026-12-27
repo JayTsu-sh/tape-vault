@@ -1646,13 +1646,14 @@ pub(in crate::daemon) fn deferred_dp_only_full_enabled(volume: Uuid) -> bool {
 /// addition to the deferred PUT and live frontier experiments.
 pub(in crate::daemon) fn deferred_two_group_enabled(volume: Uuid) -> bool {
     deferred_manifest_format(volume) == crate::managed_catalog::DeferredManifestFormat::Frontier
-        && std::env::var("TAPE_RS_DEFERRED_TWO_GROUP_VOLUME")
-            .ok()
-            .is_some_and(|value| {
-                value
-                    .split(',')
-                    .any(|id| Uuid::parse_str(id).ok() == Some(volume))
-            })
+        && (!cfg!(feature = "hardware-fault-tests")
+            || std::env::var("TAPE_RS_DEFERRED_TWO_GROUP_VOLUME")
+                .ok()
+                .is_some_and(|value| {
+                    value
+                        .split(',')
+                        .any(|id| Uuid::parse_str(id).ok() == Some(volume))
+                }))
 }
 
 fn deferred_manifest_format(volume: Uuid) -> crate::managed_catalog::DeferredManifestFormat {
@@ -1665,7 +1666,11 @@ fn deferred_manifest_format(volume: Uuid) -> crate::managed_catalog::DeferredMan
         })
     };
     if !deferred_experiment_enabled(volume) {
-        DeferredManifestFormat::Legacy
+        if cfg!(feature = "hardware-fault-tests") {
+            DeferredManifestFormat::Legacy
+        } else {
+            DeferredManifestFormat::Frontier
+        }
     } else if selected("TAPE_RS_DEFERRED_FRONTIER_VOLUME") {
         DeferredManifestFormat::Frontier
     } else if selected("TAPE_RS_DEFERRED_PAGED_V4_VOLUME") {
@@ -1680,10 +1685,10 @@ fn deferred_manifest_format(volume: Uuid) -> crate::managed_catalog::DeferredMan
 }
 
 pub(in crate::daemon) fn deferred_group_file_limit(volume: Uuid) -> usize {
-    if deferred_experiment_enabled(volume) {
-        deferred_manifest_format(volume).group_file_limit()
-    } else {
+    if cfg!(feature = "hardware-fault-tests") && !deferred_experiment_enabled(volume) {
         1
+    } else {
+        deferred_manifest_format(volume).group_file_limit()
     }
 }
 
@@ -1857,7 +1862,7 @@ pub(in crate::daemon) async fn prepare_rolling_upload(
     // reservation transaction still validates the complete admission.
     let (gate, parents, metadata) = tokio::join!(
         catalog.check_active_upload_intent_gate(route, intent),
-        catalog.check_s3_volume_parents(intent, volume.index()),
+        catalog.check_s3_volume_parents(intent, volume.staged_index()),
         capture_replacement_metadata(
             catalog,
             route,
@@ -1877,7 +1882,16 @@ pub(in crate::daemon) async fn prepare_rolling_upload(
     let leader = previous
         .first()
         .ok_or_else(|| TapeError::Catalog("滚动正文组为空".into()))?;
-    let admission = if leader.is_paged_group() {
+    let admission = if let Some(sequence) = leader.sequence() {
+        BodyAppendAdmission::new_ordered_deferred_group(
+            route,
+            batch,
+            start,
+            intent,
+            sequence + previous.len(),
+            deferred_two_group_enabled(intent.volume_id),
+        )
+    } else if leader.is_paged_group() {
         BodyAppendAdmission::new_deferred_paged_group(route, batch, start, intent)
     } else if deferred_two_group_enabled(intent.volume_id) {
         BodyAppendAdmission::new_deferred_frontier_group(route, batch, start, intent)
@@ -1990,7 +2004,7 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     }
     for upload in uploads {
         catalog
-            .check_s3_volume_parents(&upload.intent, volume.index())
+            .check_s3_volume_parents(&upload.intent, volume.staged_index())
             .await
             .map_err(|e| catalog_error("延迟正文父目录", e))?;
     }
@@ -2009,14 +2023,20 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     } else {
         volume.first_deferred_body_start()?
     };
-    let group_start = start.block;
     let reservation = start.reservation;
     let mut admissions = Vec::with_capacity(uploads.len());
     let mut inputs = Vec::with_capacity(uploads.len());
     for ((upload, path), attributes) in uploads.iter().zip(paths).zip(metadata) {
-        let admission = if format
-            == crate::managed_catalog::DeferredManifestFormat::AuthoritativePages
-        {
+        let admission = if !cfg!(feature = "hardware-fault-tests") {
+            BodyAppendAdmission::new_ordered_deferred_group(
+                route,
+                batch,
+                &start,
+                &upload.intent,
+                prior.map_or(0, |proof| proof.files()) + admissions.len(),
+                true,
+            )
+        } else if format == crate::managed_catalog::DeferredManifestFormat::AuthoritativePages {
             BodyAppendAdmission::new_deferred_paged_group(route, batch, &start, &upload.intent)
         } else if deferred_two_group_enabled(intent.volume_id) {
             BodyAppendAdmission::new_deferred_frontier_group(route, batch, &start, &upload.intent)
@@ -2139,13 +2159,16 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     }
     .await;
     let versions = result.inspect_err(|_| volume.retain_deferred_body_attempt(reservation))?;
-    let total_bytes = start
-        .block
-        .checked_sub(group_start)
-        .and_then(|blocks| blocks.checked_mul(u64::from(volume.block_size())))
+    let total_bytes = admissions
+        .iter()
+        .try_fold(
+            prior.map_or(0, |proof| proof.bytes()),
+            |total, admission| total.checked_add(admission.original().expected_size),
+        )
         .ok_or_else(|| TapeError::Catalog("延迟正文组字节数溢出".into()))?;
+    let total_files = prior.map_or(0, |proof| proof.files()) + admissions.len();
     let session = volume.into_deferred_session().map(|mut session| {
-        session.record_first_group_usage(admissions.len(), total_bytes);
+        session.record_first_group_usage(total_files, total_bytes);
         Box::new(session)
     });
     Ok((previous, session, versions))
@@ -2242,7 +2265,7 @@ pub(in crate::daemon) async fn commit_active_drive_media_batch<'a>(
     .await
 }
 
-#[cfg(all(test, feature = "hardware-fault-tests"))]
+#[cfg(test)]
 pub(crate) async fn fixture_rolling_direct(
     catalog: &ManagedCatalog,
     volume: LtfsVolume<'_>,
@@ -2418,7 +2441,7 @@ pub(crate) async fn fixture_rolling_direct(
     );
 }
 
-#[cfg(all(test, feature = "hardware-fault-tests"))]
+#[cfg(test)]
 pub(crate) async fn fixture_mixed_range_group(
     catalog: &ManagedCatalog,
     volume: LtfsVolume<'_>,

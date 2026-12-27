@@ -43,6 +43,7 @@ pub(crate) struct BodyAppendAdmission {
     grouped: bool,
     paged_group: bool,
     frontier_group: bool,
+    sequence: Option<u8>,
 }
 
 /// A successful guarded append whose exact original range and receipt match.
@@ -131,6 +132,7 @@ impl BodyAppendAdmission {
             grouped: false,
             paged_group: false,
             frontier_group: false,
+            sequence: None,
         })
     }
 
@@ -194,6 +196,31 @@ impl BodyAppendAdmission {
         Ok(admission)
     }
 
+    /// A persisted sequence distinguishes stationary empty members sharing
+    /// the same physical start block. Existing admission versions remain readable.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn new_ordered_deferred_group(
+        route: ActiveLibraryRoute,
+        batch: Uuid,
+        start: &BodyBatchStart,
+        intent: &ActiveFileIntent,
+        sequence: usize,
+        frontier: bool,
+    ) -> Result<Self> {
+        if sequence >= MAX_DEFERRED_GROUP_FILES {
+            return Err(CatalogError::Invalid("原延迟正文成员顺序超限"));
+        }
+        let mut admission = Self::new_deferred_group(route, batch, start, intent)?;
+        admission.sequence = Some(sequence as u8);
+        admission.frontier_group = frontier;
+        Ok(admission)
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) fn sequence(&self) -> Option<usize> {
+        self.sequence.map(usize::from)
+    }
+
     #[cfg(feature = "fdb")]
     pub(super) fn is_grouped(&self) -> bool {
         self.grouped
@@ -228,7 +255,9 @@ impl BodyAppendAdmission {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut value = vec![if self.frontier_group {
+        let mut value = vec![if self.sequence.is_some() {
+            if self.frontier_group { 7 } else { 6 }
+        } else if self.frontier_group {
             5
         } else if self.paged_group {
             4
@@ -247,6 +276,9 @@ impl BodyAppendAdmission {
         value.extend_from_slice(&self.start_block.to_be_bytes());
         value.extend_from_slice(&self.end_block.to_be_bytes());
         value.extend_from_slice(&self.reservation.0.to_be_bytes());
+        if let Some(sequence) = self.sequence {
+            value.push(sequence);
+        }
         // The existing reservation encoding binds the complete physical and
         // logical identity, independent of the quota permit assigned by FDB.
         value.extend_from_slice(&encode(&self.original, 0));
@@ -265,18 +297,22 @@ impl BodyAppendAdmission {
     fn decode(bytes: &[u8], namespace: Uuid, request_epoch: u64, operation: Uuid) -> Result<Self> {
         // Version 1: version, batch, 73-byte active route, 50-byte
         // index identity, partition, block size, start/end, reservation.
-        const HEADER: usize = 169;
+        let header = if matches!(bytes.first(), Some(6 | 7)) {
+            170
+        } else {
+            169
+        };
         let corrupt = || CatalogError::Corrupt("原正文准入记录身份或范围");
         let payload_end = match bytes.first() {
             Some(1) => bytes.len(),
-            Some(2 | 3 | 4 | 5) => bytes.len().checked_sub(32).ok_or_else(corrupt)?,
+            Some(2 | 3 | 4 | 5 | 6 | 7) => bytes.len().checked_sub(32).ok_or_else(corrupt)?,
             _ => return Err(corrupt()),
         };
-        if !(HEADER + 33..=HEADER + 8192).contains(&payload_end) {
+        if !(header + 33..=header + 8192).contains(&payload_end) {
             return Err(corrupt());
         }
         let (original, permit) = decode(
-            &bytes[HEADER..payload_end],
+            &bytes[header..payload_end],
             namespace,
             request_epoch,
             operation,
@@ -312,6 +348,15 @@ impl BodyAppendAdmission {
             4 => Self::new_deferred_paged_group(route, batch, &start, &original),
             #[cfg(feature = "fdb")]
             5 => Self::new_deferred_frontier_group(route, batch, &start, &original),
+            #[cfg(feature = "fdb")]
+            6 | 7 => Self::new_ordered_deferred_group(
+                route,
+                batch,
+                &start,
+                &original,
+                usize::from(bytes[169]),
+                bytes[0] == 7,
+            ),
             _ => return Err(corrupt()),
         }
         .map_err(|_| corrupt())?;
@@ -416,7 +461,7 @@ pub(super) fn validate_ordered_group(members: &[&BodyAppendAdmission]) -> Result
     let mut file_ids = std::collections::HashSet::new();
     let mut paths = std::collections::HashSet::new();
     let mut ltfs_paths = std::collections::HashSet::new();
-    for member in members {
+    for (offset, member) in members.iter().enumerate() {
         let intent = &member.original;
         if member.batch != original.batch
             || member.route != original.route
@@ -425,6 +470,7 @@ pub(super) fn validate_ordered_group(members: &[&BodyAppendAdmission]) -> Result
             || member.partition != original.partition
             || member.block_size != original.block_size
             || member.start_block != end
+            || member.sequence() != original.sequence().map(|sequence| sequence + offset)
             || intent.namespace != original.original.namespace
             || intent.library_serial != original.original.library_serial
             || intent.volume_scan_id != original.original.volume_scan_id
@@ -567,7 +613,7 @@ impl ManagedCatalog {
         if group.len() == 1 && !group[0].is_deferred() {
             return Ok(None);
         }
-        group.sort_by_key(|member| member.start_block);
+        sort_volume_members(&mut group)?;
         validate_volume_groups(&group)?;
         for member in &group {
             let intent = &member.original;
@@ -612,7 +658,7 @@ async fn deferred_volume_rows(
         }
         group.push(admission);
     }
-    group.sort_by_key(|member| member.start_block);
+    sort_volume_members(&mut group)?;
     if !group.is_empty() {
         validate_volume_groups(&group)?;
     }
@@ -620,20 +666,43 @@ async fn deferred_volume_rows(
 }
 
 #[cfg(feature = "fdb")]
+fn sort_volume_members(group: &mut [BodyAppendAdmission]) -> Result<()> {
+    if group.iter().any(|member| member.sequence.is_some()) {
+        group.sort_by_key(|member| member.sequence);
+        if group
+            .iter()
+            .enumerate()
+            .any(|(index, member)| member.sequence() != Some(index))
+        {
+            return Err(CatalogError::Corrupt("原延迟正文成员顺序不同"));
+        }
+    } else {
+        group.sort_by_key(|member| member.start_block);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "fdb")]
 fn validate_volume_groups(group: &[BodyAppendAdmission]) -> Result<()> {
     let Some(first) = group.first() else {
         return Ok(());
     };
-    let split = group
-        .iter()
-        .position(|member| member.batch != first.batch)
-        .unwrap_or(group.len());
-    validate_ordered_group(&group[..split].iter().collect::<Vec<_>>())?;
-    if split < group.len() {
-        let next = &group[split];
-        validate_ordered_group(&group[split..].iter().collect::<Vec<_>>())?;
-        if !first.frontier_group
-            || !next.frontier_group
+    if first.sequence.is_some()
+        && group
+            .iter()
+            .enumerate()
+            .any(|(index, member)| member.sequence() != Some(index))
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    let mut prior_end = first.start_block;
+    let mut batches = std::collections::HashSet::new();
+    let groups = group.chunk_by(|a, b| a.batch == b.batch);
+    for members in groups {
+        let next = &members[0];
+        validate_ordered_group(&members.iter().collect::<Vec<_>>())?;
+        if !batches.insert(next.batch)
+            || (next.batch != first.batch && (!first.frontier_group || !next.frontier_group))
             || first.route != next.route
             || first.index != next.index
             || first.reservation != next.reservation
@@ -643,17 +712,24 @@ fn validate_volume_groups(group: &[BodyAppendAdmission]) -> Result<()> {
             || first.original.volume_scan_id != next.original.volume_scan_id
             || first.original.library_serial != next.original.library_serial
             || first.original.pool_id != next.original.pool_id
-            || group[split - 1].end_block != next.start_block
-            || group.len() > MAX_DEFERRED_GROUP_FILES
+            || first.original.namespace != next.original.namespace
+            || prior_end != next.start_block
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        prior_end = members.last().unwrap().end_block;
+    }
+    if batches.len() > 1
+        && (group.len() > MAX_DEFERRED_GROUP_FILES
             || group
                 .iter()
                 .try_fold(0u64, |sum, member| {
                     sum.checked_add(member.original.expected_size)
                 })
                 .is_none_or(|sum| sum > MAX_DEFERRED_GROUP_BYTES)
-        {
-            return Err(CatalogError::PoolBusy);
-        }
+            || (first.sequence.is_none() && batches.len() > 2))
+    {
+        return Err(CatalogError::PoolBusy);
     }
     Ok(())
 }

@@ -51,6 +51,12 @@ fn deferred_group_budget(
             MAX_DEFERRED_GROUP_BYTES.saturating_sub(bytes),
         );
     }
+    if !cfg!(feature = "hardware-fault-tests") {
+        return (
+            format_files.min(MAX_DEFERRED_GROUP_FILES),
+            MAX_DEFERRED_GROUP_BYTES,
+        );
+    }
     (
         format_files.min(MAX_DEFERRED_GROUP_FILES / 2),
         (MAX_DEFERRED_GROUP_BYTES / 2).max(first_bytes),
@@ -579,8 +585,7 @@ impl Worker {
                 {
                     let mut bytes = group[0].request.expected_size;
                     let (member_limit, byte_limit) = deferred_group_budget(
-                        crate::daemon::media_write::deferred_two_group_enabled(volume)
-                            && active.device.supports_single_medium_mutation(),
+                        crate::daemon::media_write::deferred_two_group_enabled(volume),
                         active
                             .deferred_session
                             .as_ref()
@@ -960,6 +965,7 @@ impl Worker {
         active.read_session = None;
         let outcome = async {
             let settled = if let Some(session) = session {
+                let usage = session.first_group_usage();
                 let mut volume = session.resume(&checked, key)?;
                 let Some((settled, witness)) = control
                     .catalog
@@ -974,7 +980,12 @@ impl Worker {
                     )
                     .await?
                 else {
-                    active.deferred_session = volume.into_deferred_session().map(Box::new);
+                    active.deferred_session = volume.into_deferred_session().map(|mut session| {
+                        if let Some((files, bytes)) = usage {
+                            session.record_first_group_usage(files, bytes);
+                        }
+                        Box::new(session)
+                    });
                     return Ok(None);
                 };
                 checked.verify_proof()?;
@@ -1032,6 +1043,13 @@ impl Worker {
     ) -> std::result::Result<ActiveFileIntent, ReadError> {
         let control = &self.control;
         let lost = |error: TapeError| ReadError::Lost(error.to_string());
+        if request
+            .barcode
+            .as_deref()
+            .is_some_and(|requested| requested != barcode)
+        {
+            return Err(ReadError::Busy("上传原目标卷与已装卷不同".into()));
+        }
         let spec = ActiveUploadSpec {
             pool_id: pool,
             path: request
@@ -1177,7 +1195,35 @@ impl Worker {
                 if !cfg!(feature = "hardware-fault-tests")
                     && active.pending_deferred_volume == Some(owner.volume)
                 {
-                    return Err(ReadError::Busy("卷原延迟正文组等待空闲索引检查点".into()));
+                    let can_continue = active.deferred_session.as_ref().is_some_and(|session| {
+                        session.first_group_pending()
+                            && session.matches_device(&active.device, active.claim.reservation())
+                            && session.first_group_usage().is_some_and(|prior| {
+                                let (files, bytes) = deferred_group_budget(
+                                    true,
+                                    Some(prior),
+                                    request.expected_size,
+                                    crate::daemon::media_write::deferred_group_file_limit(
+                                        owner.volume,
+                                    ),
+                                );
+                                files > uploads.len()
+                                    && prior.1 <= crate::managed_catalog::MAX_DEFERRED_GROUP_BYTES
+                                    && uploads
+                                        .iter()
+                                        .try_fold(
+                                            request.expected_size,
+                                            |total, upload: &ActiveMediaUpload| {
+                                                total.checked_add(upload.intent.expected_size)
+                                            },
+                                        )
+                                        .is_some_and(|total| total <= bytes)
+                            })
+                            && deferred_write_selected(owner.volume, write)
+                    });
+                    if !can_continue {
+                        return Err(ReadError::Busy("卷原延迟正文组等待空闲索引检查点".into()));
+                    }
                 }
                 #[cfg(feature = "fdb")]
                 if !cfg!(feature = "hardware-fault-tests")
@@ -1575,6 +1621,20 @@ impl Worker {
                     })
                     .is_none_or(|bytes| bytes > remaining)
             {
+                #[cfg(feature = "fdb")]
+                if let Some(prior) = prior.as_ref() {
+                    // The actual closing-space witness is valid for this
+                    // exact physical session. Persist only a conservative
+                    // reduction; capacity recall can then select another
+                    // eligible volume without releasing these original Qs.
+                    checked.verify_proof().map_err(lost)?;
+                    volume.next_deferred_body_start(prior).map_err(lost)?;
+                    control
+                        .catalog
+                        .reduce_deferred_write_space(prior, control.route, epoch, remaining)
+                        .await
+                        .map_err(catalog_guard)?;
+                }
                 return Err(ReadError::Busy("目标卷剩余容量不足".into()));
             }
             before_admission = false;
@@ -1584,8 +1644,7 @@ impl Worker {
                 let max_attributes = usize::try_from(control.storage.index_bytes)
                     .map_err(|error| ReadError::Failed(error.to_string()))?;
                 let (member_limit, byte_limit) = deferred_group_budget(
-                    crate::daemon::media_write::deferred_two_group_enabled(head.volume_id)
-                        && active.device.supports_single_medium_mutation(),
+                    crate::daemon::media_write::deferred_two_group_enabled(head.volume_id),
                     continuation_usage,
                     uploads[0].intent.expected_size,
                     crate::daemon::media_write::deferred_group_file_limit(head.volume_id),
@@ -1625,6 +1684,10 @@ impl Worker {
                         admissions[0].group_file_limit().min(member_limit),
                         |request| {
                             request.parent_path.as_slice() == b"/"
+                                && request
+                                    .barcode
+                                    .as_deref()
+                                    .is_none_or(|requested| requested == barcode)
                                 && deferred_request_selected(head.volume_id, request)
                                 && bytes
                                     .checked_add(request.expected_size)
@@ -1925,11 +1988,19 @@ mod write_authority_tests {
         );
         assert_eq!(
             super::deferred_group_budget(true, None, 1, FILES),
-            (FILES / 2, BYTES / 2)
+            if cfg!(feature = "hardware-fault-tests") {
+                (FILES / 2, BYTES / 2)
+            } else {
+                (FILES, BYTES)
+            }
         );
         assert_eq!(
             super::deferred_group_budget(true, None, BYTES - 1, FILES),
-            (FILES / 2, BYTES - 1)
+            if cfg!(feature = "hardware-fault-tests") {
+                (FILES / 2, BYTES - 1)
+            } else {
+                (FILES, BYTES)
+            }
         );
         assert_eq!(
             super::deferred_group_budget(true, Some((FILES / 2, BYTES / 2)), 1, FILES),

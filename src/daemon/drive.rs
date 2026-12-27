@@ -1914,16 +1914,11 @@ impl Worker {
                     #[cfg(feature = "fdb")]
                     let writes = if adaptive_enabled {
                         let volume = drive.owner.as_ref().expect("selected volume").volume;
-                        if crate::daemon::media_write::deferred_experiment_enabled(volume) {
-                            vec![adaptive.select_initial(
-                                first,
-                                &requests,
-                                (round, epoch),
-                                |request| writing::deferred_request_selected(volume, request),
-                            )]
-                        } else {
-                            vec![first]
-                        }
+                        vec![
+                            adaptive.select_initial(first, &requests, (round, epoch), |request| {
+                                writing::deferred_request_selected(volume, request)
+                            }),
+                        ]
                     } else if adaptive.is_empty() {
                         collect_for(
                             first,
@@ -2661,6 +2656,11 @@ pub(crate) async fn fixture_http_deferred_singleton(
     let (send, requests) = mpsc::channel();
     let (ready, initialized) = mpsc::channel();
     let raw = library.drive_as(0, u32::from(owner.claim.node));
+    let raw = if range_mode {
+        raw.fixture_without_medium_token()
+    } else {
+        raw
+    };
     let trace = raw.fixture_command_log_handle();
     let local_node = u64::from(owner.claim.node);
     let context = Arc::new(RuntimeContext {
@@ -2703,7 +2703,12 @@ pub(crate) async fn fixture_http_deferred_singleton(
             }
             let node = worker_owner.claim.node;
             let open = Arc::new(move || -> Result<Box<dyn ScsiTransport + Send>> {
-                Ok(Box::new(library.drive_as(0, u32::from(node))))
+                let device = library.drive_as(0, u32::from(node));
+                Ok(Box::new(if range_mode {
+                    device.fixture_without_medium_token()
+                } else {
+                    device
+                }))
             });
             let device =
                 GuardedTransport::new(Box::new(raw), permit.clone(), worker_owner.claim.round);
@@ -2851,6 +2856,12 @@ pub(crate) async fn fixture_http_deferred_singleton(
         .observed_active_volume_index(&serial, owner.volume)
         .await
         .unwrap();
+    let barrier_base = trace
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|&&op| op == crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)
+        .count();
     if range_mode {
         let range_url = format!("/v1/fdb/range-uploads/{serial}?{query}");
         let span = size / 3;
@@ -2963,10 +2974,64 @@ pub(crate) async fn fixture_http_deferred_singleton(
         })
         .await
         .unwrap();
-        // The earliest contiguous prefix has reached the real simulated tape
-        // while the final lane has supplied no bytes and no version is visible.
+        // Queue an ordinary short PUT while the Range object is waiting for
+        // its final part. Both must preserve independent logical versions.
         assert_eq!(s3.call(head()).await.unwrap().status(), 404);
+        let ready_bytes = bytes::Bytes::from(vec![0x71; 150 << 10]);
+        let short_sha = format!("{:x}", Sha256::digest(&ready_bytes));
+        let (sent, received) = tokio::sync::oneshot::channel();
+        let mut chunks = [Some(Ok::<_, std::io::Error>(ready_bytes.clone())), None].into_iter();
+        let mut sent = Some(sent);
+        let body =
+            Body::from_stream(futures_util::stream::iter(std::iter::from_fn(
+                move || match chunks.next() {
+                    Some(Some(chunk)) => Some(chunk),
+                    _ => {
+                        if let Some(sent) = sent.take() {
+                            let _ = sent.send(());
+                        }
+                        None
+                    }
+                },
+            )));
+        let ordinary = tokio::spawn(
+            s3.call(
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(format!("/{bucket}/mixed-short"))
+                    .header("content-length", ready_bytes.len())
+                    .header("x-amz-content-sha256", &short_sha)
+                    .body(body)
+                    .unwrap(),
+            ),
+        );
+        tokio::time::timeout(Duration::from_secs(5), received)
+            .await
+            .unwrap()
+            .unwrap();
+        // The producer has delivered the complete object while Range still
+        // owns the actor. The final lane permits the group to finish.
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(native.call(part(2)).await.unwrap().status(), 202);
+        let response = ordinary.await.unwrap().unwrap();
+        let status = response.status();
+        let data = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert!(
+            status.is_success(),
+            "{status} {}",
+            String::from_utf8_lossy(&data)
+        );
+        assert_eq!(
+            trace
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&op| op == crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)
+                .count(),
+            barrier_base + 1
+        );
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if s3.call(head()).await.unwrap().status() == 200 {
@@ -2996,21 +3061,104 @@ pub(crate) async fn fixture_http_deferred_singleton(
             .unwrap(),
         initial_index
     );
+    if range_mode || size == 256 << 20 {
+        let followers = if range_mode {
+            vec![0, 0, 150 << 10, 8 << 20]
+        } else {
+            vec![crate::tape::commands::BATCH_RECORD_BYTES]
+        };
+        let prior_barriers = trace
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&op| op == crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)
+            .count();
+        let mut body_groups = 0;
+        for (index, size) in followers.into_iter().enumerate() {
+            let second = bytes::Bytes::from(vec![0x71; size]);
+            body_groups += usize::from(size != 0);
+            let request = axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/{bucket}/continuous-{index}"))
+                .header("content-length", second.len())
+                .header(
+                    "x-amz-content-sha256",
+                    format!("{:x}", Sha256::digest(&second)),
+                )
+                .body(Body::from(second))
+                .unwrap();
+            let response = s3.call(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            assert!(
+                status.is_success(),
+                "{status} {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            assert_eq!(
+                catalog
+                    .observed_active_volume_index(&serial, owner.volume)
+                    .await
+                    .unwrap(),
+                initial_index
+            );
+        }
+        if range_mode {
+            // The Range+ordinary group and four following originals
+            // occupy six of the sixteen live member slots.
+            for index in 6..crate::managed_catalog::MAX_DEFERRED_GROUP_FILES {
+                let request = axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(format!("/{bucket}/bounded-{index}"))
+                    .header("content-length", 0)
+                    .header("x-amz-content-sha256", format!("{:x}", Sha256::digest([])))
+                    .body(Body::empty())
+                    .unwrap();
+                let response = s3.call(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                    .await
+                    .unwrap();
+                assert!(
+                    status.is_success(),
+                    "{status} {}",
+                    String::from_utf8_lossy(&bytes)
+                );
+            }
+            let before = trace.lock().unwrap().len();
+            let data = bytes::Bytes::from_static(b"new original exceeds the live member budget");
+            let request = axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/{bucket}/over-budget"))
+                .header("content-length", data.len())
+                .header(
+                    "x-amz-content-sha256",
+                    format!("{:x}", Sha256::digest(&data)),
+                )
+                .body(Body::from(data))
+                .unwrap();
+            assert_eq!(s3.call(request).await.unwrap().status(), 503);
+            let commands = trace.lock().unwrap();
+            assert!(!commands[before..].iter().any(|&op| matches!(
+                op,
+                crate::scsi::cdb::opcode::WRITE_6
+                    | crate::scsi::cdb::opcode::WRITE_FILEMARKS_6
+                    | crate::scsi::cdb::opcode::WRITE_ATTRIBUTE
+            )));
+        }
+        let commands = trace.lock().unwrap();
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|&&op| op == crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)
+                .count(),
+            prior_barriers + body_groups
+        );
+        assert!(!commands.contains(&crate::scsi::cdb::opcode::WRITE_ATTRIBUTE));
+    }
     if size == 256 << 20 {
-        // A second original may not trigger ordinary index/MAM merely to free
-        // the bounded live reservation for its own admission.
-        let second = bytes::Bytes::from(vec![0x71; crate::tape::commands::BATCH_RECORD_BYTES]);
-        let request = axum::http::Request::builder()
-            .method("PUT")
-            .uri(format!("/{bucket}/waiting-for-index"))
-            .header("content-length", second.len())
-            .header(
-                "x-amz-content-sha256",
-                format!("{:x}", Sha256::digest(&second)),
-            )
-            .body(Body::from(second))
-            .unwrap();
-        assert_eq!(s3.call(request).await.unwrap().status(), 503);
         // Continuously requested catalog reads must not start ordinary index or MAM work.
         let until = Instant::now() + Duration::from_secs(6);
         while Instant::now() < until {
@@ -3124,6 +3272,37 @@ pub(crate) async fn fixture_http_deferred_singleton(
         ));
         assert_eq!(source.metadata().head.version, 1);
     }
+    if range_mode || size == 256 << 20 {
+        let checks = if range_mode {
+            vec![
+                ("mixed-short", 150 << 10),
+                ("continuous-0", 0),
+                ("continuous-1", 0),
+                ("continuous-2", 150 << 10),
+                ("continuous-3", 8 << 20),
+            ]
+        } else {
+            vec![("continuous-0", crate::tape::commands::BATCH_RECORD_BYTES)]
+        };
+        for (key, size) in checks {
+            let response = s3
+                .call(
+                    axum::http::Request::builder()
+                        .uri(format!("/{bucket}/{key}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), size)
+                    .await
+                    .unwrap(),
+                vec![0x71; size]
+            );
+        }
+    }
     let list = s3
         .call(
             axum::http::Request::builder()
@@ -3137,7 +3316,14 @@ pub(crate) async fn fixture_http_deferred_singleton(
     let list = axum::body::to_bytes(list.into_body(), 65536).await.unwrap();
     let list = String::from_utf8_lossy(&list);
     assert!(list.contains("<Key>native-aligned</Key>") && list.contains("<Key>s3-aligned</Key>"));
-    assert!(!list.contains("<Key>waiting-for-index</Key>"));
+    if range_mode {
+        assert!(
+            list.contains("<Key>mixed-short</Key>") && list.contains("<Key>continuous-2</Key>")
+        );
+    }
+    if size == 256 << 20 {
+        assert!(list.contains("<Key>continuous-0</Key>"));
+    }
     let replay = native.call(put_native()).await.unwrap();
     assert!(replay.status().is_success());
 

@@ -307,6 +307,33 @@ pub(super) async fn record_deferred_append_tail_at(
     Ok(())
 }
 
+/// Called only after the exact live deferred frontier and current writer
+/// have been authenticated in this transaction. The historical debit
+/// remains in force; a fresh physical shortfall can only reduce it.
+#[cfg(feature = "fdb")]
+pub(super) async fn reduce_deferred_write_space_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    epoch: u64,
+    head: ActiveIndexIdentity,
+    remaining: u64,
+) -> Result<()> {
+    let mut writer = writer_at(tr, namespace, head.volume_uuid)
+        .await?
+        .filter(|writer| writer.epoch == epoch && !writer.recovering)
+        .ok_or(CatalogError::OwnerFenced)?;
+    let space = writer
+        .space
+        .as_mut()
+        .filter(|space| head.generation.checked_add(1) == Some(space.generation))
+        .ok_or(CatalogError::Incomplete)?;
+    space.remaining = space.remaining.min(remaining);
+    let remaining = space.remaining;
+    store_writer(tr, namespace, head.volume_uuid, &writer)?;
+    tr.set(&capacity_key(head.volume_uuid), &remaining.to_be_bytes());
+    Ok(())
+}
+
 async fn writer_at(tr: &Transaction, ns: Uuid, volume: Uuid) -> Result<Option<VolumeWriteBinding>> {
     tr.get(&key(ns, volume), false)
         .await?

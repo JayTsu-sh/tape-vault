@@ -1681,18 +1681,23 @@ fn concurrent_range_disconnect_after_write_keeps_original_attempt_pending() {
 fn segments_remount_and_resume_without_rewriting_confirmed_prefix() {
     run_body_fixture(BodyCase::Segments);
 }
-#[cfg(feature = "hardware-fault-tests")]
 #[test]
 #[ignore = "isolated FDB + simulated tape; select fixture via TAPE_RS_DEFERRED_PUT_VOLUME=00000000-0000-4000-8000-000000000277"]
 fn adaptive_rolling_direct_shares_original_group_barrier() {
     run_body_fixture(BodyCase::Adaptive);
 }
 
-#[cfg(feature = "hardware-fault-tests")]
 #[test]
 #[ignore = "isolated FDB + simulated tape; select fixture via TAPE_RS_DEFERRED_PUT_VOLUME=00000000-0000-4000-8000-000000000279"]
 fn mixed_ordinary_and_out_of_order_range_share_group_and_read_back() {
     run_body_fixture(BodyCase::Mixed);
+}
+
+#[cfg(not(feature = "hardware-fault-tests"))]
+#[test]
+#[ignore = "isolated FDB and simulated tape; stationary empty and short group members"]
+fn stationary_zero_and_short_members_share_group_and_read_back() {
+    run_body_fixture(BodyCase::StationaryGroup);
 }
 
 #[cfg(feature = "hardware-fault-tests")]
@@ -1887,8 +1892,8 @@ fn common_checkpoint_lost_vci_reply_two_original_groups() {
 }
 
 #[test]
-#[ignore = "需要隔离 FDB_TEST_CLUSTER，第二原组中断的只读接管检查"]
-fn common_interrupted_second_preserves_both_original_groups() {
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，多组原正文后中断的只读接管检查"]
+fn common_interrupted_later_preserves_all_original_groups() {
     run_body_fixture(BodyCase::CommonInterrupted);
 }
 
@@ -1922,11 +1927,9 @@ enum BodyCase {
     SharedBodyWriteChanged,
     SharedFakeBodyBarrier,
     SharedFakeS4Barrier,
-    #[cfg(feature = "hardware-fault-tests")]
     Adaptive,
-    #[cfg(feature = "hardware-fault-tests")]
     Mixed,
-    #[cfg(feature = "hardware-fault-tests")]
+    StationaryGroup,
     ExpandedService,
     Deferred,
     Interrupted(Interruption),
@@ -2628,7 +2631,7 @@ async fn run_body_execution(case: BodyCase) {
                     route,
                     epoch,
                     head,
-                    size as u64,
+                    2 * size as u64,
                     Confirmed(eod),
                 )
                 .await
@@ -2653,9 +2656,19 @@ async fn run_body_execution(case: BodyCase) {
                 sha256: true,
             });
             let (start, _lane) = volume.first_deferred_body_start().unwrap();
-            let admission =
+            let admission = if matches!(case, BodyCase::CapacitySwap(_)) {
+                BodyAppendAdmission::new_ordered_deferred_group(
+                    route,
+                    Uuid::new_v4(),
+                    &start,
+                    &intent,
+                    0,
+                    true,
+                )
+            } else {
                 BodyAppendAdmission::new_deferred_group(route, Uuid::new_v4(), &start, &intent)
-                    .unwrap();
+            }
+            .unwrap();
             let admissions = [admission];
             let admission = &admissions[0];
             c.reserve_active_deferred_group(&admissions).await.unwrap();
@@ -2700,7 +2713,11 @@ async fn run_body_execution(case: BodyCase) {
                     .register_deferred_group_with_manifest(
                         &mut volume,
                         &[member],
-                        DeferredManifestFormat::Legacy,
+                        if matches!(case, BodyCase::CapacitySwap(_)) {
+                            DeferredManifestFormat::Frontier
+                        } else {
+                            DeferredManifestFormat::Legacy
+                        },
                     )
                     .await;
                 if fault.is_some() {
@@ -2746,6 +2763,25 @@ async fn run_body_execution(case: BodyCase) {
                         c.publish_deferred_group(&intent).await.unwrap(),
                         vec![PublishOutcome::AlreadyApplied(1)]
                     );
+                    if matches!(case, BodyCase::CapacitySwap(_)) {
+                        // The initial debit alone still leaves a candidate.
+                        // A later closing-space measurement can only lower
+                        // that budget under the exact published frontier.
+                        assert!(
+                            c.loaded_write_candidate(&serial, route, &drive, &pool)
+                                .await
+                                .unwrap()
+                                .is_some()
+                        );
+                        let prior = c
+                            .published_deferred_group(&intent, route, epoch, reservation)
+                            .await
+                            .unwrap();
+                        volume.next_deferred_body_start(&prior).unwrap();
+                        c.reduce_deferred_write_space(&prior, route, epoch, 0)
+                            .await
+                            .unwrap();
+                    }
                     drop(volume);
                     if let BodyCase::CapacitySwap(fail) = case {
                         drop(_lane);
@@ -4587,7 +4623,6 @@ async fn run_body_execution(case: BodyCase) {
             std::fs::remove_dir_all(root).unwrap();
             return;
         }
-        #[cfg(feature = "hardware-fault-tests")]
         if case == BodyCase::Adaptive {
             let mut intents = Vec::new();
             for (path, byte) in [
@@ -4629,8 +4664,10 @@ async fn run_body_execution(case: BodyCase) {
             std::fs::remove_dir_all(root).unwrap();
             return;
         }
-        #[cfg(feature = "hardware-fault-tests")]
-        if matches!(case, BodyCase::Mixed | BodyCase::ExpandedService) {
+        if matches!(
+            case,
+            BodyCase::Mixed | BodyCase::StationaryGroup | BodyCase::ExpandedService
+        ) {
             let mut inputs = Vec::new();
             let members = if case == BodyCase::ExpandedService {
                 17
@@ -4638,7 +4675,12 @@ async fn run_body_execution(case: BodyCase) {
                 5
             };
             for index in 0..members {
-                let mut data = vec![index; 4 * crate::tape::commands::BATCH_RECORD_BYTES];
+                let size = if case == BodyCase::StationaryGroup {
+                    [0, 150 << 10, 0, (512 << 10) + 1, 0][index as usize]
+                } else {
+                    4 * crate::tape::commands::BATCH_RECORD_BYTES
+                };
+                let mut data = vec![index; size];
                 for (record, bytes) in data.chunks_mut(256 << 10).enumerate() {
                     bytes[0] = record as u8;
                 }
@@ -4657,7 +4699,11 @@ async fn run_body_execution(case: BodyCase) {
                 inputs.push((
                     intent,
                     bytes::Bytes::from(data),
-                    if index == 2 { 8 } else { 0 },
+                    if index == 2 && case != BodyCase::StationaryGroup {
+                        8
+                    } else {
+                        0
+                    },
                 ));
             }
             let label = volume.label().clone();
@@ -5138,7 +5184,14 @@ async fn run_body_execution(case: BodyCase) {
                     .prepare_active_upload(&serial, route, epoch, barcode, &spec)
                     .await
                     .unwrap();
-                let admission = new_group(route, batch, &start, &intent).unwrap();
+                let admission = if case == BodyCase::CommonInterrupted {
+                    crate::managed_catalog::BodyAppendAdmission::new_ordered_deferred_group(
+                        route, batch, &start, &intent, member, true,
+                    )
+                } else {
+                    new_group(route, batch, &start, &intent)
+                }
+                .unwrap();
                 start.block = admission.end_block();
                 sources.push(data);
                 intents.push(intent);
@@ -5150,7 +5203,19 @@ async fn run_body_execution(case: BodyCase) {
             conflict.parent = Uuid::new_v4();
             let mut conflict_start = volume.body_append_start().unwrap();
             conflict_start.block = admissions[0].end_block();
-            let conflicting = new_group(route, batch, &conflict_start, &conflict).unwrap();
+            let conflicting = if case == BodyCase::CommonInterrupted {
+                crate::managed_catalog::BodyAppendAdmission::new_ordered_deferred_group(
+                    route,
+                    batch,
+                    &conflict_start,
+                    &conflict,
+                    1,
+                    true,
+                )
+            } else {
+                new_group(route, batch, &conflict_start, &conflict)
+            }
+            .unwrap();
             let first = admissions[0].clone();
             assert!(
                 c.reserve_active_deferred_group(&[first, conflicting])
@@ -6094,6 +6159,35 @@ async fn run_body_execution(case: BodyCase) {
                         .await
                         .unwrap();
                 }
+                if case == BodyCase::CommonInterrupted {
+                    for sequence in 0..2 {
+                        let prior = c.published_deferred_group(&intents[0], route, epoch, reservation).await.unwrap();
+                        let start = volume.next_deferred_body_start(&prior).unwrap();
+                        let payload = vec![0x9c; if sequence == 0 { 0 } else { 150 << 10 }];
+                        let spec = ActiveUploadSpec {
+                            pool_id: pool.id, path: format!("/prior-group-{sequence}").into_bytes(),
+                            operation_id: Uuid::new_v4(), expected_version: None, size: payload.len() as u64,
+                            digest: ContentDigest::Sha256(Sha256::digest(&payload).into()),
+                        };
+                        let intent = c.prepare_active_upload(&serial, route, epoch, barcode, &spec).await.unwrap();
+                        let admission = crate::managed_catalog::BodyAppendAdmission::new_ordered_deferred_group(route, Uuid::new_v4(), &start, &intent, intents.len(), true).unwrap();
+                        c.reserve_active_deferred_group(std::slice::from_ref(&admission)).await.unwrap();
+                        volume.begin_next_deferred_group(&prior).unwrap();
+                        let previous = volume.staged_index().clone();
+                        let mut reader = crate::managed_catalog::DeferredUploadDigests::new(&payload[..], spec.size, spec.digest).unwrap();
+                        c.append_group_member(&mut volume, std::slice::from_ref(&admission), &mut reader, None, 8).unwrap();
+                        let digests = reader.finish().unwrap();
+                        let path = intent.ltfs_path().unwrap();
+                        let prepared = crate::managed_catalog::prepare_active_file(&volume, &path, &intent).unwrap();
+                        let written = admission.require_written(&volume, &path, &prepared.receipt).unwrap();
+                        let member = crate::managed_catalog::PreparedDeferredMember::capture(written, &volume, &previous, digests).unwrap();
+                        c.register_deferred_group_with_manifest(&mut volume, &[member], DeferredManifestFormat::Frontier).await.unwrap();
+                        assert_eq!(c.publish_deferred_group(&intent).await.unwrap(), vec![PublishOutcome::Applied(1)]);
+                        intents.push(intent);
+                        sources.push(payload);
+                    }
+                }
+                let member_count = intents.len();
                 let prior = c
                     .published_deferred_group(&intents[0], route, epoch, reservation)
                     .await
@@ -6115,7 +6209,9 @@ async fn run_body_execution(case: BodyCase) {
                     .prepare_active_upload(&serial, route, epoch, barcode, &spec)
                     .await
                     .unwrap();
-                let second = new_group(route, Uuid::new_v4(), &next_start, &next).unwrap();
+                let second = if case == BodyCase::CommonInterrupted {
+                    crate::managed_catalog::BodyAppendAdmission::new_ordered_deferred_group(route, Uuid::new_v4(), &next_start, &next, intents.len(), true)
+                } else { new_group(route, Uuid::new_v4(), &next_start, &next) }.unwrap();
                 if case == BodyCase::CommonHot {
                     c.fixture_toggle_deferred_digest_page(&intents[0])
                         .await
@@ -6211,13 +6307,13 @@ async fn run_body_execution(case: BodyCase) {
                             leader, route, takeover, key, &device,
                         )).await.unwrap_err();
                         let crate::error::TapeError::RecoveryRestricted { reason } = error else { panic!("{error:?}"); };
-                        assert!(reason.contains(&format!("首组已发布正文完整成员摘要匹配 {member_count}/{member_count}")), "{reason}");
-                        assert!(reason.contains(&format!("次组 EOD={expected_end}")), "{reason}");
+                        assert!(reason.contains(&format!("此前已发布正文完整成员摘要匹配 {member_count}/{member_count}")), "{reason}");
+                        assert!(reason.contains(&format!("后续原组 EOD={expected_end}")), "{reason}");
                         assert!(reason.contains(&format!("分段证明匹配 {} 字节", 2 * block)), "{reason}");
                     }
                     assert!(device.command_log()[before..].contains(&opcode::READ_6));
                     assert_eq!(library.cartridge(barcode).unwrap().partitions[1].objects, original);
-                    // A valid second-group prefix cannot hide corruption in
+                    // A valid following-group prefix cannot hide corruption in
                     // the already published original physical range.
                     for corrupt_block in [eod, next_start.block] {
                         library.with_cartridge_mut(barcode, |tape| {
@@ -6241,6 +6337,28 @@ async fn run_body_execution(case: BodyCase) {
                     }
                     assert_eq!(c.active_upload_result(&next.request(), route).await.unwrap(), None);
                     assert_eq!(c.observed_active_volume_index(&serial, volume_id).await.unwrap(), base.into());
+                    let commands = device.command_log();
+                    assert!(!commands[before..].contains(&opcode::WRITE_6));
+                    assert!(!commands[before..].contains(&opcode::WRITE_FILEMARKS_6));
+                    // The open later original has no publication. Earlier
+                    // versions still resolve their original FDB layouts and
+                    // can be read without settling or rewriting that tail.
+                    let mounted = LtfsVolume::mount(&device).unwrap();
+                    for (intent, expected) in intents.iter().zip(&sources) {
+                        let path = intent.ltfs_path().unwrap();
+                        let catalog_path = pool_catalog_path(pool.id, path.as_bytes()).unwrap();
+                        let source = Box::pin(c.resolve_active_read_source_for_drive(
+                            &serial, &catalog_path, route, &owner,
+                        )).await.unwrap().unwrap();
+                        let layout = source.body_layout(&c, 1 << 20).await.unwrap().unwrap();
+                        c.require_current_read_copy(&serial, route, &owner, source.layout_binding().unwrap()).await.unwrap();
+                        let mut actual = Vec::new();
+                        crate::ltfs::volume::read_extent_plan_to_writer(
+                            &device, mounted.label(), &path, intent.expected_size,
+                            layout.extents().iter().cloned().map(Ok), &mut actual,
+                        ).unwrap();
+                        assert_eq!(&actual, expected);
+                    }
                     let commands = device.command_log();
                     assert!(!commands[before..].contains(&opcode::WRITE_6));
                     assert!(!commands[before..].contains(&opcode::WRITE_FILEMARKS_6));

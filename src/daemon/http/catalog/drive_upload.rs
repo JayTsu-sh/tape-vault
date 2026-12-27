@@ -263,9 +263,7 @@ async fn write_local(
     let stream = supports_direct(&intent);
     #[cfg(feature = "fdb")]
     let deferred =
-        crate::daemon::media_write::deferred_put_name_selected(owner.volume, &intent.name)
-            && (!range_only
-                || crate::daemon::media_write::deferred_experiment_enabled(owner.volume));
+        crate::daemon::media_write::deferred_put_name_selected(owner.volume, &intent.name);
     #[cfg(not(feature = "fdb"))]
     let deferred = false;
     #[cfg(feature = "fdb")]

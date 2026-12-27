@@ -629,9 +629,12 @@ fn compatible_requests(batch: &[&ActiveFileRequest], next: &ActiveFileRequest) -
         && next.pool_id == first.pool_id
         && next.namespace == first.namespace
         && next.library_serial == first.library_serial
-        && next.barcode == first.barcode
         && batch.iter().all(|saved| {
-            (saved.parent != next.parent || saved.name != next.name)
+            // The actor is already bound to one loaded volume. An unspecified
+            // target is compatible with a fixed target only after the actor
+            // verifies that explicit constraint against its actual barcode.
+            (saved.barcode.is_none() || next.barcode.is_none() || saved.barcode == next.barcode)
+                && (saved.parent != next.parent || saved.name != next.name)
                 && (saved.parent_path != next.parent_path || saved.name != next.name)
                 && saved.file_id != next.file_id
                 && (saved.request_epoch != next.request_epoch
@@ -1103,6 +1106,7 @@ pub(in crate::daemon) fn collect_for(
         if body.file().is_some()
             && batch[0].queue.independent
             && queue.independent
+            && intent.barcode == batch[0].request.barcode
             && compatible(&batch, &intent)
             && bytes
                 .checked_add(intent.expected_size)

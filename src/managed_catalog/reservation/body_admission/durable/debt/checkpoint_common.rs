@@ -42,24 +42,25 @@ pub(in super::super) fn source_proof(
     let groups: Vec<_> = members
         .chunk_by(|a, b| a.0.admission.batch == b.0.admission.batch)
         .collect();
-    match groups.as_slice() {
-        [only] => ordered_source_proof(only),
-        [first, second] => {
-            let first_proof = ordered_source_proof(first)?;
-            let second_proof = ordered_source_proof(second)?;
-            frontier::require_chain(&[
-                frontier::Group::capture(first)?,
-                frontier::Group::capture(second)?,
-            ])?;
-            Ok(Sha256::new()
-                .chain_update(b"tape-rs/deferred-common-checkpoint/1")
-                .chain_update(first_proof)
-                .chain_update(second_proof)
-                .finalize()
-                .into())
-        }
-        _ => Err(CatalogError::Invalid("延迟检查点原正文组数不同")),
+    let first = groups.first().ok_or(CatalogError::Incomplete)?;
+    if groups.len() == 1 {
+        return ordered_source_proof(first);
     }
+    let chain = groups
+        .iter()
+        .map(|group| frontier::Group::capture(group))
+        .collect::<Result<Vec<_>>>()?;
+    frontier::require_chain(&chain)?;
+    let mut proof = ordered_source_proof(first)?;
+    for group in &groups[1..] {
+        proof = Sha256::new()
+            .chain_update(b"tape-rs/deferred-common-checkpoint/1")
+            .chain_update(proof)
+            .chain_update(ordered_source_proof(group)?)
+            .finalize()
+            .into();
+    }
+    Ok(proof)
 }
 
 pub(in super::super) fn recover_members(
