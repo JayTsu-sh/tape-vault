@@ -2230,6 +2230,30 @@ fn deferred_shared_record_cold_checkpoint_settles_original_receipts() {
 }
 
 #[test]
+#[ignore = "隔离 FDB；共享原组 DP Full 独立结清"]
+fn deferred_shared_record_dp_full_retains_original_ip() {
+    run_body_fixture(BodyCase::SharedDeferredCheckpoint(9));
+}
+
+#[test]
+#[ignore = "隔离 FDB；共享 DP Full 与同代 IP 追平 VCI 未明恢复"]
+fn deferred_shared_record_dp_full_and_ip_catchup_unknown_vci_recover() {
+    run_body_fixture(BodyCase::SharedDeferredCheckpoint(10));
+}
+
+#[test]
+#[ignore = "隔离 FDB；共享同代 IP 追平 VCI 成功额外介质变化"]
+fn deferred_shared_record_ip_catchup_extra_mutation_freezes_original() {
+    run_body_fixture(BodyCase::SharedDeferredCheckpoint(11));
+}
+
+#[test]
+#[ignore = "隔离 FDB；共享 IP 追平正文核验后写隔离"]
+fn deferred_shared_record_ip_catchup_late_write_isolation_prevents_mutation() {
+    run_body_fixture(BodyCase::SharedDeferredCheckpoint(12));
+}
+
+#[test]
 #[ignore = "隔离 FDB；共享原索引 VCI 未明恢复"]
 fn deferred_shared_record_checkpoint_unknown_vci_recovers_without_rewrite() {
     run_body_fixture(BodyCase::SharedDeferredCheckpoint(1));
@@ -4468,6 +4492,17 @@ async fn run_body_execution(case: BodyCase) {
                         );
                     }
                     if let BodyCase::SharedDeferredCheckpoint(fault) = case {
+                        let dp_only = fault >= 9;
+                        let catchup_fault = matches!(fault, 10 | 11);
+                        let catchup_extra = fault == 11;
+                        let isolation_fault = fault == 12;
+                        let fault = if fault == 10 {
+                            1
+                        } else if dp_only {
+                            0
+                        } else {
+                            fault
+                        };
                         use crate::scsi::cdb::opcode;
                         assert_eq!(
                             c.publish_deferred_shared_group(&packed).await.unwrap(),
@@ -4526,6 +4561,9 @@ async fn run_body_execution(case: BodyCase) {
                         let mut next = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
                         assert_ne!(next, epoch);
                         let before = device.command_log().len();
+                        let original_ip = library.cartridge(barcode).unwrap().partitions[0]
+                            .objects
+                            .clone();
                         let original_records = library.cartridge(barcode).unwrap().partitions[1]
                             .objects
                             [start.block as usize..packed.plan().end_block() as usize]
@@ -4564,20 +4602,29 @@ async fn run_body_execution(case: BodyCase) {
                                 data[0] ^= 1;
                             }));
                         }
-                        let first = Box::pin(c.fixture_checkpoint_deferred_shared_after_issue(
-                            &packed,
-                            route,
-                            next,
-                            key,
-                            &device,
-                            || {
-                                if fault == 4 {
-                                    device
-                                        .fixture_set_execution_guard(Some((owner.claim.round, 99)));
-                                }
-                            },
-                        ))
-                        .await;
+                        let first = if dp_only {
+                            Box::pin(c.checkpoint_deferred_shared_dp_only(
+                                &packed, route, next, key, &device,
+                            ))
+                            .await
+                        } else {
+                            Box::pin(c.fixture_checkpoint_deferred_shared_after_issue(
+                                &packed,
+                                route,
+                                next,
+                                key,
+                                &device,
+                                || {
+                                    if fault == 4 {
+                                        device.fixture_set_execution_guard(Some((
+                                            owner.claim.round,
+                                            99,
+                                        )));
+                                    }
+                                },
+                            ))
+                            .await
+                        };
                         if fault == 4 {
                             let trace = device.command_log();
                             assert!(!trace[before..].contains(&opcode::WRITE_6));
@@ -4590,8 +4637,26 @@ async fn run_body_execution(case: BodyCase) {
                                 "initial cold checkpoint must succeed: {first:?}"
                             );
                         }
+                        if dp_only {
+                            assert!(
+                                library.cartridge(barcode).unwrap().partitions[0].objects
+                                    == original_ip,
+                                "DP-only checkpoint must retain exact original IP objects"
+                            );
+                        }
                         if fault != 0 {
                             assert!(first.is_err(), "expected original checkpoint fault");
+                            if dp_only {
+                                let commands = device.command_log();
+                                assert!(
+                                    Box::pin(c.checkpoint_deferred_shared_group(
+                                        &packed, route, next, key, &device
+                                    ))
+                                    .await
+                                    .is_err()
+                                );
+                                assert_eq!(commands, device.command_log());
+                            }
                             assert_eq!(
                                 c.observed_active_volume_index(&serial, volume_id)
                                     .await
@@ -4704,24 +4769,40 @@ async fn run_body_execution(case: BodyCase) {
                             next = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
                             assert_ne!(next, stale_epoch);
                             let commands = device.command_log();
-                            assert!(
+                            let stale = if dp_only {
+                                Box::pin(c.checkpoint_deferred_shared_dp_only(
+                                    &packed,
+                                    route,
+                                    stale_epoch,
+                                    stale_key,
+                                    &device,
+                                ))
+                                .await
+                            } else {
                                 Box::pin(c.checkpoint_deferred_shared_group(
                                     &packed,
                                     route,
                                     stale_epoch,
                                     stale_key,
-                                    &device
+                                    &device,
                                 ))
                                 .await
-                                .is_err()
-                            );
+                            };
+                            assert!(stale.is_err());
                             assert_eq!(commands, device.command_log());
                         }
                         let retry_start = device.command_log().len();
-                        let result = Box::pin(
-                            c.checkpoint_deferred_shared_group(&packed, route, next, key, &device),
-                        )
-                        .await;
+                        let result = if dp_only {
+                            Box::pin(c.checkpoint_deferred_shared_dp_only(
+                                &packed, route, next, key, &device,
+                            ))
+                            .await
+                        } else {
+                            Box::pin(c.checkpoint_deferred_shared_group(
+                                &packed, route, next, key, &device,
+                            ))
+                            .await
+                        };
                         if fault == 2 || fault == 4 {
                             assert!(result.is_err());
                             let trace = device.command_log();
@@ -4779,14 +4860,18 @@ async fn run_body_execution(case: BodyCase) {
                             );
                         }
                         let after = device.command_log().len();
-                        assert_eq!(
-                            Box::pin(c.checkpoint_deferred_shared_group(
-                                &packed, route, next, key, &device
+                        let replay = if dp_only {
+                            Box::pin(c.checkpoint_deferred_shared_dp_only(
+                                &packed, route, next, key, &device,
                             ))
                             .await
-                            .unwrap(),
-                            index
-                        );
+                        } else {
+                            Box::pin(c.checkpoint_deferred_shared_group(
+                                &packed, route, next, key, &device,
+                            ))
+                            .await
+                        };
+                        assert_eq!(replay.unwrap(), index);
                         assert!(!device.command_log()[after..].iter().any(|&op| matches!(
                             op,
                             opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
@@ -4795,6 +4880,433 @@ async fn run_body_execution(case: BodyCase) {
                             c.publish_deferred_shared_group(&packed).await.unwrap(),
                             vec![PublishOutcome::AlreadyApplied(1); intents.len()]
                         );
+                        if dp_only {
+                            let tr = c.db.create_trx().unwrap();
+                            assert_eq!(
+                                active_volume::deferred_ip_debt_at(&tr, volume_id)
+                                    .await
+                                    .unwrap(),
+                                Some(index)
+                            );
+                            assert!(
+                                volume_write_binding::require_settled_eviction(
+                                    &tr, &serial, volume_id, index
+                                )
+                                .await
+                                .is_err()
+                            );
+                            drop(tr);
+                            assert!(
+                                library.cartridge(barcode).unwrap().partitions[0].objects
+                                    == original_ip
+                            );
+                            if isolation_fault {
+                                let error = TapeMonitorError {
+                                    operation: "write".into(),
+                                    cdb: vec![10, 0, 0, 0, 0, 0],
+                                    observed_at: crate::ltfs::label::ltfs_time_now(),
+                                    status: Some(2),
+                                    sense_key: Some(3),
+                                    asc: Some(0x11),
+                                    ascq: Some(0),
+                                    raw_sense: vec![0x72, 3, 0x11, 0, 0, 0, 0, 0],
+                                    received_sense_len: 8,
+                                    message: "模拟介质故障".into(),
+                                };
+                                let isolate = async {
+                                    c.record_write_isolation(
+                                        &serial,
+                                        route,
+                                        &owner,
+                                        Some(next),
+                                        Uuid::new_v4(),
+                                        WriteFault::Volume,
+                                        &error,
+                                        None,
+                                    )
+                                    .await
+                                    .map_err(|error| {
+                                        crate::error::TapeError::Catalog(error.to_string())
+                                    })?;
+                                    Ok(())
+                                };
+                                let before = device.command_log().len();
+                                assert!(
+                                    Box::pin(
+                                        c.fixture_checkpoint_deferred_shared_ip_catchup_after_body(
+                                            &packed, route, next, key, &device, isolate,
+                                        )
+                                    )
+                                    .await
+                                    .is_err()
+                                );
+                                assert!(!device.command_log()[before..].iter().any(
+                                    |&op| matches!(
+                                        op,
+                                        opcode::WRITE_6
+                                            | opcode::WRITE_FILEMARKS_6
+                                            | opcode::WRITE_ATTRIBUTE
+                                    )
+                                ));
+                                let tr = c.db.create_trx().unwrap();
+                                assert_eq!(
+                                    active_volume::deferred_ip_debt_at(&tr, volume_id)
+                                        .await
+                                        .unwrap(),
+                                    Some(index)
+                                );
+                                assert!(
+                                    tr.get(
+                                        &active_volume::deferred_maintenance_key(volume_id),
+                                        false
+                                    )
+                                    .await
+                                    .unwrap()
+                                    .is_none()
+                                );
+                                drop(tr);
+                                assert!(c.active_write_restriction(&crate::managed_catalog::write_isolation::WriteRestrictionScope::Volume(volume_id)).await.unwrap().is_some());
+                                assert!(
+                                    library.cartridge(barcode).unwrap().partitions[0].objects
+                                        == original_ip
+                                );
+                                std::fs::remove_dir_all(root).unwrap();
+                                return;
+                            }
+                            if !catchup_fault {
+                                // A corrupted retained-IP proof must block both
+                                // historical reads and any forced maintenance CDB.
+                                let plan_key = [
+                                    PREFIX,
+                                    b"shared-deferred/1/",
+                                    b"checkpoint/",
+                                    namespace.as_bytes(),
+                                    volume_id.as_bytes(),
+                                    packed.plan().group().as_bytes(),
+                                ]
+                                .concat();
+                                let tr = c.db.create_trx().unwrap();
+                                let saved =
+                                    tr.get(&plan_key, false).await.unwrap().unwrap().to_vec();
+                                assert_eq!(saved.len(), 382);
+                                assert!(saved.starts_with(b"SCP2"));
+                                let mut damaged = saved.clone();
+                                damaged[255] ^= 1;
+                                tr.set(&plan_key, &damaged);
+                                tr.commit().await.unwrap();
+                                let before = device.command_log();
+                                assert!(
+                                    c.observed_active_volume_generation(
+                                        &serial,
+                                        volume_id,
+                                        index.generation
+                                    )
+                                    .await
+                                    .is_err()
+                                );
+                                assert!(
+                                    Box::pin(c.checkpoint_deferred_shared_ip_catchup(
+                                        &packed, route, next, key, &device
+                                    ))
+                                    .await
+                                    .is_err()
+                                );
+                                assert_eq!(device.command_log(), before);
+                                let tr = c.db.create_trx().unwrap();
+                                tr.set(&plan_key, &saved);
+                                tr.commit().await.unwrap();
+
+                                // A damaged old physical IP cannot be replaced
+                                // merely by inferring its state from the good DP.
+                                let ip_record = original_ip.len() - 2;
+                                assert!(library.with_cartridge_mut(barcode, |cart| {
+                                    let LogicalObject::Record(bytes) =
+                                        &mut cart.partitions[0].objects[ip_record]
+                                    else {
+                                        panic!("expected original IP index record");
+                                    };
+                                    bytes[0] ^= 1;
+                                }));
+                                let before = device.command_log().len();
+                                assert!(
+                                    Box::pin(c.checkpoint_deferred_shared_ip_catchup(
+                                        &packed, route, next, key, &device
+                                    ))
+                                    .await
+                                    .is_err()
+                                );
+                                assert!(!device.command_log()[before..].iter().any(
+                                    |&op| matches!(
+                                        op,
+                                        opcode::WRITE_6
+                                            | opcode::WRITE_FILEMARKS_6
+                                            | opcode::WRITE_ATTRIBUTE
+                                    )
+                                ));
+                                let tr = c.db.create_trx().unwrap();
+                                assert_eq!(
+                                    active_volume::deferred_ip_debt_at(&tr, volume_id)
+                                        .await
+                                        .unwrap(),
+                                    Some(index)
+                                );
+                                drop(tr);
+                                assert!(library.with_cartridge_mut(barcode, |cart| {
+                                    cart.partitions[0].objects[ip_record] =
+                                        original_ip[ip_record].clone();
+                                }));
+                            }
+                            let original_dp = library.cartridge(barcode).unwrap().partitions[1]
+                                .objects
+                                .clone();
+                            let before_forced = device.command_log();
+                            assert!(
+                                Box::pin(c.checkpoint_deferred_shared_group(
+                                    &packed, route, next, key, &device
+                                ))
+                                .await
+                                .is_err()
+                            );
+                            assert_eq!(device.command_log(), before_forced);
+                            let before_ordinary = device.command_log();
+                            assert!(
+                                Box::pin(c.checkpoint_deferred_ip_maintenance(
+                                    &serial, route, next, volume_id, key, &device
+                                ))
+                                .await
+                                .is_err()
+                            );
+                            assert_eq!(device.command_log(), before_ordinary);
+                            if catchup_fault {
+                                let fault_start = device.command_log().len();
+                                device.inject(Fault {
+                                    opcode: opcode::WRITE_ATTRIBUTE,
+                                    action: if catchup_extra {
+                                        FaultAction::InvalidateMediumEvidence
+                                    } else {
+                                        FaultAction::HostError(3)
+                                    },
+                                    after: 0,
+                                    remaining: 1,
+                                });
+                                assert!(
+                                    Box::pin(c.checkpoint_deferred_shared_ip_catchup(
+                                        &packed, route, next, key, &device
+                                    ))
+                                    .await
+                                    .is_err()
+                                );
+                                if catchup_extra {
+                                    let log = device.command_log();
+                                    let mutations = log[fault_start..]
+                                        .iter()
+                                        .copied()
+                                        .filter(|op| {
+                                            matches!(
+                                                *op,
+                                                opcode::WRITE_6
+                                                    | opcode::WRITE_FILEMARKS_6
+                                                    | opcode::WRITE_ATTRIBUTE
+                                            )
+                                        })
+                                        .collect::<Vec<_>>();
+                                    assert_eq!(mutations.last(), Some(&opcode::WRITE_ATTRIBUTE));
+                                    assert_eq!(
+                                        mutations
+                                            .iter()
+                                            .filter(|&&op| op == opcode::WRITE_ATTRIBUTE)
+                                            .count(),
+                                        1
+                                    );
+                                    assert_eq!(
+                                        mutations
+                                            .iter()
+                                            .filter(|&&op| op == opcode::WRITE_6)
+                                            .count(),
+                                        1
+                                    );
+                                }
+                                let tr = c.db.create_trx().unwrap();
+                                assert_eq!(
+                                    active_volume::deferred_ip_debt_at(&tr, volume_id)
+                                        .await
+                                        .unwrap(),
+                                    Some(index)
+                                );
+                                assert!(
+                                    volume_write_binding::require_settled_eviction(
+                                        &tr, &serial, volume_id, index
+                                    )
+                                    .await
+                                    .is_err()
+                                );
+                                assert!(
+                                    tr.get(
+                                        &active_volume::deferred_maintenance_key(volume_id),
+                                        false
+                                    )
+                                    .await
+                                    .unwrap()
+                                    .is_some()
+                                );
+                                if catchup_extra {
+                                    let maintenance_key =
+                                        active_volume::deferred_maintenance_key(volume_id);
+                                    let saved = tr
+                                        .get(&maintenance_key, false)
+                                        .await
+                                        .unwrap()
+                                        .unwrap()
+                                        .to_vec();
+                                    assert_eq!(saved.len(), 323);
+                                    assert_eq!(saved[32], 3);
+                                    drop(tr);
+                                    let mut different = saved.clone();
+                                    different[32] = 2;
+                                    different[139..147]
+                                        .copy_from_slice(&(index.generation + 1).to_be_bytes());
+                                    let eod = original_dp.len() as u64;
+                                    different[148..156].copy_from_slice(&(eod + 1).to_be_bytes());
+                                    different[221..229].copy_from_slice(&eod.to_be_bytes());
+                                    let seal = Sha256::new()
+                                        .chain_update(b"tape-rs/deferred-ip-maintenance/1")
+                                        .chain_update(volume_id.as_bytes())
+                                        .chain_update(&different[32..])
+                                        .finalize();
+                                    different[..32].copy_from_slice(&seal);
+                                    let tr = c.db.create_trx().unwrap();
+                                    tr.set(&maintenance_key, &different);
+                                    tr.commit().await.unwrap();
+                                    let before = device.command_log().len();
+                                    assert!(
+                                        Box::pin(c.checkpoint_deferred_shared_ip_catchup(
+                                            &packed, route, next, key, &device
+                                        ))
+                                        .await
+                                        .is_err()
+                                    );
+                                    assert!(!device.command_log()[before..].iter().any(
+                                        |&op| matches!(
+                                            op,
+                                            opcode::WRITE_6
+                                                | opcode::WRITE_FILEMARKS_6
+                                                | opcode::WRITE_ATTRIBUTE
+                                        )
+                                    ));
+                                    let tr = c.db.create_trx().unwrap();
+                                    assert_eq!(
+                                        tr.get(&maintenance_key, false)
+                                            .await
+                                            .unwrap()
+                                            .unwrap()
+                                            .as_ref(),
+                                        different.as_slice()
+                                    );
+                                    tr.set(&maintenance_key, &saved);
+                                    tr.commit().await.unwrap();
+                                } else {
+                                    drop(tr);
+                                }
+                                assert!(
+                                    library.cartridge(barcode).unwrap().partitions[1].objects
+                                        == original_dp
+                                );
+                                device.clear_faults();
+                                library.reset_drive(0);
+                                owner.claim.round += 1;
+                                let tr = c.db.create_trx().unwrap();
+                                store(
+                                    &tr,
+                                    &owner_key(namespace, &serial, &drive),
+                                    Record {
+                                        claim: owner.claim,
+                                        phase: Phase::Reading { volume: volume_id },
+                                        densities: crate::tape::recall_density(0x5e),
+                                        write_densities: crate::tape::recall_density(0x5e),
+                                        write_after_unix_ms: None,
+                                        recall_mount: None,
+                                        identity_wait: false,
+                                    },
+                                )
+                                .unwrap();
+                                tr.commit().await.unwrap();
+                                key = owner.claim.reservation();
+                                device.fixture_set_execution_guard(Some((owner.claim.round, 45)));
+                                fence(&device, key).unwrap();
+                                next = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
+                            }
+                            let catchup_start = device.command_log().len();
+                            assert_eq!(
+                                Box::pin(c.checkpoint_deferred_shared_ip_catchup(
+                                    &packed, route, next, key, &device
+                                ))
+                                .await
+                                .unwrap(),
+                                Some(index)
+                            );
+                            if catchup_fault {
+                                assert!(
+                                    !device.command_log()[catchup_start..]
+                                        .contains(&opcode::WRITE_6)
+                                );
+                            }
+                            assert!(
+                                library.cartridge(barcode).unwrap().partitions[1].objects
+                                    == original_dp
+                            );
+                            let tr = c.db.create_trx().unwrap();
+                            assert!(
+                                active_volume::deferred_ip_debt_at(&tr, volume_id)
+                                    .await
+                                    .unwrap()
+                                    .is_none()
+                            );
+                            volume_write_binding::require_settled_eviction(
+                                &tr, &serial, volume_id, index,
+                            )
+                            .await
+                            .unwrap();
+                            drop(tr);
+                            let after_catchup = device.command_log();
+                            assert_eq!(
+                                Box::pin(c.checkpoint_deferred_shared_ip_catchup(
+                                    &packed, route, next, key, &device
+                                ))
+                                .await
+                                .unwrap(),
+                                None
+                            );
+                            assert_eq!(device.command_log(), after_catchup);
+                            let after_catchup = device.command_log().len();
+                            assert_eq!(
+                                Box::pin(c.checkpoint_deferred_shared_group(
+                                    &packed, route, next, key, &device
+                                ))
+                                .await
+                                .unwrap(),
+                                index
+                            );
+                            assert!(!device.command_log()[after_catchup..].iter().any(
+                                |&op| matches!(
+                                    op,
+                                    opcode::WRITE_6
+                                        | opcode::WRITE_FILEMARKS_6
+                                        | opcode::WRITE_ATTRIBUTE
+                                )
+                            ));
+                            for (intent, original) in intents.iter().zip(&originals) {
+                                let crate::managed_catalog::UploadReceiptOutcome::Committed(
+                                    receipt,
+                                ) = c
+                                    .active_upload_receipt(&intent.request(), route, 1 << 20)
+                                    .await
+                                    .unwrap()
+                                else {
+                                    panic!("missing shared receipt after IP catchup")
+                                };
+                                assert_eq!(receipt.receipt, *original);
+                            }
+                        }
                         let cartridge = library.cartridge(barcode).unwrap();
                         assert_eq!(
                             &cartridge.partitions[1].objects

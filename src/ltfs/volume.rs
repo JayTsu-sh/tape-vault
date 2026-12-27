@@ -5917,7 +5917,7 @@ impl<'a> LtfsVolume<'a> {
     /// Shared forced settlement requires positive current VCR and both VCI
     /// values, even on a transport where ordinary maintenance allows absent MAM.
     #[cfg(all(feature = "fdb", test))]
-    pub(crate) fn verify_shared_full_checkpoint_vci(
+    pub(crate) fn verify_shared_checkpoint_vci(
         &self,
         plan: &DeferredCheckpointDescription,
         dp_eod: u64,
@@ -5948,12 +5948,32 @@ impl<'a> LtfsVolume<'a> {
             .last_index
             .as_ref()
             .ok_or(TapeError::ReadIntegrity("共享结清缺少 IP Full"))?;
+        let ip_generation = if plan.updates_ip() {
+            if ip.construct_sha256 != plan.ip_sha256 || ip.index.generation != plan.dp.generation {
+                return Err(TapeError::ReadIntegrity("共享结清实际 IP Full 不同"));
+            }
+            plan.dp.generation
+        } else {
+            let proof = plan
+                .incremental_proof
+                .as_ref()
+                .ok_or(TapeError::ReadIntegrity("共享 DP Full 缺少原保留 IP"))?;
+            if self.retained_deferred_ip() != Some(proof.retained_ip)
+                || ip.index.update_time != proof.ip_update_time
+                || crate::managed_catalog::DeferredBodyRecovery::fingerprint_view(&self.index)?
+                    != proof.materialized_sha256
+            {
+                return Err(TapeError::ReadIntegrity(
+                    "共享 DP Full 原保留 IP 或目录不同",
+                ));
+            }
+            proof.retained_ip.generation
+        };
         if self.committed_construct != plan.dp
             || self.recovery.dp.eod != dp_eod
             || dp.end_block.checked_add(1) != Some(dp_eod)
-            || ip.construct_sha256 != plan.ip_sha256
             || ip.end_block.checked_add(1) != Some(self.recovery.ip.eod)
-            || ip.index.generation != plan.dp.generation
+            || ip.index.volume_uuid != plan.dp.volume_uuid
             || ip.start_block != P0_INDEX_BLOCK
             || ip.index.incremental
             || self.recovery.dp.tail != recovery::TailKind::Complete
@@ -5968,13 +5988,16 @@ impl<'a> LtfsVolume<'a> {
             .read_vcr_deferred()?
             .filter(|vcr| super::mam::vcr_is_valid(vcr))
             .ok_or(TapeError::ReadIntegrity("共享结清缺少有效 VCR"))?;
-        for (partition, block) in [(0, P0_INDEX_BLOCK), (1, plan.dp.location.start_block)] {
+        for (partition, generation, block) in [
+            (0, ip_generation, P0_INDEX_BLOCK),
+            (1, plan.dp.generation, plan.dp.location.start_block),
+        ] {
             let vci = Mam::with_partition(&guard, partition)
                 .read_vci_deferred()?
                 .ok_or(TapeError::ReadIntegrity("共享结清缺少原 VCI"))?;
             if !super::mam::vcr_matches(&vci.vcr, &vcr)
                 || vci.volume_uuid != plan.dp.volume_uuid
-                || vci.generation != plan.dp.generation
+                || vci.generation != generation
                 || vci.block != block
             {
                 return Err(TapeError::ReadIntegrity("共享结清 VCI 与原索引不同"));

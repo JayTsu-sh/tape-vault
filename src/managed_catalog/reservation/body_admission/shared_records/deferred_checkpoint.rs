@@ -3,14 +3,14 @@
 use super::deferred_publish::{Group, source_key};
 use super::*;
 use crate::ltfs::volume::{
-    CommittedIndexConstruct, DeferredCheckpointDescription, SharedBodyEnd,
-    VerifiedDeferredCheckpoint,
+    CommittedIndexConstruct, DeferredCheckpointDescription, DeferredIncrementalProof,
+    SharedBodyEnd, VerifiedDeferredCheckpoint,
 };
 use crate::scsi::reservation::ReservationKey;
 
 /// One independently retained physical witness spans the cold mount, original
 /// issue, all DP/IP mutations, MAM and final media verification.
-struct SharedCheckpointTransport<'a> {
+pub(in crate::managed_catalog) struct SharedCheckpointTransport<'a> {
     device: &'a dyn crate::scsi::transport::ScsiTransport,
     _lane: crate::scsi::transport::GuardedLaneScope<'a>,
     execution: (u64, usize),
@@ -49,7 +49,7 @@ impl<'a> SharedCheckpointTransport<'a> {
         TapeError::ReadIntegrity("共享检查点原物理命令连续性改变")
     }
 
-    fn check(&self) -> TapeResult<()> {
+    pub(in crate::managed_catalog) fn check(&self) -> TapeResult<()> {
         if self.failed.get()
             || self.device.execution_guard() != Some(self.execution)
             || self.device.guarded_handle_id() != Some(self.handle)
@@ -237,8 +237,7 @@ fn encode(group: &Group, plan: &DeferredCheckpointDescription) -> Result<Vec<u8>
         || ActiveIndexIdentity::from(plan.base) != original.index()
         || plan.dp.volume_uuid != original.index().volume_uuid
         || plan.dp.incremental
-        || !plan.updates_ip()
-        || plan.incremental_proof.is_some()
+        || plan.updates_ip() == plan.incremental_proof.is_some()
         || plan.dp.sha256 == [0; 32]
         || plan.body_end != original.end_block()
         || plan.dp.location.partition != original.index().location.partition
@@ -249,7 +248,12 @@ fn encode(group: &Group, plan: &DeferredCheckpointDescription) -> Result<Vec<u8>
     {
         return Err(corrupt());
     }
-    let mut raw = b"SCP1".to_vec();
+    let (magic, domain) = if plan.updates_ip() {
+        (b"SCP1", b"tape-rs/deferred-shared-checkpoint/1")
+    } else {
+        (b"SCP2", b"tape-rs/deferred-shared-checkpoint/2")
+    };
+    let mut raw = magic.to_vec();
     raw.extend_from_slice(&plan.source_proof);
     active_volume::encode_index(&mut raw, plan.base.into());
     active_volume::encode_index(&mut raw, plan.dp.into());
@@ -257,8 +261,28 @@ fn encode(group: &Group, plan: &DeferredCheckpointDescription) -> Result<Vec<u8>
     raw.extend_from_slice(&plan.body_end.to_be_bytes());
     raw.extend_from_slice(plan.update_time.as_bytes());
     raw.extend_from_slice(&plan.after_view);
+    if let Some(proof) = &plan.incremental_proof {
+        let ip = proof.retained_ip;
+        if ip.volume_uuid != plan.dp.volume_uuid
+            || ip.incremental
+            || ip.generation == 0
+            || ip.generation > plan.base.generation
+            || ip.location.partition == plan.dp.location.partition
+            || !matches!(ip.location.partition, 'a' | 'b')
+            || ip.location.start_block == 0
+            || ip.sha256 == [0; 32]
+            || proof.materialized_sha256 == [0; 32]
+            || proof.ip_update_time.len() != 30
+            || chrono::DateTime::parse_from_rfc3339(&proof.ip_update_time).is_err()
+        {
+            return Err(corrupt());
+        }
+        active_volume::encode_index(&mut raw, ip.into());
+        raw.extend_from_slice(&proof.materialized_sha256);
+        raw.extend_from_slice(proof.ip_update_time.as_bytes());
+    }
     let sha = Sha256::new()
-        .chain_update(b"tape-rs/deferred-shared-checkpoint/1")
+        .chain_update(domain)
         .chain_update(group.pending.fingerprint())
         .chain_update(&raw)
         .finalize();
@@ -267,7 +291,8 @@ fn encode(group: &Group, plan: &DeferredCheckpointDescription) -> Result<Vec<u8>
 }
 
 fn decode(group: &Group, raw: &[u8]) -> Result<DeferredCheckpointDescription> {
-    if raw.len() != 270 || !raw.starts_with(b"SCP1") {
+    let dp_only = raw.len() == 382 && raw.starts_with(b"SCP2");
+    if !dp_only && !(raw.len() == 270 && raw.starts_with(b"SCP1")) {
         return Err(corrupt());
     }
     let volume = group.pending.plan().index().volume_uuid;
@@ -281,7 +306,17 @@ fn decode(group: &Group, raw: &[u8]) -> Result<DeferredCheckpointDescription> {
             .map_err(|_| corrupt())?
             .into(),
         after_view: raw[206..238].try_into().expect("length checked"),
-        incremental_proof: None,
+        incremental_proof: if dp_only {
+            Some(DeferredIncrementalProof {
+                retained_ip: committed(active_volume::decode_index(volume, &raw[238..288])?),
+                materialized_sha256: raw[288..320].try_into().expect("length checked"),
+                ip_update_time: std::str::from_utf8(&raw[320..350])
+                    .map_err(|_| corrupt())?
+                    .into(),
+            })
+        } else {
+            None
+        },
     };
     if encode(group, &plan)? != raw {
         return Err(corrupt());
@@ -398,10 +433,10 @@ pub(super) async fn require_settled_at(tr: &Transaction, group: &Group) -> Resul
     Ok(eod)
 }
 
-pub(in crate::managed_catalog) async fn require_shared_history_plan_at(
+pub(in crate::managed_catalog) async fn shared_history_description_at(
     tr: &Transaction,
     saved: &active_volume::DeferredCheckpointHistory,
-) -> Result<bool> {
+) -> Result<Option<DeferredCheckpointDescription>> {
     let Some(raw) = tr
         .get(
             &source_key(
@@ -414,7 +449,7 @@ pub(in crate::managed_catalog) async fn require_shared_history_plan_at(
         )
         .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     if raw.len() != 52 || !raw.starts_with(b"SDS1") {
         return Err(corrupt());
@@ -438,7 +473,14 @@ pub(in crate::managed_catalog) async fn require_shared_history_plan_at(
     if history(&group, &description, &plan, saved.file_count) != *saved {
         return Err(corrupt());
     }
-    Ok(true)
+    Ok(Some(description))
+}
+
+pub(in crate::managed_catalog) async fn require_shared_history_plan_at(
+    tr: &Transaction,
+    saved: &active_volume::DeferredCheckpointHistory,
+) -> Result<bool> {
+    Ok(shared_history_description_at(tr, saved).await?.is_some())
 }
 
 async fn require_authority(
@@ -447,6 +489,7 @@ async fn require_authority(
     route: ActiveLibraryRoute,
     epoch: u64,
     key: ReservationKey,
+    ip_catchup: bool,
 ) -> Result<()> {
     let first = group.pending.plan().members()[0].intent();
     let namespace = volume_write_binding::require_deferred_checkpoint_writer_at(
@@ -462,10 +505,17 @@ async fn require_authority(
     require_no_live_frontier_at(tr, namespace, first.volume_id).await?;
     let (scan, current) =
         active_volume::observed_at(tr, &first.library_serial, first.volume_id).await?;
+    let recovering = if ip_catchup && group.settled {
+        // This phase owns the original sealed same-generation IP plan.
+        // Ordinary tail recovery remains an independent exclusion.
+        active_volume::ordinary_recovery_active(tr, first.volume_id).await?
+    } else {
+        active_volume::recovery_active(tr, first.volume_id).await?
+    };
     if namespace != first.namespace
         || route != group.pending.plan().route
         || scan.id != first.volume_scan_id
-        || active_volume::recovery_active(tr, first.volume_id).await?
+        || recovering
     {
         return Err(corrupt());
     }
@@ -494,7 +544,7 @@ impl ManagedCatalog {
             original.plan().group(),
         )
         .await?;
-        require_authority(&tr, &group, route, epoch, verified.reservation()).await?;
+        require_authority(&tr, &group, route, epoch, verified.reservation(), false).await?;
         let raw = tr
             .get(&original.phase_key(b"checkpoint/"), false)
             .await?
@@ -577,6 +627,18 @@ impl ManagedCatalog {
         .await
     }
 
+    pub(crate) async fn checkpoint_deferred_shared_dp_only(
+        &self,
+        packed: &PackedSharedRecords,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+    ) -> TapeResult<ActiveIndexIdentity> {
+        self.checkpoint_deferred_shared(packed, route, epoch, reservation, device, false, || {})
+            .await
+    }
+
     pub(crate) async fn fixture_checkpoint_deferred_shared_after_issue(
         &self,
         packed: &PackedSharedRecords,
@@ -586,9 +648,31 @@ impl ManagedCatalog {
         device: &dyn crate::scsi::transport::ScsiTransport,
         after_issue: impl FnOnce(),
     ) -> TapeResult<ActiveIndexIdentity> {
+        self.checkpoint_deferred_shared(
+            packed,
+            route,
+            epoch,
+            reservation,
+            device,
+            true,
+            after_issue,
+        )
+        .await
+    }
+
+    async fn checkpoint_deferred_shared(
+        &self,
+        packed: &PackedSharedRecords,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        force_ip: bool,
+        after_issue: impl FnOnce(),
+    ) -> TapeResult<ActiveIndexIdentity> {
         let original = DeferredSharedReservation::new(packed).map_err(tape)?;
         let first = original.plan().members()[0].intent();
-        let (group, plan, settled_eod) = {
+        let (group, plan, settled_eod, catchup) = {
             let tr = self
                 .db
                 .create_trx()
@@ -605,7 +689,7 @@ impl ManagedCatalog {
             if group.pending.fingerprint() != original.fingerprint() {
                 return Err(tape(corrupt()));
             }
-            require_authority(&tr, &group, route, epoch, reservation)
+            require_authority(&tr, &group, route, epoch, reservation, false)
                 .await
                 .map_err(tape)?;
             let raw = tr
@@ -626,7 +710,31 @@ impl ManagedCatalog {
             } else {
                 None
             };
-            (group, plan, settled_eod)
+            let catchup = if group.settled
+                && plan.as_ref().is_some_and(|plan| !plan.updates_ip())
+                && active_volume::deferred_ip_debt_at(&tr, first.volume_id)
+                    .await
+                    .map_err(tape)?
+                    .is_none()
+            {
+                Some(
+                    super::super::durable::shared_ip_catchup_description_at(
+                        &tr,
+                        plan.as_ref().expect("checked plan").dp.into(),
+                    )
+                    .await
+                    .map_err(tape)?,
+                )
+            } else {
+                None
+            };
+            if force_ip && plan.as_ref().is_some_and(|plan| !plan.updates_ip()) && catchup.is_none()
+            {
+                return Err(TapeError::RecoveryRestricted {
+                    reason: "共享原 DP Full 计划仍需单独 IP 追平".into(),
+                });
+            }
+            (group, plan, settled_eod, catchup)
         };
         let transport = SharedCheckpointTransport::new(device)?;
         let mut volume = LtfsVolume::mount_for_deferred_recovery(&transport, reservation)?;
@@ -644,7 +752,11 @@ impl ManagedCatalog {
                 volume.recovery().dp.eod,
             )?;
             if let Some(eod) = settled_eod {
-                volume.verify_shared_full_checkpoint_vci(&plan, eod, &witness)?;
+                volume.verify_shared_checkpoint_vci(
+                    catchup.as_ref().unwrap_or(&plan),
+                    eod,
+                    &witness,
+                )?;
                 transport.check()?;
                 return Ok(plan.dp.into());
             }
@@ -674,8 +786,11 @@ impl ManagedCatalog {
                 proof_hash(&group),
                 group.after_view,
             )?;
-            let prepared =
-                volume.prepare_deferred_full_checkpoint(crate::ltfs::label::ltfs_time_now())?;
+            let prepared = volume.prepare_deferred_checkpoint(
+                crate::ltfs::label::ltfs_time_now(),
+                false,
+                force_ip,
+            )?;
             let guard = volume.shared_checkpoint_issue_guard(&prepared)?;
             let raw = encode(&group, prepared.description()).map_err(tape)?;
             let issue = issue_value(&raw, epoch, reservation, guard.fingerprint());
@@ -692,7 +807,7 @@ impl ManagedCatalog {
             )
             .await
             .map_err(tape)?;
-            require_authority(&tr, &fresh, route, epoch, reservation)
+            require_authority(&tr, &fresh, route, epoch, reservation, false)
                 .await
                 .map_err(tape)?;
             if fresh.settled
@@ -729,11 +844,7 @@ impl ManagedCatalog {
         };
         transport.check()?;
         let witness = volume.shared_verified_checkpoint_witness(&receipt)?;
-        volume.verify_shared_full_checkpoint_vci(
-            receipt.description(),
-            receipt.dp_eod(),
-            &witness,
-        )?;
+        volume.verify_shared_checkpoint_vci(receipt.description(), receipt.dp_eod(), &witness)?;
         transport.check()?;
         let settled = self
             .settle_shared_checkpoint(&original, route, epoch, &receipt, &transport, &witness)
@@ -741,5 +852,114 @@ impl ManagedCatalog {
             .map_err(tape)?;
         volume.finish_deferred_checkpoint(&settled)?;
         Ok(settled.description().dp.into())
+    }
+    pub(crate) async fn checkpoint_deferred_shared_ip_catchup(
+        &self,
+        packed: &PackedSharedRecords,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+    ) -> TapeResult<Option<ActiveIndexIdentity>> {
+        self.fixture_checkpoint_deferred_shared_ip_catchup_after_body(
+            packed,
+            route,
+            epoch,
+            reservation,
+            device,
+            async { Ok(()) },
+        )
+        .await
+    }
+
+    pub(crate) async fn fixture_checkpoint_deferred_shared_ip_catchup_after_body(
+        &self,
+        packed: &PackedSharedRecords,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        after_body: impl std::future::Future<Output = TapeResult<()>>,
+    ) -> TapeResult<Option<ActiveIndexIdentity>> {
+        let original = DeferredSharedReservation::new(packed).map_err(tape)?;
+        let first = original.plan().members()[0].intent();
+        let (description, dp_eod, plan_sha) = {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+            let group = Group::load_at(
+                &tr,
+                first.namespace,
+                first.volume_id,
+                original.plan().group(),
+            )
+            .await
+            .map_err(tape)?;
+            if !group.settled || group.pending.fingerprint() != original.fingerprint() {
+                return Err(tape(corrupt()));
+            }
+            require_authority(&tr, &group, route, epoch, reservation, true)
+                .await
+                .map_err(tape)?;
+            let raw = tr
+                .get(&original.phase_key(b"checkpoint/"), false)
+                .await
+                .map_err(CatalogError::from)
+                .map_err(tape)?
+                .ok_or_else(|| tape(corrupt()))?;
+            let description = decode(&group, &raw).map_err(tape)?;
+            if description.updates_ip() {
+                return Err(tape(corrupt()));
+            }
+            match active_volume::deferred_ip_debt_at(&tr, first.volume_id)
+                .await
+                .map_err(tape)?
+            {
+                Some(debt) if debt == description.dp.into() => {}
+                None => {
+                    super::super::durable::shared_ip_catchup_description_at(
+                        &tr,
+                        description.dp.into(),
+                    )
+                    .await
+                    .map_err(tape)?;
+                    return Ok(None);
+                }
+                _ => return Err(tape(corrupt())),
+            }
+            let dp_eod = require_settled_at(&tr, &group).await.map_err(tape)?;
+            (description, dp_eod, Sha256::digest(&raw).into())
+        };
+        let transport = SharedCheckpointTransport::new(device)?;
+        {
+            let volume = LtfsVolume::mount_for_deferred_recovery(&transport, reservation)?;
+            if volume.verified_deferred_recovery_index_construct()? != description.dp
+                || volume.recovery().dp.eod != dp_eod
+            {
+                return Err(TapeError::ReadIntegrity("共享 IP 追平原 DP 不同"));
+            }
+            let witness =
+                volume.verify_shared_checkpoint_body(original.plan(), original.proof(), dp_eod)?;
+            witness.check(&transport)?;
+        }
+        after_body.await?;
+        transport.permit_mutations()?;
+        let result = self
+            .fixture_checkpoint_shared_ip_maintenance(
+                &first.library_serial,
+                route,
+                epoch,
+                first.volume_id,
+                reservation,
+                &transport,
+                description.dp.into(),
+                plan_sha,
+                dp_eod,
+            )
+            .await?;
+        transport.check()?;
+        Ok(result)
     }
 }

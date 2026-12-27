@@ -9,6 +9,8 @@ use crate::scsi::reservation::ReservationKey;
 
 mod interrupted;
 mod ip_maintenance;
+#[cfg(test)]
+pub(in crate::managed_catalog) use ip_maintenance::shared_ip_catchup_description_at;
 pub(in crate::managed_catalog) use ip_maintenance::{
     deferred_maintenance_retains_ip_at, require_deferred_ip_catchup_at,
     require_deferred_maintenance_history_at,

@@ -10,7 +10,9 @@ mod deferred_checkpoint;
 #[cfg(test)]
 mod deferred_debt;
 #[cfg(test)]
-pub(in crate::managed_catalog) use deferred_checkpoint::require_shared_history_plan_at;
+pub(in crate::managed_catalog) use deferred_checkpoint::{
+    SharedCheckpointTransport, require_shared_history_plan_at, shared_history_description_at,
+};
 #[cfg(test)]
 mod deferred_publish;
 use super::*;
