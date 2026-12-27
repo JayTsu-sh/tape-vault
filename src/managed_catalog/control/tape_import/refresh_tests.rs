@@ -8149,6 +8149,105 @@ async fn late_fault_from_original_writer_after_rebind() {
             .await
             .unwrap()
     );
+    // The maximum accepted original diagnostic must still be reviewable.
+    // Exercise the maximum diagnostic length with JSON escaping as well as
+    // the extra revision retained after a delayed fault.
+    let recovery = WriteRecoveryEvidence {
+        claim: latest.claim,
+        pr: crate::scsi::reservation::PrStatus {
+            generation: 13,
+            keys: vec![latest.claim.reservation().0],
+            holder: Some((
+                latest.claim.reservation().0,
+                crate::scsi::reservation::PR_TYPE_EXCLUSIVE_ACCESS,
+            )),
+        },
+        diagnostic: format!("review {}", "\u{0000}".repeat(2041)),
+        ..recovery
+    };
+    assert!(
+        c.reenter_write_resource(&serial, route, latest, &maximal_review, &recovery)
+            .await
+            .is_err()
+    );
+    let review = c.active_write_restriction(&scope).await.unwrap().unwrap();
+    c.reenter_write_resource(&serial, route, latest, &review, &recovery)
+        .await
+        .unwrap();
+    // Lost response replay must return the same success, preserving all raw
+    // fault evidence, the late review revision, and the separate node path.
+    c.reenter_write_resource(&serial, route, latest, &review, &recovery)
+        .await
+        .unwrap();
+    let resolved = c
+        .active_drive_write_restrictions(&serial, route, &drive)
+        .await
+        .unwrap();
+    assert_eq!(
+        resolved["device"]["evidence"],
+        revised["device"]["evidence"]
+    );
+    assert_eq!(
+        resolved["device"]["review_revision"],
+        later_fault.to_string()
+    );
+    assert_eq!(
+        resolved["device"]["resolution"]["diagnostic"],
+        recovery.diagnostic
+    );
+    assert!(
+        c.drive_path_write_eligible(&serial, route, &drive, 2)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !c.drive_path_write_eligible(&serial, route, &drive, 1)
+            .await
+            .unwrap()
+    );
+    // A controlled volume review must agree with the FDB's previously
+    // confirmed physical append tail, even for the exact same index identity.
+    let tr = c.db.create_trx().unwrap();
+    let (_, head) = active_volume::observed_at(&tr, &serial, volume)
+        .await
+        .unwrap();
+    let eod = head.location.start_block + 2;
+    c.confirm_recovered_writer(&serial, route, *latest_epoch, head, eod)
+        .await
+        .unwrap();
+    report(latest, *latest_epoch, Uuid::new_v4(), WriteFault::Volume)
+        .await
+        .unwrap();
+    let medium = WriteRestrictionScope::Volume(volume);
+    let review = c.active_write_restriction(&medium).await.unwrap().unwrap();
+    let mut index = Vec::new();
+    active_volume::encode_index(&mut index, head);
+    let mut volume_recovery = WriteRecoveryEvidence {
+        diagnostic: "模拟物理卷尾复核".into(),
+        volume_tail: Some((index.clone(), eod + 1)),
+        ..recovery
+    };
+    assert!(
+        c.reenter_write_resource(&serial, route, latest, &review, &volume_recovery)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        c.active_write_restriction(&medium).await.unwrap().unwrap(),
+        review
+    );
+    volume_recovery.volume_tail = Some((index, eod));
+    c.reenter_write_resource(&serial, route, latest, &review, &volume_recovery)
+        .await
+        .unwrap();
+    c.verify_append_tail(&serial, route, *latest_epoch, head, eod)
+        .await
+        .unwrap();
+    assert!(
+        !c.drive_path_write_eligible(&serial, route, &drive, 1)
+            .await
+            .unwrap()
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 

@@ -42,6 +42,8 @@ struct Grant {
     closed: bool,
     classifying_failure: bool,
     commands: Vec<(Instant, bool)>,
+    pending_paths: usize,
+    pinned_lane: Option<(uuid::Uuid, usize)>,
 }
 
 impl Permission {
@@ -131,10 +133,16 @@ impl Permission {
                 return true;
             }
         }
-        let commands = state
+        let (commands, pending_paths, pinned_lane) = state
             .as_mut()
             .filter(|old| old.round == round)
-            .map(|old| std::mem::take(&mut old.commands))
+            .map(|old| {
+                (
+                    std::mem::take(&mut old.commands),
+                    old.pending_paths,
+                    old.pinned_lane,
+                )
+            })
             .unwrap_or_default();
         *state = Some(Grant {
             round,
@@ -143,6 +151,8 @@ impl Permission {
             closed: false,
             classifying_failure: false,
             commands,
+            pending_paths,
+            pinned_lane,
         });
         drop(state);
         if phase == Phase::Serving {
@@ -197,6 +207,8 @@ impl Permission {
                 closed: true,
                 classifying_failure: false,
                 commands: Vec::new(),
+                pending_paths: 0,
+                pinned_lane: None,
             });
         } else if let Some(g) = state.as_mut().filter(|g| g.round == round) {
             g.classifying_failure = classifying && !g.closed;
@@ -204,6 +216,30 @@ impl Permission {
         }
         drop(state);
         self.activity.close(round);
+    }
+}
+
+// A sibling may be between the initial permit check and final CDB gate. A
+// pin must exclude that window too, including path discovery during recheck.
+struct PendingPath<'a> {
+    permission: &'a Permission,
+    round: u64,
+    pending: bool,
+}
+
+impl Drop for PendingPath<'_> {
+    fn drop(&mut self) {
+        if !self.pending {
+            return;
+        }
+        let mut state = self
+            .permission
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(grant) = state.as_mut().filter(|g| g.round == self.round) {
+            grant.pending_paths -= 1;
+        }
     }
 }
 
@@ -312,7 +348,7 @@ impl GuardedTransport {
         // Execution 阶段只能释放/注销自己的 PR，不可重新注册或抢回。
         let changes_pr = cdb.first() == Some(&0x5f)
             && !matches!(cdb.get(1).map(|v| v & 0x1f), Some(0x00 | 0x02 | 0x06));
-        grant
+        let grant = grant
             .filter(|g| {
                 g.round == self.round
                     && !g.closed
@@ -322,11 +358,19 @@ impl GuardedTransport {
                         Phase::Execution | Phase::Serving => !changes_pr,
                     }
             })
-            .map(|g| g.deadline)
             .ok_or_else(|| TapeError::OwnershipLost {
                 device: self.identity().to_string(),
                 detail: format!("轮次 {} 的多数派执行许可已失效或阶段不符", self.round),
-            })
+            })?;
+        if grant
+            .pinned_lane
+            .is_some_and(|(owner, _)| owner != self.handle_id)
+        {
+            return Err(TapeError::Refused {
+                reason: format!("设备 {} 的原本地执行通道已固定", self.identity()),
+            });
+        }
+        Ok(grant.deadline)
     }
 
     fn check(&self, cdb: &[u8]) -> Result<Instant> {
@@ -338,11 +382,30 @@ impl GuardedTransport {
         self.command_deadline(state.as_ref(), cdb, Instant::now())
     }
 
+    fn begin_path(&self, cdb: &[u8]) -> Result<(Instant, PendingPath<'_>)> {
+        let mut state = self
+            .permission
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let deadline = self.command_deadline(state.as_ref(), cdb, Instant::now())?;
+        state.as_mut().expect("valid grant").pending_paths += 1;
+        Ok((
+            deadline,
+            PendingPath {
+                permission: &self.permission,
+                round: self.round,
+                pending: true,
+            },
+        ))
+    }
+
     fn begin_command(
         &self,
         cdb: &[u8],
         timeout_ms: u32,
         write_payload: Option<&[u8]>,
+        pending: Option<&mut PendingPath<'_>>,
     ) -> Result<Option<InFlightCommand<'_>>> {
         let mut state = self
             .permission
@@ -361,20 +424,21 @@ impl GuardedTransport {
                 detail: "持有期间禁止重新注册 PR".into(),
             });
         }
-        Ok(state
-            .as_mut()
-            .filter(|grant| grant.phase == Phase::Serving)
-            .map(|grant| {
-                let deadline = now + Duration::from_millis(u64::from(timeout_ms));
-                let moving = cdb.len() == 12 && cdb[0] == opcode::MOVE_MEDIUM;
-                grant.commands.push((deadline, moving));
-                InFlightCommand {
-                    moving,
-                    permission: &self.permission,
-                    round: self.round,
-                    deadline,
-                }
-            }))
+        Ok(state.as_mut().map(|grant| {
+            if let Some(pending) = pending {
+                grant.pending_paths -= 1;
+                pending.pending = false;
+            }
+            let deadline = now + Duration::from_millis(u64::from(timeout_ms));
+            let moving = cdb.len() == 12 && cdb[0] == opcode::MOVE_MEDIUM;
+            grant.commands.push((deadline, moving));
+            InFlightCommand {
+                moving,
+                permission: &self.permission,
+                round: self.round,
+                deadline,
+            }
+        }))
     }
 
     fn wait_path(&self, deadline: Instant) -> Result<bool> {
@@ -391,8 +455,8 @@ impl GuardedTransport {
         result
     }
 
-    fn check_before_dispatch(&self, cdb: &[u8]) -> Result<()> {
-        let deadline = self.check(cdb)?;
+    fn check_before_dispatch(&self, cdb: &[u8]) -> Result<PendingPath<'_>> {
+        let (deadline, pending) = self.begin_path(cdb)?;
         if self.wait_path(deadline)? {
             self.check(cdb)?;
             // Tape READ admission can include a shorter PR window than the
@@ -407,7 +471,7 @@ impl GuardedTransport {
         if self.pinned_lane.load(Ordering::Acquire) != 0 && self.guarded_handle_id().is_none() {
             return Err(TapeError::ReadIntegrity("原设备执行通道已改变，禁止发令"));
         }
-        Ok(())
+        Ok(pending)
     }
 }
 
@@ -437,35 +501,35 @@ impl ScsiTransport for GuardedTransport {
     }
 
     fn wait_for_device_path(&self, permit_deadline: Instant) -> Result<bool> {
-        let deadline = self.check(&[])?.min(permit_deadline);
-        let rechecked = self.wait_path(deadline)?;
+        let (deadline, _pending) = self.begin_path(&[])?;
+        let rechecked = self.wait_path(deadline.min(permit_deadline))?;
         self.check(&[])?;
         Ok(rechecked)
     }
 
     fn execute_no_data(&self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult> {
-        self.check_before_dispatch(cdb)?;
-        let command = self.begin_command(cdb, timeout_ms, None)?;
+        let mut pending = self.check_before_dispatch(cdb)?;
+        let command = self.begin_command(cdb, timeout_ms, None, Some(&mut pending))?;
         let result = self.inner.execute_no_data(cdb, timeout_ms);
         #[cfg(feature = "fdb")]
         if let Some(movement) = command.as_ref().filter(|c| c.moving) {
             self.complete_interrupted_move(movement.deadline, cdb, &result);
         }
-        drop(command);
         self.check_completion(cdb, 0, &result);
         let result = result?;
         self.check(cdb)?;
+        drop(command);
         Ok(result)
     }
 
     fn execute_read(&self, cdb: &[u8], buf: &mut [u8], timeout_ms: u32) -> Result<ScsiResult> {
-        self.check_before_dispatch(cdb)?;
-        let command = self.begin_command(cdb, timeout_ms, None)?;
+        let mut pending = self.check_before_dispatch(cdb)?;
+        let command = self.begin_command(cdb, timeout_ms, None, Some(&mut pending))?;
         let result = self.inner.execute_read(cdb, buf, timeout_ms);
-        drop(command);
         self.check_completion(cdb, buf.len(), &result);
         let result = result?;
         self.check(cdb)?;
+        drop(command);
         Ok(result)
     }
 
@@ -481,20 +545,22 @@ impl ScsiTransport for GuardedTransport {
         timeout_ms: u32,
     ) -> crate::scsi::transport::ScsiWriteDispatch {
         use crate::scsi::transport::ScsiWriteDispatch::{Dispatched, NotDispatched};
-        if let Err(error) = self.check_before_dispatch(cdb) {
-            return NotDispatched(error);
-        }
-        let command = match self.begin_command(cdb, timeout_ms, Some(buf)) {
+        let mut pending = match self.check_before_dispatch(cdb) {
+            Ok(pending) => pending,
+            Err(error) => return NotDispatched(error),
+        };
+        let command = match self.begin_command(cdb, timeout_ms, Some(buf), Some(&mut pending)) {
             Ok(command) => command,
             Err(error) => return NotDispatched(error),
         };
         let result = self.inner.execute_write(cdb, buf, timeout_ms);
-        drop(command);
         self.check_completion(cdb, buf.len(), &result);
-        Dispatched(result.and_then(|result| {
+        let result = result.and_then(|result| {
             self.check(cdb)?;
             Ok(result)
-        }))
+        });
+        drop(command);
+        Dispatched(result)
     }
 
     fn medium_change_token(&self) -> Option<[u8; 32]> {
@@ -641,11 +707,37 @@ impl ScsiTransport for GuardedTransport {
         &self,
         expected: Option<uuid::Uuid>,
     ) -> Result<crate::scsi::transport::GuardedLaneScope<'_>> {
+        let mut state = self
+            .permission
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.command_deadline(state.as_ref(), &[], Instant::now())?;
+        let grant = state.as_mut().expect("valid grant");
         if expected.is_none() || self.guarded_handle_id() != expected {
             return Err(TapeError::ReadIntegrity("原设备执行通道已改变"));
         }
-        Ok(crate::scsi::transport::GuardedLaneScope::new(
+        if !grant.commands.is_empty() || grant.pending_paths != 0 {
+            return Err(TapeError::ReadIntegrity(
+                "当前设备还有未完成的命令或路径核验",
+            ));
+        }
+        let depth = grant.pinned_lane.map_or(1, |(_, depth)| depth + 1);
+        grant.pinned_lane = Some((self.handle_id, depth));
+        let permission = &self.permission;
+        let round = self.round;
+        let handle = self.handle_id;
+        Ok(crate::scsi::transport::GuardedLaneScope::with_release(
             &self.pinned_lane,
+            move || {
+                let mut state = permission.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(grant) = state.as_mut().filter(|g| g.round == round)
+                    && let Some((owner, depth)) = grant.pinned_lane
+                    && owner == handle
+                {
+                    grant.pinned_lane = (depth > 1).then(|| (owner, depth - 1));
+                }
+            },
         ))
     }
     fn execution_guard(&self) -> Option<(u64, usize)> {
@@ -770,6 +862,119 @@ mod tests {
 
     #[cfg(feature = "fdb")]
     #[test]
+    fn pinned_lane_refuses_all_alternate_handle_commands_until_last_scope_ends() {
+        use std::sync::atomic::AtomicUsize;
+        struct Count(Arc<AtomicUsize>);
+        impl ScsiTransport for Count {
+            fn identity(&self) -> &str {
+                "shared LUN"
+            }
+            fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(ScsiResult {
+                    status: 0,
+                    transferred: 0,
+                    duration_ms: 1,
+                    sense: crate::scsi::sense::SenseInfo::from_bytes(&[]),
+                })
+            }
+            fn execute_read(&self, cdb: &[u8], _: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+                self.execute_no_data(cdb, timeout)
+            }
+            fn execute_write(&self, cdb: &[u8], _: &[u8], timeout: u32) -> Result<ScsiResult> {
+                self.execute_no_data(cdb, timeout)
+            }
+        }
+        let permit = Arc::new(Permission::default());
+        assert!(permit.renew(1, Phase::Execution, Instant::now() + Duration::from_secs(3)));
+        let commands = Arc::new(AtomicUsize::new(0));
+        let owner = GuardedTransport::new(Box::new(Count(commands.clone())), permit.clone(), 1);
+        let alternate = owner.for_same_device(Box::new(Count(commands.clone())));
+        let scope = owner.pin_guarded_lane(owner.guarded_handle_id()).unwrap();
+        let nested = owner.pin_guarded_lane(owner.guarded_handle_id()).unwrap();
+        assert!(
+            alternate
+                .pin_guarded_lane(alternate.guarded_handle_id())
+                .is_err()
+        );
+        assert!(matches!(
+            alternate.execute_read(&[0x12], &mut [0], 1000),
+            Err(TapeError::Refused { .. })
+        ));
+        assert!(permit.allows(1, Phase::Execution));
+        assert!(matches!(
+            alternate.execute_write_with_dispatch(&[0x0a], &[0], 1000),
+            ScsiWriteDispatch::NotDispatched(TapeError::Refused { .. })
+        ));
+        assert!(permit.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(3)));
+        drop(scope);
+        assert!(alternate.execute_no_data(&[0x92], 1000).is_err());
+        owner.execute_no_data(&[0x92], 1000).unwrap();
+        assert_eq!(commands.load(Ordering::Relaxed), 1);
+        drop(nested);
+        alternate.execute_no_data(&[0x92], 1000).unwrap();
+        assert_eq!(commands.load(Ordering::Relaxed), 2);
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn lane_cannot_be_pinned_while_an_alternate_handle_checks_path_or_executes() {
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        struct PausedCommand {
+            progress: Sender<()>,
+            resume: Receiver<()>,
+        }
+        impl ScsiTransport for PausedCommand {
+            fn identity(&self) -> &str {
+                "shared LUN"
+            }
+            fn wait_for_device_path(&self, _: Instant) -> Result<bool> {
+                self.progress.send(()).unwrap();
+                self.resume.recv().unwrap();
+                Ok(false)
+            }
+            fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+                self.progress.send(()).unwrap();
+                self.resume.recv().unwrap();
+                Ok(ScsiResult {
+                    status: 0,
+                    transferred: 0,
+                    duration_ms: 1,
+                    sense: crate::scsi::sense::SenseInfo::from_bytes(&[]),
+                })
+            }
+            fn execute_read(&self, _: &[u8], _: &mut [u8], _: u32) -> Result<ScsiResult> {
+                unreachable!()
+            }
+            fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+                unreachable!()
+            }
+        }
+        let permit = Arc::new(Permission::default());
+        assert!(permit.renew(
+            1,
+            Phase::Execution,
+            Instant::now() + Duration::from_secs(30)
+        ));
+        let owner = GuardedTransport::new(Box::new(RecheckedPath(None, false)), permit, 1);
+        let (progress, reached) = channel();
+        let (proceed, resume) = channel();
+        let alternate = owner.for_same_device(Box::new(PausedCommand { progress, resume }));
+        let worker = std::thread::spawn(move || alternate.execute_no_data(&[0x92], 1000));
+        reached.recv_timeout(Duration::from_secs(3)).unwrap();
+        let while_checking = owner.pin_guarded_lane(owner.guarded_handle_id()).is_err();
+        proceed.send(()).unwrap();
+        reached.recv_timeout(Duration::from_secs(3)).unwrap();
+        let while_executing = owner.pin_guarded_lane(owner.guarded_handle_id()).is_err();
+        proceed.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        assert!(while_checking);
+        assert!(while_executing);
+        assert!(owner.pin_guarded_lane(owner.guarded_handle_id()).is_ok());
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
     fn pinned_lane_recheck_never_dispatches_mutating_command() {
         let permit = Arc::new(Permission::default());
         assert!(permit.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(3)));
@@ -858,14 +1063,22 @@ mod tests {
         let cdb = [0x5f, 0x06];
         let mut payload = [0; 24];
         payload[15] = 1;
-        assert!(drive.begin_command(&cdb, 1000, Some(&payload)).is_ok());
+        assert!(
+            drive
+                .begin_command(&cdb, 1000, Some(&payload), None)
+                .is_ok()
+        );
         assert!(permit.renew(1, Phase::Execution, end));
         assert!(matches!(
-            drive.begin_command(&cdb, 1000, Some(&payload)),
+            drive.begin_command(&cdb, 1000, Some(&payload), None),
             Err(TapeError::OwnershipLost { .. })
         ));
         payload[15] = 0;
-        assert!(drive.begin_command(&cdb, 1000, Some(&payload)).is_ok());
+        assert!(
+            drive
+                .begin_command(&cdb, 1000, Some(&payload), None)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -874,14 +1087,20 @@ mod tests {
         let permit = Arc::new(Permission::default());
         assert!(permit.renew(1, Phase::Serving, start + Duration::from_secs(2)));
         let drive = GuardedTransport::new(Box::new(RecheckedPath(None, false)), permit.clone(), 1);
-        let command = drive.begin_command(&[0x92], 3000, None).unwrap().unwrap();
+        let command = drive
+            .begin_command(&[0x92], 3000, None, None)
+            .unwrap()
+            .unwrap();
         assert!(permit.command_in_flight(1, Instant::now()));
         assert!(permit.renew(1, Phase::Serving, start + Duration::from_secs(6)));
         assert!(permit.command_in_flight(1, start + Duration::from_secs(2)));
         assert!(!permit.command_in_flight(1, command.deadline));
         drop(command);
         assert!(!permit.command_in_flight(1, Instant::now()));
-        let _command = drive.begin_command(&[0x92], 3000, None).unwrap().unwrap();
+        let _command = drive
+            .begin_command(&[0x92], 3000, None, None)
+            .unwrap()
+            .unwrap();
         permit.close(1);
         assert!(!permit.command_in_flight(1, Instant::now()));
     }

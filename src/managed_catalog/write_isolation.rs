@@ -145,14 +145,30 @@ impl WriteRecoveryEvidence {
 const MAX_EVENT_BYTES: usize = 16_384;
 // A review-revision UUID is fixed length. Reserve enough space to add it to
 // an already accepted, maximum-sized active record, including legacy rows.
-const MAX_ACTIVE_BYTES: usize = MAX_EVENT_BYTES + 64;
+const MAX_REVISED_EVENT_BYTES: usize = MAX_EVENT_BYTES + 64;
+// Recovery must be writable even when the original event occupies its entire
+// budget. The diagnostic is bounded by valid_for; reserve separately for its
+// JSON representation (including escaped characters), PR and index evidence.
+const MAX_RESOLUTION_BYTES: usize = 16_384;
+const MAX_ACTIVE_BYTES: usize = MAX_REVISED_EVENT_BYTES + MAX_RESOLUTION_BYTES;
 
-fn active_size_limit(record: &WriteRestriction) -> usize {
-    if record.review_revision.is_some() {
-        MAX_ACTIVE_BYTES
+fn active_size_allowed(record: &WriteRestriction, raw_len: usize) -> bool {
+    let event_limit = if record.review_revision.is_some() {
+        MAX_REVISED_EVENT_BYTES
     } else {
         MAX_EVENT_BYTES
+    };
+    if raw_len <= event_limit {
+        return true;
     }
+    // Only the exact additional encoded resolution consumes its own budget.
+    // The unresolved record includes the literal `null` for this field.
+    record.resolution.as_ref().is_some_and(|resolution| {
+        serde_json::to_vec(resolution).is_ok_and(|raw| {
+            raw.len() <= MAX_RESOLUTION_BYTES
+                && raw_len <= event_limit + raw.len().saturating_sub(b"null".len())
+        })
+    })
 }
 
 async fn read_at(
@@ -167,7 +183,7 @@ async fn read_at(
     }
     let record: WriteRestriction =
         serde_json::from_slice(&raw).map_err(|_| CatalogError::Corrupt("写入隔离记录编码损坏"))?;
-    if raw.len() > active_size_limit(&record) {
+    if !active_size_allowed(&record, raw.len()) {
         return Err(CatalogError::Corrupt("写入隔离记录过大"));
     }
     if record.scope != *scope
@@ -200,7 +216,7 @@ async fn read_at(
 
 fn encode_active(record: &WriteRestriction) -> Result<Vec<u8>> {
     let raw = serde_json::to_vec(record).map_err(|_| CatalogError::Invalid("写入隔离编码失败"))?;
-    if raw.len() > active_size_limit(record) {
+    if !active_size_allowed(record, raw.len()) {
         return Err(CatalogError::Invalid("写入隔离记录过大"));
     }
     Ok(raw)
@@ -456,7 +472,7 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        require_owner_identity(&tr, serial, route, owner).await?;
+                        let ns = require_owner_identity(&tr, serial, route, owner).await?;
                         let mut current = read_at(&tr, &expected.scope)
                             .await?
                             .ok_or(CatalogError::OwnerFenced)?;
@@ -485,6 +501,8 @@ impl ManagedCatalog {
                             {
                                 return Err(CatalogError::Incomplete);
                             }
+                            volume_write_binding::require_review_tail_at(&tr, ns, head, *eod)
+                                .await?;
                             // A prior write group or index debt may still own the
                             // volume. A successful label/index poll does not
                             // dispose of that responsibility.

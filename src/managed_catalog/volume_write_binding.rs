@@ -212,6 +212,27 @@ async fn check_mounted_tail(
     Ok(expected)
 }
 
+/// A controlled volume review can run while ordinary writer admission is
+/// fenced. It must still compare the measured EOD to any previously confirmed
+/// boundary. This check does not renew the writer or create new tail evidence.
+pub(super) async fn require_review_tail_at(
+    tr: &Transaction,
+    ns: Uuid,
+    head: ActiveIndexIdentity,
+    eod: u64,
+) -> Result<()> {
+    if let Some(writer) = writer_at(tr, ns, head.volume_uuid).await? {
+        check_mounted_tail(tr, ns, writer.epoch, head, eod).await?;
+    } else if tr
+        .get(&append_tail_key(ns, head.volume_uuid), false)
+        .await?
+        .is_some()
+    {
+        return Err(CatalogError::Corrupt("追加卷尾缺少对应写驱绑定"));
+    }
+    Ok(())
+}
+
 /// Record the actual DP tail proved by a deferred checkpoint, in the same
 /// transaction that publishes its physical index identity. The caller has
 /// already checked the current writer/PR and exact checkpoint proof.

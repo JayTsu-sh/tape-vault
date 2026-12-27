@@ -103,16 +103,34 @@ macro_rules! forward_fc_path {
 pub(crate) use forward_fc_path;
 
 /// Scoped local dispatch restriction. Does not attest physical continuity.
-pub struct GuardedLaneScope<'a>(Option<&'a std::sync::atomic::AtomicUsize>);
+pub struct GuardedLaneScope<'a> {
+    active: Option<&'a std::sync::atomic::AtomicUsize>,
+    release: Option<Box<dyn FnOnce() + Send + Sync + 'a>>,
+}
 impl<'a> GuardedLaneScope<'a> {
     pub(crate) fn new(active: &'a std::sync::atomic::AtomicUsize) -> Self {
         active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        Self(Some(active))
+        Self {
+            active: Some(active),
+            release: None,
+        }
+    }
+
+    pub(crate) fn with_release(
+        active: &'a std::sync::atomic::AtomicUsize,
+        release: impl FnOnce() + Send + Sync + 'a,
+    ) -> Self {
+        let mut scope = Self::new(active);
+        scope.release = Some(Box::new(release));
+        scope
     }
 }
 impl Drop for GuardedLaneScope<'_> {
     fn drop(&mut self) {
-        if let Some(active) = self.0 {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+        if let Some(active) = self.active {
             active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         }
     }
@@ -335,7 +353,10 @@ pub trait ScsiTransport {
         if expected.is_some() || self.guarded_handle_id().is_some() {
             return Err(TapeError::ReadIntegrity("设备传输不支持固定执行通道"));
         }
-        Ok(GuardedLaneScope(None))
+        Ok(GuardedLaneScope {
+            active: None,
+            release: None,
+        })
     }
 
     /// Raft round and opaque permission-object identity checked for every CDB.
