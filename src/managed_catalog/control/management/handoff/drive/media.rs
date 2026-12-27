@@ -190,13 +190,19 @@ pub(super) async fn require_sealed_at(
         .iter()
         .filter(|id| *id != serial)
         .eq(scope.slots.keys())
-        || scope.slots.values().any(|slot| {
-            slot.proof
-                .as_ref()
-                .is_none_or(|proof| proof.index.is_some() != slot.loaded.is_some())
-        })
     {
         return Err(CatalogError::Incomplete);
+    }
+    scope.changer.validate()?;
+    for slot in scope.slots.values() {
+        let proof = slot.proof.as_ref().ok_or(CatalogError::Incomplete)?;
+        proof.claim.validate()?;
+        match (&slot.loaded, &proof.index) {
+            (None, None) => {}
+            (Some(loaded), Some(raw))
+                if !active_volume::decode_index(loaded.volume, raw)?.incremental => {}
+            _ => return Err(CatalogError::Incomplete),
+        }
     }
     Ok(())
 }

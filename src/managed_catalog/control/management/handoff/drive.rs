@@ -424,12 +424,10 @@ impl ManagedCatalog {
                         require_idle_at(&tr, ns, serial, Some(row.operation)).await?;
                         let key = drain_key(ns, serial);
                         let mut drain = match load::<Drain>(&tr, &key).await? {
-                            Some(drain) if drain.operation == row.operation => {
+                            Some(drain) => {
                                 media::require_sealed_at(&tr, ns, serial, &row).await?;
+                                require_drain_identity(&drain, &row)?;
                                 drain
-                            }
-                            Some(_) => {
-                                return Err(CatalogError::Corrupt("整库交还与原排空操作不符"));
                             }
                             None => {
                                 if !row.media_proof_required {
@@ -530,8 +528,8 @@ impl ManagedCatalog {
                         let key = drain_key(ns, serial);
                         let mut drain = load::<Drain>(&tr, &key)
                             .await?
-                            .filter(|saved| saved.operation == operation)
                             .ok_or(CatalogError::OwnerFenced)?;
+                        require_drain_identity(&drain, &row)?;
                         let step = drain
                             .steps
                             .get_mut(device)
@@ -575,7 +573,7 @@ impl ManagedCatalog {
             return Err(CatalogError::OwnerFenced);
         }
         media::require_sealed_at(&tr, ns, serial, &row).await?;
-        require_issued_drain_at(&tr, ns, serial, operation).await
+        require_issued_drain_at(&tr, ns, serial, &row).await
     }
 
     pub(crate) async fn complete_offline_drive_release(
@@ -610,7 +608,7 @@ impl ManagedCatalog {
                         }
                         require_drained_at(&tr, ns, serial).await?;
                         media::require_sealed_at(&tr, ns, serial, original).await?;
-                        require_issued_drain_at(&tr, ns, serial, original.operation).await?;
+                        require_issued_drain_at(&tr, ns, serial, original).await?;
                         let drain = Drain {
                             operation: original.operation,
                             steps: observed
@@ -631,20 +629,28 @@ impl ManagedCatalog {
     }
 }
 
+fn require_drain_identity(drain: &Drain, row: &LibraryHandoff) -> Result<()> {
+    if drain.operation != row.operation || !drain.steps.keys().eq(row.devices.iter()) {
+        return Err(CatalogError::Corrupt("整库交还与原排空设备范围不符"));
+    }
+    Ok(())
+}
+
 async fn require_issued_drain_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
-    operation: Uuid,
+    row: &LibraryHandoff,
 ) -> Result<()> {
-    let stored = load::<Drain>(tr, &drain_key(ns, serial)).await?;
-    if stored.is_none_or(|drain| {
-        drain.operation != operation
-            || drain
-                .steps
-                .values()
-                .any(|step| matches!(step, DeviceRelease::Waiting(Some(_))))
-    }) {
+    let drain = load::<Drain>(tr, &drain_key(ns, serial))
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    require_drain_identity(&drain, row)?;
+    if drain
+        .steps
+        .values()
+        .any(|step| matches!(step, DeviceRelease::Waiting(Some(_))))
+    {
         return Err(CatalogError::Incomplete);
     }
     Ok(())

@@ -2243,6 +2243,13 @@ mod onboard_tests {
 
         use super::super::device_handoff::poll_release;
         assert!(
+            catalog
+                .require_offline_drive_release_drained(&serial, route, release)
+                .await
+                .is_err(),
+            "离线补证不能绕过原介质封存"
+        );
+        assert!(
             !poll_release(
                 &worker.control,
                 &serial,
@@ -2268,6 +2275,34 @@ mod onboard_tests {
         );
         let open_drive = || Ok(Box::new(devices.drive_as(0, 1)) as Box<dyn ScsiTransport + Send>);
         if !register_took_effect && !lost_after_reserve {
+            use crate::scsi::{
+                cdb::opcode,
+                onboarding_test_fixture::{Fault, FaultAction},
+            };
+            data_lun.inject(Fault {
+                opcode: opcode::READ_6,
+                action: FaultAction::HostError(0x03),
+                after: 0,
+                remaining: 1,
+            });
+            assert!(
+                poll_release(
+                    &worker.control,
+                    &drive,
+                    Some((claim, &data_lun)),
+                    Some(std::env::temp_dir().as_path()),
+                    &open_drive,
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                catalog
+                    .require_offline_drive_release_drained(&serial, route, release)
+                    .await
+                    .is_err(),
+                "索引观测失败不能放行设备释放"
+            );
             assert!(devices.with_cartridge_mut("T002L8", |media| *media = stale));
             assert!(
                 poll_release(
@@ -2307,6 +2342,36 @@ mod onboard_tests {
             .await
             .unwrap()
         );
+        if !register_took_effect && !lost_after_reserve {
+            use crate::managed_catalog::DeviceReleaseWork;
+            let issued = catalog
+                .drive_release_work(&serial, route, &drive, Some(claim))
+                .await
+                .unwrap();
+            assert!(matches!(
+                issued,
+                Some((id, DeviceReleaseWork::Release(key)))
+                    if id == release && key == claim.reservation()
+            ));
+            reservation::clear_reload_registration(&data_lun, claim.reservation()).unwrap();
+            // Lose the physical release receipt before its FDB confirmation.
+            // A successor must not dispatch or publish the original command.
+            assert!(
+                !poll_release(&worker.control, &drive, None, None, &open_drive)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                catalog
+                    .library_handoff(&serial, route, Some(release))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .phase,
+                LibraryHandoffPhase::Releasing
+            );
+        }
+        let before_observation = data_lun.command_log().len();
         assert!(
             poll_release(
                 &worker.control,
@@ -2318,6 +2383,12 @@ mod onboard_tests {
             .await
             .unwrap()
         );
+        if !register_took_effect && !lost_after_reserve {
+            assert!(
+                !data_lun.command_log()[before_observation..]
+                    .contains(&crate::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT)
+            );
+        }
         assert_eq!(
             catalog
                 .library_handoff(&serial, route, Some(release))
