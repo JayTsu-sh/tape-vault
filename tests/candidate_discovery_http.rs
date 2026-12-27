@@ -411,3 +411,245 @@ fn discovery_address_stays_reserved_until_server_start() {
         std::io::ErrorKind::AddrInUse
     );
 }
+
+#[test]
+fn visible_changers_are_reported_without_becoming_onboard_candidates() {
+    use std::{
+        collections::BTreeMap,
+        sync::{Mutex, mpsc},
+    };
+    use tape_rs::daemon::discovery::{ChangerSerialHints, SgPathIdentity, VisibleChangerPath};
+
+    struct SysfsOnlyDiscovery {
+        paths: Vec<VisibleChangerPath>,
+        active_hints: ChangerSerialHints,
+        probe_fails: bool,
+        visibility_started: mpsc::Sender<()>,
+        wait_visibility: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl NodeDeviceDiscovery for SysfsOnlyDiscovery {
+        fn discover(&self, _: &DiscoveryFilter) -> Result<NodeDiscoveryReport> {
+            if self.probe_fails {
+                return Err(tape_rs::error::TapeError::NotReady("主动探测不可用".into()));
+            }
+            self.wait_visibility
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(|_| tape_rs::error::TapeError::NotReady("sysfs 未并行启动".into()))?;
+            Ok(NodeDiscoveryReport::default())
+        }
+
+        fn changer_serial_hints(&self) -> ChangerSerialHints {
+            self.active_hints.clone()
+        }
+
+        fn visible_changers(&self, _: std::time::Instant) -> Result<Vec<VisibleChangerPath>> {
+            self.visibility_started.send(()).unwrap();
+            Ok(self.paths.clone())
+        }
+    }
+
+    let (listener1, addr1) = bind_peer();
+    let (listener2, addr2) = bind_peer();
+    let peers = [(1, addr1.clone()), (2, addr2)]
+        .into_iter()
+        .collect::<HashMap<_, _>>();
+    for (node, listener, quantum_path) in [(1, listener1, "/dev/sg7"), (2, listener2, "/dev/sg3")] {
+        let managed_port = "0x5000e1117018605d";
+        let managed_identity: SgPathIdentity = serde_json::from_value(serde_json::json!({
+            "device": "/sys/devices/host15/rport-15:0-1/15:0:1:1",
+            "sysfs_inode": node,
+            "wwpn": {"Ok": managed_port},
+            "peripheral_type": 8
+        }))
+        .unwrap();
+        let report = vec![
+            VisibleChangerPath {
+                device_path: "/dev/sg5".into(),
+                serial: None,
+                serial_conflict: false,
+                identity: Some(managed_identity.clone()),
+                vendor: "IBM".into(),
+                product: "3573-TL".into(),
+                fc_target_port: Some(managed_port.into()),
+                lun: Some(1),
+            },
+            VisibleChangerPath {
+                device_path: "/dev/sg9".into(),
+                serial: Some("IBM-NEW".into()),
+                serial_conflict: false,
+                identity: None,
+                vendor: "IBM".into(),
+                product: "3573-TL".into(),
+                fc_target_port: None,
+                lun: Some(1),
+            },
+            VisibleChangerPath {
+                device_path: quantum_path.into(),
+                serial: None,
+                serial_conflict: false,
+                identity: None,
+                vendor: "QUANTUM".into(),
+                product: "Scalar i3-i6".into(),
+                fc_target_port: Some("0x500308c4431f5001".into()),
+                lun: Some(1),
+            },
+        ];
+        let (visibility_started, wait_visibility) = mpsc::channel();
+        serve_discover(
+            listener,
+            DiscoverConfig::new(
+                node,
+                peers.clone(),
+                Arc::new(SysfsOnlyDiscovery {
+                    paths: report,
+                    active_hints: BTreeMap::from([(
+                        "/dev/sg5".to_owned(),
+                        (managed_identity, Some("IBM-MANAGED".into())),
+                    )]),
+                    probe_fails: node == 2,
+                    visibility_started,
+                    wait_visibility: Mutex::new(wait_visibility),
+                }),
+                Arc::new(|| ["IBM-MANAGED".to_owned()].into_iter().collect()),
+            ),
+        )
+        .unwrap();
+    }
+
+    let response = fetch_discover(&addr1);
+    assert_eq!(response.scanned_nodes, vec![1]);
+    assert!(response.candidates.is_empty());
+    assert_eq!(response.node_errors.len(), 1);
+    assert_eq!(response.node_errors[0].node_id, 2);
+    assert_eq!(response.visible_changers.len(), 3);
+    let known = &response.visible_changers[0];
+    assert_eq!(known.changer_serial.as_deref(), Some("IBM-MANAGED"));
+    assert_eq!(known.managed, Some(true));
+    assert_eq!(known.paths.len(), 2);
+    assert_eq!(response.visible_changers[1].managed, Some(false));
+    #[cfg(feature = "fdb")]
+    {
+        use tape_rs::daemon::http::onboard::validate_preflight;
+
+        let failure = validate_preflight(&response, "IBM-NEW", None).unwrap_err();
+        assert_eq!(failure.blocking_reasons[0].code, "changer_not_found");
+        let failure = validate_preflight(&response, "0x500308c4431f5001", None).unwrap_err();
+        assert_eq!(failure.blocking_reasons[0].code, "changer_not_found");
+    }
+    let quantum = &response.visible_changers[2];
+    assert_eq!(quantum.product, "Scalar i3-i6");
+    assert_eq!(quantum.changer_serial, None);
+    assert_eq!(quantum.managed, None);
+    assert_eq!(quantum.paths[&1][0].device_path, "/dev/sg7");
+    assert_eq!(quantum.paths[&2][0].device_path, "/dev/sg3");
+
+    let table = std::process::Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+        .args(["-e", &addr1, "library", "discover"])
+        .output()
+        .unwrap();
+    assert!(table.status.success(), "{:?}", table);
+    let table = String::from_utf8(table.stdout).unwrap();
+    assert!(
+        table
+            .lines()
+            .any(|row| row.contains("IBM-MANAGED") && row.contains("已纳管"))
+    );
+    assert!(
+        table
+            .lines()
+            .any(|row| row.contains("IBM-NEW") && row.contains("待验证"))
+    );
+    let quantum_rows: Vec<_> = table
+        .lines()
+        .filter(|row| row.contains("Scalar i3-i6"))
+        .collect();
+    assert_eq!(quantum_rows.len(), 1, "{table}");
+    for cell in [
+        "未知",
+        "待验证",
+        "1:/dev/sg7",
+        "2:/dev/sg3",
+        "0x500308c4431f5001/1",
+    ] {
+        assert!(quantum_rows[0].contains(cell), "{table}");
+    }
+}
+
+#[cfg(feature = "fdb")]
+#[test]
+fn discover_hands_quantum_identity_and_port_to_onboard_until_externally_reserved() {
+    use tape_rs::daemon::http::onboard::validate_preflight;
+
+    const SERIAL: &str = "QUANTUMFQR2533001_LLA";
+    const PORT: &str = "0x500308c4431f5001";
+    struct QuantumDiscovery(Arc<dyn NodeDeviceDiscovery>);
+    impl NodeDeviceDiscovery for QuantumDiscovery {
+        fn discover(&self, filter: &DiscoveryFilter) -> Result<NodeDiscoveryReport> {
+            let mut report = self.0.discover(filter)?;
+            for changer in &mut report.changers {
+                changer.vendor = "QUANTUM".into();
+                changer.product = "Scalar i3-i6".into();
+                changer.revision = "351G".into();
+            }
+            Ok(report)
+        }
+    }
+
+    let lib = SimLibrary::with_serials(SERIAL, vec!["C4431F5000".into()], 4, 1);
+    lib.enable_changer_pr();
+    let topology = SimTopology::new();
+    topology.attach_changer(1, "/dev/sg7", &lib, 1, Some(PORT));
+    topology.attach_drive(1, "/dev/sg6", &lib, 0, 1, None);
+    let (listener, address) = bind_peer();
+    serve_discover(
+        listener,
+        DiscoverConfig::new(
+            1,
+            HashMap::new(),
+            Arc::new(QuantumDiscovery(Arc::new(topology.discovery_for(1)))),
+            Arc::new(BTreeSet::new),
+        ),
+    )
+    .unwrap();
+
+    let ready = fetch_discover(&address);
+    assert_eq!(ready.onboard_targets.len(), 1);
+    let target = &ready.onboard_targets[0];
+    assert_eq!(target.changer_serial, SERIAL);
+    assert_eq!(target.changer_target_port.as_deref(), Some(PORT));
+    let preflight = validate_preflight(
+        &ready,
+        &target.changer_serial,
+        target.changer_target_port.as_deref(),
+    )
+    .unwrap();
+    assert_eq!(preflight.drive_serials, ["C4431F5000"]);
+
+    let external_changer = lib.changer_as(99);
+    reservation::fence(&external_changer, ReservationKey::new(99, 1)).unwrap();
+    let blocked = fetch_discover(&address);
+    assert!(blocked.onboard_targets.is_empty());
+    let candidate = &blocked.candidates[0];
+    assert_eq!(candidate.changer_serial, SERIAL);
+    assert!(
+        candidate
+            .blocking_reasons
+            .iter()
+            .any(|reason| reason.code == "pr_occupied")
+    );
+    assert!(
+        candidate
+            .pr_status
+            .iter()
+            .any(|pr| pr.serial == SERIAL && pr.holder_key.is_some() && pr.holder_type == Some(3))
+    );
+    assert!(topology.command_log().iter().all(|(_, _, opcode)| {
+        !matches!(
+            *opcode,
+            opcode::PERSISTENT_RESERVE_OUT | opcode::MOVE_MEDIUM
+        )
+    }));
+}

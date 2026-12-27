@@ -21,8 +21,9 @@ use crate::daemon::executor::{DeviceKind, DeviceProvider, ManagedDevice};
 use crate::error::{Result, TapeError};
 use crate::scsi::device::{ScsiDevice, ScsiResult};
 use crate::scsi::inquiry::{
-    InquiryStandard, enumerate_sg_nodes, fc_target_port_for_device, normalize_fc_target_port,
-    read_unit_serial, read_unit_serial_checked, standard_inquiry, sysfs_device_unit_serial,
+    InquiryStandard, enumerate_sg_nodes, fc_target_port_for_device, is_sg_node,
+    normalize_fc_target_port, read_unit_serial, read_unit_serial_checked, standard_inquiry,
+    sysfs_device_unit_serial,
 };
 #[cfg(any(test, feature = "onboarding-test-fixtures"))]
 use crate::scsi::onboarding_test_fixture::SimLibrary;
@@ -211,6 +212,48 @@ pub struct NodeDiscoveryReport {
     pub unresolved_devices: Vec<UnresolvedDevicePath>,
 }
 
+/// 一条从 Linux sysfs 观测到的机械手路径，未发起主动设备探测。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisibleChangerPath {
+    pub device_path: String,
+    pub serial: Option<String>,
+    #[serde(default)]
+    pub serial_conflict: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<SgPathIdentity>,
+    pub vendor: String,
+    pub product: String,
+    pub fc_target_port: Option<String>,
+    pub lun: Option<u64>,
+}
+
+/// 节点内经设备身份核对的实时序列号缓存。空序列号表示身份存在冲突。
+pub type ChangerSerialHints = BTreeMap<String, (SgPathIdentity, Option<String>)>;
+
+impl VisibleChangerPath {
+    pub(crate) fn reconcile_serial(&mut self, hints: &ChangerSerialHints) {
+        if self.serial_conflict {
+            return;
+        }
+        let Some((_, verified)) = hints
+            .get(&self.device_path)
+            .filter(|(saved, _)| self.identity.as_ref() == Some(saved))
+        else {
+            return;
+        };
+        self.serial_conflict = verified.is_none()
+            || self
+                .serial
+                .as_ref()
+                .is_some_and(|serial| Some(serial) != verified.as_ref());
+        self.serial = if self.serial_conflict {
+            None
+        } else {
+            verified.clone()
+        };
+    }
+}
+
 /// A visible path whose serial could not be established during discovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnresolvedDevicePath {
@@ -269,6 +312,14 @@ impl DiscoveryFilter {
 /// 节点级只读设备发现抽象（Seam）。
 pub trait NodeDeviceDiscovery: Send + Sync {
     fn discover(&self, filter: &DiscoveryFilter) -> Result<NodeDiscoveryReport>;
+
+    fn visible_changers(&self, _deadline: Instant) -> Result<Vec<VisibleChangerPath>> {
+        Ok(Vec::new())
+    }
+
+    fn changer_serial_hints(&self) -> ChangerSerialHints {
+        BTreeMap::new()
+    }
 
     fn discover_until(
         &self,
@@ -822,8 +873,8 @@ fn open_targets_with_explicit_paths(
     Ok(found)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SgPathIdentity {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SgPathIdentity {
     device: PathBuf,
     sysfs_inode: u64,
     wwpn: std::result::Result<Option<String>, String>,
@@ -832,7 +883,10 @@ struct SgPathIdentity {
 
 impl SgPathIdentity {
     fn capture(path: &Path) -> Result<Self> {
-        let sysfs = Path::new("/sys");
+        Self::capture_in(Path::new("/sys"), path)
+    }
+
+    fn capture_in(sysfs: &Path, path: &Path) -> Result<Self> {
         let device = std::fs::canonicalize(
             sysfs
                 .join("class/scsi_generic")
@@ -2144,7 +2198,94 @@ impl SgNodeDiscovery {
     }
 }
 
+fn visible_changer_paths(
+    sysfs: &Path,
+    hints: &Mutex<SgSerialHints>,
+    deadline: Option<Instant>,
+) -> Result<Vec<VisibleChangerPath>> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(sysfs.join("class/scsi_generic"))? {
+        remaining_discovery_timeout(deadline, u32::MAX)?;
+        let entry = entry?;
+        let device_path = Path::new("/dev").join(entry.file_name());
+        if !is_sg_node(&device_path) {
+            continue;
+        }
+        let Ok(identity) = SgPathIdentity::capture_in(sysfs, &device_path) else {
+            continue;
+        };
+        if identity.peripheral_type != Some(PERIPHERAL_TYPE_CHANGER) {
+            continue;
+        }
+        let device = &identity.device;
+        let attr = |name| {
+            std::fs::read_to_string(device.join(name))
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        };
+        let verified_serial = hints
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&device_path, &identity);
+        let cached_serial = sysfs_device_unit_serial(device);
+        let serial_conflict = verified_serial.as_ref().is_some_and(|verified| {
+            cached_serial
+                .as_ref()
+                .is_some_and(|cached| verified.as_ref() != Some(cached))
+        });
+        let serial = if serial_conflict {
+            None
+        } else {
+            verified_serial.flatten().or(cached_serial)
+        };
+        let lun = device
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|hctl| hctl.rsplit_once(':'))
+            .and_then(|(_, lun)| lun.parse().ok());
+        let vendor = attr("vendor");
+        let product = attr("model");
+        if SgPathIdentity::capture_in(sysfs, &device_path).is_ok_and(|now| now == identity) {
+            paths.push(VisibleChangerPath {
+                device_path: device_path.display().to_string(),
+                serial,
+                serial_conflict,
+                vendor,
+                product,
+                fc_target_port: identity.wwpn.clone().ok().flatten(),
+                identity: Some(identity),
+                lun,
+            });
+        }
+    }
+    paths.sort_by(|a, b| a.device_path.cmp(&b.device_path));
+    Ok(paths)
+}
+
 impl NodeDeviceDiscovery for SgNodeDiscovery {
+    fn visible_changers(&self, deadline: Instant) -> Result<Vec<VisibleChangerPath>> {
+        visible_changer_paths(Path::new("/sys"), sg_serial_hints(), Some(deadline))
+    }
+
+    fn changer_serial_hints(&self) -> ChangerSerialHints {
+        let hints = sg_serial_hints()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        hints
+            .entries
+            .iter()
+            .filter_map(|(path, (identity, serial))| {
+                (identity.peripheral_type == Some(PERIPHERAL_TYPE_CHANGER)).then(|| {
+                    (
+                        path.display().to_string(),
+                        (identity.clone(), serial.clone()),
+                    )
+                })
+            })
+            .collect()
+    }
+
     fn discover(&self, filter: &DiscoveryFilter) -> Result<NodeDiscoveryReport> {
         Ok(discover_with_budget(
             sg_probe_targets()?,
@@ -3130,6 +3271,71 @@ impl NodeDeviceDiscovery for SimNodeDiscovery {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sysfs_lists_opaque_quantum_changer_without_an_sg_device_node() {
+        let root = std::env::temp_dir().join(format!("tape-visible-{}", uuid::Uuid::new_v4()));
+        let remote = "rport-15:0-10";
+        let port = root.join("class/fc_remote_ports").join(remote);
+        std::fs::create_dir_all(&port).unwrap();
+        std::fs::write(port.join("port_name"), "0x500308c4431f5001\n").unwrap();
+        for (sg, lun, device_type) in [("sg7", 1, 8), ("sg6", 0, 1)] {
+            let device = root
+                .join("devices/host15")
+                .join(remote)
+                .join(format!("target15:0:1/15:0:1:{lun}"));
+            std::fs::create_dir_all(&device).unwrap();
+            let entry = root.join("class/scsi_generic").join(sg);
+            std::fs::create_dir_all(&entry).unwrap();
+            std::os::unix::fs::symlink(&device, entry.join("device")).unwrap();
+            std::fs::write(device.join("type"), device_type.to_string()).unwrap();
+            std::fs::write(device.join("vendor"), "QUANTUM ").unwrap();
+            std::fs::write(device.join("model"), "Scalar i3-i6 ").unwrap();
+        }
+        let mut hints = Mutex::new(SgSerialHints::default());
+        let paths = visible_changer_paths(&root, &hints, None).unwrap();
+
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].device_path, "/dev/sg7");
+        assert_eq!(paths[0].serial, None);
+        assert_eq!(paths[0].vendor, "QUANTUM");
+        assert_eq!(paths[0].product, "Scalar i3-i6");
+        assert_eq!(
+            paths[0].fc_target_port.as_deref(),
+            Some("0x500308c4431f5001")
+        );
+        assert_eq!(paths[0].lun, Some(1));
+        let sg = PathBuf::from("/dev/sg7");
+        let identity = SgPathIdentity::capture_in(&root, &sg).unwrap();
+        let vpd = identity.device.join("vpd_pg80");
+        hints
+            .get_mut()
+            .unwrap()
+            .remember(sg, identity.clone(), Some("QTM-A".into()));
+        let verified = visible_changer_paths(&root, &hints, None).unwrap();
+        assert_eq!(verified[0].serial.as_deref(), Some("QTM-A"));
+
+        let mut parallel = paths[0].clone();
+        let wrong_identity = SgPathIdentity {
+            sysfs_inode: identity.sysfs_inode.wrapping_add(1),
+            ..identity.clone()
+        };
+        parallel.reconcile_serial(&BTreeMap::from([(
+            "/dev/sg7".to_owned(),
+            (wrong_identity, Some("QTM-WRONG".into())),
+        )]));
+        assert_eq!(parallel.serial, None);
+        parallel.reconcile_serial(&BTreeMap::from([(
+            "/dev/sg7".to_owned(),
+            (identity, Some("QTM-A".into())),
+        )]));
+        assert_eq!(parallel.serial.as_deref(), Some("QTM-A"));
+        std::fs::write(vpd, b"\x08\x80\x00\x05QTM-B").unwrap();
+        let conflicted = visible_changer_paths(&root, &hints, None).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(conflicted[0].serial, None);
+        assert!(conflicted[0].serial_conflict);
+    }
+
     #[cfg(feature = "fdb")]
     #[test]
     fn sg_drive_probe_checks_live_identity_once_and_rejects_changed_ports() {

@@ -502,9 +502,11 @@ FDB namespace 模式默认只读；显式提供 `--fdb-journal-dir` 才启用持
 
 生产配置按节点固定，带库按真实设备序列号绑定。`--fdb-metadata-readonly`、`--fdb-owner-readonly` 与 `--fdb-owner-writable` 分别对应不同服务能力。正常停止使用部署单位的 `systemctl stop tape-rs-physical.service`，由服务完成提交、退带和释放预留；停机宽限不是机械 CDB 超时。
 
-新增物理带库时，通过 `ltfsctl library discover` 只读发现候选物理带库，再用 `ltfsctl library onboard <CHANGER_SERIAL>` 提交幂等在线纳管并通过 `ltfsctl library onboard-status <CHANGER_SERIAL>` 查询进度与终态回执。部署步骤见[在线纳管物理带库](foundationdb.md#在线纳管物理带库)。
+新增物理带库时，通过 `ltfsctl library discover` 查看各节点可见的机械手与纳管候选，再用 `ltfsctl library onboard <CHANGER_SERIAL>` 提交幂等在线纳管并通过 `ltfsctl library onboard-status <CHANGER_SERIAL>` 查询进度与终态回执。部署步骤见[在线纳管物理带库](foundationdb.md#在线纳管物理带库)。
 
-脚本可使用 `ltfsctl library discover --json`。标准输出为一个 JSON 对象，包含候选库 `candidates` 和节点错误 `node_errors`。默认输出为表格。
+默认表格显示可见机械手、节点设备路径和探测状态。可见性来自 Linux sysfs，无需打开 SG 设备；序列号缺失时显示为未知。FDB 受管目录中的机械手显示为已纳管，未完成主动探测的机械手显示为待验证。各节点并发运行主动探测和 sysfs 枚举。主动探测失败时仍可返回该节点的 sysfs 观测。
+
+脚本可使用 `ltfsctl library discover --json`。JSON 保留 `candidates` 和 `node_errors`，并通过 `visible_changers` 返回 sysfs 观测（有记录时）。`candidates` 继续提供主动探测所得的未纳管候选库及纳管资格。主动探测仍受节点设备访问控制。表格的 PR 列以 `reserved` 标记预留持有者和类型，以 `registered` 标记只有注册键的设备，并将未验证状态标为 `unknown`。JSON `pr_status` 保留 `holder_key`、`holder_type` 和 `keys`。通过纳管预检的参数出现在 `onboard_targets` 中，可直接传给 `library onboard`。
 
 ## 常用操作流程
 

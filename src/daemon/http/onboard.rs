@@ -34,8 +34,8 @@ use crate::daemon::drive;
 use crate::daemon::executor::{DeviceCatalog, ExecRequest};
 use crate::daemon::file_service::{BatchPolicy, FileService};
 use crate::daemon::http::discover::{
-    self, BlockingReason, CandidateChangerPath, CandidateNodeVisibility, ClusterDiscoveryResponse,
-    DiscoverConfig,
+    self, BlockingReason, CandidateChangerPath, CandidateLibrary, CandidateNodeVisibility,
+    ClusterDiscoveryResponse, DiscoverConfig,
 };
 use crate::daemon::http::{DynamicLibraryRegistry, json_reply as reply};
 use crate::daemon::media_read::ReadStorageBudget;
@@ -105,7 +105,7 @@ impl OnboardConfig {
         mut discover: DiscoverConfig,
         node_tx: Sender<NodeInput>,
     ) -> Self {
-        if discover.authoritative_managed_serials.is_none() {
+        if !discover.has_authoritative_managed_inventory() {
             discover = discover.with_catalog(Arc::clone(&catalog));
         }
         Self {
@@ -367,6 +367,16 @@ fn validate_preflight_scope(
         });
     };
 
+    validate_candidate_preflight(discovery, candidate, requested_port, switching)
+}
+
+pub(super) fn validate_candidate_preflight(
+    discovery: &ClusterDiscoveryResponse,
+    candidate: &CandidateLibrary,
+    requested_port: Option<&str>,
+    switching: bool,
+) -> std::result::Result<ValidatedPreflight, PreflightFailure> {
+    let changer_serial = candidate.changer_serial.as_str();
     let has_per_path_dvcid = candidate.nodes.iter().any(|n| {
         n.changer_path_details
             .iter()
@@ -3935,6 +3945,8 @@ mod tests {
     fn wrap(candidate: CandidateLibrary) -> ClusterDiscoveryResponse {
         ClusterDiscoveryResponse {
             candidates: vec![candidate],
+            visible_changers: Vec::new(),
+            onboard_targets: Vec::new(),
             node_errors: Vec::new(),
             scanned_nodes: vec![1],
             unresolved_devices: BTreeMap::new(),
@@ -5366,6 +5378,8 @@ mod tests {
     fn preflight_rejects_missing_changer_with_412() {
         let empty = ClusterDiscoveryResponse {
             candidates: Vec::new(),
+            visible_changers: Vec::new(),
+            onboard_targets: Vec::new(),
             node_errors: Vec::new(),
             scanned_nodes: vec![1],
             unresolved_devices: BTreeMap::new(),

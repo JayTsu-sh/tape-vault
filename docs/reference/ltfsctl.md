@@ -890,7 +890,7 @@ Options:
 Usage: ltfsctl --endpoint <ENDPOINTS> library [OPTIONS] <COMMAND>
 
 Commands:
-  discover        跨节点只读发现候选物理带库
+  discover        跨节点只读发现可见机械手和纳管候选库
   onboard         显式提交整库在线纳管
   onboard-status  查询在线纳管状态
   shared-ie       只读查询物理库共享布局、预约和当前库存凭证，需要 -l 序列号
@@ -925,7 +925,7 @@ Options:
 
 ## ltfsctl library discover
 
-`ltfsctl library discover [--json | --jsonpp]` 只读查询候选物理带库、节点可见性、FC 多路径及 PR 状态。
+`ltfsctl library discover [--json | --jsonpp]` 只读查询可见机械手与纳管候选库。默认表格包含 sysfs 可见路径和探测状态。JSON 的 `candidates` 包含主动探测结果及 FC 路径、PR 和纳管资格。
 
 ## ltfsctl library onboard
 

@@ -65,6 +65,10 @@ ltfsctl -e NODE:7401 library onboard-status SERIAL
 
 纳管以一个 FDB 事务登记整库设备、空根目录和逐驱动器路由。Raft Leader 分页对账尚未确认登记的带库，并按原设备范围幂等补提。纳管回执进入 `online` 前，须取得原设备范围的 Raft 提交回执、观察时间在有效期内的机械手完整库存及同一核验轮次内的全部设备就绪证明。初次上线和逻辑带库资源分配采用同一库存有效期，上限为 90 秒。Raft 尚未确认全部驱动器的执行者就绪时，机械手继续等待。全部驱动器的执行者就绪后，多轮未在许可内收齐证明才报告核验超时并进入 `blocked`。实际设备不可见和隔离失败会记录各自的阻塞原因。新库已启用逻辑带库能力，首次确认 `online` 后方可分配驱动器、存储槽和 I/E 槽。owner 模式的 `/readyz` 对请求范围内尚未首次上线的已挂载带库返回 503，附带带库序列号和纳管阶段。创建逻辑带库及池后，可显式接入既有 LTFS 介质或初始化空白介质。资源划分见[逻辑带库说明](reference/logical-libraries.md)。
 
+发现表格会显示 sysfs 可见的机械手。没有序列号时，同一 FC 目标端口和 LUN 的观测可合并显示，仍需从设备读取真实序列号。设备路径、目标端口和 LUN 都不能作为 `onboard` 的序列号参数。只有主动探测得到的候选库能参加纳管校验。
+
+设备通过本轮纳管预检后，`library discover --json` 的 `onboard_targets` 会给出可提交的参数。将其中的 `changer_serial` 作为 `library onboard` 的位置参数，并在有 `changer_target_port` 时传入 `--changer-target-port`。提交时服务会再次校验硬件状态。已有外部预留等阻塞会保留在 `candidates[].blocking_reasons` 中。
+
 HTTP 发现入口为 `GET /admin/libraries/discover`。纳管提交和查询使用 `PUT /admin/libraries/{changer_serial}/onboarding` 与 `GET /admin/libraries/{changer_serial}/onboarding`。PUT 的 JSON 选项为 `name`、`changer_target_port` 和 `auto_resume`。PUT 对 `onboarding` 或 `blocked` 返回 202，对 `online` 返回 200。GET 对已登记记录返回 200。Rust SDK 对应 `FdbClient::onboard_library(serial, options)` 与 `FdbClient::onboard_library_status(serial)`。
 
 发现响应在顶层 `unresolved_devices` 中按节点 ID 保存身份仍待核验的路径。候选库的 `nodes[].node_id` 对应此表。混合使用 owner 端点和未提供发现接口的元数据端点时，客户端会继续尝试其余端点。

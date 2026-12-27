@@ -298,7 +298,7 @@ enum LibraryCmd {
         #[command(flatten)]
         output: inventory::ListOutput,
     },
-    /// 跨节点只读扫描尚未纳管的候选物理带库
+    /// 跨节点只读发现可见机械手和纳管候选库
     Discover {
         #[command(flatten)]
         output: inventory::ListOutput,

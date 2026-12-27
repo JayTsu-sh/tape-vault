@@ -9,17 +9,18 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::{Router, extract::State, response::Response, routing::get};
+use axum::{Router, extract::State, http::HeaderMap, response::Response, routing::get};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper_util::rt::TokioIo;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
 use crate::daemon::discovery::{
-    ChangerPathBinding, DiscoveredChanger, DiscoveredDrive, DiscoveryFilter, DrivePathBinding,
-    DynamicDeviceSpec, NodeDeviceDiscovery, NodeDiscoveryReport, PrObservation,
-    UnresolvedDevicePath, evaluate_changer_port_counts_with_errors, evaluate_drive_path_binding,
+    ChangerPathBinding, ChangerSerialHints, DiscoveredChanger, DiscoveredDrive, DiscoveryFilter,
+    DrivePathBinding, DynamicDeviceSpec, NodeDeviceDiscovery, NodeDiscoveryReport, PrObservation,
+    UnresolvedDevicePath, VisibleChangerPath, evaluate_changer_port_counts_with_errors,
+    evaluate_drive_path_binding,
 };
 
 use super::plain_json;
@@ -30,6 +31,8 @@ pub(super) const MAX_PEER_DISCOVERY_BODY_BYTES: usize = 4 * 1024 * 1024;
 const LOCAL_DISCOVERY_CONCURRENCY: usize = 8;
 const CLUSTER_DISCOVERY_CONCURRENCY: usize = 8;
 static CLUSTER_DISCOVERY_SCANS: Semaphore = Semaphore::const_new(CLUSTER_DISCOVERY_CONCURRENCY);
+static LOCAL_VISIBILITY_SCANS: Semaphore = Semaphore::const_new(LOCAL_DISCOVERY_CONCURRENCY);
+static CLUSTER_VISIBILITY_SCANS: Semaphore = Semaphore::const_new(CLUSTER_DISCOVERY_CONCURRENCY);
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
@@ -366,6 +369,10 @@ pub struct NodeDiscoveryError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterDiscoveryResponse {
     pub candidates: Vec<CandidateLibrary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visible_changers: Vec<VisibleChanger>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub onboard_targets: Vec<OnboardTarget>,
     pub node_errors: Vec<NodeDiscoveryError>,
     pub scanned_nodes: Vec<u64>,
     /// 身份未确认的路径按节点记录，候选库通过 node_id 引用。
@@ -374,15 +381,124 @@ pub struct ClusterDiscoveryResponse {
     pub warnings: Vec<String>,
 }
 
+/// 可直接提交给 library onboard 的本轮预检参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardTarget {
+    pub changer_serial: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changer_target_port: Option<String>,
+}
+
+/// 集群对可见机械手的观测，序列号来自 sysfs 缓存或同一 FC 路径的主动探测。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisibleChanger {
+    pub changer_serial: Option<String>,
+    pub serial_conflict: bool,
+    pub vendor: String,
+    pub product: String,
+    pub managed: Option<bool>,
+    pub paths: BTreeMap<u64, Vec<VisibleChangerLocation>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisibleChangerLocation {
+    pub device_path: String,
+    pub fc_target_port: Option<String>,
+    pub lun: Option<u64>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum VisibleChangerKey<'a> {
+    Serial(&'a str),
+    FcLun(&'a str, u64),
+    NodePath(u64, &'a str),
+}
+
+impl<'a> VisibleChangerKey<'a> {
+    fn for_path(node_id: u64, path: &'a VisibleChangerPath, serial: Option<&'a str>) -> Self {
+        if path.serial_conflict {
+            return Self::NodePath(node_id, &path.device_path);
+        }
+        match (serial, path.fc_target_port.as_deref(), path.lun) {
+            (Some(serial), _, _) => Self::Serial(serial),
+            (None, Some(wwpn), Some(lun)) => Self::FcLun(wwpn, lun),
+            (None, _, _) => Self::NodePath(node_id, &path.device_path),
+        }
+    }
+}
+
+fn aggregate_visible_changers<'a>(
+    reports: impl Iterator<Item = (u64, &'a [VisibleChangerPath])> + Clone,
+    managed_changers: Option<&BTreeSet<String>>,
+) -> Vec<VisibleChanger> {
+    let mut fc_serials = BTreeMap::<_, BTreeSet<_>>::new();
+    for (_, paths) in reports.clone() {
+        for path in paths {
+            if path.serial_conflict {
+                continue;
+            }
+            let (Some(port), Some(lun)) = (path.fc_target_port.as_deref(), path.lun) else {
+                continue;
+            };
+            let serials = fc_serials.entry((port, lun)).or_default();
+            serials.extend(path.serial.as_deref());
+        }
+    }
+
+    let mut changers = BTreeMap::new();
+    for (node_id, paths) in reports {
+        for path in paths {
+            let serial = if path.serial_conflict {
+                None
+            } else {
+                path.serial.as_deref().or_else(|| {
+                    let serials = fc_serials.get(&(path.fc_target_port.as_deref()?, path.lun?))?;
+                    if serials.len() == 1 {
+                        serials.first().copied()
+                    } else {
+                        None
+                    }
+                })
+            };
+            let changer = changers
+                .entry(VisibleChangerKey::for_path(node_id, path, serial))
+                .or_insert_with(|| VisibleChanger {
+                    changer_serial: serial.map(str::to_owned),
+                    serial_conflict: path.serial_conflict,
+                    vendor: path.vendor.clone(),
+                    product: path.product.clone(),
+                    managed: serial
+                        .zip(managed_changers)
+                        .map(|(serial, changers)| changers.contains(serial)),
+                    paths: BTreeMap::new(),
+                });
+            changer
+                .paths
+                .entry(node_id)
+                .or_default()
+                .push(VisibleChangerLocation {
+                    device_path: path.device_path.clone(),
+                    fc_target_port: path.fc_target_port.clone(),
+                    lun: path.lun,
+                });
+        }
+    }
+    changers.into_values().collect()
+}
+
 /// `GET /internal/discovery/local` 响应。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LocalDiscoveryResponse {
+pub struct LocalDiscoveryResponse<T = NodeDiscoveryReport> {
     pub node_id: u64,
-    pub report: NodeDiscoveryReport,
+    pub report: T,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub serial_hints: ChangerSerialHints,
 }
 
 /// 节点内部只读发现路径。
 pub const LOCAL_DISCOVERY_PATH: &str = "/internal/discovery/local";
+const LOCAL_VISIBILITY_PATH: &str = "/internal/discovery/visibility";
+const INCLUDE_SERIAL_HINTS_HEADER: &str = "x-tape-discovery-serial-hints";
 /// 集群聚合发现路径。
 pub const CLUSTER_DISCOVERY_PATH: &str = "/admin/libraries/discover";
 
@@ -390,6 +506,18 @@ pub const CLUSTER_DISCOVERY_PATH: &str = "/admin/libraries/discover";
 pub type AuthoritativeManagedSerialsFn = Arc<
     dyn Fn() -> Pin<Box<dyn Future<Output = std::result::Result<BTreeSet<String>, String>> + Send>>
         + Send
+        + Sync,
+>;
+
+struct ManagedDiscoveryInventory {
+    devices: BTreeSet<String>,
+    changers: BTreeSet<String>,
+}
+
+type ManagedDiscoveryInventoryFn = Arc<
+    dyn Fn() -> Pin<
+            Box<dyn Future<Output = std::result::Result<ManagedDiscoveryInventory, String>> + Send>,
+        > + Send
         + Sync,
 >;
 
@@ -403,7 +531,7 @@ pub struct DiscoverConfig {
     pub managed_serials: Arc<dyn Fn() -> BTreeSet<String> + Send + Sync>,
     /// 可选的权威已纳管设备序列号查询器。设置后，任何节点打开 `/dev/sg*` 之前必须先成功读取
     /// 并与本地已纳管序列号合并；若查询失败（如 FDB 不可达），则立即返回错误且禁止盲目探测设备。
-    pub authoritative_managed_serials: Option<AuthoritativeManagedSerialsFn>,
+    authoritative_managed_inventory: Option<ManagedDiscoveryInventoryFn>,
     pub node_timeout: Duration,
     pub local_scans: Arc<Semaphore>,
 }
@@ -426,10 +554,15 @@ impl DiscoverConfig {
             peers,
             discovery,
             managed_serials,
-            authoritative_managed_serials: None,
+            authoritative_managed_inventory: None,
             node_timeout: DEFAULT_NODE_DISCOVERY_TIMEOUT,
             local_scans: Arc::new(Semaphore::new(LOCAL_DISCOVERY_CONCURRENCY)),
         }
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(super) fn has_authoritative_managed_inventory(&self) -> bool {
+        self.authoritative_managed_inventory.is_some()
     }
 
     /// 注入自定义权威已纳管设备序列号异步查询器（供生产 FDB 或故障注入测试使用）。
@@ -437,26 +570,34 @@ impl DiscoverConfig {
         mut self,
         loader: AuthoritativeManagedSerialsFn,
     ) -> Self {
-        self.authoritative_managed_serials = Some(loader);
+        self.authoritative_managed_inventory = Some(Arc::new(move || {
+            let loaded = loader();
+            Box::pin(async move {
+                let devices = loaded.await?;
+                Ok(ManagedDiscoveryInventory {
+                    changers: devices.clone(),
+                    devices,
+                })
+            })
+        }));
         self
     }
 
     /// 绑定 FDB `ManagedCatalog`：每次本机扫描前先读取 `list_managed_libraries` 并与本地列表合并。
     #[cfg(feature = "fdb")]
     pub fn with_catalog(mut self, catalog: Arc<crate::managed_catalog::ManagedCatalog>) -> Self {
-        self.authoritative_managed_serials = Some(Arc::new(move || {
+        self.authoritative_managed_inventory = Some(Arc::new(move || {
             let catalog = Arc::clone(&catalog);
             Box::pin(async move {
                 let libs = catalog
                     .list_managed_libraries()
                     .await
                     .map_err(|e| format!("读取 FDB 受管带库清单失败：{e}"))?;
-                Ok(libs
-                    .into_iter()
-                    .flat_map(|lib| {
-                        std::iter::once(lib.changer_serial).chain(lib.drive_serials.into_iter())
-                    })
-                    .collect())
+                let changers: BTreeSet<_> =
+                    libs.iter().map(|lib| lib.changer_serial.clone()).collect();
+                let mut devices = changers.clone();
+                devices.extend(libs.into_iter().flat_map(|lib| lib.drive_serials));
+                Ok(ManagedDiscoveryInventory { devices, changers })
             })
         }));
         self
@@ -464,19 +605,29 @@ impl DiscoverConfig {
 
     /// 合并本地已纳管序列号与权威（FDB）已纳管序列号；权威查询失败时拒绝盲目探测。
     pub async fn resolve_managed_serials(&self) -> std::result::Result<BTreeSet<String>, String> {
-        let mut serials = (self.managed_serials)();
-        if let Some(loader) = &self.authoritative_managed_serials {
-            let authoritative = tokio::time::timeout(self.node_timeout, (loader)())
-                .await
-                .map_err(|_| {
-                    format!(
-                        "读取权威已纳管设备清单超过 {}ms 超时",
-                        self.node_timeout.as_millis()
-                    )
-                })??;
-            serials.extend(authoritative);
-        }
-        Ok(serials)
+        Ok(self.resolve_managed_inventory().await?.devices)
+    }
+
+    async fn resolve_managed_inventory(
+        &self,
+    ) -> std::result::Result<ManagedDiscoveryInventory, String> {
+        let local = (self.managed_serials)();
+        let Some(loader) = &self.authoritative_managed_inventory else {
+            return Ok(ManagedDiscoveryInventory {
+                changers: local.clone(),
+                devices: local,
+            });
+        };
+        let mut inventory = tokio::time::timeout(self.node_timeout, (loader)())
+            .await
+            .map_err(|_| {
+                format!(
+                    "读取权威受管设备清单超过 {}ms",
+                    self.node_timeout.as_millis()
+                )
+            })??;
+        inventory.devices.extend(local);
+        Ok(inventory)
     }
 }
 
@@ -490,6 +641,7 @@ pub fn discover_router(config: DiscoverConfig) -> Router {
     let state = Arc::new(DiscoverState { config });
     Router::new()
         .route(LOCAL_DISCOVERY_PATH, get(handle_local_discover))
+        .route(LOCAL_VISIBILITY_PATH, get(handle_local_visibility))
         .route(CLUSTER_DISCOVERY_PATH, get(handle_cluster_discover))
         .with_state(state)
 }
@@ -499,13 +651,21 @@ async fn run_local_discovery(
     filter: DiscoveryFilter,
     timeout: Duration,
     permit: OwnedSemaphorePermit,
-) -> std::result::Result<NodeDiscoveryReport, (&'static str, String)> {
+    include_serial_hints: bool,
+) -> std::result::Result<(NodeDiscoveryReport, ChangerSerialHints), (&'static str, String)> {
     // 将 permit 移入阻塞扫描闭包，确保即使外层 timeout 提前返回，
     // 许可也保持占用直到阻塞扫描真正退出，防止慢扫描无限堆积。
     let deadline = std::time::Instant::now() + timeout;
     let handle = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let result = discovery.discover_until(&filter, deadline);
+        let result = discovery.discover_until(&filter, deadline).map(|report| {
+            let hints = if include_serial_hints {
+                discovery.changer_serial_hints()
+            } else {
+                BTreeMap::new()
+            };
+            (report, hints)
+        });
         (std::time::Instant::now() < deadline, result)
     });
     match tokio::time::timeout_at(deadline.into(), handle).await {
@@ -519,7 +679,10 @@ async fn run_local_discovery(
     }
 }
 
-async fn handle_local_discover(State(state): State<Arc<DiscoverState>>) -> Response {
+async fn handle_local_discover(
+    State(state): State<Arc<DiscoverState>>,
+    headers: HeaderMap,
+) -> Response {
     let Ok(permit) = state.config.local_scans.clone().try_acquire_owned() else {
         return plain_json(
             503,
@@ -547,14 +710,16 @@ async fn handle_local_discover(State(state): State<Arc<DiscoverState>>) -> Respo
         filter,
         state.config.node_timeout,
         permit,
+        headers.contains_key(INCLUDE_SERIAL_HINTS_HEADER),
     )
     .await
     {
-        Ok(report) => plain_json(
+        Ok((report, serial_hints)) => plain_json(
             200,
             serde_json::to_value(LocalDiscoveryResponse {
                 node_id: state.config.local_node_id,
                 report,
+                serial_hints,
             })
             .expect("LocalDiscoveryResponse serializes"),
         ),
@@ -575,11 +740,42 @@ async fn handle_local_discover(State(state): State<Arc<DiscoverState>>) -> Respo
     }
 }
 
-async fn fetch_peer_discovery(
+async fn local_visibility(config: &DiscoverConfig) -> Option<Vec<VisibleChangerPath>> {
+    let permit = LOCAL_VISIBILITY_SCANS.try_acquire().ok()?;
+    let discovery = Arc::clone(&config.discovery);
+    let deadline = std::time::Instant::now() + config.node_timeout;
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        discovery.visible_changers(deadline)
+    });
+    tokio::time::timeout_at(deadline.into(), task)
+        .await
+        .ok()?
+        .ok()?
+        .ok()
+}
+
+async fn handle_local_visibility(State(state): State<Arc<DiscoverState>>) -> Response {
+    match local_visibility(&state.config).await {
+        Some(visible_changers) => plain_json(
+            200,
+            json!(LocalDiscoveryResponse {
+                node_id: state.config.local_node_id,
+                report: visible_changers,
+                serial_hints: BTreeMap::new(),
+            }),
+        ),
+        None => plain_json(503, json!({"error": "visibility_unavailable"})),
+    }
+}
+
+async fn fetch_peer_discovery<T: DeserializeOwned>(
     node_id: u64,
     endpoint: String,
     timeout: Duration,
-) -> std::result::Result<NodeDiscoveryReport, NodeDiscoveryError> {
+    path: &'static str,
+    include_serial_hints: bool,
+) -> std::result::Result<LocalDiscoveryResponse<T>, NodeDiscoveryError> {
     let err = |code: &str, message: String| NodeDiscoveryError {
         node_id,
         endpoint: Some(endpoint.clone()),
@@ -603,10 +799,14 @@ async fn fetch_peer_discovery(
             let _ = conn.await;
         });
 
-        let req = axum::http::Request::builder()
+        let mut req = axum::http::Request::builder()
             .method("GET")
-            .uri(LOCAL_DISCOVERY_PATH)
-            .header(axum::http::header::HOST, &endpoint)
+            .uri(path)
+            .header(axum::http::header::HOST, &endpoint);
+        if include_serial_hints {
+            req = req.header(INCLUDE_SERIAL_HINTS_HEADER, "1");
+        }
+        let req = req
             .body(axum::body::Body::empty())
             .map_err(|e| err("http_error", format!("构造请求失败：{e}")))?;
 
@@ -668,7 +868,7 @@ async fn fetch_peer_discovery(
                 ),
             ));
         }
-        let parsed: LocalDiscoveryResponse = serde_json::from_slice(&bytes).map_err(|e| {
+        let parsed: LocalDiscoveryResponse<T> = serde_json::from_slice(&bytes).map_err(|e| {
             err(
                 "invalid_response",
                 format!("解析节点 {endpoint} 响应失败：{e}"),
@@ -683,7 +883,7 @@ async fn fetch_peer_discovery(
                 ),
             ));
         }
-        Ok(parsed.report)
+        Ok(parsed)
     };
 
     match tokio::time::timeout(timeout, fut).await {
@@ -702,10 +902,12 @@ pub async fn collect_cluster_discovery(
     config: &DiscoverConfig,
     local_scans: &Arc<Semaphore>,
 ) -> ClusterDiscoveryResponse {
-    match collect_bounded(config, local_scans, &CLUSTER_DISCOVERY_SCANS).await {
+    match collect_bounded(config, local_scans, &CLUSTER_DISCOVERY_SCANS, true).await {
         Ok(response) => response,
         Err(message) => ClusterDiscoveryResponse {
             candidates: Vec::new(),
+            visible_changers: Vec::new(),
+            onboard_targets: Vec::new(),
             node_errors: vec![NodeDiscoveryError {
                 node_id: config.local_node_id,
                 endpoint: config.peers.get(&config.local_node_id).cloned(),
@@ -719,10 +921,11 @@ pub async fn collect_cluster_discovery(
     }
 }
 
+#[cfg(feature = "fdb")]
 pub(super) async fn try_collect_cluster_discovery(
     config: &DiscoverConfig,
 ) -> std::result::Result<ClusterDiscoveryResponse, &'static str> {
-    collect_bounded(config, &config.local_scans, &CLUSTER_DISCOVERY_SCANS).await
+    collect_bounded(config, &config.local_scans, &CLUSTER_DISCOVERY_SCANS, false).await
 }
 
 #[cfg(feature = "fdb")]
@@ -765,34 +968,129 @@ async fn collect_bounded(
     config: &DiscoverConfig,
     local_scans: &Arc<Semaphore>,
     cluster_scans: &Semaphore,
+    include_visibility: bool,
 ) -> std::result::Result<ClusterDiscoveryResponse, &'static str> {
-    let _cluster_permit = cluster_scans
+    let cluster_permit = cluster_scans
         .try_acquire()
         .map_err(|_| "集群设备发现并发已满，请稍后重试")?;
-    let managed_res = config.resolve_managed_serials().await;
+    let active = collect_active_discovery(config, local_scans, cluster_permit, include_visibility);
+    if !include_visibility {
+        return Ok(active.await.0);
+    }
+    let Ok(_visibility_permit) = CLUSTER_VISIBILITY_SCANS.try_acquire() else {
+        let (mut result, managed_changers, _) = active.await;
+        set_onboard_targets(&mut result, managed_changers.is_some());
+        result.warnings.push("集群 sysfs 机械手枚举并发已满".into());
+        return Ok(result);
+    };
+
+    let ((mut result, managed_changers, serial_hints), (mut visibility, warnings)) =
+        tokio::join!(active, collect_visibility(config));
+    result.warnings.extend(warnings);
+    for (node, paths) in &mut visibility {
+        if let Some(hints) = serial_hints.get(node) {
+            for path in paths {
+                path.reconcile_serial(hints);
+            }
+        }
+    }
+    result.visible_changers = aggregate_visible_changers(
+        visibility.iter().map(|(id, paths)| (*id, paths.as_slice())),
+        managed_changers.as_ref(),
+    );
+    set_onboard_targets(&mut result, managed_changers.is_some());
+    Ok(result)
+}
+
+fn set_onboard_targets(_discovery: &mut ClusterDiscoveryResponse, _managed_known: bool) {
+    #[cfg(feature = "fdb")]
+    if _managed_known {
+        use super::onboard::validate_candidate_preflight;
+
+        _discovery.onboard_targets = _discovery
+            .candidates
+            .iter()
+            .flat_map(|candidate| {
+                if let Ok(verified) =
+                    validate_candidate_preflight(_discovery, candidate, None, false)
+                {
+                    let port = verified.changer_target_port.filter(|port| {
+                        validate_candidate_preflight(_discovery, candidate, Some(port), false)
+                            .is_ok()
+                    });
+                    return vec![OnboardTarget {
+                        changer_serial: verified.changer_serial,
+                        changer_target_port: port,
+                    }];
+                }
+                candidate
+                    .changer_target_ports
+                    .iter()
+                    .filter_map(|port| {
+                        validate_candidate_preflight(_discovery, candidate, Some(port), false)
+                            .ok()
+                            .map(|verified| OnboardTarget {
+                                changer_serial: verified.changer_serial,
+                                changer_target_port: Some(port.clone()),
+                            })
+                    })
+                    .collect()
+            })
+            .collect();
+    }
+}
+
+async fn collect_active_discovery(
+    config: &DiscoverConfig,
+    local_scans: &Arc<Semaphore>,
+    _cluster_permit: SemaphorePermit<'_>,
+    include_visibility: bool,
+) -> (
+    ClusterDiscoveryResponse,
+    Option<BTreeSet<String>>,
+    BTreeMap<u64, ChangerSerialHints>,
+) {
     let mut reports = Vec::new();
     let mut errors = Vec::new();
     let node_id = config.local_node_id;
     let endpoint = config.peers.get(&node_id).cloned();
     let timeout = config.node_timeout;
     let mut scans = tokio::task::JoinSet::new();
+    for (&peer, address) in &config.peers {
+        if peer != node_id {
+            let address = address.clone();
+            scans.spawn(async move {
+                let report = fetch_peer_discovery(
+                    peer,
+                    address.clone(),
+                    timeout,
+                    LOCAL_DISCOVERY_PATH,
+                    include_visibility,
+                )
+                .await?;
+                Ok((peer, Some(address), report.report, report.serial_hints))
+            });
+        }
+    }
+    let managed_res = config.resolve_managed_inventory().await;
     match &managed_res {
         Ok(managed) => match local_scans.clone().try_acquire_owned() {
             Ok(permit) => {
                 let discovery = Arc::clone(&config.discovery);
                 let filter = DiscoveryFilter {
-                    managed_serials: managed.clone(),
+                    managed_serials: managed.devices.clone(),
                 };
                 scans.spawn(async move {
-                    let report = run_local_discovery(discovery, filter, timeout, permit)
-                        .await
-                        .map_err(|(code, message)| NodeDiscoveryError {
-                            node_id,
-                            endpoint: endpoint.clone(),
-                            code: code.to_owned(),
-                            message,
-                        })?;
-                    Ok((node_id, endpoint, report))
+                    let (report, hints) =
+                        run_local_discovery(discovery, filter, timeout, permit, include_visibility)
+                            .await
+                            .map_err(|(code, message)| NodeDiscoveryError {
+                                node_id,
+                                endpoint: endpoint.clone(),
+                                code: code.to_owned(),
+                                message,
+                            })?;
+                    Ok((node_id, endpoint, report, hints))
                 });
             }
             Err(_) => errors.push(NodeDiscoveryError {
@@ -809,18 +1107,15 @@ async fn collect_bounded(
             message: message.clone(),
         }),
     }
-    for (&peer, address) in &config.peers {
-        if peer != node_id {
-            let address = address.clone();
-            scans.spawn(async move {
-                let report = fetch_peer_discovery(peer, address.clone(), timeout).await?;
-                Ok((peer, Some(address), report))
-            });
-        }
-    }
+    let mut serial_hints = BTreeMap::new();
     while let Some(result) = scans.join_next().await {
         match result {
-            Ok(Ok(report)) => reports.push(report),
+            Ok(Ok((node, endpoint, report, hints))) => {
+                reports.push((node, endpoint, report));
+                if include_visibility && !hints.is_empty() {
+                    serial_hints.insert(node, hints);
+                }
+            }
             Ok(Err(error)) => errors.push(error),
             Err(join_err) => errors.push(NodeDiscoveryError {
                 node_id: 0,
@@ -833,7 +1128,10 @@ async fn collect_bounded(
     // Completion order is independent of the stable per-node presentation order.
     reports.sort_by_key(|(node, _, _)| *node);
     errors.sort_by_key(|error| error.node_id);
-    let managed = managed_res.unwrap_or_else(|_| (config.managed_serials)());
+    let (managed, managed_changers) = match managed_res {
+        Ok(inventory) => (inventory.devices, Some(inventory.changers)),
+        Err(_) => ((config.managed_serials)(), None),
+    };
     let invalid_ie: BTreeSet<_> = reports
         .iter()
         .flat_map(|(_, _, report)| &report.changers)
@@ -851,11 +1149,66 @@ async fn collect_bounded(
             });
         }
     }
-    Ok(result)
+    (result, managed_changers, serial_hints)
+}
+
+async fn collect_visibility(
+    config: &DiscoverConfig,
+) -> (BTreeMap<u64, Vec<VisibleChangerPath>>, Vec<String>) {
+    let mut requests = tokio::task::JoinSet::new();
+    for (&node, address) in &config.peers {
+        if node == config.local_node_id {
+            continue;
+        }
+        let address = address.clone();
+        let timeout = config.node_timeout;
+        requests.spawn(async move {
+            fetch_peer_discovery(node, address, timeout, LOCAL_VISIBILITY_PATH, false)
+                .await
+                .map(|response| (node, response.report))
+        });
+    }
+    let mut visibility = BTreeMap::new();
+    let mut warnings = BTreeMap::new();
+    match local_visibility(config).await {
+        Some(paths) => {
+            visibility.insert(config.local_node_id, paths);
+        }
+        None => {
+            warnings.insert(config.local_node_id, "本机 sysfs 机械手枚举未完成".into());
+        }
+    }
+    while let Some(result) = requests.join_next().await {
+        match result {
+            Ok(Ok((node, paths))) => {
+                visibility.insert(node, paths);
+            }
+            Ok(Err(error)) => {
+                warnings.insert(
+                    error.node_id,
+                    format!(
+                        "节点 {} sysfs 机械手枚举未完成 [{}]",
+                        error.node_id, error.code
+                    ),
+                );
+            }
+            Err(error) => {
+                warnings.insert(0, format!("sysfs 机械手枚举任务异常中断：{error}"));
+            }
+        }
+    }
+    (visibility, warnings.into_values().collect())
 }
 
 async fn handle_cluster_discover(State(state): State<Arc<DiscoverState>>) -> Response {
-    match try_collect_cluster_discovery(&state.config).await {
+    match collect_bounded(
+        &state.config,
+        &state.config.local_scans,
+        &CLUSTER_DISCOVERY_SCANS,
+        true,
+    )
+    .await
+    {
         Ok(response) => plain_json(
             200,
             serde_json::to_value(response).expect("ClusterDiscoveryResponse serializes"),
@@ -1646,6 +1999,8 @@ pub fn aggregate_cluster_discovery(
 
     ClusterDiscoveryResponse {
         candidates,
+        visible_changers: Vec::new(),
+        onboard_targets: Vec::new(),
         node_errors,
         scanned_nodes,
         unresolved_devices,
@@ -1769,6 +2124,70 @@ mod tests {
             fc_target_ports: Vec::new(),
             multipath_ambiguous: false,
             pr,
+        }
+    }
+
+    #[test]
+    fn verified_fc_identity_links_a_serialless_visible_changer_to_its_candidate() {
+        let port = "0x500308c4431f5001";
+        let visible = |dev: &str, lun| VisibleChangerPath {
+            device_path: dev.into(),
+            serial: None,
+            serial_conflict: false,
+            identity: None,
+            vendor: "QUANTUM".into(),
+            product: "Scalar i3-i6".into(),
+            fc_target_port: Some(port.into()),
+            lun: Some(lun),
+        };
+        let node1 = [VisibleChangerPath {
+            serial: Some("QTM-LIB-123".into()),
+            ..visible("/dev/sg7", 1)
+        }];
+        let node2 = [
+            visible("/dev/sg3", 1),
+            visible("/dev/sg9", 2),
+            VisibleChangerPath {
+                serial_conflict: true,
+                ..visible("/dev/sg11", 1)
+            },
+        ];
+        let changers = aggregate_visible_changers(
+            [(1, node1.as_slice()), (2, node2.as_slice())].into_iter(),
+            Some(&BTreeSet::new()),
+        );
+        assert_eq!(changers.len(), 3);
+        assert_eq!(changers[0].changer_serial.as_deref(), Some("QTM-LIB-123"));
+        assert_eq!(changers[0].paths[&2][0].device_path, "/dev/sg3");
+        assert_eq!(changers[1].changer_serial, None);
+        assert_eq!(changers[1].paths[&2][0].device_path, "/dev/sg9");
+        assert_eq!(changers[2].changer_serial, None);
+        assert!(changers[2].serial_conflict);
+    }
+
+    #[test]
+    fn managed_status_uses_the_authoritative_changer_serials() {
+        let paths = [VisibleChangerPath {
+            device_path: "/dev/sg7".into(),
+            serial: Some("SERIAL".into()),
+            serial_conflict: false,
+            identity: None,
+            vendor: "QUANTUM".into(),
+            product: "Scalar i3-i6".into(),
+            fc_target_port: None,
+            lun: Some(1),
+        }];
+        let managed_changers = BTreeSet::from(["SERIAL".into()]);
+        for (registered_changers, expected) in [
+            (Some(&managed_changers), Some(true)),
+            (Some(&BTreeSet::new()), Some(false)),
+            (None, None),
+        ] {
+            let changers = aggregate_visible_changers(
+                [(1, paths.as_slice())].into_iter(),
+                registered_changers,
+            );
+            assert_eq!(changers[0].managed, expected);
         }
     }
 
@@ -2362,6 +2781,7 @@ mod tests {
             DiscoveryFilter::default(),
             Duration::from_millis(40),
             permit,
+            false,
         )
         .await
         .unwrap_err();
@@ -2415,20 +2835,27 @@ mod tests {
             config: config.clone(),
         });
         assert_eq!(
-            handle_local_discover(State(state.clone())).await.status(),
+            handle_local_discover(State(state.clone()), HeaderMap::new())
+                .await
+                .status(),
             503
         );
         assert!(
-            collect_bounded(&config, &config.local_scans, &cluster_scans)
+            collect_bounded(&config, &config.local_scans, &cluster_scans, true)
                 .await
                 .is_err()
         );
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         drop(local);
         drop(cluster);
-        assert_eq!(handle_local_discover(State(state)).await.status(), 200);
+        assert_eq!(
+            handle_local_discover(State(state), HeaderMap::new())
+                .await
+                .status(),
+            200
+        );
         assert!(
-            collect_bounded(&config, &config.local_scans, &cluster_scans)
+            collect_bounded(&config, &config.local_scans, &cluster_scans, true)
                 .await
                 .is_ok()
         );
