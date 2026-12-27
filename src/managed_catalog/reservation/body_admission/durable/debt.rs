@@ -1354,6 +1354,15 @@ pub(super) async fn load_ordered_group_with_frontier(
     tr: &Transaction,
     leader: &ActiveFileIntent,
 ) -> Result<Option<(Vec<(DurableBodyEvidence, IndexDebt)>, bool)>> {
+    load_original_group_manifest_at::<true>(tr, leader).await
+}
+
+/// Decode the original immutable member manifest. The caller must also check
+/// its live or historical frontier context before using it as authority.
+async fn load_original_group_manifest_at<const CHECK_FRONTIER: bool>(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+) -> Result<Option<(Vec<(DurableBodyEvidence, IndexDebt)>, bool)>> {
     #[cfg(test)]
     directory_overlay::count_group_load();
     let key = group_key(leader);
@@ -1483,7 +1492,7 @@ pub(super) async fn load_ordered_group_with_frontier(
     if group[0].0.admission.frontier_group && version != FRONTIER_GROUP_MANIFEST {
         return Err(corrupt());
     }
-    if version == FRONTIER_GROUP_MANIFEST {
+    if CHECK_FRONTIER && version == FRONTIER_GROUP_MANIFEST {
         frontier::require_at(tr, &refs).await?;
     }
     Ok(Some((group, version == FRONTIER_GROUP_MANIFEST)))
@@ -1537,6 +1546,115 @@ impl PublishedDeferredGroup {
     }
     pub(crate) fn reservation(&self) -> crate::scsi::reservation::ReservationKey {
         self.reservation
+    }
+}
+
+/// Immutable ordinary prefix of the isolated two-kind frontier. The exact
+/// singleton original live value is reconstructed from published member
+/// proofs and the original history; the caller verifies the actual mixed
+/// envelope and complete admission/claim union separately.
+#[cfg(test)]
+pub(in crate::managed_catalog::reservation::body_admission) struct MixedOrdinary {
+    pub(crate) published: PublishedDeferredGroup,
+    pub(crate) admissions: Vec<BodyAppendAdmission>,
+    pub(crate) original_live: Vec<u8>,
+}
+
+#[cfg(test)]
+impl PublishedDeferredGroup {
+    pub(in crate::managed_catalog::reservation::body_admission) fn leader(
+        &self,
+    ) -> &ActiveFileIntent {
+        &self.leader
+    }
+}
+
+#[cfg(test)]
+impl MixedOrdinary {
+    pub(in crate::managed_catalog::reservation::body_admission) async fn load_at(
+        tr: &Transaction,
+        leader: &ActiveFileIntent,
+        shared_files: usize,
+        shared_bytes: u64,
+        shared_debt_bytes: usize,
+    ) -> Result<Self> {
+        let Some((members, true)) = load_original_group_manifest_at::<false>(tr, leader).await?
+        else {
+            return Err(CatalogError::Incomplete);
+        };
+        let first = &members[0].0.admission;
+        if !first.frontier_group
+            || first.original != *leader
+            || members.iter().any(|(proof, debt)| {
+                let admission = &proof.admission;
+                admission.batch != first.batch
+                    || admission.paged_group
+                    || admission.original.expected_version.is_some()
+                    || debt.added_files() != 1
+                    || debt.after_uid.checked_sub(debt.before_uid) != Some(1)
+            })
+            || tr
+                .get(&super::record_key_for(leader, 13), false)
+                .await?
+                .is_some()
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        let refs = members
+            .iter()
+            .map(|(proof, debt)| (proof, debt))
+            .collect::<Vec<_>>();
+        let original_live = frontier::require_mixed_prefix_at(
+            tr,
+            &refs,
+            shared_files,
+            shared_bytes,
+            shared_debt_bytes,
+        )
+        .await?;
+        let window = requests::window(tr, leader.namespace).await?;
+        for (proof, debt) in &refs {
+            checkpoint::require_published_at(tr, proof, debt, leader.namespace, Some(window))
+                .await?;
+        }
+        first
+            .require_current(
+                tr,
+                leader,
+                active_volume::observed_at(tr, &leader.library_serial, leader.volume_id)
+                    .await?
+                    .1,
+            )
+            .await?;
+        let index = first.index;
+        Ok(Self {
+            published: PublishedDeferredGroup {
+                leader: leader.clone(),
+                base: crate::ltfs::volume::CommittedIndexConstruct {
+                    volume_uuid: index.volume_uuid,
+                    generation: index.generation,
+                    location: index.location,
+                    sha256: index.sha256,
+                    incremental: index.incremental,
+                },
+                end: members.last().unwrap().0.admission.end_block,
+                files: members.len(),
+                bytes: members
+                    .iter()
+                    .try_fold(0u64, |total, (proof, _)| {
+                        total.checked_add(proof.admission.original.expected_size)
+                    })
+                    .ok_or(CatalogError::Invalid("混合前沿容量溢出"))?,
+                source: ordered_source_proof(&refs)?,
+                after: members.last().unwrap().1.after_view,
+                reservation: first.reservation,
+            },
+            admissions: members
+                .into_iter()
+                .map(|(proof, _)| proof.admission)
+                .collect(),
+            original_live,
+        })
     }
 }
 

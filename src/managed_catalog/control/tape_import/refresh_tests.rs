@@ -2476,6 +2476,12 @@ fn unpublished_frontier_recovers_original_after_writer_rebind() {
 }
 
 #[test]
+#[ignore = "隔离 FDB；普通前沿和共享原组的原子准入与未发令取消"]
+fn mixed_frontier_admission_restores_exact_original_on_cancel() {
+    run_body_fixture(BodyCase::MixedFrontier);
+}
+
+#[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，两个原组的共同物理检查点"]
 fn common_checkpoint_hot_two_original_groups() {
     run_body_fixture(BodyCase::CommonHot);
@@ -2579,6 +2585,7 @@ enum BodyCase {
     LargeInterrupted,
     DigestRetry,
     ExactShortProof(usize, Option<u8>),
+    MixedFrontier,
     CommonHot,
     CommonDpFull,
     CommonCold,
@@ -2749,6 +2756,7 @@ async fn run_body_execution(case: BodyCase) {
             | BodyCase::LargeInterrupted
             | BodyCase::DigestRetry
             | BodyCase::ExactShortProof(_, _)
+            | BodyCase::MixedFrontier
             | BodyCase::CommonHot
             | BodyCase::CommonDpFull
             | BodyCase::CommonCold
@@ -9568,6 +9576,7 @@ async fn run_body_execution(case: BodyCase) {
                 BodyCase::LegacyCompanion => DeferredManifestFormat::Companion,
                 BodyCase::Frontier
                 | BodyCase::FrontierUnpublished
+                | BodyCase::MixedFrontier
                 | BodyCase::CommonHot
                 | BodyCase::CommonDpFull
                 | BodyCase::CommonCold
@@ -10116,6 +10125,255 @@ async fn run_body_execution(case: BodyCase) {
                     c.publish_deferred_group(&intents[0]).await.unwrap(),
                     vec![PublishOutcome::Applied(1); member_count]
                 );
+                if case == BodyCase::MixedFrontier {
+                    use crate::managed_catalog::shared_records::{
+                        PackedSharedRecords, SharedRecordPlan, SharedTail,
+                    };
+                    let prior = c.published_deferred_group(&intents[0], route, epoch, reservation).await.unwrap();
+                    let start = volume.next_deferred_body_start(&prior).unwrap();
+                    let original = c.fixture_live_frontier(&intents[0]).await.unwrap().unwrap();
+                    let history = c.fixture_group_frontier(&intents[0]).await.unwrap();
+                    let bodies = [vec![0x11; 412 << 10], vec![0x22; 150 << 10]];
+                    let mut shared = Vec::new();
+                    for (index, body) in bodies.iter().enumerate() {
+                        shared.push(c.prepare_active_upload(&serial, route, epoch, barcode, &ActiveUploadSpec {
+                            pool_id: pool.id, path: format!("/mixed-shared-{index}").into_bytes(),
+                            operation_id: Uuid::new_v4(), expected_version: None, size: body.len() as u64,
+                            digest: ContentDigest::Sha256(Sha256::digest(body).into()),
+                        }).await.unwrap());
+                    }
+                    let plan = SharedRecordPlan::new(route, Uuid::new_v4(), &start, &shared, SharedTail::ZeroPadded).unwrap();
+                    let budget = plan.storage_bytes();
+                    let packed = PackedSharedRecords::fill(plan, bodies.iter().map(Vec::as_slice), budget).unwrap();
+                    let writer_key = [PREFIX, b"drive-write-owner/1/", namespace.as_bytes(), volume_id.as_bytes()].concat();
+                    let remaining = || async {
+                        let tr = c.db.create_trx().unwrap();
+                        let writer: serde_json::Value = serde_json::from_slice(&tr.get(&writer_key, false).await.unwrap().unwrap()).unwrap();
+                        writer["space"]["remaining"].as_u64().unwrap()
+                    };
+                    let before_space = remaining().await;
+                    let commands = device.command_log();
+                    let original_guard = volume.guarded_execution();
+                    device.fixture_set_execution_guard(None);
+                    assert!(c.reserve_mixed_shared_records(&volume, &prior, &packed).await.is_err());
+                    device.fixture_set_execution_guard(original_guard);
+                    c.fixture_toggle_deferred_digest_page(&intents[0]).await.unwrap();
+                    assert!(c.reserve_mixed_shared_records(&volume, &prior, &packed).await.is_err());
+                    c.fixture_toggle_deferred_digest_page(&intents[0]).await.unwrap();
+                    let payload = [0x44];
+                    let mut too_many = shared.clone();
+                    while intents.len() + too_many.len() <= crate::managed_catalog::MAX_DEFERRED_GROUP_FILES {
+                        too_many.push(c.prepare_active_upload(&serial, route, epoch, barcode, &ActiveUploadSpec {
+                            pool_id: pool.id, path: format!("/mixed-over-budget-{}", too_many.len()).into_bytes(),
+                            operation_id: Uuid::new_v4(), expected_version: None, size: 1,
+                            digest: ContentDigest::Sha256(Sha256::digest(payload).into()),
+                        }).await.unwrap());
+                    }
+                    let large = SharedRecordPlan::new(route, Uuid::new_v4(), &start, &too_many, SharedTail::ZeroPadded).unwrap();
+                    let large_budget = large.storage_bytes();
+                    let large = PackedSharedRecords::fill(large, bodies.iter().map(Vec::as_slice).chain(std::iter::repeat_n(payload.as_slice(), too_many.len() - bodies.len())), large_budget).unwrap();
+                    assert!(c.reserve_mixed_shared_records(&volume, &prior, &large).await.is_err());
+                    assert_eq!(remaining().await, before_space);
+                    for intent in &too_many {
+                        assert!(c.active_file_attempt(&intent.request(), route).await.unwrap().is_none());
+                    }
+                    // Candidate preflight read the old committed count.
+                    // Both groups must fit the current pool policy atomically.
+                    let pool_key = crate::managed_catalog::control::pool_key(namespace, pool.id);
+                    let tr = c.db.create_trx().unwrap();
+                    let saved_pool = tr.get(&pool_key, false).await.unwrap().unwrap().to_vec();
+                    let mut limited_pool = crate::managed_catalog::control::decode_pool(pool.id, &saved_pool).unwrap();
+                    let exact_limit = active_volume::file_count_at(&tr, &serial, volume_id).await.unwrap() + (intents.len() + shared.len()) as u64;
+                    limited_pool.file_limit = exact_limit - 1;
+                    tr.set(&pool_key, &crate::managed_catalog::control::encode_pool(&limited_pool));
+                    tr.commit().await.unwrap();
+                    assert!(c.reserve_mixed_shared_records(&volume, &prior, &packed).await.is_err());
+                    assert_eq!(remaining().await, before_space);
+                    let tr = c.db.create_trx().unwrap();
+                    limited_pool.file_limit = exact_limit;
+                    tr.set(&pool_key, &crate::managed_catalog::control::encode_pool(&limited_pool));
+                    tr.commit().await.unwrap();
+                    c.reserve_mixed_shared_records(&volume, &prior, &packed).await.unwrap();
+                    // Lowering the limit cannot strand the exact unissued original.
+                    let tr = c.db.create_trx().unwrap();
+                    limited_pool.file_limit = exact_limit - 1;
+                    tr.set(&pool_key, &crate::managed_catalog::control::encode_pool(&limited_pool));
+                    tr.commit().await.unwrap();
+                    c.reserve_mixed_shared_records(&volume, &prior, &packed).await.unwrap();
+                    assert_eq!(device.command_log(), commands);
+                    assert_eq!(remaining().await, before_space - (1 << 20));
+                    for intent in &shared {
+                        assert_eq!(c.active_file_attempt(&intent.request(), route).await.unwrap(), Some(intent.clone()));
+                    }
+                    let changed_plan = SharedRecordPlan::new(route, packed.plan().group(), &start, &shared, SharedTail::Short).unwrap();
+                    let changed_budget = changed_plan.storage_bytes();
+                    let changed = PackedSharedRecords::fill(changed_plan, bodies.iter().map(Vec::as_slice), changed_budget).unwrap();
+                    assert!(c.reserve_mixed_shared_records(&volume, &prior, &changed).await.is_err());
+                    assert!(c.cancel_mixed_shared_records(&intents[0], &changed).await.is_err());
+                    let mixed = c.fixture_live_frontier(&intents[0]).await.unwrap().unwrap();
+                    assert_ne!(mixed, original);
+                    assert_eq!(c.fixture_group_frontier(&intents[0]).await.unwrap(), history);
+                    assert!(c.published_deferred_group(&intents[0], route, epoch, reservation).await.is_err());
+                    assert!(c.pending_deferred_body(&serial, route, epoch, volume_id, reservation).await.is_err());
+                    assert!(c.pending_deferred_shared_records(&serial, route, epoch, volume_id, reservation).await.is_err());
+                    assert!(c.reserve_deferred_shared_records(&mut volume, &packed).await.is_err());
+                    assert!(c.cancel_deferred_shared_records(&packed).await.is_err());
+                    for intent in &shared {
+                        assert!(c.cancel_active_file_reservation(intent).await.is_err());
+                    }
+                    assert!(c.begin_shared_execution(&packed).await.is_err());
+                    assert!(c.fixture_deferred_shared_lose_issue_reply(&volume, &packed).await.is_err());
+                    let next = new_group(route, Uuid::new_v4(), &start, &too_many[2]).unwrap();
+                    assert!(c.reserve_active_deferred_group(std::slice::from_ref(&next)).await.is_err());
+                    assert!(Box::pin(c.checkpoint_published_deferred_body(&intents[0], route, epoch, reservation, &device)).await.is_err());
+                    // Either surviving exclusion must stop ordinary recovery.
+                    let mut pending_key = key(BODY_LAYOUT_KIND);
+                    pending_key.extend_from_slice(namespace.as_bytes());
+                    pending_key.push(10);
+                    pending_key.extend_from_slice(volume_id.as_bytes());
+                    pending_key.extend_from_slice(packed.plan().group().as_bytes());
+                    let tr = c.db.create_trx().unwrap();
+                    let pending_value = tr.get(&pending_key, false).await.unwrap().unwrap().to_vec();
+                    tr.clear(&pending_key);
+                    tr.commit().await.unwrap();
+                    assert!(c.fixture_validate_group_manifest(&intents[0]).await.is_err());
+                    assert!(c.cancel_mixed_shared_records(&intents[0], &packed).await.is_err());
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&pending_key, &pending_value);
+                    tr.clear(&mixed.0);
+                    tr.commit().await.unwrap();
+                    assert!(c.pending_deferred_body(&serial, route, epoch, volume_id, reservation).await.is_err());
+                    assert!(c.cancel_mixed_shared_records(&intents[0], &packed).await.is_err());
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&mixed.0, &mixed.1);
+                    tr.commit().await.unwrap();
+                    // Canonically changed Q permit with an identical intent.
+                    for intent in [&intents[0], &shared[0]] {
+                        let q = [requests::epoch_prefix(b'0', namespace, intent.request_epoch), intent.operation_id.as_bytes().to_vec()].concat();
+                        let tr = c.db.create_trx().unwrap();
+                        let saved = tr.get(&q, false).await.unwrap().unwrap().to_vec();
+                        let (_, permit) = crate::managed_catalog::reservation::decode(&saved, namespace, intent.request_epoch, intent.operation_id).unwrap();
+                        let replacement = crate::managed_catalog::reservation::encode(intent, (permit + 1) % 64);
+                        tr.set(&q, &replacement);
+                        tr.commit().await.unwrap();
+                        assert!(c.reserve_mixed_shared_records(&volume, &prior, &packed).await.is_err());
+                        assert!(c.cancel_mixed_shared_records(&intents[0], &packed).await.is_err());
+                        let tr = c.db.create_trx().unwrap();
+                        tr.set(&q, &saved);
+                        tr.commit().await.unwrap();
+                    }
+                    // A lost writer row removes authority even though every
+                    // original member and physical witness is still available.
+                    let tr = c.db.create_trx().unwrap();
+                    let saved_writer = tr.get(&writer_key, false).await.unwrap().unwrap().to_vec();
+                    tr.clear(&writer_key);
+                    tr.commit().await.unwrap();
+                    assert!(c.reserve_mixed_shared_records(&volume, &prior, &packed).await.is_err());
+                    assert!(c.cancel_mixed_shared_records(&intents[0], &packed).await.is_err());
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&writer_key, &saved_writer);
+                    tr.commit().await.unwrap();
+                    // Unknown issue is incompatible with exact unissued rollback.
+                    let issued = [PREFIX, b"shared-deferred/1/issued/", namespace.as_bytes(), volume_id.as_bytes(), packed.plan().group().as_bytes()].concat();
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&issued, b"unknown");
+                    tr.commit().await.unwrap();
+                    assert!(c.cancel_mixed_shared_records(&intents[0], &packed).await.is_err());
+                    assert!(c.reserve_mixed_shared_records(&volume, &prior, &packed).await.is_err());
+                    let tr = c.db.create_trx().unwrap();
+                    tr.clear(&issued);
+                    tr.commit().await.unwrap();
+                    assert_eq!(c.fixture_live_frontier(&intents[0]).await.unwrap().unwrap(), mixed);
+                    assert_eq!(remaining().await, before_space - (1 << 20));
+                    c.cancel_mixed_shared_records(&intents[0], &packed).await.unwrap();
+                    c.cancel_mixed_shared_records(&intents[0], &packed).await.unwrap();
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&issued, b"unknown");
+                    tr.commit().await.unwrap();
+                    assert!(c.cancel_mixed_shared_records(&intents[0], &packed).await.is_err());
+                    let tr = c.db.create_trx().unwrap();
+                    tr.clear(&issued);
+                    tr.commit().await.unwrap();
+                    // A cancellation receipt cannot hide its resurrected
+                    // original exclusion or a surviving original claim.
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&mixed.0, &mixed.1);
+                    tr.commit().await.unwrap();
+                    assert!(c.cancel_mixed_shared_records(&intents[0], &packed).await.is_err());
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&original.0, &original.1);
+                    tr.commit().await.unwrap();
+                    let member = &shared[0];
+                    let claim = [member.request_epoch.to_be_bytes().as_slice(), member.operation_id.as_bytes()].concat();
+                    let reverse = [crate::managed_catalog::reservation::volume_prefix(volume_id, member.volume_generation), claim.clone()].concat();
+                    let upgraded = [crate::managed_catalog::reservation::upgraded_prefix(volume_id, member.volume_generation), claim.clone()].concat();
+                    let admission = [pending_key[..pending_key.len() - 16].to_vec(), claim.clone()].concat();
+                    let publication = [key(BODY_LAYOUT_KIND), namespace.as_bytes().to_vec(), vec![14], volume_id.as_bytes().to_vec(), claim.clone()].concat();
+                    let receipt = upload_receipts::record_key(namespace, member.request_epoch, member.operation_id);
+                    for (key, value) in [
+                        (crate::managed_catalog::reservation::path_key_for(namespace, member.parent, &member.name), claim.clone()),
+                        (crate::managed_catalog::reservation::file_key_for(namespace, member.file_id), claim),
+                        (reverse, namespace.as_bytes().to_vec()),
+                        (upgraded, b"unknown".to_vec()),
+                        (admission, b"unknown".to_vec()),
+                        (publication, b"unknown".to_vec()),
+                        (receipt, b"unknown".to_vec()),
+                    ] {
+                        let tr = c.db.create_trx().unwrap();
+                        tr.set(&key, &value);
+                        tr.commit().await.unwrap();
+                        assert!(c.cancel_mixed_shared_records(&intents[0], &packed).await.is_err());
+                        let tr = c.db.create_trx().unwrap();
+                        assert_eq!(tr.get(&key, false).await.unwrap().unwrap().as_ref(), value.as_slice());
+                        tr.clear(&key);
+                        tr.commit().await.unwrap();
+                    }
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&pool_key, &saved_pool);
+                    tr.commit().await.unwrap();
+                    // A later different shared original may reuse the same
+                    // logical paths. The old cancellation replay is read-only.
+                    let mut later_members = Vec::new();
+                    for (member, body) in shared.iter().zip(&bodies) {
+                        later_members.push(c.prepare_active_upload(&serial, route, epoch, barcode, &ActiveUploadSpec {
+                            pool_id: pool.id, path: member.ltfs_path().unwrap().into_bytes(),
+                            operation_id: Uuid::new_v4(), expected_version: None, size: body.len() as u64,
+                            digest: ContentDigest::Sha256(Sha256::digest(body).into()),
+                        }).await.unwrap());
+                    }
+                    let later = SharedRecordPlan::new(route, Uuid::new_v4(), &start, &later_members, SharedTail::ZeroPadded).unwrap();
+                    let later_budget = later.storage_bytes();
+                    let later = PackedSharedRecords::fill(later, bodies.iter().map(Vec::as_slice), later_budget).unwrap();
+                    c.reserve_mixed_shared_records(&volume, &prior, &later).await.unwrap();
+                    let later_live = c.fixture_live_frontier(&intents[0]).await.unwrap().unwrap();
+                    assert_ne!(later_live, mixed);
+                    c.cancel_mixed_shared_records(&intents[0], &packed).await.unwrap();
+                    assert_eq!(c.fixture_live_frontier(&intents[0]).await.unwrap().unwrap(), later_live);
+                    assert_eq!(remaining().await, before_space - (1 << 20));
+                    for member in &later_members {
+                        assert_eq!(c.active_file_attempt(&member.request(), route).await.unwrap(), Some(member.clone()));
+                    }
+                    c.cancel_mixed_shared_records(&intents[0], &later).await.unwrap();
+                    assert_eq!(remaining().await, before_space);
+                    for intent in &shared {
+                        assert!(c.active_file_attempt(&intent.request(), route).await.unwrap().is_none());
+                    }
+                    assert_eq!(c.fixture_live_frontier(&intents[0]).await.unwrap().unwrap(), original);
+                    assert_eq!(c.fixture_group_frontier(&intents[0]).await.unwrap(), history);
+                    assert!(c.published_deferred_group(&intents[0], route, epoch, reservation).await.is_ok());
+                    assert!(c.reserve_mixed_shared_records(&volume, &prior, &packed).await.is_err());
+                    assert_eq!(device.command_log(), commands);
+                    drop(volume);
+                    let next_index = Box::pin(c.checkpoint_published_deferred_body(&intents[0], route, epoch, reservation, &device)).await.unwrap();
+                    assert_eq!(next_index.generation, base.generation + 1);
+                    assert_eq!(c.observed_active_volume_index(&serial, volume_id).await.unwrap(), next_index);
+                    c.cancel_mixed_shared_records(&intents[0], &packed).await.unwrap();
+                    for intent in &intents {
+                        assert!(c.active_upload_result(&intent.request(), route).await.unwrap().is_some());
+                    }
+                    std::fs::remove_dir_all(root).unwrap();
+                    return;
+                }
                 if case == BodyCase::CommonHot {
                     c.fixture_toggle_deferred_digest_page(&intents[0])
                         .await

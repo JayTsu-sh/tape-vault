@@ -10,6 +10,8 @@ mod deferred_checkpoint;
 #[cfg(test)]
 mod deferred_debt;
 #[cfg(test)]
+mod mixed;
+#[cfg(test)]
 pub(in crate::managed_catalog) use deferred_checkpoint::{
     SharedCheckpointTransport, require_shared_history_plan_at, shared_history_description_at,
 };

@@ -1,0 +1,551 @@
+//! Isolated admission-only mixed frontier. The old live frontier and admission
+//! decoders independently refuse this format. No mixed WRITE authority exists.
+use super::*;
+use durable::MixedOrdinary;
+
+struct MixedReservation {
+    ordinary: MixedOrdinary,
+    shared: DeferredSharedReservation,
+}
+
+impl MixedReservation {
+    async fn load_at(
+        tr: &Transaction,
+        leader: &ActiveFileIntent,
+        shared: DeferredSharedReservation,
+    ) -> Result<Self> {
+        let plan = shared.plan();
+        // Reserve every maximum shared member debt value and one extra
+        // value for the fixed-size manifest before any physical work.
+        let shared_debt_bytes = (plan.members.len() + 1) * deferred_debt::MAX_MEMBER_BYTES;
+        let ordinary = MixedOrdinary::load_at(
+            tr,
+            leader,
+            plan.members.len(),
+            plan.valid_bytes as u64,
+            shared_debt_bytes,
+        )
+        .await?;
+        let first = &ordinary.admissions[0];
+        let shared_first = plan.members[0].intent();
+        if first.route != plan.route
+            || first.index != plan.index
+            || first.reservation != plan.reservation
+            || first.partition != plan.partition
+            || first.block_size as usize != BATCH_RECORD_BYTES
+            || first.batch == plan.group
+            || ordinary.published.body_end() != plan.start_block
+            || leader.namespace != shared_first.namespace
+            || leader.library_serial != shared_first.library_serial
+            || leader.volume_id != shared_first.volume_id
+            || leader.volume_generation != shared_first.volume_generation
+            || leader.volume_scan_id != shared_first.volume_scan_id
+            || leader.pool_id != shared_first.pool_id
+            || leader.owner_epoch != shared_first.owner_epoch
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        for prior in &ordinary.admissions {
+            let original = &prior.original;
+            if plan.members.iter().any(|member| {
+                let next = member.intent();
+                (original.request_epoch, original.operation_id)
+                    == (next.request_epoch, next.operation_id)
+                    || original.file_id == next.file_id
+                    || (original.parent == next.parent && original.name == next.name)
+            }) {
+                return Err(CatalogError::PoolBusy);
+            }
+        }
+        let namespace = leader.namespace;
+        let volume = leader.volume_id;
+        volume_write_binding::require_execution_at(tr, namespace, volume, leader.owner_epoch)
+            .await?;
+        ManagedCatalog::verify_reserved_append_tail_at(
+            tr,
+            &leader.library_serial,
+            plan.route,
+            leader.owner_epoch,
+            first.index,
+            first.start_block,
+        )
+        .await?;
+        if active_volume::deferred_ip_debt_at(tr, volume)
+            .await?
+            .is_some()
+            || tr
+                .get(&active_volume::deferred_maintenance_key(volume), false)
+                .await?
+                .is_some()
+            || tr
+                .get(
+                    &active_batch::batch_key(volume, leader.volume_generation),
+                    false,
+                )
+                .await?
+                .is_some()
+            || tr
+                .get(
+                    &active_batch::prepared_batch_key(volume, leader.volume_generation),
+                    false,
+                )
+                .await?
+                .is_some()
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        control::node_attempts::require_no_node_pending_at(tr, volume).await?;
+        let pool = leader.pool_id.ok_or(CatalogError::Incomplete)?;
+        control::fs_node_tasks::require_pool_writable_in(tr, namespace, pool, true).await?;
+        for admission in &ordinary.admissions {
+            require_independent_member_at(tr, &admission.original).await?;
+        }
+        for member in plan.members() {
+            require_independent_member_at(tr, member.intent()).await?;
+        }
+        Ok(Self { ordinary, shared })
+    }
+
+    fn leader(&self) -> &ActiveFileIntent {
+        self.ordinary.published.leader()
+    }
+
+    fn live_key(&self) -> Vec<u8> {
+        let original = self.leader();
+        live_frontier_key(original.namespace, original.volume_id)
+    }
+
+    /// Exact full admission union and original claim values, including each
+    /// original Q reservation's encoded permit. No subset can authorize a
+    /// rollback or an ordinary prefix checkpoint.
+    async fn claims_at(&self, tr: &Transaction, include_shared: bool) -> Result<[u8; 32]> {
+        let leader = self.leader();
+        let mut admissions = self
+            .ordinary
+            .admissions
+            .iter()
+            .map(|admission| (record_key(&admission.original), admission.encode()))
+            .collect::<Vec<_>>();
+        let mut intents = self
+            .ordinary
+            .admissions
+            .iter()
+            .map(|admission| &admission.original)
+            .collect::<Vec<_>>();
+        if include_shared {
+            admissions.push((self.shared.0.key(), self.shared.encode()));
+            intents.extend(
+                self.shared
+                    .plan()
+                    .members()
+                    .iter()
+                    .map(SharedRecordMember::intent),
+            );
+        }
+        let found = read_page(
+            tr,
+            &volume_prefix(leader),
+            None,
+            MAX_DEFERRED_GROUP_FILES,
+            false,
+        )
+        .await?;
+        if found.next.is_some()
+            || found.items.len() != admissions.len()
+            || !admissions
+                .iter()
+                .all(|(key, value)| found.items.iter().any(|(k, v)| k == key && v == value))
+        {
+            return Err(CatalogError::Corrupt("混合前沿原预约范围不同"));
+        }
+        let found = read_page(
+            tr,
+            &super::super::super::volume_prefix(leader.volume_id, leader.volume_generation),
+            None,
+            MAX_DEFERRED_GROUP_FILES,
+            false,
+        )
+        .await?;
+        if found.next.is_some()
+            || found.items.len() != intents.len()
+            || !read_page(
+                tr,
+                &super::super::super::upgraded_prefix(leader.volume_id, leader.volume_generation),
+                None,
+                1,
+                false,
+            )
+            .await?
+            .items
+            .is_empty()
+        {
+            return Err(CatalogError::Corrupt("混合前沿原卷占用不同"));
+        }
+        let mut root = Sha256::new().chain_update(b"tape-rs/mixed-frontier-claims/1");
+        for intent in intents {
+            let key = super::super::super::reservation_key(intent);
+            let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
+            let (saved, _) = matching_at(tr, &receipt_stub(intent))
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            if saved != *intent
+                || !claims_match(tr, intent).await?
+                || !found.items.iter().any(|(key, value)| {
+                    *key == super::super::super::volume_key(intent)
+                        && value.as_slice() == intent.namespace.as_bytes()
+                })
+            {
+                return Err(CatalogError::Corrupt("混合前沿原成员占用不同"));
+            }
+            root.update((key.len() as u64).to_be_bytes());
+            root.update(key);
+            root.update((raw.len() as u64).to_be_bytes());
+            root.update(raw.as_ref());
+        }
+        Ok(root.finalize().into())
+    }
+
+    fn envelope(&self, claims: [u8; 32]) -> Vec<u8> {
+        durable::encode_mixed_live(
+            &self.live_key(),
+            &self.ordinary.original_live,
+            self.shared.fingerprint(),
+            claims,
+        )
+    }
+
+    fn cancelled_value(leader: &ActiveFileIntent, shared: &DeferredSharedReservation) -> Vec<u8> {
+        let proof = Sha256::new()
+            .chain_update(b"tape-rs/mixed-frontier-cancelled/1")
+            .chain_update(live_frontier_key(leader.namespace, leader.volume_id))
+            .chain_update(leader.request_epoch.to_be_bytes())
+            .chain_update(leader.operation_id.as_bytes())
+            .chain_update(super::super::super::encode(leader, 0))
+            .chain_update(shared.fingerprint())
+            .finalize();
+        [b"MFC1".as_slice(), proof.as_slice()].concat()
+    }
+}
+
+async fn require_independent_member_at(tr: &Transaction, intent: &ActiveFileIntent) -> Result<()> {
+    if control::reclaim::require_intent_in(
+        tr,
+        intent,
+        control::reclaim::ReclaimProtocolContext::Single,
+    )
+    .await?
+    .is_some()
+        || control::replicated_pools::archive::authorize_deferred_member(tr, intent, false).await?
+        || s3_upload::parents::for_receipt(tr, &receipt_stub(intent))
+            .await?
+            .is_some()
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    Ok(())
+}
+
+async fn require_no_execution_at(
+    tr: &Transaction,
+    shared: &DeferredSharedReservation,
+) -> Result<()> {
+    if tr.get(&shared.0.execution_key(), false).await?.is_some() {
+        return Err(CatalogError::PoolBusy);
+    }
+    for phase in [
+        b"issued/".as_slice(),
+        b"body/",
+        b"published/",
+        b"checkpoint/",
+        b"checkpoint-issued/",
+        b"settled/",
+        b"settled-original/",
+    ] {
+        if tr.get(&shared.phase_key(phase), false).await?.is_some() {
+            return Err(CatalogError::PoolBusy);
+        }
+    }
+    deferred_debt::Debt::require_absent_at(tr, shared).await?;
+    for member in shared.plan().members() {
+        let intent = member.intent();
+        let stub = receipt_stub(intent);
+        durable::DeferredBodySource::require_ordinary_receipt_at(tr, &stub).await?;
+        if tr.get(&requests::intent_key(&stub), false).await?.is_some()
+            || tr.get(&record_key(intent), false).await?.is_some()
+            || tr
+                .get(&super::super::super::upgraded_key_for(&stub), false)
+                .await?
+                .is_some()
+            || tr
+                .get(
+                    &upload_receipts::record_key(
+                        intent.namespace,
+                        intent.request_epoch,
+                        intent.operation_id,
+                    ),
+                    false,
+                )
+                .await?
+                .is_some()
+            || tr
+                .get(
+                    &deferred_publish::source_key(
+                        intent.namespace,
+                        intent.volume_id,
+                        intent.request_epoch,
+                        intent.operation_id,
+                    ),
+                    false,
+                )
+                .await?
+                .is_some()
+            || tr
+                .get(&active_batch::claim_key(&stub), false)
+                .await?
+                .is_some()
+            || durable::group_manifest_exists(tr, intent).await?
+            || durable::member_evidence_exists(tr, intent).await?
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+    }
+    Ok(())
+}
+
+async fn require_unissued_at(tr: &Transaction, shared: &DeferredSharedReservation) -> Result<()> {
+    require_no_execution_at(tr, shared).await?;
+    for member in shared.plan().members() {
+        let intent = member.intent();
+        if tr
+            .get(
+                &op_key(intent.namespace, intent.request_epoch, intent.operation_id),
+                false,
+            )
+            .await?
+            .is_some()
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+    }
+    Ok(())
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn reserve_mixed_shared_records(
+        &self,
+        volume: &LtfsVolume<'_>,
+        prior: &PublishedDeferredGroup,
+        packed: &PackedSharedRecords,
+    ) -> TapeResult<()> {
+        let catalog = |e: CatalogError| TapeError::Catalog(e.to_string());
+        let guard = volume.deferred_shared_issue_guard()?;
+        let start = volume.next_deferred_body_start(prior)?;
+        let plan = packed.plan();
+        if start.block_size as usize != BATCH_RECORD_BYTES
+            || ActiveIndexIdentity::from(start.index) != plan.index
+            || start.partition != plan.partition
+            || start.block != plan.start_block
+            || start.reservation != plan.reservation
+        {
+            return Err(TapeError::ReadIntegrity("混合共享预约原卷或连续位置不同"));
+        }
+        for member in plan.members() {
+            let path = member.intent().ltfs_path().map_err(catalog)?;
+            let (parent, _) = path
+                .rsplit_once('/')
+                .ok_or(TapeError::ReadIntegrity("混合共享原父目录缺失"))?;
+            if volume.index().find_directory(parent).is_none()
+                || volume.staged_index().find_file(&path).is_some()
+            {
+                return Err(TapeError::ReadIntegrity("混合共享仅允许现有父目录新文件"));
+            }
+        }
+        guard.check()?;
+        self.reserve_mixed_shared_at(prior, packed, &guard)
+            .await
+            .map_err(catalog)?;
+        guard.check()
+    }
+
+    async fn reserve_mixed_shared_at(
+        &self,
+        prior: &PublishedDeferredGroup,
+        packed: &PackedSharedRecords,
+        guard: &crate::ltfs::volume::DeferredSharedIssueGuard<'_>,
+    ) -> Result<()> {
+        let pending = DeferredSharedReservation::new(packed)?;
+        let tr = self.db.create_trx()?;
+        let reservation = MixedReservation::load_at(&tr, prior.leader(), pending).await?;
+        if reservation.ordinary.published != *prior {
+            return Err(CatalogError::PoolBusy);
+        }
+        let shared = &reservation.shared;
+        require_unissued_at(&tr, shared).await?;
+        if tr
+            .get(&shared.phase_key(b"cancelled/"), false)
+            .await?
+            .is_some()
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        let key = reservation.live_key();
+        let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
+        if raw.as_ref() != reservation.ordinary.original_live {
+            let claims = reservation.claims_at(&tr, true).await?;
+            if raw.as_ref() != reservation.envelope(claims) {
+                return Err(CatalogError::PoolBusy);
+            }
+            return Ok(());
+        }
+        reservation.claims_at(&tr, false).await?;
+        // Candidate preparation saw only the last committed physical file
+        // count. Both independent new-file groups consume the same volume's
+        // remaining file slots, even while its DP index is still old.
+        let leader = reservation.leader();
+        let pool = leader.pool_id.ok_or(CatalogError::Incomplete)?;
+        let raw = tr
+            .get(&control::pool_key(leader.namespace, pool), false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let policy = control::decode_pool(pool, &raw)?;
+        let count = active_volume::file_count_at(&tr, &leader.library_serial, leader.volume_id)
+            .await?
+            .checked_add(
+                (reservation.ordinary.admissions.len() + shared.plan().members().len()) as u64,
+            )
+            .ok_or(CatalogError::Invalid("混合前沿卷文件数溢出"))?;
+        if count > policy.file_limit {
+            return Err(CatalogError::PoolBusy);
+        }
+        for member in shared.plan().members() {
+            if Self::reserve_active_file_at(
+                &tr,
+                member.intent(),
+                control::reclaim::ReclaimProtocolContext::Single,
+                None,
+                true,
+            )
+            .await?
+                != PublishOutcome::Registered
+            {
+                return Err(CatalogError::PoolBusy);
+            }
+        }
+        let plan = shared.plan();
+        let padding = (plan.physical_bytes - plan.valid_bytes) as u64;
+        if padding != 0 {
+            volume_write_binding::plan_space_debit_bytes(
+                &tr,
+                plan.members[0].intent(),
+                padding,
+                false,
+            )
+            .await?
+            .ok_or(CatalogError::OwnerFenced)?
+            .apply(&tr);
+        }
+        tr.set(&shared.0.key(), &shared.encode());
+        let claims = reservation.claims_at(&tr, true).await?;
+        tr.set(&key, &reservation.envelope(claims));
+        guard.check().map_err(|_| CatalogError::OwnerFenced)?;
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(())
+    }
+
+    pub(crate) async fn cancel_mixed_shared_records(
+        &self,
+        leader: &ActiveFileIntent,
+        packed: &PackedSharedRecords,
+    ) -> Result<()> {
+        validate_active_file_intent(leader)?;
+        let shared = DeferredSharedReservation::new(packed)?;
+        let tr = self.db.create_trx()?;
+        let cancelled = shared.phase_key(b"cancelled/");
+        let value = MixedReservation::cancelled_value(leader, &shared);
+        if tr.get(&cancelled, false).await?.as_deref() == Some(value.as_slice()) {
+            require_no_execution_at(&tr, &shared).await?;
+            if tr.get(&shared.0.key(), false).await?.is_some() {
+                return Err(CatalogError::PoolBusy);
+            }
+            let key = live_frontier_key(leader.namespace, leader.volume_id);
+            if let Some(raw) = tr.get(&key, false).await?
+                && durable::mixed_live_shared_proof(&raw, &key)? == Some(shared.fingerprint())
+            {
+                return Err(CatalogError::PoolBusy);
+            }
+            for member in shared.plan().members() {
+                let intent = member.intent();
+                if tr
+                    .get(&super::super::super::reservation_key(intent), false)
+                    .await?
+                    .is_some()
+                    || tr
+                        .get(&super::super::super::volume_key(intent), false)
+                        .await?
+                        .is_some()
+                    || tr
+                        .get(
+                            &op_key(intent.namespace, intent.request_epoch, intent.operation_id),
+                            false,
+                        )
+                        .await?
+                        .as_deref()
+                        != Some(
+                            requests::terminal_value(&cancellation_fingerprint(intent), None)
+                                .as_slice(),
+                        )
+                {
+                    return Err(CatalogError::PoolBusy);
+                }
+                let original_claim = super::super::super::claim_value(intent);
+                for claim_key in [
+                    super::super::super::path_key(intent),
+                    super::super::super::file_key(intent),
+                ] {
+                    if let Some(claim) = tr.get(&claim_key, false).await?
+                        && (claim.len() != original_claim.len() || claim.as_ref() == original_claim)
+                    {
+                        return Err(CatalogError::PoolBusy);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if tr.get(&cancelled, false).await?.is_some() {
+            return Err(CatalogError::PoolBusy);
+        }
+        let reservation = MixedReservation::load_at(&tr, leader, shared).await?;
+        let shared = &reservation.shared;
+        require_unissued_at(&tr, shared).await?;
+        let claims = reservation.claims_at(&tr, true).await?;
+        let key = reservation.live_key();
+        if tr.get(&key, false).await?.as_deref() != Some(reservation.envelope(claims).as_slice()) {
+            return Err(CatalogError::PoolBusy);
+        }
+        for member in shared.plan().members() {
+            let intent = member.intent();
+            let (_, permit) = matching_at(&tr, &receipt_stub(intent))
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            maintenance::release(&tr, intent.namespace, permit)
+                .await?
+                .apply(&tr);
+            tr.set(
+                &op_key(intent.namespace, intent.request_epoch, intent.operation_id),
+                &requests::terminal_value(&cancellation_fingerprint(intent), None),
+            );
+            super::super::super::clear(&tr, intent);
+        }
+        volume_write_binding::refund_unissued_shared_space_at(
+            &tr,
+            shared.plan().members[0].intent(),
+            shared.plan().physical_bytes as u64,
+        )
+        .await?;
+        tr.clear(&shared.0.key());
+        tr.set(&key, &reservation.ordinary.original_live);
+        tr.set(&cancelled, &value);
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(())
+    }
+}

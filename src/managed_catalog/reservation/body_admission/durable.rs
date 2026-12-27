@@ -19,6 +19,10 @@ pub(in crate::managed_catalog) use checkpoint::{
     deferred_maintenance_retains_ip_at, require_deferred_ip_catchup_at,
     require_deferred_maintenance_history_at, require_history_plan_at,
 };
+#[cfg(test)]
+pub(super) use debt::MixedOrdinary;
+#[cfg(test)]
+pub(super) use debt::frontier::{encode_mixed_live, mixed_live_shared_proof};
 pub(in crate::managed_catalog) use debt::occupied_file_count_at;
 pub(crate) use debt::{
     DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember, PublishedDeferredGroup,

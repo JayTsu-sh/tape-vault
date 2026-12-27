@@ -80,6 +80,29 @@ impl Group {
         })
     }
 
+    #[cfg(test)]
+    fn require_mixed_budget(
+        &self,
+        shared_files: usize,
+        shared_bytes: u64,
+        shared_debt_bytes: usize,
+    ) -> Result<()> {
+        let invalid = || CatalogError::Invalid("混合前沿组容量或欠账预算超限");
+        let count = self.files.checked_add(shared_files).ok_or_else(invalid)?;
+        let bytes = self.bytes.checked_add(shared_bytes).ok_or_else(invalid)?;
+        let debt_bytes = self
+            .debt_bytes
+            .checked_add(shared_debt_bytes)
+            .ok_or_else(invalid)?;
+        if count > super::super::super::MAX_DEFERRED_GROUP_FILES
+            || bytes > super::super::super::MAX_DEFERRED_GROUP_BYTES
+            || debt_bytes > MAX_GROUP_DEBT_BYTES
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     fn encode(&self, raw: &mut Vec<u8>) {
         raw.extend_from_slice(&self.scope);
         raw.extend_from_slice(self.batch.as_bytes());
@@ -256,6 +279,59 @@ fn decode_live(raw: &[u8], key: &[u8]) -> Result<Vec<(Group, bool)>> {
     Ok(groups)
 }
 
+/// The test-only mixed envelope occupies the same old live key. Its payload
+/// binds the authenticated singleton ordinary value and the exact shared
+/// reservation and claims. The ordinary decoder above rejects its version.
+#[cfg(test)]
+pub(in crate::managed_catalog::reservation::body_admission) fn encode_mixed_live(
+    key: &[u8],
+    original_live: &[u8],
+    shared: [u8; 32],
+    claims: [u8; 32],
+) -> Vec<u8> {
+    let payload = [b"MFX1".as_slice(), original_live, &shared, &claims].concat();
+    let mut value = Sha256::new()
+        .chain_update(b"tape-rs/mixed-frontier/1")
+        .chain_update(key)
+        .chain_update(&payload)
+        .finalize()
+        .to_vec();
+    value.extend_from_slice(&payload);
+    value
+}
+
+/// Identify the exact shared original in a current valid mixed envelope.
+/// A later valid ordinary frontier has no shared original. Unknown or damaged
+/// live encodings cannot establish a successful cancelled-result replay.
+#[cfg(test)]
+pub(in crate::managed_catalog::reservation::body_admission) fn mixed_live_shared_proof(
+    raw: &[u8],
+    key: &[u8],
+) -> Result<Option<[u8; 32]>> {
+    let corrupt = || CatalogError::Corrupt("混合前沿编码无效");
+    let payload = raw.get(32..).ok_or_else(corrupt)?;
+    let Some(mixed) = payload.strip_prefix(b"MFX1") else {
+        decode_live(raw, key)?;
+        return Ok(None);
+    };
+    const ORIGINAL_BYTES: usize = 32 + 3 + GROUP_BYTES;
+    if mixed.len() != ORIGINAL_BYTES + 64 {
+        return Err(corrupt());
+    }
+    let original = &mixed[..ORIGINAL_BYTES];
+    if !matches!(decode_live(original, key)?.as_slice(), [(_, true)]) {
+        return Err(corrupt());
+    }
+    let shared = mixed[ORIGINAL_BYTES..ORIGINAL_BYTES + 32]
+        .try_into()
+        .unwrap();
+    let claims = mixed[ORIGINAL_BYTES + 32..].try_into().unwrap();
+    if encode_mixed_live(key, original, shared, claims) != raw {
+        return Err(corrupt());
+    }
+    Ok(Some(shared))
+}
+
 async fn live_at(tr: &Transaction, intent: &ActiveFileIntent) -> Result<Vec<(Group, bool)>> {
     let key = live_frontier_key(intent.namespace, intent.volume_id);
     tr.get(&key, false)
@@ -337,6 +413,31 @@ pub(super) async fn leaders_at(
         return Err(CatalogError::Corrupt("原正文前沿组不在链中"));
     }
     Ok(leaders)
+}
+
+/// Reconstruct only a single published ordinary original, reserving the
+/// maximum encoded member debt for the new shared group before admission.
+#[cfg(test)]
+pub(super) async fn require_mixed_prefix_at(
+    tr: &Transaction,
+    members: &[(&DurableBodyEvidence, &IndexDebt)],
+    shared_files: usize,
+    shared_bytes: u64,
+    shared_debt_bytes: usize,
+) -> Result<Vec<u8>> {
+    let group = Group::capture(members)?;
+    group.require_mixed_budget(shared_files, shared_bytes, shared_debt_bytes)?;
+    let original = &members[0].0.admission.original;
+    let history = group_key(original);
+    if tr.get(&history, false).await?.as_deref() != Some(encode(&group, &history, true)?.as_slice())
+    {
+        return Err(CatalogError::Corrupt("原普通前沿发布历史不同"));
+    }
+    encode(
+        &group,
+        &live_frontier_key(original.namespace, original.volume_id),
+        true,
+    )
 }
 
 pub(super) async fn require_append_at(
@@ -530,6 +631,41 @@ pub(super) async fn retire_at(tr: &Transaction, original: &ActiveFileIntent) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_frontier_combined_budget_checks_exact_boundaries() {
+        let shared_debt = 3 * MAX_VALUE_BYTES;
+        let ordinary = Group {
+            scope: [1; 32],
+            batch: Uuid::new_v4(),
+            epoch: 1,
+            operation: Uuid::new_v4(),
+            proof: [2; 32],
+            start: 10,
+            end: 20,
+            before: [3; 32],
+            after: [4; 32],
+            before_uid: 1,
+            after_uid: 15,
+            files: super::super::super::super::MAX_DEFERRED_GROUP_FILES - 2,
+            bytes: super::super::super::super::MAX_DEFERRED_GROUP_BYTES - 2,
+            debt_bytes: MAX_GROUP_DEBT_BYTES - shared_debt,
+        };
+        ordinary.require_mixed_budget(2, 2, shared_debt).unwrap();
+        assert!(ordinary.require_mixed_budget(3, 2, shared_debt).is_err());
+        assert!(ordinary.require_mixed_budget(2, 3, shared_debt).is_err());
+        assert!(
+            ordinary
+                .require_mixed_budget(2, 2, shared_debt + 1)
+                .is_err()
+        );
+        assert!(
+            ordinary
+                .require_mixed_budget(2, u64::MAX, shared_debt)
+                .is_err()
+        );
+        assert!(ordinary.require_mixed_budget(2, 2, usize::MAX).is_err());
+    }
 
     #[test]
     fn two_original_groups_require_contiguous_scope_view_and_bounded_debt() {

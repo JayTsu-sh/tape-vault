@@ -3,7 +3,7 @@
 use super::*;
 use crate::ltfs::index::{FileNode, LtfsIndex};
 
-const MAX_MEMBER_BYTES: usize = 64 << 10;
+pub(super) const MAX_MEMBER_BYTES: usize = 64 << 10;
 const MAX_GROUP_BYTES: usize = 4 << 20;
 
 #[derive(serde::Serialize, serde::Deserialize)]
