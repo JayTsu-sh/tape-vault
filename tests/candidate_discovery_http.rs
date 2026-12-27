@@ -675,3 +675,78 @@ fn discover_hands_quantum_identity_and_port_to_onboard_until_externally_reserved
         )
     }));
 }
+
+#[cfg(feature = "fdb")]
+#[test]
+fn locked_library_identity_and_pr_do_not_block_unrelated_onboarding() {
+    use tape_rs::daemon::discovery::lock_local_device;
+    use tape_rs::daemon::http::onboard::validate_preflight;
+
+    let external = SimLibrary::with_serials("EXT-CH", vec!["EXT-DRV".into()], 4, 1);
+    external.enable_changer_pr();
+    reservation::fence(&external.changer_as(99), ReservationKey::new(99, 1)).unwrap();
+    reservation::fence(&external.drive_as(0, 99), ReservationKey::new(99, 2)).unwrap();
+    let free = SimLibrary::with_serials("FREE-CH", vec!["FREE-DRV".into()], 4, 1);
+    free.enable_changer_pr();
+
+    let lock_dir = std::env::temp_dir().join(format!("discover-locked-{}", uuid::Uuid::new_v4()));
+    let _changer_lock = lock_local_device(
+        &lock_dir,
+        "EXT-CH",
+        nix::fcntl::FlockArg::LockExclusiveNonblock,
+    )
+    .unwrap();
+    let _drive_lock = lock_local_device(
+        &lock_dir,
+        "EXT-DRV",
+        nix::fcntl::FlockArg::LockExclusiveNonblock,
+    )
+    .unwrap();
+    let topology = SimTopology::new();
+    topology.attach_custom_with_sysfs_serial(1, "/dev/sg2", "EXT-DRV".into(), None, {
+        let external = external.clone();
+        move || Ok(Box::new(external.drive_as(0, 1)))
+    });
+    topology.attach_custom_with_sysfs_serial(1, "/dev/sg3", "EXT-CH".into(), None, move || {
+        Ok(Box::new(external.changer_as(1)))
+    });
+    topology.attach_drive(1, "/dev/sg8", &free, 0, 1, None);
+    topology.attach_changer(1, "/dev/sg9", &free, 1, None);
+
+    let node = Arc::new(topology.discovery_for(1).with_lock_dir(&lock_dir));
+    let (listener, address) = bind_peer();
+    serve_discover(
+        listener,
+        DiscoverConfig::new(1, HashMap::new(), node.clone(), Arc::new(BTreeSet::new)),
+    )
+    .unwrap();
+
+    let report = fetch_discover(&address);
+    let local = node.discover(&DiscoveryFilter::default()).unwrap();
+    let external_drive = local.drives.iter().find(|d| d.serial == "EXT-DRV").unwrap();
+    assert!(external_drive.pr.pr_occupied);
+    assert_eq!(external_drive.pr.holder_type, Some(3));
+    let _ = std::fs::remove_dir_all(lock_dir);
+    assert!(
+        report
+            .unresolved_devices
+            .values()
+            .flatten()
+            .all(|path| path.device_path != "/dev/sg2"),
+        "{:?}",
+        report.unresolved_devices
+    );
+    let free_target = validate_preflight(&report, "FREE-CH", None).unwrap();
+    assert_eq!(free_target.drive_serials, ["FREE-DRV"]);
+    let external_rejection = validate_preflight(&report, "EXT-CH", None).unwrap_err();
+    assert_eq!(external_rejection.status.as_u16(), 409);
+    assert_eq!(external_rejection.error, "pr_occupied");
+    for (_, path, opcode) in topology.command_log() {
+        if path == "/dev/sg2" || path == "/dev/sg3" {
+            assert!(matches!(
+                opcode,
+                opcode::INQUIRY | opcode::PERSISTENT_RESERVE_IN
+            ));
+        }
+    }
+}

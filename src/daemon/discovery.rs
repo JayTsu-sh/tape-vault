@@ -2,8 +2,8 @@
 //!
 //! 本模块负责在不修改任何设备状态的前提下扫描本机可见的未纳管机械手（`0x08`）和
 //! 磁带驱动器（`0x01`），通过只读 `READ ELEMENT STATUS (DVCID=1)` 关联驱动器归属，
-//! 通过只读 `PERSISTENT RESERVE IN` 检测外部系统 PR 占用，并跳过本集群已纳管或
-//! 本机已加锁的设备。
+//! 通过只读 `PERSISTENT RESERVE IN` 检测外部系统 PR 占用，并跳过已核验为本集群纳管的设备。
+//! 遇到本机其他进程持有设备锁时，仅查询设备身份及 PR。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
@@ -2173,7 +2173,7 @@ impl SimNodeDiscovery {
     }
 }
 
-/// 生产实现：只读扫描本机 `/dev/sg*` 与 sysfs，跳过已纳管或本机已加锁设备。
+/// 生产实现：只读扫描本机 `/dev/sg*` 与 sysfs，跳过已确认属于本集群的设备。
 pub struct SgNodeDiscovery {
     lock_dir: PathBuf,
 }
@@ -2878,8 +2878,14 @@ fn discover_with_scope(
 ) -> NodeDiscoveryReport {
     let owns_lock =
         |serial: &str| attached.is_some_and(|serials| serials.iter().any(|s| s == serial));
-    let lock =
-        |serial: &str| lock_for_discovery(if owns_lock(serial) { None } else { lock_dir }, serial);
+    let lock = |serial: &str| match lock_for_discovery(
+        if owns_lock(serial) { None } else { lock_dir },
+        serial,
+    ) {
+        Ok(guard) => Ok((guard, false)),
+        Err(TapeError::Nix(nix::errno::Errno::EAGAIN)) if attached.is_none() => Ok((None, true)),
+        Err(error) => Err(error),
+    };
     struct ChangerAccum {
         vendor: String,
         product: String,
@@ -2918,18 +2924,26 @@ fn discover_with_scope(
                 .map(Clone::clone)
                 .map_err(ToString::to_string),
         };
-        let cached_guard = if let Some(serial) = target.cached_serial.as_deref() {
-            if filter.managed_serials.contains(serial)
-                || attached.is_some() && target.serial_confirmed && !owns_lock(serial)
-            {
-                if !target.serial_confirmed {
-                    unresolved_devices.push(unresolved_device());
-                }
+        let cached_lock = if let Some(serial) = target.cached_serial.as_deref() {
+            let managed = filter.managed_serials.contains(serial);
+            if target.serial_confirmed && (managed || attached.is_some() && !owns_lock(serial)) {
                 skipped.insert(serial.to_owned());
                 continue;
             }
-            match lock(serial) {
-                Ok(guard) => guard,
+            if managed && attached.is_some() {
+                unresolved_devices.push(unresolved_device());
+                skipped.insert(serial.to_owned());
+                continue;
+            }
+            // A sysfs-only hint for a managed serial still needs live INQUIRY.
+            // Once confirmed, the path never proceeds to PR or inventory polling.
+            let result = if managed {
+                Ok((None, false))
+            } else {
+                lock(serial)
+            };
+            match result {
+                Ok(result) => result,
                 Err(error) => {
                     if !target.serial_confirmed {
                         unresolved_devices.push(unresolved_device());
@@ -2940,7 +2954,7 @@ fn discover_with_scope(
                 }
             }
         } else {
-            None
+            (None, false)
         };
 
         let mut cache_conflict = false;
@@ -2974,6 +2988,11 @@ fn discover_with_scope(
             }
             Err(error) => {
                 let message = error.to_string();
+                if let Some(hint) = &target.cached_serial
+                    && filter.managed_serials.contains(hint)
+                {
+                    skipped.insert(hint.clone());
+                }
                 if cache_conflict || !target.serial_confirmed || target.cached_serial.is_none() {
                     unresolved_devices.push(unresolved_device());
                 }
@@ -3030,12 +3049,12 @@ fn discover_with_scope(
             skipped.insert(serial);
             continue;
         }
-        let _probe_guard = if target.cached_serial.as_deref() == Some(&serial) {
-            cached_guard
+        let (_probe_guard, lock_contended) = if target.cached_serial.as_deref() == Some(&serial) {
+            cached_lock
         } else {
-            drop(cached_guard);
+            drop(cached_lock);
             match lock(&serial) {
-                Ok(guard) => guard,
+                Ok(result) => result,
                 Err(error) => {
                     warnings.push(format!("跳过设备 {serial}，无法取得共享探测锁：{error}"));
                     skipped.insert(serial);
@@ -3077,28 +3096,42 @@ fn discover_with_scope(
         } else {
             None
         };
-        let (pr_obs, pr_unavailable) = inventory_error.as_ref().map_or_else(
-            // First admission must establish FULL STATUS support even for an empty
-            // table. The attached FC switch scan instead compares this KEYS /
-            // RESERVATION snapshot in read_switch_pr before its mandatory FULL
-            // STATUS read under the validated switch token and the same permit.
-            || {
-                probe_pr(
-                    dev.as_ref(),
-                    attached.is_none()
-                        && (fc_port.is_some() || inq.peripheral_type == 1 && dev.has_fc_path()),
-                )
-            },
-            |error| (PrObservation::probe_error(error.clone()), false),
-        );
+        let (pr_obs, pr_unavailable) = if lock_contended {
+            // Only INQUIRY and PR IN are allowed while another local owner is active.
+            // An empty PR table observed here is not an admission proof.
+            let (mut pr, _) = probe_pr(dev.as_ref(), false);
+            if pr.is_clear() {
+                pr.error = Some("本机其他进程持有设备锁，无法核验纳管就绪".into());
+            }
+            (pr, false)
+        } else {
+            inventory_error.as_ref().map_or_else(
+                // First admission must establish FULL STATUS support even for an empty
+                // table. The attached FC switch scan instead compares this KEYS /
+                // RESERVATION snapshot in read_switch_pr before its mandatory FULL
+                // STATUS read under the validated switch token and the same permit.
+                || {
+                    probe_pr(
+                        dev.as_ref(),
+                        attached.is_none()
+                            && (fc_port.is_some() || inq.peripheral_type == 1 && dev.has_fc_path()),
+                    )
+                },
+                |error| (PrObservation::probe_error(error.clone()), false),
+            )
+        };
         #[cfg(feature = "fdb")]
-        let fc_nexus = reservation::FcPrNexus::read(dev.as_ref())
-            .filter(|n| {
-                fc_port
-                    .as_ref()
-                    .is_none_or(|port| *port == format!("0x{:016x}", n.target))
-            })
-            .map(|n| (n.initiator, n.relative_target));
+        let fc_nexus = if lock_contended {
+            None
+        } else {
+            reservation::FcPrNexus::read(dev.as_ref())
+                .filter(|n| {
+                    fc_port
+                        .as_ref()
+                        .is_none_or(|port| *port == format!("0x{:016x}", n.target))
+                })
+                .map(|n| (n.initiator, n.relative_target))
+        };
         #[cfg(not(feature = "fdb"))]
         let fc_nexus = None;
         let mut path_entry = DiscoveredDevicePath {
@@ -3117,7 +3150,10 @@ fn discover_with_scope(
             pr: Some(pr_obs),
             dvcid_drive_serials: None,
             loaded_drive_serials: None,
-            dvcid_error: inventory_error,
+            dvcid_error: inventory_error.or_else(|| {
+                (lock_contended && inq.peripheral_type == PERIPHERAL_TYPE_CHANGER)
+                    .then(|| "本机其他进程持有设备锁，未读取机械手库存".into())
+            }),
         };
 
         if inq.peripheral_type == PERIPHERAL_TYPE_CHANGER {
@@ -4884,7 +4920,7 @@ mod tests {
     }
 
     #[test]
-    fn skips_managed_and_locally_locked_devices_without_probing_them() {
+    fn skips_confirmed_managed_paths_and_limits_probes_on_locked_devices() {
         let managed_lib =
             SimLibrary::with_serials("MGD-CHGR-001", vec!["MGD-DRV-001".into()], 2, 1);
         let locked_lib = SimLibrary::with_serials("LCK-CHGR-001", vec!["LCK-DRV-001".into()], 2, 1);
@@ -4912,7 +4948,10 @@ mod tests {
 
         let topo = SimTopology::new();
         topo.attach_changer(1, "/dev/sg1", &managed_lib, 1, None);
-        topo.attach_drive(1, "/dev/sg2", &managed_lib, 0, 1, None);
+        topo.attach_custom_with_sysfs_serial(1, "/dev/sg2", "MGD-DRV-001".into(), None, {
+            let managed_lib = managed_lib.clone();
+            move || Ok(Box::new(managed_lib.drive_as(0, 1)))
+        });
         topo.attach_changer(1, "/dev/sg3", &locked_lib, 1, None);
         topo.attach_drive(1, "/dev/sg4", &locked_lib, 0, 1, None);
         topo.attach_changer(1, "/dev/sg5", &free_lib, 1, None);
@@ -4925,22 +4964,45 @@ mod tests {
             .discover(&filter)
             .expect("discovery should succeed");
 
-        assert_eq!(report.changers.len(), 1);
-        assert_eq!(report.changers[0].serial, "FREE-CHGR-001");
-        assert_eq!(report.drives.len(), 1);
-        assert_eq!(report.drives[0].serial, "FREE-DRV-001");
+        assert_eq!(report.changers.len(), 2);
+        let locked = report
+            .changers
+            .iter()
+            .find(|c| c.serial == "LCK-CHGR-001")
+            .unwrap();
+        assert!(locked.dvcid_drive_serials.is_empty());
+        assert!(locked.dvcid_error.is_some());
+        assert!(locked.pr.error.is_some());
+        assert!(!locked.pr.pr_occupied);
+
+        assert_eq!(report.drives.len(), 2);
+        let locked = report
+            .drives
+            .iter()
+            .find(|d| d.serial == "LCK-DRV-001")
+            .unwrap();
+        assert!(locked.pr.error.is_some());
+        assert!(!locked.pr.pr_occupied);
+        assert!(report.unresolved_devices.is_empty());
         assert_eq!(
             report.skipped_managed_serials,
-            vec!["LCK-CHGR-001", "LCK-DRV-001", "MGD-CHGR-001", "MGD-DRV-001"]
+            ["MGD-CHGR-001", "MGD-DRV-001"]
         );
 
-        // 确认已纳管和已加锁设备未收到任何 SCSI 探测命令
         let commands = topo.command_log();
-        for (_, path, op) in &commands {
-            assert!(
-                path == "/dev/sg5" || path == "/dev/sg6",
-                "已纳管/已加锁设备 {path} 不得收到任何 SCSI 命令 (opcode=0x{op:02x})"
-            );
+        assert!(commands.iter().any(|(_, path, _)| path == "/dev/sg2"));
+        for (_, path, opcode) in commands {
+            match path.as_str() {
+                "/dev/sg1" => panic!("已核验的本集群受管设备不应被重新探测"),
+                "/dev/sg2" => assert_eq!(opcode, opcode::INQUIRY),
+                "/dev/sg3" | "/dev/sg4" => {
+                    assert!(matches!(
+                        opcode,
+                        opcode::INQUIRY | opcode::PERSISTENT_RESERVE_IN
+                    ));
+                }
+                _ => {}
+            }
         }
 
         let _ = std::fs::remove_dir_all(&lock_dir);
