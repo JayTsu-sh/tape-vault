@@ -149,6 +149,8 @@ impl CapturedImportBody {
             return Err(CatalogError::Corrupt("导入最终 R 与实际正文来源不同"));
         }
         let binding = CopyLayoutBinding {
+            #[cfg(test)]
+            shared_deferred: false,
             namespace,
             file,
             copy: copy_id,

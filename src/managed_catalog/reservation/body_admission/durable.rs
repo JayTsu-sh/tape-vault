@@ -278,6 +278,8 @@ fn record_key_for_identity(
 /// the verified pre-append index baseline; the file did not come from it.
 #[derive(Clone, Debug)]
 pub(in crate::managed_catalog) struct DeferredBodySource {
+    #[cfg(test)]
+    pub(in crate::managed_catalog) shared_deferred: bool,
     pub(in crate::managed_catalog) receipt: CommitReceipt,
     /// The original receipt stays immutable when a node publication inherits its body.
     pub(in crate::managed_catalog) inherited_copy: Option<(Uuid, u64)>,
@@ -294,6 +296,8 @@ impl DeferredBodySource {
     fn from_evidence(evidence: &DurableBodyEvidence, debt: &debt::IndexDebt) -> Result<Self> {
         let admission = &evidence.admission;
         Ok(Self {
+            #[cfg(test)]
+            shared_deferred: false,
             receipt: evidence.receipt.clone(),
             inherited_copy: None,
             baseline: admission.index,
@@ -379,7 +383,10 @@ impl DeferredBodySource {
         Ok(value)
     }
 
-    async fn require_publication_at(&self, tr: &Transaction) -> Result<()> {
+    pub(in crate::managed_catalog) async fn require_publication_at(
+        &self,
+        tr: &Transaction,
+    ) -> Result<()> {
         if tr.get(&self.publication_key(), false).await?.as_deref()
             != Some(self.publication_value()?.as_slice())
         {
@@ -417,6 +424,10 @@ pub(in crate::managed_catalog) async fn confirmed_deferred_member_at(
     receipt: &CommitReceipt,
     attempt: Option<&ActiveFileIntent>,
 ) -> Result<()> {
+    #[cfg(test)]
+    if super::shared_records::confirmed_shared_receipt_at(tr, request, receipt, attempt).await? {
+        return Ok(());
+    }
     let group = confirmed_group_at(tr, request, receipt, attempt).await?;
     let live_window = if attempt.is_some() {
         Some(requests::window(tr, receipt.namespace).await?)
@@ -595,6 +606,12 @@ pub(in crate::managed_catalog) async fn deferred_body_source_at(
     else {
         return Err(CatalogError::Invalid("副本不是延迟正文来源"));
     };
+    #[cfg(test)]
+    if let Some(shared) =
+        super::shared_records::shared_source_at(tr, namespace, file, copy_id, copy).await?
+    {
+        return Ok(shared);
+    }
     let key = record_key_for_identity(namespace, copy.volume_id, request_epoch, operation, SUBTYPE);
     let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
     let evidence = DurableBodyEvidence::decode_for_key(

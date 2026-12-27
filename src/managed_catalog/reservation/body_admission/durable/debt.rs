@@ -12,11 +12,14 @@ const MAX_GROUP_DEBT_BYTES: usize = 4 << 20;
 pub(super) mod checkpoint_common;
 pub(super) mod frontier;
 mod paged_manifest;
+#[cfg(test)]
+pub(super) mod paged_registration;
 
 const LEGACY_GROUP_MANIFEST: u8 = 1;
 const REQUIRED_PAGES_GROUP_MANIFEST: u8 = 2;
 const AUTHORITATIVE_GROUP_MANIFEST: u8 = 3;
 pub(super) const FRONTIER_GROUP_MANIFEST: u8 = 4;
+const PAGED_REGISTRATION_MANIFEST: u8 = 5;
 
 /// Required pages deliberately use a new exact manifest version. A v1
 /// executor cannot interpret this authority as an optional companion.
@@ -26,6 +29,7 @@ pub(crate) enum DeferredManifestFormat {
     Companion,
     RequiredPages,
     AuthoritativePages,
+    PagedRegistration,
     Frontier,
 }
 
@@ -35,12 +39,13 @@ impl DeferredManifestFormat {
             Self::Legacy | Self::Companion => LEGACY_GROUP_MANIFEST,
             Self::RequiredPages => REQUIRED_PAGES_GROUP_MANIFEST,
             Self::AuthoritativePages => AUTHORITATIVE_GROUP_MANIFEST,
+            Self::PagedRegistration => PAGED_REGISTRATION_MANIFEST,
             Self::Frontier => FRONTIER_GROUP_MANIFEST,
         }
     }
 
     pub(crate) fn group_file_limit(self) -> usize {
-        if self == Self::AuthoritativePages {
+        if matches!(self, Self::AuthoritativePages | Self::PagedRegistration) {
             super::super::MAX_PAGED_GROUP_FILES
         } else {
             super::super::MAX_DEFERRED_GROUP_FILES
@@ -50,7 +55,10 @@ impl DeferredManifestFormat {
     fn with_pages(self) -> bool {
         matches!(
             self,
-            Self::Companion | Self::RequiredPages | Self::AuthoritativePages
+            Self::Companion
+                | Self::RequiredPages
+                | Self::AuthoritativePages
+                | Self::PagedRegistration
         )
     }
 }
@@ -1059,7 +1067,10 @@ fn build_group_manifest(
     } else {
         Vec::new()
     };
-    let manifest = if format == DeferredManifestFormat::AuthoritativePages {
+    let manifest = if matches!(
+        format,
+        DeferredManifestFormat::AuthoritativePages | DeferredManifestFormat::PagedRegistration
+    ) {
         paged_manifest::compact(&manifest, &pages)?
     } else {
         manifest
@@ -1240,13 +1251,21 @@ pub(super) async fn load_ordered_group_with_frontier(
         AUTHORITATIVE_GROUP_MANIFEST => {
             manifest = paged_manifest::expand(&key, &manifest, &pages)?;
         }
+        #[cfg(test)]
+        PAGED_REGISTRATION_MANIFEST => {
+            paged_registration::require_sealed_barrier_at(tr, leader, &manifest).await?;
+            manifest = paged_manifest::expand(&key, &manifest, &pages)?;
+        }
         _ => return Err(corrupt()),
     }
     let count =
         u16::from_be_bytes(manifest[33..35].try_into().expect("fixed group header")) as usize;
     if count == 0
         || count
-            > if version == AUTHORITATIVE_GROUP_MANIFEST {
+            > if matches!(
+                version,
+                AUTHORITATIVE_GROUP_MANIFEST | PAGED_REGISTRATION_MANIFEST
+            ) {
                 super::super::MAX_PAGED_GROUP_FILES
             } else {
                 super::super::MAX_DEFERRED_GROUP_FILES
@@ -1308,8 +1327,16 @@ pub(super) async fn load_ordered_group_with_frontier(
         .iter()
         .map(|(evidence, debt)| (evidence, debt))
         .collect::<Vec<_>>();
+    #[cfg(test)]
+    if group[0].0.admission.paged_registration != (version == PAGED_REGISTRATION_MANIFEST) {
+        return Err(corrupt());
+    }
     if !group[0].0.admission.is_grouped()
-        || group[0].0.admission.paged_group != (version == AUTHORITATIVE_GROUP_MANIFEST)
+        || group[0].0.admission.paged_group
+            != matches!(
+                version,
+                AUTHORITATIVE_GROUP_MANIFEST | PAGED_REGISTRATION_MANIFEST
+            )
         || group[0].0.admission.original != *leader
         || encode_group_manifest(&refs, version)?.as_slice() != manifest.as_slice()
     {
@@ -1671,6 +1698,22 @@ impl ManagedCatalog {
     }
 
     #[cfg(test)]
+    pub(in crate::managed_catalog) async fn fixture_register_paged_group_lost_reply(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        members: &[PreparedDeferredMember],
+        stop_after: usize,
+    ) -> crate::error::Result<()> {
+        self.register_deferred_group_inner(
+            volume,
+            members,
+            DeferredManifestFormat::PagedRegistration,
+            Some(stop_after),
+        )
+        .await
+    }
+
+    #[cfg(test)]
     pub(in crate::managed_catalog) async fn fixture_stage_deferred_manifest(
         &self,
         members: &[PreparedDeferredMember],
@@ -1694,15 +1737,50 @@ impl ManagedCatalog {
         members: &[PreparedDeferredMember],
         format: DeferredManifestFormat,
     ) -> crate::error::Result<()> {
+        self.register_deferred_group_inner(
+            volume,
+            members,
+            format,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    async fn register_deferred_group_inner(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        members: &[PreparedDeferredMember],
+        format: DeferredManifestFormat,
+        #[cfg(test)] stop_after: Option<usize>,
+    ) -> crate::error::Result<()> {
         let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
         let first = members
             .first()
             .ok_or_else(|| catalog(CatalogError::Incomplete))?;
         let reservation = first.evidence.admission.reservation;
         let result = async {
-            if first.evidence.admission.paged_group
-                != (format == DeferredManifestFormat::AuthoritativePages)
+            #[cfg(not(test))]
+            if format == DeferredManifestFormat::PagedRegistration {
+                return Err(catalog(CatalogError::Invalid("分页正文登记尚未启用")));
+            }
+            #[cfg(not(test))]
+            let paged = format == DeferredManifestFormat::AuthoritativePages;
+            #[cfg(test)]
+            let paged = matches!(
+                format,
+                DeferredManifestFormat::AuthoritativePages
+                    | DeferredManifestFormat::PagedRegistration
+            );
+            #[cfg(test)]
+            if first.evidence.admission.paged_registration
+                != (format == DeferredManifestFormat::PagedRegistration)
             {
+                return Err(catalog(CatalogError::Invalid(
+                    "分页正文原登记准入版本与封存格式不同",
+                )));
+            }
+            if first.evidence.admission.paged_group != paged {
                 return Err(catalog(CatalogError::Invalid(
                     "正文组准入版本与封存格式不同",
                 )));
@@ -1765,7 +1843,7 @@ impl ManagedCatalog {
             require_segments_at(&tr, &admissions, members)
                 .await
                 .map_err(catalog)?;
-            if format != DeferredManifestFormat::AuthoritativePages
+            if !paged
                 && group_manifest_exists(&tr, &first.evidence.admission.original)
                     .await
                     .map_err(catalog)?
@@ -1798,11 +1876,21 @@ impl ManagedCatalog {
             let key = group_key(&first.evidence.admission.original);
             let (manifest, pages) = build_group_manifest(&refs, format).map_err(catalog)?;
             drop(tr);
-            if format == DeferredManifestFormat::AuthoritativePages {
+            if paged {
                 self.stage_manifest_pages(members, &pages, pages.len())
                     .await
                     .map_err(catalog)?;
             }
+            #[cfg(test)]
+            let registration_plan = if format == DeferredManifestFormat::PagedRegistration {
+                Some(
+                    paged_registration::stage(self, members, &manifest, &pages)
+                        .await
+                        .map_err(catalog)?,
+                )
+            } else {
+                None
+            };
             if admissions
                 .iter()
                 .all(|admission| admission.original.expected_size == 0)
@@ -1812,6 +1900,35 @@ impl ManagedCatalog {
                 volume.persist_original_body_append(reservation, end)?;
             }
             volume.retain_deferred_body_attempt(reservation);
+            #[cfg(test)]
+            if let Some(plan) = &registration_plan {
+                paged_registration::observe_barrier(self, members, &pages, plan)
+                    .await
+                    .map_err(catalog)?;
+                paged_registration::resume(
+                    self,
+                    &first.evidence.admission.original,
+                    first.evidence.admission.route,
+                    first.evidence.admission.original.owner_epoch,
+                    reservation,
+                    stop_after,
+                )
+                .await
+                .map_err(catalog)?;
+                return volume.activate_registered_deferred_body(
+                    reservation,
+                    crate::ltfs::volume::CommittedIndexConstruct {
+                        volume_uuid: base.volume_uuid,
+                        generation: base.generation,
+                        location: base.location,
+                        sha256: base.sha256,
+                        incremental: base.incremental,
+                    },
+                    end,
+                    proof,
+                    last.debt.after_view,
+                );
+            }
             for member in members {
                 if member.evidence.receipt.size > MAX_UPLOAD_DIGEST_BYTES {
                     let source = DeferredBodySource::from_evidence(&member.evidence, &member.debt)

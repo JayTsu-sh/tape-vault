@@ -7,10 +7,16 @@
 #![allow(dead_code)]
 #[cfg(test)]
 mod deferred_debt;
+#[cfg(test)]
+mod deferred_publish;
 use super::*;
 use crate::error::{Result as TapeResult, TapeError};
 use crate::scsi::buffer::TransferBuffer;
 use crate::tape::commands::BATCH_RECORD_BYTES;
+#[cfg(test)]
+pub(in crate::managed_catalog) use deferred_publish::{
+    confirmed_shared_receipt_at, shared_source_at,
+};
 use std::io::Read;
 
 // The #277 small-file experiment uses a 1 MiB upper bound. Combined with

@@ -1,0 +1,442 @@
+//! Isolated shared proof publication. All logical rows and original receipts
+//! are committed together; existing deferred read binding remains generic.
+use super::*;
+use deferred_debt::PreparedMember;
+
+fn corrupt() -> CatalogError {
+    CatalogError::Corrupt("延迟共享原组发布证明不同")
+}
+
+fn source_key(namespace: Uuid, volume: Uuid, epoch: u64, operation: Uuid) -> Vec<u8> {
+    [
+        PREFIX,
+        b"shared-deferred-source/1/",
+        namespace.as_bytes(),
+        volume.as_bytes(),
+        &epoch.to_be_bytes(),
+        operation.as_bytes(),
+    ]
+    .concat()
+}
+
+fn member_key(receipt: &CommitReceipt) -> Vec<u8> {
+    source_key(
+        receipt.namespace,
+        receipt.volume_id,
+        receipt.request_epoch,
+        receipt.operation_id,
+    )
+}
+
+fn member_value(pending: &DeferredSharedReservation, member: &PreparedMember) -> Vec<u8> {
+    [
+        b"SDS1".as_slice(),
+        pending.plan().group().as_bytes(),
+        &member.source.proof,
+    ]
+    .concat()
+}
+
+fn terminal(member: &PreparedMember) -> (Vec<u8>, Vec<u8>) {
+    let receipt = &member.source.receipt;
+    let key = op_key(
+        receipt.namespace,
+        receipt.request_epoch,
+        receipt.operation_id,
+    );
+    let mut value = requests::terminal_value(&receipt_fingerprint(receipt), Some(1));
+    value[0] = 2;
+    value.extend_from_slice(&cancellation_fingerprint(&member.intent));
+    (key, value)
+}
+
+fn logical_rows(member: &PreparedMember) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let receipt = &member.source.receipt;
+    let namespace = receipt.namespace;
+    let copy = member.source.copy()?;
+    let head = FileHead {
+        version: copy.version,
+        size: receipt.size,
+        copy_id: receipt.copy_id,
+    };
+    let node = Node {
+        kind: NodeKind::File,
+        directory_version: None,
+        parent: receipt.parent,
+        name: receipt.name.clone(),
+        attributes: Some(member.attributes.clone()),
+    };
+    let reverse = crate::managed_catalog::volume_key(
+        receipt.volume_id,
+        receipt.volume_scan_id,
+        namespace,
+        receipt.file_id,
+        receipt.copy_id,
+    );
+    let mut reverse_value = copy.version.to_be_bytes().to_vec();
+    reverse_value.extend_from_slice(&receipt_fingerprint(receipt));
+    Ok(vec![
+        (
+            child_key(namespace, receipt.parent, &receipt.name),
+            receipt.file_id.as_bytes().to_vec(),
+        ),
+        (node_key(namespace, receipt.file_id), encode_node(&node)),
+        (head_key(namespace, receipt.file_id), encode_head(&head)),
+        (
+            copy_key(namespace, receipt.file_id, receipt.copy_id),
+            copy_records::encode_physical_copy(&copy)?,
+        ),
+        (reverse, reverse_value),
+    ])
+}
+
+struct Group {
+    pending: DeferredSharedReservation,
+    proof: DeferredSharedBodyProof,
+    members: Vec<PreparedMember>,
+}
+
+impl Group {
+    async fn load_at(tr: &Transaction, namespace: Uuid, volume: Uuid, group: Uuid) -> Result<Self> {
+        let mut key = volume_prefix_for(namespace, volume);
+        key.extend_from_slice(group.as_bytes());
+        let raw = tr.get(&key, false).await?.ok_or_else(corrupt)?;
+        let rows = read_page(tr, &volume_prefix_for(namespace, volume), None, 2, false).await?;
+        if rows.next.is_some()
+            || !matches!(rows.items.as_slice(), [(saved_key, value)] if *saved_key == key && value.as_slice() == raw.as_ref())
+        {
+            return Err(corrupt());
+        }
+        let pending = DeferredSharedReservation::decode(&raw)?;
+        if pending.0.key() != key
+            || pending.plan().group() != group
+            || pending.plan().index().volume_uuid != volume
+            || pending.plan().members()[0].intent().namespace != namespace
+        {
+            return Err(corrupt());
+        }
+        pending.0.require_original_claims(tr).await?;
+        let issue = tr
+            .get(&pending.phase_key(b"issued/"), false)
+            .await?
+            .ok_or_else(corrupt)?;
+        let body = tr
+            .get(&pending.phase_key(b"body/"), false)
+            .await?
+            .ok_or_else(corrupt)?;
+        if issue.len() != 68 || !issue.starts_with(b"SDI1") || issue[4..36] != pending.fingerprint()
+        {
+            return Err(corrupt());
+        }
+        let proof = DeferredSharedBodyProof::decode(&pending, &issue, &body)?;
+        let debt = deferred_debt::Debt::load_at(tr, &pending, &proof).await?;
+        let members = debt.prepared_members(&pending, &proof)?;
+        Ok(Self {
+            pending,
+            proof,
+            members,
+        })
+    }
+
+    fn publication(&self) -> Vec<u8> {
+        [
+            b"SDP1".as_slice(),
+            &self.pending.fingerprint(),
+            Sha256::digest(self.proof.encode()).as_slice(),
+        ]
+        .concat()
+    }
+
+    async fn require_published(&self, tr: &Transaction) -> Result<()> {
+        if tr
+            .get(&self.pending.phase_key(b"published/"), false)
+            .await?
+            .as_deref()
+            != Some(self.publication().as_slice())
+        {
+            return Err(corrupt());
+        }
+        for member in &self.members {
+            let source = &member.source;
+            let receipt = &source.receipt;
+            if tr.get(&member_key(receipt), false).await?.as_deref()
+                != Some(member_value(&self.pending, member).as_slice())
+            {
+                return Err(corrupt());
+            }
+            source.require_publication_at(tr).await?;
+            for (key, value) in logical_rows(member)? {
+                if tr.get(&key, false).await?.as_deref() != Some(value.as_slice()) {
+                    return Err(corrupt());
+                }
+            }
+            let (key, value) = terminal(member);
+            if tr.get(&key, false).await?.as_deref() != Some(value.as_slice()) {
+                return Err(corrupt());
+            }
+            let binding = body_layouts::deferred_layout_at(
+                tr,
+                source,
+                body_layouts::DeferredLayoutAction::Require,
+            )
+            .await?;
+            if body_layouts::load_deferred_digests_at(tr, &binding).await? != member.digests {
+                return Err(corrupt());
+            }
+            let placement = control::verified_placement(tr, receipt.volume_id)
+                .await?
+                .ok_or_else(corrupt)?;
+            if placement.namespace != receipt.namespace
+                || placement.library_serial != receipt.library_serial
+                || Some(placement.pool_id) != receipt.pool_id
+            {
+                return Err(corrupt());
+            }
+            let len = member.attributes.bytes().ok_or_else(corrupt)?.len();
+            upload_receipts::require_at(
+                tr,
+                receipt,
+                &placement.barcode,
+                AttributeManifest {
+                    digest: member.attributes.digest(),
+                    len: len as u32,
+                    chunks: len.div_ceil(CHUNK_SIZE) as u16,
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+async fn source_group_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    volume: Uuid,
+    epoch: u64,
+    operation: Uuid,
+) -> Result<Option<Group>> {
+    let Some(raw) = tr
+        .get(&source_key(namespace, volume, epoch, operation), false)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if raw.len() != 52 || !raw.starts_with(b"SDS1") {
+        return Err(corrupt());
+    }
+    let group = uuid_from(&raw[4..20])?;
+    let loaded = Group::load_at(tr, namespace, volume, group).await?;
+    loaded.require_published(tr).await?;
+    Ok(Some(loaded))
+}
+
+pub(in crate::managed_catalog) async fn shared_source_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    file: Uuid,
+    copy_id: Uuid,
+    copy: &PhysicalCopy,
+) -> Result<Option<DeferredBodySource>> {
+    let CopyOrigin::DeferredBody {
+        request_epoch,
+        operation,
+        ..
+    } = copy.origin
+    else {
+        return Ok(None);
+    };
+    let Some(group) =
+        source_group_at(tr, namespace, copy.volume_id, request_epoch, operation).await?
+    else {
+        return Ok(None);
+    };
+    let member = group
+        .members
+        .into_iter()
+        .find(|member| {
+            member.intent.request_epoch == request_epoch && member.intent.operation_id == operation
+        })
+        .ok_or_else(corrupt)?;
+    if member.source.receipt.file_id != file
+        || member.source.receipt.copy_id != copy_id
+        || member.source.copy()? != *copy
+    {
+        return Err(corrupt());
+    }
+    Ok(Some(member.source))
+}
+
+pub(in crate::managed_catalog) async fn confirmed_shared_receipt_at(
+    tr: &Transaction,
+    request: &ActiveFileRequest,
+    receipt: &CommitReceipt,
+    attempt: Option<&ActiveFileIntent>,
+) -> Result<bool> {
+    let Some(group) = source_group_at(
+        tr,
+        receipt.namespace,
+        receipt.volume_id,
+        receipt.request_epoch,
+        receipt.operation_id,
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    let member = group
+        .members
+        .iter()
+        .find(|member| member.intent.request() == *request)
+        .ok_or_else(corrupt)?;
+    if receipt_fingerprint(&member.source.receipt) != receipt_fingerprint(receipt)
+        || attempt != Some(&member.intent)
+    {
+        return Err(corrupt());
+    }
+    Ok(true)
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn publish_deferred_shared_group(
+        &self,
+        packed: &PackedSharedRecords,
+    ) -> Result<Vec<PublishOutcome>> {
+        let requested = DeferredSharedReservation::new(packed)?;
+        let first = requested.plan().members()[0].intent();
+        let tr = self.db.create_trx()?;
+        let group = Group::load_at(
+            &tr,
+            first.namespace,
+            first.volume_id,
+            requested.plan().group(),
+        )
+        .await?;
+        if group.pending.fingerprint() != requested.fingerprint() {
+            return Err(corrupt());
+        }
+        drop(tr);
+        for member in &group.members {
+            self.upload_attributes(first.namespace, &member.attributes)
+                .await?;
+        }
+        let tr = self.db.create_trx()?;
+        Self::require_deferred_shared_attempt_at(&tr, &requested).await?;
+        let group = Group::load_at(
+            &tr,
+            first.namespace,
+            first.volume_id,
+            requested.plan().group(),
+        )
+        .await?;
+        if group.pending.fingerprint() != requested.fingerprint() {
+            return Err(corrupt());
+        }
+        let key = requested.phase_key(b"published/");
+        if tr.get(&key, false).await?.is_some() {
+            group.require_published(&tr).await?;
+            return Ok(vec![PublishOutcome::AlreadyApplied(1); group.members.len()]);
+        }
+        let placement = control::verified_placement(&tr, first.volume_id)
+            .await?
+            .ok_or_else(corrupt)?;
+        if placement.namespace != first.namespace
+            || placement.library_serial != first.library_serial
+            || Some(placement.pool_id) != first.pool_id
+        {
+            return Err(corrupt());
+        }
+        control::tape_import::require_app_pool_readable(&tr, first.namespace, placement.pool_id)
+            .await?;
+        // Validate all original target conditions and preparation rows before
+        // staging any logical mutation. A conflicting sibling aborts the group.
+        for member in &group.members {
+            let source = &member.source;
+            let receipt = &source.receipt;
+            let intent = &member.intent;
+            let (saved, _) = matching_at(&tr, receipt).await?.ok_or_else(corrupt)?;
+            if saved != *intent
+                || !parent_matches_at(&tr, intent).await?
+                || !active_batch::target_matches_baseline(&tr, receipt).await?
+                || control::replicated_pools::archive::authorize_deferred_member(&tr, intent, false)
+                    .await?
+                || control::reclaim::require_intent_in(
+                    &tr,
+                    intent,
+                    control::reclaim::ReclaimProtocolContext::Single,
+                )
+                .await?
+                .is_some()
+                || s3_upload::parents::for_receipt(&tr, receipt)
+                    .await?
+                    .is_some()
+            {
+                return Err(CatalogError::PoolBusy);
+            }
+            let (op, _) = terminal(member);
+            for key in [
+                op,
+                member_key(receipt),
+                active_batch::path_claim_key_for(receipt.namespace, receipt.parent, &receipt.name),
+                active_batch::file_claim_key_for(receipt.namespace, receipt.file_id),
+            ] {
+                if tr.get(&key, false).await?.is_some() {
+                    return Err(CatalogError::PoolBusy);
+                }
+            }
+            for (key, _) in logical_rows(member)? {
+                if tr.get(&key, false).await?.is_some() {
+                    return Err(CatalogError::PoolBusy);
+                }
+            }
+            attribute_objects::require_attributes(&tr, receipt.namespace, Some(&member.attributes))
+                .await?;
+        }
+        for member in &group.members {
+            let source = &member.source;
+            let receipt = &source.receipt;
+            let (_, permit) = matching_at(&tr, receipt).await?.ok_or_else(corrupt)?;
+            let original = upload_receipts::prepare_at(
+                &tr,
+                receipt,
+                permit,
+                &placement.barcode,
+                &member.attributes,
+                false,
+            )
+            .await?
+            .ok_or_else(corrupt)?;
+            let binding = body_layouts::deferred_layout_at(
+                &tr,
+                source,
+                body_layouts::DeferredLayoutAction::Stage,
+            )
+            .await?;
+            for (key, value) in body_layouts::prepare_deferred_digest_registration_at(
+                &tr,
+                &binding,
+                &member.digests,
+                false,
+            )
+            .await?
+            {
+                tr.set(&key, &value);
+            }
+            source.register_publication_at(&tr).await?;
+            tr.set(&member_key(receipt), &member_value(&requested, member));
+            original.apply(&tr);
+            for (key, value) in logical_rows(member)? {
+                tr.set(&key, &value);
+            }
+            let (key, value) = terminal(member);
+            tr.set(&key, &value);
+        }
+        tr.set(&key, &group.publication());
+        namespace_visibility::publish(&tr, first.namespace);
+        // Read-your-writes verifies the entire visible group, exact proof and
+        // original receipts before the one atomic FDB commit.
+        group.require_published(&tr).await?;
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(vec![PublishOutcome::Applied(1); group.members.len()])
+    }
+}

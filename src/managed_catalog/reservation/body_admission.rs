@@ -51,6 +51,8 @@ pub(crate) struct BodyAppendAdmission {
     deferred_index: bool,
     grouped: bool,
     paged_group: bool,
+    #[cfg(test)]
+    paged_registration: bool,
     frontier_group: bool,
     sequence: Option<u8>,
 }
@@ -143,6 +145,8 @@ impl BodyAppendAdmission {
             deferred_index: false,
             grouped: false,
             paged_group: false,
+            #[cfg(test)]
+            paged_registration: false,
             frontier_group: false,
             sequence: None,
         })
@@ -193,6 +197,20 @@ impl BodyAppendAdmission {
     ) -> Result<Self> {
         let mut admission = Self::new_deferred_group(route, batch, start, intent)?;
         admission.paged_group = true;
+        Ok(admission)
+    }
+
+    /// Admission v8 explicitly binds the experimental paged-registration
+    /// format. Older and production decoders reject this original admission.
+    #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn new_deferred_paged_registration_group(
+        route: ActiveLibraryRoute,
+        batch: Uuid,
+        start: &BodyBatchStart,
+        intent: &ActiveFileIntent,
+    ) -> Result<Self> {
+        let mut admission = Self::new_deferred_paged_group(route, batch, start, intent)?;
+        admission.paged_registration = true;
         Ok(admission)
     }
 
@@ -267,7 +285,7 @@ impl BodyAppendAdmission {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut value = vec![if self.sequence.is_some() {
+        let version = if self.sequence.is_some() {
             if self.frontier_group { 7 } else { 6 }
         } else if self.frontier_group {
             5
@@ -279,7 +297,10 @@ impl BodyAppendAdmission {
             2
         } else {
             1
-        }];
+        };
+        #[cfg(test)]
+        let version = if self.paged_registration { 8 } else { version };
+        let mut value = vec![version];
         value.extend_from_slice(self.batch.as_bytes());
         value.extend_from_slice(&routing::encode_active(self.route));
         active_volume::encode_index(&mut value, self.index);
@@ -318,6 +339,8 @@ impl BodyAppendAdmission {
         let payload_end = match bytes.first() {
             Some(1) => bytes.len(),
             Some(2 | 3 | 4 | 5 | 6 | 7) => bytes.len().checked_sub(32).ok_or_else(corrupt)?,
+            #[cfg(all(test, feature = "fdb"))]
+            Some(8) => bytes.len().checked_sub(32).ok_or_else(corrupt)?,
             _ => return Err(corrupt()),
         };
         if !(header + 33..=header + 8192).contains(&payload_end) {
@@ -358,6 +381,8 @@ impl BodyAppendAdmission {
             3 => Self::new_deferred_group(route, batch, &start, &original),
             #[cfg(feature = "fdb")]
             4 => Self::new_deferred_paged_group(route, batch, &start, &original),
+            #[cfg(all(test, feature = "fdb"))]
+            8 => Self::new_deferred_paged_registration_group(route, batch, &start, &original),
             #[cfg(feature = "fdb")]
             5 => Self::new_deferred_frontier_group(route, batch, &start, &original),
             #[cfg(feature = "fdb")]
@@ -474,6 +499,10 @@ pub(super) fn validate_ordered_group(members: &[&BodyAppendAdmission]) -> Result
     let mut paths = std::collections::HashSet::new();
     let mut ltfs_paths = std::collections::HashSet::new();
     for (offset, member) in members.iter().enumerate() {
+        #[cfg(test)]
+        if member.paged_registration != original.paged_registration {
+            return Err(invalid());
+        }
         let intent = &member.original;
         if member.batch != original.batch
             || member.route != original.route

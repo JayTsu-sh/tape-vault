@@ -344,6 +344,42 @@ impl crate::scsi::transport::ScsiTransport for DeferredSharedIssueGuard<'_> {
     }
 }
 
+/// The shared barrier's inner PR/position reads may not absorb a new
+/// device epoch or medium token. Each individual CDB preserves the witness.
+#[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+struct SharedBarrierReadGuard<'a> {
+    device: &'a dyn crate::scsi::transport::ScsiTransport,
+    witness: &'a SharedBodyEnd,
+}
+
+#[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+impl crate::scsi::transport::ScsiTransport for SharedBarrierReadGuard<'_> {
+    crate::scsi::transport::forward_fc_path!(device);
+    fn execute_no_data(&self, _: &[u8], _: u32) -> Result<crate::scsi::device::ScsiResult> {
+        Err(TapeError::ReadIntegrity("共享屏障预核验只允许读取"))
+    }
+    fn execute_read(
+        &self,
+        cdb: &[u8],
+        bytes: &mut [u8],
+        timeout: u32,
+    ) -> Result<crate::scsi::device::ScsiResult> {
+        self.witness.check(self.device)?;
+        if !matches!(cdb.first(), Some(0x34 | 0x5e)) {
+            return Err(TapeError::ReadIntegrity("共享屏障只允许原预留和带位查询"));
+        }
+        let result = self.device.execute_read(cdb, bytes, timeout)?;
+        self.witness.check(self.device)?;
+        Ok(result)
+    }
+    fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<crate::scsi::device::ScsiResult> {
+        Err(TapeError::ReadIntegrity("共享屏障预核验禁止写入"))
+    }
+    fn identity(&self) -> &str {
+        self.device.identity()
+    }
+}
+
 pub(crate) struct SharedBodyEnd {
     reservation: crate::scsi::reservation::ReservationKey,
     end_block: u64,
@@ -2307,31 +2343,7 @@ impl<'a> LtfsVolume<'a> {
                     .check_original(self.device)
                     .map_err(|error| ("body_position", error))?;
             }
-            let response = self
-                .device
-                .execute_no_data(&crate::scsi::cdb::write_filemarks(0), 60_000)
-                .map_err(|error| ("body_barrier", error))?;
-            let clean_sense = response.sense.received_len() == 0
-                || response.sense.current_condition() == Some((0, 0, 0));
-            if !clean_sense
-                || response.sense.ili
-                || response.sense.eom
-                || response.sense.filemark
-                || response.transferred != 0
-            {
-                return Err((
-                    "body_barrier",
-                    TapeError::ScsiCommand {
-                        status: response.status,
-                        sense_key: response.sense.sense_key,
-                        asc: response.sense.asc,
-                        ascq: response.sense.ascq,
-                        sense: Some(Box::new(response.sense)),
-                    },
-                ));
-            }
-            response
-                .require_good()
+            self.issue_original_body_barrier()
                 .map_err(|error| ("body_barrier", error))?;
             if let Some(witness) = witness.as_mut() {
                 witness
@@ -2357,6 +2369,56 @@ impl<'a> LtfsVolume<'a> {
             state.device_epoch = witness.session;
         }
         Ok(())
+    }
+
+    #[cfg(feature = "fdb")]
+    fn issue_original_body_barrier(&self) -> Result<()> {
+        let response = self
+            .device
+            .execute_no_data(&crate::scsi::cdb::write_filemarks(0), 60_000)?;
+        let clean_sense = response.sense.received_len() == 0
+            || response.sense.current_condition() == Some((0, 0, 0));
+        if !clean_sense
+            || response.sense.ili
+            || response.sense.eom
+            || response.sense.filemark
+            || response.transferred != 0
+        {
+            return Err(TapeError::ScsiCommand {
+                status: response.status,
+                sense_key: response.sense.sense_key,
+                asc: response.sense.asc,
+                ascq: response.sense.ascq,
+                sense: Some(Box::new(response.sense)),
+            });
+        }
+        response.require_good()
+    }
+
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    fn persist_shared_body_append(&mut self, witness: &mut SharedBodyEnd) -> Result<()> {
+        self.require_deferred_append_writable(witness.reservation)?;
+        if !self.dirty
+            || self.reservation_guard != Some(witness.reservation)
+            || self.p1_write_head != witness.end_block
+        {
+            return Err(TapeError::ReadIntegrity("共享正文屏障原预留或实际末块不同"));
+        }
+        let device = self.device;
+        let _lane = device.pin_guarded_lane(witness.guarded_handle)?;
+        let exact_position = |witness: &SharedBodyEnd| -> Result<()> {
+            let guarded = SharedBarrierReadGuard { device, witness };
+            crate::scsi::reservation::verify_holder_without_ua_retry(
+                &guarded,
+                witness.reservation,
+            )?;
+            TapeDrive::new(&guarded).deferred_position(1, witness.end_block)?;
+            witness.check(device)
+        };
+        exact_position(witness)?;
+        self.issue_original_body_barrier()?;
+        witness.advance(device, crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)?;
+        exact_position(witness)
     }
 
     /// S4 index identity from the last successful sync or a verified mount.
@@ -5543,8 +5605,7 @@ impl<'a> LtfsVolume<'a> {
         self.p1_write_head = plan.end_block();
         self.drive.deferred_position(1, plan.end_block())?;
         witness.check(self.device)?;
-        self.persist_original_body_append(plan.reservation(), plan.end_block())?;
-        witness.advance(self.device, crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)?;
+        self.persist_shared_body_append(&mut witness)?;
         self.drive.deferred_position(1, plan.end_block())?;
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, plan.reservation())?;
         witness.check(self.device)?;

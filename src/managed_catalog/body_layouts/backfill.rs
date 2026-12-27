@@ -358,6 +358,8 @@ impl VerifiedExistingCopyLayout {
         )?;
         let metadata = &snapshot.metadata;
         let mut binding = CopyLayoutBinding {
+            #[cfg(test)]
+            shared_deferred: false,
             namespace: metadata.placement.namespace,
             file: metadata.id,
             copy: metadata.head.copy_id,

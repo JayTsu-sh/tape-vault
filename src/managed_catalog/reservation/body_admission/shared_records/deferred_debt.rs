@@ -26,6 +26,13 @@ struct Manifest {
     members: Vec<[u8; 32]>,
 }
 
+pub(super) struct PreparedMember {
+    pub(super) intent: ActiveFileIntent,
+    pub(super) source: DeferredBodySource,
+    pub(super) attributes: NodeAttributes,
+    pub(super) digests: Vec<[u8; 32]>,
+}
+
 pub(super) struct Debt {
     manifest: Vec<u8>,
     members: Vec<Vec<u8>>,
@@ -247,6 +254,69 @@ impl Debt {
             manifest: raw.to_vec(),
             members,
         })
+    }
+
+    pub(super) fn prepared_members(
+        &self,
+        pending: &DeferredSharedReservation,
+        proof: &DeferredSharedBodyProof,
+    ) -> Result<Vec<PreparedMember>> {
+        let mut prepared = Vec::with_capacity(self.members.len());
+        for (ordinal, raw) in self.members.iter().enumerate() {
+            let member: Member = serde_json::from_slice(raw).map_err(|_| corrupt())?;
+            let intended = pending.plan().members().get(ordinal).ok_or_else(corrupt)?;
+            let intent = intended.intent();
+            let path = intent.ltfs_path()?;
+            let file =
+                crate::managed_catalog::physical::prepare_file_node(&path, intent, &member.node)?;
+            if member.node.extents != intended.extents()
+                || member.logical_sha256
+                    != match intent.expected_digest {
+                        ContentDigest::Sha256(sha) => sha,
+                        _ => return Err(corrupt()),
+                    }
+                || body_layouts::shared_deferred_layout_digest(
+                    intent.volume_id,
+                    &member.node,
+                    pending.plan().partition,
+                )? != member.layout
+            {
+                return Err(corrupt());
+            }
+            let digests = if intent.expected_size == 0 {
+                Vec::new()
+            } else {
+                vec![member.logical_sha256]
+            };
+            let source = DeferredBodySource {
+                shared_deferred: true,
+                receipt: file.receipt,
+                inherited_copy: None,
+                baseline: pending.plan().index(),
+                path,
+                block_size: BATCH_RECORD_BYTES as u32,
+                partition: pending.plan().partition,
+                extents: member.node.extents,
+                proof: Sha256::new()
+                    .chain_update(b"tape-rs/deferred-shared-member-source/1")
+                    .chain_update(proof.encode())
+                    .chain_update(fingerprint(raw))
+                    .chain_update([ordinal as u8])
+                    .finalize()
+                    .into(),
+                digest_pages: body_layouts::deferred_digest_page_fingerprints(
+                    intent.expected_size,
+                    &digests,
+                ),
+            };
+            prepared.push(PreparedMember {
+                intent: intent.clone(),
+                source,
+                attributes: file.attributes,
+                digests,
+            });
+        }
+        Ok(prepared)
     }
 
     pub(super) fn replay(

@@ -2957,6 +2957,7 @@ pub(crate) async fn fixture_http_deferred_singleton(
     rename_mode: bool,
     recreate: bool,
     shared_lifecycle: bool,
+    shared_deferred_published: bool,
 ) {
     use axum::body::Body;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -3069,7 +3070,11 @@ pub(crate) async fn fixture_http_deferred_singleton(
         Default::default(),
     ));
     let bucket = super::http::s3::bucket_name(&serial, &pool.to_string());
-    if shared_lifecycle {
+    if shared_lifecycle || shared_deferred_published {
+        let initial_shared_index = catalog
+            .observed_active_volume_index(&serial, owner.volume)
+            .await
+            .unwrap();
         let request = |method, key: &str| {
             axum::http::Request::builder()
                 .method(method)
@@ -3081,6 +3086,10 @@ pub(crate) async fn fixture_http_deferred_singleton(
             let s3 = s3.clone();
             let head = request("HEAD", key);
             let get = request("GET", key);
+            let mut expected = vec![byte; size];
+            if shared_deferred_published && key == "shared-1" {
+                expected[100 << 10..].fill(0x44);
+            }
             async move {
                 let response = s3.call(head).await.unwrap();
                 assert_eq!(response.status(), 200);
@@ -3091,7 +3100,7 @@ pub(crate) async fn fixture_http_deferred_singleton(
                     axum::body::to_bytes(response.into_body(), size)
                         .await
                         .unwrap(),
-                    vec![byte; size]
+                    expected
                 );
             }
         };
@@ -3108,11 +3117,54 @@ pub(crate) async fn fixture_http_deferred_singleton(
             assert_eq!(response.status(), 206);
             assert_eq!(
                 axum::body::to_bytes(response.into_body(), 2).await.unwrap(),
-                &[0x22, 0x22][..]
+                if shared_deferred_published {
+                    &[0x22, 0x44][..]
+                } else {
+                    &[0x22, 0x22][..]
+                }
             );
         };
         expect_file("shared-0", (512 - 100) << 10, 0x11).await;
         expect_siblings().await;
+        if shared_deferred_published {
+            let response = s3
+                .call(
+                    axum::http::Request::builder()
+                        .uri(format!("/{bucket}?list-type=2"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let data = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            let list = String::from_utf8_lossy(&data);
+            for key in ["shared-0", "shared-1", "shared-2", "shared-3"] {
+                assert!(list.contains(&format!("<Key>{key}</Key>")));
+            }
+            let (done, stopped) = mpsc::channel();
+            send.send(ExecRequest::Shutdown { done: Some(done) })
+                .unwrap();
+            stopped.recv_timeout(Duration::from_secs(120)).unwrap();
+            worker.join().unwrap();
+            assert_eq!(
+                catalog
+                    .observed_active_volume_index(&serial, owner.volume)
+                    .await
+                    .unwrap(),
+                initial_shared_index
+            );
+            let commands = trace.lock().unwrap();
+            assert!(!commands.iter().any(|&op| matches!(
+                op,
+                crate::scsi::cdb::opcode::WRITE_6
+                    | crate::scsi::cdb::opcode::WRITE_FILEMARKS_6
+                    | crate::scsi::cdb::opcode::WRITE_ATTRIBUTE
+            )));
+            return;
+        }
         let replacement = vec![0x44; 4096];
         let response = s3
             .call(

@@ -56,7 +56,10 @@ pub(super) fn encode(
     let (last, _) = members.last().ok_or_else(invalid)?;
     let count = members.len();
     if count
-        > if manifest.get(32) == Some(&AUTHORITATIVE_GROUP_MANIFEST) {
+        > if matches!(
+            manifest.get(32),
+            Some(&AUTHORITATIVE_GROUP_MANIFEST | &PAGED_REGISTRATION_MANIFEST)
+        ) {
             super::super::super::MAX_PAGED_GROUP_FILES
         } else {
             super::super::super::MAX_DEFERRED_GROUP_FILES
@@ -64,7 +67,10 @@ pub(super) fn encode(
         || manifest.len() != MANIFEST_HEADER + count * MANIFEST_MEMBER
         || !matches!(
             manifest[32],
-            LEGACY_GROUP_MANIFEST | REQUIRED_PAGES_GROUP_MANIFEST | AUTHORITATIVE_GROUP_MANIFEST
+            LEGACY_GROUP_MANIFEST
+                | REQUIRED_PAGES_GROUP_MANIFEST
+                | AUTHORITATIVE_GROUP_MANIFEST
+                | PAGED_REGISTRATION_MANIFEST
         )
         || u16::from_be_bytes(manifest[33..35].try_into().expect("fixed count")) as usize != count
     {

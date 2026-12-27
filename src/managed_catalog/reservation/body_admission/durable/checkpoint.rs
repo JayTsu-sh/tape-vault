@@ -932,7 +932,35 @@ impl ManagedCatalog {
                 .create_trx()
                 .map_err(CatalogError::from)
                 .map_err(catalog)?;
-            let loaded = match checkpoint_common::load_at(&tr, intent).await {
+            let loaded = checkpoint_common::load_at(&tr, intent).await;
+            #[cfg(test)]
+            let (tr, loaded) = if matches!(loaded, Err(CatalogError::Corrupt(_)))
+                && debt::paged_registration::has_guard_at(&tr, intent)
+                    .await
+                    .map_err(catalog)?
+            {
+                drop(tr);
+                debt::paged_registration::resume(
+                    self,
+                    intent,
+                    route,
+                    writer_epoch,
+                    reservation,
+                    None,
+                )
+                .await
+                .map_err(catalog)?;
+                let tr = self
+                    .db
+                    .create_trx()
+                    .map_err(CatalogError::from)
+                    .map_err(catalog)?;
+                let loaded = checkpoint_common::load_at(&tr, intent).await;
+                (tr, loaded)
+            } else {
+                (tr, loaded)
+            };
+            let loaded = match loaded {
                 Ok(loaded) => loaded,
                 Err(error @ CatalogError::Corrupt(_)) => {
                     // A v4 manifest prefix can survive the original writer,
