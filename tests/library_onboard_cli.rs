@@ -114,11 +114,24 @@ fn cli_discover_displays_pr_status_alongside_onboarding_status() {
     assert!(output.status.success());
     let table = String::from_utf8(output.stdout).unwrap();
     assert!(table.lines().next().unwrap().contains("PR_STATUS"));
-    assert!(table.lines().any(|row| {
-        row.contains("外部占用 reserved(IBM-01,type=0x03)") && row.contains("纳管受阻")
-    }));
     let row = |serial: &str| table.lines().find(|line| line.starts_with(serial)).unwrap();
-    assert_eq!(row("IBM-02").matches("已纳管").count(), 2, "{table}");
+    let status_columns = |serial| {
+        row(serial)
+            .split_whitespace()
+            .rev()
+            .take(3)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        status_columns("IBM-01"),
+        ["-", "纳管受阻", "reserved"],
+        "{table}"
+    );
+    assert_eq!(
+        status_columns("IBM-02"),
+        ["-", "已纳管", "registered"],
+        "{table}"
+    );
     assert!(row("IBM-03").contains("unknown"), "{table}");
 }
 

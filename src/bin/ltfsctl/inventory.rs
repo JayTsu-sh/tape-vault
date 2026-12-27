@@ -114,40 +114,24 @@ fn format_pr_summary(row: &Value) -> String {
     if items.is_empty() {
         return "unknown".into();
     }
-    let occupied: Vec<_> = items
+    let mut occupied = items
         .iter()
         .filter(|item| item["pr_occupied"].as_bool() == Some(true))
-        .map(|item| {
-            let serial = text(&item["serial"]);
-            if item["holder_key"]
+        .peekable();
+    if occupied.peek().is_some() {
+        if occupied.clone().any(|item| {
+            item["holder_key"]
                 .as_str()
                 .is_some_and(|key| !key.is_empty())
-            {
-                let detail = match item["holder_type"].as_u64() {
-                    Some(kind) => format!("reserved({serial},type={kind:#04x})"),
-                    None => format!("reserved({serial})"),
-                };
-                (detail, false)
-            } else if item["error"].is_null()
-                && item["keys"].as_array().is_some_and(|keys| !keys.is_empty())
-            {
-                (format!("registered({serial})"), true)
-            } else {
-                (format!("occupied({serial})"), false)
-            }
-        })
-        .collect();
-    if !occupied.is_empty() {
-        let status = if occupied
-            .iter()
-            .all(|(_, registration_only)| *registration_only)
-        {
-            "外部注册"
-        } else {
-            "外部占用"
-        };
-        let details: Vec<_> = occupied.into_iter().map(|(detail, _)| detail).collect();
-        return format!("{status} {}", details.join(" "));
+        }) {
+            return "reserved".into();
+        }
+        if occupied.all(|item| {
+            item["error"].is_null() && item["keys"].as_array().is_some_and(|keys| !keys.is_empty())
+        }) {
+            return "外部注册".into();
+        }
+        return "occupied".into();
     }
     if items.iter().any(|item| item["error"].is_string()) {
         return "error".into();
@@ -345,7 +329,7 @@ fn discovery_row(
             ports.into_iter().collect::<Vec<_>>().join(",")
         },
         match (managed, candidate) {
-            (Some(true), _) => "已纳管".into(),
+            (Some(true), _) => "registered".into(),
             (_, None) if visible.is_some() => "unknown".into(),
             _ => field(format_pr_summary),
         },
@@ -552,7 +536,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn discover_pr_summary_reports_holder_type_separately_from_registered_keys() {
+    fn discover_pr_summary_distinguishes_reservation_from_external_registrations() {
         let row = json!({
             "pr_status": [
                 {"serial": "QUANTUMFQR2533001_LLA", "pr_occupied": true,
@@ -562,15 +546,9 @@ mod tests {
                  "keys": ["0x0000000000000002"]}
             ]
         });
-        assert_eq!(
-            format_pr_summary(&row),
-            "外部占用 reserved(QUANTUMFQR2533001_LLA,type=0x03) registered(C4431F5000)"
-        );
+        assert_eq!(format_pr_summary(&row), "reserved");
         let registration_only = json!({"pr_status": [row["pr_status"][1]]});
-        assert_eq!(
-            format_pr_summary(&registration_only),
-            "外部注册 registered(C4431F5000)"
-        );
+        assert_eq!(format_pr_summary(&registration_only), "外部注册");
     }
 
     #[test]
@@ -613,7 +591,7 @@ mod tests {
                 {"serial": "DR-1", "visible": true, "pr_occupied": true, "pr_unsupported": false}
             ]
         });
-        assert_eq!(format_pr_summary(&occupied), "外部占用 occupied(DR-1)");
+        assert_eq!(format_pr_summary(&occupied), "occupied");
 
         let empty = json!({"pr_status": []});
         assert_eq!(format_pr_summary(&empty), "unknown");
