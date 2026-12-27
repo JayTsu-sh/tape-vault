@@ -96,6 +96,7 @@ macro_rules! forward_fc_path {
         fn pr_target_port(&self)->Option<$crate::scsi::transport::FcTargetPort>{self.$($field)+.pr_target_port()}
         fn prepare_write_buffer(&self, bytes: usize) {self.$($field)+.prepare_write_buffer(bytes)}
         fn guarded_handle_id(&self)->Option<uuid::Uuid>{self.$($field)+.guarded_handle_id()}
+        fn qualify_guarded_lane(&self)->$crate::error::Result<Option<uuid::Uuid>>{self.$($field)+.qualify_guarded_lane()}
         fn pin_guarded_lane(&self, expected: Option<uuid::Uuid>)->$crate::error::Result<$crate::scsi::transport::GuardedLaneScope<'_>>{self.$($field)+.pin_guarded_lane(expected)}
     };
 }
@@ -347,6 +348,18 @@ pub trait ScsiTransport {
     /// is not an attestation of physical medium or target continuity.
     fn guarded_handle_id(&self) -> Option<uuid::Uuid> {
         None
+    }
+
+    /// Establish a new local proof identity before independently checking a
+    /// fresh physical baseline. Never use it to renew previously captured
+    /// evidence. A genuine transport failure or an active invalid lane must
+    /// fail closed; implementations may require a clean new device open.
+    fn qualify_guarded_lane(&self) -> Result<Option<uuid::Uuid>> {
+        let id = self.guarded_handle_id();
+        if self.execution_guard().is_some() && id.is_none() {
+            return Err(TapeError::ReadIntegrity("设备传输不能重新核验执行通道"));
+        }
+        Ok(id)
     }
 
     fn pin_guarded_lane(&self, expected: Option<uuid::Uuid>) -> Result<GuardedLaneScope<'_>> {

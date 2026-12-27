@@ -1622,6 +1622,12 @@ fn published_frontier_is_required_until_original_checkpoint() {
 }
 
 #[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，原组持久化但未发布时接任"]
+fn unpublished_frontier_recovers_original_after_writer_rebind() {
+    run_body_fixture(BodyCase::FrontierUnpublished);
+}
+
+#[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，两个原组的共同物理检查点"]
 fn common_checkpoint_hot_two_original_groups() {
     run_body_fixture(BodyCase::CommonHot);
@@ -1701,6 +1707,7 @@ enum BodyCase {
     ExpandedPagedManifest,
     LegacyCompanion,
     Frontier,
+    FrontierUnpublished,
     WorkerQueued,
     CommonHot,
     CommonDpFull,
@@ -1922,6 +1929,7 @@ async fn run_body_execution(case: BodyCase) {
                 | BodyCase::ExpandedPagedManifest
                 | BodyCase::LegacyCompanion
                 | BodyCase::Frontier
+                | BodyCase::FrontierUnpublished
         ) && !(group && hot)
         {
             continue;
@@ -3989,7 +3997,7 @@ async fn run_body_execution(case: BodyCase) {
             };
             let member_count = if case == BodyCase::ExpandedPagedManifest {
                 17
-            } else if common {
+            } else if common || case == BodyCase::FrontierUnpublished {
                 3
             } else if hot {
                 crate::managed_catalog::MAX_DEFERRED_GROUP_FILES
@@ -4584,6 +4592,7 @@ async fn run_body_execution(case: BodyCase) {
                 BodyCase::ExpandedPagedManifest => DeferredManifestFormat::AuthoritativePages,
                 BodyCase::LegacyCompanion => DeferredManifestFormat::Companion,
                 BodyCase::Frontier
+                | BodyCase::FrontierUnpublished
                 | BodyCase::CommonHot
                 | BodyCase::CommonDpFull
                 | BodyCase::CommonCold
@@ -4682,7 +4691,7 @@ async fn run_body_execution(case: BodyCase) {
                 .unwrap();
             assert_eq!(
                 c.fixture_group_manifest_version(&intents[0]).await.unwrap(),
-                if case == BodyCase::Frontier || common {
+                if matches!(case, BodyCase::Frontier | BodyCase::FrontierUnpublished) || common {
                     4
                 } else if case == BodyCase::ExpandedPagedManifest {
                     3
@@ -4742,6 +4751,122 @@ async fn run_body_execution(case: BodyCase) {
                     .unwrap(),
                 base.into()
             );
+            if case == BodyCase::FrontierUnpublished {
+                // The ordinary v3 group and its frontier manifest are durable,
+                // but the actor lost its lane before publishing any receipt.
+                for intent in &intents {
+                    assert_eq!(
+                        c.active_upload_progress(&intent.request(), route)
+                            .await
+                            .unwrap(),
+                        ActiveUploadProgress::Pending
+                    );
+                    assert!(
+                        c.active_upload_result(&intent.request(), route)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+                let original = library.cartridge(barcode).unwrap();
+                drop(volume);
+                library.reset_drive(0);
+                owner.claim.round += 1;
+                let tr = c.db.create_trx().unwrap();
+                store(
+                    &tr,
+                    &owner_key(namespace, &serial, &drive),
+                    Record {
+                        claim: owner.claim,
+                        phase: Phase::Reading { volume: volume_id },
+                        densities: 1,
+                        write_densities: 1,
+                        write_after_unix_ms: None,
+                        recall_mount: None,
+                        identity_wait: false,
+                    },
+                )
+                .unwrap();
+                tr.commit().await.unwrap();
+                let takeover_key = owner.claim.reservation();
+                device.fixture_set_execution_guard(Some((owner.claim.round, 43)));
+                fence(&device, takeover_key).unwrap();
+                let takeover = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
+                let before = device.command_log().len();
+                assert!(
+                    Box::pin(c.checkpoint_published_deferred_body(
+                        &intents[0],
+                        route,
+                        epoch,
+                        reservation,
+                        &device,
+                    ))
+                    .await
+                    .is_err()
+                );
+                assert_eq!(device.command_log().len(), before);
+                let discovered = crate::daemon::media_write::discover_writer_body_recovery(
+                    &c,
+                    &serial,
+                    route,
+                    takeover,
+                    volume_id,
+                    takeover_key,
+                )
+                .await
+                .unwrap();
+                let crate::daemon::media_write::WriterBodyRecovery::Deferred(leader) = discovered
+                else {
+                    panic!("original durable group must be discovered");
+                };
+                assert_eq!(leader, intents[0]);
+                let settled = Box::pin(c.checkpoint_published_deferred_body(
+                    &leader,
+                    route,
+                    takeover,
+                    takeover_key,
+                    &device,
+                ))
+                .await
+                .unwrap();
+                assert_eq!(settled.generation, base.generation + 1);
+                assert_eq!(
+                    c.observed_active_volume_index(&serial, volume_id)
+                        .await
+                        .unwrap(),
+                    settled
+                );
+                assert!(
+                    c.pending_deferred_body(&serial, route, takeover, volume_id, takeover_key)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                let actual = library.cartridge(barcode).unwrap();
+                assert_eq!(
+                    actual.partitions[1].objects[..original.partitions[1].objects.len()],
+                    original.partitions[1].objects
+                );
+                let mounted = LtfsVolume::mount(&device).unwrap();
+                for (intent, source) in intents.iter().zip(&sources) {
+                    assert_eq!(
+                        c.active_upload_result(&intent.request(), route)
+                            .await
+                            .unwrap(),
+                        Some(PublishOutcome::AlreadyApplied(1))
+                    );
+                    assert!(
+                        matches!(c.active_upload_receipt(&intent.request(), route, 1 << 20).await.unwrap(), crate::managed_catalog::UploadReceiptOutcome::Committed(receipt) if receipt.version == 1 && receipt.receipt.file_id == intent.file_id)
+                    );
+                    let mut actual = Vec::new();
+                    mounted
+                        .read_file_to_writer(&intent.ltfs_path().unwrap(), &mut actual)
+                        .unwrap();
+                    assert_eq!(&actual, source);
+                }
+                std::fs::remove_dir_all(root).unwrap();
+                return;
+            }
             if case == BodyCase::LegacyCompanion {
                 let rows = c.fixture_paged_group_rows(&intents[0]).await.unwrap();
                 assert_eq!(rows.len(), 5);

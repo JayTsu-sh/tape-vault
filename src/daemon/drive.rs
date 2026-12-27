@@ -896,6 +896,7 @@ impl Worker {
             }
         }
         verify_identity(&active.device, recall_mount)?;
+        drop(checked);
         let mut captured = None;
         self.recover_writer(
             active,

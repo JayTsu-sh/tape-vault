@@ -796,11 +796,11 @@ impl Coordinator {
     }
 
     #[cfg(feature = "fdb")]
-    fn drive_probe_role(
+    fn drive_probe_observation(
         &self,
         ctl: &ControlState,
         now: Instant,
-    ) -> Option<super::drive::probe::Role> {
+    ) -> Option<(super::drive::probe::Role, Option<bool>)> {
         use super::drive::probe::Role;
         let owner = ctl.executor.as_ref()?;
         if !ctl.executor_ready
@@ -815,13 +815,23 @@ impl Coordinator {
         {
             return None;
         }
-        if owner.node == self.id {
+        let role = if owner.node == self.id {
             self.permission
                 .allows(owner.round, Phase::Serving)
-                .then_some(Role::Serving(owner.round))
+                .then_some(Role::Serving(owner.round))?
         } else {
-            Some(Role::Standby(owner.round))
-        }
+            Role::Standby(owner.round)
+        };
+        let busy = ctl
+            .device_activity
+            .as_ref()
+            .filter(|activity| {
+                activity.node == owner.node
+                    && activity.instance == ctl.executor_instance
+                    && activity.round == owner.round
+            })
+            .map(|activity| activity.busy);
+        Some((role, busy))
     }
 
     pub(super) fn tick(
@@ -992,12 +1002,14 @@ impl Coordinator {
         }
         #[cfg(feature = "fdb")]
         if let Some(probe) = self.permission.drive_probe.get() {
-            let role = if directory_ready && node.raft.leader_id != 0 {
-                self.drive_probe_role(ctl, now)
+            let (role, busy) = if directory_ready && node.raft.leader_id != 0 {
+                self.drive_probe_observation(ctl, now)
+                    .map(|(role, busy)| (Some(role), busy))
+                    .unwrap_or_default()
             } else {
-                None
+                (None, None)
             };
-            probe.update(role, self.cfg.validity, now);
+            probe.update(role, busy, self.cfg.validity, now);
         }
         self.schedule(node, ctl, directory_ready);
     }
@@ -1491,25 +1503,75 @@ mod placement_tests {
         let c = &mut case.coordinator;
         let ctl = &mut case.control;
         let now = Instant::now();
-        assert_eq!(c.drive_probe_role(ctl, now), None);
+        assert_eq!(c.drive_probe_observation(ctl, now), None);
         c.up = 2;
-        assert_eq!(c.drive_probe_role(ctl, now), Some(Role::Standby(42)));
-        assert_eq!(c.drive_probe_role(ctl, now + c.cfg.validity * 2), None);
+        assert_eq!(
+            c.drive_probe_observation(ctl, now),
+            Some((Role::Standby(42), Some(false)))
+        );
+        let original_activity = ctl.device_activity.clone().unwrap();
+        let mut activity = original_activity.clone();
+        activity.busy = true;
+        ctl.device_activity = Some(activity.clone());
+        assert_eq!(
+            c.drive_probe_observation(ctl, now),
+            Some((Role::Standby(42), Some(true)))
+        );
+        for mismatch in [
+            crate::daemon::permission::DeviceActivityState {
+                node: 3,
+                ..activity.clone()
+            },
+            crate::daemon::permission::DeviceActivityState {
+                instance: 2,
+                ..activity.clone()
+            },
+            crate::daemon::permission::DeviceActivityState {
+                round: 41,
+                ..activity.clone()
+            },
+        ] {
+            ctl.device_activity = Some(mismatch);
+            assert_eq!(
+                c.drive_probe_observation(ctl, now),
+                Some((Role::Standby(42), None))
+            );
+        }
+        ctl.device_activity = None;
+        assert_eq!(
+            c.drive_probe_observation(ctl, now),
+            Some((Role::Standby(42), None))
+        );
+        ctl.device_activity = Some(original_activity);
+        assert_eq!(
+            c.drive_probe_observation(ctl, now + c.cfg.validity * 2),
+            None
+        );
         ctl.executor_ready = false;
-        assert_eq!(c.drive_probe_role(ctl, now), None);
+        assert_eq!(c.drive_probe_observation(ctl, now), None);
         ctl.executor_ready = true;
         ctl.executor_instance = 2;
-        assert_eq!(c.drive_probe_role(ctl, now), None);
+        assert_eq!(c.drive_probe_observation(ctl, now), None);
         ctl.executor_instance = 1;
         ctl.executor.as_mut().unwrap().node = c.id;
-        assert_eq!(c.drive_probe_role(ctl, now), None);
+        assert_eq!(c.drive_probe_observation(ctl, now), None);
         assert!(c.permission.renew(42, Phase::Serving, now + c.cfg.validity));
-        assert_eq!(c.drive_probe_role(ctl, now), Some(Role::Serving(42)));
+        assert_eq!(
+            c.drive_probe_observation(ctl, now),
+            Some((Role::Serving(42), None))
+        );
+        let activity = ctl.device_activity.as_mut().unwrap();
+        activity.node = c.id;
+        activity.busy = true;
+        assert_eq!(
+            c.drive_probe_observation(ctl, now),
+            Some((Role::Serving(42), Some(true)))
+        );
         c.permission.close(42);
-        assert_eq!(c.drive_probe_role(ctl, now), None);
+        assert_eq!(c.drive_probe_observation(ctl, now), None);
         ctl.executor.as_mut().unwrap().node = 1;
         c.invalidate_capability();
-        assert_eq!(c.drive_probe_role(ctl, now), None);
+        assert_eq!(c.drive_probe_observation(ctl, now), None);
     }
 
     #[test]

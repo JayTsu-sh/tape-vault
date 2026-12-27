@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::error::{Result, TapeError};
@@ -27,6 +27,7 @@ pub use activity::{DeviceActivityGuard, DeviceActivityState};
 #[derive(Debug, Default)]
 pub struct Permission {
     state: Mutex<Option<Grant>>,
+    dispatch_generation: AtomicU64,
     activity: activity::ActivityRegistry,
     #[cfg(feature = "fdb")]
     move_stop: Mutex<Option<move_stop::Stop>>,
@@ -44,6 +45,7 @@ struct Grant {
     commands: Vec<(Instant, bool)>,
     pending_paths: usize,
     pinned_lane: Option<(uuid::Uuid, usize)>,
+    last_dispatcher: Option<uuid::Uuid>,
 }
 
 impl Permission {
@@ -133,7 +135,7 @@ impl Permission {
                 return true;
             }
         }
-        let (commands, pending_paths, pinned_lane) = state
+        let (commands, pending_paths, pinned_lane, last_dispatcher) = state
             .as_mut()
             .filter(|old| old.round == round)
             .map(|old| {
@@ -141,6 +143,7 @@ impl Permission {
                     std::mem::take(&mut old.commands),
                     old.pending_paths,
                     old.pinned_lane,
+                    old.last_dispatcher,
                 )
             })
             .unwrap_or_default();
@@ -153,6 +156,7 @@ impl Permission {
             commands,
             pending_paths,
             pinned_lane,
+            last_dispatcher,
         });
         drop(state);
         if phase == Phase::Serving {
@@ -209,6 +213,7 @@ impl Permission {
                 commands: Vec::new(),
                 pending_paths: 0,
                 pinned_lane: None,
+                last_dispatcher: None,
             });
         } else if let Some(g) = state.as_mut().filter(|g| g.round == round) {
             g.classifying_failure = classifying && !g.closed;
@@ -272,6 +277,8 @@ impl Drop for InFlightCommand<'_> {
 /// 新 owner 仍必须执行设备级 PREEMPT AND ABORT 和回读，不能把许可超时当作隔离成功。
 pub struct GuardedTransport {
     handle_id: uuid::Uuid,
+    proof_id: Mutex<uuid::Uuid>,
+    proof_generation: AtomicU64,
     handle_continuous: AtomicBool,
     pinned_lane: AtomicUsize,
     inner: Box<dyn ScsiTransport + Send>,
@@ -292,6 +299,10 @@ impl GuardedTransport {
     ) -> Self {
         Self {
             handle_id: uuid::Uuid::new_v4(),
+            proof_id: Mutex::new(uuid::Uuid::new_v4()),
+            proof_generation: AtomicU64::new(
+                permission.dispatch_generation.load(Ordering::Acquire),
+            ),
             handle_continuous: AtomicBool::new(true),
             pinned_lane: AtomicUsize::new(0),
             inner,
@@ -310,6 +321,10 @@ impl GuardedTransport {
     pub(super) fn for_same_device(&self, inner: Box<dyn ScsiTransport + Send>) -> Self {
         Self {
             handle_id: uuid::Uuid::new_v4(),
+            proof_id: Mutex::new(uuid::Uuid::new_v4()),
+            proof_generation: AtomicU64::new(
+                self.permission.dispatch_generation.load(Ordering::Acquire),
+            ),
             handle_continuous: AtomicBool::new(true),
             pinned_lane: AtomicUsize::new(0),
             inner,
@@ -425,6 +440,7 @@ impl GuardedTransport {
             });
         }
         Ok(state.as_mut().map(|grant| {
+            self.mark_dispatcher(grant);
             if let Some(pending) = pending {
                 grant.pending_paths -= 1;
                 pending.pending = false;
@@ -439,6 +455,25 @@ impl GuardedTransport {
                 deadline,
             }
         }))
+    }
+
+    fn mark_dispatcher(&self, grant: &mut Grant) {
+        if grant
+            .last_dispatcher
+            .is_some_and(|last| last != self.handle_id)
+        {
+            self.permission
+                .dispatch_generation
+                .fetch_add(1, Ordering::AcqRel);
+        }
+        grant.last_dispatcher = Some(self.handle_id);
+    }
+
+    fn proof_is_current(&self) -> bool {
+        self.handle_continuous.load(Ordering::Acquire)
+            && !self.command_unconfirmed.load(Ordering::Acquire)
+            && self.proof_generation.load(Ordering::Acquire)
+                == self.permission.dispatch_generation.load(Ordering::Acquire)
     }
 
     fn wait_path(&self, deadline: Instant) -> Result<bool> {
@@ -468,7 +503,7 @@ impl GuardedTransport {
                 });
             }
         }
-        if self.pinned_lane.load(Ordering::Acquire) != 0 && self.guarded_handle_id().is_none() {
+        if self.pinned_lane.load(Ordering::Acquire) != 0 && !self.proof_is_current() {
             return Err(TapeError::ReadIntegrity("原设备执行通道已改变，禁止发令"));
         }
         Ok(pending)
@@ -699,9 +734,52 @@ impl ScsiTransport for GuardedTransport {
         self.inner.session_epoch()
     }
     fn guarded_handle_id(&self) -> Option<uuid::Uuid> {
-        (self.handle_continuous.load(Ordering::Acquire)
-            && !self.command_unconfirmed.load(Ordering::Acquire))
-        .then_some(self.handle_id)
+        self.proof_is_current()
+            .then(|| *self.proof_id.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+    fn qualify_guarded_lane(&self) -> Result<Option<uuid::Uuid>> {
+        if self.pinned_lane.load(Ordering::Acquire) != 0 {
+            self.check(&[])?;
+            return self
+                .guarded_handle_id()
+                .map(Some)
+                .ok_or(TapeError::ReadIntegrity("原固定设备执行通道已改变"));
+        }
+        // Consume any changed discovery revision before pinning. This is a
+        // path check, not a SCSI command or a new physical proof.
+        let (deadline, pending) = self.begin_path(&[])?;
+        self.wait_path(deadline)?;
+        drop(pending);
+        let mut state = self
+            .permission
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.command_deadline(state.as_ref(), &[], Instant::now())?;
+        let grant = state.as_mut().expect("valid grant");
+        if grant.pinned_lane.is_some()
+            || !grant.commands.is_empty()
+            || grant.pending_paths != 0
+            || self.command_unconfirmed.load(Ordering::Acquire)
+        {
+            return Err(TapeError::ReadIntegrity(
+                "设备执行通道仍有原未结清命令或固定证明",
+            ));
+        }
+        // Bind the proof to the one local dispatcher. If a sibling completed
+        // a command even before this qualification, a previously cached
+        // physical baseline must be independently checked again.
+        self.mark_dispatcher(grant);
+        let mut proof = self.proof_id.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.proof_is_current() {
+            *proof = uuid::Uuid::new_v4();
+            self.proof_generation.store(
+                self.permission.dispatch_generation.load(Ordering::Acquire),
+                Ordering::Release,
+            );
+            self.handle_continuous.store(true, Ordering::Release);
+        }
+        Ok(Some(*proof))
     }
     fn pin_guarded_lane(
         &self,
@@ -722,6 +800,16 @@ impl ScsiTransport for GuardedTransport {
                 "当前设备还有未完成的命令或路径核验",
             ));
         }
+        // A sibling may have issued and completed a command between the
+        // proof acquisition and this gate. The current dispatcher and its
+        // generation must still match even when no commands remain in flight.
+        if grant
+            .last_dispatcher
+            .is_some_and(|last| last != self.handle_id)
+        {
+            return Err(TapeError::ReadIntegrity("设备执行通道已有其他发令者"));
+        }
+        grant.last_dispatcher = Some(self.handle_id);
         let depth = grant.pinned_lane.map_or(1, |(_, depth)| depth + 1);
         grant.pinned_lane = Some((self.handle_id, depth));
         let permission = &self.permission;
@@ -838,6 +926,107 @@ mod tests {
         checked.verify_proof().unwrap();
     }
 
+    #[cfg(feature = "hardware-fault-tests")]
+    #[test]
+    fn cold_recovery_mount_requalifies_before_reading_original_physical_baseline() {
+        use crate::daemon::executor::{monitor::Tracked, operation_guard::Guard};
+        use crate::ltfs::{
+            mkltfs::{MkltfsOptions, mkltfs},
+            volume::LtfsVolume,
+        };
+        use crate::scsi::onboarding_test_fixture::{SimCartridge, SimLibrary, SimTransport};
+        use crate::scsi::reservation;
+        struct RecheckSim {
+            device: SimTransport,
+            recheck: Arc<AtomicBool>,
+        }
+        impl ScsiTransport for RecheckSim {
+            fn identity(&self) -> &str {
+                self.device.identity()
+            }
+            fn wait_for_device_path(&self, _: Instant) -> Result<bool> {
+                Ok(self.recheck.swap(false, Ordering::AcqRel))
+            }
+            fn execute_read(&self, cdb: &[u8], buf: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+                self.device.execute_read(cdb, buf, timeout)
+            }
+            fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
+                self.device.execute_no_data(cdb, timeout)
+            }
+            fn execute_write(&self, cdb: &[u8], buf: &[u8], timeout: u32) -> Result<ScsiResult> {
+                self.device.execute_write(cdb, buf, timeout)
+            }
+            fn session_epoch(&self) -> Option<u64> {
+                self.device.session_epoch()
+            }
+            fn medium_change_token(&self) -> Option<[u8; 32]> {
+                self.device.medium_change_token()
+            }
+        }
+        let library = SimLibrary::new(1, 1, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("L00001L8", 8 << 30), 0)
+            .unwrap();
+        library.load_into_drive("L00001L8", 0).unwrap();
+        let device = library.drive(0);
+        mkltfs(&device, &MkltfsOptions::default()).unwrap();
+        let key = reservation::ReservationKey::new(1, 1);
+        reservation::fence(&device, key).unwrap();
+        let baseline = LtfsVolume::mount(&device)
+            .unwrap()
+            .committed_index_construct();
+        let permit = Arc::new(Permission::default());
+        assert!(permit.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(30)));
+        let recheck = Arc::new(AtomicBool::new(true));
+        let guarded = GuardedTransport::new(
+            Box::new(RecheckSim {
+                device,
+                recheck: Arc::clone(&recheck),
+            }),
+            permit,
+            1,
+        );
+        let tracked = Tracked::new(&guarded, "cold-recovery-lane");
+        let checked = Guard::new(&tracked, || Ok(()));
+        let old = checked.guarded_handle_id().unwrap();
+        let mounted = LtfsVolume::mount_for_deferred_recovery(&checked, key).unwrap();
+        assert_eq!(
+            mounted
+                .verified_deferred_recovery_index_construct()
+                .unwrap(),
+            baseline
+        );
+        let fresh = checked
+            .guarded_handle_id()
+            .expect("fresh verified path has a qualified lane");
+        assert_ne!(fresh, old);
+        assert!(checked.pin_guarded_lane(Some(old)).is_err());
+        assert!(checked.pin_guarded_lane(Some(fresh)).is_ok());
+
+        // A first new group that sees another pre-admission scope recheck must
+        // independently verify the original clean index and EOD before writing.
+        let mut ordinary = LtfsVolume::mount(&checked).unwrap();
+        ordinary.set_reservation_guard(Some(key));
+        let expected = ordinary.body_append_start().unwrap();
+        recheck.store(true, Ordering::Release);
+        let (start, lane) = ordinary.first_deferred_body_start().unwrap();
+        assert_eq!(start, expected);
+        let body_lane = checked.guarded_handle_id().unwrap();
+        assert_ne!(body_lane, fresh);
+        assert!(checked.pin_guarded_lane(Some(fresh)).is_err());
+        // Exercise the actual LTFS write and strict body barrier under the new
+        // scope, rather than merely accepting a UUID from the mock transport.
+        let bytes = vec![0x31; start.block_size as usize];
+        ordinary
+            .append_managed_file("/fresh", &mut &bytes[..], None, bytes.len() as u64, 8)
+            .unwrap();
+        ordinary
+            .persist_original_body_append(key, start.block + 1)
+            .unwrap();
+        assert_eq!(checked.guarded_handle_id(), Some(body_lane));
+        drop(lane);
+    }
+
     #[cfg(feature = "fdb")]
     #[test]
     fn guarded_handle_identity_distinguishes_reopened_lane_under_same_permission() {
@@ -914,6 +1103,12 @@ mod tests {
         drop(nested);
         alternate.execute_no_data(&[0x92], 1000).unwrap();
         assert_eq!(commands.load(Ordering::Relaxed), 2);
+        let qualified = owner.qualify_guarded_lane().unwrap().unwrap();
+        alternate.execute_no_data(&[0x92], 1000).unwrap();
+        assert!(owner.pin_guarded_lane(Some(qualified)).is_err());
+        let fresh = owner.qualify_guarded_lane().unwrap().unwrap();
+        assert_ne!(fresh, qualified);
+        assert!(owner.pin_guarded_lane(Some(fresh)).is_ok());
     }
 
     #[cfg(feature = "fdb")]
@@ -970,7 +1165,9 @@ mod tests {
         worker.join().unwrap().unwrap();
         assert!(while_checking);
         assert!(while_executing);
-        assert!(owner.pin_guarded_lane(owner.guarded_handle_id()).is_ok());
+        assert!(owner.pin_guarded_lane(owner.guarded_handle_id()).is_err());
+        let qualified = owner.qualify_guarded_lane().unwrap();
+        assert!(owner.pin_guarded_lane(qualified).is_ok());
     }
 
     #[cfg(feature = "fdb")]

@@ -1953,10 +1953,10 @@ pub(in crate::daemon) async fn append_deferred_active_group(
             upload.intent.expected_size,
         )?;
     }
-    let mut start = if let Some(prior) = prior {
-        volume.next_deferred_body_start(prior)?
+    let (mut start, _first_group_lane) = if let Some(prior) = prior {
+        (volume.next_deferred_body_start(prior)?, None)
     } else {
-        volume.body_append_start()?
+        volume.first_deferred_body_start()?
     };
     let group_start = start.block;
     let reservation = start.reservation;

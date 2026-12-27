@@ -18,8 +18,10 @@ impl LtfsVolume<'_> {
         let refuse = || TapeError::ReadIntegrity("续传前缀的执行权、物理基线或实际尾部不一致");
         let records = length.div_ceil(u64::from(self.block_size));
         let end = start.checked_add(records).ok_or_else(refuse)?;
-        let (_, _, medium) = self.deferred_mount.ok_or_else(refuse)?;
+        let (_, _, medium, lane) = self.deferred_mount.ok_or_else(refuse)?;
         let guard = self.device.execution_guard().ok_or_else(refuse)?;
+        let lane = lane.ok_or_else(refuse)?;
+        let _scope = self.device.pin_guarded_lane(Some(lane))?;
         let last = self.recovery.dp.last_index.as_ref().ok_or_else(refuse)?;
         let current = crate::managed_catalog::ActiveIndexIdentity::from(
             self.verified_deferred_recovery_index_construct()?,
@@ -57,6 +59,7 @@ impl LtfsVolume<'_> {
             verify_holder_without_ua_retry(self.device, key)?;
             if self.device.medium_change_token() != medium
                 || self.device.execution_guard() != Some(guard)
+                || self.device.guarded_handle_id() != Some(lane)
             {
                 return Err(refuse());
             }

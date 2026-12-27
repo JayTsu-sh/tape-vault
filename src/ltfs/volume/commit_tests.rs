@@ -209,6 +209,7 @@ fn commit_faults_and_reservation_loss_freeze_without_publish_or_retry() {
                 .then(|| ReservationKey::new(1, 4)),
             deferred_recovery: None,
             deferred_mount: None,
+            guarded_baseline: None,
         };
         let result = if stage == "index_partition" {
             volume.commit()

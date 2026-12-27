@@ -77,6 +77,12 @@ pub(in crate::daemon) fn confirmed_response(cdb: &[u8], error: &TapeError) -> bo
 
 type Preflight<'a> = &'a dyn Fn(&[u8]) -> Result<()>;
 
+#[cfg(feature = "hardware-fault-tests")]
+struct FixedBodyWriteLane<'a> {
+    handle: uuid::Uuid,
+    _scope: crate::scsi::transport::GuardedLaneScope<'a>,
+}
+
 /// 每条 CDB 前后核实原任务；一次失权即锁定此实例，不能因依赖恢复自行续写。
 pub(in crate::daemon) struct Guard<'a, F> {
     inner: &'a dyn ScsiTransport,
@@ -85,6 +91,10 @@ pub(in crate::daemon) struct Guard<'a, F> {
     preflight: Option<Preflight<'a>>,
     lost: Mutex<Option<String>>,
     latch_unit_attention: bool,
+    #[cfg(feature = "hardware-fault-tests")]
+    fixed_body_authority: Option<&'a dyn Fn() -> Result<()>>,
+    #[cfg(feature = "hardware-fault-tests")]
+    fixed_body_lane: Mutex<Option<FixedBodyWriteLane<'a>>>,
 }
 
 impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
@@ -96,6 +106,10 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
             preflight: None,
             lost: Mutex::new(None),
             latch_unit_attention: false,
+            #[cfg(feature = "hardware-fault-tests")]
+            fixed_body_authority: None,
+            #[cfg(feature = "hardware-fault-tests")]
+            fixed_body_lane: Mutex::new(None),
         }
     }
 
@@ -125,7 +139,36 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
         }
     }
 
+    /// On the managed actor's fixed-record body path, the exclusive PR is
+    /// checked before the first WRITE and at the next control command. Each
+    /// body CDB still checks the original FDB task before and after dispatch.
+    /// The transport's per-CDB majority permit and physical PR remain active.
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(in crate::daemon) fn with_fixed_body_authority(
+        mut self,
+        authority: &'a dyn Fn() -> Result<()>,
+    ) -> Self {
+        self.fixed_body_authority = Some(authority);
+        self
+    }
+
     fn check(&self) -> Result<()> {
+        #[cfg(feature = "hardware-fault-tests")]
+        if self.fixed_body_authority.is_some() {
+            let mut lane = self
+                .fixed_body_lane
+                .lock()
+                .map_err(|_| TapeError::ReadIntegrity("固定正文执行通道状态损坏"))?;
+            // Keep exclusion through the holder/authority check that closes
+            // the body bracket, including before the physical WFM barrier.
+            let result = self.check_authority(&self.authority);
+            drop(lane.take());
+            return result;
+        }
+        self.check_authority(&self.authority)
+    }
+
+    fn check_authority(&self, authority: &dyn Fn() -> Result<()>) -> Result<()> {
         let mut lost = self.lost.lock().map_err(|_| TapeError::OwnershipLost {
             device: self.inner.identity().into(),
             detail: "设备命令权限状态损坏".into(),
@@ -136,7 +179,7 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
                 detail: detail.clone(),
             });
         }
-        if let Err(error) = (self.authority)() {
+        if let Err(error) = authority() {
             let detail = format!("原设备任务执行权不可用: {error}");
             *lost = Some(detail.clone());
             return Err(TapeError::OwnershipLost {
@@ -199,6 +242,127 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
     fn latch_unconfirmed(&self, error: &TapeError) {
         if let Ok(mut lost) = self.lost.lock() {
             *lost = Some(format!("原设备命令结果未确认: {error}"));
+        }
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    fn is_fixed_body_write(cdb: &[u8], bytes: usize) -> bool {
+        use crate::tape::commands::{BATCH_RECORD_BYTES, MAX_BATCH_RECORDS};
+        let [crate::scsi::cdb::opcode::WRITE_6, 1, high, mid, low, 0] = cdb else {
+            return false;
+        };
+        let records = u32::from_be_bytes([0, *high, *mid, *low]) as usize;
+        (1..=MAX_BATCH_RECORDS).contains(&records) && bytes == records * BATCH_RECORD_BYTES
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    fn invoke_fixed_body_write(
+        &self,
+        cdb: &[u8],
+        data: &[u8],
+        timeout: u32,
+        task: &dyn Fn() -> Result<()>,
+    ) -> Result<ScsiResult> {
+        let mut lane = self
+            .fixed_body_lane
+            .lock()
+            .map_err(|_| TapeError::ReadIntegrity("固定正文执行通道状态损坏"))?;
+        if lane.is_none() {
+            // No previous proof: verify the physical holder once before any
+            // body command. A transport without a qualified local lane keeps
+            // the old per-command full authority checks.
+            if let Some(handle) = self.inner.guarded_handle_id() {
+                let scope = self.inner.pin_guarded_lane(Some(handle))?;
+                self.check_authority(&self.authority)?;
+                *lane = Some(FixedBodyWriteLane {
+                    handle,
+                    _scope: scope,
+                });
+            } else {
+                self.check_authority(&self.authority)?;
+            }
+        } else if let Err(error) = self.check_authority(task) {
+            drop(lane.take());
+            return Err(error);
+        }
+        let Some(proof) = lane.as_ref() else {
+            drop(lane);
+            if let Some(preflight) = self.preflight {
+                preflight(cdb)?;
+            }
+            return self.finish(cdb, self.dispatch_write(cdb, data, timeout), true);
+        };
+        let handle = proof.handle;
+        if self.inner.guarded_handle_id() != Some(handle) {
+            let error = TapeError::ReadIntegrity("固定正文原设备执行通道已改变");
+            self.latch_unconfirmed(&error);
+            drop(lane.take());
+            return Err(error);
+        }
+        if let Some(preflight) = self.preflight
+            && let Err(error) = preflight(cdb)
+        {
+            self.latch_unconfirmed(&error);
+            drop(lane.take());
+            return Err(error);
+        }
+        let result = self.dispatch_write(cdb, data, timeout).and_then(|value| {
+            if value.sense.sense_key == 6
+                || value.sense.ili
+                || value.sense.eom
+                || value.sense.filemark
+            {
+                return Err(TapeError::ScsiCommand {
+                    status: value.status,
+                    sense_key: value.sense.sense_key,
+                    asc: value.sense.asc,
+                    ascq: value.sense.ascq,
+                    sense: Some(Box::new(value.sense)),
+                });
+            }
+            let value = value.into_good()?;
+            if value.transferred != data.len() || !value.valid_transfer_count() {
+                return Err(TapeError::InvalidResponse {
+                    expected: data.len(),
+                    actual: value.transferred,
+                });
+            }
+            Ok(value)
+        });
+        match result {
+            Ok(value) if self.inner.guarded_handle_id() == Some(handle) => {
+                if let Err(error) = self.check_authority(task) {
+                    drop(lane.take());
+                    return Err(error);
+                }
+                Ok(value)
+            }
+            Ok(_) => {
+                let error = TapeError::ReadIntegrity("固定正文原设备执行通道已改变");
+                self.latch_unconfirmed(&error);
+                drop(lane.take());
+                Err(error)
+            }
+            Err(error) => {
+                // A confirmed rejection permits one authority observation;
+                // unknown CDBs must not be followed by another device query.
+                let authority = if confirmed_response(cdb, &error) {
+                    self.check_authority(&self.authority)
+                } else {
+                    Ok(())
+                };
+                self.latch_unconfirmed(&error);
+                drop(lane.take());
+                match authority {
+                    Err(TapeError::OwnershipLost { device, detail }) => {
+                        Err(TapeError::OwnershipLost {
+                            device,
+                            detail: format!("{detail}；设备命令同时失败：{error}"),
+                        })
+                    }
+                    _ => Err(error),
+                }
+            }
         }
     }
 
@@ -277,6 +441,13 @@ impl<F: Fn() -> Result<()>> ScsiTransport for Guard<'_, F> {
         self.invoke(cdb, || self.inner.execute_read(cdb, data, timeout))
     }
     fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
+        #[cfg(feature = "hardware-fault-tests")]
+        if let Some(task) = self.fixed_body_authority
+            && self.inner.execution_guard().is_some()
+            && Self::is_fixed_body_write(cdb, data.len())
+        {
+            return self.invoke_fixed_body_write(cdb, data, timeout, task);
+        }
         self.invoke(cdb, || self.dispatch_write(cdb, data, timeout))
     }
     fn identity(&self) -> &str {
@@ -332,6 +503,111 @@ mod tests {
     use super::*;
     use crate::error::TapeError;
     use crate::scsi::device::ScsiResult;
+
+    #[cfg(feature = "hardware-fault-tests")]
+    #[test]
+    fn managed_fixed_write_checks_original_task_per_cdb_and_pr_at_boundaries() {
+        use crate::daemon::executor::monitor::Tracked;
+        use crate::daemon::permission::{GuardedTransport, Permission, Phase};
+        use crate::scsi::onboarding_test_fixture::{SimCartridge, SimLibrary};
+        use crate::scsi::{cdb, reservation};
+        use crate::tape::commands::{BATCH_RECORD_BYTES, TapeDrive};
+        use std::cell::Cell;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let library = SimLibrary::new(1, 1, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("T00001L8", 8 << 30), 0)
+            .unwrap();
+        library.load_into_drive("T00001L8", 0).unwrap();
+        let device = library.drive(0);
+        let key = reservation::ReservationKey(42);
+        reservation::fence(&device, key).unwrap();
+        let trace = device.fixture_command_log_handle();
+        let permit = Arc::new(Permission::default());
+        assert!(permit.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(10)));
+        let guarded = GuardedTransport::new(Box::new(device), permit.clone(), 1);
+        let tracked = Tracked::new(&guarded, "write");
+        let checks = Cell::new(0);
+        let check_task = || -> Result<()> {
+            checks.set(checks.get() + 1);
+            Ok(())
+        };
+        let full_authority = || {
+            check_task()?;
+            reservation::verify_holder_without_ua_retry(&guarded, key)
+        };
+        let checked = Guard::new_bracketed_read(&tracked, full_authority)
+            .with_fixed_body_authority(&check_task);
+        let tape = TapeDrive::new(&checked);
+        let payload = vec![0x5a; BATCH_RECORD_BYTES];
+        let mut command_checks = 0;
+        tape.with_fixed_batches(
+            || Ok(()),
+            || {
+                let before = checks.get();
+                for _ in 0..3 {
+                    tape.write_fixed_batch(&payload)?;
+                }
+                command_checks = checks.get() - before;
+                Ok(())
+            },
+        )
+        .unwrap()
+        .unwrap();
+        checked
+            .execute_no_data(&cdb::write_filemarks(0), 1_000)
+            .unwrap()
+            .require_good()
+            .unwrap();
+        checked.verify_proof().unwrap();
+        let commands = trace.lock().unwrap();
+        let writes: Vec<_> = commands
+            .iter()
+            .enumerate()
+            .filter_map(|(index, opcode)| (*opcode == cdb::opcode::WRITE_6).then_some(index))
+            .collect();
+        assert_eq!(writes.len(), 3);
+        assert_eq!(
+            command_checks, 6,
+            "original task must be checked before and after each WRITE"
+        );
+        assert!(commands[..writes[0]].contains(&cdb::opcode::PERSISTENT_RESERVE_IN));
+        assert!(
+            !commands[writes[0] + 1..writes[2]].contains(&cdb::opcode::PERSISTENT_RESERVE_IN),
+            "physical PR checks must be outside the continuous fixed WRITE window: {commands:?}"
+        );
+        assert!(commands[writes[2] + 1..].contains(&cdb::opcode::PERSISTENT_RESERVE_IN));
+        drop(commands);
+
+        // With active original FDB task authority, the target still rejects
+        // writes once a distinct I_T nexus takes the exclusive reservation.
+        // After that rejection even a subsequent attempted WRITE may not be
+        // dispatched, and an ordinary mode restore cannot bypass the latch.
+        tape.with_fixed_batches(
+            || Ok(()),
+            || -> Result<()> {
+                tape.write_fixed_batch(&payload)?;
+                let contender = library.drive_as(0, 1);
+                let next_key = reservation::ReservationKey(43);
+                reservation::fence(&contender, next_key)?;
+                reservation::verify_holder(&contender, next_key)?;
+                let error = tape.write_fixed_batch(&payload).unwrap_err();
+                assert!(reservation::ownership_lost(&error), "{error}");
+                let count = trace.lock().unwrap().len();
+                assert!(tape.write_fixed_batch(&payload).is_err());
+                assert_eq!(
+                    trace.lock().unwrap().len(),
+                    count,
+                    "latched guard dispatched another command"
+                );
+                Err(error)
+            },
+        )
+        .unwrap_err();
+        assert!(checked.verify_proof().is_err());
+    }
 
     #[test]
     fn readiness_and_safe_unit_attention_require_complete_current_sense() {

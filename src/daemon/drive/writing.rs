@@ -1245,7 +1245,7 @@ impl Worker {
         };
         #[cfg(not(feature = "hardware-fault-tests"))]
         let deferred = false;
-        let authority = |strict_pr| {
+        let task_authority = || {
             if tracked.write_fault().is_some() {
                 return Err(unavailable("原写带命令失败，等待故障隔离与核验"));
             }
@@ -1259,7 +1259,10 @@ impl Worker {
             fdb_checks.set(fdb_checks.get() + 1);
             fdb_time.set(fdb_time.get() + begin.elapsed());
             let observed = observed.map_err(catalog)?;
-            observe_original_reservations(&mut seen.borrow_mut(), observed)?;
+            observe_original_reservations(&mut seen.borrow_mut(), observed)
+        };
+        let authority = |strict_pr| {
+            task_authority()?;
             let begin = std::time::Instant::now();
             let holder = if strict_pr {
                 reservation::verify_holder_without_ua_retry(&active.device, key)
@@ -1337,6 +1340,12 @@ impl Worker {
                 Guard::new_bracketed_read(&tracked, write_authority)
             } else {
                 Guard::new(&tracked, write_authority)
+            };
+            #[cfg(feature = "hardware-fault-tests")]
+            let checked = if deferred {
+                checked.with_fixed_body_authority(&task_authority)
+            } else {
+                checked
             };
             #[cfg(feature = "hardware-fault-tests")]
             let pending_volume = pending_session
