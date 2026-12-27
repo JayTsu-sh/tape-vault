@@ -160,7 +160,10 @@ pub(super) async fn progress_at(
         }
         complete = false;
         if drive == device && claim == Some(current) {
-            work = Some(DeviceReleaseWork::VerifyMedia(target));
+            work = Some(DeviceReleaseWork::VerifyMedia {
+                index: target,
+                changer: scope.changer,
+            });
         }
     }
     if complete {
@@ -308,6 +311,7 @@ impl ManagedCatalog {
         operation: Uuid,
         device: &str,
         claim: DeviceClaim,
+        inventory_claim: Option<DeviceClaim>,
     ) -> Result<()> {
         let tr = self.db.create_trx()?;
         let (ns, row) = active_at(&tr, serial, route, operation).await?;
@@ -321,6 +325,11 @@ impl ManagedCatalog {
             let scope = load::<Scope>(&tr, &key(ns, serial, operation))
                 .await?
                 .ok_or(CatalogError::Incomplete)?;
+            if inventory_claim != Some(scope.changer)
+                || recall::settled_release_claim(&tr, ns, serial).await? != inventory_claim
+            {
+                return Err(CatalogError::OwnerFenced);
+            }
             let slot = scope.slots.get(device).ok_or(CatalogError::OwnerFenced)?;
             if let Some((_, volume)) = current {
                 require_slot(&tr, ns, serial, slot, volume).await?;
@@ -422,6 +431,7 @@ impl ManagedCatalog {
         operation: Uuid,
         drive: &str,
         claim: DeviceClaim,
+        inventory_claim: DeviceClaim,
         proof: Option<ActiveIndexIdentity>,
     ) -> Result<()> {
         self.db
@@ -433,8 +443,9 @@ impl ManagedCatalog {
                         let mut scope = load::<Scope>(&tr, &key)
                             .await?
                             .ok_or(CatalogError::Incomplete)?;
-                        if recall::settled_release_claim(&tr, ns, serial).await?
-                            != Some(scope.changer)
+                        if scope.changer != inventory_claim
+                            || recall::settled_release_claim(&tr, ns, serial).await?
+                                != Some(inventory_claim)
                         {
                             return Err(CatalogError::OwnerFenced);
                         }

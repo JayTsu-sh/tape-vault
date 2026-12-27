@@ -195,7 +195,10 @@ pub(in crate::managed_catalog) async fn require_device_at(
 
 pub(crate) enum DeviceReleaseWork {
     InspectInventory(Vec<String>),
-    VerifyMedia(Option<ActiveIndexIdentity>),
+    VerifyMedia {
+        index: Option<ActiveIndexIdentity>,
+        changer: DeviceClaim,
+    },
     Release(ReservationKey),
     Observe,
 }

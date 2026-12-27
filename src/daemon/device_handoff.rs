@@ -1030,7 +1030,7 @@ pub(super) async fn poll_release(
     match work {
         DeviceReleaseWork::InspectInventory(drives) => {
             let (claim, device) = active.expect("必须保留原机械手执行权");
-            let checked = release_media_guard(control, serial, operation, claim, device);
+            let checked = release_media_guard(control, serial, operation, claim, None, device);
             let inventory = inspect_release_inventory(&checked, serial, claim, &drives)?;
             checked.verify_proof()?;
             control
@@ -1046,9 +1046,13 @@ pub(super) async fn poll_release(
                 .map_err(catalog)?;
             return Ok(false);
         }
-        DeviceReleaseWork::VerifyMedia(expected) => {
+        DeviceReleaseWork::VerifyMedia {
+            index: expected,
+            changer,
+        } => {
             let (claim, device) = active.expect("必须保留原驱动器执行权");
-            let checked = release_media_guard(control, serial, operation, claim, device);
+            let checked =
+                release_media_guard(control, serial, operation, claim, Some(changer), device);
             let proof: Result<()> = (|| {
                 let Some(expected) = expected else {
                     if !super::drive::no_medium(&checked)? {
@@ -1114,6 +1118,7 @@ pub(super) async fn poll_release(
                     operation,
                     serial,
                     claim,
+                    changer,
                     expected,
                 )
                 .await
@@ -1144,6 +1149,7 @@ fn release_media_guard<'a>(
     serial: &'a str,
     operation: uuid::Uuid,
     claim: DeviceClaim,
+    inventory_claim: Option<DeviceClaim>,
     device: &'a dyn ScsiTransport,
 ) -> super::executor::operation_guard::Guard<'a, impl Fn() -> Result<()> + 'a> {
     super::executor::operation_guard::Guard::new_bracketed_read(device, move || {
@@ -1153,6 +1159,7 @@ fn release_media_guard<'a>(
             operation,
             serial,
             claim,
+            inventory_claim,
         ))
         .map_err(catalog)?;
         reservation::verify_holder_without_ua_retry(device, claim.reservation())
