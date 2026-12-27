@@ -8483,6 +8483,42 @@ async fn run_body_execution(case: BodyCase) {
                         .unwrap()
                         .unwrap();
                     let binding = selected.layout_binding().unwrap();
+                    let (cold_metadata, loaded) = restarted
+                        .admit_loaded_object_read(&serial, &paths[0], route, None, &[], |_| true)
+                        .await
+                        .unwrap();
+                    assert!(loaded.unwrap().is_none());
+                    let ResolvedPath::File {
+                        head: cold_head, ..
+                    } = cold_metadata.unwrap()
+                    else {
+                        panic!("missing published cold read target");
+                    };
+                    restarted
+                        .require_cold_read_layout(namespace, leader.file_id, &cold_head)
+                        .await
+                        .expect("published paged member must qualify for cold read routing");
+                    for changed in [
+                        FileHead {
+                            version: cold_head.version + 1,
+                            ..cold_head.clone()
+                        },
+                        FileHead {
+                            size: cold_head.size + 1,
+                            ..cold_head.clone()
+                        },
+                        FileHead {
+                            copy_id: Uuid::new_v4(),
+                            ..cold_head.clone()
+                        },
+                    ] {
+                        assert!(
+                            restarted
+                                .require_cold_read_layout(namespace, leader.file_id, &changed)
+                                .await
+                                .is_err()
+                        );
+                    }
                     let plan = selected
                         .prepare_inline_body_plan(&restarted, 64 << 10)
                         .await
@@ -8562,6 +8598,12 @@ async fn run_body_execution(case: BodyCase) {
                         assert!(
                             restarted
                                 .resolve_active_metadata_for_route(&serial, &paths[0], route)
+                                .await
+                                .is_err()
+                        );
+                        assert!(
+                            restarted
+                                .require_cold_read_layout(namespace, leader.file_id, &cold_head)
                                 .await
                                 .is_err()
                         );
@@ -8755,6 +8797,31 @@ async fn run_body_execution(case: BodyCase) {
                             .await
                             .is_err()
                     );
+                    assert!(
+                        restarted
+                            .require_cold_read_layout(namespace, leader.file_id, &cold_head)
+                            .await
+                            .is_err()
+                    );
+                    // The quarantined original copy cannot authorize a new
+                    // recall. A different intact original member remains
+                    // readable through the actual HTTP routers and worker.
+                    Box::pin(crate::daemon::drive::fixture_http_paged_read(
+                        crate::daemon::executor::DeviceCatalog {
+                            catalog: std::sync::Arc::new(restarted),
+                            serial: serial.clone(),
+                            route,
+                            storage: Default::default(),
+                        },
+                        owner,
+                        epoch,
+                        pool.id,
+                        crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
+                        library,
+                        &sibling.ltfs_path().unwrap(),
+                        sources.last().unwrap(),
+                    ))
+                    .await;
                     std::fs::remove_dir_all(root).unwrap();
                     return;
                 }

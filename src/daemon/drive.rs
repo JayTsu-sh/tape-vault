@@ -2941,6 +2941,151 @@ pub(crate) async fn fixture_http_cold_range_resume(
     }
 }
 
+/// Exercise both public routers with a real simulator drive worker while the
+/// original paged group is published and still holds its index obligation.
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) async fn fixture_http_paged_read(
+    control: DeviceCatalog,
+    owner: DriveReadOwner,
+    epoch: u64,
+    pool: uuid::Uuid,
+    files: Arc<FileService>,
+    library: crate::scsi::onboarding_test_fixture::SimLibrary,
+    path: &str,
+    expected: &[u8],
+) {
+    use axum::body::Body;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use hyper::service::Service;
+    use hyper_util::service::TowerToHyperService;
+
+    let (events, _received) = mpsc::channel();
+    let (send, requests) = mpsc::channel();
+    let (ready, initialized) = mpsc::channel();
+    let node = owner.claim.node;
+    let round = owner.claim.round;
+    // The original fixture reserved the drive through its default initiator.
+    let raw = library.drive(0);
+    let trace = raw.fixture_command_log_handle();
+    let context = Arc::new(RuntimeContext {
+        status: Arc::new(Mutex::new(RaftNodeStatus {
+            id: u64::from(node),
+            executor: Some(super::state::Executor {
+                node: u64::from(node),
+                term: 1,
+                round,
+                fenced: true,
+            }),
+            executor_ready: true,
+            ..Default::default()
+        })),
+        files: files.clone(),
+        exec: Mutex::new(send.clone()),
+        node: Mutex::new(events.clone()),
+        client_addrs: Default::default(),
+        wait_timeout: Duration::from_secs(120),
+    });
+    let serial = control.serial.clone();
+    let drive_name = owner.drive.clone();
+    let route = control.route;
+    let catalog = control.catalog.clone();
+    let drive = DriveHandle {
+        library: serial.clone(),
+        drive: drive_name.clone(),
+        context: context.clone(),
+    };
+    let worker = std::thread::Builder::new()
+        .name("http-paged-read-fixture".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
+            let permit = Arc::new(Permission::default());
+            let deadline = Instant::now() + Duration::from_secs(600);
+            for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
+                assert!(permit.renew(round, phase, deadline));
+            }
+            let open = Arc::new(move || -> Result<Box<dyn ScsiTransport + Send>> {
+                Ok(Box::new(library.drive(0)))
+            });
+            let device = GuardedTransport::new(Box::new(raw), permit.clone(), round);
+            reservation::verify_holder(&device, owner.claim.reservation()).unwrap();
+            let mut active = Worker::fenced_drive(owner.claim, None, device);
+            // Preserve the unresolved original writer identity through worker
+            // shutdown; this read-only worker cannot checkpoint the group.
+            active.writer = Some(epoch);
+            active.owner = Some(owner);
+            active.onboarding_confirmed = true;
+            Worker {
+                control,
+                drive: drive_name,
+                node,
+                files,
+                events,
+                writable: false,
+                shared_ie: None,
+            }
+            .run(open, requests, ready, Some((permit, active)));
+        })
+        .unwrap();
+    initialized
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    let routes = std::collections::BTreeMap::from([(serial.clone(), route)]);
+    let native = TowerToHyperService::new(
+        super::http::catalog::drive_ha_router(
+            catalog.clone(),
+            routes.clone(),
+            Default::default(),
+            None,
+            vec![drive.clone()],
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let s3 = TowerToHyperService::new(super::http::s3::loaded_drive_router(
+        catalog,
+        routes,
+        context,
+        Default::default(),
+        vec![drive],
+    ));
+    let bucket = super::http::s3::bucket_name(&serial, &pool.to_string());
+    let key = path.trim_start_matches('/');
+    let request = |uri: String| {
+        axum::http::Request::builder()
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let native_url = format!(
+        "/v1/fdb/files/{serial}?pool={pool}&path={}",
+        URL_SAFE_NO_PAD.encode(path)
+    );
+    let mut outcomes = Vec::new();
+    for (router, uri) in [(&native, native_url), (&s3, format!("/{bucket}/{key}"))] {
+        let response = router.call(request(uri)).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), expected.len() + 4096).await;
+        outcomes.push((status, body));
+    }
+    let (done, stopped) = mpsc::channel();
+    send.send(ExecRequest::Shutdown { done: Some(done) })
+        .unwrap();
+    stopped.recv_timeout(Duration::from_secs(120)).unwrap();
+    worker.join().unwrap();
+    for (status, body) in outcomes {
+        let body = body.unwrap();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(body.as_ref(), expected);
+    }
+    assert!(!trace.lock().unwrap().iter().any(|&op| matches!(
+        op,
+        crate::scsi::cdb::opcode::WRITE_6
+            | crate::scsi::cdb::opcode::WRITE_FILEMARKS_6
+            | crate::scsi::cdb::opcode::WRITE_ATTRIBUTE
+    )));
+}
+
 /// Exercise the actual native and S3 routers against a fenced simulated
 /// writer, including the checked publication and subsequent catalog reads.
 #[cfg(test)]
