@@ -279,6 +279,7 @@ impl Worker {
             };
         }
         active.move_command = Some((operation, command));
+        let unload_started = std::time::Instant::now();
         if !(work.phase == MovePhase::Unloading
             && owns_prepared_intent
             && work.drive_return.is_some())
@@ -426,6 +427,29 @@ impl Worker {
             if let Err(error) = verify_identity(&active.device, work.recall_mount) {
                 self.suspend_mount(active, work.recall_mount).await;
                 return Err(error);
+            }
+            if work.requires_preflight
+                && !already_unthreaded
+                && (work.phase == MovePhase::Unloading
+                    || unload_started.elapsed() >= std::time::Duration::from_secs(1))
+            {
+                active.move_command = None;
+                if control
+                    .catalog
+                    .start_drive_unload(
+                        serial,
+                        route,
+                        (&self.drive, claim),
+                        (operation, command),
+                        UnloadAdmission::RecheckUnassigned,
+                        None,
+                    )
+                    .await
+                    .map_err(catalog)?
+                {
+                    active.move_command = Some((operation, command));
+                }
+                return Ok(true);
             }
         }
         // Do not block on logging or release sessions between the final

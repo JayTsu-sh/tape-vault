@@ -11,6 +11,7 @@ pub(crate) enum UnloadAdmission {
     Checked(Option<ActiveIndexIdentity>),
     RequestDispatch,
     Dispatch,
+    RecheckUnassigned,
     AcknowledgePreflightExit,
 }
 
@@ -489,17 +490,33 @@ impl ManagedCatalog {
                             return Ok(false);
                         }
                         if execution.phase == MovePhase::Unloading {
-                            let allowed = if let Some(step) = execution.unload.filter(|step| {
+                            let owner = if let Some(step) = execution.unload.filter(|step| {
                                 step.claim == claim && step.command == command && !step.settled
                             }) {
-                                current(&tr, &owner_key(ns, serial, drive))
-                                    .await?
-                                    .is_some_and(|record| {
-                                        matches_drained(record, step, &execution.plan)
-                                    })
+                                current(&tr, &owner_key(ns, serial, drive)).await?.filter(
+                                    |record| matches_drained(*record, step, &execution.plan),
+                                )
                             } else {
-                                false
+                                None
                             };
+                            let allowed = owner.is_some();
+                            if matches!(admission, UnloadAdmission::RecheckUnassigned) {
+                                if binding.is_some()
+                                    || !owner.is_some_and(|record| {
+                                        record.phase == Phase::UnassignedLoaded
+                                    })
+                                {
+                                    return Ok(false);
+                                }
+                                // Only the original drive executor can attest it never
+                                // submitted this command. Require a fresh changer sample.
+                                execution.phase = MovePhase::Prepared;
+                                execution.unload = None;
+                                execution.unload_check = Some(plan::UnloadCheck::pending(command));
+                                execution.error = Some("unload_not_issued".into());
+                                save(&tr, &request, &mut task, &execution).await?;
+                                return Ok(true);
+                            }
                             if !allowed || binding.is_none() {
                                 return Ok(
                                     allowed && matches!(admission, UnloadAdmission::Checked(_))
