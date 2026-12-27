@@ -6304,7 +6304,7 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
         delay: Arc<AtomicBool>,
         inventory_sampled: AtomicBool,
         drive_delay: Arc<AtomicBool>,
-        drive_preflight: AtomicBool,
+        unload_intent_committed: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
         expire_at_dispatch: bool,
     }
 
@@ -6338,10 +6338,6 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
         }
 
         fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
-            if cdb[0] == opcode::TEST_UNIT_READY {
-                self.drive_preflight
-                    .store(self.drive_delay.load(Ordering::Acquire), Ordering::Release);
-            }
             self.transport.execute_no_data(cdb, timeout)
         }
 
@@ -6357,22 +6353,29 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
             }
             if cdb[0] == opcode::PERSISTENT_RESERVE_IN {
                 if self.inventory_sampled.swap(false, Ordering::AcqRel)
-                    && self.delay.swap(false, Ordering::AcqRel)
+                    && self.delay.load(Ordering::Acquire)
                 {
                     if self.expire_at_dispatch {
                         // The two PR delays individually fit the one-second
                         // window and exhaust it when charged to one sample.
-                        thread::sleep(Duration::from_millis(650));
+                        thread::sleep(Duration::from_millis(530));
                         self.drive_delay.store(true, Ordering::Release);
-                    } else {
+                    } else if self.delay.swap(false, Ordering::AcqRel) {
                         thread::sleep(Duration::from_millis(1300));
                         self.occupy_home();
                     }
                 }
-                if self.drive_preflight.swap(false, Ordering::AcqRel)
+                // Periodic drive health checks also read PR. Delay only the
+                // drive's check after its original unload intent has committed.
+                if self.drive_delay.load(Ordering::Acquire)
+                    && self
+                        .unload_intent_committed
+                        .as_ref()
+                        .is_some_and(|check| check())
                     && self.drive_delay.swap(false, Ordering::AcqRel)
                 {
-                    thread::sleep(Duration::from_millis(650));
+                    self.delay.store(false, Ordering::Release);
+                    thread::sleep(Duration::from_millis(760));
                     self.occupy_home();
                 }
             }
@@ -6403,19 +6406,37 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
     let delay_pr = expire_at_dispatch || matches!(scenario, PreloadedHome::OccupiedWhileCheckingPr);
     let delay = Arc::new(AtomicBool::new(false));
     let drive_delay = Arc::new(AtomicBool::new(false));
+    let task_identity = Arc::new(OnceLock::new());
+    let unload_intent_committed: Arc<dyn Fn() -> bool + Send + Sync> = {
+        let catalog = catalog.clone();
+        let serial = serial.clone();
+        let task_identity = task_identity.clone();
+        Arc::new(move || {
+            let Some(&(route, epoch, operation)) = task_identity.get() else {
+                return false;
+            };
+            let task = futures_executor::block_on(
+                catalog.management_task(&serial, route, epoch, operation),
+            )
+            .unwrap()
+            .unwrap();
+            task["execution"]["phase"] == "unloading"
+                && task["execution"]["unload"]["settled"] == false
+        })
+    };
     for node in 1..=3 {
         let wrap = {
             let library = library.clone();
             let delay = delay.clone();
             let drive_delay = drive_delay.clone();
-            move |transport| -> Box<dyn ScsiTransport + Send> {
+            move |transport, unload_intent_committed| -> Box<dyn ScsiTransport + Send> {
                 Box::new(SlowUnloadPreflight {
                     transport,
                     library: library.clone(),
                     delay: delay.clone(),
                     inventory_sampled: AtomicBool::new(false),
                     drive_delay: drive_delay.clone(),
-                    drive_preflight: AtomicBool::new(false),
+                    unload_intent_committed,
                     expire_at_dispatch,
                 })
             }
@@ -6424,16 +6445,17 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
             let library = library.clone();
             let wrap = wrap.clone();
             topology.attach_custom(node, "/dev/sg10", Some(serial.clone()), None, move || {
-                Ok(wrap(library.changer_as(node as u32)))
+                Ok(wrap(library.changer_as(node as u32), None))
             });
         } else {
             topology.attach_changer(node, "/dev/sg10", &library, node as u32, None);
         }
         let fixture = library.clone();
+        let unload_intent_committed = unload_intent_committed.clone();
         topology.attach_custom(node, "/dev/sg11", Some(drive.clone()), None, move || {
             let transport = fixture.drive_as(0, node as u32);
             if expire_at_dispatch {
-                return Ok(wrap(transport));
+                return Ok(wrap(transport, Some(unload_intent_committed.clone())));
             }
             if matches!(scenario, PreloadedHome::UnknownUnload) {
                 transport.inject(Fault {
@@ -6479,6 +6501,14 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
             .collect::<Vec<_>>()
     };
     let operation = Uuid::new_v4();
+    if expire_at_dispatch {
+        let route = catalog
+            .active_library_route(&serial)
+            .await
+            .unwrap()
+            .unwrap();
+        task_identity.set((route, epoch, operation)).unwrap();
+    }
     let (status, queued) = http_request(
         addr,
         "POST",
