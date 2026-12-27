@@ -1,10 +1,88 @@
-//! Bounded FIFO coalescing of fully spooled native uploads. Never cross a
+//! Bounded scheduling of ready managed uploads. Never cross a
 //! control/read/prepare request or combine competing logical identities.
 use super::*;
 use crate::managed_catalog::ActiveFileRequest;
+use crate::scsi::buffer::TransferBuffer;
+use crate::tape::commands::BATCH_RECORD_BYTES as RECORD;
 use std::os::fd::AsRawFd;
+#[cfg(feature = "hardware-fault-tests")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+const QUEUED_RECORDS: usize = 2;
+
+// A direct intake holds two queued records, one reader/primed record,
+// one producer record and, on fragmented input, up to one 8 MiB aligned
+// transfer. Credits count receive windows, excluding the drive's existing
+// transfer-buffer pool. Each concurrent Range lane adds one record.
+const DIRECT_WINDOW_CREDITS: usize = QUEUED_RECORDS + 2 + (8 << 20) / RECORD;
+const NODE_WINDOW_CREDITS: usize = 32 * DIRECT_WINDOW_CREDITS;
+
+#[derive(Clone)]
+pub(in crate::daemon) struct UploadWindow {
+    state: Arc<WindowState>,
+}
+
+struct WindowState {
+    _credit: OwnedSemaphorePermit,
+    #[cfg_attr(not(feature = "hardware-fault-tests"), allow(dead_code))]
+    lanes: usize,
+    cancelled: Arc<AtomicBool>,
+    cancel_signal: tokio::sync::watch::Sender<bool>,
+    stopped: Arc<tokio::sync::Notify>,
+}
+
+impl UploadWindow {
+    pub(in crate::daemon) fn acquire(lanes: usize) -> std::io::Result<Self> {
+        static WINDOWS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+        Self::acquire_from(
+            WINDOWS.get_or_init(|| Arc::new(Semaphore::new(NODE_WINDOW_CREDITS))),
+            lanes,
+        )
+    }
+
+    pub(in crate::daemon) fn acquire_from(
+        windows: &Arc<Semaphore>,
+        lanes: usize,
+    ) -> std::io::Result<Self> {
+        let count = DIRECT_WINDOW_CREDITS
+            .checked_add(lanes)
+            .and_then(|count| u32::try_from(count).ok())
+            .ok_or_else(|| std::io::Error::other("直写接收窗口预算溢出"))?;
+        let permit = windows.clone().try_acquire_many_owned(count).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::WouldBlock, "直写接收窗口预算已满")
+        })?;
+        Ok(Self {
+            state: Arc::new(WindowState {
+                _credit: permit,
+                lanes,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                cancel_signal: tokio::sync::watch::channel(false).0,
+                stopped: Arc::new(tokio::sync::Notify::new()),
+            }),
+        })
+    }
+
+    pub(in crate::daemon) fn is_cancelled(&self) -> bool {
+        self.state.cancelled.load(Ordering::Acquire)
+    }
+
+    fn signal_cancelled(&self) {
+        self.state.cancelled.store(true, Ordering::Release);
+        self.state.cancel_signal.send_replace(true);
+    }
+
+    pub(in crate::daemon) fn cancellation(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.state.cancel_signal.subscribe()
+    }
+
+    pub(in crate::daemon) fn cancel(&self) {
+        self.signal_cancelled();
+        self.state.stopped.notify_one();
+    }
+}
 
 #[derive(Debug)]
 pub enum WriteBody {
@@ -19,6 +97,45 @@ impl From<std::fs::File> for WriteBody {
 }
 
 impl WriteBody {
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(in crate::daemon) fn ready_for(&self, size: u64) -> bool {
+        match self {
+            Self::File(_) => true,
+            Self::Stream(body) => {
+                let records = size.div_ceil(RECORD as u64).min(QUEUED_RECORDS as u64) as usize;
+                let ready = body.ready.load(Ordering::Acquire);
+                // A fragmented next record may fill the bounded channel
+                // before its final piece. Full backpressure also shows supply.
+                let full = body
+                    .input
+                    .upgrade()
+                    .is_some_and(|sender| sender.capacity() == 0);
+                records != 0
+                    && ready != 0
+                    && (ready >= records || full)
+                    && body.require_live().is_ok()
+            }
+        }
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    fn needs_more_range_input(&self, size: u64) -> bool {
+        match self {
+            Self::File(_) => false,
+            Self::Stream(body) => {
+                // A first frame in each Range lane says nothing about the
+                // next contiguous bytes or its sustained delivery rate. With
+                // a small file waiting for publication, accept a Range only
+                // when the entire candidate is already in the direct window.
+                // The final complete record is sent only after verified EOF.
+                body._window
+                    .as_ref()
+                    .is_some_and(|window| window.state.lanes != 0)
+                    && (body.ready.load(Ordering::Acquire) as u64) < size.div_ceil(RECORD as u64)
+            }
+        }
+    }
+
     pub(in crate::daemon) fn file(&self) -> Option<&std::fs::File> {
         match self {
             Self::File(file) => Some(file),
@@ -43,56 +160,216 @@ impl WriteBody {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::daemon) fn stream() -> (Self, DirectSender) {
-        let (sender, receiver) = tokio::sync::mpsc::channel(2);
-        let cancelled = Arc::new(AtomicBool::new(false));
+        Self::stream_inner(None)
+    }
+
+    pub(in crate::daemon) fn try_stream() -> std::io::Result<(Self, DirectSender)> {
+        Ok(Self::stream_with_window(UploadWindow::acquire(0)?))
+    }
+
+    pub(in crate::daemon) fn stream_with_window(window: UploadWindow) -> (Self, DirectSender) {
+        Self::stream_inner(Some(window))
+    }
+
+    fn stream_inner(window: Option<UploadWindow>) -> (Self, DirectSender) {
+        let (sender, receiver) = tokio::sync::mpsc::channel(QUEUED_RECORDS);
+        let cancelled = window
+            .as_ref()
+            .map(|window| window.state.cancelled.clone())
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let stopped = window
+            .as_ref()
+            .map(|window| window.state.stopped.clone())
+            .unwrap_or_else(|| Arc::new(tokio::sync::Notify::new()));
+        #[cfg(feature = "hardware-fault-tests")]
+        let ready = Arc::new(AtomicUsize::new(0));
         let reader = DirectReader {
             receiver,
-            block: std::io::Cursor::new(Vec::new()),
+            stopped: stopped.clone(),
+            block: DirectRecord::default(),
+            transfer: false,
             eof: false,
             cancelled: cancelled.clone(),
+            _window: window.clone(),
         };
         (
             Self::Stream(DirectBody {
                 reader: Arc::new(Mutex::new(Some(reader))),
+                input: sender.downgrade(),
+                stopped,
                 cancelled: cancelled.clone(),
+                _window: window.clone(),
+                #[cfg(feature = "hardware-fault-tests")]
+                ready: ready.clone(),
             }),
             DirectSender {
                 sender,
                 cancelled,
+                _window: window,
+                #[cfg(feature = "hardware-fault-tests")]
+                ready,
                 verified: false,
             },
         )
     }
 }
 
+/// Retain the original HTTP pages until the drive fills an aligned buffer.
+/// Bound the page references too: one-byte frames can pin whole allocations.
+/// On first-record overflow we don't yet have a consumer. Start its final
+/// transfer here so admission still requires a complete record.
+#[derive(Default)]
+pub(in crate::daemon) struct DirectRecord {
+    frames: std::collections::VecDeque<bytes::Bytes>,
+    len: usize,
+    aligned: Option<TransferBuffer>,
+    // A prefix may fill the private transfer, but cannot complete a read.
+    continues: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::daemon) enum RecordDestination {
+    Drive(u64),
+    WholeRecords,
+}
+
+impl DirectRecord {
+    pub(in crate::daemon) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(in crate::daemon) fn take_ready(
+        &mut self,
+        data: &mut bytes::Bytes,
+        remaining: u64,
+        destination: RecordDestination,
+    ) -> std::io::Result<Option<Self>> {
+        const MAX_FRAMES: usize = 128;
+        // Even if the reader, both queue slots and the producer all
+        // hold pieces of one record, it pins at most MAX_FRAMES slices.
+        const PIECE_FRAMES: usize = MAX_FRAMES / (QUEUED_RECORDS + 2);
+        let position = match destination {
+            RecordDestination::Drive(length) => length - remaining - data.len() as u64,
+            RecordDestination::WholeRecords => self.len as u64,
+        };
+        let offset = (position % RECORD as u64) as usize;
+        let n = (RECORD - offset).min(data.len());
+        if self.frames.len() == MAX_FRAMES {
+            let bytes = match destination {
+                // Forwarding and deferred uploads consume whole records.
+                RecordDestination::WholeRecords => RECORD,
+                RecordDestination::Drive(length) => {
+                    crate::daemon::media_write::direct_transfer_bytes(length)
+                }
+            };
+            let mut aligned = TransferBuffer::try_new(bytes)
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+            let copied = self.read_into(aligned.as_mut_slice(), true);
+            self.len = copied;
+            self.aligned = Some(aligned);
+        }
+        let frame = data.split_to(n);
+        if let Some(aligned) = &mut self.aligned {
+            aligned.as_mut_slice()[self.len..self.len + n].copy_from_slice(&frame);
+            #[cfg(all(test, feature = "hardware-fault-tests"))]
+            crate::daemon::write_perf_fixture::copy(n, true);
+        } else {
+            self.frames.push_back(frame);
+        }
+        self.len += n;
+        // Never release the record's last fragment before verified EOF.
+        if remaining == 0 && data.is_empty() {
+            return Ok(None);
+        }
+        if offset + n == RECORD {
+            return Ok(Some(std::mem::take(self)));
+        }
+        if position >= RECORD as u64 && self.frames.len() == PIECE_FRAMES {
+            self.continues = true;
+            return Ok(Some(std::mem::take(self)));
+        }
+        Ok(None)
+    }
+
+    pub(in crate::daemon) fn into_frames(mut self) -> impl Iterator<Item = bytes::Bytes> {
+        self.freeze();
+        self.frames.into_iter()
+    }
+
+    fn freeze(&mut self) {
+        if let Some(aligned) = self.aligned.take() {
+            self.frames
+                .push_back(bytes::Bytes::from_owner(aligned).slice(..self.len));
+        }
+    }
+
+    fn read_into(&mut self, out: &mut [u8], _receive: bool) -> usize {
+        use bytes::Buf;
+        let mut n = 0;
+        while n < out.len()
+            && let Some(frame) = self.frames.front_mut()
+        {
+            let count = (out.len() - n).min(frame.len());
+            frame.copy_to_slice(&mut out[n..n + count]);
+            #[cfg(all(test, feature = "hardware-fault-tests"))]
+            crate::daemon::write_perf_fixture::copy(count, _receive);
+            n += count;
+            if frame.is_empty() {
+                self.frames.pop_front();
+            }
+        }
+        self.len -= n;
+        n
+    }
+}
+
 pub(in crate::daemon) struct DirectSender {
-    sender: tokio::sync::mpsc::Sender<Option<Vec<u8>>>,
+    sender: tokio::sync::mpsc::Sender<Option<DirectRecord>>,
     cancelled: Arc<AtomicBool>,
     verified: bool,
+    _window: Option<UploadWindow>,
+    #[cfg(feature = "hardware-fault-tests")]
+    ready: Arc<AtomicUsize>,
 }
 
 impl DirectSender {
+    #[cfg(test)]
     pub(in crate::daemon) async fn send_record(&self, record: Vec<u8>) -> std::io::Result<()> {
-        if record.len() != crate::tape::commands::BATCH_RECORD_BYTES {
+        if record.len() != RECORD {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "直接上传正文记录长度无效",
             ));
         }
-        self.send_chunk(record).await
+        let mut block = DirectRecord::default();
+        block.len = record.len();
+        block.frames.push_back(record.into());
+        self.send_chunk(block).await
     }
 
-    pub(in crate::daemon) async fn send_chunk(&self, record: Vec<u8>) -> std::io::Result<()> {
-        if record.is_empty() || record.len() > crate::tape::commands::BATCH_RECORD_BYTES {
+    pub(in crate::daemon) async fn send_chunk(&self, record: DirectRecord) -> std::io::Result<()> {
+        if record.is_empty() || record.len > RECORD {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "无效的流式正文长度",
             ));
         }
+        #[cfg(feature = "hardware-fault-tests")]
+        let complete = !record.continues;
+        #[cfg(all(test, feature = "hardware-fault-tests"))]
+        let send_start = Instant::now();
         self.sender.send(Some(record)).await.map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, "直接上传消费者已停止")
-        })
+        })?;
+        #[cfg(all(test, feature = "hardware-fault-tests"))]
+        crate::daemon::write_perf_fixture::channel_time(send_start.elapsed(), true);
+        #[cfg(feature = "hardware-fault-tests")]
+        if complete {
+            self.ready.fetch_add(1, Ordering::Release);
+        }
+        Ok(())
     }
 
     pub(in crate::daemon) async fn finish(mut self) -> std::io::Result<()> {
@@ -107,14 +384,23 @@ impl DirectSender {
 impl Drop for DirectSender {
     fn drop(&mut self) {
         if !self.verified {
-            self.cancelled.store(true, Ordering::Release);
+            if let Some(window) = &self._window {
+                window.signal_cancelled();
+            } else {
+                self.cancelled.store(true, Ordering::Release);
+            }
         }
     }
 }
 
 #[derive(Clone)]
 pub struct DirectBody {
+    input: tokio::sync::mpsc::WeakSender<Option<DirectRecord>>,
+    stopped: Arc<tokio::sync::Notify>,
     reader: Arc<Mutex<Option<DirectReader>>>,
+    _window: Option<UploadWindow>,
+    #[cfg(feature = "hardware-fault-tests")]
+    ready: Arc<AtomicUsize>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -125,14 +411,27 @@ impl std::fmt::Debug for DirectBody {
 }
 
 impl DirectBody {
-    pub(in crate::daemon) fn require_live(&self) -> std::io::Result<()> {
-        if self.cancelled.load(Ordering::Acquire) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "直接上传已取消",
-            ));
+    // Never hold a strong sender while waiting for input: a disconnect
+    // must still wake the reader. This observation grants no I/O authority.
+    pub(in crate::daemon) fn has_queued_input(&self) -> bool {
+        self.input
+            .upgrade()
+            .is_some_and(|sender| sender.capacity() < sender.max_capacity())
+    }
+
+    // A failed WRITE can finish before the next HTTP frame arrives. Wake
+    // the sole reader even when the sender is still waiting on the network.
+    pub(in crate::daemon) fn stop_reading(&self) {
+        if let Some(window) = &self._window {
+            window.cancel();
+        } else {
+            self.cancelled.store(true, Ordering::Release);
+            self.stopped.notify_one();
         }
-        Ok(())
+    }
+
+    pub(in crate::daemon) fn require_live(&self) -> std::io::Result<()> {
+        require_live(&self.cancelled)
     }
 
     /// No original media reservation may be created for an empty or already
@@ -143,10 +442,10 @@ impl DirectBody {
         let reader = slot
             .as_mut()
             .ok_or_else(|| std::io::Error::other("直接上传正文只能消费一次"))?;
-        if reader.block.get_ref().is_empty() {
+        if reader.block.is_empty() {
             match futures_executor::block_on(tokio::task::unconstrained(reader.receiver.recv())) {
-                Some(Some(record)) if record.len() == crate::tape::commands::BATCH_RECORD_BYTES => {
-                    reader.block = std::io::Cursor::new(record)
+                Some(Some(record)) if record.len == RECORD && !record.continues => {
+                    reader.block = record
                 }
                 _ => {
                     return Err(std::io::Error::new(
@@ -159,22 +458,104 @@ impl DirectBody {
         self.require_live()
     }
 
-    pub(in crate::daemon) fn open(&self) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+    fn take_reader(&self) -> std::io::Result<DirectReader> {
         self.prime()?;
         self.reader
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .take()
-            .map(|reader| Box::new(reader) as Box<dyn std::io::Read + Send>)
             .ok_or_else(|| std::io::Error::other("直接上传正文只能消费一次"))
+    }
+
+    pub(in crate::daemon) fn open_transfer(
+        &self,
+    ) -> std::io::Result<(Box<dyn std::io::Read + Send>, Option<TransferBuffer>)> {
+        let mut reader = self.take_reader()?;
+        reader.transfer = true;
+        let first = reader.block.aligned.take();
+        if first.is_some() {
+            reader.block.len = 0;
+        }
+        Ok((Box::new(reader), first))
+    }
+
+    pub(in crate::daemon) fn open(&self) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        let mut reader = self.take_reader()?;
+        reader.block.freeze();
+        Ok(Box::new(reader))
     }
 }
 
 struct DirectReader {
-    receiver: tokio::sync::mpsc::Receiver<Option<Vec<u8>>>,
-    block: std::io::Cursor<Vec<u8>>,
+    stopped: Arc<tokio::sync::Notify>,
+    receiver: tokio::sync::mpsc::Receiver<Option<DirectRecord>>,
+    block: DirectRecord,
+    transfer: bool,
     eof: bool,
     cancelled: Arc<AtomicBool>,
+    _window: Option<UploadWindow>,
+}
+
+fn require_live(cancelled: &AtomicBool) -> std::io::Result<()> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "直接上传已取消",
+        ));
+    }
+    Ok(())
+}
+
+impl DirectReader {
+    fn receive(&mut self) -> std::io::Result<()> {
+        // The drive actor runs synchronous tape I/O within a Tokio runtime.
+        // A cooperative yield would need that runtime to poll the actor again.
+        #[cfg(all(test, feature = "hardware-fault-tests"))]
+        let receive_start = Instant::now();
+        let next = futures_executor::block_on(tokio::task::unconstrained(async {
+            tokio::select! {
+                biased;
+                _ = self.stopped.notified() => None,
+                data = self.receiver.recv() => data,
+            }
+        }));
+        #[cfg(all(test, feature = "hardware-fault-tests"))]
+        crate::daemon::write_perf_fixture::channel_time(receive_start.elapsed(), false);
+        match next {
+            Some(Some(mut block)) => {
+                block.freeze();
+                self.block = block;
+            }
+            Some(None) if !self.block.continues => self.eof = true,
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "直接上传未收到已核验 EOF",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    // The caller owns the transfer exclusively. No part of a fragmented
+    // record is returned until its final, verified piece has arrived.
+    fn fill_record(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let mut n = 0;
+        loop {
+            n += self.block.read_into(&mut out[n..], false);
+            if !self.block.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "直传记录超过写缓冲",
+                ));
+            }
+            if !self.block.continues {
+                return Ok(n);
+            }
+            self.receive()?;
+            require_live(&self.cancelled)?;
+        }
+    }
 }
 
 impl std::io::Read for DirectReader {
@@ -182,52 +563,59 @@ impl std::io::Read for DirectReader {
         if self.eof || buffer.is_empty() {
             return Ok(0);
         }
-        loop {
-            if self.cancelled.load(Ordering::Acquire) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "直接上传已取消",
-                ));
-            }
-            let read = self.block.read(buffer)?;
-            if read != 0 {
-                return Ok(read);
-            }
-            // The drive actor runs synchronous tape I/O within a Tokio
-            // runtime. A cooperative yield here would require that runtime
-            // to poll again while this blocking reader still holds it.
-            match futures_executor::block_on(tokio::task::unconstrained(self.receiver.recv())) {
-                Some(Some(bytes)) => self.block = std::io::Cursor::new(bytes),
-                Some(None) => {
-                    self.eof = true;
-                    return Ok(0);
-                }
-                None => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "直接上传未收到已核验 EOF",
-                    ));
-                }
-            }
+        require_live(&self.cancelled)?;
+        if self.block.is_empty() {
+            self.receive()?;
+            require_live(&self.cancelled)?;
         }
+        if self.block.continues {
+            if self.transfer {
+                return self.fill_record(buffer);
+            }
+            // Legacy Read callers may offer sub-record destinations. Keep
+            // their incomplete record private until all pieces are verified.
+            let mut record = TransferBuffer::try_new(RECORD)
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+            self.block.len = self.fill_record(record.as_mut_slice())?;
+            self.block.aligned = Some(record);
+            self.block.freeze();
+        }
+        Ok(self.block.read_into(buffer, false))
     }
 }
 
+/// Admission and ordering evidence recorded by the request producer.
+#[derive(Clone, Copy, Debug)]
+pub struct WriteArrival {
+    pub independent: bool,
+    /// The original request has a verified, plan-free parent identity.
+    /// Unproven descriptors can participate in FIFO admission but may not yield.
+    pub parent_plan_free: bool,
+    pub at: Instant,
+}
+
 pub(in crate::daemon) struct QueuedWrite {
+    pub queue: WriteArrival,
     pub request: ActiveFileRequest,
     pub body: WriteBody,
     pub reply: Sender<std::result::Result<u64, ReadError>>,
 }
 
 fn compatible(batch: &[QueuedWrite], next: &ActiveFileRequest) -> bool {
-    let first = &batch[0].request;
+    compatible_requests(
+        &batch.iter().map(|saved| &saved.request).collect::<Vec<_>>(),
+        next,
+    )
+}
+
+fn compatible_requests(batch: &[&ActiveFileRequest], next: &ActiveFileRequest) -> bool {
+    let first = batch[0];
     first.pool_id.is_some()
         && next.pool_id == first.pool_id
         && next.namespace == first.namespace
         && next.library_serial == first.library_serial
         && next.barcode == first.barcode
         && batch.iter().all(|saved| {
-            let saved = &saved.request;
             (saved.parent != next.parent || saved.name != next.name)
                 && (saved.parent_path != next.parent_path || saved.name != next.name)
                 && saved.file_id != next.file_id
@@ -236,17 +624,271 @@ fn compatible(batch: &[QueuedWrite], next: &ActiveFileRequest) -> bool {
         })
 }
 
-/// The drive actor may accept a ready staged request at a physical file
-/// boundary. Retain the first incompatible, read or control message in the
-/// normal deferred slot, and never wait for a future request here.
+/// Metadata-only prefix of the actual drive actor queue. It may contain the
+/// first barrier, but no candidate after that barrier is examined.
+#[cfg(feature = "hardware-fault-tests")]
+#[derive(Default)]
+pub(in crate::daemon) struct AdaptiveQueue {
+    prefix: std::collections::VecDeque<ExecRequest>,
+    yielded: std::collections::HashSet<uuid::Uuid>,
+    samples: [std::collections::VecDeque<(f64, Duration)>; 2],
+}
+
+#[cfg(feature = "hardware-fault-tests")]
+const LOOKAHEAD: usize = 16;
+#[cfg(feature = "hardware-fault-tests")]
+pub(in crate::daemon) const SMALL: u64 = 1 << 20;
+#[cfg(feature = "hardware-fault-tests")]
+const TARGET: Duration = Duration::from_secs(5);
+
+#[cfg(feature = "hardware-fault-tests")]
+fn independent(request: &ActiveFileRequest, queue: WriteArrival) -> bool {
+    queue.independent && request.expected_version.is_none() && request.parent_path == b"/"
+}
+
+#[cfg(feature = "hardware-fault-tests")]
+fn queued_request(message: ExecRequest) -> Option<QueuedWrite> {
+    if let ExecRequest::WriteLoadedDrive {
+        intent,
+        body,
+        queue,
+        reply,
+        ..
+    } = message
+    {
+        Some(QueuedWrite {
+            request: *intent,
+            body,
+            queue,
+            reply,
+        })
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "hardware-fault-tests")]
+fn as_candidate(
+    message: &ExecRequest,
+    drive: (u64, u64),
+) -> Option<(&ActiveFileRequest, &WriteBody, WriteArrival)> {
+    match message {
+        ExecRequest::WriteLoadedDrive {
+            round,
+            epoch,
+            intent,
+            body,
+            queue,
+            ..
+        } if (*round, *epoch) == drive && independent(intent, *queue) => {
+            Some((intent, body, *queue))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(feature = "hardware-fault-tests")]
+impl AdaptiveQueue {
+    pub(in crate::daemon) fn pop_front(&mut self) -> Option<ExecRequest> {
+        self.prefix.pop_front()
+    }
+
+    pub(in crate::daemon) fn is_empty(&self) -> bool {
+        self.prefix.is_empty()
+    }
+
+    fn fill(&mut self, receiver: &Receiver<ExecRequest>, drive: (u64, u64)) {
+        while self.prefix.len() < LOOKAHEAD
+            && self
+                .prefix
+                .back()
+                .is_none_or(|message| as_candidate(message, drive).is_some())
+        {
+            let Ok(message) = receiver.try_recv() else {
+                break;
+            };
+            self.prefix.push_back(message);
+        }
+    }
+
+    fn cost(&self, bytes: u64, small_only: bool) -> Duration {
+        // Group body time includes reservation work and command gaps.
+        let samples = &self.samples[usize::from(small_only)];
+        let initial = 100.0 * (1 << 20) as f64;
+        let observed = samples
+            .iter()
+            .map(|(rate, _)| *rate)
+            .reduce(f64::min)
+            .unwrap_or(initial);
+        let rate = if samples.len() < 3 {
+            observed.min(initial)
+        } else {
+            observed
+        };
+        Duration::try_from_secs_f64(bytes as f64 / rate.max(1.0)).unwrap_or(Duration::MAX)
+    }
+
+    fn tail(&self, small_only: bool) -> Duration {
+        let mut tails = self.samples[usize::from(small_only)]
+            .iter()
+            .map(|(_, tail)| *tail)
+            .collect::<Vec<_>>();
+        tails.sort_unstable();
+        let p95 = tails
+            .len()
+            .saturating_mul(95)
+            .div_ceil(100)
+            .saturating_sub(1);
+        let initial = Duration::from_secs(3);
+        let observed = tails.get(p95).copied().unwrap_or(initial);
+        let tail = if tails.len() < 3 {
+            observed.max(initial)
+        } else {
+            observed
+        };
+        tail.saturating_add(Duration::from_millis(500))
+    }
+
+    fn observe(&mut self, bytes: u64, small_only: bool, body: Duration, tail: Duration) {
+        if bytes != 0 && !body.is_zero() {
+            let samples = &mut self.samples[usize::from(small_only)];
+            if samples.len() == 20 {
+                samples.pop_front();
+            }
+            samples.push_back((bytes as f64 / body.as_secs_f64(), tail));
+        }
+    }
+
+    fn fits(&self, arrival: Instant, bytes: u64, small_only: bool) -> bool {
+        arrival
+            .elapsed()
+            .saturating_add(self.cost(bytes, small_only))
+            .saturating_add(self.tail(small_only))
+            <= TARGET
+    }
+
+    pub(in crate::daemon) fn select_initial(
+        &mut self,
+        first: QueuedWrite,
+        receiver: &Receiver<ExecRequest>,
+        drive: (u64, u64),
+        eligible: impl Fn(&ActiveFileRequest) -> bool,
+    ) -> QueuedWrite {
+        let protected = self.yielded.remove(&first.request.operation_id);
+        self.yielded.retain(|id| {
+            self.prefix.iter().any(|message| {
+                as_candidate(message, drive)
+                    .is_some_and(|(request, _, _)| request.operation_id == *id)
+            })
+        });
+        if protected {
+            return first;
+        }
+        if !first.queue.parent_plan_free
+            || !independent(&first.request, first.queue)
+            || (first.body.ready_for(first.request.expected_size)
+                && !first
+                    .body
+                    .needs_more_range_input(first.request.expected_size)
+                && first.request.expected_size <= SMALL)
+            || !eligible(&first.request)
+        {
+            return first;
+        }
+        self.fill(receiver, drive);
+        let mut seen = vec![&first.request];
+        let mut choice = None;
+        let mut preceding_bytes = first.request.expected_size;
+        let mut preceding_may_stall = !first.body.ready_for(preceding_bytes)
+            || first.body.needs_more_range_input(preceding_bytes);
+        let mut small_only = preceding_bytes <= SMALL;
+        for (position, message) in self.prefix.iter().enumerate() {
+            let Some((request, body, arrival)) = as_candidate(message, drive) else {
+                break;
+            };
+            if !arrival.parent_plan_free
+                || !eligible(request)
+                || !compatible_requests(&seen, request)
+            {
+                break;
+            }
+            seen.push(request);
+            small_only &= request.expected_size <= SMALL;
+            if request.expected_size <= SMALL
+                && body.ready_for(request.expected_size)
+                && !body.needs_more_range_input(request.expected_size)
+                && (preceding_may_stall
+                    || !self.fits(
+                        arrival.at,
+                        preceding_bytes.saturating_add(request.expected_size),
+                        small_only,
+                    ))
+            {
+                choice = Some(position);
+                break;
+            }
+            preceding_bytes = preceding_bytes.saturating_add(request.expected_size);
+            preceding_may_stall |= !body.ready_for(request.expected_size)
+                || body.needs_more_range_input(request.expected_size);
+        }
+        let Some(position) = choice else { return first };
+        self.yielded.insert(first.request.operation_id);
+        self.yielded
+            .extend(self.prefix.iter().take(position).filter_map(|message| {
+                as_candidate(message, drive).map(|(request, _, _)| request.operation_id)
+            }));
+        let next = self
+            .prefix
+            .remove(position)
+            .and_then(queued_request)
+            .expect("selected write");
+        let (round, epoch) = drive;
+        self.prefix.push_front(ExecRequest::WriteLoadedDrive {
+            round,
+            epoch,
+            intent: Box::new(first.request),
+            body: first.body,
+            queue: first.queue,
+            reply: first.reply,
+        });
+        log::info!(
+            "写入调度 待写文件让行 protected_files={}",
+            self.yielded.len()
+        );
+        next
+    }
+}
+
 pub(in crate::daemon) struct RollingWriteQueue<'a> {
     receiver: &'a Receiver<ExecRequest>,
-    deferred: &'a mut Option<ExecRequest>,
     policy: super::super::file_service::BatchPolicy,
     drive: (u64, u64),
+    #[cfg(feature = "hardware-fault-tests")]
+    state: &'a mut AdaptiveQueue,
+    #[cfg(feature = "hardware-fault-tests")]
+    observation: Option<(u64, bool, Duration, Instant)>,
+    #[cfg(not(feature = "hardware-fault-tests"))]
+    _deferred: &'a mut Option<ExecRequest>,
 }
 
 impl<'a> RollingWriteQueue<'a> {
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(in crate::daemon) fn new(
+        receiver: &'a Receiver<ExecRequest>,
+        state: &'a mut AdaptiveQueue,
+        policy: super::super::file_service::BatchPolicy,
+        drive: (u64, u64),
+    ) -> Self {
+        Self {
+            receiver,
+            state,
+            observation: None,
+            policy,
+            drive,
+        }
+    }
+
+    #[cfg(not(feature = "hardware-fault-tests"))]
     pub(in crate::daemon) fn new(
         receiver: &'a Receiver<ExecRequest>,
         deferred: &'a mut Option<ExecRequest>,
@@ -255,58 +897,152 @@ impl<'a> RollingWriteQueue<'a> {
     ) -> Self {
         Self {
             receiver,
-            deferred,
+            _deferred: deferred,
             policy,
             drive,
         }
     }
 
     #[cfg(feature = "hardware-fault-tests")]
+    pub(in crate::daemon) fn body_completed(
+        &mut self,
+        bytes: u64,
+        small_only: bool,
+        started: Instant,
+        last_write: Instant,
+    ) {
+        self.observation = Some((
+            bytes,
+            small_only,
+            last_write.saturating_duration_since(started),
+            last_write,
+        ));
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(in crate::daemon) fn replies_sent(&mut self) {
+        if let Some((bytes, small_only, body, last_write)) = self.observation.take() {
+            self.state
+                .observe(bytes, small_only, body, last_write.elapsed());
+        }
+    }
+
+    /// A dependency discovered before reservation remains at the original
+    /// queue position. It will execute the ordered single-request path.
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(in crate::daemon) fn stop_at(&mut self, mut write: QueuedWrite) {
+        write.queue.independent = false;
+        let (round, epoch) = self.drive;
+        self.state.prefix.push_front(ExecRequest::WriteLoadedDrive {
+            round,
+            epoch,
+            intent: Box::new(write.request),
+            body: write.body,
+            queue: write.queue,
+            reply: write.reply,
+        });
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
     pub(in crate::daemon) fn take_ready(
         &mut self,
         group: &[QueuedWrite],
-        eligible: impl FnOnce(&ActiveFileRequest) -> bool,
+        eligible: impl Fn(&ActiveFileRequest) -> bool,
     ) -> Option<QueuedWrite> {
-        if self.deferred.is_some()
-            || group.iter().any(|write| write.body.file().is_none())
-            || group.len()
-                >= self
-                    .policy
-                    .max_files
-                    .clamp(1, crate::managed_catalog::MAX_DEFERRED_GROUP_FILES)
+        self.take_ready_with_member_limit(
+            group,
+            crate::managed_catalog::MAX_DEFERRED_GROUP_FILES,
+            eligible,
+        )
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(in crate::daemon) fn take_ready_with_member_limit(
+        &mut self,
+        group: &[QueuedWrite],
+        member_limit: usize,
+        eligible: impl Fn(&ActiveFileRequest) -> bool,
+    ) -> Option<QueuedWrite> {
+        if !self.state.yielded.is_empty()
+            || group
+                .iter()
+                .any(|write| !independent(&write.request, write.queue))
+            || group.len() >= self.policy.max_files.clamp(1, member_limit)
         {
+            log::debug!("写入封组 原顺序保护或成员上限 files={}", group.len());
             return None;
         }
-        let bytes = group.iter().try_fold(0u64, |sum, write| {
+        self.state.fill(self.receiver, self.drive);
+        let Some((request, body, arrival)) = self
+            .state
+            .prefix
+            .front()
+            .and_then(|message| as_candidate(message, self.drive))
+        else {
+            log::debug!("写入封组 无就绪相容后继 files={}", group.len());
+            return None;
+        };
+        let total = group.iter().try_fold(request.expected_size, |sum, write| {
             sum.checked_add(write.request.expected_size)
         })?;
-        let next = self.receiver.try_recv().ok()?;
-        match next {
-            ExecRequest::WriteLoadedDrive {
-                round,
-                epoch,
-                intent,
-                body,
-                reply,
-            } if (round, epoch) == self.drive
-                && body.file().is_some()
-                && compatible(group, &intent)
-                && bytes
-                    .checked_add(intent.expected_size)
-                    .is_some_and(|total| total <= self.policy.max_bytes)
-                && eligible(&intent) =>
-            {
-                Some(QueuedWrite {
-                    request: *intent,
-                    body,
-                    reply,
-                })
+        if !body.ready_for(request.expected_size)
+            || (!group.is_empty() && !compatible(group, request))
+            || !eligible(request)
+            || total
+                > self
+                    .policy
+                    .max_bytes
+                    .min(crate::managed_catalog::MAX_DEFERRED_GROUP_BYTES)
+        {
+            log::debug!("写入封组 后继未就绪或超过准入预算 files={}", group.len());
+            return None;
+        }
+        // Completed group members need only the cost of the next member.
+        // Protect the earliest eligible small request in the bounded prefix.
+        let small_only = request.expected_size <= SMALL
+            && group
+                .iter()
+                .all(|write| write.request.expected_size <= SMALL);
+        let mut earliest = group
+            .iter()
+            .filter(|write| write.request.expected_size <= SMALL)
+            .map(|write| write.queue.at)
+            .min();
+        if request.expected_size <= SMALL {
+            earliest = earliest.into_iter().chain([arrival.at]).min();
+        }
+        let mut seen = group.iter().map(|write| &write.request).collect::<Vec<_>>();
+        seen.push(request);
+        for message in self.state.prefix.iter().skip(1) {
+            let Some((next, _, queued)) = as_candidate(message, self.drive) else {
+                break;
+            };
+            if !eligible(next) || !compatible_requests(&seen, next) {
+                break;
             }
-            other => {
-                *self.deferred = Some(other);
-                None
+            seen.push(next);
+            if next.expected_size <= SMALL {
+                if body.needs_more_range_input(request.expected_size)
+                    || !self.state.fits(
+                        queued.at,
+                        request.expected_size.saturating_add(next.expected_size),
+                        small_only,
+                    )
+                {
+                    log::debug!("写入封组 排队小文件等待预算 files={}", group.len());
+                    return None;
+                }
+                earliest = earliest.into_iter().chain([queued.at]).min();
             }
         }
+        if earliest.is_some_and(|at| {
+            body.needs_more_range_input(request.expected_size)
+                || !self.state.fits(at, request.expected_size, small_only)
+        }) {
+            log::debug!("写入封组 已写小文件等待预算 files={}", group.len());
+            return None;
+        }
+        self.state.pop_front().and_then(queued_request)
     }
 }
 
@@ -324,15 +1060,10 @@ pub(in crate::daemon) fn collect_for(
     let mut bytes = first.request.expected_size;
     let mut batch = vec![first];
     // Reuse the existing policy, with one catalog-page-sized hard ceiling.
-    // A short fixed deadline bounds added latency even under continuous load.
+    // A quiet queue seals immediately.
     let limit = policy.max_files.clamp(1, 128);
-    let deadline = Instant::now()
-        + policy
-            .idle
-            .min(policy.max_wait)
-            .min(Duration::from_millis(50));
     while batch.len() < limit && bytes < policy.max_bytes {
-        let next = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        let next = match rx.try_recv() {
             Ok(next) => next,
             Err(_) => break,
         };
@@ -342,11 +1073,12 @@ pub(in crate::daemon) fn collect_for(
                 epoch,
                 intent,
                 body,
+                queue,
                 reply,
-            } if drive == (round, epoch) => Ok((intent, body, reply)),
+            } if drive == (round, epoch) => Ok((intent, body, queue, reply)),
             other => Err(other),
         };
-        let (intent, body, reply) = match next {
+        let (intent, body, queue, reply) = match next {
             Ok(values) => values,
             Err(other) => {
                 *deferred = Some(other);
@@ -354,6 +1086,8 @@ pub(in crate::daemon) fn collect_for(
             }
         };
         if body.file().is_some()
+            && batch[0].queue.independent
+            && queue.independent
             && compatible(&batch, &intent)
             && bytes
                 .checked_add(intent.expected_size)
@@ -363,6 +1097,7 @@ pub(in crate::daemon) fn collect_for(
             batch.push(QueuedWrite {
                 request: *intent,
                 body,
+                queue,
                 reply,
             });
         } else {
@@ -372,6 +1107,7 @@ pub(in crate::daemon) fn collect_for(
                 epoch,
                 intent,
                 body,
+                queue,
                 reply,
             });
             break;
@@ -417,6 +1153,11 @@ mod tests {
         };
         QueuedWrite {
             request,
+            queue: WriteArrival {
+                independent: true,
+                parent_plan_free: true,
+                at: Instant::now(),
+            },
             body: std::fs::File::open("/dev/null").unwrap().into(),
             reply: channel().0,
         }
@@ -428,9 +1169,81 @@ mod tests {
             epoch: DRIVE.1,
             intent: Box::new(value.request),
             body: value.body,
+            queue: value.queue,
             reply: value.reply,
         })
         .unwrap();
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    #[test]
+    fn adaptive_queue_yields_large_file_once_and_preserves_read_barrier() {
+        let first = queued(None, 2 << 30);
+        let first_id = first.request.operation_id;
+        let small = queued(Some(&first.request), 1 << 20);
+        let small_id = small.request.operation_id;
+        let (tx, rx) = channel();
+        enqueue(&tx, small);
+        tx.send(ExecRequest::Stop {
+            round: Some(DRIVE.0),
+            reason: "barrier".into(),
+        })
+        .unwrap();
+        let mut state = AdaptiveQueue::default();
+        let first = state.select_initial(first, &rx, DRIVE, |_| true);
+        assert_eq!(first.request.operation_id, small_id);
+        let next = state.pop_front().unwrap();
+        let first = queued_request(next).unwrap();
+        assert_eq!(first.request.operation_id, first_id);
+        enqueue(&tx, queued(Some(&first.request), 1 << 20));
+        let first = state.select_initial(first, &rx, DRIVE, |_| true);
+        assert_eq!(first.request.operation_id, first_id);
+        assert!(matches!(state.pop_front(), Some(ExecRequest::Stop { .. })));
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn ordinary_and_range_share_receive_window_without_charging_clones_twice() {
+        let pool = Arc::new(tokio::sync::Semaphore::new(2 * DIRECT_WINDOW_CREDITS + 8));
+        let ordinary = UploadWindow::acquire_from(&pool, 0).unwrap();
+        let range = UploadWindow::acquire_from(&pool, 8).unwrap();
+        assert_eq!(pool.available_permits(), 0);
+        assert!(UploadWindow::acquire_from(&pool, 0).is_err());
+        let ordinary_clone = ordinary.clone();
+        drop(ordinary);
+        assert_eq!(pool.available_permits(), 0);
+        let (body, sender) = WriteBody::stream_with_window(range.clone());
+        let crate::daemon::media_write::UploadSource::Direct(source) = body.media_source() else {
+            panic!("direct")
+        };
+        drop(range);
+        drop(body);
+        drop(ordinary_clone);
+        assert_eq!(pool.available_permits(), DIRECT_WINDOW_CREDITS);
+        drop(sender);
+        assert_eq!(pool.available_permits(), DIRECT_WINDOW_CREDITS);
+        drop(source);
+        assert_eq!(pool.available_permits(), 2 * DIRECT_WINDOW_CREDITS + 8);
+    }
+
+    #[test]
+    fn cancelled_range_window_rejects_primed_candidate_and_retains_credit() {
+        let pool = Arc::new(Semaphore::new(DIRECT_WINDOW_CREDITS + 4));
+        let window = UploadWindow::acquire_from(&pool, 4).unwrap();
+        let (body, sender) = WriteBody::stream_with_window(window.clone());
+        futures_executor::block_on(sender.send_record(vec![7; RECORD])).unwrap();
+        body.prime_direct().unwrap();
+        window.cancel();
+        assert_eq!(
+            body.prime_direct().unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(pool.available_permits(), 0);
+        drop(window);
+        drop(body);
+        assert_eq!(pool.available_permits(), 0);
+        drop(sender);
+        assert_eq!(pool.available_permits(), DIRECT_WINDOW_CREDITS + 4);
     }
 
     #[test]
@@ -514,85 +1327,331 @@ mod tests {
 
     #[cfg(feature = "hardware-fault-tests")]
     #[test]
-    fn rolling_queue_accepts_only_the_ready_compatible_prefix_without_waiting() {
-        let first = queued(None, 3);
-        let (tx, rx) = channel();
-        let mut deferred = None;
-        let mut group = vec![first];
-        let second = queued(Some(&group[0].request), 4);
+    fn adaptive_queue_does_not_skip_any_large_file_twice() {
+        let first = queued(None, 2 << 30);
+        let second = queued(Some(&first.request), 2 << 30);
         let second_id = second.request.operation_id;
+        let small = queued(Some(&first.request), 1 << 20);
+        let (tx, rx) = channel();
         enqueue(&tx, second);
+        enqueue(&tx, small);
+        let mut state = AdaptiveQueue::default();
+        assert_eq!(
+            state
+                .select_initial(first, &rx, DRIVE, |_| true)
+                .request
+                .expected_size,
+            1 << 20
+        );
+        let first = queued_request(state.pop_front().unwrap()).unwrap();
+        let _ = state.select_initial(first, &rx, DRIVE, |_| true);
+        let second = queued_request(state.pop_front().unwrap()).unwrap();
+        enqueue(&tx, queued(Some(&second.request), 1 << 20));
+        assert_eq!(
+            state
+                .select_initial(second, &rx, DRIVE, |_| true)
+                .request
+                .operation_id,
+            second_id
+        );
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    #[test]
+    fn rolling_queue_accepts_ready_prefix_eight_large_files_and_stops_at_control() {
+        let first = queued(None, 256 << 20);
+        let (tx, rx) = channel();
+        for _ in 0..7 {
+            enqueue(&tx, queued(Some(&first.request), 256 << 20));
+        }
         tx.send(ExecRequest::Stop {
             round: Some(DRIVE.0),
-            reason: "control boundary".into(),
+            reason: "control".into(),
         })
         .unwrap();
-        let third = queued(Some(&group[0].request), 5);
-        let third_id = third.request.operation_id;
-        enqueue(&tx, third);
-        let mut rolling = RollingWriteQueue::new(&rx, &mut deferred, BatchPolicy::default(), DRIVE);
-        let second = rolling.take_ready(&group, |_| true).unwrap();
-        assert_eq!(second.request.operation_id, second_id);
-        group.push(second);
-        assert!(rolling.take_ready(&group, |_| true).is_none());
-        assert!(rolling.take_ready(&group, |_| true).is_none());
-        assert!(matches!(deferred, Some(ExecRequest::Stop { .. })));
-        match rx.try_recv().unwrap() {
-            ExecRequest::WriteLoadedDrive { intent, .. } => {
-                assert_eq!(intent.operation_id, third_id)
+        enqueue(&tx, queued(Some(&first.request), 256 << 20));
+        let mut state = AdaptiveQueue::default();
+        let mut group = vec![first];
+        let mut rolling = RollingWriteQueue::new(&rx, &mut state, BatchPolicy::default(), DRIVE);
+        while let Some(next) = rolling.take_ready(&group, |_| true) {
+            group.push(next);
+        }
+        assert_eq!(group.len(), 8);
+        assert!(matches!(state.pop_front(), Some(ExecRequest::Stop { .. })));
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    #[test]
+    fn rolling_queue_can_start_second_ready_original_after_first_closes() {
+        let first = queued(None, 256 << 20);
+        let (tx, rx) = channel();
+        for _ in 0..15 {
+            enqueue(&tx, queued(Some(&first.request), 256 << 20));
+        }
+        tx.send(ExecRequest::Stop {
+            round: Some(DRIVE.0),
+            reason: "control".into(),
+        })
+        .unwrap();
+        let mut state = AdaptiveQueue::default();
+        let mut rolling = RollingWriteQueue::new(&rx, &mut state, BatchPolicy::default(), DRIVE);
+        let mut group = vec![first];
+        while let Some(next) = rolling.take_ready_with_member_limit(&group, 8, |_| true) {
+            group.push(next);
+        }
+        assert_eq!(group.len(), 8);
+        let mut second = vec![
+            rolling
+                .take_ready_with_member_limit(&[], 8, |_| true)
+                .unwrap(),
+        ];
+        while let Some(next) = rolling.take_ready_with_member_limit(&second, 8, |_| true) {
+            second.push(next);
+        }
+        assert_eq!(second.len(), 8);
+        assert!(
+            rolling
+                .take_ready_with_member_limit(&[], 8, |_| true)
+                .is_none()
+        );
+        assert!(matches!(state.pop_front(), Some(ExecRequest::Stop { .. })));
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    #[test]
+    fn rolling_queue_protects_small_file_and_stops_on_unready_direct_input() {
+        let first = queued(None, 1 << 20);
+        let mut next = queued(Some(&first.request), 256 << 20);
+        let (tx, rx) = channel();
+        enqueue(&tx, next);
+        let mut state = AdaptiveQueue::default();
+        let mut rolling = RollingWriteQueue::new(&rx, &mut state, BatchPolicy::default(), DRIVE);
+        assert!(rolling.take_ready(&[first], |_| true).is_none());
+        next = queued_request(state.pop_front().unwrap()).unwrap();
+        let (body, _sender) = WriteBody::stream();
+        next.body = body;
+        let first = queued(Some(&next.request), 256 << 20);
+        enqueue(&tx, next);
+        let mut rolling = RollingWriteQueue::new(&rx, &mut state, BatchPolicy::default(), DRIVE);
+        assert!(rolling.take_ready(&[first], |_| true).is_none());
+        assert!(state.pop_front().is_some());
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    #[test]
+    fn adaptive_lookahead_is_bounded_and_stops_at_identity_and_replica_boundaries() {
+        for barrier in ["limit", "identity", "replica"] {
+            let first = queued(None, 2 << 30);
+            let id = first.request.operation_id;
+            let (tx, rx) = channel();
+            if barrier == "limit" {
+                for _ in 0..16 {
+                    enqueue(&tx, queued(Some(&first.request), 2 << 30));
+                }
+            } else {
+                let mut next = queued(Some(&first.request), 2 << 30);
+                if barrier == "identity" {
+                    next.request.name = first.request.name.clone();
+                } else {
+                    next.queue.independent = false;
+                }
+                enqueue(&tx, next);
             }
-            _ => panic!("control boundary consumed following request"),
+            enqueue(&tx, queued(Some(&first.request), 1 << 20));
+            let mut state = AdaptiveQueue::default();
+            let first = state.select_initial(first, &rx, DRIVE, |_| true);
+            assert_eq!(first.request.operation_id, id, "{barrier}");
         }
     }
 
     #[cfg(feature = "hardware-fault-tests")]
     #[test]
-    fn rolling_queue_preserves_over_budget_or_direct_head() {
-        let first = queued(None, 3);
+    fn initial_reordering_requires_parent_plan_proof_for_entire_prefix() {
+        for dependency in 0..3 {
+            let mut first = queued(None, 2 << 30);
+            let mut second = queued(Some(&first.request), 2 << 30);
+            let mut small = queued(Some(&first.request), 1 << 20);
+            [&mut first, &mut second, &mut small][dependency]
+                .queue
+                .parent_plan_free = false;
+            let ids = [
+                first.request.operation_id,
+                second.request.operation_id,
+                small.request.operation_id,
+            ];
+            let (tx, rx) = channel();
+            enqueue(&tx, second);
+            enqueue(&tx, small);
+            let mut state = AdaptiveQueue::default();
+            let first = state.select_initial(first, &rx, DRIVE, |_| true);
+            assert_eq!(first.request.operation_id, ids[0]);
+            assert_eq!(
+                queued_request(state.pop_front().unwrap_or_else(|| rx.try_recv().unwrap()))
+                    .unwrap()
+                    .request
+                    .operation_id,
+                ids[1]
+            );
+            assert_eq!(
+                queued_request(state.pop_front().unwrap_or_else(|| rx.try_recv().unwrap()))
+                    .unwrap()
+                    .request
+                    .operation_id,
+                ids[2]
+            );
+        }
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    #[test]
+    fn rolling_ready_direct_member_respects_hard_limit_and_preserves_later_write() {
+        let first = queued(None, 256 << 20);
         let (tx, rx) = channel();
-        let mut deferred = None;
-        let group = vec![first];
-        let over = queued(Some(&group[0].request), 6);
-        let over_id = over.request.operation_id;
-        enqueue(&tx, over);
-        let mut rolling = RollingWriteQueue::new(
-            &rx,
-            &mut deferred,
-            BatchPolicy {
-                max_bytes: 8,
-                ..BatchPolicy::default()
-            },
-            DRIVE,
-        );
-        assert!(rolling.take_ready(&group, |_| true).is_none());
+        let mut next = queued(Some(&first.request), 256 << 20);
+        let (body, sender) = WriteBody::stream();
+        next.body = body;
+        futures_executor::block_on(sender.send_record(vec![1; RECORD])).unwrap();
+        let direct_id = next.request.operation_id;
         assert!(
-            matches!(deferred.take(), Some(ExecRequest::WriteLoadedDrive { intent, .. }) if intent.operation_id == over_id)
+            !next.body.ready_for(256 << 20),
+            "一个记录不足以推断大文件持续供数"
         );
-        let mut direct = queued(Some(&group[0].request), 4);
-        let (body, _sender) = WriteBody::stream();
-        direct.body = body;
-        let direct_id = direct.request.operation_id;
-        enqueue(&tx, direct);
-        let mut rolling = RollingWriteQueue::new(&rx, &mut deferred, BatchPolicy::default(), DRIVE);
-        assert!(rolling.take_ready(&group, |_| true).is_none());
-        assert!(
-            matches!(deferred, Some(ExecRequest::WriteLoadedDrive { intent, .. }) if intent.operation_id == direct_id)
+        futures_executor::block_on(sender.send_record(vec![2; RECORD])).unwrap();
+        enqueue(&tx, next);
+        for _ in 0..16 {
+            enqueue(&tx, queued(Some(&first.request), 256 << 20));
+        }
+        let mut state = AdaptiveQueue::default();
+        let mut rolling = RollingWriteQueue::new(&rx, &mut state, BatchPolicy::default(), DRIVE);
+        let mut group = vec![first];
+        let direct = rolling.take_ready(&group, |_| true).unwrap();
+        assert_eq!(direct.request.operation_id, direct_id);
+        group.push(direct);
+        while let Some(next) = rolling.take_ready(&group, |_| true) {
+            group.push(next);
+        }
+        assert_eq!(group.len(), 16);
+        assert!(state.pop_front().is_some());
+        drop(sender);
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    #[test]
+    fn rolling_candidate_with_discovered_dependency_keeps_queue_position() {
+        let first = queued(None, 256 << 20);
+        let next = queued(Some(&first.request), 256 << 20);
+        let id = next.request.operation_id;
+        let after = queued(Some(&first.request), 256 << 20);
+        let after_id = after.request.operation_id;
+        let (tx, rx) = channel();
+        enqueue(&tx, next);
+        enqueue(&tx, after);
+        let mut state = AdaptiveQueue::default();
+        let mut queue = RollingWriteQueue::new(&rx, &mut state, BatchPolicy::default(), DRIVE);
+        let group = [first];
+        let next = queue.take_ready(&group, |_| true).unwrap();
+        queue.stop_at(next);
+        assert!(queue.take_ready(&group, |_| true).is_none());
+        let next = queued_request(state.pop_front().unwrap()).unwrap();
+        assert_eq!(next.request.operation_id, id);
+        assert!(!next.queue.independent);
+        assert_eq!(
+            queued_request(state.pop_front().unwrap())
+                .unwrap()
+                .request
+                .operation_id,
+            after_id
         );
     }
 
     #[cfg(feature = "hardware-fault-tests")]
     #[test]
-    fn direct_first_group_never_consumes_a_rolling_peer() {
-        let mut first = queued(None, 3);
-        let (body, _sender) = WriteBody::stream();
-        first.body = body;
+    fn range_candidates_are_costed_at_whole_file_length() {
+        for (lanes, first_bytes, bytes, accepted) in [
+            (4, 1 << 20, 64 << 20, false),
+            (8, 1 << 20, 2 << 30, false),
+            (4, 1 << 20, 1 << 20, true),
+            (4, 256 << 20, 64 << 20, true),
+        ] {
+            let mut first = queued(None, first_bytes);
+            first.queue.at = Instant::now() - Duration::from_secs(1);
+            let mut candidate = queued(Some(&first.request), bytes);
+            let pool = Arc::new(Semaphore::new(DIRECT_WINDOW_CREDITS + lanes));
+            let window = UploadWindow::acquire_from(&pool, lanes).unwrap();
+            let (body, sender) = WriteBody::stream_with_window(window);
+            // The direct stream has only its initial contiguous prefix. A
+            // Range lane is never its own queue candidate.
+            futures_executor::block_on(async {
+                sender.send_record(vec![0; RECORD]).await.unwrap();
+                sender.send_record(vec![1; RECORD]).await.unwrap();
+            });
+            candidate.body = body;
+            let (tx, rx) = channel();
+            enqueue(&tx, candidate);
+            let mut state = AdaptiveQueue::default();
+            for _ in 0..3 {
+                state.observe(
+                    200 << 20,
+                    false,
+                    Duration::from_secs(1),
+                    Duration::from_secs(3),
+                );
+            }
+            let mut queue = RollingWriteQueue::new(&rx, &mut state, BatchPolicy::default(), DRIVE);
+            assert_eq!(
+                queue.take_ready(&[first], |_| true).is_some(),
+                accepted,
+                "{lanes} lanes"
+            );
+            if !accepted {
+                assert!(state.pop_front().is_some());
+            }
+            drop(sender);
+            assert_eq!(pool.available_permits(), DIRECT_WINDOW_CREDITS + lanes);
+        }
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    #[test]
+    fn short_small_burst_accepts_fitting_large_file_then_seals() {
+        let first = queued(None, 1 << 20);
         let (tx, rx) = channel();
-        enqueue(&tx, queued(Some(&first.request), 4));
-        let mut deferred = None;
-        let mut rolling = RollingWriteQueue::new(&rx, &mut deferred, BatchPolicy::default(), DRIVE);
-        assert!(rolling.take_ready(&[first], |_| true).is_none());
-        assert!(deferred.is_none());
-        assert!(rx.try_recv().is_ok());
+        for _ in 0..3 {
+            enqueue(&tx, queued(Some(&first.request), 1 << 20));
+        }
+        enqueue(&tx, queued(Some(&first.request), 64 << 20));
+        enqueue(&tx, queued(Some(&first.request), 256 << 20));
+        let mut state = AdaptiveQueue::default();
+        let mut queue = RollingWriteQueue::new(&rx, &mut state, BatchPolicy::default(), DRIVE);
+        let mut group = vec![first];
+        while let Some(next) = queue.take_ready(&group, |_| true) {
+            group.push(next);
+        }
+        assert_eq!(group.len(), 5);
+        assert_eq!(group[4].request.expected_size, 64 << 20);
+        assert_eq!(
+            queued_request(state.pop_front().unwrap())
+                .unwrap()
+                .request
+                .expected_size,
+            256 << 20
+        );
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    #[test]
+    fn sustained_small_group_stops_at_elapsed_wait_and_quiet_queue_seals() {
+        let mut first = queued(None, 1 << 20);
+        first.queue.at = Instant::now() - Duration::from_secs(2);
+        let (tx, rx) = channel();
+        enqueue(&tx, queued(Some(&first.request), 1 << 20));
+        let mut state = AdaptiveQueue::default();
+        let mut queue = RollingWriteQueue::new(&rx, &mut state, BatchPolicy::default(), DRIVE);
+        assert!(queue.take_ready(&[first], |_| true).is_none());
+        let first = queued_request(state.pop_front().unwrap()).unwrap();
+        let mut queue = RollingWriteQueue::new(&rx, &mut state, BatchPolicy::default(), DRIVE);
+        assert!(queue.take_ready(&[first], |_| true).is_none());
     }
 
     #[test]

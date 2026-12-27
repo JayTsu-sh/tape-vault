@@ -2236,6 +2236,138 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；卷故障、原预约及独立请求，不访问设备"]
+    async fn isolated_volume_blocks_original_group_and_leaves_independent_volume_writable() {
+        use crate::managed_catalog::drive_ownership::{Phase, Record, owner_key, store};
+        use crate::managed_catalog::{DriveReadOwner, TapeMonitorError, WriteFault};
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let c = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let (serial, route, pool) = fixture(&c).await;
+        let ns = route.route.namespace;
+        let root = std::env::temp_dir().join(format!("write-isolation-{ns}"));
+        std::fs::create_dir(&root).unwrap();
+        for barcode in ["FAULT1L8", "OTHER1L8"] {
+            let (spool, proof) = target_source(&root, 0);
+            let intake = start(&c, &serial, route, pool.id, 100, barcode).await;
+            c.bind_tape_import_source(&intake, 100, &proof)
+                .await
+                .unwrap();
+            c.begin_tape_import_projection(&intake, 100).await.unwrap();
+            c.finish_tape_import(&intake, 100, &proof).await.unwrap();
+            drop(spool);
+        }
+        let prepare = |n: u8, barcode: &str| {
+            let spec = ActiveUploadSpec {
+                pool_id: pool.id,
+                path: format!("/file-{n}").into_bytes(),
+                operation_id: Uuid::new_v4(),
+                expected_version: None,
+                size: 3,
+                digest: ContentDigest::Sha256(Sha256::digest(b"one").into()),
+            };
+            let barcode = barcode.to_owned();
+            let c = &c;
+            let serial = &serial;
+            async move {
+                c.prepare_active_upload(serial, route, 100, &barcode, &spec)
+                    .await
+            }
+        };
+        let first = prepare(1, "FAULT1L8").await.unwrap();
+        let second = prepare(2, "FAULT1L8").await.unwrap();
+        let third = prepare(3, "FAULT1L8").await.unwrap();
+        let fourth = prepare(4, "OTHER1L8").await.unwrap();
+        let fifth = prepare(5, "FAULT1L8").await.unwrap();
+        let owner = DriveReadOwner {
+            drive: format!("DRV-{ns}"),
+            claim: DeviceClaim { node: 1, round: 10 },
+            volume: first.volume_id,
+        };
+        let tr = c.db.create_trx().unwrap();
+        store(
+            &tr,
+            &owner_key(ns, &serial, &owner.drive),
+            Record {
+                claim: owner.claim,
+                phase: Phase::Reading {
+                    volume: owner.volume,
+                },
+                densities: 1,
+                write_densities: 1,
+                write_after_unix_ms: None,
+                recall_mount: None,
+                identity_wait: false,
+            },
+        )
+        .unwrap();
+        tr.commit().await.unwrap();
+        for member in [&first, &second, &third] {
+            assert_eq!(
+                c.reserve_active_file(member).await.unwrap(),
+                PublishOutcome::Registered
+            );
+        }
+        let group = [first, second, third];
+        assert_eq!(
+            c.check_active_write_group(&serial, route, 100, &group)
+                .await
+                .unwrap(),
+            vec![true; 3]
+        );
+        let error = TapeMonitorError {
+            operation: "write".into(),
+            cdb: vec![10, 0, 0, 0, 0, 0],
+            observed_at: crate::ltfs::label::ltfs_time_now(),
+            status: Some(2),
+            sense_key: Some(3),
+            asc: Some(12),
+            ascq: Some(0),
+            raw_sense: vec![0x72, 3, 12, 0, 0, 0, 0, 0],
+            received_sense_len: 8,
+            message: "模拟介质错误".into(),
+        };
+        c.record_write_isolation(
+            &serial,
+            route,
+            &owner,
+            None,
+            Uuid::new_v4(),
+            WriteFault::Volume,
+            &error,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            c.check_active_write_group(&serial, route, 100, &group)
+                .await
+                .is_err()
+        );
+        for member in group {
+            assert_eq!(
+                c.active_file_attempt(&member.request(), route)
+                    .await
+                    .unwrap(),
+                Some(member)
+            );
+        }
+        assert!(c.reserve_active_file(&fifth).await.is_err());
+        assert!(prepare(6, "FAULT1L8").await.is_err());
+        assert_eq!(
+            c.reserve_active_file(&fourth).await.unwrap(),
+            PublishOutcome::Registered
+        );
+        assert_eq!(
+            c.check_active_write_group(&serial, route, 100, &[fourth])
+                .await
+                .unwrap(),
+            vec![true]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；逐CDB原写入组权限及查询耗时，不操作设备"]
     async fn write_group_checks_every_original_attempt_and_fresh_authority() {
         let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
@@ -2347,11 +2479,12 @@ mod tests {
                 .await
                 .is_err()
         );
-        // Neither a malformed explicit nor an automatic mechanical checkpoint
-        // can disappear behind the new shared read transaction.
+        // Neither a malformed mechanical checkpoint nor a malformed pool
+        // reclaim gate may disappear behind a shared read transaction.
         for gate in [
             native_device::library_gate(route.route.namespace, &serial),
             super::super::automatic_media::gate(route.route.namespace, &serial),
+            reclaim::gate_key(route.route.namespace, pool.id),
         ] {
             let tr = c.db.create_trx().unwrap();
             assert!(tr.get(&gate, false).await.unwrap().is_none());
@@ -2372,6 +2505,29 @@ mod tests {
                 expected
             );
         }
+        // A shared ordinary-pool proof must still check each member's
+        // individual reclaim identity, including an unadmitted last member.
+        let mut orphan = management::prefix(route.route.namespace, b'R');
+        orphan.push(b'i');
+        orphan.extend_from_slice(intents[7].operation_id.as_bytes());
+        let tr = c.db.create_trx().unwrap();
+        assert!(tr.get(&orphan, false).await.unwrap().is_none());
+        tr.set(&orphan, b"orphaned-original-reclaim-identity");
+        tr.commit().await.unwrap();
+        assert!(
+            c.check_active_write_group(&serial, route, 100, &intents)
+                .await
+                .is_err()
+        );
+        let tr = c.db.create_trx().unwrap();
+        tr.clear(&orphan);
+        tr.commit().await.unwrap();
+        assert_eq!(
+            c.check_active_write_group(&serial, route, 100, &intents)
+                .await
+                .unwrap(),
+            expected
+        );
         assert!(c.claim_active_owner_epoch(&serial, 101).await.is_ok());
         assert!(matches!(
             c.check_active_write_group(&serial, route, 100, &intents)

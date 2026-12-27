@@ -13,8 +13,12 @@ impl TransferBuffer {
         Self::try_new(len).expect("无法分配传输缓冲区")
     }
 
+    pub(crate) const fn storage_bytes(len: usize) -> usize {
+        len.saturating_add(ALIGNMENT - 1)
+    }
+
     pub(crate) fn try_new(len: usize) -> Result<Self, std::collections::TryReserveError> {
-        let capacity = len.saturating_add(ALIGNMENT - 1);
+        let capacity = Self::storage_bytes(len);
         let mut storage = Vec::new();
         storage.try_reserve_exact(capacity)?;
         storage.resize(capacity, 0);

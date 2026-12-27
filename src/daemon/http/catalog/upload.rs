@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 const INTENT_HEADER: &str = "x-tapers-fdb-write";
 
-fn parse(
+pub(super) fn parse(
     request: &Request,
     serial: &str,
     route: ActiveLibraryRoute,

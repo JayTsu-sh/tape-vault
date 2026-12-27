@@ -232,6 +232,7 @@ pub enum ExecRequest {
         epoch: u64,
         intent: Box<crate::managed_catalog::ActiveFileRequest>,
         body: write_queue::WriteBody,
+        queue: write_queue::WriteArrival,
         reply: Sender<std::result::Result<u64, ReadError>>,
     },
     #[cfg(feature = "fdb")]

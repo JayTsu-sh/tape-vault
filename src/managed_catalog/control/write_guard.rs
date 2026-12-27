@@ -45,25 +45,67 @@ impl ManagedCatalog {
         // FDB read version. No result authorizes a CDB until *all* checks pass.
         let authority = async {
             if volume_write_binding::is_drive_epoch(owner) {
-                volume_write_binding::require_for_route(&tr, serial, route, owner, volume).await
+                volume_write_binding::require_write_execution_for_route(
+                    &tr, serial, route, owner, volume,
+                )
+                .await
             } else {
-                routing::require_runtime_active_owner(&tr, serial, route, owner).await
+                let ns = routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
+                let volumes: std::collections::BTreeSet<_> =
+                    intents.iter().map(|i| i.volume_id).collect();
+                for volume in volumes {
+                    write_isolation::require_volume_at(&tr, volume).await?;
+                }
+                Ok(ns)
             }
         };
+        let same_pool = requests[0].pool_id.filter(|pool| {
+            requests.len() > 1
+                && requests
+                    .iter()
+                    .all(|request| request.pool_id == Some(*pool))
+        });
+        let ordinary_pool = tokio::sync::OnceCell::new();
         let mut pools = std::collections::BTreeSet::new();
         let members = stream::iter(requests.iter().zip(intents).map(|(request, original)| {
             let pool = request.pool_id.filter(|pool| pools.insert(*pool));
             let tr = &tr;
+            let ordinary_pool = &ordinary_pool;
             async move {
                 let pool_check = async {
                     if let Some(pool) = pool {
-                        require_pool_library(tr, ns, pool, serial).await?;
+                        let (library, idle) = tokio::join!(
+                            require_pool_library(tr, ns, pool, serial),
+                            reclaim::require_metadata_copy_idle_at(tr, ns, pool),
+                        );
+                        library?;
+                        idle?;
                     }
                     Ok::<_, CatalogError>(())
                 };
+                let request_check = async {
+                    if let Some(pool) = same_pool {
+                        let (proof, identity) = tokio::join!(
+                            ordinary_pool.get_or_init(|| async {
+                                // Classification is an optimization only.
+                                // Any unavailable proof takes the original
+                                // exact member check, including its errors.
+                                reclaim::ordinary_write_pool_at(tr, ns, pool, owner)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                            }),
+                            reclaim::write_group_member_has_reclaim_identity(tr, request),
+                        );
+                        if let Some(proof) = proof {
+                            return proof.require_member(request, identity?).await;
+                        }
+                    }
+                    reclaim::require_write_group_member_at(tr, request, owner).await
+                };
                 let (pool, request_check, current) = tokio::join!(
                     pool_check,
-                    reclaim::require_request_at(tr, request, owner),
+                    request_check,
                     reservation::active_file_attempt_at(tr, request),
                 );
                 pool?;

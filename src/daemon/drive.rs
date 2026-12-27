@@ -161,7 +161,13 @@ pub fn spawn_drive_actor_with_handle(
                 writable: options.writable,
                 shared_ie: options.shared_ie,
             }
-            .run(Arc::new(open), requests, ready)
+            .run(
+                Arc::new(open),
+                requests,
+                ready,
+                #[cfg(all(test, feature = "hardware-fault-tests"))]
+                None,
+            )
         })?;
     super::multilib::wait_actor_ready(initialized, handle).map(|handle| (runtime, reader, handle))
 }
@@ -914,6 +920,7 @@ impl Worker {
             }
         }
         verify_identity(&active.device, recall_mount)?;
+        drop(checked);
         let mut captured = None;
         self.recover_writer(
             active,
@@ -1319,6 +1326,10 @@ impl Worker {
         open: Arc<OpenDrive>,
         requests: mpsc::Receiver<ExecRequest>,
         ready: mpsc::Sender<std::io::Result<()>>,
+        #[cfg(all(test, feature = "hardware-fault-tests"))] initial: Option<(
+            Arc<Permission>,
+            ActiveDrive,
+        )>,
     ) {
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1336,7 +1347,25 @@ impl Worker {
                 let open = open.clone();
                 let events = self.events.clone();
                 let schedule = schedule.clone();
-                move |stop| schedule.run(&stop, open.as_ref(), &events)
+                let control = self.control.clone();
+                let drive = self.drive.clone();
+                let node = self.node;
+                move |stop| {
+                    let eligible_open = move || {
+                        if !futures_executor::block_on(control.catalog.drive_path_write_eligible(
+                            &control.serial,
+                            control.route,
+                            &drive,
+                            node,
+                        ))
+                        .map_err(catalog)?
+                        {
+                            return Err(unavailable("驱动器或当前节点路径处于写入故障隔离状态"));
+                        }
+                        open()
+                    };
+                    schedule.run(&stop, &eligible_open, &events)
+                }
             });
         let probe = match probe {
             Ok(probe) => probe,
@@ -1348,14 +1377,23 @@ impl Worker {
         let _ = ready.send(Ok(()));
         let mut permission: Option<Arc<Permission>> = None;
         let mut active: Option<ActiveDrive> = None;
+        #[cfg(all(test, feature = "hardware-fault-tests"))]
+        if let Some((permit, drive)) = initial {
+            permission = Some(permit);
+            active = Some(drive);
+        }
         let mut shutdown = None;
         let mut deferred = None;
+        #[cfg(feature = "hardware-fault-tests")]
+        let mut adaptive = super::executor::write_queue::AdaptiveQueue::default();
         let mut pending_reads = std::collections::VecDeque::new();
         let mut read_overflow = std::collections::VecDeque::new();
         let mut stopped_writer = None;
         let mut last_spool_sweep = Instant::now();
         #[cfg(feature = "hardware-fault-tests")]
         let mut last_ip_maintenance = Instant::now();
+        #[cfg(feature = "hardware-fault-tests")]
+        let mut quiet_since = None;
         let mut node_cursor = None;
         let mut last_release_check = Instant::now();
         let mut poll_after_read = false;
@@ -1453,14 +1491,25 @@ impl Worker {
             let from_read_prefix = !pending_reads.is_empty();
             let incoming = pending_reads
                 .pop_front()
-                .or_else(|| read_overflow.pop_front())
+                .or_else(|| read_overflow.pop_front());
+            #[cfg(feature = "hardware-fault-tests")]
+            let incoming = incoming.or_else(|| adaptive.pop_front());
+            let incoming = incoming
                 .or_else(|| deferred.take())
                 .map(Ok)
                 .unwrap_or_else(|| requests.recv_timeout(Duration::from_millis(250)));
             let request = match incoming {
-                Ok(request) => request,
+                Ok(request) => {
+                    #[cfg(feature = "hardware-fault-tests")]
+                    {
+                        quiet_since = None;
+                    }
+                    request
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    #[cfg(feature = "hardware-fault-tests")]
+                    let quiet = quiet_since.get_or_insert_with(Instant::now).elapsed();
                     if let (Some(drive), Some(permit)) = (active.as_mut(), permission.as_deref())
                         && !drive.reclaim_borrowed()
                         && permit.allows(drive.claim.round, Phase::Serving)
@@ -1502,7 +1551,13 @@ impl Worker {
                         log::debug!("驱动器 {} 冷读检查未完成：{error}", self.drive);
                     }
                     #[cfg(feature = "hardware-fault-tests")]
-                    if self.writable && last_ip_maintenance.elapsed() >= Duration::from_secs(5) {
+                    // Sequential GET clients may submit the next request only
+                    // after receiving the prior response. Wait for continuous
+                    // inactivity before starting a slow optional tape scan.
+                    if self.writable
+                        && quiet >= Duration::from_secs(5)
+                        && last_ip_maintenance.elapsed() >= Duration::from_secs(5)
+                    {
                         last_ip_maintenance = Instant::now();
                         if let Some((drive, permit)) = active.as_mut().zip(permission.as_deref())
                             && !drive.reclaim_borrowed()
@@ -1792,6 +1847,7 @@ impl Worker {
                     epoch,
                     intent,
                     body,
+                    queue,
                     reply,
                 } => {
                     if !self.writable {
@@ -1833,12 +1889,38 @@ impl Worker {
                     use super::executor::write_queue::{
                         QueuedWrite, RollingWriteQueue, collect_for,
                     };
+                    let first = QueuedWrite {
+                        request: *intent,
+                        body,
+                        queue,
+                        reply,
+                    };
+                    #[cfg(feature = "hardware-fault-tests")]
+                    let adaptive_enabled = drive.owner.as_ref().is_some_and(|owner| {
+                        writing::deferred_request_selected(owner.volume, &first.request)
+                    }) && first.queue.independent;
+                    #[cfg(feature = "hardware-fault-tests")]
+                    let writes = if adaptive_enabled {
+                        let volume = drive.owner.as_ref().expect("selected volume").volume;
+                        vec![
+                            adaptive.select_initial(first, &requests, (round, epoch), |request| {
+                                writing::deferred_request_selected(volume, request)
+                            }),
+                        ]
+                    } else if adaptive.is_empty() {
+                        collect_for(
+                            first,
+                            &requests,
+                            &mut deferred,
+                            self.files.policy(),
+                            (round, epoch),
+                        )
+                    } else {
+                        vec![first]
+                    };
+                    #[cfg(not(feature = "hardware-fault-tests"))]
                     let writes = collect_for(
-                        QueuedWrite {
-                            request: *intent,
-                            body,
-                            reply,
-                        },
+                        first,
                         &requests,
                         &mut deferred,
                         self.files.policy(),
@@ -1848,17 +1930,27 @@ impl Worker {
                         .owner
                         .as_ref()
                         .map(|owner| (round, epoch, owner.volume));
-                    let mut rolling = RollingWriteQueue::new(
+                    #[cfg(feature = "hardware-fault-tests")]
+                    let mut rolling = adaptive_enabled.then(|| {
+                        RollingWriteQueue::new(
+                            &requests,
+                            &mut adaptive,
+                            self.files.policy(),
+                            (round, epoch),
+                        )
+                    });
+                    #[cfg(not(feature = "hardware-fault-tests"))]
+                    let mut rolling = Some(RollingWriteQueue::new(
                         &requests,
                         &mut deferred,
                         self.files.policy(),
                         (round, epoch),
-                    );
+                    ));
                     if let Some(reason) = runtime.block_on(Box::pin(self.write_loaded(
                         drive,
                         permit,
                         writes,
-                        Some(&mut rolling),
+                        rolling.as_mut(),
                     ))) {
                         stopped_writer = binding;
                         permit.close(round);
@@ -2397,4 +2489,100 @@ mod onboard_proof_tests {
             }
         }
     }
+}
+
+/// Start the real request loop at a verified writer boundary supplied by the
+/// catalog/media fixture. Fencing and mounting are tested independently;
+/// every queued write still goes through the guarded Worker dispatch.
+#[cfg(all(test, feature = "hardware-fault-tests"))]
+pub(crate) fn fixture_queued_deferred_writes(
+    control: DeviceCatalog,
+    owner: DriveReadOwner,
+    epoch: u64,
+    files: Arc<FileService>,
+    library: crate::scsi::onboarding_test_fixture::SimLibrary,
+    inputs: Vec<(crate::managed_catalog::ActiveFileRequest, std::fs::File)>,
+) -> Vec<u8> {
+    use super::executor::write_queue::{WriteArrival, WriteBody};
+    let (events, received) = mpsc::channel();
+    let (send, requests) = mpsc::channel();
+    let mut replies = Vec::new();
+    for (request, file) in inputs {
+        let (reply, result) = mpsc::channel();
+        send.send(ExecRequest::WriteLoadedDrive {
+            round: owner.claim.round,
+            epoch,
+            intent: Box::new(request),
+            body: WriteBody::File(file),
+            queue: WriteArrival {
+                independent: true,
+                parent_plan_free: true,
+                at: Instant::now(),
+            },
+            reply,
+        })
+        .unwrap();
+        replies.push(result);
+    }
+    let (done, stopped) = mpsc::channel();
+    send.send(ExecRequest::Shutdown { done: Some(done) })
+        .unwrap();
+    let (ready, initialized) = mpsc::channel();
+    let raw = library.drive_as(0, u32::from(owner.claim.node));
+    let trace = raw.fixture_command_log_handle();
+    // Debug builds keep nested FDB/media futures on the worker thread.
+    let worker = std::thread::Builder::new()
+        .name("queued-deferred-fixture".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
+            let permit = Arc::new(Permission::default());
+            let deadline = Instant::now() + Duration::from_secs(120);
+            for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
+                assert!(permit.renew(owner.claim.round, phase, deadline));
+            }
+            let node = owner.claim.node;
+            let open = Arc::new(move || -> Result<Box<dyn ScsiTransport + Send>> {
+                Ok(Box::new(library.drive_as(0, u32::from(node))))
+            });
+            let device = GuardedTransport::new(Box::new(raw), permit.clone(), owner.claim.round);
+            reservation::verify_holder(&device, owner.claim.reservation()).unwrap();
+            let mut active = Worker::fenced_drive(owner.claim, None, device);
+            active.writer = Some(epoch);
+            active.owner = Some(owner.clone());
+            active.onboarding_confirmed = true;
+            Worker {
+                control,
+                drive: owner.drive,
+                node,
+                files,
+                events,
+                writable: true,
+                shared_ie: None,
+            }
+            .run(open, requests, ready, Some((permit, active)));
+        })
+        .unwrap();
+    initialized
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    for (i, reply) in replies.into_iter().enumerate() {
+        assert_eq!(
+            reply
+                .recv_timeout(Duration::from_secs(120))
+                .unwrap()
+                .unwrap_or_else(|error| panic!("upload {i}: {error:?}")),
+            1
+        );
+    }
+    stopped.recv_timeout(Duration::from_secs(120)).unwrap();
+    worker.join().unwrap();
+    for event in received.try_iter() {
+        assert!(
+            !matches!(event, NodeInput::Exec(ExecEvent::Lost { .. })),
+            "{event:?}"
+        );
+    }
+    let commands = trace.lock().unwrap().clone();
+    commands
 }

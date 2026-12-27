@@ -1668,6 +1668,10 @@ async fn require_inflight_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result
 
 pub(super) async fn require_read_role(tr: &Transaction, ns: Uuid, drive: &str) -> Result<()> {
     let policy = control::management::extensions::settings(tr, ns, drive).await?;
+    require_read_role_policy(&policy)
+}
+
+pub(super) fn require_read_role_policy(policy: &serde_json::Value) -> Result<()> {
     if policy["enabled"] != true
         || !policy["role"]
             .as_str()
@@ -1686,10 +1690,23 @@ pub(super) async fn require_volume(
 ) -> Result<()> {
     let (role, placement) = tokio::join!(
         require_read_role(tr, ns, &owner.drive),
-        control::verified_placement(tr, owner.volume),
+        require_volume_placement(tr, ns, serial, owner),
     );
     role?;
-    let placement = placement?.ok_or(CatalogError::Incomplete)?;
+    placement
+}
+
+// The caller still checks the drive's read policy, but can reuse a policy
+// it has already fetched in this same transaction for another role check.
+pub(super) async fn require_volume_placement(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    owner: &DriveReadOwner,
+) -> Result<()> {
+    let placement = control::verified_placement(tr, owner.volume)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
     if placement.namespace != ns || placement.library_serial != serial {
         return Err(CatalogError::Invalid("驱动器装载卷不属于当前带库"));
     }
@@ -1731,6 +1748,8 @@ pub(in crate::managed_catalog) async fn require_at(
         return Err(CatalogError::OwnerFenced);
     }
     require_volume(tr, ns, serial, owner).await?;
+    write_isolation::require_drive_at(tr, owner).await?;
+    write_isolation::require_volume_at(tr, owner.volume).await?;
     Ok(ns)
 }
 
@@ -2718,16 +2737,25 @@ impl ManagedCatalog {
         serial: &str,
         drive: &str,
     ) -> Result<Option<DriveReadOwner>> {
-        Ok(current(tr, &owner_key(ns, serial, drive))
-            .await?
-            .and_then(|record| match record.phase {
-                Phase::Reading { volume } if !record.identity_wait => Some(DriveReadOwner {
-                    drive: drive.into(),
-                    claim: record.claim,
-                    volume,
-                }),
-                _ => None,
-            }))
+        let record = current(tr, &owner_key(ns, serial, drive)).await?;
+        if let Some(record) = record {
+            if !write_isolation::drive_eligible_at(tr, drive, record.claim.node).await? {
+                return Ok(None);
+            }
+            if let Some(volume) = record.loaded_volume()
+                && !write_isolation::volume_eligible_at(tr, volume).await?
+            {
+                return Ok(None);
+            }
+        }
+        Ok(record.and_then(|record| match record.phase {
+            Phase::Reading { volume } if !record.identity_wait => Some(DriveReadOwner {
+                drive: drive.into(),
+                claim: record.claim,
+                volume,
+            }),
+            _ => None,
+        }))
     }
 
     // Inspection must remain possible while a mechanical gate prevents new

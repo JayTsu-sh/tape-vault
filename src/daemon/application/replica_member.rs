@@ -285,7 +285,8 @@ impl<'a> MemberWriter<'a> {
         let pending = tokio::spawn(async move {
             let _permit = permit;
             let (body, transfer) = if direct {
-                let (body, sender) = WriteBody::stream();
+                let (body, sender) = WriteBody::try_stream()
+                    .map_err(|error| MemberError::Unavailable(error.to_string()))?;
                 (
                     body,
                     Some(receive(
@@ -386,6 +387,11 @@ impl<'a> MemberWriter<'a> {
                     epoch,
                     intent: Box::new(identity),
                     body,
+                    queue: crate::daemon::executor::write_queue::WriteArrival {
+                        independent: false,
+                        parent_plan_free: false,
+                        at: std::time::Instant::now(),
+                    },
                     reply,
                 })
             });

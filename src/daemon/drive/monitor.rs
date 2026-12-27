@@ -97,6 +97,44 @@ impl Worker {
             .ok_or_else(|| unavailable("监控卷没有对应的 FDB 位置"))
     }
 
+    pub(super) async fn persist_write_fault(
+        &self,
+        owner: &DriveReadOwner,
+        epoch: u64,
+        tracked: &Tracked<'_>,
+    ) -> Option<TapeError> {
+        let observation = tracked.write_fault()?;
+        let evidence = observation.error;
+        // Do not issue a diagnostic PR after an uncertain command. The saved
+        // original writer authority permits evidence persistence across a
+        // takeover, and local execution stays stopped if it cannot be confirmed.
+        let control = &self.control;
+        let outcome = control
+            .catalog
+            .record_write_isolation(
+                &control.serial,
+                control.route,
+                owner,
+                Some(epoch),
+                uuid::Uuid::new_v4(),
+                observation.fault,
+                &evidence,
+                observation.transfer,
+            )
+            .await;
+        let detail = match outcome {
+            Ok(()) => format!("写带故障已隔离：{}", evidence.message),
+            Err(error) => format!(
+                "写带故障隔离记录未确认：{error}；原错误：{}",
+                evidence.message
+            ),
+        };
+        Some(TapeError::OwnershipLost {
+            device: owner.drive.clone(),
+            detail,
+        })
+    }
+
     pub(super) async fn note_tape_io(
         &self,
         owner: &DriveReadOwner,

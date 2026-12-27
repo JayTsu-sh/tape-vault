@@ -205,6 +205,8 @@ pub struct RecoveryReport {
     pub chain_depth: u32,
     /// 最新 DP Full 之后已重放的连续增量数。
     pub incremental_depth: u32,
+    /// Time of the verified DP Full at the base of the current chain.
+    pub last_dp_full_time: Option<String>,
     pub chain_truncated_by_budget: bool,
     /// IP 落后于 DP（允许，记为维护债务）。
     pub ip_debt: bool,
@@ -1680,7 +1682,7 @@ fn replay_incremental_chain_with_evidence(
     budget: &RecoveryBudget,
     mut capture: Option<&mut TakeoverRecords>,
     mut record: impl FnMut(IndexEvidence),
-) -> Result<u32> {
+) -> Result<(u32, String)> {
     let mut chain = Vec::new();
     let mut current = candidate.index.clone();
     while current.incremental {
@@ -1742,11 +1744,12 @@ fn replay_incremental_chain_with_evidence(
         current = prior;
     }
     let count = chain.len() as u32;
+    let full_time = current.update_time.clone();
     for delta in chain.iter().rev() {
         current = current.apply_incremental(delta)?;
     }
     candidate.index = current;
-    Ok(count)
+    Ok((count, full_time))
 }
 
 // ---------- VCI 快速路径 ----------
@@ -1982,7 +1985,8 @@ fn recover_inner(
         Some(c) if c.index.incremental => {
             replay_incremental_chain_with_evidence(drive, label, c, budget, capture, record)
         }
-        _ => Ok(0),
+        Some(c) => Ok((0, c.index.update_time.clone())),
+        None => Ok((0, String::new())),
     };
     let history_checked = verify_history || !fresh_current || replay.is_err();
     let (mut chain_ok, mut chain_depth, chain_truncated) = if history_checked {
@@ -2000,8 +2004,10 @@ fn recover_inner(
     };
 
     let mut incremental_depth = 0;
+    let mut last_dp_full_time = None;
     match replay {
-        Ok(depth) => {
+        Ok((depth, full_time)) => {
+            last_dp_full_time = (!full_time.is_empty()).then_some(full_time);
             incremental_depth = depth;
             chain_depth += depth;
         }
@@ -2026,6 +2032,7 @@ fn recover_inner(
         history_checked,
         chain_depth,
         incremental_depth,
+        last_dp_full_time,
         chain_truncated_by_budget: chain_truncated,
         ip_debt,
         append_ok: false,

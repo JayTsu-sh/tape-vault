@@ -697,12 +697,15 @@ pub(in crate::managed_catalog) async fn pool_resources_at(
         require_explicit_scope_at(tr, serial).await?;
         return Ok(None);
     };
-    reconciliation::require_ready(tr, ns, serial, id).await?;
-    let raw = tr
-        .get(&by_id(at(ns, serial, b'l'), id), false)
-        .await?
-        .ok_or(CatalogError::Corrupt("池引用的逻辑带库缺少配置"))?;
-    revision_at(tr, ns, serial, id).await?;
+    let key = by_id(at(ns, serial, b'l'), id);
+    let (ready, raw, revision) = tokio::join!(
+        reconciliation::require_ready(tr, ns, serial, id),
+        tr.get(&key, false),
+        revision_at(tr, ns, serial, id),
+    );
+    ready?;
+    let raw = raw?.ok_or(CatalogError::Corrupt("池引用的逻辑带库缺少配置"))?;
+    revision?;
     Ok(Some(decode(id, &raw)?.resources))
 }
 

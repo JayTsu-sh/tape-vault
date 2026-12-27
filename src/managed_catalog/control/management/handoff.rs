@@ -181,16 +181,18 @@ pub(in crate::managed_catalog) async fn require_loaded_deferred_ip_drained_at(
         }
         let record =
             drive_ownership::current(tr, &drive_ownership::owner_key(ns, serial, device)).await?;
-        if let Some(volume) = record.and_then(|record| record.loaded_volume())
-            && (active_volume::deferred_ip_debt_at(tr, volume)
+        if let Some(volume) = record.and_then(|record| record.loaded_volume()) {
+            if active_volume::deferred_ip_debt_at(tr, volume)
                 .await?
                 .is_some()
                 || tr
                     .get(&active_volume::deferred_maintenance_key(volume), false)
                     .await?
-                    .is_some())
-        {
-            return Err(CatalogError::PoolBusy);
+                    .is_some()
+            {
+                return Err(CatalogError::PoolBusy);
+            }
+            reservation::require_no_live_frontier_at(tr, ns, volume).await?;
         }
     }
     Ok(())

@@ -276,18 +276,26 @@ async fn resources(
     for item in source.as_array().into_iter().flatten() {
         let mut item = item.clone();
         if drives {
-            let Some(id) = item["serial"].as_str() else {
+            let Some(id) = item["serial"].as_str().map(str::to_owned) else {
                 return unavailable("驱动器观测缺少序列号");
             };
-            if target.as_ref().is_some_and(|target| target != id) {
+            if target.as_ref().is_some_and(|target| target != &id) {
                 continue;
             }
             item["policy"] = match ctx
                 .catalog
-                .active_resource_policy(&serial, route, "drive", id)
+                .active_resource_policy(&serial, route, "drive", &id)
                 .await
             {
                 Ok(policy) => policy,
+                Err(error) => return pools::failure(error),
+            };
+            item["write_restrictions"] = match ctx
+                .catalog
+                .active_drive_write_restrictions(&serial, route, &id)
+                .await
+            {
+                Ok(value) => value,
                 Err(error) => return pools::failure(error),
             };
         } else {

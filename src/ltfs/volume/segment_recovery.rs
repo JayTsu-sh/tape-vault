@@ -1,12 +1,14 @@
-//! Experimental recovery of a completely proven, prefix, including a short final record.
-//! The only caller holds the original admission, rechecked in FDB. Never
+//! Read the actual unindexed tail under the original admission, including a short final record.
+//! Callers hold the original admission, rechecked in FDB. Never
 //! return a reusable clean session until the complete file is published.
 use super::*;
 use crate::scsi::reservation::{ReservationKey, verify_holder_without_ua_retry};
 
 impl LtfsVolume<'_> {
-    pub(crate) fn replay_segment_prefix(
-        &mut self,
+    /// Read-only inspection. A successful read proves the physical records,
+    /// never durability or authority to resume writing.
+    pub(crate) fn inspect_body_prefix(
+        &self,
         baseline: crate::managed_catalog::ActiveIndexIdentity,
         key: ReservationKey,
         start: u64,
@@ -16,18 +18,27 @@ impl LtfsVolume<'_> {
         let refuse = || TapeError::ReadIntegrity("续传前缀的执行权、物理基线或实际尾部不一致");
         let records = length.div_ceil(u64::from(self.block_size));
         let end = start.checked_add(records).ok_or_else(refuse)?;
-        let (_, _, medium) = self.deferred_mount.ok_or_else(refuse)?;
+        let (_, _, medium, lane) = self.deferred_mount.ok_or_else(refuse)?;
         let guard = self.device.execution_guard().ok_or_else(refuse)?;
+        let lane = lane.ok_or_else(refuse)?;
+        let _scope = self.device.pin_guarded_lane(Some(lane))?;
         let last = self.recovery.dp.last_index.as_ref().ok_or_else(refuse)?;
         let current = crate::managed_catalog::ActiveIndexIdentity::from(
             self.verified_deferred_recovery_index_construct()?,
         );
+        let tail_matches = if records == 0 {
+            self.recovery.dp.tail == recovery::TailKind::Complete
+                && self.recovery.ip.tail == recovery::TailKind::Complete
+                && self.recovery.append_ok
+        } else {
+            self.recovery.dp.tail == recovery::TailKind::UnindexedData
+        };
         if self.reservation_guard != Some(key)
+            || guard.0 != key.round()
             || self.deferred_recovery.is_some()
             || self.dirty
             || baseline != current
-            || records == 0
-            || self.recovery.dp.tail != recovery::TailKind::UnindexedData
+            || !tail_matches
             || self.recovery.restricted_reason().is_some()
             || !self.recovery.chain_ok
             || self.recovery.ip_ahead()
@@ -48,6 +59,7 @@ impl LtfsVolume<'_> {
             verify_holder_without_ua_retry(self.device, key)?;
             if self.device.medium_change_token() != medium
                 || self.device.execution_guard() != Some(guard)
+                || self.device.guarded_handle_id() != Some(lane)
             {
                 return Err(refuse());
             }
@@ -56,28 +68,47 @@ impl LtfsVolume<'_> {
         verify()?;
         self.drive.deferred_locate(1, None)?;
         self.drive.deferred_position(1, end)?;
+        if records == 0 {
+            return verify();
+        }
         self.drive.deferred_locate(1, Some(start))?;
         self.drive.deferred_position(1, start)?;
         let mut block = crate::scsi::buffer::TransferBuffer::try_new(self.block_size as usize)
             .map_err(|_| TapeError::NotReady("无法分配前缀核验缓冲".into()))?;
         let mut remaining = length;
-        for _ in 0..records {
+        for record in start..end {
             let used = remaining.min(u64::from(self.block_size)) as usize;
             self.drive
                 .deferred_read_record(&mut block.as_mut_slice()[..used])?;
+            self.drive.deferred_position(1, record + 1)?;
             consume(&block.as_slice()[..used])?;
             remaining -= used as u64;
         }
-        self.drive.deferred_position(1, end)?;
         self.drive.deferred_locate(1, None)?;
         self.drive.deferred_position(1, end)?;
-        verify()?;
+        verify()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replay_segment_prefix(
+        &mut self,
+        baseline: crate::managed_catalog::ActiveIndexIdentity,
+        key: ReservationKey,
+        start: u64,
+        length: u64,
+        consume: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if length == 0 {
+            return Err(TapeError::ReadIntegrity("续传前缀不能为空"));
+        }
+        self.inspect_body_prefix(baseline, key, start, length, consume)?;
         self.deferred_mount = None;
         self.writable = true;
         self.restricted_reason = None;
         Ok(())
     }
 
+    #[cfg(test)]
     /// Restore only the in-memory working index, never issue a data WRITE.
     /// The caller verified every segment against the original FDB record.
     pub(crate) fn restore_segment_layout(
@@ -100,6 +131,7 @@ impl LtfsVolume<'_> {
         Ok(())
     }
 
+    #[cfg(test)]
     /// Consecutive parts use the ordinary record writer. Only the final
     /// metadata, backed by a contiguous proven range, enters the LTFS index.
     pub(crate) fn finish_segment_layout(

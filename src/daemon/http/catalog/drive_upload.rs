@@ -2,7 +2,7 @@
 use super::*;
 use crate::daemon::drive::{DriveAccessError, DriveHandle, DriveRouting};
 use crate::daemon::{
-    executor::{ExecRequest, ReadError},
+    executor::{ExecRequest, ReadError, write_queue::UploadWindow},
     runtime::RuntimeContext,
 };
 use crate::managed_catalog::{
@@ -16,17 +16,56 @@ pub(super) async fn write(
     ctx: &Context,
     route: ActiveLibraryRoute,
     intent: ActiveFileRequest,
-    mut request: Request,
+    request: Request,
     drives: &[DriveHandle],
     budget: crate::daemon::media_read::ReadStorageBudget,
 ) -> Response {
+    write_inner(ctx, route, intent, request, drives, budget, None).await
+}
+
+pub(super) async fn write_range(
+    ctx: &Context,
+    route: ActiveLibraryRoute,
+    intent: ActiveFileRequest,
+    request: Request,
+    drives: &[DriveHandle],
+    budget: crate::daemon::media_read::ReadStorageBudget,
+    permit: OwnedSemaphorePermit,
+    window: UploadWindow,
+) -> Response {
+    write_inner(
+        ctx,
+        route,
+        intent,
+        request,
+        drives,
+        budget,
+        Some((permit, window)),
+    )
+    .await
+}
+
+async fn write_inner(
+    ctx: &Context,
+    route: ActiveLibraryRoute,
+    intent: ActiveFileRequest,
+    mut request: Request,
+    drives: &[DriveHandle],
+    budget: crate::daemon::media_read::ReadStorageBudget,
+    range_permit: Option<(OwnedSemaphorePermit, UploadWindow)>,
+) -> Response {
+    let range_only = range_permit.is_some();
     let serial = &intent.library_serial;
     let pool_id = intent.pool_id.expect("validated pool");
     let Some(runtime) = &ctx.owner else {
         return unavailable("未启用 FDB writer");
     };
-    let Ok(permit) = runtime.requests.clone().try_acquire_owned() else {
-        return unavailable("http_busy");
+    let (permit, window) = match range_permit {
+        Some((permit, window)) => (permit, Some(window)),
+        None => match runtime.requests.clone().try_acquire_owned() {
+            Ok(permit) => (permit, None),
+            Err(_) => return unavailable("http_busy"),
+        },
     };
     if let Some(response) = preflight(ctx, route, &intent).await {
         return response;
@@ -50,8 +89,8 @@ pub(super) async fn write(
         drives,
     };
     let forwarded = request.headers().contains_key("x-tapers-forwarded");
-    let selected = select_loaded(&routing, &pool, &intent, request.headers()).await;
-    let (drive, owner) = match selected {
+    let selected = select_loaded(&routing, &pool, &intent, request.headers(), range_only).await;
+    let (drive, owner, writer_epoch) = match selected {
         Ok(Some(target)) => target,
         Ok(None) if forwarded => {
             return unavailable("原上传目标正在等待驱动器或原尝试恢复");
@@ -66,7 +105,7 @@ pub(super) async fn write(
             )
             .await
         {
-            Ok(Some((drive, owner, _))) => (drive, owner),
+            Ok(Some((drive, owner, _))) => (drive, owner, None),
             Ok(None) => return unavailable("池内暂无可用写驱和追加卷"),
             Err(error) => return access_error(error),
         },
@@ -77,6 +116,9 @@ pub(super) async fn write(
         Err(error) => return access_error(error),
     };
     if local != u64::from(owner.claim.node) {
+        if range_only {
+            return unavailable("并发区间会话需要本节点持有写驱");
+        }
         if forwarded {
             return unavailable("转发期间写驱 owner 已变化");
         }
@@ -116,9 +158,12 @@ pub(super) async fn write(
             route,
             &context,
             owner,
+            writer_epoch,
             intent,
             request.into_body(),
             budget,
+            range_only,
+            window,
         )
         .await
     });
@@ -138,7 +183,8 @@ async fn select_loaded<'a>(
     pool: &crate::managed_catalog::PoolRecord,
     intent: &ActiveFileRequest,
     headers: &axum::http::HeaderMap,
-) -> Result<Option<(&'a DriveHandle, DriveReadOwner)>, CatalogError> {
+    local_only: bool,
+) -> Result<Option<(&'a DriveHandle, DriveReadOwner, Option<u64>)>, CatalogError> {
     let forwarded = headers.contains_key("x-tapers-forwarded");
     let mut candidates = Vec::new();
     for drive in routing
@@ -153,6 +199,11 @@ async fn select_loaded<'a>(
         else {
             continue;
         };
+        let ready = drive.ready_node(&candidate.owner);
+        if local_only && ready.as_ref().ok().copied() != Some(u64::from(candidate.owner.claim.node))
+        {
+            continue;
+        }
         if intent
             .barcode
             .as_ref()
@@ -160,7 +211,7 @@ async fn select_loaded<'a>(
             || !crate::daemon::scheduling::barcode_density(&candidate.barcode).is_some_and(
                 |density| candidate.densities & crate::daemon::drive::recall_density(density) != 0,
             )
-            || drive.ready_node(&candidate.owner).is_err()
+            || ready.is_err()
             || forwarded
                 && headers
                     .get(DESTINATION)
@@ -179,7 +230,15 @@ async fn select_loaded<'a>(
     Ok(candidates
         .into_iter()
         .next()
-        .map(|(drive, candidate)| (drive, candidate.owner)))
+        .map(|(drive, candidate)| (drive, candidate.owner, candidate.writer_epoch)))
+}
+
+pub(super) fn supports_direct(intent: &ActiveFileRequest) -> bool {
+    intent.expected_version.is_none()
+        && intent.parent_path == b"/"
+        && (crate::tape::commands::BATCH_RECORD_BYTES as u64
+            ..=crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES)
+            .contains(&intent.expected_size)
 }
 
 async fn write_local(
@@ -187,32 +246,53 @@ async fn write_local(
     route: ActiveLibraryRoute,
     context: &Arc<RuntimeContext>,
     owner: DriveReadOwner,
+    writer_epoch: Option<u64>,
     intent: ActiveFileRequest,
     body: Body,
     budget: crate::daemon::media_read::ReadStorageBudget,
+    range_only: bool,
+    window: Option<UploadWindow>,
 ) -> Result<u64, ReadError> {
     let busy = |error: &dyn std::fmt::Display| ReadError::Busy(error.to_string());
     let ContentDigest::Sha256(digest) = intent.expected_digest else {
         return Err(ReadError::Failed("原请求缺少 SHA-256".into()));
     };
-    use crate::daemon::executor::write_queue::WriteBody;
+    use crate::daemon::executor::write_queue::{WriteArrival, WriteBody};
     let timeout = context.wait_timeout;
     let size = intent.expected_size;
-    let stream = intent.expected_version.is_none()
-        && intent.parent_path == b"/"
-        && (crate::tape::commands::BATCH_RECORD_BYTES as u64
-            ..=crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES)
-            .contains(&size);
+    let stream = supports_direct(&intent);
+    #[cfg(feature = "hardware-fault-tests")]
+    let deferred =
+        crate::daemon::media_write::deferred_put_name_selected(owner.volume, &intent.name)
+            && size.is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64);
+    #[cfg(not(feature = "hardware-fault-tests"))]
+    let deferred = false;
     #[cfg(feature = "hardware-fault-tests")]
     let stream = stream
-        && !crate::daemon::media_write::deferred_put_name_selected(owner.volume, &intent.name);
-    let (source, transfer) = if stream {
-        let (source, sender) = WriteBody::stream();
+        && (!crate::daemon::media_write::deferred_put_name_selected(owner.volume, &intent.name)
+            || deferred);
+    let arrival = WriteArrival {
+        independent: (!range_only || deferred)
+            && intent.expected_version.is_none()
+            && intent.parent_path == b"/",
+        // The supplied original may be a replay. Intake progress alone
+        // establishes no plan-free parent identity.
+        parent_plan_free: false,
+        at: std::time::Instant::now(),
+    };
+    if range_only && !stream {
+        return Err(ReadError::Failed("并发区间会话需要直写路径".into()));
+    }
+    let (source, mut transfer) = if stream {
+        let (source, sender) = match window {
+            Some(window) => WriteBody::stream_with_window(window),
+            None => WriteBody::try_stream().map_err(|error| busy(&error))?,
+        };
         (
             source,
-            Some(http::upload::receive_stream(
+            Some(Box::pin(http::upload::receive_stream(
                 body, sender, size, digest, timeout,
-            )),
+            ))),
         )
     } else {
         let file =
@@ -224,6 +304,25 @@ async fn write_local(
             None,
         )
     };
+    if range_only {
+        // A later range must not occupy the drive actor while the earliest
+        // record is missing. Prime the same direct buffer off the actor;
+        // its subsequent prime is idempotent and no bytes are copied here.
+        let crate::daemon::media_write::UploadSource::Direct(direct) = source.media_source() else {
+            return Err(ReadError::Failed("区间直写正文无效".into()));
+        };
+        let mut prime = tokio::task::spawn_blocking(move || direct.prime());
+        if let Some(intake) = transfer.as_mut() {
+            tokio::select! {
+                result = &mut prime => result.map_err(|e| busy(&e))?.map_err(|e| busy(&e))?,
+                result = intake => {
+                    prime.await.map_err(|e| busy(&e))?.map_err(|e| busy(&e))?;
+                    result?;
+                    transfer = None;
+                }
+            }
+        }
+    }
     let round = owner.claim.round;
     if context.files.serving_deadline(round).is_none() {
         return Err(ReadError::Busy("目标写驱许可已变化".into()));
@@ -250,16 +349,22 @@ async fn write_local(
     }
     let context = context.clone();
     let mut writer = tokio::task::spawn_blocking(move || {
-        let epoch = context.execute(|reply| ExecRequest::ClaimLoadedWriter {
-            round,
-            volume: owner.volume,
-            reply,
-        })?;
+        // Selection already observed the current writer at the mounted owner.
+        // The actor still rejects stale epochs and revalidates the admission.
+        let epoch = match writer_epoch.filter(|_| !range_only || deferred) {
+            Some(epoch) => epoch,
+            None => context.execute(|reply| ExecRequest::ClaimLoadedWriter {
+                round,
+                volume: owner.volume,
+                reply,
+            })?,
+        };
         context.execute(|reply| ExecRequest::WriteLoadedDrive {
             round,
             epoch,
             intent: Box::new(intent),
             body: source,
+            queue: arrival,
             reply,
         })
     });

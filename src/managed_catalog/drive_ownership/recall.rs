@@ -883,6 +883,7 @@ async fn require_target(
     {
         return Err(CatalogError::OwnerFenced);
     }
+    write_isolation::require_volume_at(tr, recall.volume).await?;
     control::logical_libraries::require_business_pool_at(tr, ns, serial, recall.pool).await?;
     if volume_write_binding::volume_has_writer(tr, ns, recall.volume).await? {
         return Err(CatalogError::OwnerFenced);
@@ -996,6 +997,11 @@ async fn serving_writer_at(tr: &Transaction, ns: Uuid, serial: &str, drive: &str
         claim,
         volume,
     };
+    if !write_isolation::drive_eligible_at(tr, drive, claim.node).await?
+        || !write_isolation::volume_eligible_at(tr, volume).await?
+    {
+        return Ok(false);
+    }
     match volume_write_binding::eviction_epoch_at(tr, ns, &owner).await {
         Ok(Some(epoch)) if !active_volume::recovery_active(tr, volume).await? => {
             match volume_write_binding::require_volume_owner(tr, ns, serial, epoch, volume).await {
@@ -1134,6 +1140,12 @@ async fn require_plan(
                 && (plan.eviction_only || record.densities & plan.density != 0)
         })
         .ok_or(CatalogError::OwnerFenced)?;
+    if !write_isolation::drive_eligible_at(tr, &plan.drive, plan.claim.node).await? {
+        return Err(CatalogError::OwnerFenced);
+    }
+    if let Some(old) = &plan.eviction {
+        write_isolation::require_volume_at(tr, old.volume).await?;
+    }
     if let Some(write) = recall.write.as_ref().filter(|_| !plan.eviction_only) {
         if let Some((drive, node)) = &write.resume {
             if *drive != plan.drive || *node != plan.claim.node {
@@ -1702,10 +1714,17 @@ impl ManagedCatalog {
     ) -> Result<Option<DeviceClaim>> {
         let tr = self.db.create_trx()?;
         let ns = read_namespace(&tr, serial, route).await?;
-        Ok(current(&tr, &owner_key(ns, serial, drive))
+        let Some(record) = current(&tr, &owner_key(ns, serial, drive))
             .await?
-            .filter(|record| record.phase == Phase::Idle)
-            .map(|record| record.claim))
+            .filter(|r| r.phase == Phase::Idle)
+        else {
+            return Ok(None);
+        };
+        Ok(
+            write_isolation::drive_eligible_at(&tr, drive, record.claim.node)
+                .await?
+                .then_some(record.claim),
+        )
     }
 
     pub(crate) async fn select_recall_plan(
@@ -1739,10 +1758,14 @@ impl ManagedCatalog {
         let Some(record) = current(&tr, &owner_key(ns, serial, candidate.drive)).await? else {
             return Ok(None);
         };
+        if !write_isolation::drive_eligible_at(&tr, candidate.drive, record.claim.node).await? {
+            return Ok(None);
+        }
         let eviction = match (record.phase, candidate.loaded) {
             (Phase::Idle, None) => None,
             (Phase::Reading { volume }, Some((barcode, home, media_identity))) => {
                 if record.identity_wait
+                    || !write_isolation::volume_eligible_at(&tr, volume).await?
                     || tr
                         .get(&recall.rejection_key(ns, serial), false)
                         .await?

@@ -1222,6 +1222,12 @@ pub fn ownership_lost(e: &TapeError) -> bool {
     match e {
         TapeError::CommitFailed { source, .. } => ownership_lost(source),
         TapeError::ReservationConflict { .. } | TapeError::OwnershipLost { .. } => true,
+        TapeError::ScsiWriteResidual { status, sense, .. } => {
+            *status == crate::scsi::sg_io::SCSI_STATUS_RESERVATION_CONFLICT
+                || (sense.sense_key == 0x06
+                    && (sense.asc == 0x29
+                        || (sense.asc == 0x2a && matches!(sense.ascq, 0x03..=0x05))))
+        }
         // 2A/03 注册被抢占，2A/04 预留被释放，2A/05 预留被抢占；29/xx 上电或复位（预留可能已丢）
         TapeError::ScsiCommand {
             sense_key: 0x06,

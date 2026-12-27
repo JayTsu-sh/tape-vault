@@ -34,25 +34,27 @@ impl<R: Read> UploadChunkDigests<R> {
         }
     }
 
+    pub(crate) fn length(&self) -> u64 {
+        self.length
+    }
+
     pub(crate) fn finish(self) -> Result<Vec<[u8; 32]>> {
         if self.hash.is_some() && self.offset != self.length {
             return Err(CatalogError::Invalid("写入分块摘要长度不符"));
         }
         Ok(self.digests)
     }
-}
 
-impl<R: Read> Read for UploadChunkDigests<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let len = self.inner.read(buffer)?;
+    /// The admitted first record can already occupy the destination of
+    /// the first WRITE. Hash it in place without a second read or copy.
+    pub(crate) fn observe(&mut self, mut data: &[u8]) -> std::io::Result<()> {
         if let Some(hash) = self.hash.as_mut() {
-            if len as u64 > self.length - self.offset {
+            if data.len() as u64 > self.length - self.offset {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "上传正文超过原长度",
                 ));
             }
-            let mut data = &buffer[..len];
             while !data.is_empty() {
                 let left = RANGE_CHUNK_BYTES - self.offset % RANGE_CHUNK_BYTES;
                 let count = data.len().min(left as usize);
@@ -64,6 +66,14 @@ impl<R: Read> Read for UploadChunkDigests<R> {
                 data = &data[count..];
             }
         }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for UploadChunkDigests<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let len = self.inner.read(buffer)?;
+        self.observe(&buffer[..len])?;
         Ok(len)
     }
 }
@@ -108,6 +118,7 @@ pub(crate) struct VerifiedDeferredDigests {
     size: u64,
     whole: [u8; 32],
     hashes: Vec<[u8; 32]>,
+    pub(in crate::managed_catalog) segment_seal: Option<[u8; 32]>,
 }
 
 #[cfg(any(test, feature = "hardware-fault-tests"))]
@@ -130,6 +141,7 @@ pub(crate) struct DeferredUploadDigests<R> {
     chunks: UploadChunkDigests<R>,
     whole: Sha256,
     expected: [u8; 32],
+    pub(in crate::managed_catalog) segment_seal: Option<[u8; 32]>,
 }
 
 #[cfg(any(test, feature = "hardware-fault-tests"))]
@@ -145,8 +157,33 @@ impl<R: Read> DeferredUploadDigests<R> {
             chunks: UploadChunkDigests::new(reader, size, digest),
             whole: Sha256::new(),
             expected,
+            segment_seal: None,
         })
     }
+    pub(in crate::managed_catalog) fn starts_at(&self, size: u64, digest: ContentDigest) -> bool {
+        self.chunks.offset == 0
+            && self.chunks.length == size
+            && digest == ContentDigest::Sha256(self.expected)
+    }
+
+    /// The full chunk hash is already finalized by UploadChunkDigests. Between
+    /// chunk boundaries, finalize a copy of its in-progress SHA state only.
+    pub(in crate::managed_catalog) fn chunk_prefix(&self) -> [u8; 32] {
+        if self.chunks.offset == self.chunks.length
+            || self.chunks.offset.is_multiple_of(RANGE_CHUNK_BYTES)
+        {
+            *self.chunks.digests.last().expect("complete upload chunk")
+        } else {
+            self.chunks
+                .hash
+                .as_ref()
+                .expect("deferred SHA enabled")
+                .clone()
+                .finalize()
+                .into()
+        }
+    }
+
     pub(crate) fn finish(self) -> Result<VerifiedDeferredDigests> {
         let size = self.chunks.length;
         let hashes = self.chunks.finish()?;
@@ -159,6 +196,7 @@ impl<R: Read> DeferredUploadDigests<R> {
             size,
             whole: self.expected,
             hashes,
+            segment_seal: self.segment_seal,
         })
     }
 }

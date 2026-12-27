@@ -2,47 +2,97 @@
 //! next transfer during WRITE. A successful transfer goes to the digest
 //! worker, and only a returned buffer may be given back to the producer.
 use super::{Result, TapeError, UploadChunkDigests, catalog_error};
+use crate::daemon::executor::write_queue::DirectBody;
 use crate::ltfs::volume::BlockSource;
 use crate::scsi::buffer::TransferBuffer;
 use std::io::{self, Read};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 
 const CHUNK_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const PREFETCH_MIN_BYTES: u64 = 4 * CHUNK_BYTES as u64;
 
+pub(super) fn batch_bytes(record: usize, length: u64, fixed: Option<usize>) -> usize {
+    fixed.unwrap_or_else(|| {
+        if length < PREFETCH_MIN_BYTES {
+            record
+        } else {
+            (CHUNK_BYTES / record).max(1) * record
+        }
+    })
+}
+
 type Batch = (TransferBuffer, usize);
 
-pub(super) struct PrefetchedReader {
+enum Credit {
+    Allocate,
+    Primed(TransferBuffer),
+    Reuse(TransferBuffer),
+    Retire(TransferBuffer),
+}
+
+// In addition to the drive's two to four buffers, allow at most four 4 MiB or
+// two 8 MiB buffers including the alignment space of each allocation.
+const MAX_BUFFERS: usize = 4;
+const PREFETCH_STORAGE: usize = MAX_BUFFERS * TransferBuffer::storage_bytes(4 << 20);
+
+pub(super) struct PrefetchedReader<'a> {
+    direct: Option<&'a DirectBody>,
     receiver: Receiver<Option<Batch>>,
     current: Option<Batch>,
     offset: usize,
     record: usize,
-    recycle: SyncSender<TransferBuffer>,
+    recycle: SyncSender<Credit>,
+    target: usize,
+    limit: usize,
+    waited: bool,
+    previous_wait: Option<bool>,
     eof: bool,
 }
 
-impl PrefetchedReader {
+impl Drop for PrefetchedReader<'_> {
+    fn drop(&mut self) {
+        if !self.eof
+            && let Some(body) = self.direct
+        {
+            body.stop_reading();
+        }
+    }
+}
+
+impl PrefetchedReader<'_> {
     fn ready(&mut self) -> io::Result<bool> {
         if self.eof {
             return Ok(false);
         }
         if self.current.as_ref().is_some_and(|(_, n)| self.offset < *n) {
+            if let Some(body) = self.direct {
+                body.require_live()?;
+            }
             return Ok(true);
         }
         if let Some((buffer, _)) = self.current.take() {
-            let _ = self.recycle.try_send(buffer);
+            let _ = self.recycle.try_send(Credit::Reuse(buffer));
         }
         self.offset = 0;
-        self.current = self
-            .receiver
-            .recv()
-            .map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "上传预读未完成"))?;
+        let interrupted = || io::Error::new(io::ErrorKind::UnexpectedEof, "上传预读未完成");
+        self.waited = false;
+        self.current = match self.receiver.try_recv() {
+            Ok(ready) => ready,
+            Err(TryRecvError::Empty) => {
+                self.waited = true;
+                self.receiver.recv().map_err(|_| interrupted())?
+            }
+            Err(TryRecvError::Disconnected) => return Err(interrupted()),
+        };
+        if let Some(body) = self.direct {
+            body.require_live()?;
+        }
         self.eof = self.current.is_none();
         Ok(!self.eof)
     }
 }
 
-impl BlockSource for PrefetchedReader {
+impl BlockSource for PrefetchedReader<'_> {
     fn next_block(&mut self) -> Result<Option<&[u8]>> {
         if !self.ready()? {
             return Ok(None);
@@ -62,22 +112,34 @@ impl BlockSource for PrefetchedReader {
         if !self.ready()? || self.offset != 0 || self.record != record {
             return Err(TapeError::ReadIntegrity("预读批次起点或记录大小不符"));
         }
-        let (buffer, n) = self.current.as_ref().unwrap();
-        if buffer.as_slice().len() != out.as_slice().len() || *n < used || *n - used >= record {
+        let (filled, n) = self.current.take().unwrap();
+        if filled.as_slice().len() != out.as_slice().len() || n != used {
             return Err(TapeError::ReadIntegrity("预读批次与写驱长度不符"));
         }
-        if *n == used {
-            // No copy on the hot path. Return the spare immediately so input
-            // and hashing can progress while the drive owns this batch.
-            let (filled, _) = self.current.take().unwrap();
-            let spare = std::mem::replace(out, filled);
-            let _ = self.recycle.try_send(spare);
-        } else {
-            // One mixed batch at EOF: retain its short variable record until
-            // the drive has left fixed mode. Never send it as a full record.
-            out.as_mut_slice()[..used].copy_from_slice(&buffer.as_slice()[..used]);
-            self.offset = used;
+        let spare = std::mem::replace(out, filled);
+        #[cfg(all(test, feature = "hardware-fault-tests"))]
+        crate::daemon::write_perf_fixture::prefetch_swap(used);
+        if let Some(body) = self.direct {
+            // Ignore startup. Grow by one only on two consecutive waits
+            // with more input queued. Immediate delivery indicates backlog:
+            // retire a returned spare, never a buffer owned by WRITE or SHA.
+            let starting = self.previous_wait.is_none();
+            let starved = !starting && self.waited && body.has_queued_input();
+            let repeated = self.previous_wait.replace(starved) == Some(true) && starved;
+            if !starting && !self.waited && self.target > 1 {
+                self.target -= 1;
+                let _ = self.recycle.try_send(Credit::Retire(spare));
+                return Ok(());
+            }
+            if repeated && self.target < self.limit {
+                self.previous_wait = Some(false);
+                self.target += 1;
+                let _ = self.recycle.try_send(Credit::Reuse(spare));
+                let _ = self.recycle.try_send(Credit::Allocate);
+                return Ok(());
+            }
         }
+        let _ = self.recycle.try_send(Credit::Reuse(spare));
         Ok(())
     }
 }
@@ -85,42 +147,22 @@ impl BlockSource for PrefetchedReader {
 fn produce<R: Read>(
     mut source: UploadChunkDigests<R>,
     sender: SyncSender<Option<Batch>>,
-    available: Receiver<TransferBuffer>,
+    available: Receiver<Credit>,
     batch: usize,
-    buffers: usize,
+    record: usize,
+    allocate: impl FnMut(usize) -> Option<TransferBuffer>,
 ) -> Result<Vec<[u8; 32]>> {
-    let mut new_buffers = buffers;
-    loop {
-        let mut bytes = match available.try_recv() {
-            Ok(bytes) => bytes,
-            Err(_) if new_buffers > 0 => {
-                new_buffers -= 1;
-                TransferBuffer::try_new(batch)
-                    .map_err(|_| TapeError::NotReady("上传预读缓冲分配失败".into()))?
-            }
-            Err(_) => available
-                .recv()
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "上传写带已停止"))?,
-        };
-        let mut filled = 0;
-        while filled < batch {
-            match source.read(&mut bytes.as_mut_slice()[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-        if filled == 0 {
-            break;
-        }
-        sender
-            .send(Some((bytes, filled)))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "上传写带已停止"))?;
-        if filled < batch {
-            break;
-        }
-    }
+    let size = source.length();
+    produce_batches(
+        &mut source,
+        size,
+        &sender,
+        available,
+        batch,
+        record,
+        allocate,
+        |source, data| source.observe(data),
+    )?;
     // EOF is an explicit success message, issued only once the exact source
     // length and chunk digests are verified. Disconnect is a read error.
     let digests = source
@@ -132,35 +174,206 @@ fn produce<R: Read>(
     Ok(digests)
 }
 
+/// Fill each credited buffer directly from the source. The caller owns
+/// the digest contract and sends EOF only after its source reports EOF.
+fn produce_batches<R: Read + ?Sized>(
+    source: &mut R,
+    mut remaining: u64,
+    sender: &SyncSender<Option<Batch>>,
+    available: Receiver<Credit>,
+    batch: usize,
+    record: usize,
+    mut allocate: impl FnMut(usize) -> Option<TransferBuffer>,
+    mut observe_primed: impl FnMut(&mut R, &[u8]) -> io::Result<()>,
+) -> Result<()> {
+    // The target counts requested credits. Only the producer knows how
+    // many allocations actually succeeded. Never retire its last buffer.
+    let mut allocated = 0;
+    while remaining != 0 {
+        let credit = available
+            .recv()
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "上传写带已停止"))?;
+        let mut filled = 0;
+        let mut bytes = match credit {
+            Credit::Primed(buffer) => {
+                if allocated != 0 || buffer.as_slice().len() != batch || remaining < record as u64 {
+                    return Err(TapeError::ReadIntegrity("直传首记录与预读批次不符"));
+                }
+                allocated += 1;
+                filled = record;
+                observe_primed(source, &buffer.as_slice()[..filled])?;
+                buffer
+            }
+            Credit::Retire(_) if allocated > 1 => {
+                allocated -= 1;
+                continue;
+            }
+            Credit::Reuse(buffer) | Credit::Retire(buffer) => buffer,
+            Credit::Allocate => match allocate(batch) {
+                Some(buffer) => {
+                    allocated += 1;
+                    buffer
+                }
+                None if allocated > 0 => continue,
+                None => return Err(TapeError::NotReady("上传预读缓冲分配失败".into())),
+            },
+        };
+        // Leave the last short record in its own buffer. The last fixed
+        // WRITE can now take ownership without copying its complete records.
+        let mut used = remaining.min(batch as u64) as usize;
+        if used >= record {
+            used -= used % record;
+        }
+        source.read_exact(&mut bytes.as_mut_slice()[filled..used])?;
+        remaining -= used as u64;
+        sender
+            .send(Some((bytes, used)))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "上传写带已停止"))?;
+    }
+    loop {
+        match source.read(&mut [0]) {
+            Ok(0) => break,
+            Ok(_) => return Err(TapeError::ReadIntegrity("上传正文超过原长度")),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn append<R: Read + Send>(
     source: UploadChunkDigests<R>,
+    direct: Option<&DirectBody>,
     record: usize,
     fixed: Option<usize>,
+    first: Option<TransferBuffer>,
     write: impl FnOnce(&mut PrefetchedReader) -> Result<u64>,
 ) -> Result<Vec<[u8; 32]>> {
+    append_with_allocator(
+        source,
+        direct,
+        record,
+        fixed,
+        first,
+        |len| TransferBuffer::try_new(len).ok(),
+        write,
+    )
+}
+
+fn append_with_allocator<R: Read + Send>(
+    source: UploadChunkDigests<R>,
+    direct: Option<&DirectBody>,
+    record: usize,
+    fixed: Option<usize>,
+    first: Option<TransferBuffer>,
+    allocate: impl FnMut(usize) -> Option<TransferBuffer> + Send,
+    write: impl FnOnce(&mut PrefetchedReader) -> Result<u64>,
+) -> Result<Vec<[u8; 32]>> {
+    let length = source.length();
+    append_producer(
+        length,
+        direct,
+        record,
+        fixed,
+        first,
+        move |sender, available, batch, record| {
+            produce(source, sender, available, batch, record, allocate)
+        },
+        write,
+    )
+}
+
+/// Deferred input already observes whole and chunk digests plus the original
+/// segment proof in RecordingReader. Keep that reader on the producer, so a
+/// completed batch can be moved directly into the fixed WRITE destination.
+#[cfg(feature = "hardware-fault-tests")]
+pub(super) fn append_deferred(
+    source: &mut (dyn Read + Send),
+    length: u64,
+    direct: &DirectBody,
+    record: usize,
+    fixed: usize,
+    write: impl FnOnce(&mut PrefetchedReader) -> Result<u64>,
+) -> Result<()> {
+    append_producer(
+        length,
+        Some(direct),
+        record,
+        Some(fixed),
+        None,
+        move |sender, available, batch, record| {
+            produce_batches(
+                source,
+                length,
+                &sender,
+                available,
+                batch,
+                record,
+                |len| TransferBuffer::try_new(len).ok(),
+                |_, _| Err(io::Error::other("延迟预读未接受首记录缓冲")),
+            )?;
+            sender
+                .send(None)
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "上传写带已停止"))?;
+            Ok(())
+        },
+        write,
+    )
+}
+
+fn append_producer<T: Send>(
+    length: u64,
+    direct: Option<&DirectBody>,
+    record: usize,
+    fixed: Option<usize>,
+    first: Option<TransferBuffer>,
+    produce: impl FnOnce(SyncSender<Option<Batch>>, Receiver<Credit>, usize, usize) -> Result<T> + Send,
+    write: impl FnOnce(&mut PrefetchedReader) -> Result<u64>,
+) -> Result<T> {
     std::thread::scope(|scope| {
         if record == 0 || record > 8 << 20 {
             return Err(TapeError::ReadIntegrity("预读记录大小无效"));
         }
-        let batch = fixed.unwrap_or_else(|| (CHUNK_BYTES / record).max(1) * record);
+        let batch = batch_bytes(record, length, fixed);
         if batch == 0 || batch > 8 << 20 || !batch.is_multiple_of(record) {
             return Err(TapeError::ReadIntegrity("预读批次与记录不对齐"));
         }
-        // Cap producer-owned batches at the original 8 MiB payload budget.
-        let buffers = ((8 << 20) / batch).clamp(1, 4);
-        let (sender, receiver) = sync_channel(buffers);
-        let (recycle, available) = sync_channel(buffers);
+        // Spools and variable records retain the previous payload budget.
+        // For 8 MiB direct writes, issue both existing prefetch credits at
+        // startup. The first ready batch is consumed immediately, even if
+        // the producer has not filled the second.
+        let (target, limit) = if direct.is_some() && length < PREFETCH_MIN_BYTES {
+            (1, 1)
+        } else if direct.is_some() && fixed.is_some() {
+            let limit = (PREFETCH_STORAGE / TransferBuffer::storage_bytes(batch)).min(MAX_BUFFERS);
+            let target = if batch == 8 << 20 { limit } else { 1 };
+            (target, limit)
+        } else {
+            let buffers = ((8 << 20) / batch).clamp(1, MAX_BUFFERS);
+            (buffers, buffers)
+        };
+        let (sender, receiver) = sync_channel(limit);
+        let (recycle, available) = sync_channel(limit);
+        let mut first = first;
+        for _ in 0..target {
+            recycle
+                .send(first.take().map_or(Credit::Allocate, Credit::Primed))
+                .map_err(|_| TapeError::NotReady("上传预读启动失败".into()))?;
+        }
         let worker = std::thread::Builder::new()
             .name("ltfsd-upload-prefetch".into())
-            .spawn_scoped(scope, move || {
-                produce(source, sender, available, batch, buffers)
-            })?;
+            .spawn_scoped(scope, move || produce(sender, available, batch, record))?;
         let mut reader = PrefetchedReader {
+            direct,
             receiver,
             current: None,
             offset: 0,
             record,
             recycle,
+            target,
+            limit,
+            waited: false,
+            previous_wait: None,
             eof: false,
         };
         let append = write(&mut reader);
@@ -206,7 +419,7 @@ mod tests {
                 data.len() as u64,
                 ContentDigest::Sha256(Sha256::digest(&data).into()),
             );
-            let digests = append(source, record, Some(batch), |reader| {
+            let digests = append(source, None, record, Some(batch), None, |reader| {
                 let mut out = TransferBuffer::new(batch);
                 let mut offset = 0;
                 while data.len() - offset >= record {
@@ -250,7 +463,7 @@ mod tests {
             ContentDigest::Sha256(Sha256::digest(&input).into()),
         );
         let mut output = Vec::new();
-        let digests = append(source, 513, None, |reader| {
+        let digests = append(source, None, 513, None, None, |reader| {
             while let Some(record) = reader.next_block()? {
                 output.extend_from_slice(record);
             }
@@ -271,17 +484,20 @@ mod tests {
             )
         };
         assert!(
-            append(source(), 512, None, |reader| {
+            append(source(), None, 512, None, None, |reader| {
                 while reader.next_block()?.is_some() {}
                 Ok(0)
             })
             .is_err()
         );
         assert!(matches!(
-            append(source(), 512, None, |_reader| Err(TapeError::NotReady(
-                "失权".into()
-            ))),
+            append(source(), None, 512, None, None, |_reader| Err(
+                TapeError::NotReady("失权".into())
+            )),
             Err(TapeError::NotReady(_))
         ));
     }
 }
+
+#[cfg(test)]
+mod stream_tests;

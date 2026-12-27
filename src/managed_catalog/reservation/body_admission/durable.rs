@@ -5,14 +5,18 @@ use super::*;
 
 mod checkpoint;
 mod debt;
+mod segment_proof;
 pub(crate) use checkpoint::{
     RecordedDeferredCheckpoint, SealedDeferredCheckpoint, SettledDeferredCheckpoint,
 };
 pub(in crate::managed_catalog) use checkpoint::{
+    deferred_maintenance_retains_ip_at, require_deferred_ip_catchup_at,
     require_deferred_maintenance_history_at, require_history_plan_at,
 };
-pub(crate) use debt::{DeferredBodyRecovery, PreparedDeferredMember};
-pub(super) use debt::{group_key, member_evidence_exists};
+pub(crate) use debt::{
+    DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember, PublishedDeferredGroup,
+};
+pub(super) use debt::{group_manifest_exists, member_evidence_exists, require_frontier_append_at};
 const SUBTYPE: u8 = 11;
 const DOMAIN: &[u8] = b"tape-rs/durable-body-proof/1";
 
@@ -333,13 +337,33 @@ impl DeferredBodySource {
     }
 
     fn publication_key(&self) -> Vec<u8> {
+        Self::publication_key_for(&self.receipt)
+    }
+
+    fn publication_key_for(receipt: &CommitReceipt) -> Vec<u8> {
         record_key_for_identity(
-            self.receipt.namespace,
-            self.receipt.volume_id,
-            self.receipt.request_epoch,
-            self.receipt.operation_id,
+            receipt.namespace,
+            receipt.volume_id,
+            receipt.request_epoch,
+            receipt.operation_id,
             14,
         )
+    }
+
+    /// The 73-byte terminal receipt fingerprint does not cover the kind byte.
+    /// The permanent publication record survives settlement and renames.
+    pub(in crate::managed_catalog) async fn require_ordinary_receipt_at(
+        tr: &Transaction,
+        receipt: &CommitReceipt,
+    ) -> Result<()> {
+        if tr
+            .get(&Self::publication_key_for(receipt), false)
+            .await?
+            .is_some()
+        {
+            return Err(CatalogError::Corrupt("普通上传终态与延迟正文发布记录冲突"));
+        }
+        Ok(())
     }
 
     fn publication_value(&self) -> Result<Vec<u8>> {
@@ -349,6 +373,15 @@ impl DeferredBodySource {
         value.extend_from_slice(&receipt_fingerprint(&self.receipt));
         value.extend_from_slice(&copy_records::encode_physical_copy(&self.copy()?)?);
         Ok(value)
+    }
+
+    async fn require_publication_at(&self, tr: &Transaction) -> Result<()> {
+        if tr.get(&self.publication_key(), false).await?.as_deref()
+            != Some(self.publication_value()?.as_slice())
+        {
+            return Err(CatalogError::Corrupt("延迟正文副本缺少原发布记录"));
+        }
+        Ok(())
     }
 
     /// This permanent marker is installed only in the same transaction as
@@ -380,6 +413,60 @@ pub(in crate::managed_catalog) async fn confirmed_deferred_member_at(
     receipt: &CommitReceipt,
     attempt: Option<&ActiveFileIntent>,
 ) -> Result<()> {
+    let group = confirmed_group_at(tr, request, receipt, attempt).await?;
+    let live_window = if attempt.is_some() {
+        Some(requests::window(tr, receipt.namespace).await?)
+    } else {
+        None
+    };
+    for (proof, debt) in &group {
+        let member = &proof.admission.original;
+        if attempt.is_none()
+            && (tr.get(&path_key(member), false).await?.is_some()
+                || tr.get(&file_key(member), false).await?.is_some())
+        {
+            return Err(CatalogError::Corrupt("已结清副本组仍有目标占用"));
+        }
+        checkpoint::require_published_at(tr, proof, debt, receipt.namespace, live_window).await?;
+    }
+    Ok(())
+}
+
+/// While the original reservation still protects the group, require the
+/// actual heads and layouts. After settlement the path may have changed,
+/// so only the immutable publication and digest pages identify that version.
+pub(in crate::managed_catalog) async fn confirmed_deferred_receipt_at(
+    tr: &Transaction,
+    request: &ActiveFileRequest,
+    receipt: &CommitReceipt,
+) -> Result<()> {
+    if let Some(attempt) = active_file_attempt_at(tr, request).await? {
+        return confirmed_deferred_member_at(tr, request, receipt, Some(&attempt)).await;
+    }
+    let group = confirmed_group_at(tr, request, receipt, None).await?;
+    require_historical_publications_at(tr, &group).await
+}
+
+async fn require_historical_publications_at(
+    tr: &Transaction,
+    group: &[(DurableBodyEvidence, debt::IndexDebt)],
+) -> Result<()> {
+    for (proof, debt) in group {
+        let source = DeferredBodySource::from_evidence(proof, debt)?;
+        source.require_publication_at(tr).await?;
+        let (binding, _) = body_layouts::CopyLayoutBinding::from_deferred(&source)?;
+        let digests = body_layouts::load_deferred_digests_at(tr, &binding).await?;
+        debt.require_digest_root(proof, &digests)?;
+    }
+    Ok(())
+}
+
+async fn confirmed_group_at(
+    tr: &Transaction,
+    request: &ActiveFileRequest,
+    receipt: &CommitReceipt,
+    attempt: Option<&ActiveFileIntent>,
+) -> Result<Vec<(DurableBodyEvidence, debt::IndexDebt)>> {
     let key = record_key_for_identity(
         receipt.namespace,
         receipt.volume_id,
@@ -402,9 +489,6 @@ pub(in crate::managed_catalog) async fn confirmed_deferred_member_at(
     {
         return Err(CatalogError::Corrupt("原副本延迟正文证明或请求不同"));
     }
-    let (_, debt) = debt::IndexDebt::load_at(tr, original)
-        .await?
-        .ok_or(CatalogError::Incomplete)?;
     let group = if let Some(attempt) = attempt {
         if original != attempt
             || !claims_match(tr, original).await?
@@ -451,7 +535,6 @@ pub(in crate::managed_catalog) async fn confirmed_deferred_member_at(
         if history.namespace != receipt.namespace || history.scan != receipt.volume_scan_id {
             return Err(CatalogError::Corrupt("原副本延迟检查点历史身份不同"));
         }
-        checkpoint::require_history_plan_at(tr, &history).await?;
         let leader_key = record_key_for_identity(
             receipt.namespace,
             receipt.volume_id,
@@ -470,22 +553,14 @@ pub(in crate::managed_catalog) async fn confirmed_deferred_member_at(
             history.operation,
             &leader_raw,
         )?;
-        let group = debt::load_ordered_group(tr, &leader.admission.original)
+        let (group, _) = debt::checkpoint_common::load_at(tr, &leader.admission.original)
             .await?
             .ok_or(CatalogError::Incomplete)?;
-        let refs = group
-            .iter()
-            .map(|(proof, debt)| (proof, debt))
-            .collect::<Vec<_>>();
-        if debt::ordered_source_proof(&refs)? != history.source_proof {
-            return Err(CatalogError::Corrupt("原副本延迟检查点成员证明不同"));
-        }
+        checkpoint::require_history_group_at(tr, &history, &group).await?;
         for (proof, _) in &group {
             let member = &proof.admission.original;
             if matching_at(tr, &proof.receipt).await?.is_some()
                 || tr.get(&volume_key(member), false).await?.is_some()
-                || tr.get(&path_key(member), false).await?.is_some()
-                || tr.get(&file_key(member), false).await?.is_some()
             {
                 return Err(CatalogError::Corrupt("已结清副本组仍有原预约"));
             }
@@ -498,7 +573,7 @@ pub(in crate::managed_catalog) async fn confirmed_deferred_member_at(
     {
         return Err(CatalogError::Corrupt("原副本延迟正文组缺少成员"));
     }
-    checkpoint::require_published_at(tr, &evidence, &debt, receipt.namespace).await
+    Ok(group)
 }
 
 pub(in crate::managed_catalog) async fn deferred_body_source_at(
@@ -537,11 +612,7 @@ pub(in crate::managed_catalog) async fn deferred_body_source_at(
     {
         return Err(CatalogError::Corrupt("延迟正文副本与原持久化证明不同"));
     }
-    if tr.get(&source.publication_key(), false).await?.as_deref()
-        != Some(source.publication_value()?.as_slice())
-    {
-        return Err(CatalogError::Corrupt("延迟正文副本缺少原发布记录"));
-    }
+    source.require_publication_at(tr).await?;
     Ok(source)
 }
 

@@ -7,6 +7,60 @@ use crate::ltfs::index::{DirectoryNode, FileNode, LtfsIndex};
 const SUBTYPE: u8 = 12;
 const DOMAIN: &[u8] = b"tape-rs/deferred-index-debt/3";
 const MAX_VALUE_BYTES: usize = 64 * 1024;
+const MAX_GROUP_DEBT_BYTES: usize = 4 << 20;
+
+pub(super) mod checkpoint_common;
+pub(super) mod frontier;
+mod paged_manifest;
+
+const LEGACY_GROUP_MANIFEST: u8 = 1;
+const REQUIRED_PAGES_GROUP_MANIFEST: u8 = 2;
+const AUTHORITATIVE_GROUP_MANIFEST: u8 = 3;
+const FRONTIER_GROUP_MANIFEST: u8 = 4;
+
+/// Required pages deliberately use a new exact manifest version. A v1
+/// executor cannot interpret this authority as an optional companion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeferredManifestFormat {
+    Legacy,
+    Companion,
+    RequiredPages,
+    AuthoritativePages,
+    Frontier,
+}
+
+impl DeferredManifestFormat {
+    fn version(self) -> u8 {
+        match self {
+            Self::Legacy | Self::Companion => LEGACY_GROUP_MANIFEST,
+            Self::RequiredPages => REQUIRED_PAGES_GROUP_MANIFEST,
+            Self::AuthoritativePages => AUTHORITATIVE_GROUP_MANIFEST,
+            Self::Frontier => FRONTIER_GROUP_MANIFEST,
+        }
+    }
+
+    pub(crate) fn group_file_limit(self) -> usize {
+        if self == Self::AuthoritativePages {
+            super::super::MAX_PAGED_GROUP_FILES
+        } else {
+            super::super::MAX_DEFERRED_GROUP_FILES
+        }
+    }
+
+    fn with_pages(self) -> bool {
+        matches!(
+            self,
+            Self::Companion | Self::RequiredPages | Self::AuthoritativePages
+        )
+    }
+}
+
+fn require_group_debt_budget(bytes: usize) -> Result<()> {
+    if bytes > MAX_GROUP_DEBT_BYTES {
+        return Err(CatalogError::Invalid("正文组欠账超出事务预算"));
+    }
+    Ok(())
+}
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,45 +149,24 @@ pub(super) fn recover_ordered_members(
     members: &[(&DurableBodyEvidence, &IndexDebt)],
     volume: &mut LtfsVolume<'_>,
 ) -> crate::error::Result<DeferredBodyRecovery> {
-    let map_error = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
-    let (first, _) = members
-        .first()
-        .ok_or_else(|| map_error(CatalogError::Incomplete))?;
-    let original = &first.admission;
-    let source_proof = ordered_source_proof(members).map_err(map_error)?;
-    let physical_base =
-        ActiveIndexIdentity::from(volume.verified_deferred_recovery_index_construct()?);
-    if physical_base != original.index {
-        return Err(map_error(CatalogError::Invalid(
-            "原延迟正文组基线或文件数不同",
-        )));
+    ordered_source_proof(members)
+        .map_err(|error| crate::error::TapeError::Catalog(error.to_string()))?;
+    checkpoint_common::recover_members(members, volume)
+}
+
+impl DurableBodyEvidence {
+    fn deferred_terminal(&self, version: u64) -> (Vec<u8>, Vec<u8>) {
+        let receipt = &self.receipt;
+        let op = op_key(
+            receipt.namespace,
+            receipt.request_epoch,
+            receipt.operation_id,
+        );
+        let mut terminal = requests::terminal_value(&receipt_fingerprint(receipt), Some(version));
+        terminal[0] = 2;
+        terminal.extend_from_slice(&cancellation_fingerprint(&self.admission.original));
+        (op, terminal)
     }
-    let mut working = volume.index().clone();
-    let mut bodies = Vec::with_capacity(members.len());
-    let mut end_block = original.start_block;
-    let mut after_view = [0; 32];
-    for (evidence, debt) in members {
-        let member = &evidence.admission;
-        working = debt
-            .replay(evidence, physical_base, &working)
-            .map_err(map_error)?;
-        let ContentDigest::Sha256(digest) = evidence.receipt.content_digest else {
-            return Err(crate::error::TapeError::ReadIntegrity(
-                "延迟正文恢复缺少原 SHA-256",
-            ));
-        };
-        after_view = debt.after_view;
-        bodies.push((debt.file.extents[0].clone(), digest));
-        end_block = member.end_block;
-    }
-    Ok(DeferredBodyRecovery {
-        physical_base,
-        working,
-        bodies,
-        end_block,
-        source_proof,
-        after_view,
-    })
 }
 
 impl IndexDebt {
@@ -214,7 +247,11 @@ impl IndexDebt {
             parents,
             file,
         };
-        let replayed = debt.replay(evidence, verified, base)?;
+        // The fingerprints above come from these exact immutable views.
+        // Replay the directory mutation and compare the complete result; no
+        // need to serialize the same two views again during fresh capture.
+        debt.validate_base(evidence, verified, base)?;
+        let replayed = debt.replay_delta(base)?;
         if replayed != *staged {
             return Err(CatalogError::Invalid("单文件索引欠账包含其他目录变化"));
         }
@@ -275,11 +312,27 @@ impl IndexDebt {
         verified: ActiveIndexIdentity,
         base: &LtfsIndex,
     ) -> Result<LtfsIndex> {
+        self.validate_base(evidence, verified, base)?;
+        if view_fingerprint(base)? != self.base_view {
+            return Err(CatalogError::Invalid("索引欠账基线或 UID 水位不符"));
+        }
+        let view = self.replay_delta(base)?;
+        if view_fingerprint(&view)? != self.after_view {
+            return Err(CatalogError::Corrupt("索引欠账原恢复目录指纹不同"));
+        }
+        Ok(view)
+    }
+
+    fn validate_base(
+        &self,
+        evidence: &DurableBodyEvidence,
+        verified: ActiveIndexIdentity,
+        base: &LtfsIndex,
+    ) -> Result<()> {
         self.validate(evidence)?;
         let original = &evidence.admission;
         if verified != original.index
             || base.incremental != verified.incremental
-            || view_fingerprint(base)? != self.base_view
             || base.volume_uuid != original.index.volume_uuid
             || base.generation != original.index.generation
             || base.self_location != original.index.location
@@ -288,6 +341,13 @@ impl IndexDebt {
         {
             return Err(CatalogError::Invalid("索引欠账基线或 UID 水位不符"));
         }
+        Ok(())
+    }
+
+    // Both callers validate the base first. Fresh capture computes the two
+    // fingerprints and compares the reconstruction to the exact staged view.
+    // Persisted replay separately verifies both fingerprints.
+    fn replay_delta(&self, base: &LtfsIndex) -> Result<LtfsIndex> {
         let mut view = base.clone();
         let mut directory = &mut view.root;
         let mut new_uids = Vec::new();
@@ -337,9 +397,6 @@ impl IndexDebt {
         }
         directory.files.push(self.file.clone());
         view.highest_file_uid = self.after_uid;
-        if view_fingerprint(&view)? != self.after_view {
-            return Err(CatalogError::Corrupt("索引欠账原恢复目录指纹不同"));
-        }
         Ok(view)
     }
 
@@ -424,6 +481,33 @@ impl IndexDebt {
         Ok(())
     }
 
+    /// Verify the exact terminal and original receipt without re-entering the
+    /// full group lookup through upload_receipts::retained_at.
+    pub(super) async fn require_receipt_at(
+        &self,
+        tr: &Transaction,
+        evidence: &DurableBodyEvidence,
+        version: u64,
+        barcode: &str,
+    ) -> Result<()> {
+        let (op, terminal) = evidence.deferred_terminal(version);
+        let attributes = NodeAttributes::from_file(&self.file)?;
+        let len = attributes.bytes().ok_or(CatalogError::Incomplete)?.len();
+        let manifest = AttributeManifest {
+            digest: attributes.digest(),
+            len: len as u32,
+            chunks: len.div_ceil(CHUNK_SIZE) as u16,
+        };
+        let (saved, receipt) = tokio::join!(
+            tr.get(&op, false),
+            upload_receipts::require_at(tr, &evidence.receipt, barcode, manifest),
+        );
+        if saved?.as_deref() != Some(terminal.as_slice()) {
+            return Err(CatalogError::Corrupt("延迟正文原请求成功回执不同"));
+        }
+        receipt
+    }
+
     // Experimental single-member logical publication. The original Q and
     // volume-range claim remain held until a future checkpoint settles them;
     // no second append or ordinary S4 recovery is authorized by this method.
@@ -463,11 +547,6 @@ impl IndexDebt {
             receipt.file_id,
             receipt.copy_id,
         );
-        let op = op_key(namespace, receipt.request_epoch, receipt.operation_id);
-        let mut terminal =
-            requests::terminal_value(&receipt_fingerprint(receipt), Some(copy.version));
-        terminal[0] = 2; // Explicit experimental deferred success; ordinary decoders reject.
-        terminal.extend_from_slice(&cancellation_fingerprint(intent));
         let node_bytes = encode_node(&Node {
             kind: NodeKind::File,
             directory_version: None,
@@ -523,39 +602,17 @@ impl IndexDebt {
                     return Err(CatalogError::Corrupt("延迟正文原发布逻辑记录缺失或不同"));
                 }
             }
-            let terminal_saved = tr.get(&op, false).await?.ok_or(CatalogError::Incomplete)?;
-            if terminal_saved.as_ref() != terminal {
-                return Err(CatalogError::Corrupt("延迟正文原请求成功回执不同"));
-            }
-            let binding = body_layouts::binding_at(tr, namespace, receipt.file_id, receipt.copy_id)
-                .await?
-                .ok_or(CatalogError::Incomplete)?;
-            if !binding.matches_deferred(&source)?
-                || !body_layouts::has_required_copy_at(
-                    tr,
-                    namespace,
-                    receipt.file_id,
-                    receipt.copy_id,
-                )
-                .await?
-            {
-                return Err(CatalogError::Corrupt("延迟正文原发布布局缺失或不同"));
-            }
-            body_layouts::require_deferred_digests_at(tr, &binding, &digests).await?;
-            let len = attributes.bytes().ok_or(CatalogError::Incomplete)?.len();
-            upload_receipts::require_at(
+            self.require_receipt_at(tr, evidence, copy.version, &placement.barcode)
+                .await?;
+            body_layouts::deferred_layout_at(
                 tr,
-                receipt,
-                &placement.barcode,
-                AttributeManifest {
-                    digest: attributes.digest(),
-                    len: len as u32,
-                    chunks: len.div_ceil(CHUNK_SIZE) as u16,
-                },
+                &source,
+                body_layouts::DeferredLayoutAction::Require,
             )
             .await?;
             return Ok(PublishOutcome::AlreadyApplied(copy.version));
         }
+        let (op, terminal) = evidence.deferred_terminal(copy.version);
         // For a new publication this check also authorizes the exact original
         // replica member request. A receipt-backed replay above remains valid
         // after its parent archive has reached a terminal state.
@@ -608,8 +665,8 @@ impl IndexDebt {
             upload_receipts::prepare_at(tr, receipt, permit, &placement.barcode, attributes, false)
                 .await?
                 .ok_or(CatalogError::Incomplete)?;
-        let binding = body_layouts::stage_deferred_layout_at(tr, &source).await?;
-        body_layouts::require_deferred_digests_at(tr, &binding, &digests).await?;
+        body_layouts::deferred_layout_at(tr, &source, body_layouts::DeferredLayoutAction::Stage)
+            .await?;
         source.register_publication_at(tr).await?;
         original_receipt.apply(tr);
         for (key, value) in logical_rows {
@@ -672,7 +729,14 @@ fn digest_root(receipt: &CommitReceipt, digests: &[[u8; 32]]) -> Result<[u8; 32]
 // Fingerprint the complete materialized logical base in a streaming fashion.
 // This is distinct from the verified physical XML/construct SHA in the
 // original admission. Neither can be substituted for the other.
+#[cfg(test)]
+thread_local! {
+    static VIEW_FINGERPRINT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn view_fingerprint(index: &LtfsIndex) -> Result<[u8; 32]> {
+    #[cfg(test)]
+    VIEW_FINGERPRINT_CALLS.with(|calls| calls.set(calls.get() + 1));
     let loc =
         |location: crate::ltfs::index::IndexLocation| (location.partition, location.start_block);
     let mut hash = Sha256::new();
@@ -724,6 +788,22 @@ pub(crate) struct PreparedDeferredMember {
     evidence: DurableBodyEvidence,
     debt: IndexDebt,
     digests: body_layouts::VerifiedDeferredDigests,
+}
+
+async fn require_segments_at(
+    tr: &Transaction,
+    admissions: &[&BodyAppendAdmission],
+    members: &[PreparedDeferredMember],
+) -> Result<()> {
+    let proofs = segment_proof::load_at(tr, admissions).await?;
+    if members
+        .iter()
+        .zip(&proofs)
+        .any(|(member, proof)| member.digests.segment_seal != proof.seal)
+    {
+        return Err(CatalogError::Corrupt("延迟正文分段证明与上传时不同"));
+    }
+    Ok(())
 }
 
 impl PreparedDeferredMember {
@@ -832,10 +912,23 @@ pub(in crate::managed_catalog::reservation::body_admission) fn group_key(
     super::record_key_for(leader, GROUP_SUBTYPE)
 }
 
-fn encode_group_manifest(members: &[(&DurableBodyEvidence, &IndexDebt)]) -> Result<Vec<u8>> {
+pub(in crate::managed_catalog::reservation::body_admission) async fn group_manifest_exists(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+) -> Result<bool> {
+    Ok(!read_page(tr, &group_key(leader), None, 1, false)
+        .await?
+        .items
+        .is_empty())
+}
+
+fn encode_group_manifest(
+    members: &[(&DurableBodyEvidence, &IndexDebt)],
+    version: u8,
+) -> Result<Vec<u8>> {
     let aggregate = ordered_source_proof(members)?;
     let leader = &members[0].0.admission.original;
-    let mut payload = vec![1];
+    let mut payload = vec![version];
     payload.extend_from_slice(&(members.len() as u16).to_be_bytes());
     payload.extend_from_slice(&aggregate);
     for (evidence, debt) in members {
@@ -854,16 +947,57 @@ fn encode_group_manifest(members: &[(&DurableBodyEvidence, &IndexDebt)]) -> Resu
     Ok(raw)
 }
 
+fn build_group_manifest(
+    members: &[(&DurableBodyEvidence, &IndexDebt)],
+    format: DeferredManifestFormat,
+) -> Result<(Vec<u8>, paged_manifest::Rows)> {
+    let descriptors = members
+        .iter()
+        .map(|(evidence, debt)| Ok((&evidence.admission, debt.encode(evidence)?.len())))
+        .collect::<Result<Vec<_>>>()?;
+    let debt_bytes = descriptors.iter().try_fold(0usize, |total, (_, len)| {
+        total
+            .checked_add(*len)
+            .ok_or(CatalogError::Invalid("正文组欠账预算溢出"))
+    })?;
+    require_group_debt_budget(debt_bytes)?;
+    let key = group_key(
+        &members
+            .first()
+            .ok_or(CatalogError::Incomplete)?
+            .0
+            .admission
+            .original,
+    );
+    let manifest = encode_group_manifest(members, format.version())?;
+    let pages = if format.with_pages() {
+        paged_manifest::encode(&key, &manifest, &descriptors)?
+    } else {
+        Vec::new()
+    };
+    let manifest = if format == DeferredManifestFormat::AuthoritativePages {
+        paged_manifest::compact(&manifest, &pages)?
+    } else {
+        manifest
+    };
+    Ok((manifest, pages))
+}
+
 async fn store_group_manifest(
     tr: &Transaction,
-    members: &[(&DurableBodyEvidence, &IndexDebt)],
+    key: &[u8],
+    manifest: &[u8],
+    pages: &paged_manifest::Rows,
 ) -> Result<()> {
-    let key = group_key(&members[0].0.admission.original);
-    let encoded = encode_group_manifest(members)?;
-    if tr.get(&key, false).await?.is_some() {
+    // The original exact key and every companion key share this conflict
+    // range. An orphaned page cannot be silently replaced during sealing.
+    if !read_page(tr, key, None, 1, false).await?.items.is_empty() {
         return Err(CatalogError::Corrupt("原延迟正文组不可重复封存"));
     }
-    tr.set(&key, &encoded);
+    tr.set(key, manifest);
+    for (key, value) in pages {
+        tr.set(key, value);
+    }
     Ok(())
 }
 
@@ -871,7 +1005,18 @@ pub(super) async fn load_ordered_group(
     tr: &Transaction,
     leader: &ActiveFileIntent,
 ) -> Result<Option<Vec<(DurableBodyEvidence, IndexDebt)>>> {
-    let Some(manifest) = tr.get(&group_key(leader), false).await? else {
+    Ok(load_ordered_group_with_frontier(tr, leader)
+        .await?
+        .map(|(members, _)| members))
+}
+
+/// Load both group membership and verified frontier authority at one read version.
+pub(super) async fn load_ordered_group_with_frontier(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+) -> Result<Option<(Vec<(DurableBodyEvidence, IndexDebt)>, bool)>> {
+    let key = group_key(leader);
+    let Some((mut manifest, pages)) = paged_manifest::read_group_at(tr, &key).await? else {
         let member = IndexDebt::load_at(tr, leader).await?;
         if member
             .as_ref()
@@ -879,21 +1024,46 @@ pub(super) async fn load_ordered_group(
         {
             return Err(CatalogError::Corrupt("原延迟正文组缺少不可变成员清单"));
         }
-        return Ok(member.map(|member| vec![member]));
+        return Ok(member.map(|member| (vec![member], false)));
     };
     let corrupt = || CatalogError::Corrupt("原延迟正文组清单无效");
-    if manifest.len() < 67 || manifest[32] != 1 {
+    if manifest.len() < 67 {
         return Err(corrupt());
+    }
+    let version = manifest[32];
+    match version {
+        LEGACY_GROUP_MANIFEST => {}
+        FRONTIER_GROUP_MANIFEST if pages.is_empty() => {}
+        REQUIRED_PAGES_GROUP_MANIFEST if !pages.is_empty() => {}
+        AUTHORITATIVE_GROUP_MANIFEST => {
+            manifest = paged_manifest::expand(&key, &manifest, &pages)?;
+        }
+        _ => return Err(corrupt()),
     }
     let count =
         u16::from_be_bytes(manifest[33..35].try_into().expect("fixed group header")) as usize;
     if count == 0
-        || count > super::super::MAX_DEFERRED_GROUP_FILES
+        || count
+            > if version == AUTHORITATIVE_GROUP_MANIFEST {
+                super::super::MAX_PAGED_GROUP_FILES
+            } else {
+                super::super::MAX_DEFERRED_GROUP_FILES
+            }
         || manifest.len() != 67 + 56 * count
     {
         return Err(corrupt());
     }
+    let digest: [u8; 32] = Sha256::new()
+        .chain_update(GROUP_DOMAIN)
+        .chain_update(&key)
+        .chain_update(&manifest[32..])
+        .finalize()
+        .into();
+    if manifest[..32] != digest {
+        return Err(corrupt());
+    }
     let mut group = Vec::with_capacity(count);
+    let mut debt_lengths = Vec::with_capacity(count);
     for member in manifest[67..].chunks_exact(56) {
         let epoch = read_u64(member);
         let operation = uuid_from(&member[8..24])?;
@@ -920,7 +1090,9 @@ pub(super) async fn load_ordered_group(
             operation,
             &proof.ok_or(CatalogError::Incomplete)?,
         )?;
-        let debt = IndexDebt::decode(&proof, &debt.ok_or(CatalogError::Incomplete)?)?;
+        let debt_raw = debt.ok_or(CatalogError::Incomplete)?;
+        let debt = IndexDebt::decode(&proof, &debt_raw)?;
+        debt_lengths.push(debt_raw.len());
         if DeferredBodySource::from_evidence(&proof, &debt)?
             .proof
             .as_slice()
@@ -935,12 +1107,152 @@ pub(super) async fn load_ordered_group(
         .map(|(evidence, debt)| (evidence, debt))
         .collect::<Vec<_>>();
     if !group[0].0.admission.is_grouped()
+        || group[0].0.admission.paged_group != (version == AUTHORITATIVE_GROUP_MANIFEST)
         || group[0].0.admission.original != *leader
-        || encode_group_manifest(&refs)?.as_slice() != manifest.as_ref()
+        || encode_group_manifest(&refs, version)?.as_slice() != manifest.as_slice()
     {
         return Err(corrupt());
     }
-    Ok(Some(group))
+    if !pages.is_empty() {
+        let descriptors = group
+            .iter()
+            .zip(debt_lengths)
+            .map(|((evidence, _), len)| (&evidence.admission, len))
+            .collect::<Vec<_>>();
+        if paged_manifest::encode(&key, &manifest, &descriptors)? != pages {
+            return Err(CatalogError::Corrupt("分页正文组封存根或成员页不同"));
+        }
+    }
+    if group[0].0.admission.frontier_group && version != FRONTIER_GROUP_MANIFEST {
+        return Err(corrupt());
+    }
+    if version == FRONTIER_GROUP_MANIFEST {
+        frontier::require_at(tr, &refs).await?;
+    }
+    Ok(Some((group, version == FRONTIER_GROUP_MANIFEST)))
+}
+
+pub(super) async fn frontier_leaders_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+) -> Result<Vec<ActiveFileIntent>> {
+    frontier::leaders_at(tr, leader).await
+}
+
+pub(in crate::managed_catalog::reservation::body_admission) async fn require_frontier_append_at(
+    tr: &Transaction,
+    prior: &[&BodyAppendAdmission],
+    next: &BodyAppendAdmission,
+) -> Result<()> {
+    frontier::require_append_at(tr, prior, next).await
+}
+
+/// Proof of the exact last published group, bound to the original writer.
+pub(crate) struct PublishedDeferredGroup {
+    base: crate::ltfs::volume::CommittedIndexConstruct,
+    end: u64,
+    source: [u8; 32],
+    after: [u8; 32],
+    reservation: crate::scsi::reservation::ReservationKey,
+}
+impl PublishedDeferredGroup {
+    pub(crate) fn base(&self) -> crate::ltfs::volume::CommittedIndexConstruct {
+        self.base
+    }
+    pub(crate) fn body_end(&self) -> u64 {
+        self.end
+    }
+    pub(crate) fn source_proof(&self) -> [u8; 32] {
+        self.source
+    }
+    pub(crate) fn after_view(&self) -> [u8; 32] {
+        self.after
+    }
+    pub(crate) fn reservation(&self) -> crate::scsi::reservation::ReservationKey {
+        self.reservation
+    }
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn published_deferred_group(
+        &self,
+        leader: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) -> Result<PublishedDeferredGroup> {
+        let tr = self.db.create_trx()?;
+        volume_write_binding::require_deferred_checkpoint_writer_at(
+            &tr,
+            &leader.library_serial,
+            route,
+            epoch,
+            leader.volume_id,
+            reservation,
+        )
+        .await?;
+        let (members, has_frontier) = load_ordered_group_with_frontier(&tr, leader)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let first = &members[0].0.admission;
+        if !has_frontier
+            || !first.frontier_group
+            || first.route != route
+            || first.reservation != reservation
+            || leader.owner_epoch != epoch
+            || frontier::leaders_at(&tr, leader).await? != vec![leader.clone()]
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        let refs = members
+            .iter()
+            .map(|(proof, debt)| (proof, debt))
+            .collect::<Vec<_>>();
+        require_checkpoint_groups_at(
+            &tr,
+            &[members.iter().map(|(proof, _)| &proof.admission).collect()],
+        )
+        .await?;
+        let window = requests::window(&tr, leader.namespace).await?;
+        for (proof, debt) in &refs {
+            checkpoint::require_published_at(&tr, proof, debt, leader.namespace, Some(window))
+                .await?;
+        }
+        let index = first.index;
+        first
+            .require_current(
+                &tr,
+                leader,
+                active_volume::observed_at(&tr, &leader.library_serial, leader.volume_id)
+                    .await?
+                    .1,
+            )
+            .await?;
+        if tr
+            .get(&super::record_key_for(leader, 13), false)
+            .await?
+            .is_some()
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        Ok(PublishedDeferredGroup {
+            base: crate::ltfs::volume::CommittedIndexConstruct {
+                volume_uuid: index.volume_uuid,
+                generation: index.generation,
+                location: index.location,
+                sha256: index.sha256,
+                incremental: index.incremental,
+            },
+            end: members.last().unwrap().0.admission.end_block,
+            source: ordered_source_proof(&refs)?,
+            after: members.last().unwrap().1.after_view,
+            reservation,
+        })
+    }
+}
+
+pub(super) fn retire_frontier_at(tr: &Transaction, intent: &ActiveFileIntent) {
+    frontier::retire_at(tr, intent);
 }
 
 pub(super) fn require_same_group(
@@ -1043,12 +1355,97 @@ impl ManagedCatalog {
         volume: &mut LtfsVolume<'_>,
         members: &[PreparedDeferredMember],
     ) -> crate::error::Result<()> {
+        self.register_deferred_group_with_manifest(volume, members, DeferredManifestFormat::Legacy)
+            .await
+    }
+
+    /// Stage immutable membership rows before issuing the body barrier. Each
+    /// retryable transaction writes at most eight rows and checks the original
+    /// group reservations and writer. There is no physical side effect in
+    /// the retry closure. The sealed exact manifest is still absent.
+    async fn stage_manifest_pages(
+        &self,
+        members: &[PreparedDeferredMember],
+        rows: &paged_manifest::Rows,
+        count: usize,
+    ) -> Result<()> {
+        let first = &members.first().ok_or(CatalogError::Incomplete)?.evidence;
+        if !first.admission.paged_group || count > rows.len() {
+            return Err(CatalogError::Invalid("原正文组暂存版本或页数不同"));
+        }
+        let key = group_key(&first.admission.original);
+        let admissions = members
+            .iter()
+            .map(|member| &member.evidence.admission)
+            .collect::<Vec<_>>();
+        const STAGED_ROWS_PER_TRANSACTION: usize = 8;
+        for start in (0..count).step_by(STAGED_ROWS_PER_TRANSACTION) {
+            let end = (start + STAGED_ROWS_PER_TRANSACTION).min(count);
+            let key = &key;
+            let admissions = &admissions;
+            self.db
+                .run(|tr, _| async move {
+                    use foundationdb::options::TransactionOption;
+                    tr.set_option(TransactionOption::Timeout(2000))?;
+                    tr.set_option(TransactionOption::RetryLimit(3))?;
+                    let result = async {
+                        super::super::require_exact_group_at(&tr, admissions).await?;
+                        first.require_registration_at(&tr).await?;
+                        let staged =
+                            paged_manifest::require_staged_prefix_at(&tr, key, rows).await?;
+                        if staged < start {
+                            return Err(CatalogError::Corrupt("原分页正文组暂存页缺失"));
+                        }
+                        for (key, value) in rows.iter().take(end).skip(staged) {
+                            tr.set(key, value);
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    requests::retry_result(result)
+                })
+                .await??;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::managed_catalog) async fn fixture_stage_deferred_manifest(
+        &self,
+        members: &[PreparedDeferredMember],
+        count: usize,
+    ) -> Result<paged_manifest::Rows> {
+        let refs = members
+            .iter()
+            .map(|member| (&member.evidence, &member.debt))
+            .collect::<Vec<_>>();
+        let (_, rows) = build_group_manifest(&refs, DeferredManifestFormat::AuthoritativePages)?;
+        self.stage_manifest_pages(members, &rows, count).await?;
+        let tr = self.db.create_trx()?;
+        let key = group_key(&members[0].evidence.admission.original);
+        let stored = paged_manifest::require_staged_prefix_at(&tr, &key, &rows).await?;
+        Ok(rows[..stored].to_vec())
+    }
+
+    pub(crate) async fn register_deferred_group_with_manifest(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        members: &[PreparedDeferredMember],
+        format: DeferredManifestFormat,
+    ) -> crate::error::Result<()> {
         let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
         let first = members
             .first()
             .ok_or_else(|| catalog(CatalogError::Incomplete))?;
         let reservation = first.evidence.admission.reservation;
         let result = async {
+            if first.evidence.admission.paged_group
+                != (format == DeferredManifestFormat::AuthoritativePages)
+            {
+                return Err(catalog(CatalogError::Invalid(
+                    "正文组准入版本与封存格式不同",
+                )));
+            }
             #[cfg(not(test))]
             if !volume.supports_deferred_execution() {
                 return Err(crate::error::TapeError::Refused {
@@ -1065,7 +1462,7 @@ impl ManagedCatalog {
             let end = last.evidence.admission.end_block;
             if !first.evidence.admission.is_grouped()
                 || base != volume.committed_index_construct().into()
-                || first.debt.base_view != view_fingerprint(volume.index()).map_err(catalog)?
+                || first.debt.base_view != volume.deferred_group_base_view()?
                 || last.debt.after_view
                     != view_fingerprint(volume.staged_index()).map_err(catalog)?
                 || volume.append_position() != end
@@ -1078,7 +1475,6 @@ impl ManagedCatalog {
                 .iter()
                 .map(|(evidence, _)| &evidence.admission)
                 .collect::<Vec<_>>();
-            let mut debt_bytes = 0usize;
             let tr = self
                 .db
                 .create_trx()
@@ -1087,6 +1483,16 @@ impl ManagedCatalog {
             super::super::require_exact_group_at(&tr, &admissions)
                 .await
                 .map_err(catalog)?;
+            require_segments_at(&tr, &admissions, members)
+                .await
+                .map_err(catalog)?;
+            if format != DeferredManifestFormat::AuthoritativePages
+                && group_manifest_exists(&tr, &first.evidence.admission.original)
+                    .await
+                    .map_err(catalog)?
+            {
+                return Err(catalog(CatalogError::Corrupt("原延迟正文组已有封存记录")));
+            }
             for member in members {
                 member
                     .evidence
@@ -1100,14 +1506,24 @@ impl ManagedCatalog {
                 {
                     return Err(catalog(CatalogError::Invalid("原正文组已有持久证明")));
                 }
-                debt_bytes = debt_bytes
-                    .checked_add(member.debt.encode(&member.evidence).map_err(catalog)?.len())
-                    .ok_or_else(|| catalog(CatalogError::Invalid("正文组欠账预算溢出")))?;
             }
-            if debt_bytes > 4 << 20 {
-                return Err(catalog(CatalogError::Invalid("正文组欠账超出事务预算")));
+            if first.evidence.admission.frontier_group && format != DeferredManifestFormat::Frontier
+            {
+                return Err(catalog(CatalogError::Invalid("前沿原组须使用对应清单")));
             }
+            if format == DeferredManifestFormat::Frontier {
+                frontier::require_new_at(&tr, &refs)
+                    .await
+                    .map_err(catalog)?;
+            }
+            let key = group_key(&first.evidence.admission.original);
+            let (manifest, pages) = build_group_manifest(&refs, format).map_err(catalog)?;
             drop(tr);
+            if format == DeferredManifestFormat::AuthoritativePages {
+                self.stage_manifest_pages(members, &pages, pages.len())
+                    .await
+                    .map_err(catalog)?;
+            }
             volume.persist_original_body_append(reservation, end)?;
             volume.retain_deferred_body_attempt(reservation);
             let tr = self
@@ -1118,6 +1534,9 @@ impl ManagedCatalog {
             super::super::require_exact_group_at(&tr, &admissions)
                 .await
                 .map_err(catalog)?;
+            require_segments_at(&tr, &admissions, members)
+                .await
+                .map_err(catalog)?;
             for member in members {
                 member
                     .debt
@@ -1125,7 +1544,24 @@ impl ManagedCatalog {
                     .await
                     .map_err(catalog)?;
             }
-            store_group_manifest(&tr, &refs).await.map_err(catalog)?;
+            if format == DeferredManifestFormat::AuthoritativePages {
+                if paged_manifest::require_staged_prefix_at(&tr, &key, &pages)
+                    .await
+                    .map_err(catalog)?
+                    != pages.len()
+                {
+                    return Err(catalog(CatalogError::Incomplete));
+                }
+                tr.set(&key, &manifest);
+            } else {
+                store_group_manifest(&tr, &key, &manifest, &pages)
+                    .await
+                    .map_err(catalog)?;
+            }
+            if format == DeferredManifestFormat::Frontier {
+                frontier::register_at(&tr, &refs).await.map_err(catalog)?;
+            }
+            segment_proof::clear_at(&tr, &first.evidence.admission.original);
             tr.commit()
                 .await
                 .map_err(foundationdb::FdbError::from)
@@ -1182,10 +1618,6 @@ impl ManagedCatalog {
             attrs.push(value);
         }
         let tr = self.db.create_trx()?;
-        let current = load_ordered_group(&tr, leader)
-            .await?
-            .ok_or(CatalogError::Incomplete)?;
-        require_same_group(members, &current)?;
         let mut published = 0;
         for (evidence, debt) in members {
             let source = DeferredBodySource::from_evidence(evidence, debt)?;
@@ -1196,7 +1628,29 @@ impl ManagedCatalog {
         if published != 0 && published != members.len() {
             return Err(CatalogError::Corrupt("原延迟正文组仅发布部分成员"));
         }
-        if published == 0 && members[0].0.admission.is_grouped() {
+        let first = &members.first().ok_or(CatalogError::Incomplete)?.0;
+        let (current, has_frontier) = if published != 0 && first.admission.is_grouped() {
+            // Check the same live reservations (or settlement history) as a
+            // lost-reply query, even if a sibling's original claim vanished.
+            let request = leader.request();
+            let attempt = active_file_attempt_at(&tr, &request).await?;
+            let mut confirmed =
+                confirmed_group_at(&tr, &request, &first.receipt, attempt.as_ref()).await?;
+            // A completed common checkpoint proves both original groups.
+            // The original publication response still covers only its own
+            // immutable members, even when the physical history is shared.
+            if attempt.is_none() && first.admission.frontier_group {
+                require_historical_publications_at(&tr, &confirmed).await?;
+                confirmed.retain(|(proof, _)| proof.admission.batch == first.admission.batch);
+            }
+            (confirmed, false)
+        } else {
+            load_ordered_group_with_frontier(&tr, leader)
+                .await?
+                .ok_or(CatalogError::Incomplete)?
+        };
+        require_same_group(members, &current)?;
+        if published == 0 && first.admission.is_grouped() {
             super::super::require_exact_group_at(
                 &tr,
                 &members
@@ -1218,6 +1672,13 @@ impl ManagedCatalog {
                 return Err(CatalogError::Incomplete);
             }
             outcomes.push(outcome);
+        }
+        if published == 0 && has_frontier {
+            let refs = members
+                .iter()
+                .map(|(evidence, debt)| (evidence, debt))
+                .collect::<Vec<_>>();
+            frontier::publish_at(&tr, &refs).await?;
         }
         // All member publications share one FDB transaction; a failure cannot
         // expose a prefix of the group.
@@ -1344,6 +1805,62 @@ impl ManagedCatalog {
         Ok(())
     }
 
+    pub(in crate::managed_catalog) async fn fixture_paged_group_rows(
+        &self,
+        intent: &ActiveFileIntent,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let tr = self.db.create_trx()?;
+        Ok(paged_manifest::read_group_at(&tr, &group_key(intent))
+            .await?
+            .ok_or(CatalogError::Incomplete)?
+            .1)
+    }
+
+    pub(in crate::managed_catalog) async fn fixture_group_frontier(
+        &self,
+        intent: &ActiveFileIntent,
+    ) -> Result<Option<Vec<u8>>> {
+        let tr = self.db.create_trx()?;
+        Ok(tr
+            .get(&frontier::group_key(intent), false)
+            .await?
+            .map(|raw| raw.to_vec()))
+    }
+
+    pub(in crate::managed_catalog) async fn fixture_live_frontier(
+        &self,
+        intent: &ActiveFileIntent,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let tr = self.db.create_trx()?;
+        let key = live_frontier_key(intent.namespace, intent.volume_id);
+        Ok(tr.get(&key, false).await?.map(|raw| (key, raw.to_vec())))
+    }
+
+    pub(in crate::managed_catalog) async fn fixture_group_manifest_version(
+        &self,
+        intent: &ActiveFileIntent,
+    ) -> Result<u8> {
+        let tr = self.db.create_trx()?;
+        let raw = tr
+            .get(&group_key(intent), false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        raw.get(32)
+            .copied()
+            .ok_or(CatalogError::Corrupt("原延迟正文组格式缺失"))
+    }
+
+    pub(in crate::managed_catalog) async fn fixture_validate_group_manifest(
+        &self,
+        intent: &ActiveFileIntent,
+    ) -> Result<usize> {
+        let tr = self.db.create_trx()?;
+        Ok(load_ordered_group(&tr, intent)
+            .await?
+            .ok_or(CatalogError::Incomplete)?
+            .len())
+    }
+
     pub(in crate::managed_catalog) async fn fixture_toggle_group_manifest(
         &self,
         intent: &ActiveFileIntent,
@@ -1467,6 +1984,14 @@ impl ManagedCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_debt_budget_has_an_independent_four_mib_limit() {
+        assert!(require_group_debt_budget(4 * 1024 * 1024 - 1).is_ok());
+        assert!(require_group_debt_budget(4 * 1024 * 1024).is_ok());
+        assert!(require_group_debt_budget(4 * 1024 * 1024 + 1).is_err());
+    }
+
     use crate::ltfs::mkltfs::{MkltfsOptions, mkltfs};
     use crate::scsi::onboarding_test_fixture::{SimCartridge, SimLibrary};
     use crate::scsi::reservation::{ReservationKey, fence};
@@ -1515,12 +2040,31 @@ mod tests {
             .require_written(&volume, &path, &prepared.receipt)
             .unwrap();
         let (evidence, debt) = IndexDebt::confirm(written, &mut volume, &digests).unwrap();
+        let before = VIEW_FINGERPRINT_CALLS.with(std::cell::Cell::get);
+        let captured = IndexDebt::capture(
+            &evidence,
+            admission.index,
+            volume.index(),
+            volume.staged_index(),
+            &digests,
+        )
+        .unwrap();
+        assert_eq!(captured, debt);
+        assert_eq!(
+            VIEW_FINGERPRINT_CALLS.with(std::cell::Cell::get) - before,
+            2
+        );
         let bytes = debt.encode(&evidence).unwrap();
         assert_ne!(key_for(&intent), evidence.key());
         let decoded = IndexDebt::decode(&evidence, &bytes).unwrap();
+        let before = VIEW_FINGERPRINT_CALLS.with(std::cell::Cell::get);
         let replayed = decoded
             .replay(&evidence, admission.index, volume.index())
             .unwrap();
+        assert_eq!(
+            VIEW_FINGERPRINT_CALLS.with(std::cell::Cell::get) - before,
+            2
+        );
         assert_eq!(replayed.root, volume.staged_index().root);
         assert_eq!(
             replayed.highest_file_uid,
@@ -1749,13 +2293,14 @@ mod tests {
     #[test]
     fn ordered_body_recovery_requires_complete_tail_and_each_member_digest() {
         use crate::scsi::cdb::opcode;
-        for case in 0..7 {
+        for case in 0..8 {
             let library = SimLibrary::new(1, 2, 1);
             library
                 .insert_cartridge(SimCartridge::blank("D00006L8", 8 << 30), 0)
                 .unwrap();
             library.load_into_drive("D00006L8", 0).unwrap();
             let device = library.drive(0);
+            device.fixture_set_execution_guard(Some((4, 3)));
             mkltfs(&device, &MkltfsOptions::default()).unwrap();
             let reservation = ReservationKey::new(1, 1);
             fence(&device, reservation).unwrap();
@@ -1790,11 +2335,14 @@ mod tests {
                 }
                 _ => {}
             }
-            if case == 6 {
+            if matches!(case, 6 | 7) {
                 device.inject(crate::scsi::onboarding_test_fixture::Fault {
                     opcode: opcode::READ_6,
-                    action:
-                        crate::scsi::onboarding_test_fixture::FaultAction::InvalidateMediumEvidence,
+                    action: if case == 6 {
+                        crate::scsi::onboarding_test_fixture::FaultAction::InvalidateMediumEvidence
+                    } else {
+                        crate::scsi::onboarding_test_fixture::FaultAction::InvalidateGuardedLane
+                    },
                     after: 2,
                     remaining: 1,
                 });
@@ -1838,7 +2386,7 @@ mod tests {
             } else {
                 assert!(result.is_err());
                 assert!(!commands.contains(&opcode::WRITE_FILEMARKS_6));
-                if !matches!(case, 3 | 6) {
+                if !matches!(case, 3 | 6 | 7) {
                     assert!(!commands.contains(&opcode::READ_6));
                     assert!(!commands.contains(&opcode::LOCATE_16));
                 }
@@ -1864,6 +2412,7 @@ mod tests {
             VciUa,
             MountUa,
             IpLag,
+            IpLagLane,
         }
         for case in [
             Case::Success,
@@ -1877,6 +2426,7 @@ mod tests {
             Case::VciUa,
             Case::MountUa,
             Case::IpLag,
+            Case::IpLagLane,
         ] {
             let library = SimLibrary::new(1, 2, 1);
             library
@@ -1884,6 +2434,9 @@ mod tests {
                 .unwrap();
             library.load_into_drive("D00004L8", 0).unwrap();
             let device = library.drive(0);
+            if case == Case::IpLagLane {
+                device.fixture_set_execution_guard(Some((4, 3)));
+            }
             mkltfs(&device, &MkltfsOptions::default()).unwrap();
             let reservation = ReservationKey::new(1, 1);
             fence(&device, reservation).unwrap();
@@ -2046,7 +2599,7 @@ mod tests {
                 assert_eq!(volume.recovery().dp.eod, admission.end_block);
                 continue;
             }
-            if case == Case::IpLag {
+            if matches!(case, Case::IpLag | Case::IpLagLane) {
                 device.inject(Fault {
                     opcode: crate::scsi::cdb::opcode::LOCATE_16,
                     action: FaultAction::CheckCondition {
@@ -2071,6 +2624,44 @@ mod tests {
                     plan.description().clone(),
                     takeover,
                 );
+                if case == Case::IpLagLane {
+                    use crate::scsi::cdb::opcode;
+                    device.inject(Fault {
+                        opcode: opcode::READ_6,
+                        action: FaultAction::InvalidateGuardedLane,
+                        after: 2,
+                        remaining: 1,
+                    });
+                    let before_commands = device.command_log().len();
+                    assert!(
+                        volume
+                            .recover_completed_deferred_checkpoint(&recorded)
+                            .is_err()
+                    );
+                    assert!(device.command_log()[before_commands..].iter().all(
+                        |command| !matches!(
+                            *command,
+                            opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
+                        )
+                    ));
+                    drop(volume);
+                    let replacement = library.drive(0);
+                    replacement.fixture_set_execution_guard(Some((4, 3)));
+                    let mut recovered =
+                        LtfsVolume::mount_for_deferred_recovery(&replacement, takeover).unwrap();
+                    assert_eq!(
+                        recovered
+                            .recover_completed_deferred_checkpoint(&recorded)
+                            .unwrap()
+                            .description(),
+                        plan.description()
+                    );
+                    assert_eq!(
+                        library.cartridge("D00004L8").unwrap().partitions[1].objects,
+                        before.partitions[1].objects
+                    );
+                    continue;
+                }
                 let receipt = volume
                     .recover_completed_deferred_checkpoint(&recorded)
                     .unwrap();

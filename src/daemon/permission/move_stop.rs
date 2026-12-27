@@ -169,9 +169,12 @@ mod tests {
             let path = FcPrNexus::read(&lib.changer_as(1)).unwrap();
             io.fence_nexus = Some(path);
             let cdb = cdb::move_medium(0, 1004, 1);
-            let pre = io.begin_command(&cdb, 300_000, None).unwrap().unwrap();
+            let pre = io
+                .begin_command(&cdb, 300_000, None, None)
+                .unwrap()
+                .unwrap();
             let more = (fault == "other-command")
-                .then(|| io.begin_command(&[0x12; 6], 10_000, None).unwrap());
+                .then(|| io.begin_command(&[0x12; 6], 10_000, None, None).unwrap());
             let alias =
                 (fault == "alternate").then(|| io.for_same_device(Box::new(lib.changer_as(1))));
             if fault == "lost" {
