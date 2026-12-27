@@ -822,30 +822,42 @@ impl ManagedCatalog {
     ) -> Result<()> {
         let expected = members.iter().collect::<Vec<_>>();
         body_admission::validate_ordered_group(&expected)?;
-        let tr = self.db.create_trx()?;
-        body_admission::require_initial_group_at(&tr, &expected).await?;
-        body_admission::require_frontier_append_tail_at(&tr, &expected).await?;
-        members[0].require_no_segments_at(&tr).await?;
-        for member in members {
-            let intent = member.original();
-            validate_active_file_intent(intent)?;
-            if !member.is_grouped()
-                || Self::reserve_active_file_at(
-                    &tr,
-                    intent,
-                    control::reclaim::ReclaimProtocolContext::Single,
-                    Some(member),
-                    true,
-                )
-                .await?
-                    != PublishOutcome::Registered
-            {
-                return Err(CatalogError::PoolBusy);
+        let mut tr = self.db.create_trx()?;
+        let mut retries = 0;
+        loop {
+            body_admission::require_initial_group_at(&tr, &expected).await?;
+            body_admission::require_frontier_append_tail_at(&tr, &expected).await?;
+            members[0].require_no_segments_at(&tr).await?;
+            for member in members {
+                let intent = member.original();
+                validate_active_file_intent(intent)?;
+                if !member.is_grouped()
+                    || Self::reserve_active_file_at(
+                        &tr,
+                        intent,
+                        control::reclaim::ReclaimProtocolContext::Single,
+                        Some(member),
+                        true,
+                    )
+                    .await?
+                        != PublishOutcome::Registered
+                {
+                    return Err(CatalogError::PoolBusy);
+                }
+            }
+            body_admission::require_exact_group_at(&tr, &expected).await?;
+            match tr.commit().await {
+                Ok(_) => return Ok(()),
+                // Parallel members update the same original parent permit row.
+                // Only a proven noncommit may be retried; the exact group has
+                // not issued any media command, and all gates are rechecked.
+                Err(error) if error.is_retryable_not_committed() && retries < 3 => {
+                    retries += 1;
+                    tr = error.on_error().await?;
+                }
+                Err(error) => return Err(foundationdb::FdbError::from(error).into()),
             }
         }
-        body_admission::require_exact_group_at(&tr, &expected).await?;
-        tr.commit().await.map_err(foundationdb::FdbError::from)?;
-        Ok(())
     }
 
     /// Extend only an exact open original group at a file boundary. A lost

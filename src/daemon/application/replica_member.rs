@@ -251,25 +251,15 @@ impl<'a> MemberWriter<'a> {
             return Err(MemberError::Invalid("原成员缺少 SHA-256".into()));
         };
         if direct {
-            #[cfg(feature = "hardware-fault-tests")]
-            let enabled =
-                crate::daemon::media_write::deferred_experiment_enabled(destination.owner.volume)
-                    && crate::daemon::media_write::deferred_put_name_selected(
-                        destination.owner.volume,
-                        upload
-                            .spec
-                            .path
-                            .strip_prefix(b"/")
-                            .unwrap_or(&upload.spec.path),
-                    )
-                    && upload.spec.size != 0
-                    && upload
-                        .spec
-                        .size
-                        .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
-                    && upload.spec.size <= crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES;
-            #[cfg(not(feature = "hardware-fault-tests"))]
-            let enabled = false;
+            let enabled = crate::daemon::media_write::deferred_put_name_selected(
+                destination.owner.volume,
+                upload
+                    .spec
+                    .path
+                    .strip_prefix(b"/")
+                    .unwrap_or(&upload.spec.path),
+            ) && upload.spec.size
+                <= crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES;
             if !enabled {
                 return Err(MemberError::Unavailable(
                     "原副本直写卷或正文条件不满足".into(),
@@ -413,7 +403,14 @@ impl<'a> MemberWriter<'a> {
             let result = result.map_err(|_| MemberError::Indeterminate)?;
             match result {
                 Ok(_) => received.map_err(|error| MemberError::Invalid(error.to_string())),
-                Err(ReadError::Lost(_)) => Err(MemberError::Indeterminate),
+                Err(ReadError::Lost(detail)) => {
+                    log::warn!(
+                        "原副本写带结果待确认 operation={} pool={}：{detail}",
+                        member.archive,
+                        member.pool
+                    );
+                    Err(MemberError::Indeterminate)
+                }
                 Err(error) => Err(MemberError::Unavailable(error.to_string())),
             }
         });

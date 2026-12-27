@@ -1124,14 +1124,56 @@ async fn run_queued_read_plans_require_current_identity_and_exact_layout(large: 
             c.fixture_publish_deferred_body(&intent).await.unwrap(),
             PublishOutcome::AlreadyApplied(1)
         );
-        c.fixture_remove_deferred_digest_page(&intent)
+        // Published large-object pages must still authenticate before
+        // either sealing a checkpoint or touching the device during recovery.
+        // A simulated empty drive makes any erroneous device access visible.
+        let library = crate::scsi::onboarding_test_fixture::SimLibrary::new(1, 2, 1);
+        let device = library.drive(0);
+        let reservation = owner.claim.reservation();
+        let assert_bad_checkpoint = || async {
+            assert!(matches!(
+                c.checkpoint_published_deferred_body(&intent, route, epoch, reservation, &device)
+                    .await,
+                Err(crate::error::TapeError::Catalog(ref reason))
+                    if reason.contains("大对象原范围摘要页缺失、冲突或顺序无效")
+            ));
+            assert!(device.command_log().is_empty());
+            assert!(matches!(
+                c.fixture_seal_deferred_full_checkpoint(&intent, route, epoch, reservation)
+                    .await,
+                Err(CatalogError::Corrupt(
+                    "大对象原范围摘要页缺失、冲突或顺序无效"
+                ))
+            ));
+        };
+        c.fixture_toggle_deferred_digest_page(&intent)
             .await
             .unwrap();
+        assert_bad_checkpoint().await;
+        c.fixture_toggle_deferred_digest_page(&intent)
+            .await
+            .unwrap();
+        use crate::managed_catalog::body_layouts::paged_digests;
+        let page_key =
+            paged_digests::fixture_page_key(binding, paged_digests::page_count(spec.size) - 1)
+                .unwrap();
+        let tr = c.db.create_trx().unwrap();
+        let saved_page = tr.get(&page_key, false).await.unwrap().unwrap();
+        tr.clear(&page_key);
+        tr.commit().await.unwrap();
         assert!(
             c.read_range_checksums(binding, spec.size - 1, spec.size)
                 .await
                 .is_err()
         );
+        assert_bad_checkpoint().await;
+        // Only the fixture restores these exact saved bytes.
+        let tr = c.db.create_trx().unwrap();
+        tr.set(&page_key, &saved_page);
+        tr.commit().await.unwrap();
+        c.fixture_seal_deferred_full_checkpoint(&intent, route, epoch, reservation)
+            .await
+            .unwrap();
         std::fs::remove_dir_all(root).unwrap();
         return;
     }
@@ -8608,14 +8650,49 @@ fn direct_replica_members_publish_parent_only_after_both_and_recover_deferred_in
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(Box::pin(run_direct_replica_members()))
+                .block_on(Box::pin(run_direct_replica_members(false, false)))
         })
         .unwrap()
         .join()
         .unwrap();
 }
 
-async fn run_direct_replica_members() {
+#[cfg(not(feature = "hardware-fault-tests"))]
+#[test]
+#[ignore = "isolated FDB and actual native/S3 replica PUT on simulated drives"]
+fn ordinary_replica_http_and_s3_publish_only_original_member_proofs() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(Box::pin(run_direct_replica_members(true, false)))
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+#[ignore = "isolated FDB; synthetic large member proof pages"]
+fn large_replica_parent_requires_complete_original_digest_pages() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(Box::pin(run_direct_replica_members(false, true)))
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn run_direct_replica_members(api: bool, large: bool) {
     use crate::ltfs::{
         mkltfs::{MkltfsOptions, mkltfs},
         volume::LtfsVolume,
@@ -8645,7 +8722,11 @@ async fn run_direct_replica_members() {
             .insert_cartridge(SimCartridge::blank(barcode, 8 << 30), 0)
             .unwrap();
         library.load_into_drive(barcode, 0).unwrap();
-        let device = library.drive(0);
+        let device = if api {
+            library.drive_as(0, 1)
+        } else {
+            library.drive(0)
+        };
         device.fixture_set_execution_guard(Some((101, 42)));
         let volume_id = mkltfs(&device, &MkltfsOptions::default()).unwrap();
         let owner = DriveReadOwner {
@@ -8706,8 +8787,16 @@ async fn run_direct_replica_members() {
             Record {
                 claim: owner.claim,
                 phase: Phase::Reading { volume: volume_id },
-                densities: 1,
-                write_densities: 1,
+                densities: if api {
+                    crate::tape::recall_density(0x5e)
+                } else {
+                    1
+                },
+                write_densities: if api {
+                    crate::tape::recall_density(0x5e)
+                } else {
+                    1
+                },
                 write_after_unix_ms: None,
                 recall_mount: None,
                 identity_wait: false,
@@ -8721,7 +8810,7 @@ async fn run_direct_replica_members() {
             route,
             epoch,
             base.into(),
-            8 << 30,
+            if large { 128 << 30 } else { 8 << 30 },
             Mounted(volume.append_position()),
         )
         .await
@@ -8747,6 +8836,161 @@ async fn run_direct_replica_members() {
         members,
     })
     .await;
+    if api {
+        let catalog = std::sync::Arc::new(c);
+        let mut fixtures = Vec::new();
+        for (serial, route, pool, library, owner, epoch, _barcode, base) in media {
+            let eod = LtfsVolume::mount(&library.drive_as(0, 1))
+                .unwrap()
+                .append_position();
+            catalog
+                .confirm_recovered_writer(&serial, route, epoch, base.into(), eod)
+                .await
+                .unwrap();
+            fixtures.push((
+                crate::daemon::executor::DeviceCatalog {
+                    catalog: catalog.clone(),
+                    serial,
+                    route,
+                    storage: Default::default(),
+                },
+                owner,
+                epoch,
+                pool,
+                library,
+                base.generation,
+            ));
+        }
+        crate::daemon::drive::fixture_replica_http(catalog, parent, routes, fixtures, root.clone())
+            .await;
+        std::fs::remove_dir_all(root).unwrap();
+        return;
+    }
+    if large {
+        let operation = Uuid::new_v4();
+        let archive = ReplicatedArchive {
+            operation,
+            path: "/large".into(),
+            previous: None,
+            size: MAX_UPLOAD_DIGEST_BYTES + crate::tape::commands::BATCH_RECORD_BYTES as u64,
+            sha256: [0xa5; 32],
+        };
+        c.admit_replica_archive(parent, &archive, &routes)
+            .await
+            .unwrap();
+        let mut originals = Vec::new();
+        let mut first_copy = None;
+        for (serial, route, pool, library, owner, epoch, barcode, _) in &media {
+            let original = c
+                .replica_upload(parent, operation, *pool, &routes)
+                .await
+                .unwrap()
+                .unwrap();
+            let intent = c
+                .prepare_active_upload(serial, *route, *epoch, barcode, &original.spec)
+                .await
+                .unwrap();
+            c.pin_drive_replica_upload(parent, operation, &intent, *route)
+                .await
+                .unwrap();
+            let device = library.drive(0);
+            let mut volume = LtfsVolume::mount(&device).unwrap();
+            volume.set_reservation_guard(Some(owner.claim.reservation()));
+            let start = volume.body_append_start().unwrap();
+            let admission =
+                BodyAppendAdmission::new_deferred(*route, Uuid::new_v4(), &start, &intent).unwrap();
+            c.reserve_active_body_file(&intent, &admission)
+                .await
+                .unwrap();
+            c.fixture_register_durable_body_debt(&admission)
+                .await
+                .unwrap();
+            assert_eq!(
+                c.fixture_publish_deferred_body(&intent).await.unwrap(),
+                PublishOutcome::Applied(1)
+            );
+            originals.push(intent);
+            if originals.len() == 1 {
+                let job = c
+                    .replica_archive_status(parent, operation, false, &routes)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(job["status"], "waiting");
+                let commit = job["members"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find_map(|member| member["commit"].as_object())
+                    .unwrap();
+                first_copy = Some(Uuid::parse_str(commit["copy_id"].as_str().unwrap()).unwrap());
+            }
+        }
+        let first_copy = first_copy.unwrap();
+        let key = copy_key(originals[0].namespace, originals[0].file_id, first_copy);
+        let tr = c.db.create_trx().unwrap();
+        let saved = tr.get(&key, false).await.unwrap().unwrap();
+        let mut changed = decode_copy(&saved).unwrap();
+        changed.origin = CopyOrigin::FileRequest {
+            request_epoch: originals[0].request_epoch,
+        };
+        changed.volume_generation = originals[0].volume_generation;
+        tr.set(&key, &encode_physical_copy(&changed).unwrap());
+        tr.commit().await.unwrap();
+        assert!(
+            c.replica_archive_status(parent, operation, false, &routes)
+                .await
+                .is_err()
+        );
+        let tr = c.db.create_trx().unwrap();
+        tr.set(&key, &saved);
+        tr.commit().await.unwrap();
+        // Both body receipts exist. Damage to the first, already acknowledged,
+        // immutable digest leaf must still prevent the parent publication.
+        c.fixture_toggle_deferred_digest_page(&originals[0])
+            .await
+            .unwrap();
+        assert!(
+            c.replica_archive_status(parent, operation, false, &routes)
+                .await
+                .is_err()
+        );
+        assert!(
+            c.replica_file(parent, &archive.path, Some(&routes))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        c.fixture_toggle_deferred_digest_page(&originals[0])
+            .await
+            .unwrap();
+        let job = c
+            .replica_archive_status(parent, operation, false, &routes)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job["status"], "committed");
+        assert_eq!(
+            c.replica_archive_status(parent, operation, false, &routes)
+                .await
+                .unwrap()
+                .unwrap(),
+            job
+        );
+        c.fixture_remove_deferred_digest_page(&originals[1])
+            .await
+            .unwrap();
+        // The original terminal parent receipt is immutable after publication.
+        assert_eq!(
+            c.replica_archive_status(parent, operation, false, &routes)
+                .await
+                .unwrap()
+                .unwrap(),
+            job
+        );
+        std::fs::remove_dir_all(root).unwrap();
+        return;
+    }
     let operation = Uuid::new_v4();
     let data = vec![0x56; 8 << 20];
     let archive = ReplicatedArchive {

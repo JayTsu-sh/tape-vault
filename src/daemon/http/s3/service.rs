@@ -606,7 +606,12 @@ async fn dispatch_inner(s: FdbS3, mut req: Request) -> S3Result<Response> {
         permit
     } else {
         if req.method() == "PUT" && !is_rename && !key.is_empty() {
-            write::preflight(&mut req, s.storage.download_bytes)?;
+            let limit = if replica_pool(&bucket).is_some() {
+                crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES
+            } else {
+                s.storage.download_bytes
+            };
+            write::preflight(&mut req, limit)?;
         }
         s.requests.acquire().ok_or_else(|| {
             if req.method() == "PUT" && (forwarded || operation) {

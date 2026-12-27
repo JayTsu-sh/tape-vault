@@ -190,26 +190,26 @@ fn member_stream() -> (MemberSender, Body) {
     (tx, Body::from_stream(stream))
 }
 
-async fn fanout_records(
-    input: write::DirectUpload,
-    left: MemberSender,
-    right: MemberSender,
-) -> S3Result<()> {
-    let left = &left;
-    let right = &right;
+async fn fanout_records(input: write::DirectUpload, members: Vec<MemberSender>) -> S3Result<()> {
+    let members = &members;
     input
         .pump_records(move |block| async move {
             for frame in block.into_frames() {
-                tokio::try_join!(left.send(frame.clone()), right.send(frame))
-                    .map_err(|_| unavailable("副本提前停止接收正文"))?;
+                // A failed member cannot prevent the remaining original members
+                // from receiving their verified body. The parent still needs
+                // independent durable receipts from every member.
+                futures_util::future::join_all(
+                    members.iter().map(|sender| sender.send(frame.clone())),
+                )
+                .await;
             }
             Ok(())
         })
         .await
 }
 
-/// Stream only when the complete two-member set has distinct loaded targets.
-/// Otherwise return the untouched request for the existing staged/recall path.
+/// Share one bounded body stream across the pending original members when
+/// their drives are independent. A shared drive needs a rewindable source.
 pub(super) async fn stream_members(
     s: &FdbS3,
     parent: Uuid,
@@ -218,82 +218,92 @@ pub(super) async fn stream_members(
     input: write::DirectUpload,
     permit: Arc<OwnedSemaphorePermit>,
 ) -> S3Result<Result<bool, write::DirectUpload>> {
-    let [first_pool, second_pool] = pools else {
-        return Ok(Err(input));
-    };
-    let first = Member {
-        parent,
-        archive,
-        pool: *first_pool,
-    };
-    let second = Member {
-        parent,
-        archive,
-        pool: *second_pool,
-    };
-    let (left, right) = tokio::join!(
-        choose_destination(s, first, RecallPolicy::LoadedOnly),
-        choose_destination(s, second, RecallPolicy::LoadedOnly),
-    );
-    let (Ok(Some(left)), Ok(Some(right))) = (left, right) else {
-        return Ok(Err(input));
-    };
-    if left.drive.library == right.drive.library && left.drive.drive == right.drive.drive {
-        return Ok(Err(input));
-    }
-    let (left_tx, left_body) = member_stream();
-    let (right_tx, right_body) = member_stream();
-    let length = input.length();
-    let mut left_req =
-        replica::member_request_with_body(parent, archive, first.pool, length, left_body);
-    let mut right_req =
-        replica::member_request_with_body(parent, archive, second.pool, length, right_body);
-    #[cfg(feature = "hardware-fault-tests")]
-    {
-        let name = format!(".tapers-replica-{parent}-{archive}");
-        if [left.owner.volume, right.owner.volume]
-            .into_iter()
-            .all(|volume| {
-                crate::daemon::media_write::deferred_experiment_enabled(volume)
-                    && crate::daemon::media_write::deferred_put_name_selected(
-                        volume,
-                        name.as_bytes(),
-                    )
-            })
-        {
-            for request in [&mut left_req, &mut right_req] {
-                request
-                    .headers_mut()
-                    .insert(member_http::DIRECT, "1".parse().expect("direct marker"));
-            }
+    let mut ready = Vec::new();
+    for pool in pools {
+        let member = Member {
+            parent,
+            archive,
+            pool: *pool,
+        };
+        let Ok(Some(destination)) = choose_destination(s, member, RecallPolicy::IdleDrive).await
+        else {
+            return Ok(Err(input));
+        };
+        if ready.iter().any(|(_, other): &(Member, Destination<'_>)| {
+            destination.drive.library == other.drive.library
+                && destination.drive.drive == other.drive.drive
+        }) {
+            return Ok(Err(input));
         }
+        ready.push((member, destination));
     }
-    let pump = fanout_records(input, left_tx, right_tx);
+    let length = input.length();
+    let mut senders = Vec::new();
+    let mut requests = Vec::new();
+    // An invalid empty upload has no final record to withhold. Verify its
+    // complete HTTP checksum contract before allowing metadata publication.
+    let pump = if length == 0 {
+        tokio::time::timeout(s.gateway.wait_timeout, fanout_records(input, Vec::new()))
+            .await
+            .map_err(|_| unconfirmed())??;
+        None
+    } else {
+        Some(input)
+    };
+    for (member, destination) in ready {
+        let body = if length == 0 {
+            Body::empty()
+        } else {
+            let (sender, body) = member_stream();
+            senders.push(sender);
+            body
+        };
+        #[allow(unused_mut)]
+        let mut req = replica::member_request_with_body(parent, archive, member.pool, length, body);
+        #[cfg(feature = "hardware-fault-tests")]
+        if length != 0
+            && length.is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
+            && crate::daemon::media_write::deferred_put_name_selected(
+                destination.owner.volume,
+                format!(".tapers-replica-{parent}-{archive}").as_bytes(),
+            )
+        {
+            req.headers_mut()
+                .insert(member_http::DIRECT, "1".parse().expect("direct marker"));
+        }
+        requests.push(send_request(s, member, destination, req, permit.clone()));
+    }
     let timed_out = complete_fanout(
         s.gateway.wait_timeout,
-        pump,
-        send_request(s, first, left, left_req, permit.clone()),
-        send_request(s, second, right, right_req, permit),
+        async {
+            if let Some(input) = pump {
+                fanout_records(input, senders).await?;
+            }
+            Ok(())
+        },
+        async {
+            futures_util::future::join_all(requests)
+                .await
+                .into_iter()
+                .any(|timed_out| timed_out)
+        },
     )
     .await?;
-    log::debug!("归档 {archive} 两个副本共用已验证的流式正文 length={length}");
+    log::debug!("归档 {archive} 副本共用已验证的流式正文 length={length}");
     Ok(Ok(timed_out))
 }
 
 async fn complete_fanout(
     timeout: std::time::Duration,
     pump: impl std::future::Future<Output = S3Result<()>>,
-    left: impl std::future::Future<Output = bool>,
-    right: impl std::future::Future<Output = bool>,
+    members: impl std::future::Future<Output = bool>,
 ) -> S3Result<bool> {
-    // A deterministic verifier rejection must survive an unresponsive peer.
-    // Dropping the member waits closes an incomplete body before media admission.
-    let (_, left, right) = tokio::time::timeout(timeout, async {
-        tokio::try_join!(pump, async { Ok(left.await) }, async { Ok(right.await) })
+    let (_, timed_out) = tokio::time::timeout(timeout, async {
+        tokio::try_join!(pump, async { Ok(members.await) })
     })
     .await
     .map_err(|_| unconfirmed())??;
-    Ok(left || right)
+    Ok(timed_out)
 }
 
 pub(super) async fn forwarded_member(
@@ -345,7 +355,7 @@ mod tests {
     #[tokio::test]
     async fn replica_fanout_releases_final_record_only_after_verified_eof() {
         let block = crate::tape::commands::BATCH_RECORD_BYTES;
-        let source = vec![0x5a; 3 * block];
+        let source = vec![0x5a; 2 * block + 17];
         let digest = Sha256::digest(&source);
         let sha = digest
             .iter()
@@ -367,7 +377,7 @@ mod tests {
             let (left_tx, left) = member_stream();
             let (right_tx, right) = member_stream();
             let (result, left, right) = tokio::join!(
-                fanout_records(input, left_tx, right_tx),
+                fanout_records(input, vec![left_tx, right_tx]),
                 axum::body::to_bytes(left, source.len()),
                 axum::body::to_bytes(right, source.len()),
             );
@@ -382,6 +392,34 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn replica_fanout_keeps_healthy_members_after_one_stops() {
+        let source = vec![0x64; 2 * crate::tape::commands::BATCH_RECORD_BYTES + 19];
+        let req = Request::builder()
+            .header(header::CONTENT_LENGTH, source.len())
+            .header(
+                "x-amz-content-sha256",
+                format!("{:x}", Sha256::digest(&source)),
+            )
+            .body(Body::from(source.clone()))
+            .unwrap();
+        let input = write::direct_request(req, source.len() as u64)
+            .unwrap()
+            .unwrap();
+        let (failed, stopped) = member_stream();
+        drop(stopped);
+        let (first, left) = member_stream();
+        let (second, right) = member_stream();
+        let (result, left, right) = tokio::join!(
+            fanout_records(input, vec![failed, first, second]),
+            axum::body::to_bytes(left, source.len()),
+            axum::body::to_bytes(right, source.len()),
+        );
+        result.unwrap();
+        assert_eq!(left.unwrap().as_ref(), source);
+        assert_eq!(right.unwrap().as_ref(), source);
+    }
+
     #[tokio::test]
     async fn replica_fanout_member_spools_reject_incomplete_body_and_accept_verified_body() {
         use crate::daemon::http::upload::receive;
@@ -419,7 +457,7 @@ mod tests {
             let (left_tx, left) = member_stream();
             let (right_tx, right) = member_stream();
             let (result, left, right) = tokio::join!(
-                fanout_records(input, left_tx, right_tx),
+                fanout_records(input, vec![left_tx, right_tx]),
                 receive(
                     left,
                     allocate(),
@@ -466,8 +504,7 @@ mod tests {
         let (right_tx, _right_body) = member_stream();
         let result = complete_fanout(
             std::time::Duration::from_secs(1),
-            fanout_records(input, left_tx, right_tx),
-            std::future::pending(),
+            fanout_records(input, vec![left_tx, right_tx]),
             std::future::pending(),
         )
         .await;

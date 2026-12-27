@@ -417,8 +417,8 @@ impl UploadHeaders {
     }
 }
 
-/// The direct path is admitted only with a declared SHA-256 and a bounded,
-/// exact aligned length. The consumer receives EOF only after HTTP verification.
+/// The direct path is admitted with a declared SHA-256 and an exact supported
+/// length. The consumer receives EOF only after HTTP verification.
 pub(super) struct DirectUpload {
     destination: crate::daemon::executor::write_queue::RecordDestination,
     headers: UploadHeaders,
@@ -430,11 +430,11 @@ pub(super) fn direct_request(
     req: Request,
     max_bytes: u64,
 ) -> S3Result<Result<DirectUpload, Request>> {
-    stream_request(req, max_bytes, true)
+    stream_request(req, max_bytes, false)
 }
 
-// The legacy deferred/replica protocols require aligned lengths. Ordinary
-// S4 permits a final short record, released only after EOF verification.
+// Ordinary and replica writes permit a final short record, released only
+// after EOF verification.
 fn stream_request(
     mut req: Request,
     max_bytes: u64,
@@ -1322,11 +1322,7 @@ mod tests {
                 .body(Body::from(payload))
                 .unwrap()
         };
-        assert!(
-            direct_request(req(data.clone()), u64::MAX)
-                .unwrap()
-                .is_err()
-        );
+        assert!(direct_request(req(data.clone()), u64::MAX).unwrap().is_ok());
         for fault in 0..4 {
             let mut payload = data.clone();
             match fault {

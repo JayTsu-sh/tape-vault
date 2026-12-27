@@ -842,6 +842,29 @@ mod query_tests {
             .unwrap()
             .unwrap();
         assert_eq!(terminal["status"], "cancelled");
+        // An owner with configured routes must still require the physical
+        // registry for genuine logical-library members. The whole-library
+        // compatibility route cannot substitute for a missing registry row.
+        let registry_key = library_registry::library_key(&input.members[1].library_serial);
+        let tr = catalog.db.create_trx().unwrap();
+        let registration = tr.get(&registry_key, false).await.unwrap().unwrap();
+        tr.clear(&registry_key);
+        tr.commit().await.unwrap();
+        assert!(matches!(
+            catalog.owner_archive_status(id, operation, &routes).await,
+            Err(error) if matches!(error.domain(), CatalogError::Invalid("底层池物理带库未配置"))
+        ));
+        let tr = catalog.db.create_trx().unwrap();
+        tr.set(&registry_key, &registration);
+        tr.commit().await.unwrap();
+        assert_eq!(
+            catalog
+                .owner_archive_status(id, operation, &routes)
+                .await
+                .unwrap()
+                .unwrap(),
+            terminal
+        );
         let first_member = &input.members[0].library_serial;
         let partial = crate::daemon::http::catalog::drive_ha_router_with_registry(
             catalog.clone(),

@@ -1632,47 +1632,59 @@ impl ManagedCatalog {
                     .map_err(catalog)?;
                 }
             }
-            let tr = self
+            let mut tr = self
                 .db
                 .create_trx()
                 .map_err(CatalogError::from)
                 .map_err(catalog)?;
-            super::super::require_exact_group_at(&tr, &admissions)
-                .await
-                .map_err(catalog)?;
-            require_segments_at(&tr, &admissions, members)
-                .await
-                .map_err(catalog)?;
-            for member in members {
-                member
-                    .debt
-                    .store_at(&member.evidence, &tr, member.digests.hashes())
+            let mut retries = 0;
+            loop {
+                super::super::require_exact_group_at(&tr, &admissions)
                     .await
                     .map_err(catalog)?;
-            }
-            if format == DeferredManifestFormat::AuthoritativePages {
-                if paged_manifest::require_staged_prefix_at(&tr, &key, &pages)
+                require_segments_at(&tr, &admissions, members)
                     .await
-                    .map_err(catalog)?
-                    != pages.len()
-                {
-                    return Err(catalog(CatalogError::Incomplete));
+                    .map_err(catalog)?;
+                for member in members {
+                    member
+                        .debt
+                        .store_at(&member.evidence, &tr, member.digests.hashes())
+                        .await
+                        .map_err(catalog)?;
                 }
-                tr.set(&key, &manifest);
-            } else {
-                store_group_manifest(&tr, &key, &manifest, &pages)
-                    .await
-                    .map_err(catalog)?;
+                if format == DeferredManifestFormat::AuthoritativePages {
+                    if paged_manifest::require_staged_prefix_at(&tr, &key, &pages)
+                        .await
+                        .map_err(catalog)?
+                        != pages.len()
+                    {
+                        return Err(catalog(CatalogError::Incomplete));
+                    }
+                    tr.set(&key, &manifest);
+                } else {
+                    store_group_manifest(&tr, &key, &manifest, &pages)
+                        .await
+                        .map_err(catalog)?;
+                }
+                if format == DeferredManifestFormat::Frontier {
+                    frontier::register_at(&tr, &refs).await.map_err(catalog)?;
+                }
+                segment_proof::clear_at(&tr, &first.evidence.admission.original);
+                match tr.commit().await {
+                    Ok(_) => break,
+                    // The physical barrier has already succeeded. Retry only
+                    // the metadata transaction and never issue the barrier twice.
+                    Err(error) if error.is_retryable_not_committed() && retries < 3 => {
+                        retries += 1;
+                        tr = error
+                            .on_error()
+                            .await
+                            .map_err(CatalogError::from)
+                            .map_err(catalog)?;
+                    }
+                    Err(error) => return Err(catalog(foundationdb::FdbError::from(error).into())),
+                }
             }
-            if format == DeferredManifestFormat::Frontier {
-                frontier::register_at(&tr, &refs).await.map_err(catalog)?;
-            }
-            segment_proof::clear_at(&tr, &first.evidence.admission.original);
-            tr.commit()
-                .await
-                .map_err(foundationdb::FdbError::from)
-                .map_err(CatalogError::from)
-                .map_err(catalog)?;
             volume.activate_registered_deferred_body(
                 reservation,
                 crate::ltfs::volume::CommittedIndexConstruct {
@@ -1730,73 +1742,82 @@ impl ManagedCatalog {
                 body_layouts::paged_digests::verify(self, &binding).await?;
             }
         }
-        let tr = self.db.create_trx()?;
-        let mut published = 0;
-        for (evidence, debt) in members {
-            let source = DeferredBodySource::from_evidence(evidence, debt)?;
-            if tr.get(&source.publication_key(), false).await?.is_some() {
-                published += 1;
+        let mut tr = self.db.create_trx()?;
+        let mut retries = 0;
+        loop {
+            let mut published = 0;
+            for (evidence, debt) in members {
+                let source = DeferredBodySource::from_evidence(evidence, debt)?;
+                if tr.get(&source.publication_key(), false).await?.is_some() {
+                    published += 1;
+                }
             }
-        }
-        if published != 0 && published != members.len() {
-            return Err(CatalogError::Corrupt("原延迟正文组仅发布部分成员"));
-        }
-        let first = &members.first().ok_or(CatalogError::Incomplete)?.0;
-        let (current, has_frontier) = if published != 0 && first.admission.is_grouped() {
-            // Check the same live reservations (or settlement history) as a
-            // lost-reply query, even if a sibling's original claim vanished.
-            let request = leader.request();
-            let attempt = active_file_attempt_at(&tr, &request).await?;
-            let mut confirmed =
-                confirmed_group_at(&tr, &request, &first.receipt, attempt.as_ref()).await?;
-            // A completed common checkpoint proves both original groups.
-            // The original publication response still covers only its own
-            // immutable members, even when the physical history is shared.
-            if attempt.is_none() && first.admission.frontier_group {
-                require_historical_publications_at(&tr, &confirmed).await?;
-                confirmed.retain(|(proof, _)| proof.admission.batch == first.admission.batch);
+            if published != 0 && published != members.len() {
+                return Err(CatalogError::Corrupt("原延迟正文组仅发布部分成员"));
             }
-            (confirmed, false)
-        } else {
-            load_ordered_group_with_frontier(&tr, leader)
-                .await?
-                .ok_or(CatalogError::Incomplete)?
-        };
-        require_same_group(members, &current)?;
-        if published == 0 && first.admission.is_grouped() {
-            super::super::require_exact_group_at(
-                &tr,
-                &members
-                    .iter()
-                    .map(|(evidence, _)| &evidence.admission)
-                    .collect::<Vec<_>>(),
-            )
-            .await?;
-        }
-        let mut outcomes = Vec::with_capacity(members.len());
-        for ((evidence, debt), attributes) in members.iter().zip(attrs) {
-            let outcome = debt
-                .publish_single_at(evidence, &tr, &attributes, takeover)
+            let first = &members.first().ok_or(CatalogError::Incomplete)?.0;
+            let (current, has_frontier) = if published != 0 && first.admission.is_grouped() {
+                // Check the same live reservations (or settlement history) as a
+                // lost-reply query, even if a sibling's original claim vanished.
+                let request = leader.request();
+                let attempt = active_file_attempt_at(&tr, &request).await?;
+                let mut confirmed =
+                    confirmed_group_at(&tr, &request, &first.receipt, attempt.as_ref()).await?;
+                // A completed common checkpoint proves both original groups.
+                // The original publication response still covers only its own
+                // immutable members, even when the physical history is shared.
+                if attempt.is_none() && first.admission.frontier_group {
+                    require_historical_publications_at(&tr, &confirmed).await?;
+                    confirmed.retain(|(proof, _)| proof.admission.batch == first.admission.batch);
+                }
+                (confirmed, false)
+            } else {
+                load_ordered_group_with_frontier(&tr, leader)
+                    .await?
+                    .ok_or(CatalogError::Incomplete)?
+            };
+            require_same_group(members, &current)?;
+            if published == 0 && first.admission.is_grouped() {
+                super::super::require_exact_group_at(
+                    &tr,
+                    &members
+                        .iter()
+                        .map(|(evidence, _)| &evidence.admission)
+                        .collect::<Vec<_>>(),
+                )
                 .await?;
-            if !matches!(
-                outcome,
-                PublishOutcome::Applied(_) | PublishOutcome::AlreadyApplied(_)
-            ) {
-                return Err(CatalogError::Incomplete);
             }
-            outcomes.push(outcome);
+            let mut outcomes = Vec::with_capacity(members.len());
+            for ((evidence, debt), attributes) in members.iter().zip(&attrs) {
+                let outcome = debt
+                    .publish_single_at(evidence, &tr, attributes, takeover)
+                    .await?;
+                if !matches!(
+                    outcome,
+                    PublishOutcome::Applied(_) | PublishOutcome::AlreadyApplied(_)
+                ) {
+                    return Err(CatalogError::Incomplete);
+                }
+                outcomes.push(outcome);
+            }
+            if published == 0 && has_frontier {
+                let refs = members
+                    .iter()
+                    .map(|(evidence, debt)| (evidence, debt))
+                    .collect::<Vec<_>>();
+                frontier::publish_at(&tr, &refs).await?;
+            }
+            // All member publications share one FDB transaction; a failure cannot
+            // expose a prefix of the group.
+            match tr.commit().await {
+                Ok(_) => return Ok(outcomes),
+                Err(error) if error.is_retryable_not_committed() && retries < 3 => {
+                    retries += 1;
+                    tr = error.on_error().await?;
+                }
+                Err(error) => return Err(foundationdb::FdbError::from(error).into()),
+            }
         }
-        if published == 0 && has_frontier {
-            let refs = members
-                .iter()
-                .map(|(evidence, debt)| (evidence, debt))
-                .collect::<Vec<_>>();
-            frontier::publish_at(&tr, &refs).await?;
-        }
-        // All member publications share one FDB transaction; a failure cannot
-        // expose a prefix of the group.
-        tr.commit().await.map_err(foundationdb::FdbError::from)?;
-        Ok(outcomes)
     }
 
     #[cfg(test)]

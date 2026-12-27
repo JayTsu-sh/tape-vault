@@ -3483,3 +3483,8 @@ pub(crate) async fn fixture_http_deferred_singleton(
         );
     }
 }
+
+#[cfg(all(test, feature = "fdb"))]
+mod replica_fixture;
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) use replica_fixture::fixture_replica_http;

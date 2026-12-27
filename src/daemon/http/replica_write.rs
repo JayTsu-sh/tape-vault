@@ -5,7 +5,7 @@ use axum::{
 };
 use tokio::sync::OwnedSemaphorePermit;
 
-use super::upload::{receive, receive_direct};
+use super::upload::{receive, receive_stream};
 use crate::daemon::application::replica_member::{
     Destination, Member, MemberError, MemberInput, MemberWriter,
 };
@@ -53,11 +53,12 @@ pub(super) async fn write_member(
     permit: OwnedSemaphorePermit,
 ) -> Result<(), MemberError> {
     let length = declared_size(&request);
-    let direct = request.headers().get_all(DIRECT).iter().count() == 1
-        && request
-            .headers()
-            .get(DIRECT)
-            .is_some_and(|value| value == "1");
+    let direct = !cfg!(feature = "hardware-fault-tests")
+        || request.headers().get_all(DIRECT).iter().count() == 1
+            && request
+                .headers()
+                .get(DIRECT)
+                .is_some_and(|value| value == "1");
     writer
         .write_member(
             member,
@@ -72,7 +73,7 @@ pub(super) async fn write_member(
                             .map(Some)
                     }
                     MemberInput::Direct(sender) => {
-                        receive_direct(request.into_body(), sender, size, digest, timeout)
+                        receive_stream(request.into_body(), sender, size, digest, timeout)
                             .await
                             .map(|_| None)
                     }
