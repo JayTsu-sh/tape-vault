@@ -106,6 +106,9 @@ pub struct CandidateChangerPath {
     pub fc_target_port_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dvcid_drive_serials: Option<Vec<String>>,
+    /// 库存不完整时已确认关联的驱动器，可用于识别外部占用。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub observed_dvcid: BTreeSet<String>,
     // Internal evidence for FC control-path recovery.
     #[serde(default, skip_serializing)]
     pub loaded_drive_serials: Option<Vec<String>>,
@@ -1467,6 +1470,11 @@ pub fn aggregate_cluster_discovery(
                             fc_target_port: p.fc_target_port.clone(),
                             fc_target_port_error: p.fc_target_port_error.clone(),
                             dvcid_drive_serials: p.dvcid_drive_serials.clone(),
+                            observed_dvcid: if p.dvcid_error.is_some() {
+                                p.observed_dvcid.clone()
+                            } else {
+                                BTreeSet::new()
+                            },
                             loaded_drive_serials: p.loaded_drive_serials.clone(),
                             dvcid_error: p.dvcid_error.clone(),
                             pr: p.pr.clone(),

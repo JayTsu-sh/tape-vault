@@ -418,6 +418,7 @@ fn confirmed_external_pr(candidate: &CandidateLibrary) -> Option<PreflightFailur
         .filter(|path| path.dvcid_error.is_none())
         .filter_map(|path| path.dvcid_drive_serials.as_ref())
         .flatten()
+        .chain(paths().flat_map(|path| &path.observed_dvcid))
         .collect();
     let mut occupied: BTreeSet<_> = candidate
         .pr_status
@@ -4061,6 +4062,7 @@ mod tests {
                     fc_target_port: None,
                     fc_target_port_error: None,
                     dvcid_drive_serials: Some(vec!["DRV-01".into(), "DRV-02".into()]),
+                    observed_dvcid: Default::default(),
                     dvcid_error: None,
                     loaded_drive_serials: Some(Vec::new()),
                     pr: Some(crate::daemon::discovery::PrObservation::from_status(

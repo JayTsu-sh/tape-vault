@@ -7130,6 +7130,78 @@ async fn short_cooldown(fault: FcFailure) {
 
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn automatic_fc_onboarding_prioritizes_pr_on_a_partially_linked_drive() {
+    boot_fdb();
+    let catalog =
+        Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
+    let changer = "CH-PARTIAL-DRIVE-PR";
+    let drive = "DR-PARTIAL-PR";
+    let lib = SimLibrary::with_serials(changer, vec![drive.into(), String::new()], 2, 1);
+    lib.enable_changer_pr();
+    let other = SimLibrary::with_serials("CH-UNRELATED", vec!["DR-UNRELATED-PR".into()], 2, 1);
+    reservation::fence(
+        &other.drive_as(0, 99),
+        reservation::ReservationKey::new(99, 1),
+    )
+    .unwrap();
+    let topology = SimTopology::new();
+    topology.attach_changer(1, "/dev/sg10", &lib, 1, Some("0x5000a00000000001"));
+    topology.attach_drive(1, "/dev/sg11", &lib, 0, 1, None);
+    topology.attach_drive(1, "/dev/sg12", &other, 0, 1, None);
+    let discover = DiscoverConfig::new(
+        1,
+        HashMap::new(),
+        Arc::new(topology.discovery_for(1)),
+        Arc::new(std::collections::BTreeSet::new),
+    )
+    .with_catalog(catalog.clone());
+    let (tx, _rx) = mpsc::channel();
+    let router = discover_router(discover.clone())
+        .merge(onboard_router(OnboardConfig::new(catalog, discover, tx)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let path = format!("/admin/libraries/{changer}/onboarding");
+
+    let (status, body) = http_request(addr, "PUT", &path, &[], Some(&json!({}))).await;
+    assert_eq!(status, 412, "{body}");
+    assert_eq!(body["error"], "preflight_failed");
+
+    reservation::fence(
+        &lib.drive_as(0, 99),
+        reservation::ReservationKey::new(99, 2),
+    )
+    .unwrap();
+    let (status, discovery) =
+        http_request(addr, "GET", "/admin/libraries/discover", &[], None).await;
+    assert_eq!(status, 200, "{discovery}");
+    let candidate = &discovery["candidates"][0];
+    assert_eq!(candidate["changer_serial"], changer);
+    assert_eq!(candidate["drive_serials"], json!([drive]));
+    assert!(candidate["pr_status"].as_array().unwrap().iter().any(|pr| {
+        pr["serial"] == drive && pr["holder_key"].is_string() && pr["pr_occupied"] == true
+    }));
+    assert!(
+        discovery["onboard_targets"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+
+    let (status, body) = http_request(addr, "PUT", &path, &[], Some(&json!({}))).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"], "pr_occupied");
+    let reasons = body["blocking_reasons"].as_array().unwrap();
+    assert_eq!(reasons.len(), 1, "{body}");
+    assert_eq!(reasons[0]["device_serial"], drive);
+    assert_eq!(http_request(addr, "GET", &path, &[], None).await.0, 404);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn partial_pr_and_duplicate_drive_claims_reject_put_before_registration() {
     use tape_rs::scsi::{
         cdb::opcode,
