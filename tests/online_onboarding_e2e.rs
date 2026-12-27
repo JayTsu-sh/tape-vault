@@ -6003,6 +6003,164 @@ async fn onboarding_preserves_tapes_in_drives_and_storage_slots() {
 
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn onboarding_preloaded_tape_can_return_to_home_and_be_assigned_and_validated() {
+    use tape_rs::changer::commands::MediumChanger;
+    use tape_rs::scsi::{cdb::opcode, onboarding_test_fixture::SimCartridge};
+
+    let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    boot_fdb();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
+    let suffix = Uuid::new_v4().simple().to_string();
+    let serial = format!("PRELOAD-RETURN-{suffix}");
+    let drive = format!("DRIVE-{suffix}");
+    let barcode = "CART01L8";
+    let library = SimLibrary::with_serials(serial.clone(), vec![drive], 2, 1);
+    library
+        .insert_cartridge(SimCartridge::blank(barcode, 1 << 30), 0)
+        .unwrap();
+    let transport = library.changer();
+    let mut changer = MediumChanger::new(&transport);
+    let map = changer.load_address_map().unwrap().clone();
+    changer
+        .move_medium(map.storage_start, map.dt_start)
+        .unwrap();
+    library.enable_changer_pr();
+    let topology = SimTopology::new();
+    attach_sim_library(&topology, &library, 10, &[None]);
+    let cluster = ClusterHarness::start_zero_library(catalog, topology.clone()).await;
+    let addr = cluster.follower_addr();
+    let (status, admitted) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/{serial}/onboarding"),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, 202, "{admitted}");
+    wait_onboard_online(addr, &serial).await;
+    let admin = format!("/libraries/{serial}/admin");
+    let namespace = admitted["namespace"].as_str().unwrap();
+    let headers = [("x-tapers-catalog-namespace", namespace)];
+    let (status, context) = http_request(addr, "GET", &format!("{admin}/context"), &[], None).await;
+    assert_eq!(status, 200, "{context}");
+    let epoch = context["window"]["accepting"].as_u64().unwrap();
+    let assert_task = |operation: Uuid| format!("{admin}/tasks/{epoch}/{operation}");
+
+    let (status, body) =
+        http_request(addr, "GET", &format!("/readyz?library={serial}"), &[], None).await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(library.loaded_barcode(0).as_deref(), Some(barcode));
+    let before = topology.command_log().len();
+    let operation = Uuid::new_v4();
+    let (status, queued) = http_request(
+        addr,
+        "POST",
+        &format!("{admin}/tapes/{barcode}/move"),
+        &headers,
+        Some(&json!({
+            "version":1,"library":serial,"namespace":namespace,"epoch":epoch,"operation":operation,
+            "change":{"kind":"media-move","barcode":barcode,"pool":null,"volume":null,
+                "revision":null,"destination":"homeslot"}
+        })),
+    )
+    .await;
+    assert_eq!(status, 202, "{queued}");
+    let task_path = assert_task(operation);
+    wait_for_admin_task(addr, &task_path, &headers, Duration::from_secs(20)).await;
+    let (_, moved) = http_request(addr, "GET", &task_path, &headers, None).await;
+    assert_eq!(moved["result"]["from"], map.dt_start);
+    assert_eq!(moved["result"]["to"], map.storage_start);
+    assert_eq!(library.loaded_barcode(0), None);
+    let log = topology.command_log();
+    let executed: Vec<_> = log[before..]
+        .iter()
+        .map(|(_, _, op)| *op)
+        .filter(|op| matches!(*op, opcode::LOAD_UNLOAD | opcode::MOVE_MEDIUM))
+        .collect();
+    assert_eq!(executed, [opcode::LOAD_UNLOAD, opcode::MOVE_MEDIUM]);
+
+    let logical = Uuid::new_v4();
+    let logical_path = format!("{admin}/logical-libraries");
+    let (status, scopes) = http_request(addr, "GET", &logical_path, &headers, None).await;
+    assert_eq!(status, 200, "{scopes}");
+    let (status, created) = http_request(
+        addr,
+        "POST",
+        &logical_path,
+        &headers,
+        Some(&json!({
+            "version":1,"id":logical,"name":"preloaded","resources":scopes["unallocated_resources"]
+        })),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    let pool = Uuid::new_v4();
+    let logical_header = logical.to_string();
+    let scoped = [
+        headers[0],
+        ("x-tapers-logical-library", logical_header.as_str()),
+    ];
+    let (status, created) = http_request(addr, "POST", &format!("{admin}/pools"), &scoped, Some(&json!({
+        "version":1,"id":pool,"name":"preloaded-pool","file_limit":1000,"created_at_millis":1_700_000_000_000u64,
+        "policy":{"media_restriction":"none","mount_limit":0,"low_space_warning_enabled":false,
+            "low_space_warning_threshold":0,"no_space_warning_enabled":false}
+    }))).await;
+    assert_eq!(status, 201, "{created}");
+
+    let volume = Uuid::new_v4();
+    let operation = Uuid::new_v4();
+    let (status, queued) = http_request(
+        addr,
+        "POST",
+        &format!("{admin}/tapes/{barcode}/assign"),
+        &scoped,
+        Some(&json!({
+            "version":1,"library":serial,"namespace":namespace,"epoch":epoch,"operation":operation,
+            "change":{"kind":"media-assign","barcode":barcode,"logical_library":logical,"pool":pool,
+                "volume":volume,"confirm_format":true,"force_format":false}
+        })),
+    )
+    .await;
+    assert_eq!(status, 202, "{queued}");
+    wait_for_admin_task(
+        addr,
+        &assert_task(operation),
+        &headers,
+        Duration::from_secs(40),
+    )
+    .await;
+
+    let (status, entry) = http_request(
+        addr,
+        "GET",
+        &format!("{admin}/tapes/{barcode}"),
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{entry}");
+    let assignment = &entry["tape"]["assignment"];
+    assert_eq!(assignment["volume"], volume.to_string());
+    let operation = Uuid::new_v4();
+    let (status, queued) = http_request(addr, "POST", &format!("{admin}/pools/{pool}/tapes/{barcode}/validate"), &scoped, Some(&json!({
+        "version":1,"library":serial,"namespace":namespace,"epoch":epoch,"operation":operation,
+        "change":{"kind":"media-validate","barcode":barcode,"logical_library":logical,"pool":pool,
+            "volume":volume,"revision":assignment["revision"]}
+    }))).await;
+    assert_eq!(status, 202, "{queued}");
+    wait_for_admin_task(
+        addr,
+        &assert_task(operation),
+        &headers,
+        Duration::from_secs(20),
+    )
+    .await;
+    cluster.shutdown();
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn onboarding_rejects_blank_changer_inquiry_identity_before_fdb_admission() {
     use tape_rs::scsi::{
         cdb::opcode, device::ScsiResult, onboarding_test_fixture::SimTransport,

@@ -93,12 +93,54 @@ fn volume_for(request: &ManagementRequest) -> Option<Uuid> {
         .map(|value| Uuid::parse_str(value).expect("validated volume"))
 }
 
-fn loaded_phase(volume: Option<Uuid>) -> Phase {
-    volume.map_or(Phase::Idle, |volume| Phase::Reading { volume })
+fn loaded_phase(volume: Option<Uuid>, phase: Phase) -> Phase {
+    volume.map_or(unassigned_phase(phase), |volume| Phase::Reading { volume })
 }
 
-fn drained_phase(volume: Option<Uuid>) -> Phase {
-    volume.map_or(Phase::Idle, |volume| Phase::Draining { volume })
+fn drained_phase(volume: Option<Uuid>, phase: Phase) -> Phase {
+    volume.map_or(unassigned_phase(phase), |volume| Phase::Draining { volume })
+}
+
+// A cartridge remains in the drive after UNLOAD. The move journal owns the
+// drain until the changer confirms an empty source and commits its arrival.
+fn unassigned_phase(phase: Phase) -> Phase {
+    match phase {
+        Phase::UnassignedLoaded
+        | Phase::Fencing {
+            prior_unassigned: true,
+            ..
+        } => Phase::UnassignedLoaded,
+        _ => Phase::Idle,
+    }
+}
+
+fn matches_loaded(record: Record, volume: Option<Uuid>, plan: &MovePlan) -> bool {
+    record.phase == loaded_phase(volume, record.phase)
+        && (record.phase != Phase::UnassignedLoaded
+            || (!record.identity_wait && plan.destination.kind == MoveLocationKind::Storage))
+}
+
+fn matches_drained(record: Record, step: DriveUnload, plan: &MovePlan) -> bool {
+    record.claim == step.claim
+        && record.phase == drained_phase(step.volume, record.phase)
+        && (record.phase != Phase::UnassignedLoaded
+            || plan.destination.kind == MoveLocationKind::Storage)
+}
+
+pub(super) async fn require_unassigned_loaded(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    drive: &str,
+) -> Result<()> {
+    let record = current(tr, &owner_key(ns, serial, drive))
+        .await?
+        .ok_or(CatalogError::PoolBusy)?;
+    match record.phase {
+        Phase::UnassignedLoaded => Ok(()),
+        Phase::Fencing { .. } => Err(CatalogError::PoolBusy),
+        _ => Err(CatalogError::Invalid("驱动器没有待归槽的未分池磁带")),
+    }
 }
 
 async fn drive_job(
@@ -131,9 +173,9 @@ pub(in crate::managed_catalog) async fn require_move_drive_record(
     let Some((_, _, execution)) = drive_job(tr, ns, serial, drive).await? else {
         return Ok(false);
     };
-    Ok(execution.unload.is_some_and(|step| {
-        step.claim == record.claim && record.phase == drained_phase(step.volume)
-    }))
+    Ok(execution
+        .unload
+        .is_some_and(|step| matches_drained(record, step, &execution.plan)))
 }
 
 async fn namespace(tr: &Transaction, serial: &str, route: ActiveLibraryRoute) -> Result<Uuid> {
@@ -195,7 +237,7 @@ pub(in crate::managed_catalog::control::management) async fn require_prepare_at(
     }
     let record = current(tr, &owner_key(ns, serial, drive))
         .await?
-        .filter(|record| !record.identity_wait && record.phase == loaded_phase(volume))
+        .filter(|record| !record.identity_wait && matches_loaded(*record, volume, plan))
         .ok_or(CatalogError::PoolBusy)?;
     if let Some(binding) = binding {
         let mount =
@@ -254,7 +296,7 @@ pub(super) async fn settled_owner_at(
         .expect("source drive");
     current(tr, &owner_key(ns, serial, drive))
         .await?
-        .filter(|record| record.claim == step.claim && record.phase == drained_phase(step.volume))
+        .filter(|record| matches_drained(*record, step, &execution.plan))
         .ok_or(CatalogError::PoolBusy)
 }
 
@@ -314,16 +356,14 @@ impl ManagedCatalog {
             Some(step)
                 if execution.unload_rejection.is_some()
                     && step.claim == claim
-                    && record.phase == loaded_phase(volume)
+                    && matches_loaded(record, volume, &execution.plan)
                     && volume.is_some() =>
             {
                 writer_epoch(&tr, ns, drive, claim, volume).await?
             }
-            Some(step) if step.claim == claim && record.phase == drained_phase(volume) => {
-                step.writer_epoch
-            }
+            Some(step) if matches_drained(record, step, &execution.plan) => step.writer_epoch,
             None if execution.phase == MovePhase::Prepared
-                && record.phase == loaded_phase(volume) =>
+                && matches_loaded(record, volume, &execution.plan) =>
             {
                 writer_epoch(&tr, ns, drive, claim, volume).await?
             }
@@ -443,16 +483,17 @@ impl ManagedCatalog {
                             return Ok(false);
                         }
                         if execution.phase == MovePhase::Unloading {
-                            let same = execution.unload.is_some_and(|step| {
+                            let allowed = if let Some(step) = execution.unload.filter(|step| {
                                 step.claim == claim && step.command == command && !step.settled
-                            });
-                            let allowed = same
-                                && current(&tr, &owner_key(ns, serial, drive))
+                            }) {
+                                current(&tr, &owner_key(ns, serial, drive))
                                     .await?
                                     .is_some_and(|record| {
-                                        record.claim == claim
-                                            && record.phase == drained_phase(volume_for(&request))
-                                    });
+                                        matches_drained(record, step, &execution.plan)
+                                    })
+                            } else {
+                                false
+                            };
                             if !allowed || binding.is_none() {
                                 return Ok(
                                     allowed && matches!(admission, UnloadAdmission::Checked(_))
@@ -503,7 +544,8 @@ impl ManagedCatalog {
                         let record = current(&tr, &key)
                             .await?
                             .filter(|record| {
-                                record.claim == claim && record.phase == loaded_phase(volume)
+                                record.claim == claim
+                                    && matches_loaded(*record, volume, &execution.plan)
                             })
                             .ok_or(CatalogError::OwnerFenced)?;
                         if let Some(binding) = &binding {
@@ -559,7 +601,7 @@ impl ManagedCatalog {
                             &tr,
                             &key,
                             Record {
-                                phase: drained_phase(volume),
+                                phase: drained_phase(volume, record.phase),
                                 ..record
                             },
                         )?;
@@ -618,7 +660,7 @@ impl ManagedCatalog {
                         let key = owner_key(ns, serial, drive);
                         let record = current(&tr, &key)
                             .await?
-                            .filter(|r| r.claim == claim && r.phase == drained_phase(step.volume))
+                            .filter(|r| matches_drained(*r, step, &execution.plan))
                             .ok_or(CatalogError::OwnerFenced)?;
                         if let Some(hold) = hold {
                             binding.require_drive(claim)?;
@@ -651,7 +693,7 @@ impl ManagedCatalog {
                             &tr,
                             &key,
                             Record {
-                                phase: loaded_phase(step.volume),
+                                phase: loaded_phase(step.volume, record.phase),
                                 ..record
                             },
                         )?;
@@ -725,7 +767,7 @@ impl ManagedCatalog {
                         let generation = match evidence {
                             RejectedUnload::DeviceResponse(sense) => {
                                 binding.require_drive(claim)?;
-                                if record.phase != drained_phase(step.volume) {
+                                if !matches_drained(record, step, &execution.plan) {
                                     return Err(CatalogError::OwnerFenced);
                                 }
                                 let proof = plan::UnloadRejection {
@@ -753,8 +795,8 @@ impl ManagedCatalog {
                             .ok_or(CatalogError::OwnerFenced)?;
                         binding.require_drive(proof.issuer)?;
                         if generation != binding.generation()
-                            || (record.phase != drained_phase(step.volume)
-                                && record.phase != loaded_phase(step.volume))
+                            || (!matches_drained(record, step, &execution.plan)
+                                && !matches_loaded(record, step.volume, &execution.plan))
                         {
                             return Err(CatalogError::OwnerFenced);
                         }
@@ -763,7 +805,7 @@ impl ManagedCatalog {
                             &tr,
                             &key,
                             Record {
-                                phase: loaded_phase(step.volume),
+                                phase: loaded_phase(step.volume, record.phase),
                                 ..record
                             },
                         )?;
@@ -812,9 +854,7 @@ impl ManagedCatalog {
                             .ok_or(CatalogError::OwnerFenced)?;
                         if !current(&tr, &owner_key(ns, serial, drive))
                             .await?
-                            .is_some_and(|record| {
-                                record.claim == claim && record.phase == drained_phase(step.volume)
-                            })
+                            .is_some_and(|record| matches_drained(record, *step, &execution.plan))
                         {
                             return Err(CatalogError::OwnerFenced);
                         }
@@ -974,7 +1014,7 @@ impl ManagedCatalog {
         Ok(current(&tr, &owner_key(ns, serial, drive))
             .await?
             .is_some_and(|record| {
-                record.phase == loaded_phase(volume_for(request))
+                matches_loaded(record, volume_for(request), plan)
                     && binding.require_drive(record.claim).is_ok()
             }))
     }
@@ -1033,13 +1073,24 @@ impl ManagedCatalog {
                             .await?
                             .filter(|record| record.claim == claim)
                             .ok_or(CatalogError::OwnerFenced)?;
-                        if record.phase == drained_phase(volume)
-                            && execution.unload.is_none_or(|step| step.claim == claim)
+                        if execution
+                            .unload
+                            .is_some_and(|step| matches_drained(record, step, &execution.plan))
+                            || (execution.phase == MovePhase::Prepared
+                                && matches_loaded(record, volume, &execution.plan))
                         {
                             return Ok(DriveMoveRecovery::Pending);
                         }
                         if !matches!(record.phase, Phase::Fencing { .. }) {
                             return Err(CatalogError::OwnerFenced);
+                        }
+                        if execution.phase == MovePhase::Prepared
+                            && unassigned_phase(record.phase) == Phase::UnassignedLoaded
+                            && !no_medium
+                        {
+                            // With no original command to reconcile, prove the
+                            // drive is still occupied through normal recovery.
+                            return Ok(DriveMoveRecovery::Normal);
                         }
                         // Both a proven non-command and a rejection leave the tape
                         // loaded. Fence a substitute before restoring any sessions.
@@ -1092,7 +1143,7 @@ impl ManagedCatalog {
                             &tr,
                             &key,
                             Record {
-                                phase: drained_phase(volume),
+                                phase: drained_phase(volume, record.phase),
                                 densities: densities.0,
                                 write_densities: densities.1,
                                 ..record

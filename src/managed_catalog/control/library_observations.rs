@@ -1546,6 +1546,23 @@ pub(super) async fn current_barcode_location_at(
         }))
 }
 
+pub(super) async fn current_loaded_drive_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    barcode: &str,
+) -> Result<Option<String>> {
+    let Some((_, inventory)) = current_changer_inventory_at(tr, ns, serial).await? else {
+        return Err(CatalogError::PoolBusy);
+    };
+    Ok(inventory
+        .observation
+        .drives
+        .into_iter()
+        .find(|drive| drive.barcode.as_deref() == Some(barcode))
+        .map(|drive| drive.serial))
+}
+
 /// Require the generation of the *current* empty I/E slot, attested by the
 /// current changer claim and published with the same complete inventory.
 pub(super) async fn current_ie_generation_at(

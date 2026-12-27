@@ -105,6 +105,16 @@ fn require_request(
     }
     Ok(())
 }
+
+fn unscoped_home_request(request: &ManagementRequest) -> bool {
+    let change = &request.value()["change"];
+    change["kind"] == "media-move"
+        && change["destination"] == "homeslot"
+        && change["pool"].is_null()
+        && change["volume"].is_null()
+        && change["revision"].is_null()
+        && request.logical_library().is_none()
+}
 async fn original(tr: &Transaction, serial: &str, request: &ManagementRequest) -> Result<Value> {
     let task = read_task_at(
         tr,
@@ -600,6 +610,23 @@ async fn require_move_scope(
     request: &ManagementRequest,
     plan: &MovePlan,
 ) -> Result<()> {
+    if unscoped_home_request(request)
+        && logical_libraries::logical_business_enabled_at(tr, serial).await?
+    {
+        let source = plan
+            .source
+            .drive_serial
+            .as_deref()
+            .ok_or(CatalogError::Invalid(
+                "物理库归槽只适用于未划分的有带驱动器",
+            ))?;
+        if plan.destination.kind != MoveLocationKind::Storage {
+            return Err(CatalogError::Invalid("物理库归槽必须指向可信存储槽"));
+        }
+        drive::require_unassigned_loaded(tr, ns, serial, source).await?;
+        return logical_libraries::recheck_unclaimed_drive_return_at(tr, ns, serial, request, plan)
+            .await;
+    }
     logical_libraries::recheck_mechanical_locations(
         tr,
         ns,
@@ -876,15 +903,32 @@ impl ManagedCatalog {
                         }
                         selected_pool::require_tape_available(&tr, ns, serial, barcode).await?;
                         require_command_assignment_at(&tr, ns, serial, request, None).await?;
-                        logical_libraries::require_business_scope_at(
-                            &tr,
-                            ns,
-                            serial,
-                            request.logical_library(),
-                        )
-                        .await?;
-                        logical_libraries::mechanical_resources_at(&tr, ns, serial, request)
+                        if unscoped_home_request(request)
+                            && logical_libraries::logical_business_enabled_at(&tr, serial).await?
+                        {
+                            let drive = library_observations::current_loaded_drive_at(
+                                &tr, ns, serial, barcode,
+                            )
+                            .await?
+                            .ok_or(CatalogError::Invalid("当前库存没有确认磁带位于驱动器"))?;
+                            drive::require_unassigned_loaded(&tr, ns, serial, &drive).await?;
+                            if logical_libraries::drive_library_at(&tr, ns, serial, &drive)
+                                .await?
+                                .is_some()
+                            {
+                                return Err(CatalogError::Invalid("驱动器已划分，须指定逻辑带库"));
+                            }
+                        } else {
+                            logical_libraries::require_business_scope_at(
+                                &tr,
+                                ns,
+                                serial,
+                                request.logical_library(),
+                            )
                             .await?;
+                            logical_libraries::mechanical_resources_at(&tr, ns, serial, request)
+                                .await?;
+                        }
                         enqueue_at(&tr, serial, request).await
                     }
                     .await
@@ -949,8 +993,13 @@ impl ManagedCatalog {
             .as_str()
             .expect("barcode");
         let home = home_at(&tr, ns, serial, barcode).await?;
-        let resources =
-            logical_libraries::mechanical_resources_at(&tr, ns, serial, &request).await?;
+        let resources = if unscoped_home_request(&request) {
+            // First planning still captures fresh inventory. The preparation
+            // transaction rechecks the exact drive and home resource claims.
+            None
+        } else {
+            logical_libraries::mechanical_resources_at(&tr, ns, serial, &request).await?
+        };
         let shared_ie_addresses = shared_ie::configured_ie_at(&tr, serial).await?;
         let drive_return = shared_ie::drive_return_binding_at(&tr, serial, &request).await?;
         Ok(Some(ChangerMove {
@@ -1810,13 +1859,22 @@ impl ManagedCatalog {
                         if matches!(authority, MoveAuthority::Changer(_))
                             && execution.plan.source.kind == MoveLocationKind::Drive
                         {
-                            if let Some(mount)=drive::settled_owner_at(&tr,ns,serial,&execution).await?.recall_mount
+                            let record = drive::settled_owner_at(&tr, ns, serial, &execution).await?;
+                            if let Some(mount) = record.recall_mount
                                 && (mount.address!=plan.source.address ||
                                     mount.identity.is_some_and(|id| !matches!(sample,MoveObservation::Changer{arrival:Some(actual),..} if id==actual)))
                             {
                                 return Err(CatalogError::Invalid("归槽到位实物与原召回装载不符"));
                             }
                             drive::settle_source_at(&tr, ns, serial, &execution).await?;
+                            if unscoped_home_request(request)
+                                && record.phase == crate::managed_catalog::drive_ownership::Phase::UnassignedLoaded
+                            {
+                                // Arrival in storage replaces the original drive home.
+                                // Keeping the move's reservation would block allocating
+                                // this unassigned tape and storage slot to a logical library.
+                                clear_home_at(&tr, ns, serial, &plan.barcode);
+                            }
                         }
                         task["status"] = json!("succeeded");
                         task["result"] = result;
