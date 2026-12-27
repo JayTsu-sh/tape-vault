@@ -69,7 +69,9 @@ IBM EE 命令参考用于研究业务语义、介质互操作和异常处理。�
 | tape online | 实际装带读回标签与索引，核验 FDB 原卷 head 后才解除离线 |
 | tape set | 按原归属和修订号设置 blacklisted、online=false、offline_message |
 
-省略 -l 的 rescan 逐库提交所有已配置带库，指定 -l 只提交该库。每库最多保留一项排队或运行中的扫描，查询使用返回的任务号。assign 初始化有文件的带须额外 -f/--force-format；默认拒绝覆盖。需要原请求文件的设备命令在恢复时仅传 --request 原文件，不附加新的条码、格式化或目的位置参数。
+`rescan` 指定 `-l` 时只扫描该库，省略时为所有已配置带库逐库发起扫描。用返回的任务号查询异步扫描结果。命令无需本地请求文件。同一库已有排队或运行中的扫描时，本次不会再排队，其他库仍可受理。
+
+`assign` 初始化有文件的带须额外指定 `-f/--force-format`，默认拒绝覆盖。搬带、分配等介质命令的恢复方法见 [恢复同一个请求](cli-reference.md#恢复同一个请求)。
 
 耗时设备命令先持久登记原任务再开始 I/O；CLI/HTTP 返回原 task_id，以 task list/show 查询阶段和终态。多盘请求逐盘持久保存结果，部分成功不能伪装成整个批次的物理原子回滚。`assign`、`import`、`unassign` 和机械 `move` 的区别及 EE 版本依据见 [生命周期研究](research/ee-management-lifecycle.md)。
 
