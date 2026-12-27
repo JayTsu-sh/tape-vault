@@ -300,6 +300,10 @@ impl<'a> ChangerFcEvidence<'a> {
                 .is_some_and(|nodes| nodes.iter().any(|&verified| verified != node))
     }
 
+    pub(super) fn verifies_port(&self, port: &str) -> bool {
+        self.nodes_by_port.contains_key(port)
+    }
+
     pub(super) fn covers_dvcid_error(&self, node: u64, path: &CandidateChangerPath) -> bool {
         path.dvcid_unavailable
             && path.dvcid_error.is_some()
@@ -994,36 +998,33 @@ fn set_onboard_targets(_discovery: &mut ClusterDiscoveryResponse, _managed_known
     if _managed_known {
         use super::onboard::validate_candidate_preflight;
 
-        _discovery.onboard_targets = _discovery
+        let preflights: Vec<_> = _discovery
             .candidates
             .iter()
-            .flat_map(|candidate| {
-                if let Ok(verified) =
-                    validate_candidate_preflight(_discovery, candidate, None, false)
-                {
-                    let port = verified.changer_target_port.filter(|port| {
-                        validate_candidate_preflight(_discovery, candidate, Some(port), false)
-                            .is_ok()
-                    });
-                    return vec![OnboardTarget {
-                        changer_serial: verified.changer_serial,
-                        changer_target_port: port,
-                    }];
-                }
-                candidate
-                    .changer_target_ports
-                    .iter()
-                    .filter_map(|port| {
-                        validate_candidate_preflight(_discovery, candidate, Some(port), false)
-                            .ok()
-                            .map(|verified| OnboardTarget {
-                                changer_serial: verified.changer_serial,
-                                changer_target_port: Some(port.clone()),
-                            })
-                    })
-                    .collect()
-            })
+            .map(|candidate| validate_candidate_preflight(_discovery, candidate, None))
             .collect();
+        for (candidate, preflight) in _discovery.candidates.iter_mut().zip(preflights) {
+            candidate.eligible = preflight.is_ok();
+            match preflight {
+                Ok(verified) => {
+                    candidate.blocking_reasons.clear();
+                    _discovery.onboard_targets.push(OnboardTarget {
+                        changer_serial: verified.changer_serial,
+                        changer_target_port: verified.changer_target_port,
+                    });
+                }
+                Err(failure) => {
+                    for reason in failure.blocking_reasons {
+                        if !candidate.blocking_reasons.iter().any(|existing| {
+                            existing.code == reason.code
+                                && existing.device_serial == reason.device_serial
+                        }) {
+                            candidate.blocking_reasons.push(reason);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

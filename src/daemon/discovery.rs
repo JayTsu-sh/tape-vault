@@ -2998,13 +2998,17 @@ fn discover_with_scope(
                     unresolved_devices.push(unresolved_device());
                 }
                 if let Some(serial) = target.cached_serial {
-                    // Only a previously confirmed path in the locked scope can
-                    // be covered by a live peer on this WWPN. Preserve the
-                    // path for alias counting, including on transient failure.
+                    // Preserve an already verified FC identity through a transport
+                    // outage. Initial discovery still requires an uncontended lock.
                     let offline = target.serial_confirmed
-                        && owns_lock(&serial)
                         && unavailable.get()
-                        && target.fc_target_port.as_ref().is_ok_and(Option::is_some);
+                        && target.fc_target_port.as_ref().is_ok_and(Option::is_some)
+                        && (owns_lock(&serial)
+                            || attached.is_none()
+                                && !cached_lock.1
+                                && target.sg_identity.as_ref().is_none_or(|id| {
+                                    id.peripheral_type == Some(PERIPHERAL_TYPE_CHANGER)
+                                }));
                     unresolved_paths
                         .entry(serial)
                         .or_default()
@@ -3215,10 +3219,18 @@ fn discover_with_scope(
         }
     }
 
-    for (serial, paths) in unresolved_paths {
+    for (serial, mut paths) in unresolved_paths {
         if let Some(changer) = changers.get_mut(&serial) {
             changer.paths.extend(paths);
         } else if let Some(drive) = drives.get_mut(&serial) {
+            // Initial discovery may lack a device type hint. Preserve a failed
+            // drive inquiry as a blocking observation once its type is known.
+            if attached.is_none() {
+                for path in &mut paths {
+                    path.dvcid_unavailable = false;
+                    path.pr_unavailable = false;
+                }
+            }
             drive.paths.extend(paths);
         }
     }

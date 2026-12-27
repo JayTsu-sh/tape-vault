@@ -582,7 +582,7 @@ fn visible_changers_are_reported_without_becoming_onboard_candidates() {
 #[test]
 fn discover_hands_quantum_identity_and_port_to_onboard_until_externally_reserved() {
     use tape_rs::daemon::http::onboard::validate_preflight;
-    use tape_rs::scsi::onboarding_test_fixture::SimCartridge;
+    use tape_rs::scsi::onboarding_test_fixture::{Fault, FaultAction, SimCartridge};
 
     const SERIAL: &str = "QUANTUMFQR2533001_LLA";
     const PORT: &str = "0x500308c4431f5001";
@@ -612,7 +612,25 @@ fn discover_hands_quantum_identity_and_port_to_onboard_until_externally_reserved
     lib.load_into_drive("CART01L8", 0).unwrap();
     let topology = SimTopology::new();
     topology.attach_changer(1, "/dev/sg7", &lib, 1, Some(PORT));
-    topology.attach_changer(1, "/dev/sg8", &lib, 2, Some(PORT_WITHOUT_NEXUS));
+    topology.attach_custom(
+        1,
+        "/dev/sg8",
+        Some(SERIAL.into()),
+        Some(PORT_WITHOUT_NEXUS),
+        {
+            let lib = lib.clone();
+            move || {
+                let changer = lib.changer_as(2);
+                changer.inject(Fault {
+                    opcode: opcode::MODE_SENSE_10,
+                    action: FaultAction::HostError(3),
+                    after: 0,
+                    remaining: 0,
+                });
+                Ok(Box::new(changer))
+            }
+        },
+    );
     topology.attach_drive(1, "/dev/sg6", &lib, 0, 1, None);
     let (listener, address) = bind_peer();
     serve_discover(
@@ -634,6 +652,18 @@ fn discover_hands_quantum_identity_and_port_to_onboard_until_externally_reserved
             .is_none()
     );
     let ready: ClusterDiscoveryResponse = serde_json::from_value(json).unwrap();
+    assert!(ready.candidates[0].eligible);
+    assert!(ready.candidates[0].blocking_reasons.is_empty());
+    assert!(
+        ready.candidates[0].nodes[0]
+            .changer_path_details
+            .iter()
+            .any(|path| {
+                path.fc_target_port.as_deref() == Some(PORT_WITHOUT_NEXUS)
+                    && path.dvcid_unavailable
+                    && path.dvcid_error.is_some()
+            })
+    );
     assert_eq!(
         ready.candidates[0].changer_target_ports,
         [PORT_WITHOUT_NEXUS, PORT]
