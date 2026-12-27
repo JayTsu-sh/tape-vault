@@ -3638,12 +3638,20 @@ pub(crate) async fn fixture_http_deferred_singleton(
                 .unwrap()
                 .is_none()
         );
+        crate::managed_catalog::ManagedCatalog::fixture_arm_rename_publication_failure(
+            route.route.namespace,
+        );
         let response = s3.call(rename(&token, None)).await.unwrap();
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), 65536)
             .await
             .unwrap();
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+        assert!(
+            crate::managed_catalog::ManagedCatalog::fixture_rename_publication_failure_fired(
+                route.route.namespace
+            )
+        );
         assert_eq!(s3.call(rename(&token, None)).await.unwrap().status(), 200);
         assert_eq!(
             s3.call(
@@ -3820,6 +3828,106 @@ pub(crate) async fn fixture_http_deferred_singleton(
             .unwrap();
         expected.version += 1;
         assert_eq!(renamed.copy(), &expected);
+        let response = s3
+            .call(
+                axum::http::Request::builder()
+                    .uri(format!("/{bucket}/native-renamed"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), size)
+                .await
+                .unwrap()
+                .as_ref(),
+            vec![0x6b; size]
+        );
+        // The single-node metadata publication shares the same inheritance
+        // preparation contract with rename.
+        let operation = uuid::Uuid::new_v4();
+        let node_base = format!("/v1/fdb/nodes/{serial}");
+        let node_request = |suffix: &str, data: Body| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("{node_base}/{suffix}"))
+                .header("x-tapers-catalog-namespace", &namespace)
+                .body(data)
+                .unwrap()
+        };
+        let input = serde_json::json!({
+            "version":1, "pool":pool, "operation":operation,
+            "path":"/native-renamed", "expected_version":3,
+            "time":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            "mutation":{"kind":"change-metadata","readonly":true,"access_time":null,"modify_time":null}
+        });
+        let response = native
+            .call(node_request("prepare", Body::from(input.to_string())))
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+        let prepared: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let response = native
+            .call(node_request(
+                "requests",
+                Body::from(prepared["request"].to_string()),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        assert!(
+            status.is_success(),
+            "{status} {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let accepted: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let epoch = accepted["epoch"].as_u64().unwrap();
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                let response = native
+                    .call(
+                        axum::http::Request::builder()
+                            .uri(format!("{node_base}/requests/{epoch}/{operation}"))
+                            .header("x-tapers-catalog-namespace", &namespace)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200);
+                let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                    .await
+                    .unwrap();
+                let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                match value["status"].as_str().unwrap() {
+                    "completed" => {
+                        assert_eq!(value["result"]["version"], 4);
+                        break;
+                    }
+                    "queued" | "prepared" | "writing" => {}
+                    state => panic!("node change ended in {state}: {value}"),
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        expected.version += 1;
+        let changed = catalog
+            .resolve_active_read_source_for_drive(&serial, &path, route, &owner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed.copy(), &expected);
         let response = s3
             .call(
                 axum::http::Request::builder()

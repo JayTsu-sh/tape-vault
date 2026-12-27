@@ -1308,20 +1308,21 @@ pub(super) async fn binding_with_requirement_at(
         .transpose()?;
     Ok((binding, required))
 }
-async fn install_global_binding_at(
+async fn prepare_global_binding_at(
     tr: &Transaction,
     binding: &CopyLayoutBinding,
     raw: &[u8],
-) -> Result<()> {
-    // Validate an existing requirement before making either mutation.
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    // Validate existing immutable records before returning any new writes.
     binding_at(tr, binding.namespace, binding.file, binding.copy).await?;
+    let mut rows = Vec::new();
     let key = binding_key(binding.namespace, binding.file, binding.copy);
     if let Some(old) = tr.get(&key, false).await? {
         if old.as_ref() != raw {
             return Err(CatalogError::Corrupt("全局正文布局重试改变原绑定"));
         }
     } else {
-        tr.set(&key, raw);
+        rows.push((key, raw.to_vec()));
     }
     let key = required_copy_key(binding.namespace, binding.file, binding.copy);
     let expected = required_copy_value(raw);
@@ -1330,7 +1331,18 @@ async fn install_global_binding_at(
             return Err(CatalogError::Corrupt("全局正文布局 required 标记冲突"));
         }
     } else {
-        tr.set(&key, &expected);
+        rows.push((key, expected.to_vec()));
+    }
+    Ok(rows)
+}
+
+async fn install_global_binding_at(
+    tr: &Transaction,
+    binding: &CopyLayoutBinding,
+    raw: &[u8],
+) -> Result<()> {
+    for (key, value) in prepare_global_binding_at(tr, binding, raw).await? {
+        tr.set(&key, &value);
     }
     Ok(())
 }
@@ -1441,14 +1453,16 @@ pub(in crate::managed_catalog) async fn require_deferred_inheritance_at(
     Ok(())
 }
 
-/// Metadata publication advances the catalog version while keeping the original tape body.
-pub(in crate::managed_catalog) async fn inherit_body_layout_at(
+/// Validate inherited layout rows without staging any mutations. The node
+/// publication must install them together with the new head, copy and result
+/// after all its fallible validation has completed.
+pub(in crate::managed_catalog) async fn prepare_inherited_body_layout_at(
     tr: &Transaction,
     namespace: Uuid,
     file: Uuid,
     source: &(Uuid, PhysicalCopy),
     target: &(Uuid, PhysicalCopy),
-) -> Result<()> {
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let (source_id, source_copy) = source;
     let (target_id, target_copy) = target;
     let deferred = matches!(source_copy.origin, CopyOrigin::DeferredBody { .. });
@@ -1456,14 +1470,14 @@ pub(in crate::managed_catalog) async fn inherit_body_layout_at(
         return if deferred {
             Err(CatalogError::Incomplete)
         } else {
-            Ok(())
+            Ok(Vec::new())
         };
     };
     if !has_required_copy_at(tr, namespace, file, *source_id).await? {
         return if deferred {
             Err(CatalogError::Incomplete)
         } else {
-            Ok(())
+            Ok(Vec::new())
         };
     }
     let mut expected = source_copy.clone();
@@ -1478,6 +1492,7 @@ pub(in crate::managed_catalog) async fn inherit_body_layout_at(
     {
         return Err(CatalogError::Corrupt("元数据发布的正文布局与原副本不同"));
     }
+    let mut rows = Vec::new();
     #[cfg(feature = "fdb")]
     if deferred {
         let proof =
@@ -1501,17 +1516,16 @@ pub(in crate::managed_catalog) async fn inherit_body_layout_at(
         let mut target_binding = binding.clone();
         target_binding.copy = *target_id;
         target_binding.version = target_copy.version;
-        for (key, bytes) in range_checksums::prepare_deferred_digest_registration_at(
-            tr,
-            &target_binding,
-            &digests,
-            false,
-        )
-        .await?
-        {
-            tr.set(&key, &bytes);
-        }
-        tr.set(&key, &value);
+        rows.extend(
+            range_checksums::prepare_deferred_digest_registration_at(
+                tr,
+                &target_binding,
+                &digests,
+                false,
+            )
+            .await?,
+        );
+        rows.push((key, value.to_vec()));
     }
     binding.copy = *target_id;
     binding.version = target_copy.version;
@@ -1522,7 +1536,8 @@ pub(in crate::managed_catalog) async fn inherit_body_layout_at(
         *copy_record_sha = copy_record_digest(&encode_physical_copy(target_copy)?);
     }
     require_complete(tr, binding.storage(), binding.manifest).await?;
-    install_global_binding_at(tr, &binding, &binding.encode()?).await
+    rows.extend(prepare_global_binding_at(tr, &binding, &binding.encode()?).await?);
+    Ok(rows)
 }
 
 /// Called inside the original active batch preparation/publication transaction.

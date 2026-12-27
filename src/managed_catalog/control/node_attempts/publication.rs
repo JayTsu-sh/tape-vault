@@ -657,16 +657,18 @@ impl ManagedCatalog {
                                         "节点属性发布存在孤立目标副本或反向记录",
                                     ));
                                 }
-                                if let Some(source) = &attempt.source_copy {
-                                    body_layouts::inherit_body_layout_at(
+                                let inherited = if let Some(source) = &attempt.source_copy {
+                                    body_layouts::prepare_inherited_body_layout_at(
                                         &tr,
                                         attempt.namespace,
                                         c.node,
                                         source,
                                         target_copy,
                                     )
-                                    .await?;
-                                }
+                                    .await?
+                                } else {
+                                    Vec::new()
+                                };
                                 let encoded = encode_physical_copy(copy)?;
                                 let mut volume_value = version.to_be_bytes().to_vec();
                                 volume_value.extend_from_slice(&Sha256::digest(&encoded));
@@ -680,6 +682,7 @@ impl ManagedCatalog {
                                         size: copy.size,
                                         copy_id: *id,
                                     }),
+                                    inherited,
                                 ))
                             } else {
                                 None
@@ -715,7 +718,12 @@ impl ManagedCatalog {
                                 digest(&encoded),
                             )?;
                             tr.set(&node_key(attempt.namespace, c.node), &node);
-                            if let Some((target, record, reverse, volume_value, head)) = file_rows {
+                            if let Some((target, record, reverse, volume_value, head, inherited)) =
+                                file_rows
+                            {
+                                for (key, value) in inherited {
+                                    tr.set(&key, &value);
+                                }
                                 tr.set(&target, &record);
                                 tr.set(&reverse, &volume_value);
                                 tr.set(&head_key(attempt.namespace, c.node), &head);
