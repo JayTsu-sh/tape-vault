@@ -81,6 +81,7 @@ pub(crate) struct DriveUnloadWork {
     pub(crate) unissued: Option<Uuid>,
     pub(crate) rejected: Option<Uuid>,
     pub(crate) nominated: Option<Uuid>,
+    pub(crate) requires_preflight: bool,
     pub(crate) verified: bool,
     pub(crate) stop_preflight: bool,
     pub(crate) waiting_for_home: bool,
@@ -370,6 +371,7 @@ impl ManagedCatalog {
             _ => return Err(CatalogError::OwnerFenced),
         };
         let drive_return = shared_ie::drive_return_binding_at(&tr, serial, &request).await?;
+        let requires_preflight = drive_return.is_some() || record.phase == Phase::UnassignedLoaded;
         // While the same worker still owns the unsent command, poll only the
         // persisted prerequisites. A successor must still reconcile the intent.
         let waiting_for_home = execution.waiting_for_home()
@@ -387,6 +389,7 @@ impl ManagedCatalog {
             writer_epoch,
             phase: execution.phase,
             nominated: execution.unload_check_command(),
+            requires_preflight,
             verified: execution
                 .unload_check
                 .and_then(|check| check.current_owner(version))
@@ -548,10 +551,13 @@ impl ManagedCatalog {
                                     && matches_loaded(*record, volume, &execution.plan)
                             })
                             .ok_or(CatalogError::OwnerFenced)?;
-                        if let Some(binding) = &binding {
-                            if binding.queue_expired() {
-                                return Ok(false);
-                            }
+                        if binding
+                            .as_ref()
+                            .is_some_and(|binding| binding.queue_expired())
+                        {
+                            return Ok(false);
+                        }
+                        if binding.is_some() || record.phase == Phase::UnassignedLoaded {
                             if matches!(admission, UnloadAdmission::Nominate) {
                                 if execution.unload_check_command() != Some(command) {
                                     execution.unload_check =
@@ -931,16 +937,28 @@ impl ManagedCatalog {
                             .require(&tr, serial, route)
                             .await?;
                         let mut task = require_gate(&tr, ns, serial, request).await?;
-                        if task["owner_epoch"] != claim.round
-                            || shared_ie::drive_return_binding_at(&tr, serial, request)
-                                .await?
-                                .is_none()
-                        {
+                        if task["owner_epoch"] != claim.round {
                             return Err(CatalogError::OwnerFenced);
                         }
                         let mut execution =
                             MoveExecution::parse(task["execution"].clone(), request)?;
                         let before = execution.unload_check;
+                        if shared_ie::drive_return_binding_at(&tr, serial, request)
+                            .await?
+                            .is_none()
+                        {
+                            if execution.phase != MovePhase::Prepared || before.is_none() {
+                                return Ok(false);
+                            }
+                            let drive = execution
+                                .plan
+                                .source
+                                .drive_serial
+                                .as_deref()
+                                .ok_or(CatalogError::OwnerFenced)?;
+                            require_unassigned_loaded(&tr, ns, serial, drive).await?;
+                            require_move_scope(&tr, ns, serial, request, &execution.plan).await?;
+                        }
                         if reason == Some("authorization_revoked") {
                             // A temporary drive hold may already have withdrawn the
                             // grant. The proof belongs to the command, not the grant.

@@ -179,6 +179,48 @@ impl Worker {
                 .await
                 .map_err(super::catalog)?;
         }
+        if job.drive_return.is_none()
+            && let Some(execution) = &job.execution
+            && execution.phase == MovePhase::Prepared
+            && let Some(command) = execution.unload_check_command()
+        {
+            let plan = &execution.plan;
+            let current = catalog
+                .prepare_changer_move(serial, route, claim, request, plan)
+                .await
+                .map_err(super::catalog)?;
+            if current["status"] != "running"
+                || current["execution"]["phase"] != "prepared"
+                || catalog
+                    .reject_obsolete_prepared_move(serial, route, claim, request)
+                    .await
+                    .map_err(super::catalog)?
+            {
+                return Ok(true);
+            }
+            let revision = active.device.changer_inventory_revision();
+            let snapshot = self.capture_inventory(active, permit)?;
+            let ready = snapshot
+                .plan(request, Some(plan), None, &job.shared_ie_addresses)
+                .is_ok_and(|fresh| {
+                    fresh.source == plan.source && fresh.destination == plan.destination
+                });
+            reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+            if revision == active.device.changer_inventory_revision() {
+                catalog
+                    .record_unload_check(
+                        serial,
+                        route,
+                        claim,
+                        request,
+                        Some((MovePhase::Prepared, command)),
+                        (!ready).then_some("source_or_home_unavailable"),
+                    )
+                    .await
+                    .map_err(super::catalog)?;
+            }
+            return Ok(true);
+        }
         let snapshot = if let Some(binding) = before_unload {
             let plan = binding.plan();
             let prepared = job.execution.as_ref();

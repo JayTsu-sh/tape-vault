@@ -231,7 +231,7 @@ impl Worker {
         // Nomination only binds the mount. Do not position or read tape
         // until the changer has confirmed this exact command.
         let nominating = work.phase == MovePhase::Prepared
-            && work.drive_return.is_some()
+            && work.requires_preflight
             && work.nominated != Some(command);
         if work.phase == MovePhase::Prepared && work.nominated == Some(command) {
             // Authorization can block. A cancellation now must stop here,
@@ -257,7 +257,7 @@ impl Worker {
         }
         let already_unthreaded = if nominating {
             false
-        } else if work.drive_return.is_some() {
+        } else if work.requires_preflight {
             observed_media_unthreaded(&tape)?
         } else {
             no_medium(&active.device)?
@@ -301,7 +301,7 @@ impl Worker {
         {
             // Keep the proposed command while the changer verifies this
             // exact request. A new owner must propose its own command.
-            if work.phase != MovePhase::Prepared || work.drive_return.is_none() {
+            if work.phase != MovePhase::Prepared || !work.requires_preflight {
                 active.move_command = None;
             }
             return Ok(true);
