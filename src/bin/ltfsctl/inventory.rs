@@ -245,7 +245,7 @@ pub fn discover(value: Value, output: ListOutput) -> Result<(), Box<dyn std::err
                 "Nodes",
                 "Paths",
                 "FC target ports",
-                "PR",
+                "PR_STATUS",
                 "Status",
                 "Blocking reasons",
             ],

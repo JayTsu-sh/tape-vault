@@ -90,6 +90,34 @@ fn cli(endpoint: &str, args: &[&str]) -> std::process::Output {
 }
 
 #[test]
+fn cli_discover_displays_pr_status_alongside_onboarding_status() {
+    let report = json!({
+        "candidates": [{
+            "changer_serial": "IBM-01",
+            "eligible": false,
+            "pr_status": [{
+                "serial": "IBM-01",
+                "pr_occupied": true,
+                "holder_key": "0x42",
+                "holder_type": 3
+            }]
+        }],
+        "node_errors": []
+    });
+    let (address, _, task) = serve_sequence(vec![(200, report.to_string())]);
+    let output = cli(&address, &["discover"]);
+    task.join().unwrap();
+    assert!(output.status.success());
+    let table = String::from_utf8(output.stdout).unwrap();
+    assert!(table.lines().next().unwrap().contains("PR_STATUS"));
+    assert!(
+        table.lines().any(|row| {
+            row.contains("reserved(IBM-01,type=0x03)") && row.contains("纳管受阻")
+        })
+    );
+}
+
+#[test]
 fn cli_onboards_and_retries_by_serial_with_original_namespace() {
     let namespace = Uuid::new_v4();
     let (address, requests, task) = serve_sequence(vec![
