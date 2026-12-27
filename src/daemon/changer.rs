@@ -2344,6 +2344,10 @@ mod onboard_tests {
         );
         if !register_took_effect && !lost_after_reserve {
             use crate::managed_catalog::DeviceReleaseWork;
+            use crate::scsi::{
+                cdb::opcode,
+                onboarding_test_fixture::{Fault, FaultAction},
+            };
             let issued = catalog
                 .drive_release_work(&serial, route, &drive, Some(claim))
                 .await
@@ -2353,8 +2357,34 @@ mod onboard_tests {
                 Some((id, DeviceReleaseWork::Release(key)))
                     if id == release && key == claim.reservation()
             ));
+            data_lun.inject(Fault {
+                opcode: opcode::PERSISTENT_RESERVE_OUT,
+                action: FaultAction::HostError(0x03),
+                after: 1,
+                remaining: 1,
+            });
+            assert!(
+                reservation::clear_reload_registration(&data_lun, claim.reservation()).is_err()
+            );
+            let partial = reservation::read_handoff_status(&data_lun).unwrap();
+            assert!(partial.holder.is_none());
+            assert!(partial.keys.contains(&claim.reservation().0));
+            let before = data_lun.command_log().len();
+            assert!(
+                poll_release(
+                    &worker.control,
+                    &drive,
+                    Some((claim, &data_lun)),
+                    None,
+                    &open_drive,
+                )
+                .await
+                .is_err()
+            );
+            assert!(!data_lun.command_log()[before..].contains(&opcode::PERSISTENT_RESERVE_OUT));
+            // Supply the device outcome independently of the release actor.
             reservation::clear_reload_registration(&data_lun, claim.reservation()).unwrap();
-            // Lose the physical release receipt before its FDB confirmation.
+            // Lose the FDB confirmation after both PR commands have completed.
             // A successor must not dispatch or publish the original command.
             assert!(
                 !poll_release(&worker.control, &drive, None, None, &open_drive)
