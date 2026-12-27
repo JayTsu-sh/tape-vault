@@ -2505,6 +2505,29 @@ mod tests {
                 expected
             );
         }
+        // A shared ordinary-pool proof must still check each member's
+        // individual reclaim identity, including an unadmitted last member.
+        let mut orphan = management::prefix(route.route.namespace, b'R');
+        orphan.push(b'i');
+        orphan.extend_from_slice(intents[7].operation_id.as_bytes());
+        let tr = c.db.create_trx().unwrap();
+        assert!(tr.get(&orphan, false).await.unwrap().is_none());
+        tr.set(&orphan, b"orphaned-original-reclaim-identity");
+        tr.commit().await.unwrap();
+        assert!(
+            c.check_active_write_group(&serial, route, 100, &intents)
+                .await
+                .is_err()
+        );
+        let tr = c.db.create_trx().unwrap();
+        tr.clear(&orphan);
+        tr.commit().await.unwrap();
+        assert_eq!(
+            c.check_active_write_group(&serial, route, 100, &intents)
+                .await
+                .unwrap(),
+            expected
+        );
         assert!(c.claim_active_owner_epoch(&serial, 101).await.is_ok());
         assert!(matches!(
             c.check_active_write_group(&serial, route, 100, &intents)

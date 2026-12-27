@@ -157,6 +157,18 @@ pub(super) async fn child_at(
     operation: Uuid,
     owner: u64,
 ) -> Result<Option<(ActiveFileIntent, u16)>> {
+    child_at_with_request(tr, ns, pool, epoch, operation, owner, None).await
+}
+
+async fn child_at_with_request(
+    tr: &Transaction,
+    ns: Uuid,
+    pool: Uuid,
+    epoch: u64,
+    operation: Uuid,
+    owner: u64,
+    original: Option<&ActiveFileRequest>,
+) -> Result<Option<(ActiveFileIntent, u16)>> {
     let identity_key = identity_key(ns, operation);
     let (identity, token) = tokio::join!(tr.get(&identity_key, false), pool_gate_at(tr, ns, pool),);
     let identity = identity?;
@@ -166,7 +178,11 @@ pub(super) async fn child_at(
                 "回收复制子身份已保留，原父屏障不存在",
             ));
         }
-        if replicated_pools::archive::authorize_child_epoch(tr, ns, pool, epoch, operation).await? {
+        let archive = replicated_pools::archive::authorize_child_epoch_with_request(
+            tr, ns, pool, epoch, operation, original,
+        )
+        .await?;
+        if archive.is_archive {
             fs_node_tasks::require_pool_mutation_barriers_in(
                 tr,
                 ns,
@@ -182,6 +198,9 @@ pub(super) async fn child_at(
                 volume_write_binding::is_drive_epoch(owner),
             )
             .await?;
+        }
+        if !archive.original_matches {
+            return Err(CatalogError::IdempotencyMismatch);
         }
         return Ok(None);
     };
@@ -580,13 +599,77 @@ pub(in crate::managed_catalog) async fn require_request_at(
     require_request_in(tr, request, owner, ReclaimProtocolContext::Single).await
 }
 
-pub(in crate::managed_catalog) async fn require_request_in(
+/// Ordinary pool facts shared only inside this exact read-only transaction.
+/// Reclaim and replica members keep their original per-member protocol.
+pub(in crate::managed_catalog::control) struct OrdinaryWritePool<'a> {
+    transaction: &'a Transaction,
+    namespace: Uuid,
+    pool: Uuid,
+    drive_scoped: bool,
+    barriers: tokio::sync::OnceCell<()>,
+}
+
+pub(in crate::managed_catalog::control) async fn ordinary_write_pool_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    pool: Uuid,
+    owner: u64,
+) -> Result<Option<OrdinaryWritePool<'_>>> {
+    let (gate, parent) = tokio::join!(
+        pool_gate_at(tr, namespace, pool),
+        replicated_pools::parent_at(tr, namespace, pool),
+    );
+    if gate?.is_some() || parent?.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(OrdinaryWritePool {
+        transaction: tr,
+        namespace,
+        pool,
+        drive_scoped: volume_write_binding::is_drive_epoch(owner),
+        barriers: tokio::sync::OnceCell::new(),
+    }))
+}
+
+pub(in crate::managed_catalog::control) async fn write_group_member_has_reclaim_identity(
     tr: &Transaction,
     request: &ActiveFileRequest,
-    owner: u64,
-    context: ReclaimProtocolContext<'_>,
-) -> Result<()> {
-    require_request_in_with_pool_check(tr, request, owner, context, true).await
+) -> Result<bool> {
+    Ok(tr
+        .get(
+            &identity_key(request.namespace, request.operation_id),
+            false,
+        )
+        .await?
+        .is_some())
+}
+
+impl OrdinaryWritePool<'_> {
+    pub(in crate::managed_catalog::control) async fn require_member(
+        &self,
+        request: &ActiveFileRequest,
+        has_reclaim_identity: bool,
+    ) -> Result<()> {
+        if request.namespace != self.namespace || request.pool_id != Some(self.pool) {
+            return Err(CatalogError::Invalid("原正文组成员与共同池资格不同"));
+        }
+        if has_reclaim_identity {
+            return Err(CatalogError::Invalid(
+                "回收复制子身份已保留，原父屏障不存在",
+            ));
+        }
+        self.barriers
+            .get_or_try_init(|| {
+                fs_node_tasks::require_pool_without_reclaim_in(
+                    self.transaction,
+                    self.namespace,
+                    self.pool,
+                    self.drive_scoped,
+                )
+            })
+            .await?;
+        Ok(())
+    }
 }
 
 /// Called only by the grouped write guard, which checks metadata-copy idle
@@ -598,6 +681,15 @@ pub(in crate::managed_catalog::control) async fn require_write_group_member_at(
 ) -> Result<()> {
     require_request_in_with_pool_check(tr, request, owner, ReclaimProtocolContext::Single, false)
         .await
+}
+
+pub(in crate::managed_catalog) async fn require_request_in(
+    tr: &Transaction,
+    request: &ActiveFileRequest,
+    owner: u64,
+    context: ReclaimProtocolContext<'_>,
+) -> Result<()> {
+    require_request_in_with_pool_check(tr, request, owner, context, true).await
 }
 
 async fn require_request_in_with_pool_check(
@@ -615,13 +707,14 @@ async fn require_request_in_with_pool_check(
                 }
                 Ok::<_, CatalogError>(())
             },
-            child_at(
+            child_at_with_request(
                 tr,
                 request.namespace,
                 pool,
                 request.request_epoch,
                 request.operation_id,
-                owner
+                owner,
+                (!check_pool).then_some(request),
             ),
         );
         idle?;
@@ -634,6 +727,11 @@ async fn require_request_in_with_pool_check(
         }
         if matches!(context, ReclaimProtocolContext::Group(_)) {
             return Err(CatalogError::Invalid("分组写入缺少原回收子请求"));
+        }
+        // The read-only write guard checked the complete archive request in
+        // child_at_with_request at this same read version.
+        if !check_pool {
+            return Ok(());
         }
     } else if matches!(context, ReclaimProtocolContext::Group(_)) {
         return Err(CatalogError::Invalid("分组写入缺少原pool作用域"));

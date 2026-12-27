@@ -1801,21 +1801,31 @@ impl PreparedRollingUpload {
                 cap,
             )?;
         }
-        let digests = self
-            .reader
-            .finish()
-            .map_err(|e| catalog_error("延迟正文摘要确认", e))?;
-        let prepared = prepare_active_file(volume, &self.path, &self.intent)
-            .map_err(|e| catalog_error("延迟正文物理收据", e))?;
-        let written = self
-            .admission
-            .require_written(volume, &self.path, &prepared.receipt)?;
-        crate::managed_catalog::PreparedDeferredMember::capture(
-            written,
-            volume,
-            previous_view,
-            digests,
-        )
+        let member_finish = std::time::Instant::now();
+        let captured = (|| {
+            let digests = self
+                .reader
+                .finish()
+                .map_err(|e| catalog_error("延迟正文摘要确认", e))?;
+            let prepared = prepare_active_file(volume, &self.path, &self.intent)
+                .map_err(|e| catalog_error("延迟正文物理收据", e))?;
+            let written = self
+                .admission
+                .require_written(volume, &self.path, &prepared.receipt)?;
+            crate::managed_catalog::PreparedDeferredMember::capture(
+                written,
+                volume,
+                previous_view,
+                digests,
+            )
+        })();
+        log::debug!(
+            "延迟正文成员收据计时 bytes={} finish_us={} ok={}",
+            self.intent.expected_size,
+            member_finish.elapsed().as_micros(),
+            captured.is_ok(),
+        );
+        captured
     }
 }
 
@@ -1839,23 +1849,21 @@ pub(in crate::daemon) async fn prepare_rolling_upload(
             reason: "滚动正文必须是已就绪的新文件".into(),
         });
     }
-    catalog
-        .check_active_upload_intent_gate(route, intent)
-        .await
-        .map_err(|e| catalog_error("滚动正文池准入", e))?;
-    catalog
-        .check_s3_volume_parents(intent, volume.index())
-        .await
-        .map_err(|e| catalog_error("滚动正文父目录", e))?;
-    let metadata = capture_replacement_metadata(
-        catalog,
-        route,
-        std::slice::from_ref(upload),
-        max_attributes_bytes,
-    )
-    .await?
-    .pop()
-    .expect("one metadata row");
+    // All three operations are read-only. The subsequent original
+    // reservation transaction still validates the complete admission.
+    let (gate, parents, metadata) = tokio::join!(
+        catalog.check_active_upload_intent_gate(route, intent),
+        catalog.check_s3_volume_parents(intent, volume.index()),
+        capture_replacement_metadata(
+            catalog,
+            route,
+            std::slice::from_ref(upload),
+            max_attributes_bytes,
+        ),
+    );
+    gate.map_err(|e| catalog_error("滚动正文池准入", e))?;
+    parents.map_err(|e| catalog_error("滚动正文父目录", e))?;
+    let metadata = metadata?.pop().expect("one metadata row");
     crate::managed_catalog::PreparedDeferredMember::require_budget(
         volume,
         &path,
@@ -2065,8 +2073,16 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         while admissions.len() < format.group_file_limit()
             && let Some(next) = rolling.as_deref_mut()
         {
-            let Some(prepared) = next(&volume, batch, &start, &admissions, remaining_attributes)?
-            else {
+            let admission_started = std::time::Instant::now();
+            let prepared = next(&volume, batch, &start, &admissions, remaining_attributes);
+            log::debug!(
+                "滚动正文成员准入计时 member={} admission_us={} accepted={} ok={}",
+                admissions.len() + 1,
+                admission_started.elapsed().as_micros(),
+                prepared.as_ref().is_ok_and(|member| member.is_some()),
+                prepared.is_ok(),
+            );
+            let Some(prepared) = prepared? else {
                 break;
             };
             remaining_attributes = remaining_attributes

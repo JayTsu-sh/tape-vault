@@ -282,6 +282,90 @@ fn first_write_error_stops_prefetch_even_while_the_http_sender_is_idle() {
 }
 
 #[test]
+fn eight_mib_prefetch_starts_first_write_before_two_buffer_read_ahead() {
+    exercise_eager_eight_mib_prefetch(true);
+}
+
+#[test]
+fn eight_mib_prefetch_keeps_making_progress_when_second_buffer_allocation_fails() {
+    exercise_eager_eight_mib_prefetch(false);
+}
+
+fn exercise_eager_eight_mib_prefetch(second_buffer: bool) {
+    use crate::daemon::executor::write_queue::WriteBody;
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::time::Duration;
+
+    const BATCH: usize = 8 << 20;
+    const SIZE: usize = 64 << 20;
+    let (body, sender) = WriteBody::stream();
+    let (progress, records) = channel();
+    let (release, first_write) = channel();
+    let producer = std::thread::spawn(move || {
+        futures_executor::block_on(async {
+            for n in 1..=SIZE / RECORD {
+                if n == BATCH / RECORD + 1 {
+                    first_write.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                sender.send_record(vec![n as u8; RECORD]).await?;
+                progress.send(n).unwrap();
+            }
+            sender.finish().await
+        })
+    });
+    let mut drive = Trace::formatted();
+    drive.on_write = Some(Box::new(move |write| {
+        if write != 1 {
+            return;
+        }
+        // The producer withheld every record after the first batch until
+        // this WRITE was dispatched. Two existing prefetch credits can now
+        // fill two additional batches while the drive is still busy.
+        release.send(()).unwrap();
+        let ahead = if second_buffer { 3 } else { 2 };
+        for n in 1..=ahead * BATCH / RECORD + 2 {
+            assert_eq!(records.recv_timeout(Duration::from_secs(5)), Ok(n));
+        }
+        assert_eq!(
+            records.recv_timeout(Duration::from_millis(250)),
+            Err(RecvTimeoutError::Timeout),
+        );
+    }));
+    let mut volume = LtfsVolume::mount(&drive).unwrap();
+    let input = body.media_source();
+    let source = UploadChunkDigests::new(
+        input.open_body().unwrap(),
+        SIZE as u64,
+        ContentDigest::Sha256([0; 32]),
+    );
+    let mut allocations = 0;
+    append_with_allocator(
+        source,
+        input.direct(),
+        RECORD,
+        Some(BATCH),
+        None,
+        |size| {
+            allocations += 1;
+            (allocations == 1 || second_buffer).then(|| TransferBuffer::new(size))
+        },
+        |reader| volume.append_managed_blocks("/eager", reader, None, SIZE as u64, 8),
+    )
+    .unwrap();
+    producer.join().unwrap().unwrap();
+    assert_eq!(drive.writes.borrow().len(), SIZE / BATCH);
+    volume.sync_batch().unwrap();
+    let mut data = Vec::new();
+    volume.read_file_to_writer("/eager", &mut data).unwrap();
+    assert_eq!(data.len(), SIZE);
+    assert!(
+        data.chunks_exact(RECORD)
+            .enumerate()
+            .all(|(i, r)| r.iter().all(|&b| b == (i + 1) as u8))
+    );
+}
+
+#[test]
 fn stalled_drive_backpressures_http_and_recovers_one_batch_after_repeated_waits() {
     exercise_prefetch_pressure(true);
 }

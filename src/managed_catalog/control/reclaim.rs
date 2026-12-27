@@ -40,11 +40,14 @@ mod obsolete_copies;
 mod prepared_cancel;
 mod upload_retry;
 pub(crate) use children::RetainedLedgerAuthority;
+pub(super) use children::{
+    ordinary_write_pool_at, require_write_group_lane_at, require_write_group_member_at,
+    write_group_member_has_reclaim_identity,
+};
 pub(in crate::managed_catalog) use children::{
     require_intent_at, require_intent_in, require_receipt_at, require_receipt_in,
     require_request_at, require_request_in,
 };
-pub(super) use children::{require_write_group_lane_at, require_write_group_member_at};
 pub use obsolete_copies::ReclaimObsoleteProgress;
 mod walk;
 pub use walk::{ReclaimFile, ReclaimWalk};

@@ -7829,6 +7829,19 @@ async fn run_direct_replica_members() {
         c.pin_drive_replica_upload(parent, operation, &intent, *route)
             .await
             .unwrap();
+        assert_eq!(
+            c.check_active_write_group(serial, *route, *epoch, std::slice::from_ref(&intent))
+                .await
+                .unwrap(),
+            vec![false],
+        );
+        let mut other_request = intent.clone();
+        other_request.expected_digest = ContentDigest::Sha256([0xAB; 32]);
+        assert!(
+            c.check_active_write_group(serial, *route, *epoch, &[intent.clone(), other_request])
+                .await
+                .is_err(),
+        );
         let mut volume = LtfsVolume::mount(&device).unwrap();
         volume.set_reservation_guard(Some(reservation));
         volume.set_hash_policy(crate::ltfs::volume::HashPolicy {

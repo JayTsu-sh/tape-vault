@@ -123,9 +123,10 @@ impl BlockSource for PrefetchedReader<'_> {
             // Ignore startup. Grow by one only on two consecutive waits
             // with more input queued. Immediate delivery indicates backlog:
             // retire a returned spare, never a buffer owned by WRITE or SHA.
-            let starved = self.previous_wait.is_some() && self.waited && body.has_queued_input();
+            let starting = self.previous_wait.is_none();
+            let starved = !starting && self.waited && body.has_queued_input();
             let repeated = self.previous_wait.replace(starved) == Some(true) && starved;
-            if !self.waited && self.target > 1 {
+            if !starting && !self.waited && self.target > 1 {
                 self.target -= 1;
                 let _ = self.recycle.try_send(Credit::Retire(spare));
                 return Ok(());
@@ -338,14 +339,15 @@ fn append_producer<T: Send>(
             return Err(TapeError::ReadIntegrity("预读批次与记录不对齐"));
         }
         // Spools and variable records retain the previous payload budget.
-        // A direct fixed WRITE starts immediately with a single credit.
+        // For 8 MiB direct writes, issue both existing prefetch credits at
+        // startup. The first ready batch is consumed immediately, even if
+        // the producer has not filled the second.
         let (target, limit) = if direct.is_some() && length < PREFETCH_MIN_BYTES {
             (1, 1)
         } else if direct.is_some() && fixed.is_some() {
-            (
-                1,
-                (PREFETCH_STORAGE / TransferBuffer::storage_bytes(batch)).min(MAX_BUFFERS),
-            )
+            let limit = (PREFETCH_STORAGE / TransferBuffer::storage_bytes(batch)).min(MAX_BUFFERS);
+            let target = if batch == 8 << 20 { limit } else { 1 };
+            (target, limit)
         } else {
             let buffers = ((8 << 20) / batch).clamp(1, MAX_BUFFERS);
             (buffers, buffers)

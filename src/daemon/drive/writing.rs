@@ -1260,6 +1260,8 @@ impl Worker {
         let fdb_time = std::cell::Cell::new(std::time::Duration::ZERO);
         let pr_checks = std::cell::Cell::new(0u64);
         let pr_time = std::cell::Cell::new(std::time::Duration::ZERO);
+        let fixed_body_task_fdb_checks = std::cell::Cell::new(0u64);
+        let fixed_body_task_fdb_time = std::cell::Cell::new(std::time::Duration::ZERO);
         let started = std::time::Instant::now();
         let tracked = crate::daemon::executor::monitor::Tracked::new(&active.device, "write");
         #[cfg(feature = "hardware-fault-tests")]
@@ -1303,6 +1305,17 @@ impl Worker {
             fdb_time.set(fdb_time.get() + begin.elapsed());
             let observed = observed.map_err(catalog)?;
             observe_original_reservations(&mut seen.borrow_mut(), observed)
+        };
+        #[cfg(feature = "hardware-fault-tests")]
+        let body_authority = || {
+            let before_checks = fdb_checks.get();
+            let before_time = fdb_time.get();
+            let result = task_authority();
+            fixed_body_task_fdb_checks
+                .set(fixed_body_task_fdb_checks.get() + fdb_checks.get() - before_checks);
+            fixed_body_task_fdb_time
+                .set(fixed_body_task_fdb_time.get() + (fdb_time.get() - before_time));
+            result
         };
         let authority = |strict_pr| {
             task_authority()?;
@@ -1386,7 +1399,7 @@ impl Worker {
             };
             #[cfg(feature = "hardware-fault-tests")]
             let checked = if deferred {
-                checked.with_fixed_body_authority(&task_authority)
+                checked.with_fixed_body_authority(&body_authority)
             } else {
                 checked
             };
@@ -1764,7 +1777,7 @@ impl Worker {
         .await;
         let final_intents = intents.borrow();
         log::info!(
-            "写入守护计时 device={} volume={} files={} bytes={} ok={} elapsed_us={} fdb_checks={} fdb_us={} pr_checks={} pr_us={}",
+            "写入守护计时 device={} volume={} files={} bytes={} ok={} elapsed_us={} fdb_checks={} fdb_us={} pr_checks={} pr_us={} fixed_body_task_fdb_checks={} fixed_body_task_fdb_us={}",
             active.device.identity(),
             final_intents[0].volume_id,
             final_intents.len(),
@@ -1776,6 +1789,8 @@ impl Worker {
             fdb_time.get().as_micros(),
             pr_checks.get(),
             pr_time.get().as_micros(),
+            fixed_body_task_fdb_checks.get(),
+            fixed_body_task_fdb_time.get().as_micros(),
         );
         drop(final_intents);
         if before_admission && interrupted.get() && matches!(result, Err(ReadError::Lost(_))) {

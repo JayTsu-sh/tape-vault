@@ -230,15 +230,27 @@ pub(in crate::managed_catalog) async fn authorize_spec(
     Ok(true)
 }
 
-pub(in crate::managed_catalog) async fn authorize_child_epoch(
+pub(in crate::managed_catalog) struct ChildEpochAuthorization {
+    pub is_archive: bool,
+    pub original_matches: bool,
+}
+
+/// Share the exact archive lookup between epoch and request checks in the
+/// same read-only guard transaction. The caller checks the request match
+/// after the pool barriers, preserving their existing error precedence.
+pub(in crate::managed_catalog) async fn authorize_child_epoch_with_request(
     tr: &Transaction,
     ns: Uuid,
     pool: Uuid,
     epoch: u64,
     operation: Uuid,
-) -> Result<bool> {
+    original: Option<&ActiveFileRequest>,
+) -> Result<ChildEpochAuthorization> {
     let Some((_, job)) = lookup_child(tr, ns, pool, operation).await? else {
-        return Ok(false);
+        return Ok(ChildEpochAuthorization {
+            is_archive: false,
+            original_matches: true,
+        });
     };
     let request = job
         .children
@@ -248,16 +260,18 @@ pub(in crate::managed_catalog) async fn authorize_child_epoch(
         .filter(|request| request.request_epoch == epoch)
         .ok_or(CatalogError::IdempotencyMismatch)?;
     match job.state {
-        ArchivePhase::Waiting => Ok(true),
+        ArchivePhase::Waiting => {}
         ArchivePhase::Cancelling
             if reservation::active_file_attempt_at(tr, request)
                 .await?
-                .is_some() =>
-        {
-            Ok(true)
-        }
-        _ => Err(CatalogError::Invalid("原归档任务已结束或取消")),
+                .is_some() => {}
+        _ => return Err(CatalogError::Invalid("原归档任务已结束或取消")),
     }
+    let exact = original.is_none_or(|original| request == original);
+    Ok(ChildEpochAuthorization {
+        is_archive: true,
+        original_matches: exact,
+    })
 }
 
 pub(in crate::managed_catalog) async fn authorize_request(

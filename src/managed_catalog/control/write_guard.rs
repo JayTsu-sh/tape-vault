@@ -59,10 +59,18 @@ impl ManagedCatalog {
                 Ok(ns)
             }
         };
+        let same_pool = requests[0].pool_id.filter(|pool| {
+            requests.len() > 1
+                && requests
+                    .iter()
+                    .all(|request| request.pool_id == Some(*pool))
+        });
+        let ordinary_pool = tokio::sync::OnceCell::new();
         let mut pools = std::collections::BTreeSet::new();
         let members = stream::iter(requests.iter().zip(intents).map(|(request, original)| {
             let pool = request.pool_id.filter(|pool| pools.insert(*pool));
             let tr = &tr;
+            let ordinary_pool = &ordinary_pool;
             async move {
                 let pool_check = async {
                     if let Some(pool) = pool {
@@ -75,9 +83,29 @@ impl ManagedCatalog {
                     }
                     Ok::<_, CatalogError>(())
                 };
+                let request_check = async {
+                    if let Some(pool) = same_pool {
+                        let (proof, identity) = tokio::join!(
+                            ordinary_pool.get_or_init(|| async {
+                                // Classification is an optimization only.
+                                // Any unavailable proof takes the original
+                                // exact member check, including its errors.
+                                reclaim::ordinary_write_pool_at(tr, ns, pool, owner)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                            }),
+                            reclaim::write_group_member_has_reclaim_identity(tr, request),
+                        );
+                        if let Some(proof) = proof {
+                            return proof.require_member(request, identity?).await;
+                        }
+                    }
+                    reclaim::require_write_group_member_at(tr, request, owner).await
+                };
                 let (pool, request_check, current) = tokio::join!(
                     pool_check,
-                    reclaim::require_write_group_member_at(tr, request, owner),
+                    request_check,
                     reservation::active_file_attempt_at(tr, request),
                 );
                 pool?;
