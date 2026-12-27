@@ -51,7 +51,7 @@ ltfsctl -e NODE:7401 library onboard-status SERIAL
 
 发现通过只读探测核验设备身份、完整库存和 PR。首次纳管允许磁带留在驱动器和槽位内，现有介质位置随库存登记。留在驱动器中的未分池磁带保持原位，该驱动器处于有带、未建立卷读会话的状态。使用发现返回的机械手序列号，存在多条可核验的 FC 控制路径时，服务按 WWPN 字典顺序选择可唯一绑定且具备完整证据的端口。自动选择时，一台节点的机械手 DVCID 请求或首次 PR 注册键读取因传输故障或设备忙而未返回结果，可以由另一节点在同一 WWPN 上的完整证据补足。发现结果保留故障明细。身份或范围冲突、PR 占用以及无法核验的部分 PR 结果仍阻塞准入。
 
-首次提交可通过 `--name NAME` 设置显示名，或通过 `--changer-target-port WWPN` 指定初始控制端口。`--auto-resume` 将当前纳管记录的自动续跑选项设为 true，缺省为 false。结果未知或故障排除后，按同一机械手序列号查询或重新提交。重复提交时省略的选项沿用 FDB 中的原值，显式给出不同选项返回 `409 onboard_conflict`。目录 UUID 由服务端生成，并在后续回执中保持一致。
+首次提交可通过 `--name NAME` 设置显示名。`--auto-resume` 将当前纳管记录的自动续跑选项设为 true，缺省为 false。结果未知或故障排除后，按同一机械手序列号查询或重新提交。重复提交时省略的选项沿用 FDB 中的原值，显式给出不同选项返回 `409 onboard_conflict`。目录 UUID 由服务端生成，并在后续回执中保持一致。
 
 纳管受阻后，默认等待同一序列号的 PUT 再推进。启用自动续跑的带库通过 FDB 分别保存整库挂载及各设备隔离的下次可推进时间，故障持续时将等待从 500 毫秒逐步翻倍，最长 8 秒。显式 PUT 清除退避并使用 FDB 已登记的 FC 控制端口和设备范围。隔离命令结果未定时，先读取 PR 核对原轮次的注册和预留。能够确认原命令效果后才继续隔离，空注册表或缺少响应的观测不足以确认原命令结果。
 
@@ -69,7 +69,7 @@ ltfsctl -e NODE:7401 library onboard-status SERIAL
 
 发现表格会显示 sysfs 可见的机械手。没有序列号时，同一 FC 目标端口和 LUN 的观测可合并显示，仍需从设备读取真实序列号。设备路径、目标端口和 LUN 都不能作为 `onboard` 的序列号参数。只有主动探测得到的候选库能参加纳管校验。
 
-设备通过本轮纳管预检后，`library discover --json` 的 `onboard_targets` 会给出可提交的参数。将其中的 `changer_serial` 作为 `library onboard` 的位置参数，并在有 `changer_target_port` 时传入 `--changer-target-port`。提交时服务会再次校验硬件状态。已有外部预留等阻塞会保留在 `candidates[].blocking_reasons` 中。
+使用 `library discover --json` 查看候选库和阻塞原因。CLI 纳管时，将候选库的 `changer_serial` 作为 `library onboard` 的位置参数，服务会重新校验硬件状态并自动选择控制端口。JSON 的 `onboard_targets` 仍提供 HTTP 和 SDK 可用的预检参数。已有外部预留等阻塞会保留在 `candidates[].blocking_reasons` 中。
 
 装带驱动器的就绪状态采用新版 FDB 所有权记录。升级时先停止同一 FDB 集群上所有读取或写入驱动器所有权的旧服务，统一更新后再启动。新服务启动后可自动续办未完成的纳管，写入新版所有权记录后无法直接回退到旧二进制。
 

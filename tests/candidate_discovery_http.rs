@@ -586,6 +586,7 @@ fn discover_hands_quantum_identity_and_port_to_onboard_until_externally_reserved
 
     const SERIAL: &str = "QUANTUMFQR2533001_LLA";
     const PORT: &str = "0x500308c4431f5001";
+    const PORT_WITHOUT_NEXUS: &str = "0x500308c4431f5000";
     struct QuantumDiscovery(Arc<dyn NodeDeviceDiscovery>);
     impl NodeDeviceDiscovery for QuantumDiscovery {
         fn discover(&self, filter: &DiscoveryFilter) -> Result<NodeDiscoveryReport> {
@@ -594,6 +595,11 @@ fn discover_hands_quantum_identity_and_port_to_onboard_until_externally_reserved
                 changer.vendor = "QUANTUM".into();
                 changer.product = "Scalar i3-i6".into();
                 changer.revision = "351G".into();
+                for path in &mut changer.paths {
+                    if path.fc_target_port.as_deref() == Some(PORT_WITHOUT_NEXUS) {
+                        path.fc_nexus = None;
+                    }
+                }
             }
             Ok(report)
         }
@@ -606,6 +612,7 @@ fn discover_hands_quantum_identity_and_port_to_onboard_until_externally_reserved
     lib.load_into_drive("CART01L8", 0).unwrap();
     let topology = SimTopology::new();
     topology.attach_changer(1, "/dev/sg7", &lib, 1, Some(PORT));
+    topology.attach_changer(1, "/dev/sg8", &lib, 2, Some(PORT_WITHOUT_NEXUS));
     topology.attach_drive(1, "/dev/sg6", &lib, 0, 1, None);
     let (listener, address) = bind_peer();
     serve_discover(
@@ -627,16 +634,16 @@ fn discover_hands_quantum_identity_and_port_to_onboard_until_externally_reserved
             .is_none()
     );
     let ready: ClusterDiscoveryResponse = serde_json::from_value(json).unwrap();
+    assert_eq!(
+        ready.candidates[0].changer_target_ports,
+        [PORT_WITHOUT_NEXUS, PORT]
+    );
     assert_eq!(ready.onboard_targets.len(), 1, "{:?}", ready.candidates);
     let target = &ready.onboard_targets[0];
     assert_eq!(target.changer_serial, SERIAL);
     assert_eq!(target.changer_target_port.as_deref(), Some(PORT));
-    let preflight = validate_preflight(
-        &ready,
-        &target.changer_serial,
-        target.changer_target_port.as_deref(),
-    )
-    .unwrap();
+    let preflight = validate_preflight(&ready, &target.changer_serial, None).unwrap();
+    assert_eq!(preflight.changer_target_port.as_deref(), Some(PORT));
     assert_eq!(preflight.drive_serials, ["C4431F5000"]);
     assert_eq!(lib.loaded_barcode(0).as_deref(), Some("CART01L8"));
 
@@ -644,6 +651,9 @@ fn discover_hands_quantum_identity_and_port_to_onboard_until_externally_reserved
     reservation::fence(&external_changer, ReservationKey::new(99, 1)).unwrap();
     let blocked = fetch_discover(&address);
     assert!(blocked.onboard_targets.is_empty());
+    let rejection = validate_preflight(&blocked, SERIAL, None).unwrap_err();
+    assert_eq!(rejection.status.as_u16(), 409);
+    assert_eq!(rejection.error, "pr_occupied");
     let candidate = &blocked.candidates[0];
     assert_eq!(candidate.changer_serial, SERIAL);
     assert!(

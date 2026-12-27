@@ -676,7 +676,7 @@ pub(super) fn validate_candidate_preflight(
                     blocking_reasons: vec![BlockingReason {
                         code: "changer_multipath_ambiguous".into(),
                         message: format!(
-                            "机械手 {changer_serial} 存在多条控制路径，纳管时须通过 changer_target_port 指定唯一 FC 目标端口"
+                            "机械手 {changer_serial} 存在多条控制路径，当前无法自动确认唯一 FC 目标端口"
                         ),
                         device_serial: Some(changer_serial.to_owned()),
                     }],

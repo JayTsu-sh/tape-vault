@@ -929,7 +929,7 @@ Options:
 
 ## ltfsctl library onboard
 
-`ltfsctl library onboard SERIAL [--name NAME] [--changer-target-port WWPN] [--auto-resume]` 按机械手序列号提交整库纳管。用同一序列号再次提交时，省略的选项沿用首次保存的值。
+`ltfsctl library onboard SERIAL [--name NAME] [--auto-resume]` 按机械手序列号提交整库纳管，控制端口由服务端自动选择。用同一序列号再次提交时，省略的选项沿用首次保存的值。
 
 ## ltfsctl library onboard-status
 
