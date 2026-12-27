@@ -114,7 +114,7 @@ fn format_pr_summary(row: &Value) -> String {
     if items.is_empty() {
         return "unknown".into();
     }
-    let occupied: Vec<String> = items
+    let occupied: Vec<_> = items
         .iter()
         .filter(|item| item["pr_occupied"].as_bool() == Some(true))
         .map(|item| {
@@ -123,21 +123,31 @@ fn format_pr_summary(row: &Value) -> String {
                 .as_str()
                 .is_some_and(|key| !key.is_empty())
             {
-                match item["holder_type"].as_u64() {
+                let detail = match item["holder_type"].as_u64() {
                     Some(kind) => format!("reserved({serial},type={kind:#04x})"),
                     None => format!("reserved({serial})"),
-                }
+                };
+                (detail, false)
             } else if item["error"].is_null()
                 && item["keys"].as_array().is_some_and(|keys| !keys.is_empty())
             {
-                format!("registered({serial})")
+                (format!("registered({serial})"), true)
             } else {
-                format!("occupied({serial})")
+                (format!("occupied({serial})"), false)
             }
         })
         .collect();
     if !occupied.is_empty() {
-        return format!("外部占用 {}", occupied.join(" "));
+        let status = if occupied
+            .iter()
+            .all(|(_, registration_only)| *registration_only)
+        {
+            "外部注册"
+        } else {
+            "外部占用"
+        };
+        let details: Vec<_> = occupied.into_iter().map(|(detail, _)| detail).collect();
+        return format!("{status} {}", details.join(" "));
     }
     if items.iter().any(|item| item["error"].is_string()) {
         return "error".into();
@@ -555,6 +565,11 @@ mod tests {
         assert_eq!(
             format_pr_summary(&row),
             "外部占用 reserved(QUANTUMFQR2533001_LLA,type=0x03) registered(C4431F5000)"
+        );
+        let registration_only = json!({"pr_status": [row["pr_status"][1]]});
+        assert_eq!(
+            format_pr_summary(&registration_only),
+            "外部注册 registered(C4431F5000)"
         );
     }
 
