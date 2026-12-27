@@ -4847,6 +4847,8 @@ impl<'a> LtfsVolume<'a> {
         #[cfg(feature = "fdb")]
         let mut recycle_time = std::time::Duration::ZERO;
         #[cfg(feature = "fdb")]
+        let mut buffer_peak = 0usize;
+        #[cfg(feature = "fdb")]
         let mut writes = 0u64;
         #[cfg(feature = "fdb")]
         let mut first_write_time = std::time::Duration::ZERO;
@@ -4874,17 +4876,27 @@ impl<'a> LtfsVolume<'a> {
                 use crate::scsi::buffer::TransferBuffer;
                 use std::sync::mpsc::sync_channel;
 
+                let limit = if md5.is_some() && sha256.is_some() && size / batch_bytes as u64 >= 16
+                {
+                    4
+                } else {
+                    2
+                };
+                let mut pool = fixed_digest::RecyclePool::new(limit);
+
                 let allocate = || {
                     TransferBuffer::try_new(batch_bytes)
                         .map_err(|_| TapeError::NotReady("无法分配批量写带缓冲区".into()))
                 };
                 let mut buffer = allocate()?;
                 let mut standby = Some(allocate()?);
+                let digest_failure = fixed_digest::DigestFailure::default();
                 std::thread::scope(|scope| {
-                    let (written, completed) = sync_channel::<(TransferBuffer, usize)>(1);
-                    let (recycle, available) = sync_channel(2);
+                    let (written, completed) = sync_channel::<(TransferBuffer, usize)>(limit - 1);
+                    let (recycle, available) = sync_channel(limit);
                     let worker = fixed_digest::spawn(
                         scope,
+                        &digest_failure,
                         completed,
                         recycle,
                         md5.as_mut()
@@ -4913,6 +4925,7 @@ impl<'a> LtfsVolume<'a> {
                             if let Some(group) = self.deferred_fixed_group.as_ref() {
                                 group.check(self.device)?;
                             }
+                            digest_failure.check()?;
                             if let Err(error) =
                                 self.drive.write_fixed_batch(&buffer.as_slice()[..used])
                             {
@@ -4946,19 +4959,34 @@ impl<'a> LtfsVolume<'a> {
                             write_time += last_write - writing;
                             writes += 1;
                             written.send((buffer, used)).map_err(|_| stopped())?;
-                            buffer = match standby.take() {
-                                Some(buffer) => buffer,
-                                None => available.recv().map_err(|_| stopped())?,
-                            };
-                            recycle_time += last_write.elapsed();
                             complete_bytes -= used as u64;
                             byte_count += used as u64;
                             cur_block += (used / record_bytes) as u64;
+                            if complete_bytes == 0 {
+                                // Retain the final recycle wait in timing but
+                                // never grow a pool after its last WRITE.
+                                if let Some(spare) = standby.take() {
+                                    drop(spare);
+                                } else {
+                                    drop(available.recv().map_err(|_| stopped())?);
+                                }
+                                recycle_time += last_write.elapsed();
+                                break;
+                            }
+                            digest_failure.check()?;
+                            buffer = match standby.take() {
+                                Some(buffer) => buffer,
+                                None => pool.next(&available, &digest_failure, || {
+                                    TransferBuffer::try_new(batch_bytes).ok()
+                                })?,
+                            };
+                            recycle_time += last_write.elapsed();
                         }
                         Ok(())
                     })();
-                    // There are only two buffers and two recycle slots.
-                    // Joining drains every successful WRITE even on error.
+                    // Recycle slots cover the entire bounded pool, allowing
+                    // joining to drain successful WRITEs even on error.
+                    buffer_peak = pool.allocated();
                     drop(written);
                     let hashed = worker
                         .join()
@@ -5061,7 +5089,7 @@ impl<'a> LtfsVolume<'a> {
         #[cfg(feature = "fdb")]
         if let Some(locating) = locating {
             log::info!(
-                "正文写入计时 volume={} bytes={} writes={} locate_us={} body_us={} input_us={} guarded_write_us={} recycle_us={} first_write_us={} following_full_batches={} following_full_us={} slow_90ms={} max_batch={} max_batch_us={}",
+                "正文写入计时 volume={} bytes={} writes={} locate_us={} body_us={} input_us={} guarded_write_us={} recycle_us={} buffer_peak={} first_write_us={} following_full_batches={} following_full_us={} slow_90ms={} max_batch={} max_batch_us={}",
                 self.label.volume_uuid,
                 byte_count,
                 writes,
@@ -5070,6 +5098,7 @@ impl<'a> LtfsVolume<'a> {
                 input_time.as_micros(),
                 write_time.as_micros(),
                 recycle_time.as_micros(),
+                buffer_peak,
                 first_write_time.as_micros(),
                 batches.count,
                 batches.elapsed.as_micros(),

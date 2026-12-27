@@ -30,7 +30,7 @@ enum Credit {
     Retire(TransferBuffer),
 }
 
-// In addition to the drive's two buffers, allow at most four 4 MiB or
+// In addition to the drive's two to four buffers, allow at most four 4 MiB or
 // two 8 MiB buffers including the alignment space of each allocation.
 const MAX_BUFFERS: usize = 4;
 const PREFETCH_STORAGE: usize = MAX_BUFFERS * TransferBuffer::storage_bytes(4 << 20);
