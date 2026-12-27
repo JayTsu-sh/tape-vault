@@ -5758,13 +5758,14 @@ mod tests {
         let other = SimLibrary::with_serials(serial, vec![drive.into()], 2, 1);
         other.enable_changer_pr();
         other.set_changer_pr_nexus(2, 0x5000000000000002, 2);
-        for (command, after, confirmed, eligible) in [
-            (opcode::INQUIRY, 0, true, true),
-            (opcode::INQUIRY, 0, false, false),
-            (opcode::INQUIRY, 1, true, false),
-            (opcode::MODE_SENSE_10, 0, true, true),
-            (opcode::READ_ELEMENT_STATUS, 0, true, false),
-            (opcode::PERSISTENT_RESERVE_IN, 1, true, false),
+        for (node, command, after, confirmed, eligible) in [
+            (1, opcode::INQUIRY, 0, true, true),
+            (1, opcode::INQUIRY, 0, false, false),
+            (1, opcode::INQUIRY, 1, true, false),
+            (2, opcode::INQUIRY, 1, true, false),
+            (1, opcode::MODE_SENSE_10, 0, true, true),
+            (1, opcode::READ_ELEMENT_STATUS, 0, true, false),
+            (1, opcode::PERSISTENT_RESERVE_IN, 1, true, false),
         ] {
             let topology = SimTopology::new();
             topology.attach_changer(1, "/dev/sg11", &lib, 1, Some(healthy));
@@ -5781,22 +5782,32 @@ mod tests {
                 Ok(Box::new(changer) as Box<dyn crate::scsi::transport::ScsiTransport + Send>)
             };
             if confirmed {
-                topology.attach_custom(1, "/dev/sg10", Some(serial.into()), Some(offline), open);
+                topology.attach_custom(node, "/dev/sg10", Some(serial.into()), Some(offline), open);
             } else {
                 topology.attach_custom_with_sysfs_serial(
-                    1,
+                    node,
                     "/dev/sg10",
                     serial.into(),
                     Some(offline),
                     open,
                 );
             }
-            let report = topology
-                .discovery_for(1)
-                .discover(&DiscoveryFilter::default())
-                .unwrap();
+            let report = |node| {
+                topology
+                    .discovery_for(node)
+                    .discover(&DiscoveryFilter::default())
+                    .unwrap()
+            };
+            if node == 2 {
+                let isolated = discover::aggregate_cluster_discovery(
+                    vec![(2, None, report(2))],
+                    Vec::new(),
+                    &BTreeSet::new(),
+                );
+                assert!(validate_preflight(&isolated, serial, None).is_err());
+            }
             let scan = discover::aggregate_cluster_discovery(
-                vec![(1, None, report)],
+                vec![(1, None, report(1)), (2, None, report(2))],
                 Vec::new(),
                 &BTreeSet::new(),
             );
@@ -5809,7 +5820,7 @@ mod tests {
             } else {
                 assert!(
                     actual.is_err(),
-                    "{command:#x} after={after} confirmed={confirmed}"
+                    "{command:#x} after={after} confirmed={confirmed} node={node}"
                 );
             }
         }

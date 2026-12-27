@@ -681,7 +681,7 @@ fn open_targets_with_explicit_paths(
             target.sg_identity.as_ref(),
             scoped_changer_read,
             || {},
-            |_| {},
+            |_, _| {},
         ) {
             Ok(Some(probed)) => probed,
             Ok(None) if !requested => continue,
@@ -2422,11 +2422,11 @@ struct ProbeTarget {
 type ProbeOpen = Box<dyn FnOnce() -> Result<Box<dyn ScsiTransport + Send>>>;
 type ProbedIdentity = (Box<dyn ScsiTransport + Send>, InquiryStandard, String);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum IdentityProbeStage {
     Open,
     StandardInquiry,
-    UnitSerial,
+    UnitSerial(u8),
 }
 
 fn probe_target_identity(
@@ -2436,12 +2436,10 @@ fn probe_target_identity(
     sg_identity: Option<&SgPathIdentity>,
     scoped_changer_read: bool,
     on_cache_conflict: impl FnOnce(),
-    on_unavailable: impl Fn(IdentityProbeStage),
+    on_probe_failure: impl Fn(IdentityProbeStage, &TapeError),
 ) -> Result<Option<ProbedIdentity>> {
     let failed_inquiry = |stage, command: &'static str, error: TapeError| {
-        if probe_unavailable(&error) {
-            on_unavailable(stage);
-        }
+        on_probe_failure(stage, &error);
         if matches!(
             error,
             TapeError::OwnershipLost { .. } | TapeError::ReservationConflict { .. }
@@ -2462,9 +2460,7 @@ fn probe_target_identity(
         if scoped_changer_read && probe_unavailable(&error) {
             return failed_inquiry(IdentityProbeStage::Open, "打开设备", error);
         }
-        if probe_unavailable(&error) {
-            on_unavailable(IdentityProbeStage::Open);
-        }
+        on_probe_failure(IdentityProbeStage::Open, &error);
         if matches!(
             error,
             TapeError::OwnershipLost { .. } | TapeError::ReservationConflict { .. }
@@ -2499,7 +2495,11 @@ fn probe_target_identity(
     }
     let serial =
         read_unit_serial_checked(dev.as_ref(), inquiry.peripheral_type).map_err(|error| {
-            failed_inquiry(IdentityProbeStage::UnitSerial, "VPD 0x80 INQUIRY", error)
+            failed_inquiry(
+                IdentityProbeStage::UnitSerial(inquiry.peripheral_type),
+                "VPD 0x80 INQUIRY",
+                error,
+            )
         })?;
     if let Some(cached) = cached
         && cached != serial
@@ -2904,6 +2904,7 @@ fn discover_with_scope(
         Err(TapeError::Nix(nix::errno::Errno::EAGAIN)) if attached.is_none() => Ok((None, true)),
         Err(error) => Err(error),
     };
+    #[derive(Default)]
     struct ChangerAccum {
         vendor: String,
         product: String,
@@ -2922,6 +2923,7 @@ fn discover_with_scope(
     let mut changers: BTreeMap<String, ChangerAccum> = BTreeMap::new();
     let mut drives: BTreeMap<String, DriveAccum> = BTreeMap::new();
     let mut unresolved_paths = BTreeMap::<String, Vec<DiscoveredDevicePath>>::new();
+    let mut prior_changers_with_failed_vpd = BTreeSet::new();
     let mut unresolved_devices = Vec::new();
     let mut skipped = BTreeSet::new();
     let mut warnings = Vec::new();
@@ -2976,7 +2978,7 @@ fn discover_with_scope(
         };
 
         let mut cache_conflict = false;
-        let unavailable = std::cell::Cell::new(None);
+        let failed_probe = std::cell::Cell::new(None);
         let (dev, inq, serial) = match probe_target_identity(
             &target.device_path,
             Box::new(move || {
@@ -2990,7 +2992,7 @@ fn discover_with_scope(
             target.sg_identity.as_ref(),
             false,
             || cache_conflict = true,
-            |stage| unavailable.set(Some(stage)),
+            |stage, error| failed_probe.set(Some((stage, probe_unavailable(error)))),
         ) {
             Ok(Some(probed)) => probed,
             Ok(None) => {
@@ -3015,14 +3017,28 @@ fn discover_with_scope(
                     unresolved_devices.push(unresolved_device());
                 }
                 if let Some(serial) = target.cached_serial {
+                    let failed_probe = failed_probe.get();
+                    let known_fc_path = target.serial_confirmed
+                        && target.fc_target_port.as_ref().is_ok_and(Option::is_some);
+                    if attached.is_none()
+                        && known_fc_path
+                        && matches!(
+                            failed_probe,
+                            Some((IdentityProbeStage::UnitSerial(PERIPHERAL_TYPE_CHANGER), _))
+                        )
+                    {
+                        prior_changers_with_failed_vpd.insert(serial.clone());
+                    }
                     // Initial discovery can omit a previously verified alias only
                     // before it receives any live identity and with no lock conflict.
-                    let offline = target.serial_confirmed
-                        && unavailable.get().is_some()
-                        && target.fc_target_port.as_ref().is_ok_and(Option::is_some)
+                    let offline = known_fc_path
+                        && failed_probe.is_some_and(|(_, unavailable)| unavailable)
                         && (owns_lock(&serial)
                             || attached.is_none()
-                                && unavailable.get() != Some(IdentityProbeStage::UnitSerial)
+                                && !matches!(
+                                    failed_probe,
+                                    Some((IdentityProbeStage::UnitSerial(_), _))
+                                )
                                 && !cached_lock.1
                                 && target.sg_identity.as_ref().is_none_or(|id| {
                                     id.peripheral_type == Some(PERIPHERAL_TYPE_CHANGER)
@@ -3238,6 +3254,12 @@ fn discover_with_scope(
     }
 
     for (serial, mut paths) in unresolved_paths {
+        // Publish partial evidence even if the live serial is only visible on
+        // another node. Without a live alias, this entry cannot pass preflight.
+        if prior_changers_with_failed_vpd.contains(&serial) {
+            changers.entry(serial).or_default().paths.extend(paths);
+            continue;
+        }
         if let Some(changer) = changers.get_mut(&serial) {
             changer.paths.extend(paths);
         } else if let Some(drive) = drives.get_mut(&serial) {
