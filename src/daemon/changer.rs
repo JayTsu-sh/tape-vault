@@ -2241,6 +2241,27 @@ mod onboard_tests {
             .await
             .unwrap();
 
+        let index = crate::managed_catalog::ActiveIndexIdentity::from(expected);
+        let writer = catalog
+            .bind_volume_writer(
+                &serial,
+                route,
+                &DriveReadOwner {
+                    drive: drive.clone(),
+                    claim,
+                    volume,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            catalog
+                .verify_acquired_drive_volume(&serial, route, writer, index, true)
+                .await
+                .is_err(),
+            "尚未封存的交还不能恢复写驱"
+        );
+
         use super::super::device_handoff::poll_release;
         assert!(
             catalog
@@ -2273,6 +2294,24 @@ mod onboard_tests {
             .unwrap(),
             "驱动器未提交索引证明时不能释放机械手"
         );
+        assert!(
+            catalog
+                .verify_acquired_drive_volume(&serial, route, writer, index, true)
+                .await
+                .unwrap(),
+            "交还接任必须能核对已封存卷的原 DP 索引"
+        );
+        let mut conflicting = index;
+        conflicting.sha256[0] ^= 1;
+        for (observed, complete) in [(index, false), (conflicting, true)] {
+            assert!(
+                !catalog
+                    .verify_acquired_drive_volume(&serial, route, writer, observed, complete)
+                    .await
+                    .unwrap(),
+                "不能恢复位置不完整或索引身份不同的卷"
+            );
+        }
         let open_drive = || Ok(Box::new(devices.drive_as(0, 1)) as Box<dyn ScsiTransport + Send>);
         if !register_took_effect && !lost_after_reserve {
             use crate::scsi::{

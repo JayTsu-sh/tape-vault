@@ -507,6 +507,22 @@ impl ManagedCatalog {
                         let Some(current) = read_at(&tr, ns, serial, None).await? else {
                             return Ok(true);
                         };
+                        if current.phase == LibraryHandoffPhase::Releasing {
+                            let writer = volume_write_binding::release_writer_owner_at(
+                                &tr,
+                                ns,
+                                index.volume_uuid,
+                                owner,
+                            )
+                            .await?;
+                            let expected =
+                                drive::release_loaded_index_at(&tr, ns, serial, &current, &writer)
+                                    .await?
+                                    .ok_or(CatalogError::OwnerFenced)?;
+                            // The release separately reads both Full indexes and
+                            // does not create an external re-acquire receipt here.
+                            return Ok(complete && expected == index);
+                        }
                         if current.phase != LibraryHandoffPhase::Online {
                             return Err(CatalogError::OwnerFenced);
                         }

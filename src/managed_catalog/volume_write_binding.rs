@@ -523,6 +523,23 @@ pub(super) async fn require_deferred_checkpoint_writer_at(
     Ok(namespace)
 }
 
+pub(super) async fn release_writer_owner_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    volume: Uuid,
+    epoch: u64,
+) -> Result<DriveReadOwner> {
+    let writer = writer_at(tr, namespace, volume)
+        .await?
+        .filter(|writer| writer.epoch == epoch)
+        .ok_or(CatalogError::OwnerFenced)?;
+    Ok(DriveReadOwner {
+        drive: writer.drive,
+        claim: writer.claim,
+        volume,
+    })
+}
+
 pub(super) async fn volume_has_writer(tr: &Transaction, ns: Uuid, volume: Uuid) -> Result<bool> {
     Ok(writer_at(tr, ns, volume).await?.is_some())
 }

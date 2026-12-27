@@ -249,6 +249,33 @@ pub(in crate::managed_catalog) async fn release_checkpoint_scoped_at(
     }))
 }
 
+pub(in crate::managed_catalog) async fn release_loaded_index_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    row: &LibraryHandoff,
+    owner: &crate::managed_catalog::DriveReadOwner,
+) -> Result<Option<ActiveIndexIdentity>> {
+    let Some(scope) = load::<Scope>(tr, &key(ns, serial, row.operation)).await? else {
+        return Ok(None);
+    };
+    if !row.media_proof_required
+        || recall::settled_release_claim(tr, ns, serial).await? != Some(scope.changer)
+    {
+        return Ok(None);
+    }
+    require_unsealed(tr, ns, serial).await?;
+    let slot = scope
+        .slots
+        .get(&owner.drive)
+        .ok_or(CatalogError::OwnerFenced)?;
+    if current_drive(tr, ns, serial, &owner.drive).await? != Some((owner.claim, Some(owner.volume)))
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
+    require_slot(tr, ns, serial, slot, Some(owner.volume)).await
+}
+
 impl ManagedCatalog {
     pub(crate) async fn release_media_needs_checkpoint(
         &self,
@@ -264,23 +291,12 @@ impl ManagedCatalog {
         else {
             return Ok(false);
         };
-        let Some(scope) = load::<Scope>(&tr, &key(ns, serial, row.operation)).await? else {
-            return Ok(false);
-        };
-        if recall::settled_release_claim(&tr, ns, serial).await? != Some(scope.changer) {
-            return Ok(false);
-        }
-        require_unsealed(&tr, ns, serial).await?;
-        let slot = scope
-            .slots
-            .get(&owner.drive)
-            .ok_or(CatalogError::OwnerFenced)?;
-        if current_drive(&tr, ns, serial, &owner.drive).await?
-            != Some((owner.claim, Some(owner.volume)))
+        if release_loaded_index_at(&tr, ns, serial, &row, owner)
+            .await?
+            .is_none()
         {
-            return Err(CatalogError::OwnerFenced);
+            return Ok(false);
         }
-        require_slot(&tr, ns, serial, slot, Some(owner.volume)).await?;
         Ok(active_volume::deferred_ip_debt_at(&tr, owner.volume)
             .await?
             .is_some())
