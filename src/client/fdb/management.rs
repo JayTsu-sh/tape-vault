@@ -1242,6 +1242,42 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn rescan_preserves_definite_queue_rejection_without_resubmitting() {
+        use super::super::tests::{response, server};
+
+        for (body, rejected) in [
+            (r#"{"error":"queue_full","detail":"队列已满"}"#, true),
+            (r#"{"error":"rate_limit"}"#, false),
+        ] {
+            let (address, worker) = server(response(429, body), Duration::ZERO);
+            let fallback = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            fallback.set_nonblocking(true).unwrap();
+            let client = FdbClient::new([address, fallback.local_addr().unwrap().to_string()])
+                .unwrap()
+                .with_timeouts(Duration::from_secs(2), Duration::from_millis(500));
+            let error = client.rescan_library("LIB").unwrap_err();
+            if rejected {
+                assert!(
+                    matches!(error, ClientError::Rejected { status: 429, body: actual }
+                    if serde_json::from_str::<Value>(&actual).unwrap()["error"] == "queue_full")
+                );
+            } else {
+                assert!(matches!(error, ClientError::Indeterminate(_)));
+            }
+            assert!(
+                worker
+                    .join()
+                    .unwrap()
+                    .starts_with(b"POST /libraries/LIB/admin/library/rescan ")
+            );
+            assert_eq!(
+                fallback.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
     fn rescan_reuses_the_durable_management_protocol_and_rejects_bad_receipts() {
         use super::super::tests::{response, server};
         let mut p = prepared();

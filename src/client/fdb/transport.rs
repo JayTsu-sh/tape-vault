@@ -25,6 +25,14 @@ fn writer_not_dispatched(response: &Response) -> bool {
     value["error"] == "writer_route_unavailable" && value["dispatched"] == false
 }
 
+fn is_rescan_submission(method: &str, path: &str) -> bool {
+    method == "POST"
+        && path
+            .strip_prefix("/libraries/")
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(_, tail)| tail == "admin/library/rescan")
+}
+
 impl FdbClient {
     pub fn new<S: Into<String>>(endpoints: impl IntoIterator<Item = S>) -> Result<Self> {
         let transport = Client::new(endpoints);
@@ -309,6 +317,7 @@ impl FdbClient {
         let mut unmatched = None;
         let mut transient = None;
         let exhausted = || connection_error("重试预算已耗尽");
+        let rescan_submission = is_rescan_submission(method, route);
         loop {
             let mut unmatched_endpoints = 0;
             for endpoint in &self.transport.endpoints {
@@ -325,6 +334,14 @@ impl FdbClient {
                     .await
                 });
                 match result {
+                    // The rescan admission transaction refused to enqueue the task.
+                    Ok(Ok(response))
+                        if rescan_submission
+                            && response.status == 429
+                            && response.json()["error"] == "queue_full" =>
+                    {
+                        return Ok(response);
+                    }
                     Ok(Ok(response)) if !matches!(response.status, 429 | 503 | 504) => {
                         if accept(&response) {
                             return Ok(response);
@@ -437,13 +454,18 @@ async fn exchange(
         && (path.starts_with("/v1/fdb/nodes/")
             || path.starts_with("/v1/fdb/renames/")
             || path.starts_with("/libraries/") && path.contains("/admin/"));
-    if matches!(status, 429 | 503 | 504) && !transient_onboard && !writer_unavailable {
+    let rescan_limit = status == 429 && is_rescan_submission(method, path);
+    if matches!(status, 429 | 503 | 504)
+        && !transient_onboard
+        && !writer_unavailable
+        && !rescan_limit
+    {
         return Ok(Response {
             status,
             body: Vec::new(),
         });
     }
-    let limit = if transient_onboard || writer_unavailable {
+    let limit = if transient_onboard || writer_unavailable || rescan_limit {
         16 << 10
     } else if path.starts_with("/v1/fdb/attributes/") {
         64 << 20

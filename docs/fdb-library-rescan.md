@@ -8,7 +8,7 @@ ltfsctl -e NODE:7411 task show TASK_ID
 ltfsctl -e NODE:7411 task cancel TASK_ID
 ```
 
-省略 `-l` 会逐库提交所有已配置带库。提交使用带库序列号，CLI 从结果中输出每个库的任务号或错误。同一库发生冲突时继续提交其他库。只要有库未确认创建新任务，命令最终以非零状态退出。
+省略 `-l` 会逐库提交所有已配置带库。多库扫描时，每个库一旦返回新任务或在途任务的号码，CLI 立即将该库的状态和任务号写到 stderr，最后在 stdout 输出汇总 JSON。同一库发生冲突时继续提交其他库。只要有库未确认创建新任务，命令最终以非零状态退出。
 
 HTTP 客户端可直接发送空正文的 `POST /libraries/SERIAL/admin/library/rescan`。服务端在 FDB 登记任务后返回 `202 Accepted` 和 `{"task_id":"NAMESPACE:SERIAL:EPOCH:OPERATION"}`，设备扫描随后执行。已有排队或运行中的扫描时返回 `409 Conflict` 和 `{"error":"rescan_in_progress","task_id":"…"}`，其中任务号指向现有任务。同一事务检查在途扫描并登记新任务。当前任务到达终态后，可再次提交新扫描。Rust SDK 的 `FdbClient::rescan_library` 使用同一入口。
 

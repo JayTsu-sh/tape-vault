@@ -1223,14 +1223,21 @@ pub fn rescan(client: &FdbClient, control: &mut Client, library: Option<&str>) -
     if libraries.is_empty() {
         return Err("没有配置可扫描的带库".into());
     }
+    let report_progress = libraries.len() > 1;
     let mut results = Vec::with_capacity(libraries.len());
     let mut failed = false;
     for library in libraries {
         let result = match client.rescan_library(&library) {
             Ok(LibraryRescanSubmission::Accepted(id)) => {
+                if report_progress {
+                    eprintln!("带库 {library}：已受理扫描，任务号 {id}");
+                }
                 json!({"library":library,"task_id":id.to_string()})
             }
             Ok(LibraryRescanSubmission::InProgress(id)) => {
+                if report_progress {
+                    eprintln!("带库 {library}：已有排队或运行中的扫描，任务号 {id}");
+                }
                 failed = true;
                 json!({"library":library,"task_id":id.to_string(),"error":"rescan_in_progress"})
             }
