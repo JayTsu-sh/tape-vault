@@ -558,9 +558,11 @@ pub(super) async fn rescan(
         Ok(p) => p,
         Err(_) => return nodes::writer_unavailable("管理并发已达上限"),
     };
-    let expected = match nodes::local_writer_route(&ctx, &serial)
-        .await
-        .map_err(Box::new)
+    let expected = match nodes::local_writer_route_with_lookup_error(&ctx, &serial, |error| {
+        rescan_preflight_failure(error, catalog_error)
+    })
+    .await
+    .map_err(Box::new)
     {
         Ok(v) => v,
         Err(r) => return *r,
@@ -581,7 +583,7 @@ pub(super) async fn rescan(
             .await
         {
             Ok(window) => window,
-            Err(error) => return rescan_window_failure(error),
+            Err(error) => return rescan_preflight_failure(error, failure),
         };
         let id = match ManagementTaskId::new(
             expected.route.namespace,
@@ -623,21 +625,24 @@ pub(super) async fn rescan(
     }
 }
 
-fn rescan_window_failure(error: CatalogError) -> Response {
+fn rescan_preflight_failure(
+    error: CatalogError,
+    fallback: impl FnOnce(CatalogError) -> Response,
+) -> Response {
     let fdb_error = match error.domain() {
         CatalogError::Client(error) => Some(*error),
         CatalogError::Fdb(error) => error.get_fdb_error(),
         _ => None,
     };
-    // The window lookup is read-only and may time out before FDB is reachable.
-    // The caller must use ordinary failure handling once admission has begun.
+    // Both lookups are read-only. Once admission begins, do not assert that
+    // an FDB error left the request undispatched.
     const FDB_TRANSACTION_TIMED_OUT: i32 = 1031;
     if fdb_error.is_some_and(|error| {
         error.code() == FDB_TRANSACTION_TIMED_OUT || error.is_retryable_not_committed()
     }) {
         return nodes::writer_unavailable(&error.domain().to_string());
     }
-    failure(error)
+    fallback(error)
 }
 
 pub(super) fn rescan_metadata_only() -> Response {
@@ -1004,7 +1009,7 @@ pub(super) async fn cancel(
 mod backoff_tests {
     use super::*;
     #[tokio::test]
-    async fn rescan_window_failure_marks_only_temporary_fdb_errors_as_undispatched() {
+    async fn rescan_preflight_marks_only_temporary_fdb_errors_as_undispatched() {
         for (error, status, kind) in [
             (
                 CatalogError::Client(foundationdb::FdbError::from_code(1031)),
@@ -1032,7 +1037,7 @@ mod backoff_tests {
                 "catalog_unavailable",
             ),
         ] {
-            let response = rescan_window_failure(error);
+            let response = rescan_preflight_failure(error, failure);
             assert_eq!(response.status(), status);
             let bytes = axum::body::to_bytes(response.into_body(), 4096)
                 .await

@@ -146,6 +146,15 @@ async fn refresh_metadata_only_routes_middleware(
     next: axum::middleware::Next,
 ) -> Response {
     let path = request.uri().path();
+    // The rescan handler can reject this write without resolving a route.
+    if request.method() == axum::http::Method::POST
+        && path
+            .strip_prefix("/libraries/")
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(serial, tail)| !serial.is_empty() && tail == "admin/library/rescan")
+    {
+        return next.run(request).await;
+    }
     let notify = path.starts_with("/admin/notify/");
     let scoped_query = notify || matches!(path, "/readyz" | "/admin/libraries");
     let selected = if scoped_query {

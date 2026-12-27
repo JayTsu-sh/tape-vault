@@ -96,11 +96,7 @@ async fn changer_rescan_rolls_back_inventory_when_receipt_transaction_fails() {
     let unavailable_cluster = std::env::temp_dir().join(format!("rescan-{id}.cluster"));
     std::fs::write(
         &unavailable_cluster,
-        format!(
-            "unavailable:{id}@{}
-",
-            unresponsive.local_addr().unwrap()
-        ),
+        format!("unavailable:{id}@{}\n", unresponsive.local_addr().unwrap()),
     )
     .unwrap();
     let unavailable_catalog =
@@ -111,37 +107,49 @@ async fn changer_rescan_rolls_back_inventory_when_receipt_transaction_fails() {
             200,
         ))
         .unwrap();
-    let mut servers = Vec::new();
-    let mut addresses = Vec::new();
-    for router in [
-        metadata_only_router(catalog.clone(), routes.clone()),
+    let owner_router = |catalog, routes| {
         drive_ha_router(
-            catalog.clone(),
-            routes.clone(),
-            Default::default(),
-            None,
-            Vec::new(),
-            Default::default(),
-        )
-        .unwrap(),
-        drive_ha_router(
-            catalog.clone(),
-            routes.clone(),
-            Default::default(),
-            None,
-            Vec::new(),
-            Default::default(),
-        )
-        .unwrap(),
-        drive_ha_router(
-            unavailable_catalog,
+            catalog,
             routes,
             Default::default(),
             None,
             Vec::new(),
             Default::default(),
         )
-        .unwrap(),
+        .unwrap()
+    };
+    // Synchronize the first request on each healthy HTTP listener before
+    // letting either handler access FDB. Later requests bypass the barrier.
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let concurrent_owner_router = || {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let barrier = barrier.clone();
+        let first = Arc::new(AtomicBool::new(true));
+        owner_router(catalog.clone(), routes.clone()).layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let barrier = barrier.clone();
+                let first = first.swap(false, Ordering::Relaxed);
+                async move {
+                    if first {
+                        tokio::time::timeout(Duration::from_secs(3), barrier.wait())
+                            .await
+                            .expect("两个健康 HTTP 入口都应收到提交");
+                    }
+                    next.run(request).await
+                }
+            },
+        ))
+    };
+    let mut servers = Vec::new();
+    let mut addresses = Vec::new();
+    for router in [
+        metadata_only_router(unavailable_catalog.clone(), BTreeMap::new()),
+        concurrent_owner_router(),
+        concurrent_owner_router(),
+        owner_router(unavailable_catalog.clone(), routes),
+        owner_router(unavailable_catalog, BTreeMap::new()),
+        owner_router(catalog.clone(), BTreeMap::new()),
     ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         addresses.push(listener.local_addr().unwrap().to_string());
@@ -149,12 +157,12 @@ async fn changer_rescan_rolls_back_inventory_when_receipt_transaction_fails() {
             axum::serve(listener, router).await.unwrap()
         }));
     }
-    let submit = |indices: &[usize]| {
+    let submit_library = |indices: &[usize], library: &str| {
         let endpoints: Vec<_> = indices
             .iter()
             .map(|&index| addresses[index].clone())
             .collect();
-        let library = serial.clone();
+        let library = library.to_owned();
         tokio::task::spawn_blocking(move || {
             FdbClient::new(endpoints)
                 .unwrap()
@@ -162,21 +170,37 @@ async fn changer_rescan_rolls_back_inventory_when_receipt_transaction_fails() {
                 .rescan_library(&library)
         })
     };
-    assert!(
-        matches!(submit(&[0]).await.unwrap(), Err(ClientError::Rejected { status: 503, body })
-            if serde_json::from_str::<Value>(&body).is_ok_and(|value|
-                value["dispatched"] == false && value["reason"] == "metadata_only"))
-    );
-    let (first, second) = tokio::join!(submit(&[3, 0, 1]), submit(&[2]));
-    std::fs::remove_file(&unavailable_cluster).unwrap();
+    let submit = |indices: &[usize]| submit_library(indices, &serial);
+    let (first, second) = tokio::join!(submit(&[1]), submit(&[2]));
     let id = match (first.unwrap().unwrap(), second.unwrap().unwrap()) {
         (LibraryRescanSubmission::Accepted(id), LibraryRescanSubmission::InProgress(existing))
         | (LibraryRescanSubmission::InProgress(existing), LibraryRescanSubmission::Accepted(id)) => {
             assert_eq!(id, existing);
             id
         }
-        _ => panic!("读取窗口超时后应切换到健康节点，同库并发提交只受理一次"),
+        _ => panic!("两个健康 HTTP 入口并发提交只应受理一次"),
     };
+    let readonly = submit(&[0]).await.unwrap();
+    assert!(
+        matches!(&readonly, Err(ClientError::Rejected { status: 503, body })
+            if serde_json::from_str::<Value>(body).is_ok_and(|value|
+                value["dispatched"] == false && value["reason"] == "metadata_only")),
+        "{readonly:?}"
+    );
+    let unknown_library = submit_library(&[5], &format!("{serial}-unknown"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&unknown_library, Err(ClientError::Rejected { status: 404, body })
+            if serde_json::from_str::<Value>(body).is_ok_and(|value| value["error"] == "带库未配置")),
+        "{unknown_library:?}"
+    );
+    for endpoint in [0, 3, 4] {
+        assert_eq!(
+            submit(&[endpoint, 1]).await.unwrap().unwrap(),
+            LibraryRescanSubmission::InProgress(id.clone())
+        );
+    }
     let tasks = catalog
         .list_management_tasks(&serial, route, None, 10)
         .await
@@ -193,9 +217,6 @@ async fn changer_rescan_rolls_back_inventory_when_receipt_transaction_fails() {
         submit(&[2]).await.unwrap().unwrap(),
         LibraryRescanSubmission::InProgress(id)
     );
-    for server in servers {
-        server.abort();
-    }
     let mut competing = request.value().clone();
     competing["operation"] = json!(Uuid::new_v4());
     let competing = ManagementRequest::parse(competing).unwrap();
@@ -274,6 +295,28 @@ async fn changer_rescan_rolls_back_inventory_when_receipt_transaction_fails() {
             .unwrap(),
         Some(changed)
     );
+    let outcome = submit(&[4, 0, 3, 1]).await.unwrap();
+    std::fs::remove_file(&unavailable_cluster).unwrap();
+    let LibraryRescanSubmission::Accepted(fallback) = outcome.unwrap() else {
+        panic!("前序任务终结后，健康节点应受理故障切换来的新任务");
+    };
+    let tasks = catalog
+        .list_management_tasks(&serial, route, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(tasks.items.len(), 3);
+    assert_eq!(
+        tasks
+            .items
+            .iter()
+            .filter(|task| task["status"] == "queued")
+            .map(|task| &task["operation"])
+            .collect::<Vec<_>>(),
+        vec![&json!(fallback.operation)]
+    );
+    for server in servers {
+        server.abort();
+    }
 }
 #[test]
 fn inventory_semantics_ignore_order_owner_and_poll_time_but_detect_slot_moves() {

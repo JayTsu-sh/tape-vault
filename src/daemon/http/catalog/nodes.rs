@@ -271,11 +271,24 @@ pub(super) async fn local_writer_route(
     ctx: &Context,
     serial: &str,
 ) -> Result<ActiveLibraryRoute, Response> {
+    local_writer_route_with_lookup_error(ctx, serial, catalog_error).await
+}
+
+pub(super) async fn local_writer_route_with_lookup_error(
+    ctx: &Context,
+    serial: &str,
+    lookup_error: impl FnOnce(CatalogError) -> Response,
+) -> Result<ActiveLibraryRoute, Response> {
     if let Some(route) = ctx.route(serial) {
         return Ok(route);
     }
-    queries::file_route(ctx, serial, "带库未配置").await?;
-    Err(writer_unavailable("带库未在本节点挂载"))
+    match queries::read_library_route(ctx, serial)
+        .await
+        .map_err(lookup_error)?
+    {
+        Some(_) => Err(writer_unavailable("带库未在本节点挂载")),
+        None => Err(reply(StatusCode::NOT_FOUND, json!({"error":"带库未配置"}))),
+    }
 }
 
 pub(super) async fn prepare(
