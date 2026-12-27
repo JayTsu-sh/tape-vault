@@ -477,7 +477,11 @@ fn verify_automatic_fc_scope(
                 && path.dvcid_drive_serials.is_none()
                 && path.observed_drive_count.is_none()
                 && path.loaded_drive_serials.is_none();
-            if !empty_dvcid_outage && !evidence.covers_dvcid_error(node.node_id, path) {
+            // A live peer may cover the selected WWPN under its existing rules.
+            // An alternate WWPN may be omitted only before any inventory read.
+            let selected_peer = path.fc_target_port.as_deref() == Some(port)
+                && evidence.covers_dvcid_error(node.node_id, path);
+            if !empty_dvcid_outage && !selected_peer {
                 paths.push((node.node_id, path));
             }
             if path.fc_target_port.as_deref() != Some(port)
