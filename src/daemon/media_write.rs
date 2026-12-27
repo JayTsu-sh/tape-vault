@@ -403,14 +403,14 @@ fn recover_sealed_phase<'a: 'b, 'b>(
     })
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) enum WriterBodyRecovery {
     Ordinary,
     Deferred(ActiveFileIntent),
     Shared(ActiveIndexIdentity),
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) async fn discover_writer_body_recovery(
     catalog: &ManagedCatalog,
     serial: &str,
@@ -440,7 +440,7 @@ pub(crate) async fn discover_writer_body_recovery(
 
 /// Shared takeover has a single read-only destination. Never let an unknown
 /// SRR1 or inconsistent mount fall through to tail repair or node mutation.
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) async fn recover_confirmed_shared_writer<'a>(
     catalog: &ManagedCatalog,
     mut volume: LtfsVolume<'a>,
@@ -795,7 +795,7 @@ pub async fn recover_sealed_active_media_batch<'a>(
     if ActiveIndexIdentity::from(volume.verified_committed_index_construct()?) != current {
         return Err(TapeError::Catalog("登记前介质索引或设备预留已改变".into()));
     }
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     let shared = catalog
         .recover_shared_s4_observation(
             &mut volume,
@@ -806,7 +806,7 @@ pub async fn recover_sealed_active_media_batch<'a>(
             current,
         )
         .await?;
-    #[cfg(not(any(test, feature = "hardware-fault-tests")))]
+    #[cfg(not(feature = "fdb"))]
     let shared = None;
     let outcome = if let Some(outcome) = shared {
         outcome
@@ -1609,22 +1609,28 @@ pub async fn commit_active_media_batch<'a>(
     .await
 }
 
-/// The development field run explicitly selects one mounted test volume.
-#[cfg(feature = "hardware-fault-tests")]
+/// Explicit field experiments may select a volume and object prefix. Normal
+/// builds admit the proven aligned singleton protocol independently of them.
+pub(in crate::daemon) fn deferred_experiment_enabled(volume: Uuid) -> bool {
+    cfg!(feature = "hardware-fault-tests")
+        && std::env::var("TAPE_RS_DEFERRED_PUT_VOLUME")
+            .ok()
+            .is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|id| Uuid::parse_str(id).ok() == Some(volume))
+            })
+}
+
+/// Ordinary builds use the singleton path on every eligible volume. The
+/// explicitly selected field comparison remains available in fault builds.
 pub(in crate::daemon) fn deferred_put_enabled(volume: Uuid) -> bool {
-    std::env::var("TAPE_RS_DEFERRED_PUT_VOLUME")
-        .ok()
-        .is_some_and(|value| {
-            value
-                .split(',')
-                .any(|id| Uuid::parse_str(id).ok() == Some(volume))
-        })
+    !cfg!(feature = "hardware-fault-tests") || deferred_experiment_enabled(volume)
 }
 
 /// Explicit compatible-version experiment, limited to the selected volume.
-#[cfg(feature = "hardware-fault-tests")]
 pub(in crate::daemon) fn deferred_dp_only_full_enabled(volume: Uuid) -> bool {
-    deferred_put_enabled(volume)
+    deferred_experiment_enabled(volume)
         && std::env::var("TAPE_RS_DEFERRED_DP_ONLY_VOLUME")
             .ok()
             .is_some_and(|value| {
@@ -1636,7 +1642,6 @@ pub(in crate::daemon) fn deferred_dp_only_full_enabled(volume: Uuid) -> bool {
 
 /// The two-original-group experiment requires explicit volume selection in
 /// addition to the deferred PUT and live frontier experiments.
-#[cfg(feature = "hardware-fault-tests")]
 pub(in crate::daemon) fn deferred_two_group_enabled(volume: Uuid) -> bool {
     deferred_manifest_format(volume) == crate::managed_catalog::DeferredManifestFormat::Frontier
         && std::env::var("TAPE_RS_DEFERRED_TWO_GROUP_VOLUME")
@@ -1648,9 +1653,6 @@ pub(in crate::daemon) fn deferred_two_group_enabled(volume: Uuid) -> bool {
             })
 }
 
-/// The v2 authority requires a separate explicit volume selection. Existing
-/// v1 companion experiments retain their original format and semantics.
-#[cfg(feature = "hardware-fault-tests")]
 fn deferred_manifest_format(volume: Uuid) -> crate::managed_catalog::DeferredManifestFormat {
     use crate::managed_catalog::DeferredManifestFormat;
     let selected = |name| {
@@ -1660,7 +1662,7 @@ fn deferred_manifest_format(volume: Uuid) -> crate::managed_catalog::DeferredMan
                 .any(|id| Uuid::parse_str(id).ok() == Some(volume))
         })
     };
-    if !deferred_put_enabled(volume) {
+    if !deferred_experiment_enabled(volume) {
         DeferredManifestFormat::Legacy
     } else if selected("TAPE_RS_DEFERRED_FRONTIER_VOLUME") {
         DeferredManifestFormat::Frontier
@@ -1675,29 +1677,29 @@ fn deferred_manifest_format(volume: Uuid) -> crate::managed_catalog::DeferredMan
     }
 }
 
-#[cfg(feature = "hardware-fault-tests")]
 pub(in crate::daemon) fn deferred_group_file_limit(volume: Uuid) -> usize {
-    deferred_manifest_format(volume).group_file_limit()
+    if deferred_experiment_enabled(volume) {
+        deferred_manifest_format(volume).group_file_limit()
+    } else {
+        1
+    }
 }
 
-/// Optional field-only key prefix allows a paired ordinary upload of the same
-/// size on the same drive and tape without restarting the service.
-#[cfg(feature = "hardware-fault-tests")]
 pub(in crate::daemon) fn deferred_put_selected(intent: &ActiveFileIntent) -> bool {
     deferred_put_name_selected(intent.volume_id, &intent.name)
 }
 
-#[cfg(feature = "hardware-fault-tests")]
 pub(in crate::daemon) fn deferred_put_name_selected(volume: Uuid, name: &[u8]) -> bool {
     deferred_put_enabled(volume)
-        && std::env::var("TAPE_RS_DEFERRED_PUT_PREFIX")
-            .ok()
-            .is_none_or(|prefix| !prefix.is_empty() && name.starts_with(prefix.as_bytes()))
+        && (!deferred_experiment_enabled(volume)
+            || std::env::var("TAPE_RS_DEFERRED_PUT_PREFIX")
+                .ok()
+                .is_none_or(|prefix| !prefix.is_empty() && name.starts_with(prefix.as_bytes())))
 }
 
 /// Single aligned new-file path. The returned identity is the unchanged
 /// physical base; the logical success has already been confirmed in FDB.
-#[cfg(feature = "hardware-fault-tests")]
+#[cfg(feature = "fdb")]
 pub(in crate::daemon) struct PreparedRollingUpload {
     pub admission: BodyAppendAdmission,
     intent: ActiveFileIntent,
@@ -1708,7 +1710,7 @@ pub(in crate::daemon) struct PreparedRollingUpload {
     reader: crate::managed_catalog::DeferredUploadDigests<Box<dyn std::io::Read + Send>>,
 }
 
-#[cfg(feature = "hardware-fault-tests")]
+#[cfg(feature = "fdb")]
 impl PreparedRollingUpload {
     fn new(
         upload: &ActiveMediaUpload,
@@ -1829,7 +1831,7 @@ impl PreparedRollingUpload {
     }
 }
 
-#[cfg(feature = "hardware-fault-tests")]
+#[cfg(feature = "fdb")]
 pub(in crate::daemon) async fn prepare_rolling_upload(
     catalog: &ManagedCatalog,
     volume: &LtfsVolume<'_>,
@@ -1884,7 +1886,7 @@ pub(in crate::daemon) async fn prepare_rolling_upload(
     PreparedRollingUpload::new(upload, admission, path, metadata)
 }
 
-#[cfg(feature = "hardware-fault-tests")]
+#[cfg(feature = "fdb")]
 pub(in crate::daemon) type RollingDeferredInput<'a> = dyn FnMut(
         &LtfsVolume<'_>,
         Uuid,
@@ -1894,7 +1896,7 @@ pub(in crate::daemon) type RollingDeferredInput<'a> = dyn FnMut(
     ) -> Result<Option<PreparedRollingUpload>>
     + 'a;
 
-#[cfg(feature = "hardware-fault-tests")]
+#[cfg(feature = "fdb")]
 pub(in crate::daemon) async fn append_deferred_active_group(
     catalog: &ManagedCatalog,
     mut volume: LtfsVolume<'_>,
@@ -1913,13 +1915,14 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         .first()
         .ok_or_else(|| TapeError::Catalog("延迟正文组为空".into()))?
         .intent;
-    if uploads
-        .iter()
-        .any(|upload| !deferred_put_selected(&upload.intent))
+    if uploads.len() > deferred_group_file_limit(intent.volume_id)
+        || uploads
+            .iter()
+            .any(|upload| !deferred_put_selected(&upload.intent))
         || !volume.supports_deferred_execution()
     {
         return Err(TapeError::Refused {
-            reason: "延迟正文未取得实验卷及当前执行许可".into(),
+            reason: "延迟正文不满足原成员范围及当前执行许可".into(),
         });
     }
     let format = deferred_manifest_format(intent.volume_id);

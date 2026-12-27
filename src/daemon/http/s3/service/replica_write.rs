@@ -254,7 +254,11 @@ pub(super) async fn stream_members(
         if [left.owner.volume, right.owner.volume]
             .into_iter()
             .all(|volume| {
-                crate::daemon::media_write::deferred_put_name_selected(volume, name.as_bytes())
+                crate::daemon::media_write::deferred_experiment_enabled(volume)
+                    && crate::daemon::media_write::deferred_put_name_selected(
+                        volume,
+                        name.as_bytes(),
+                    )
             })
         {
             for request in [&mut left_req, &mut right_req] {

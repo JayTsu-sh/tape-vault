@@ -237,7 +237,7 @@ pub(super) async fn require_review_tail_at(
 /// Record the actual DP tail proved by a deferred checkpoint, in the same
 /// transaction that publishes its physical index identity. The caller has
 /// already checked the current writer/PR and exact checkpoint proof.
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) async fn record_deferred_append_tail_at(
     tr: &Transaction,
     ns: Uuid,
@@ -382,7 +382,7 @@ pub(super) async fn require_body_reservation_at(
 /// The deferred recovery checkpoint is allowed to settle an interrupted
 /// writer while it is still in recovering state, but must match the exact
 /// current loaded drive claim and reservation.
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) async fn require_deferred_checkpoint_writer_at(
     tr: &Transaction,
     serial: &str,

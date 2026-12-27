@@ -370,6 +370,13 @@ impl UploadHeaders {
         {
             return Err(S3Error::new(400, "BadDigest", "上传 SHA-256 声明不一致"));
         }
+        if sha.is_none() && !matches!(checksum, UploadChecksum::Sha256(_)) {
+            return Err(S3Error::new(
+                400,
+                "InvalidDigest",
+                "上传必须预声明整文件 SHA-256",
+            ));
+        }
         let mut saved = BTreeMap::new();
         for (name, value) in headers {
             if name.as_str().starts_with("x-amz-meta-")
@@ -449,7 +456,11 @@ fn stream_request(
     require_metadata_budget(&headers.saved)?;
     use crate::daemon::executor::write_queue::RecordDestination;
     Ok(Ok(DirectUpload {
-        destination: if aligned {
+        destination: if aligned
+            || headers
+                .length
+                .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
+        {
             RecordDestination::WholeRecords
         } else {
             RecordDestination::Drive(headers.length)
@@ -735,14 +746,15 @@ pub(super) async fn put(
     };
     use crate::daemon::executor::write_queue::WriteBody;
     let operation = Uuid::new_v4();
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     let allow_direct = original.is_none()
         && parent.is_empty()
+        && crate::daemon::media_write::deferred_experiment_enabled(owner.drive.volume)
         && crate::daemon::media_write::deferred_put_name_selected(
             owner.drive.volume,
             path.trim_start_matches('/').as_bytes(),
         );
-    #[cfg(not(feature = "hardware-fault-tests"))]
+    #[cfg(not(feature = "fdb"))]
     let allow_direct = false;
     let direct = if allow_direct {
         direct_request(req, s.storage.download_bytes)?
@@ -1287,7 +1299,7 @@ mod tests {
             .header("content-length", data.len())
             .body(Body::from(data.clone()))
             .unwrap();
-        assert!(direct_request(req, data.len() as u64).unwrap().is_err());
+        assert!(direct_request(req, data.len() as u64).is_err());
     }
 
     #[tokio::test]
@@ -1344,14 +1356,36 @@ mod tests {
     }
 
     #[test]
-    fn sdk_default_crc32_headers_are_accepted() {
+    fn put_preflight_requires_sha256_even_with_sdk_crc32() {
         let request = Request::builder()
             .header("content-length", "9")
             .header("x-amz-checksum-crc32", "y/Q5Jg==")
             .header("x-amz-sdk-checksum-algorithm", "CRC32")
             .body(Body::empty())
             .unwrap();
-        assert!(UploadHeaders::parse(request.headers()).is_ok());
+        let mut request = request;
+        assert_eq!(
+            preflight(&mut request, u64::MAX).unwrap_err().code,
+            "InvalidDigest"
+        );
+        request
+            .headers_mut()
+            .insert("x-amz-content-sha256", "UNSIGNED-PAYLOAD".parse().unwrap());
+        assert_eq!(
+            preflight(&mut request, u64::MAX).unwrap_err().code,
+            "InvalidDigest"
+        );
+        request
+            .headers_mut()
+            .insert("x-amz-content-sha256", "bad".parse().unwrap());
+        assert_eq!(
+            preflight(&mut request, u64::MAX).unwrap_err().code,
+            "InvalidDigest"
+        );
+        request
+            .headers_mut()
+            .insert("x-amz-content-sha256", "11".repeat(32).parse().unwrap());
+        assert!(preflight(&mut request, u64::MAX).is_ok());
     }
 
     #[test]
@@ -1399,6 +1433,10 @@ mod tests {
         assert!(UploadHeaders::parse(&HeaderMap::new()).is_err());
         let request = Request::builder()
             .header("content-length", "0")
+            .header(
+                "x-amz-content-sha256",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            )
             .body(Body::empty())
             .unwrap();
         assert_eq!(UploadHeaders::parse(request.headers()).unwrap().length, 0);

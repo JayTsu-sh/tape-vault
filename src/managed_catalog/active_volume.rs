@@ -134,7 +134,7 @@ pub(super) async fn deferred_ip_debt_at(
         .as_deref()
         .map(|raw| decode_record(volume, raw).map(|(_, index)| (index, raw[0])))
         .transpose()?;
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     if let Some((current, 3 | 5)) = observed {
         reservation::require_deferred_ip_catchup_at(tr, current).await?;
     }
@@ -159,7 +159,7 @@ pub(super) async fn deferred_ip_debt_at(
             }
             Some(current)
         } else if version == 4 && matches!(kind, IndexKind::DeferredMaintenance(_)) {
-            #[cfg(any(test, feature = "hardware-fault-tests"))]
+            #[cfg(feature = "fdb")]
             if !reservation::deferred_maintenance_retains_ip_at(tr, current).await? {
                 return Err(CatalogError::Corrupt("DP Full 维护计划未保留 IP"));
             }
@@ -267,10 +267,7 @@ fn encode_history(kind: IndexKind, index: ActiveIndexIdentity) -> Vec<u8> {
 }
 
 fn decode_history(volume: Uuid, bytes: &[u8]) -> Result<(IndexKind, ActiveIndexIdentity)> {
-    if bytes.len() != HISTORY_LEN
-        || (!matches!(bytes[0], 1..=8)
-            && !(matches!(bytes[0], 9 | 10) && cfg!(any(test, feature = "hardware-fault-tests"))))
-    {
+    if bytes.len() != HISTORY_LEN || (!matches!(bytes[0], 1..=8) && !matches!(bytes[0], 9 | 10)) {
         return Err(CatalogError::Corrupt("活动卷历史批次版本或长度"));
     }
     let id = uuid_from(&bytes[1..17])?;
@@ -325,11 +322,11 @@ pub(super) async fn history_at(
     if let IndexKind::ReclaimRecovery(attempt) = kind {
         control::require_reclaim_metadata_resolution_at(tr, serial, attempt, index).await?;
     }
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     if let IndexKind::DeferredCheckpoint(operation) = kind {
         require_deferred_checkpoint_history_at(tr, index, operation).await?;
     }
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     if let IndexKind::DeferredMaintenance(operation) = kind {
         reservation::require_deferred_maintenance_history_at(tr, index, operation).await?;
     }
@@ -345,10 +342,7 @@ fn encode_record(previous: ActiveIndexIdentity, current: ActiveIndexIdentity) ->
 }
 
 fn decode_record(volume: Uuid, bytes: &[u8]) -> Result<(ActiveIndexIdentity, ActiveIndexIdentity)> {
-    if bytes.len() != RECORD_LEN
-        || (!matches!(bytes[0], 1 | 2)
-            && !(matches!(bytes[0], 3..=5) && cfg!(any(test, feature = "hardware-fault-tests"))))
-    {
+    if bytes.len() != RECORD_LEN || (!matches!(bytes[0], 1 | 2) && !matches!(bytes[0], 3..=5)) {
         return Err(CatalogError::Corrupt("活动卷索引记录版本或长度"));
     }
     let previous = decode_index(volume, &bytes[1..1 + INDEX_LEN])?;
@@ -475,7 +469,7 @@ async fn validate_observed_head_at(
             }
         }
     } else if matches!(kind, IndexKind::DeferredMaintenance(_)) {
-        #[cfg(any(test, feature = "hardware-fault-tests"))]
+        #[cfg(feature = "fdb")]
         if reservation::deferred_maintenance_retains_ip_at(tr, current).await?
             != matches!(value[0], 4 | 5)
             || matches!(value[0], 2 | 3)
@@ -485,7 +479,7 @@ async fn validate_observed_head_at(
     } else if matches!(value[0], 2..=5) {
         return Err(CatalogError::Corrupt("DP Full 欠账游标缺少原检查点"));
     }
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     if matches!(value[0], 3 | 5) {
         reservation::require_deferred_ip_catchup_at(tr, current).await?;
     }
@@ -646,7 +640,7 @@ pub(super) async fn deferred_checkpoint_history_at(
         .transpose()
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 async fn require_deferred_checkpoint_history_at(
     tr: &Transaction,
     index: ActiveIndexIdentity,
@@ -664,7 +658,7 @@ async fn require_deferred_checkpoint_history_at(
     Ok(())
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) async fn record_deferred_checkpoint_at(
     tr: &Transaction,
     serial: &str,
@@ -739,21 +733,21 @@ pub(super) async fn record_deferred_checkpoint_at(
     Ok(())
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) fn deferred_maintenance_history_key(index: ActiveIndexIdentity) -> Vec<u8> {
     let mut key = generation_key(index.volume_uuid, index.generation);
     key.push(b'm');
     key
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) fn deferred_ip_catchup_history_key(index: ActiveIndexIdentity) -> Vec<u8> {
     let mut key = deferred_maintenance_history_key(index);
     key.push(b'i');
     key
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) async fn record_deferred_maintenance_at(
     tr: &Transaction,
     serial: &str,
@@ -950,7 +944,7 @@ pub(super) async fn observed_copy_index_at(
 /// A deferred body proves its exact original physical baseline independently
 /// of which operation established that index. Maintenance and recovery can
 /// therefore be valid append baselines without becoming new file sources.
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) async fn observed_deferred_base_at(
     tr: &Transaction,
     serial: &str,
@@ -1498,7 +1492,7 @@ impl ManagedCatalog {
         .await
     }
 
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn record_shared_active_volume_index(
         &self,
@@ -1599,7 +1593,7 @@ impl ManagedCatalog {
                                     owner_epoch,
                                 )
                                 .await?;
-                                #[cfg(any(test, feature = "hardware-fault-tests"))]
+                                #[cfg(feature = "fdb")]
                                 reservation::shared_records::require_shared_observation_at(
                                     &tr,
                                     key,
@@ -1614,7 +1608,7 @@ impl ManagedCatalog {
                                     reservation,
                                 )
                                 .await?;
-                                #[cfg(not(any(test, feature = "hardware-fault-tests")))]
+                                #[cfg(not(feature = "fdb"))]
                                 return Err(CatalogError::PoolBusy);
                             } else {
                                 reservation::require_no_deferred_at(

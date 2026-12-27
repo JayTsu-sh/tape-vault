@@ -15,9 +15,11 @@ use crate::managed_catalog::{
 };
 use std::collections::VecDeque;
 
-#[cfg(feature = "hardware-fault-tests")]
+#[cfg(feature = "fdb")]
 pub(super) fn deferred_request_selected(volume: uuid::Uuid, request: &ActiveFileRequest) -> bool {
     crate::daemon::media_write::deferred_put_name_selected(volume, &request.name)
+        && (crate::daemon::media_write::deferred_experiment_enabled(volume)
+            || request.parent_path == b"/")
         && request.expected_version.is_none()
         && request.expected_size != 0
         && request
@@ -30,7 +32,13 @@ pub(super) fn deferred_request_selected(volume: uuid::Uuid, request: &ActiveFile
         )
 }
 
-#[cfg(feature = "hardware-fault-tests")]
+fn deferred_write_selected(volume: uuid::Uuid, write: &QueuedWrite) -> bool {
+    deferred_request_selected(volume, &write.request)
+        && (write.queue.independent
+            || crate::daemon::media_write::deferred_experiment_enabled(volume))
+}
+
+#[cfg(feature = "fdb")]
 fn deferred_group_budget(
     two_groups: bool,
     prior: Option<(usize, u64)>,
@@ -94,7 +102,7 @@ impl Worker {
                 .await
                 .map_err(catalog)?;
             let _activity = permission.begin_device_activity(active.claim.round)?;
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             let (deferred, shared) =
                 match crate::daemon::media_write::discover_writer_body_recovery(
                     &control.catalog,
@@ -114,12 +122,7 @@ impl Worker {
                         (None, Some(index))
                     }
                 };
-            #[cfg(feature = "hardware-fault-tests")]
-            if deferred.is_some() && !crate::daemon::media_write::deferred_put_enabled(owner.volume)
-            {
-                return Err(unavailable("原延迟索引卷未启用当前实验执行"));
-            }
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             let ip_maintenance = deferred.is_none()
                 && shared.is_none()
                 && control
@@ -134,17 +137,13 @@ impl Worker {
                     )
                     .await
                     .map_err(catalog)?;
-            #[cfg(feature = "hardware-fault-tests")]
-            if ip_maintenance && !crate::daemon::media_write::deferred_put_enabled(owner.volume) {
-                return Err(unavailable("原周期 IP 欠账卷未启用当前实验执行"));
-            }
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             let clean_dp_only_restart = capture.is_some()
                 && ip_maintenance
                 && crate::daemon::media_write::deferred_dp_only_full_enabled(owner.volume);
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             let strict = deferred.is_some() || ip_maintenance || shared.is_some();
-            #[cfg(not(feature = "hardware-fault-tests"))]
+            #[cfg(not(feature = "fdb"))]
             let strict = false;
             if strict {
                 capture = None;
@@ -174,7 +173,7 @@ impl Worker {
                 Guard::new(&tracked, authority)
             };
             let result = async {
-                #[cfg(feature = "hardware-fault-tests")]
+                #[cfg(feature = "fdb")]
                 if let Some(intent) = deferred {
                     control
                         .catalog
@@ -191,7 +190,7 @@ impl Worker {
                     volume.set_reservation_guard(Some(active.claim.reservation()));
                     return Ok(volume.into_session());
                 }
-                #[cfg(feature = "hardware-fault-tests")]
+                #[cfg(feature = "fdb")]
                 if ip_maintenance {
                     if clean_dp_only_restart {
                         if let Some(volume) =
@@ -233,7 +232,7 @@ impl Worker {
                     LtfsVolume::mount(&checked)?
                 };
                 volume.set_reservation_guard(Some(active.claim.reservation()));
-                #[cfg(feature = "hardware-fault-tests")]
+                #[cfg(feature = "fdb")]
                 if let Some(expected) = shared {
                     let recovered =
                         Box::pin(crate::daemon::media_write::recover_confirmed_shared_writer(
@@ -312,16 +311,13 @@ impl Worker {
             volume: id,
         };
         let result = async {
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             if control
                 .catalog
                 .deferred_ip_maintenance_due(&control.serial, control.route, epoch, id, key, true)
                 .await
                 .map_err(catalog)?
             {
-                if !crate::daemon::media_write::deferred_put_enabled(id) {
-                    return Err(unavailable("原周期 IP 欠账卷未启用当前实验执行"));
-                }
                 let checked = Guard::new_bracketed_read(&tracked, || {
                     if tracked.write_fault().is_some() {
                         return Err(unavailable("原边界写带命令失败，等待故障隔离与核验"));
@@ -546,9 +542,9 @@ impl Worker {
             let before = active
                 .writer
                 .zip(active.owner.as_ref().map(|owner| owner.volume));
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             let continuing = active.deferred_session.is_some();
-            #[cfg(not(feature = "hardware-fault-tests"))]
+            #[cfg(not(feature = "fdb"))]
             let continuing = false;
             if !continuing && let Err(error) = self.recall(active, permit).await {
                 if reservation::ownership_lost(&error) {
@@ -576,9 +572,9 @@ impl Worker {
                 }
                 return None;
             }
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             if let Some((_, volume)) = before
-                && (!deferred_request_selected(volume, &first.request)
+                && (!deferred_write_selected(volume, &first)
                     || self
                         .control
                         .catalog
@@ -600,16 +596,16 @@ impl Worker {
             }
             let mut group = vec![first];
             // Implicit S3 parent plans use the single-object checkpoint.
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             let deferred_single = active.owner.as_ref().is_some_and(|owner| {
                 crate::daemon::media_write::deferred_put_enabled(owner.volume)
             });
-            #[cfg(not(feature = "hardware-fault-tests"))]
+            #[cfg(not(feature = "fdb"))]
             let deferred_single = false;
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             if deferred_single && group[0].request.parent_path.as_slice() == b"/" {
                 let volume = active.owner.as_ref().expect("selected volume").volume;
-                if deferred_request_selected(volume, &group[0].request) {
+                if deferred_write_selected(volume, &group[0]) {
                     let mut bytes = group[0].request.expected_size;
                     let (member_limit, byte_limit) = deferred_group_budget(
                         crate::daemon::media_write::deferred_two_group_enabled(volume)
@@ -644,11 +640,20 @@ impl Worker {
                     }
                 }
             }
-            if !deferred_single && group[0].request.parent_path.as_slice() == b"/" {
-                while pending
-                    .front()
-                    .is_some_and(|write| write.request.parent_path.as_slice() == b"/")
-                {
+            // Preserve the original aggregation of compatibility PUTs until
+            // those types qualify for the deferred protocol. Do not consume a
+            // deferred singleton as a member of an ordinary S4 group.
+            let compatibility_group = |write: &QueuedWrite| {
+                !deferred_single
+                    || active.owner.as_ref().is_some_and(|owner| {
+                        !crate::daemon::media_write::deferred_experiment_enabled(owner.volume)
+                            && !deferred_write_selected(owner.volume, write)
+                    })
+            };
+            if compatibility_group(&group[0]) && group[0].request.parent_path.as_slice() == b"/" {
+                while pending.front().is_some_and(|write| {
+                    write.request.parent_path.as_slice() == b"/" && compatibility_group(write)
+                }) {
                     group.push(pending.pop_front().expect("front exists"));
                 }
             }
@@ -660,16 +665,16 @@ impl Worker {
             let result = Box::pin(self.write_group(active, permit, &mut group, next)).await;
             match result {
                 Ok(versions) => {
-                    #[cfg(feature = "hardware-fault-tests")]
+                    #[cfg(feature = "fdb")]
                     let prior_request = group[0].request.clone();
                     for (write, version) in group.into_iter().zip(versions) {
                         let _ = write.reply.send(version);
                     }
-                    #[cfg(feature = "hardware-fault-tests")]
+                    #[cfg(feature = "fdb")]
                     if let Some(queue) = rolling.as_deref_mut() {
                         queue.replies_sent();
                     }
-                    #[cfg(feature = "hardware-fault-tests")]
+                    #[cfg(feature = "fdb")]
                     if deferred_single {
                         let continuation_budget = active.owner.as_ref().and_then(|owner| {
                             let session = active.deferred_session.as_ref()?;
@@ -754,7 +759,7 @@ impl Worker {
                         }
                         return Some(reason.clone());
                     }
-                    #[cfg(feature = "hardware-fault-tests")]
+                    #[cfg(feature = "fdb")]
                     if continuing
                         && let Err(error) =
                             Box::pin(self.checkpoint_deferred_after_reply(active, permit)).await
@@ -772,7 +777,7 @@ impl Worker {
         None
     }
 
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     pub(super) async fn checkpoint_ip_maintenance_if_due(
         &self,
         active: &mut ActiveDrive,
@@ -783,9 +788,6 @@ impl Worker {
         let (Some(epoch), Some(owner)) = (active.writer, active.owner.clone()) else {
             return Ok(());
         };
-        if !crate::daemon::media_write::deferred_put_enabled(owner.volume) {
-            return Ok(());
-        }
         let control = &self.control;
         let key = active.claim.reservation();
         if !control
@@ -896,7 +898,7 @@ impl Worker {
         Ok(())
     }
 
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     async fn checkpoint_deferred_after_reply(
         &self,
         active: &mut ActiveDrive,
@@ -1114,12 +1116,12 @@ impl Worker {
             .await
             .map_err(catalog)
             .map_err(lost)?;
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         let admitted_count = active
             .deferred_session
             .as_ref()
             .map_or(file_count, |session| session.staged_file_count());
-        #[cfg(not(feature = "hardware-fault-tests"))]
+        #[cfg(not(feature = "fdb"))]
         let admitted_count = file_count;
         let slots = policy.file_limit.saturating_sub(admitted_count);
         let mut results =
@@ -1264,11 +1266,15 @@ impl Worker {
         let fixed_body_task_fdb_time = std::cell::Cell::new(std::time::Duration::ZERO);
         let started = std::time::Instant::now();
         let tracked = crate::daemon::executor::monitor::Tracked::new(&active.device, "write");
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         let deferred = {
-            let mut selected = true;
+            let mut selected =
+                crate::daemon::media_write::deferred_experiment_enabled(head.volume_id)
+                    || positions
+                        .iter()
+                        .all(|&index| writes[index].queue.independent);
             for upload in uploads {
-                if !crate::daemon::media_write::deferred_put_selected(&upload.intent)
+                if !deferred_request_selected(upload.intent.volume_id, &upload.intent.request())
                     || !crate::managed_catalog::BodyAppendAdmission::eligible(&upload.intent)
                     || upload.intent.expected_size > crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
                     || !upload
@@ -1288,7 +1294,7 @@ impl Worker {
             }
             selected
         };
-        #[cfg(not(feature = "hardware-fault-tests"))]
+        #[cfg(not(feature = "fdb"))]
         let deferred = false;
         let task_authority = || {
             if tracked.write_fault().is_some() {
@@ -1306,7 +1312,7 @@ impl Worker {
             let observed = observed.map_err(catalog)?;
             observe_original_reservations(&mut seen.borrow_mut(), observed)
         };
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         let body_authority = || {
             let before_checks = fdb_checks.get();
             let before_time = fdb_time.get();
@@ -1329,7 +1335,7 @@ impl Worker {
             pr_time.set(pr_time.get() + begin.elapsed());
             holder
         };
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         let (pending_session, prior) = if let Some(session) = active.deferred_session.take() {
             if !deferred
                 || !crate::daemon::media_write::deferred_two_group_enabled(head.volume_id)
@@ -1353,16 +1359,16 @@ impl Worker {
         } else {
             (None, None)
         };
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         let continuation = pending_session.is_some();
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         let continuation_usage = pending_session
             .as_ref()
             .and_then(|session| session.first_group_usage());
-        #[cfg(not(feature = "hardware-fault-tests"))]
+        #[cfg(not(feature = "fdb"))]
         let continuation = false;
         let write_session = active.session.take().filter(|session| {
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             if session.is_clean_deferred() != deferred
                 || (deferred && !session.matches_deferred_device(&tracked, key))
             {
@@ -1397,24 +1403,24 @@ impl Worker {
             } else {
                 Guard::new(&tracked, write_authority)
             };
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             let checked = if deferred {
                 checked.with_fixed_body_authority(&body_authority)
             } else {
                 checked
             };
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             let pending_volume = pending_session
                 .map(|session| session.resume(&checked, key))
                 .transpose()
                 .map_err(lost)?;
-            #[cfg(not(feature = "hardware-fault-tests"))]
+            #[cfg(not(feature = "fdb"))]
             let pending_volume: Option<LtfsVolume<'_>> = None;
             let mut volume = if let Some(volume) = pending_volume {
                 volume
             } else {
                 match write_session {
-                    #[cfg(feature = "hardware-fault-tests")]
+                    #[cfg(feature = "fdb")]
                     Some(session) if deferred => {
                         session.resume_deferred(&checked, key).inspect(|_| {
                             log::info!(
@@ -1525,7 +1531,7 @@ impl Worker {
                     .map_err(catalog_guard)?;
             }
             before_admission = false;
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             if deferred && volume.block_size() as usize == crate::tape::commands::BATCH_RECORD_BYTES
             {
                 let max_attributes = usize::try_from(control.storage.index_bytes)
@@ -1843,7 +1849,7 @@ impl Worker {
 mod write_authority_tests {
     use super::observe_original_reservations;
 
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     #[test]
     fn deferred_actor_closes_first_group_and_respects_remaining_budget() {
         use crate::managed_catalog::{

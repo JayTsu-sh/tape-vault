@@ -250,19 +250,22 @@ impl<'a> MemberWriter<'a> {
         };
         if direct {
             #[cfg(feature = "hardware-fault-tests")]
-            let enabled = crate::daemon::media_write::deferred_put_name_selected(
-                destination.owner.volume,
-                upload
-                    .spec
-                    .path
-                    .strip_prefix(b"/")
-                    .unwrap_or(&upload.spec.path),
-            ) && upload.spec.size != 0
-                && upload
-                    .spec
-                    .size
-                    .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
-                && upload.spec.size <= crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES;
+            let enabled =
+                crate::daemon::media_write::deferred_experiment_enabled(destination.owner.volume)
+                    && crate::daemon::media_write::deferred_put_name_selected(
+                        destination.owner.volume,
+                        upload
+                            .spec
+                            .path
+                            .strip_prefix(b"/")
+                            .unwrap_or(&upload.spec.path),
+                    )
+                    && upload.spec.size != 0
+                    && upload
+                        .spec
+                        .size
+                        .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
+                    && upload.spec.size <= crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES;
             #[cfg(not(feature = "hardware-fault-tests"))]
             let enabled = false;
             if !enabled {

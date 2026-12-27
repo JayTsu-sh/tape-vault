@@ -165,7 +165,7 @@ pub fn spawn_drive_actor_with_handle(
                 Arc::new(open),
                 requests,
                 ready,
-                #[cfg(all(test, feature = "hardware-fault-tests"))]
+                #[cfg(test)]
                 None,
             )
         })?;
@@ -241,7 +241,7 @@ struct ActiveDrive {
     owner: Option<DriveReadOwner>,
     writer: Option<u64>,
     session: Option<VolumeSession>,
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     deferred_session: Option<Box<crate::ltfs::volume::DeferredVolumeSession>>,
     read_session: Option<super::media_read::ReadSession>,
     recalled_label: Option<super::media_read::MountedReadLabel>,
@@ -461,7 +461,7 @@ impl Worker {
         self.require_current_mount(drive)
             .await
             .map_err(|error| busy(&error))?;
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         if drive
             .session
             .as_ref()
@@ -552,7 +552,7 @@ impl Worker {
             owner: None,
             writer: None,
             session: None,
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             deferred_session: None,
             read_session: None,
             recalled_label: None,
@@ -1326,10 +1326,7 @@ impl Worker {
         open: Arc<OpenDrive>,
         requests: mpsc::Receiver<ExecRequest>,
         ready: mpsc::Sender<std::io::Result<()>>,
-        #[cfg(all(test, feature = "hardware-fault-tests"))] initial: Option<(
-            Arc<Permission>,
-            ActiveDrive,
-        )>,
+        #[cfg(test)] initial: Option<(Arc<Permission>, ActiveDrive)>,
     ) {
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1377,22 +1374,23 @@ impl Worker {
         let _ = ready.send(Ok(()));
         let mut permission: Option<Arc<Permission>> = None;
         let mut active: Option<ActiveDrive> = None;
-        #[cfg(all(test, feature = "hardware-fault-tests"))]
+        #[cfg(test)]
         if let Some((permit, drive)) = initial {
+            self.files.set_permission(permit.clone());
             permission = Some(permit);
             active = Some(drive);
         }
         let mut shutdown = None;
         let mut deferred = None;
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         let mut adaptive = super::executor::write_queue::AdaptiveQueue::default();
         let mut pending_reads = std::collections::VecDeque::new();
         let mut read_overflow = std::collections::VecDeque::new();
         let mut stopped_writer = None;
         let mut last_spool_sweep = Instant::now();
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         let mut last_ip_maintenance = Instant::now();
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         let mut quiet_since = None;
         let mut node_cursor = None;
         let mut last_release_check = Instant::now();
@@ -1421,11 +1419,9 @@ impl Worker {
             poll_after_read = read_checks_release;
             if release_due && !read_checks_release {
                 last_release_check = Instant::now();
-                #[cfg(feature = "hardware-fault-tests")]
+                #[cfg(feature = "fdb")]
                 if let Some((drive, permit)) = active.as_mut().zip(permission.as_deref())
-                    && drive.owner.as_ref().is_some_and(|owner| {
-                        crate::daemon::media_write::deferred_put_enabled(owner.volume)
-                    })
+                    && drive.owner.is_some()
                     && drive.writer.is_some()
                     && permit.allows(drive.claim.round, Phase::Serving)
                     && runtime
@@ -1492,7 +1488,7 @@ impl Worker {
             let incoming = pending_reads
                 .pop_front()
                 .or_else(|| read_overflow.pop_front());
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             let incoming = incoming.or_else(|| adaptive.pop_front());
             let incoming = incoming
                 .or_else(|| deferred.take())
@@ -1500,7 +1496,7 @@ impl Worker {
                 .unwrap_or_else(|| requests.recv_timeout(Duration::from_millis(250)));
             let request = match incoming {
                 Ok(request) => {
-                    #[cfg(feature = "hardware-fault-tests")]
+                    #[cfg(feature = "fdb")]
                     {
                         quiet_since = None;
                     }
@@ -1508,7 +1504,7 @@ impl Worker {
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    #[cfg(feature = "hardware-fault-tests")]
+                    #[cfg(feature = "fdb")]
                     let quiet = quiet_since.get_or_insert_with(Instant::now).elapsed();
                     if let (Some(drive), Some(permit)) = (active.as_mut(), permission.as_deref())
                         && !drive.reclaim_borrowed()
@@ -1550,7 +1546,7 @@ impl Worker {
                         }
                         log::debug!("驱动器 {} 冷读检查未完成：{error}", self.drive);
                     }
-                    #[cfg(feature = "hardware-fault-tests")]
+                    #[cfg(feature = "fdb")]
                     // Sequential GET clients may submit the next request only
                     // after receiving the prior response. Wait for continuous
                     // inactivity before starting a slow optional tape scan.
@@ -1895,18 +1891,23 @@ impl Worker {
                         queue,
                         reply,
                     };
-                    #[cfg(feature = "hardware-fault-tests")]
+                    #[cfg(feature = "fdb")]
                     let adaptive_enabled = drive.owner.as_ref().is_some_and(|owner| {
                         writing::deferred_request_selected(owner.volume, &first.request)
                     }) && first.queue.independent;
-                    #[cfg(feature = "hardware-fault-tests")]
+                    #[cfg(feature = "fdb")]
                     let writes = if adaptive_enabled {
                         let volume = drive.owner.as_ref().expect("selected volume").volume;
-                        vec![
-                            adaptive.select_initial(first, &requests, (round, epoch), |request| {
-                                writing::deferred_request_selected(volume, request)
-                            }),
-                        ]
+                        if crate::daemon::media_write::deferred_experiment_enabled(volume) {
+                            vec![adaptive.select_initial(
+                                first,
+                                &requests,
+                                (round, epoch),
+                                |request| writing::deferred_request_selected(volume, request),
+                            )]
+                        } else {
+                            vec![first]
+                        }
                     } else if adaptive.is_empty() {
                         collect_for(
                             first,
@@ -1918,7 +1919,7 @@ impl Worker {
                     } else {
                         vec![first]
                     };
-                    #[cfg(not(feature = "hardware-fault-tests"))]
+                    #[cfg(not(feature = "fdb"))]
                     let writes = collect_for(
                         first,
                         &requests,
@@ -1930,7 +1931,7 @@ impl Worker {
                         .owner
                         .as_ref()
                         .map(|owner| (round, epoch, owner.volume));
-                    #[cfg(feature = "hardware-fault-tests")]
+                    #[cfg(feature = "fdb")]
                     let mut rolling = adaptive_enabled.then(|| {
                         RollingWriteQueue::new(
                             &requests,
@@ -1939,7 +1940,7 @@ impl Worker {
                             (round, epoch),
                         )
                     });
-                    #[cfg(not(feature = "hardware-fault-tests"))]
+                    #[cfg(not(feature = "fdb"))]
                     let mut rolling = Some(RollingWriteQueue::new(
                         &requests,
                         &mut deferred,
@@ -2585,4 +2586,284 @@ pub(crate) fn fixture_queued_deferred_writes(
     }
     let commands = trace.lock().unwrap().clone();
     commands
+}
+
+/// Exercise the actual native and S3 routers against a fenced simulated
+/// writer, including the checked publication and subsequent catalog reads.
+#[cfg(test)]
+pub(crate) async fn fixture_http_deferred_singleton(
+    control: DeviceCatalog,
+    owner: DriveReadOwner,
+    epoch: u64,
+    pool: uuid::Uuid,
+    files: Arc<FileService>,
+    library: crate::scsi::onboarding_test_fixture::SimLibrary,
+) {
+    use axum::body::Body;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use http_body_util::BodyExt;
+    use hyper::service::Service;
+    use hyper_util::service::TowerToHyperService;
+    use sha2::{Digest, Sha256};
+
+    let (events, received) = mpsc::channel();
+    let (send, requests) = mpsc::channel();
+    let (ready, initialized) = mpsc::channel();
+    let raw = library.drive_as(0, u32::from(owner.claim.node));
+    let trace = raw.fixture_command_log_handle();
+    let local_node = u64::from(owner.claim.node);
+    let context = Arc::new(RuntimeContext {
+        status: Arc::new(Mutex::new(RaftNodeStatus {
+            id: local_node,
+            executor: Some(super::state::Executor {
+                node: local_node,
+                term: 1,
+                round: owner.claim.round,
+                fenced: true,
+            }),
+            executor_ready: true,
+            ..Default::default()
+        })),
+        files: files.clone(),
+        exec: Mutex::new(send.clone()),
+        node: Mutex::new(events.clone()),
+        client_addrs: Default::default(),
+        wait_timeout: Duration::from_secs(120),
+    });
+    let drive = DriveHandle {
+        library: control.serial.clone(),
+        drive: owner.drive.clone(),
+        context: context.clone(),
+    };
+    let catalog = control.catalog.clone();
+    let serial = control.serial.clone();
+    let route = control.route;
+    let worker_owner = owner.clone();
+    let worker_files = files.clone();
+    let worker = std::thread::Builder::new()
+        .name("http-deferred-fixture".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
+            let permit = Arc::new(Permission::default());
+            let deadline = Instant::now() + Duration::from_secs(180);
+            for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
+                assert!(permit.renew(worker_owner.claim.round, phase, deadline));
+            }
+            let node = worker_owner.claim.node;
+            let open = Arc::new(move || -> Result<Box<dyn ScsiTransport + Send>> {
+                Ok(Box::new(library.drive_as(0, u32::from(node))))
+            });
+            let device =
+                GuardedTransport::new(Box::new(raw), permit.clone(), worker_owner.claim.round);
+            reservation::verify_holder(&device, worker_owner.claim.reservation()).unwrap();
+            let mut active = Worker::fenced_drive(worker_owner.claim, None, device);
+            active.writer = Some(epoch);
+            active.owner = Some(worker_owner.clone());
+            active.onboarding_confirmed = true;
+            Worker {
+                control,
+                drive: worker_owner.drive,
+                node,
+                files: worker_files,
+                events,
+                writable: true,
+                shared_ie: None,
+            }
+            .run(open, requests, ready, Some((permit, active)));
+        })
+        .unwrap();
+    initialized
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    let routes = std::collections::BTreeMap::from([(serial.clone(), route)]);
+    let native = TowerToHyperService::new(
+        super::http::catalog::drive_ha_writer_router(
+            catalog.clone(),
+            routes.clone(),
+            Default::default(),
+            Default::default(),
+            vec![drive.clone()],
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let s3 = TowerToHyperService::new(super::http::s3::drive_write_router(
+        catalog.clone(),
+        routes,
+        context,
+        Default::default(),
+        vec![drive],
+        Default::default(),
+    ));
+    let bucket = super::http::s3::bucket_name(&serial, &pool.to_string());
+    let path = "/native-aligned";
+    let query = format!("pool={pool}&path={}", URL_SAFE_NO_PAD.encode(path));
+    let native_url = format!("/v1/fdb/files/{serial}?{query}");
+    let prepare_url = format!("/v1/fdb/uploads/{serial}/prepare?{query}");
+    let s3_url = format!("/{bucket}/s3-aligned");
+
+    // Repeated immutable records exercise the existing bounded 8 MiB batching
+    // over 256 MiB without allocating a separate entire HTTP request body.
+    let record = bytes::Bytes::from(vec![0x6b; crate::tape::commands::BATCH_RECORD_BYTES]);
+    let records = (256 << 20) / record.len();
+    let size = records * record.len();
+    let mut sha = Sha256::new();
+    for _ in 0..records {
+        sha.update(&record);
+    }
+    let digest = format!("{:x}", sha.finalize());
+    let body = || {
+        let record = record.clone();
+        Body::from_stream(futures_util::stream::iter(
+            (0..records).map(move |_| Ok::<_, std::io::Error>(record.clone())),
+        ))
+    };
+    let prepare = |sha: Option<&str>| {
+        let mut value = serde_json::json!({
+            "operation":uuid::Uuid::new_v4(), "size":size, "previous":null, "barcode":null
+        });
+        if let Some(sha) = sha {
+            value["sha256"] = serde_json::json!(sha);
+        }
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(&prepare_url)
+            .body(Body::from(value.to_string()))
+            .unwrap()
+    };
+    for sha in [None, Some("bad")] {
+        assert_eq!(native.call(prepare(sha)).await.unwrap().status(), 400);
+    }
+    let response = native.call(prepare(Some(&digest))).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let prepared: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let metadata = prepared["metadata"].as_str().unwrap();
+    let put_native = || {
+        axum::http::Request::builder()
+            .method("PUT")
+            .uri(&native_url)
+            .header("content-length", size)
+            .header("x-tapers-fdb-write", metadata)
+            .body(body())
+            .unwrap()
+    };
+    let response = native.call(put_native()).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    assert!(
+        status.is_success(),
+        "{status} {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let put_s3 = |sha: Option<&str>| {
+        let mut req = axum::http::Request::builder()
+            .method("PUT")
+            .uri(&s3_url)
+            .header("content-length", size);
+        if let Some(sha) = sha {
+            req = req.header("x-amz-content-sha256", sha);
+        }
+        req.body(body()).unwrap()
+    };
+    for sha in [None, Some("UNSIGNED-PAYLOAD"), Some("bad")] {
+        assert_eq!(s3.call(put_s3(sha)).await.unwrap().status(), 400);
+    }
+    let response = s3.call(put_s3(Some(&digest))).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+
+    for key in ["native-aligned", "s3-aligned"] {
+        let uri = format!("/{bucket}/{key}");
+        let request = |method| {
+            axum::http::Request::builder()
+                .method(method)
+                .uri(&uri)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let head = s3.call(request("HEAD")).await.unwrap();
+        assert_eq!(head.status(), 200);
+        assert_eq!(head.headers()["content-length"], size.to_string());
+        let response = s3.call(request("GET")).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let mut data = response.into_body();
+        let mut read_sha = Sha256::new();
+        let mut read_bytes = 0;
+        while let Some(frame) = data.frame().await {
+            let bytes = frame.unwrap().into_data().unwrap();
+            read_bytes += bytes.len();
+            read_sha.update(bytes);
+        }
+        assert_eq!(read_bytes, size);
+        assert_eq!(format!("{:x}", read_sha.finalize()), digest);
+        let catalog_path =
+            crate::managed_catalog::pool_catalog_path(pool, format!("/{key}").as_bytes()).unwrap();
+        let source = catalog
+            .resolve_active_read_source_for_drive(&serial, &catalog_path, route, &owner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            source.copy().origin,
+            crate::managed_catalog::CopyOrigin::DeferredBody { .. }
+        ));
+        assert_eq!(source.metadata().head.version, 1);
+    }
+    let list = s3
+        .call(
+            axum::http::Request::builder()
+                .uri(format!("/{bucket}?list-type=2"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list.status(), 200);
+    let list = axum::body::to_bytes(list.into_body(), 65536).await.unwrap();
+    let list = String::from_utf8_lossy(&list);
+    assert!(list.contains("<Key>native-aligned</Key>") && list.contains("<Key>s3-aligned</Key>"));
+    let replay = native.call(put_native()).await.unwrap();
+    assert!(replay.status().is_success());
+    assert_eq!(std::fs::read_dir(files.spool_dir()).unwrap().count(), 0);
+    let (done, stopped) = mpsc::channel();
+    send.send(ExecRequest::Shutdown { done: Some(done) })
+        .unwrap();
+    stopped.recv_timeout(Duration::from_secs(120)).unwrap();
+    worker.join().unwrap();
+    // A 256 MiB body at the default 8 MiB maximum requires exactly
+    // 32 contiguous fixed WRITE commands. Index writes are separated by
+    // the original body barrier. Any interleaved device command breaks
+    // the run, including PR IN, MODE SENSE/SELECT and READ POSITION.
+    let commands = trace.lock().unwrap();
+    let write_runs: Vec<_> = commands
+        .split(|&op| op != crate::scsi::cdb::opcode::WRITE_6)
+        .filter(|run| !run.is_empty())
+        .map(<[u8]>::len)
+        .collect();
+    assert_eq!(
+        write_runs
+            .iter()
+            .filter(|&&count| count == size / (8 << 20))
+            .count(),
+        2,
+        "expected both original continuous fixed WRITE windows: {write_runs:?}"
+    );
+    println!("simulated HTTP/S3 WRITE run lengths: {write_runs:?}");
+    drop(commands);
+    for event in received.try_iter() {
+        assert!(
+            !matches!(event, NodeInput::Exec(ExecEvent::Lost { .. })),
+            "{event:?}"
+        );
+    }
 }

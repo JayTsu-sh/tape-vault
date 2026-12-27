@@ -286,7 +286,7 @@ fn append_with_allocator<R: Read + Send>(
 /// Deferred input already observes whole and chunk digests plus the original
 /// segment proof in RecordingReader. Keep that reader on the producer, so a
 /// completed batch can be moved directly into the fixed WRITE destination.
-#[cfg(feature = "hardware-fault-tests")]
+#[cfg(feature = "fdb")]
 pub(super) fn append_deferred(
     source: &mut (dyn Read + Send),
     length: u64,

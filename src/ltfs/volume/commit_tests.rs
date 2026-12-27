@@ -210,7 +210,7 @@ fn commit_faults_and_reservation_loss_freeze_without_publish_or_retry() {
             deferred_recovery: None,
             deferred_mount: None,
             guarded_baseline: None,
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             deferred_fixed_group: None,
         };
         let result = if stage == "index_partition" {
@@ -487,7 +487,7 @@ fn steady_batch_timing_counts_threshold_and_retains_first_maximum() {
     assert_eq!(timing.longest, Duration::from_millis(102));
 }
 
-#[cfg(feature = "hardware-fault-tests")]
+#[cfg(feature = "fdb")]
 #[test]
 fn fixed_original_group_unknown_second_member_never_restores_or_barriers() {
     use crate::ltfs::mkltfs::{MkltfsOptions, mkltfs};

@@ -5057,7 +5057,7 @@ pub(super) async fn stage_shared_batch_at(
 
 /// Recheck the original sealed member page and claims before permitting
 /// ordinary S4 publication to see the newly committed shared group.
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) async fn require_shared_batch_at(
     tr: &Transaction,
     batch_id: Uuid,
@@ -5114,7 +5114,7 @@ pub(super) async fn require_shared_batch_at(
 /// After the atomic handoff the original logical claims are represented by
 /// sealed batch claims and the upgraded receipts. Recovery may inspect them
 /// together with SRR1, while ordinary execution remains blocked.
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) async fn require_shared_handoff_at(
     tr: &Transaction,
     batch_id: Uuid,

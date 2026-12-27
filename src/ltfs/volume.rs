@@ -178,7 +178,7 @@ impl PreparedDeferredCheckpoint {
 }
 
 /// Actual read-back confirmation after the complete original DP/IP checkpoint.
-#[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+#[cfg(feature = "fdb")]
 pub(crate) struct VerifiedDeferredCheckpoint {
     description: DeferredCheckpointDescription,
     reservation: crate::scsi::reservation::ReservationKey,
@@ -186,7 +186,7 @@ pub(crate) struct VerifiedDeferredCheckpoint {
     dp_eod: u64,
 }
 
-#[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+#[cfg(feature = "fdb")]
 impl VerifiedDeferredCheckpoint {
     pub(crate) fn description(&self) -> &DeferredCheckpointDescription {
         &self.description
@@ -215,7 +215,7 @@ impl VerifiedDeferredCheckpoint {
     }
 }
 
-#[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+#[cfg(feature = "fdb")]
 struct DeferredRecoveryState {
     source_proof: [u8; 32],
     after_view: [u8; 32],
@@ -266,7 +266,7 @@ impl SharedBodyEnd {
         Ok(())
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     fn after_non_medium_command(
         &mut self,
         device: &dyn crate::scsi::transport::ScsiTransport,
@@ -300,7 +300,7 @@ impl SharedBodyEnd {
 
 /// One fixed-mode run inside an already admitted and pinned original group.
 /// This is local command evidence, not a physical durability proof.
-#[cfg(feature = "hardware-fault-tests")]
+#[cfg(feature = "fdb")]
 struct DeferredFixedGroup {
     header: u8,
     end: u64,
@@ -311,7 +311,7 @@ struct DeferredFixedGroup {
     reservation: crate::scsi::reservation::ReservationKey,
 }
 
-#[cfg(feature = "hardware-fault-tests")]
+#[cfg(feature = "fdb")]
 impl DeferredFixedGroup {
     fn check(&self, device: &dyn crate::scsi::transport::ScsiTransport) -> Result<()> {
         if device.guarded_handle_id() != Some(self.handle)
@@ -400,23 +400,23 @@ pub struct LtfsVolume<'a> {
     hash_policy: HashPolicy,
     /// 设了之后，每次提交在屏障前核对预留持有者是不是这个键。
     reservation_guard: Option<crate::scsi::reservation::ReservationKey>,
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     deferred_recovery: Option<DeferredRecoveryState>,
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     deferred_mount: Option<(
         crate::scsi::reservation::ReservationKey,
         Option<u64>,
         Option<[u8; 32]>,
         Option<uuid::Uuid>,
     )>,
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     guarded_baseline: Option<uuid::Uuid>,
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     deferred_fixed_group: Option<DeferredFixedGroup>,
 }
 
 /// Original device evidence retained only after confirmed FDB settlement.
-#[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+#[cfg(feature = "fdb")]
 #[derive(Clone, Copy)]
 pub(crate) struct CleanDeferredWitness {
     epoch: u64,
@@ -425,7 +425,7 @@ pub(crate) struct CleanDeferredWitness {
     guarded_handle: uuid::Uuid,
 }
 
-#[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+#[cfg(feature = "fdb")]
 impl CleanDeferredWitness {
     fn matches(&self, device: &dyn crate::scsi::transport::ScsiTransport) -> bool {
         device.session_epoch() == Some(self.epoch)
@@ -443,7 +443,7 @@ pub(crate) struct VolumeSession {
     guarded_handle: Option<uuid::Uuid>,
     #[cfg(feature = "fdb")]
     recovered_append: Option<recovered_append::Witness>,
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     deferred_witness: Option<CleanDeferredWitness>,
     label: LtfsLabel,
     /// 工作索引：包含尚未提交的追加。
@@ -477,14 +477,14 @@ pub(crate) struct VolumeSession {
 
 /// An original body that has been physically confirmed and recorded in FDB.
 /// Only a continuous local device session can avoid the recovery scan.
-#[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+#[cfg(feature = "fdb")]
 pub(crate) struct DeferredVolumeSession {
     session: VolumeSession,
     state: DeferredRecoveryState,
     first_group_usage: Option<(usize, u64)>,
 }
 
-#[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+#[cfg(feature = "fdb")]
 impl DeferredVolumeSession {
     pub(crate) fn staged_file_count(&self) -> u64 {
         let mut count = 0;
@@ -564,12 +564,12 @@ impl VolumeSession {
             && device.guarded_handle_id() == self.guarded_handle
     }
 
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     pub(crate) fn is_clean_deferred(&self) -> bool {
         self.deferred_witness.is_some()
     }
 
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     pub(crate) fn matches_deferred_device(
         &self,
         device: &dyn crate::scsi::transport::ScsiTransport,
@@ -581,7 +581,7 @@ impl VolumeSession {
                 .is_some_and(|witness| witness.matches(device))
     }
 
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     pub(crate) fn resume_deferred<'a>(
         self,
         device: &'a dyn crate::scsi::transport::ScsiTransport,
@@ -679,13 +679,13 @@ impl VolumeSession {
             restricted_reason: self.restricted_reason,
             hash_policy: self.hash_policy,
             reservation_guard: self.reservation_guard,
-            #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+            #[cfg(feature = "fdb")]
             deferred_recovery: None,
-            #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+            #[cfg(feature = "fdb")]
             deferred_mount: None,
-            #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+            #[cfg(feature = "fdb")]
             guarded_baseline: self.guarded_handle,
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             deferred_fixed_group: None,
         })
     }
@@ -694,14 +694,14 @@ impl VolumeSession {
 /// A recovery mount must not combine results from before and after a UA.
 /// The existing ordinary recovery scanner may retry UA internally, but this
 /// observer latches the original UA before any retry can reach the device.
-#[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+#[cfg(feature = "fdb")]
 struct DeferredMountProbe<'a> {
     inner: &'a dyn crate::scsi::transport::ScsiTransport,
     expected_handle: Option<uuid::Uuid>,
     failure: std::cell::RefCell<Option<String>>,
 }
 
-#[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+#[cfg(feature = "fdb")]
 impl DeferredMountProbe<'_> {
     fn issue(
         &self,
@@ -743,7 +743,7 @@ impl DeferredMountProbe<'_> {
     }
 }
 
-#[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+#[cfg(feature = "fdb")]
 impl crate::scsi::transport::ScsiTransport for DeferredMountProbe<'_> {
     crate::scsi::transport::forward_fc_path!(inner);
     fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<crate::scsi::device::ScsiResult> {
@@ -1093,7 +1093,7 @@ impl<'a> LtfsVolume<'a> {
         self.into_session_state()
     }
 
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     pub(crate) fn into_clean_deferred_session(
         self,
         witness: CleanDeferredWitness,
@@ -1115,7 +1115,7 @@ impl<'a> LtfsVolume<'a> {
         if self.device.execution_guard().is_some() && guarded_handle.is_none() {
             return None;
         }
-        #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+        #[cfg(feature = "fdb")]
         if guarded_handle != self.guarded_baseline {
             return None;
         }
@@ -1125,7 +1125,7 @@ impl<'a> LtfsVolume<'a> {
             guarded_handle,
             #[cfg(feature = "fdb")]
             recovered_append: self.append_witness,
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             deferred_witness: None,
             label: self.label,
             working: self.working,
@@ -1152,7 +1152,7 @@ impl<'a> LtfsVolume<'a> {
 
     /// The preceding original group must still be durably published. The
     /// permit comes from the catalog's exact live-frontier transaction.
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn next_deferred_body_start(
         &self,
         prior: &crate::managed_catalog::PublishedDeferredGroup,
@@ -1189,7 +1189,7 @@ impl<'a> LtfsVolume<'a> {
 
     /// Open only the specialized deferred append path once the next original
     /// group reservation has committed. Ordinary LTFS operations remain gated.
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn begin_next_deferred_group(
         &mut self,
         prior: &crate::managed_catalog::PublishedDeferredGroup,
@@ -1229,7 +1229,7 @@ impl<'a> LtfsVolume<'a> {
         Ok(())
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn deferred_group_base_view(&self) -> Result<[u8; 32]> {
         if let Some(state) = self.deferred_recovery.as_ref() {
             if state.next_group.is_some() && state.group_count == 1 {
@@ -1240,7 +1240,7 @@ impl<'a> LtfsVolume<'a> {
         crate::managed_catalog::DeferredBodyRecovery::fingerprint_view(&self.index)
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     fn require_deferred_append_writable(
         &self,
         reservation: crate::scsi::reservation::ReservationKey,
@@ -1263,7 +1263,7 @@ impl<'a> LtfsVolume<'a> {
         self.ensure_writable()
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn into_deferred_session(mut self) -> Option<DeferredVolumeSession> {
         self.require_deferred_pending().ok()?;
         if !self.deferred_recovery.as_ref()?.continuous {
@@ -1306,7 +1306,7 @@ impl<'a> LtfsVolume<'a> {
         )
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn mount_for_deferred_recovery(
         device: &'a dyn crate::scsi::transport::ScsiTransport,
         reservation: crate::scsi::reservation::ReservationKey,
@@ -1551,13 +1551,13 @@ impl<'a> LtfsVolume<'a> {
             restricted_reason,
             hash_policy: HashPolicy::default(),
             reservation_guard: None,
-            #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+            #[cfg(feature = "fdb")]
             deferred_recovery: None,
-            #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+            #[cfg(feature = "fdb")]
             deferred_mount: None,
-            #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+            #[cfg(feature = "fdb")]
             guarded_baseline: device.guarded_handle_id(),
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             deferred_fixed_group: None,
         })
     }
@@ -1597,7 +1597,7 @@ impl<'a> LtfsVolume<'a> {
         }
         let pending = self.working.find_file(path)?;
         if self.reject_deferred_ordinary().is_err() {
-            #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+            #[cfg(feature = "fdb")]
             {
                 let start = self.deferred_recovery.as_ref()?.next_group?;
                 if pending.extents.is_empty()
@@ -1608,7 +1608,7 @@ impl<'a> LtfsVolume<'a> {
                     return None;
                 }
             }
-            #[cfg(not(all(feature = "fdb", any(test, feature = "hardware-fault-tests"))))]
+            #[cfg(not(feature = "fdb"))]
             return None;
         }
         if self
@@ -1643,7 +1643,7 @@ impl<'a> LtfsVolume<'a> {
     }
 
     fn check_deferred_handle(&self) -> Result<()> {
-        #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+        #[cfg(feature = "fdb")]
         if self
             .deferred_recovery
             .as_ref()
@@ -1727,7 +1727,7 @@ impl<'a> LtfsVolume<'a> {
     }
 
     fn reject_deferred_ordinary(&self) -> Result<()> {
-        #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+        #[cfg(feature = "fdb")]
         if self.deferred_recovery.is_some() || self.deferred_mount.is_some() {
             return Err(TapeError::Refused {
                 reason: "延迟正文原检查点尚未结清".into(),
@@ -1793,7 +1793,7 @@ impl<'a> LtfsVolume<'a> {
     /// Before an original group's admission, fix its execution lane. If the
     /// path was rechecked since the clean baseline, verify the actual volume
     /// again under the new lane. Never renew an unresolved deferred attempt.
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn first_deferred_body_start(
         &mut self,
     ) -> Result<(
@@ -1834,7 +1834,7 @@ impl<'a> LtfsVolume<'a> {
 
     /// The caller has reserved the entire initial member sequence and holds
     /// the first-group lane. Do not enable this scope for a second group.
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     pub(crate) fn begin_deferred_fixed_group(&mut self) -> Result<()> {
         if self.deferred_recovery.is_some() || self.dirty || self.deferred_fixed_group.is_some() {
             return Err(TapeError::ReadIntegrity("固定正文组原基线不同"));
@@ -1883,7 +1883,7 @@ impl<'a> LtfsVolume<'a> {
     /// Recheck the actual device once at the group boundary before returning
     /// to variable mode; the original WFM0 protocol still independently
     /// checks the physical end and holder before publishing any member.
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     pub(crate) fn finish_deferred_fixed_group(&mut self) -> Result<()> {
         if let Some(mut group) = self.deferred_fixed_group.take() {
             group.check(self.device)?;
@@ -1911,7 +1911,7 @@ impl<'a> LtfsVolume<'a> {
         reservation: crate::scsi::reservation::ReservationKey,
         end_block: u64,
     ) -> Result<()> {
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         if let Some(group) = &self.deferred_fixed_group {
             group.check(self.device)?;
             if group.reservation != reservation
@@ -1944,25 +1944,25 @@ impl<'a> LtfsVolume<'a> {
         self.drive.require_exact_position(1, end_block)
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn freeze_original_body_confirmation(&mut self, error: &TapeError) {
         self.freeze_after_commit_failure("body_confirmation", error);
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn supports_deferred_execution(&self) -> bool {
         self.device.execution_guard().is_some()
     }
 
     /// Retain the deferred attempt locally until a specialized remount can
     /// recover its original body or checkpoint, including on an unknown reply.
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn retain_deferred_body_attempt(
         &mut self,
         reservation: crate::scsi::reservation::ReservationKey,
     ) {
         self.writable = false;
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         {
             self.deferred_fixed_group = None;
         }
@@ -1980,7 +1980,7 @@ impl<'a> LtfsVolume<'a> {
 
     /// Keep the proven original tail in its continuous device session after
     /// the immutable FDB registration. Do not reconstruct it from a stale index.
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn activate_registered_deferred_body(
         &mut self,
         reservation: crate::scsi::reservation::ReservationKey,
@@ -2070,7 +2070,7 @@ impl<'a> LtfsVolume<'a> {
     /// A non-immediate zero-count FILEMARKS barrier for the exact original
     /// body range. This experimental proof does not publish or change the
     /// committed index identity. The caller must retain the original intent.
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn persist_original_body_append(
         &mut self,
         reservation: crate::scsi::reservation::ReservationKey,
@@ -2461,7 +2461,7 @@ impl<'a> LtfsVolume<'a> {
         Ok(self.committed_construct)
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn verified_deferred_recovery_index_construct(
         &self,
     ) -> Result<CommittedIndexConstruct> {
@@ -2647,7 +2647,7 @@ impl<'a> LtfsVolume<'a> {
     /// prior durable proof supplies the original start/end, content SHA and
     /// replayed directory. No new body WRITE is issued. The caller still
     /// needs the FDB checkpoint plan and permission before committing indexes.
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn restore_deferred_body(
         &mut self,
         plan: crate::managed_catalog::DeferredBodyRecovery,
@@ -2795,7 +2795,7 @@ impl<'a> LtfsVolume<'a> {
         Ok(())
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn prepare_deferred_ip_maintenance(
         &mut self,
         base: CommittedIndexConstruct,
@@ -2860,7 +2860,7 @@ impl<'a> LtfsVolume<'a> {
         self.prepare_deferred_checkpoint(update_time, false, checkpoint_ip)
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn prepare_deferred_full_checkpoint(
         &mut self,
         update_time: String,
@@ -2868,7 +2868,7 @@ impl<'a> LtfsVolume<'a> {
         self.prepare_deferred_checkpoint(update_time, false, true)
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     fn retained_deferred_ip(&self) -> Option<CommittedIndexConstruct> {
         let ip = self.recovery.ip.last_index.as_ref()?;
         if self.recovery.ip.tail != recovery::TailKind::Complete
@@ -2887,7 +2887,7 @@ impl<'a> LtfsVolume<'a> {
 
     /// On a continuous writable volume, keep the IP Full copy until its
     /// periodic checkpoint or the bounded incremental chain requires a Full.
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn prepare_periodic_deferred_checkpoint(
         &mut self,
         update_time: String,
@@ -2921,7 +2921,7 @@ impl<'a> LtfsVolume<'a> {
         )
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn prepare_deferred_checkpoint(
         &mut self,
         update_time: String,
@@ -2938,7 +2938,7 @@ impl<'a> LtfsVolume<'a> {
         result
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     fn prepare_deferred_checkpoint_inner(
         &mut self,
         update_time: String,
@@ -3054,7 +3054,7 @@ impl<'a> LtfsVolume<'a> {
         })
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     fn require_deferred_pending(&self) -> Result<()> {
         let state = self
             .deferred_recovery
@@ -3084,7 +3084,7 @@ impl<'a> LtfsVolume<'a> {
 
     /// The caller must have durably sealed this exact plan before invoking it.
     /// Recompute and compare both constructs before writing any filemark.
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     fn commit_prepared_deferred_checkpoint(
         &mut self,
         plan: &PreparedDeferredCheckpoint,
@@ -3130,7 +3130,7 @@ impl<'a> LtfsVolume<'a> {
         Ok(())
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn commit_sealed_deferred_checkpoint(
         &mut self,
         sealed: &crate::managed_catalog::SealedDeferredCheckpoint,
@@ -3146,7 +3146,7 @@ impl<'a> LtfsVolume<'a> {
     /// protected device session. Each index write, closing mark and final
     /// barrier completed with strict status and positions. Unknown responses
     /// always use the independent full media recovery path instead.
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn commit_continuous_deferred_checkpoint(
         &mut self,
         sealed: &crate::managed_catalog::SealedDeferredCheckpoint,
@@ -3295,7 +3295,7 @@ impl<'a> LtfsVolume<'a> {
     /// Release only the strict mount restriction after confirming a clean,
     /// already committed DP Full and its exact retained IP. The caller still
     /// verifies the FDB debt and the independent loaded-drive append proof.
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn verify_clean_deferred_dp_full(
         &mut self,
         base: CommittedIndexConstruct,
@@ -3316,7 +3316,7 @@ impl<'a> LtfsVolume<'a> {
 
     /// Construct the IP copy from the already verified DP Full. The original
     /// physical DP identity is the target as well as the source.
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn describe_deferred_ip_catchup(
         &self,
         base: CommittedIndexConstruct,
@@ -3354,7 +3354,7 @@ impl<'a> LtfsVolume<'a> {
         Ok(description)
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn recover_deferred_ip_catchup(
         &mut self,
         recorded: &crate::managed_catalog::RecordedDeferredCheckpoint,
@@ -3365,7 +3365,7 @@ impl<'a> LtfsVolume<'a> {
 
     /// Lost physical-checkpoint response: verify the recorded original Full
     /// pair at its exact media positions. Never issue a second DP append.
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn recover_completed_deferred_checkpoint(
         &mut self,
         recorded: &crate::managed_catalog::RecordedDeferredCheckpoint,
@@ -3373,7 +3373,7 @@ impl<'a> LtfsVolume<'a> {
         self.recover_completed_deferred_checkpoint_inner(recorded, None)
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     fn recover_completed_deferred_checkpoint_inner(
         &mut self,
         recorded: &crate::managed_catalog::RecordedDeferredCheckpoint,
@@ -3518,7 +3518,7 @@ impl<'a> LtfsVolume<'a> {
         Ok(verified)
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     fn require_exact_deferred_dp(&self, description: &DeferredCheckpointDescription) -> Result<()> {
         let current = self.verified_deferred_recovery_index_construct()?;
         let dp = self
@@ -3545,7 +3545,7 @@ impl<'a> LtfsVolume<'a> {
         Ok(())
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     fn verify_deferred_index_records(
         &self,
         partition: u8,
@@ -3606,7 +3606,7 @@ impl<'a> LtfsVolume<'a> {
         Ok(())
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     fn verify_deferred_full_checkpoint_on_media(
         &mut self,
         description: &DeferredCheckpointDescription,
@@ -3736,7 +3736,7 @@ impl<'a> LtfsVolume<'a> {
     /// A DP-only checkpoint deliberately retains the older valid IP Full. The
     /// actual DP construct is read back under current PR, and its persistence
     /// re-established without moving the IP data head or rewriting its index.
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     fn verify_deferred_dp_checkpoint_on_media(
         &mut self,
         description: &DeferredCheckpointDescription,
@@ -3855,7 +3855,7 @@ impl<'a> LtfsVolume<'a> {
 
     /// The DP and IP Full constructs were already independently verified.
     /// A lost VCI response can be repaired without appending another index.
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     fn repair_deferred_checkpoint_vci(
         &self,
         description: &DeferredCheckpointDescription,
@@ -3932,7 +3932,7 @@ impl<'a> LtfsVolume<'a> {
 
     /// Only an atomically confirmed FDB settlement can release the restored
     /// local volume state for later ordinary device actions.
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn finish_deferred_checkpoint(
         &mut self,
         settled: &crate::managed_catalog::SettledDeferredCheckpoint,
@@ -4688,7 +4688,7 @@ impl<'a> LtfsVolume<'a> {
     /// Once the original deferred reservation exists, a failed source or
     /// WRITE must also retain the local specialized state. Ordinary sync and
     /// unload must not interpret an uncommitted partial attempt as clean.
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn append_deferred_managed_file<R: Read>(
         &mut self,
         path: &str,
@@ -4714,7 +4714,7 @@ impl<'a> LtfsVolume<'a> {
     }
 
     /// The producer supplies a page-aligned batch by unique ownership.
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     pub(crate) fn append_deferred_managed_blocks(
         &mut self,
         path: &str,
@@ -4804,7 +4804,7 @@ impl<'a> LtfsVolume<'a> {
         if let Some((_, batch_bytes)) = fixed {
             self.drive.prepare_write_buffer(batch_bytes);
         }
-        #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+        #[cfg(feature = "fdb")]
         let _lane = self
             .deferred_recovery
             .as_ref()
@@ -4812,17 +4812,17 @@ impl<'a> LtfsVolume<'a> {
             .and_then(|state| state.guarded_handle)
             .map(|id| self.device.pin_guarded_lane(Some(id)))
             .transpose()?;
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         if self.deferred_fixed_group.is_some()
             && fixed.is_none_or(|(size, _)| !size.is_multiple_of(u64::from(self.block_size)))
         {
             self.finish_deferred_fixed_group()?;
         }
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         let grouped_fixed = self.deferred_fixed_group.is_some();
-        #[cfg(not(feature = "hardware-fault-tests"))]
+        #[cfg(not(feature = "fdb"))]
         let grouped_fixed = false;
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         if let Some(group) = &self.deferred_fixed_group {
             group.check(self.device)?;
             if group.end != self.p1_write_head || Some(group.reservation) != self.reservation_guard
@@ -4836,7 +4836,7 @@ impl<'a> LtfsVolume<'a> {
             self.check_reservation_guard()?;
         }
 
-        #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+        #[cfg(feature = "fdb")]
         let mut continuation = self
             .deferred_recovery
             .as_ref()
@@ -4852,9 +4852,9 @@ impl<'a> LtfsVolume<'a> {
         // 1. 实时核验 P1 write head，仅在位置不同或不精确时定位。
         #[cfg(feature = "fdb")]
         let locating = fixed.map(|_| std::time::Instant::now());
-        #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+        #[cfg(feature = "fdb")]
         let is_continuation = continuation.is_some();
-        #[cfg(not(all(feature = "fdb", any(test, feature = "hardware-fault-tests"))))]
+        #[cfg(not(feature = "fdb"))]
         let is_continuation = false;
         if !grouped_fixed {
             if is_continuation {
@@ -4938,7 +4938,7 @@ impl<'a> LtfsVolume<'a> {
                             source.fill_fixed_batch(&mut buffer, used, record_bytes)?;
                             let writing = std::time::Instant::now();
                             input_time += writing - reading;
-                            #[cfg(any(test, feature = "hardware-fault-tests"))]
+                            #[cfg(feature = "fdb")]
                             if let Some(witness) = continuation.as_mut() {
                                 if writes == 0 {
                                     witness.after_non_medium_command(self.device)?;
@@ -4946,7 +4946,7 @@ impl<'a> LtfsVolume<'a> {
                                     witness.check(self.device)?;
                                 }
                             }
-                            #[cfg(feature = "hardware-fault-tests")]
+                            #[cfg(feature = "fdb")]
                             if let Some(group) = self.deferred_fixed_group.as_ref() {
                                 group.check(self.device)?;
                             }
@@ -4966,11 +4966,11 @@ impl<'a> LtfsVolume<'a> {
                                 );
                                 return Err(error);
                             }
-                            #[cfg(any(test, feature = "hardware-fault-tests"))]
+                            #[cfg(feature = "fdb")]
                             if let Some(witness) = continuation.as_mut() {
                                 witness.advance(self.device, crate::scsi::cdb::opcode::WRITE_6)?;
                             }
-                            #[cfg(feature = "hardware-fault-tests")]
+                            #[cfg(feature = "fdb")]
                             if let Some(group) = self.deferred_fixed_group.as_mut() {
                                 group.advance(self.device, (used / record_bytes) as u64)?;
                             }
@@ -5029,7 +5029,7 @@ impl<'a> LtfsVolume<'a> {
             // Verify the physical write head before switching back to ordinary
             // records. A mismatch is an unknown tail, never a seek-and-retry.
             let result = result.and_then(|written| {
-                #[cfg(any(test, feature = "hardware-fault-tests"))]
+                #[cfg(feature = "fdb")]
                 if let Some(witness) = continuation.as_mut() {
                     witness.after_non_medium_command(self.device)?;
                 }
@@ -5066,7 +5066,7 @@ impl<'a> LtfsVolume<'a> {
                 input_time += now - reading;
                 now
             });
-            #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+            #[cfg(feature = "fdb")]
             let transfer = if let Some(witness) = continuation.as_mut() {
                 witness.check(self.device)?;
                 self.drive.deferred_write_record(block)?;
@@ -5075,7 +5075,7 @@ impl<'a> LtfsVolume<'a> {
             } else {
                 self.drive.write_block(block)
             };
-            #[cfg(not(all(feature = "fdb", any(test, feature = "hardware-fault-tests"))))]
+            #[cfg(not(feature = "fdb"))]
             let transfer = self.drive.write_block(block);
             let written = match transfer {
                 Ok(n) => n,
@@ -5138,7 +5138,7 @@ impl<'a> LtfsVolume<'a> {
             debug!("append 空文件: {}", path);
         }
 
-        #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+        #[cfg(feature = "fdb")]
         if let Some(witness) = continuation.as_ref() {
             self.drive.deferred_position(1, cur_block)?;
             witness.check(self.device)?;
@@ -5156,7 +5156,7 @@ impl<'a> LtfsVolume<'a> {
             md5,
             sha256,
         )?;
-        #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+        #[cfg(feature = "fdb")]
         if let Some(witness) = continuation {
             witness.check(self.device)?;
             let state = self
@@ -5310,7 +5310,7 @@ impl<'a> LtfsVolume<'a> {
         result
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn shared_recovery_reservation(
         &self,
     ) -> Result<crate::scsi::reservation::ReservationKey> {
@@ -5320,7 +5320,7 @@ impl<'a> LtfsVolume<'a> {
 
     /// Verify the entire original shared body, including its physical padding,
     /// against a previously confirmed S4. No mutating command is permitted.
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn verify_shared_s4_readback(
         &mut self,
         pending: &crate::managed_catalog::shared_records::PendingSharedRecords,
@@ -5640,7 +5640,7 @@ impl<'a> LtfsVolume<'a> {
     ) -> std::result::Result<(), (&'static str, TapeError)> {
         let strict_shared = shared.is_some();
         let original_handle = shared.as_ref().and_then(|w| w.guarded_handle);
-        #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+        #[cfg(feature = "fdb")]
         let original_handle = original_handle.or_else(|| {
             expected
                 .and(self.deferred_recovery.as_ref())
@@ -5796,7 +5796,7 @@ impl<'a> LtfsVolume<'a> {
             self.drive
                 .deferred_position(1, self.p1_write_head)
                 .map_err(|e| ("locate", e))?;
-            #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+            #[cfg(feature = "fdb")]
             if self.deferred_recovery.as_ref().is_some_and(|state| {
                 state.medium_token != self.device.medium_change_token()
                     || state.execution_guard != self.device.execution_guard()
@@ -5853,7 +5853,7 @@ impl<'a> LtfsVolume<'a> {
                 .map_err(|e| ("closing_fm", e))?;
         }
 
-        #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+        #[cfg(feature = "fdb")]
         if strict
             && checkpoint
             && self
@@ -6606,5 +6606,5 @@ mod fixed_digest;
 #[cfg(all(test, feature = "fdb"))]
 mod commit_tests;
 
-#[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+#[cfg(feature = "fdb")]
 mod segment_recovery;

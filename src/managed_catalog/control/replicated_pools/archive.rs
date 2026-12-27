@@ -305,7 +305,7 @@ pub(in crate::managed_catalog) async fn authorize_request(
 }
 
 /// Exact original member identity for the deferred body admission/publication.
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) async fn authorize_deferred_member(
     tr: &Transaction,
     intent: &ActiveFileIntent,

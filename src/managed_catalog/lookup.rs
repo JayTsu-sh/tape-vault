@@ -548,7 +548,7 @@ async fn require_serving_copy_with_scan_at(
 // Experimental ordinary read source. Management paths still require the
 // current physical-index copy contract until the deferred checkpoint and
 // compatibility gates are implemented.
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) async fn deferred_serving_source_at(
     tr: &Transaction,
     namespace: Uuid,
@@ -563,7 +563,7 @@ pub(super) async fn deferred_serving_source_at(
     deferred_serving_source_with_scan_at(tr, namespace, file, copy_id, copy, None).await
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 async fn deferred_serving_source_with_scan_at(
     tr: &Transaction,
     namespace: Uuid,
@@ -739,7 +739,7 @@ impl ManagedCatalog {
         else {
             return Ok(None);
         };
-        #[cfg(any(test, feature = "hardware-fault-tests"))]
+        #[cfg(feature = "fdb")]
         if matches!(source.copy().origin, CopyOrigin::DeferredBody { .. }) {
             let layout = source
                 .body_layout(self, body_layouts::MAX_READ_LAYOUT_BYTES)
@@ -2046,7 +2046,7 @@ async fn resolve_node_at(
             "文件 head 与物理副本版本或长度不一致",
         ));
     }
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     let placement = if matches!(copy.origin, CopyOrigin::DeferredBody { .. }) {
         deferred_serving_source_with_scan_at(tr, namespace, id, head.copy_id, &copy, queued)
             .await?
@@ -2054,7 +2054,7 @@ async fn resolve_node_at(
     } else {
         require_serving_copy_with_scan_at(tr, namespace, &copy, queued).await?
     };
-    #[cfg(not(any(test, feature = "hardware-fault-tests")))]
+    #[cfg(not(feature = "fdb"))]
     let placement = require_serving_copy_with_scan_at(tr, namespace, &copy, queued).await?;
     let scan = VolumeScan {
         generation: copy.volume_generation,
@@ -2126,7 +2126,7 @@ async fn read_source_core_at(
     if placement.library_serial != serial || copy.media.as_ref().is_some_and(|m| m.native_symlink) {
         return Err(CatalogError::Invalid("读取来源带库不符或为原生符号链接"));
     }
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     if matches!(copy.origin, CopyOrigin::DeferredBody { .. }) {
         if ledger.is_some() {
             return Err(CatalogError::Invalid("延迟正文欠账尚不支持保留账本读取"));

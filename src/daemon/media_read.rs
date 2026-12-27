@@ -190,15 +190,14 @@ impl<'a> ReadTarget<'a> {
                 crate::managed_catalog::CopyOrigin::DeferredBody { .. }
             )
         }) {
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             let allowed = matches!(self, Self::LoadedDrive(..) | Self::Replica(_, Some(_)))
-                && crate::daemon::media_write::deferred_put_enabled(source.copy().volume_id)
                 && source.layout_binding().is_some();
-            #[cfg(not(feature = "hardware-fault-tests"))]
+            #[cfg(not(feature = "fdb"))]
             let allowed = false;
             if !allowed {
                 return Err(TapeError::Refused {
-                    reason: "延迟正文读取要求已授权实验卷及 FDB 布局".into(),
+                    reason: "延迟正文读取要求当前装载的原副本及 FDB 布局".into(),
                 });
             }
         }

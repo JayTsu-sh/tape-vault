@@ -93,7 +93,7 @@ pub(in crate::managed_catalog) fn deferred_digest_page_count(size: u64) -> Optio
         .then_some((count as usize).div_ceil(DIGESTS_PER_PAGE))
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) fn deferred_digest_page_fingerprints(
     hashes: &[[u8; 32]],
 ) -> Vec<[u8; 32]> {
@@ -113,7 +113,7 @@ fn require_deferred_page(binding: &CopyLayoutBinding, page: u32, bytes: &[u8]) -
     Ok(())
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) struct VerifiedDeferredDigests {
     size: u64,
     whole: [u8; 32],
@@ -121,7 +121,7 @@ pub(crate) struct VerifiedDeferredDigests {
     pub(in crate::managed_catalog) segment_seal: Option<[u8; 32]>,
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 impl VerifiedDeferredDigests {
     pub(crate) fn size(&self) -> u64 {
         self.size
@@ -136,7 +136,7 @@ impl VerifiedDeferredDigests {
 
 /// The experimental write consumes the same stream used for the actual tape
 /// append. The independent whole SHA ties every range digest to that body.
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) struct DeferredUploadDigests<R> {
     chunks: UploadChunkDigests<R>,
     whole: Sha256,
@@ -144,7 +144,7 @@ pub(crate) struct DeferredUploadDigests<R> {
     pub(in crate::managed_catalog) segment_seal: Option<[u8; 32]>,
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 impl<R: Read> DeferredUploadDigests<R> {
     pub(crate) fn new(reader: R, size: u64, digest: ContentDigest) -> Result<Self> {
         let ContentDigest::Sha256(expected) = digest else {
@@ -201,7 +201,7 @@ impl<R: Read> DeferredUploadDigests<R> {
     }
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 impl<R: Read> Read for DeferredUploadDigests<R> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         let len = self.chunks.read(buffer)?;
@@ -276,7 +276,7 @@ pub(in crate::managed_catalog) async fn store_upload_digests_at(
     .await
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) async fn require_deferred_digests_at(
     tr: &Transaction,
     binding: &CopyLayoutBinding,
@@ -291,7 +291,7 @@ pub(in crate::managed_catalog) async fn require_deferred_digests_at(
     .await
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) async fn load_deferred_digests_at(
     tr: &Transaction,
     binding: &CopyLayoutBinding,
@@ -320,7 +320,7 @@ pub(in crate::managed_catalog) async fn load_deferred_digests_at(
     Ok(hashes)
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) async fn prepare_deferred_digest_registration_at(
     tr: &Transaction,
     binding: &CopyLayoutBinding,
@@ -476,7 +476,7 @@ async fn require_current(tr: &Transaction, binding: &CopyLayoutBinding) -> Resul
             .await?
             .as_ref()
             == Some(binding);
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     if current && matches!(binding.provenance, LayoutProvenance::DeferredBody { .. }) {
         let raw = tr
             .get(
@@ -550,7 +550,7 @@ impl ManagedCatalog {
                         if !require_current(&tr, binding).await? {
                             return Ok(());
                         }
-                        #[cfg(any(test, feature = "hardware-fault-tests"))]
+                        #[cfg(feature = "fdb")]
                         if matches!(binding.provenance, LayoutProvenance::DeferredBody { .. }) {
                             return require_deferred_digests_at(&tr, binding, digests).await;
                         }

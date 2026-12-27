@@ -605,6 +605,9 @@ async fn dispatch_inner(s: FdbS3, mut req: Request) -> S3Result<Response> {
         };
         permit
     } else {
+        if req.method() == "PUT" && !is_rename && !key.is_empty() {
+            write::preflight(&mut req, s.storage.download_bytes)?;
+        }
         s.requests.acquire().ok_or_else(|| {
             if req.method() == "PUT" && (forwarded || operation) {
                 unavailable("S3 并发请求已达上限，请核实原操作结果")

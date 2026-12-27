@@ -1351,6 +1351,13 @@ fn deferred_body_execution_publishes_before_full_and_settles_original() {
     run_body_fixture(BodyCase::Deferred);
 }
 
+#[cfg(not(feature = "hardware-fault-tests"))]
+#[test]
+#[ignore = "isolated FDB and simulated tape; normal fdb build, no experiment selection"]
+fn ordinary_http_and_s3_aligned_singletons_publish_deferred_original_versions() {
+    run_body_fixture(BodyCase::WorkerSingleton);
+}
+
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟原组半写后换执行者"]
 fn interrupted_group_rechecks_real_prefix_and_keeps_every_member_pending() {
@@ -1709,6 +1716,7 @@ enum BodyCase {
     Frontier,
     FrontierUnpublished,
     WorkerQueued,
+    WorkerSingleton,
     CommonHot,
     CommonDpFull,
     CommonCold,
@@ -1861,6 +1869,7 @@ async fn run_body_execution(case: BodyCase) {
     let common = matches!(
         case,
         BodyCase::WorkerQueued
+            | BodyCase::WorkerSingleton
             | BodyCase::CommonHot
             | BodyCase::CommonDpFull
             | BodyCase::CommonCold
@@ -1950,7 +1959,7 @@ async fn run_body_execution(case: BodyCase) {
             .insert_cartridge(SimCartridge::blank(barcode, 8 << 30), 0)
             .unwrap();
         library.load_into_drive(barcode, 0).unwrap();
-        let device = if case == BodyCase::WorkerQueued {
+        let device = if matches!(case, BodyCase::WorkerQueued | BodyCase::WorkerSingleton) {
             library.drive_as(0, 1)
         } else {
             library.drive(0)
@@ -2055,8 +2064,16 @@ async fn run_body_execution(case: BodyCase) {
             Record {
                 claim: owner.claim,
                 phase: Phase::Reading { volume: volume_id },
-                densities: 1,
-                write_densities: 1,
+                densities: if case == BodyCase::WorkerSingleton {
+                    crate::tape::recall_density(0x5e)
+                } else {
+                    1
+                },
+                write_densities: if case == BodyCase::WorkerSingleton {
+                    crate::tape::recall_density(0x5e)
+                } else {
+                    1
+                },
                 write_after_unix_ms: None,
                 recall_mount: None,
                 identity_wait: false,
@@ -2104,6 +2121,25 @@ async fn run_body_execution(case: BodyCase) {
         c.verify_append_tail(&serial, route, epoch, head, eod)
             .await
             .unwrap();
+        if case == BodyCase::WorkerSingleton {
+            drop(volume);
+            Box::pin(crate::daemon::drive::fixture_http_deferred_singleton(
+                crate::daemon::executor::DeviceCatalog {
+                    catalog: std::sync::Arc::new(c),
+                    serial: serial.clone(),
+                    route,
+                    storage: Default::default(),
+                },
+                owner,
+                epoch,
+                pool.id,
+                crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
+                library,
+            ))
+            .await;
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        }
         #[cfg(feature = "hardware-fault-tests")]
         if case == BodyCase::WorkerQueued {
             let c = std::sync::Arc::new(c);

@@ -10,21 +10,21 @@ use sha2::{Digest, Sha256};
 mod body_admission;
 pub(crate) use body_admission::BodyAppendAdmission;
 use body_admission::VerifiedBodyAppend;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) use body_admission::shared_records;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) use body_admission::{
     DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember, PublishedDeferredGroup,
     RecordedDeferredCheckpoint, SealedDeferredCheckpoint, SettledDeferredCheckpoint,
 };
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use body_admission::{
     DeferredBodySource, confirmed_deferred_member_at, confirmed_deferred_receipt_at,
     deferred_body_source_at,
 };
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) use body_admission::{MAX_DEFERRED_GROUP_BYTES, MAX_DEFERRED_GROUP_FILES};
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use body_admission::{
     deferred_maintenance_retains_ip_at, require_deferred_ip_catchup_at,
     require_deferred_maintenance_history_at, require_history_plan_at,
@@ -756,7 +756,7 @@ impl ManagedCatalog {
             .as_deref()
             .map(|bytes| requests::reservation_terminal_result(bytes, &intent.fingerprint()))
             .transpose()?;
-        #[cfg(any(test, feature = "hardware-fault-tests"))]
+        #[cfg(feature = "fdb")]
         if let (Some(bytes), Some(PublishOutcome::AlreadyApplied(version))) =
             (terminal.as_deref(), result)
         {
@@ -815,7 +815,7 @@ impl ManagedCatalog {
         .await
     }
 
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(crate) async fn reserve_active_deferred_group(
         &self,
         members: &[BodyAppendAdmission],
@@ -851,7 +851,7 @@ impl ManagedCatalog {
     /// Extend only an exact open original group at a file boundary. A lost
     /// extension response retains the original group; callers must not write
     /// the new member without the successful reservation result.
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(crate) async fn extend_active_deferred_group(
         &self,
         previous: &[BodyAppendAdmission],
@@ -1045,12 +1045,12 @@ impl ManagedCatalog {
                 let pool = intent
                     .pool_id
                     .ok_or(CatalogError::Invalid("延迟索引缺少原物理池"))?;
-                #[cfg(any(test, feature = "hardware-fault-tests"))]
+                #[cfg(feature = "fdb")]
                 let replica = control::replicated_pools::archive::authorize_deferred_member(
                     tr, intent, false,
                 )
                 .await?;
-                #[cfg(not(any(test, feature = "hardware-fault-tests")))]
+                #[cfg(not(feature = "fdb"))]
                 let replica = false;
                 if replica {
                     control::tape_import::require_pool_readable(tr, intent.namespace, pool).await?;
@@ -1098,14 +1098,14 @@ impl ManagedCatalog {
             }
 
             if existing.is_none() && !group_verified {
-                #[cfg(any(test, feature = "hardware-fault-tests"))]
+                #[cfg(feature = "fdb")]
                 let available = if body.is_grouped() {
                     body_admission::group_reservations_match(tr, intent).await?
                 } else {
                     volume_reservations_empty(tr, intent.volume_id, intent.volume_generation)
                         .await?
                 };
-                #[cfg(not(any(test, feature = "hardware-fault-tests")))]
+                #[cfg(not(feature = "fdb"))]
                 let available =
                     volume_reservations_empty(tr, intent.volume_id, intent.volume_generation)
                         .await?;

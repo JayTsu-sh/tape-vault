@@ -8,21 +8,21 @@ use crate::ltfs::volume::{BodyBatchStart, LtfsVolume};
 
 const SUBTYPE: u8 = 10;
 const FRONTIER_SUBTYPE: u8 = 17;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 mod durable;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) mod shared_records;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) use durable::{
     DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember, PublishedDeferredGroup,
     RecordedDeferredCheckpoint, SealedDeferredCheckpoint, SettledDeferredCheckpoint,
 };
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use durable::{
     DeferredBodySource, confirmed_deferred_member_at, confirmed_deferred_receipt_at,
     deferred_body_source_at,
 };
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use durable::{
     deferred_maintenance_retains_ip_at, require_deferred_ip_catchup_at,
     require_deferred_maintenance_history_at, require_history_plan_at,
@@ -123,7 +123,7 @@ impl BodyAppendAdmission {
 
     /// Experimental aligned single-file admission. The different persisted
     /// version is written in the original reservation transaction before WRITE.
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn new_deferred(
         route: ActiveLibraryRoute,
         batch: Uuid,
@@ -144,7 +144,7 @@ impl BodyAppendAdmission {
 
     /// Group admission requires an immutable membership manifest, even when
     /// only one body is ready. Legacy singleton source proof remains readable.
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn new_deferred_group(
         route: ActiveLibraryRoute,
         batch: Uuid,
@@ -157,7 +157,7 @@ impl BodyAppendAdmission {
     }
 
     /// Explicit opt-in for the expanded, authoritative paged protocol.
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn new_deferred_paged_group(
         route: ActiveLibraryRoute,
         batch: Uuid,
@@ -169,7 +169,7 @@ impl BodyAppendAdmission {
         Ok(admission)
     }
 
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn new_deferred_frontier_group(
         route: ActiveLibraryRoute,
         batch: Uuid,
@@ -181,17 +181,17 @@ impl BodyAppendAdmission {
         Ok(admission)
     }
 
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(super) fn is_grouped(&self) -> bool {
         self.grouped
     }
 
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn is_paged_group(&self) -> bool {
         self.paged_group
     }
 
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn group_file_limit(&self) -> usize {
         if self.paged_group {
             MAX_PAGED_GROUP_FILES
@@ -204,12 +204,12 @@ impl BodyAppendAdmission {
         self.deferred_index
     }
 
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn end_block(&self) -> u64 {
         self.end_block
     }
 
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(super) fn original(&self) -> &ActiveFileIntent {
         &self.original
     }
@@ -291,13 +291,13 @@ impl BodyAppendAdmission {
         };
         let admission = match bytes[0] {
             1 => Self::new(route, batch, &start, &original),
-            #[cfg(any(test, feature = "hardware-fault-tests"))]
+            #[cfg(feature = "fdb")]
             2 => Self::new_deferred(route, batch, &start, &original),
-            #[cfg(any(test, feature = "hardware-fault-tests"))]
+            #[cfg(feature = "fdb")]
             3 => Self::new_deferred_group(route, batch, &start, &original),
-            #[cfg(any(test, feature = "hardware-fault-tests"))]
+            #[cfg(feature = "fdb")]
             4 => Self::new_deferred_paged_group(route, batch, &start, &original),
-            #[cfg(any(test, feature = "hardware-fault-tests"))]
+            #[cfg(feature = "fdb")]
             5 => Self::new_deferred_frontier_group(route, batch, &start, &original),
             _ => return Err(corrupt()),
         }
@@ -378,15 +378,15 @@ impl BodyAppendAdmission {
     }
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) const MAX_DEFERRED_GROUP_FILES: usize = 16;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 const MAX_PAGED_GROUP_FILES: usize = 17;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) const MAX_DEFERRED_GROUP_BYTES: u64 = 64 << 30;
 
 /// Validate the common physical group and exact consecutive member ranges.
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) fn validate_ordered_group(members: &[&BodyAppendAdmission]) -> Result<()> {
     let invalid = || CatalogError::Invalid("原延迟正文组成员、范围或执行身份不同");
     let original = members.first().ok_or_else(invalid)?;
@@ -503,7 +503,7 @@ pub(in crate::managed_catalog) async fn require_no_deferred_at(
     }
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 impl ManagedCatalog {
     /// Discover the first original member of the deferred volume group under
     /// the current writer authority. Physical order determines its leader.
@@ -572,7 +572,7 @@ fn record_key(intent: &ActiveFileIntent) -> Vec<u8> {
     out
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 async fn deferred_volume_rows(
     tr: &Transaction,
     intent: &ActiveFileIntent,
@@ -602,7 +602,7 @@ async fn deferred_volume_rows(
     Ok(group)
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 fn validate_volume_groups(group: &[BodyAppendAdmission]) -> Result<()> {
     let Some(first) = group.first() else {
         return Ok(());
@@ -641,7 +641,7 @@ fn validate_volume_groups(group: &[BodyAppendAdmission]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 async fn deferred_group_rows(
     tr: &Transaction,
     intent: &ActiveFileIntent,
@@ -663,7 +663,7 @@ async fn deferred_group_rows(
     Ok(all)
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 fn admission_group_matches(
     actual: &[BodyAppendAdmission],
     expected: &[&BodyAppendAdmission],
@@ -675,7 +675,7 @@ fn admission_group_matches(
             .all(|(left, right)| left.encode() == right.encode())
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) async fn require_exact_group_at(
     tr: &Transaction,
     expected: &[&BodyAppendAdmission],
@@ -689,7 +689,7 @@ pub(super) async fn require_exact_group_at(
     Ok(())
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) async fn require_frontier_append_tail_at(
     tr: &Transaction,
     expected: &[&BodyAppendAdmission],
@@ -710,7 +710,7 @@ pub(super) async fn require_frontier_append_tail_at(
     .await
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) async fn require_checkpoint_groups_at(
     tr: &Transaction,
     expected: &[Vec<&BodyAppendAdmission>],
@@ -729,7 +729,7 @@ pub(super) async fn require_checkpoint_groups_at(
     Ok(())
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) async fn require_initial_group_at(
     tr: &Transaction,
     expected: &[&BodyAppendAdmission],
@@ -775,7 +775,7 @@ pub(super) async fn require_initial_group_at(
 
 /// A rolling extension requires the entire original open group, with no
 /// already registered durable proof or immutable member manifest.
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) async fn require_open_group_at(
     tr: &Transaction,
     previous: &[&BodyAppendAdmission],
@@ -786,7 +786,7 @@ pub(super) async fn require_open_group_at(
 
 /// The current volume generation may contain only the original members of
 /// this open deferred group, never ordinary or upgraded reservations.
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) async fn group_reservations_match(
     tr: &Transaction,
     intent: &ActiveFileIntent,
@@ -841,7 +841,7 @@ pub(super) async fn require_available(
     admission: Option<&BodyAppendAdmission>,
     replay: bool,
 ) -> Result<()> {
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     if let Some(candidate) = admission.filter(|candidate| candidate.is_grouped()) {
         let group = deferred_group_rows(tr, intent).await?;
         if replay {

@@ -192,7 +192,7 @@ pub(super) fn terminal_result(bytes: &[u8], fingerprint: &[u8]) -> Result<Publis
     if !matches!(bytes.len(), 41 | 73) {
         return Err(CatalogError::Corrupt("请求终态标记"));
     }
-    let deferred = bytes[0] == 2 && cfg!(any(test, feature = "hardware-fault-tests"));
+    let deferred = bytes[0] == 2;
     if (!deferred && bytes[0] > 1)
         || (deferred && bytes.len() != 73)
         || (bytes[0] != 1 && read_u64(&bytes[33..41]) == 0)

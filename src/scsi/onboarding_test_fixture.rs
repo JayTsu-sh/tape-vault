@@ -742,7 +742,7 @@ impl SimTransport {
         self.timing.lock().unwrap().take().unwrap().1
     }
 
-    #[cfg(all(test, feature = "hardware-fault-tests"))]
+    #[cfg(test)]
     pub(crate) fn fixture_command_log_handle(&self) -> Arc<Mutex<Vec<u8>>> {
         self.log.clone()
     }

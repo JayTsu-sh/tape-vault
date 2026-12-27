@@ -261,15 +261,18 @@ async fn write_local(
     let timeout = context.wait_timeout;
     let size = intent.expected_size;
     let stream = supports_direct(&intent);
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     let deferred =
         crate::daemon::media_write::deferred_put_name_selected(owner.volume, &intent.name)
+            && (!range_only
+                || crate::daemon::media_write::deferred_experiment_enabled(owner.volume))
             && size.is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64);
-    #[cfg(not(feature = "hardware-fault-tests"))]
+    #[cfg(not(feature = "fdb"))]
     let deferred = false;
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     let stream = stream
-        && (!crate::daemon::media_write::deferred_put_name_selected(owner.volume, &intent.name)
+        && (!crate::daemon::media_write::deferred_experiment_enabled(owner.volume)
+            || !crate::daemon::media_write::deferred_put_name_selected(owner.volume, &intent.name)
             || deferred);
     let arrival = WriteArrival {
         independent: (!range_only || deferred)

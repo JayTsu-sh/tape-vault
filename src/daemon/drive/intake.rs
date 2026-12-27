@@ -26,7 +26,7 @@ impl Worker {
                     .await
                     .map_err(super::catalog)?
             {
-                #[cfg(feature = "hardware-fault-tests")]
+                #[cfg(feature = "fdb")]
                 Box::pin(self.checkpoint_ip_maintenance_if_due(active, permit, true, || true))
                     .await?;
                 let _activity = permit.begin_device_activity(claim.round)?;

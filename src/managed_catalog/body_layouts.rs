@@ -33,13 +33,13 @@ mod range_checksums;
 #[cfg(test)]
 pub(in crate::managed_catalog) use range_checksums::range_key as fixture_range_key;
 pub(super) use range_checksums::store_upload_digests_at;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) use range_checksums::{DeferredUploadDigests, VerifiedDeferredDigests};
 pub(crate) use range_checksums::{
     MAX_UPLOAD_DIGEST_BYTES, RANGE_CHUNK_BYTES, RangeChecksumBuilder, RangeChecksums,
     UploadChunkDigests,
 };
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use range_checksums::{
     deferred_digest_page_count, deferred_digest_page_fingerprints, load_deferred_digests_at,
     prepare_deferred_digest_registration_at,
@@ -539,7 +539,7 @@ impl CopyLayoutBinding {
         Ok(binding)
     }
 
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(in crate::managed_catalog) fn from_deferred(
         source: &reservation::DeferredBodySource,
     ) -> Result<(Self, BodyLayout<'static>)> {
@@ -581,7 +581,7 @@ impl CopyLayoutBinding {
         Ok((binding, layout))
     }
 
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(in crate::managed_catalog) fn matches_deferred(
         &self,
         source: &reservation::DeferredBodySource,
@@ -614,9 +614,6 @@ impl CopyLayoutBinding {
                 operation,
                 digest_pages,
             } => {
-                if !cfg!(any(test, feature = "hardware-fault-tests")) {
-                    return Err(CatalogError::Invalid("延迟正文布局协议尚未启用"));
-                }
                 if *proof == [0; 32]
                     || *request_epoch == 0
                     || operation.is_nil()
@@ -1322,7 +1319,7 @@ async fn install_global_binding_at(
     Ok(())
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) enum DeferredLayoutAction {
     Stage,
     Require,
@@ -1330,7 +1327,7 @@ pub(in crate::managed_catalog) enum DeferredLayoutAction {
 
 /// Publication and replay share the exact single-extent encoding. Only a
 /// first publication may install missing rows, after all checks have passed.
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) async fn deferred_layout_at(
     tr: &Transaction,
     source: &reservation::DeferredBodySource,
