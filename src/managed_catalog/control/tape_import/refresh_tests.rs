@@ -1866,6 +1866,12 @@ fn paged_directory_overlay_is_invisible_until_original_marker() {
 }
 
 #[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；实验目录逐页物化及接管"]
+fn paged_directory_materialization_preserves_original_marker_and_receipts() {
+    run_body_fixture(BodyCase::PagedDirectoryMaterialization);
+}
+
+#[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；共享记录组原子准入和冻结恢复"]
 fn shared_record_admission_replays_original_and_freezes_all_members() {
     run_body_fixture(BodyCase::Shared);
@@ -2198,6 +2204,7 @@ enum BodyCase {
     PagedBarrierReply,
     PagedUnknownBarrier,
     PagedDirectoryVisibility,
+    PagedDirectoryMaterialization,
     LegacyCompanion,
     Frontier,
     FrontierUnpublished,
@@ -2461,6 +2468,7 @@ async fn run_body_execution(case: BodyCase) {
                 | BodyCase::PagedBarrierReply
                 | BodyCase::PagedUnknownBarrier
                 | BodyCase::PagedDirectoryVisibility
+                | BodyCase::PagedDirectoryMaterialization
                 | BodyCase::LegacyCompanion
                 | BodyCase::Frontier
                 | BodyCase::FrontierUnpublished
@@ -6627,6 +6635,7 @@ async fn run_body_execution(case: BodyCase) {
                     | BodyCase::PagedBarrierReply
                     | BodyCase::PagedUnknownBarrier
                     | BodyCase::PagedDirectoryVisibility
+                    | BodyCase::PagedDirectoryMaterialization
             );
             let batch = Uuid::new_v4();
             let mut start = volume.body_append_start().unwrap();
@@ -6639,8 +6648,12 @@ async fn run_body_execution(case: BodyCase) {
                     | BodyCase::PagedBarrierReply
                     | BodyCase::PagedUnknownBarrier
                     | BodyCase::PagedDirectoryVisibility
+                    | BodyCase::PagedDirectoryMaterialization
             );
-            let new_group = if case == BodyCase::PagedDirectoryVisibility {
+            let new_group = if matches!(
+                case,
+                BodyCase::PagedDirectoryVisibility | BodyCase::PagedDirectoryMaterialization
+            ) {
                 crate::managed_catalog::BodyAppendAdmission::new_deferred_paged_visibility_group
             } else if registration_paged {
                 crate::managed_catalog::BodyAppendAdmission::new_deferred_paged_registration_group
@@ -7318,7 +7331,10 @@ async fn run_body_execution(case: BodyCase) {
                 return;
             }
             use crate::managed_catalog::DeferredManifestFormat;
-            if case == BodyCase::PagedDirectoryVisibility {
+            if matches!(
+                case,
+                BodyCase::PagedDirectoryVisibility | BodyCase::PagedDirectoryMaterialization
+            ) {
                 c.register_deferred_group_with_manifest(
                     &mut volume,
                     &members,
@@ -7382,6 +7398,49 @@ async fn run_body_execution(case: BodyCase) {
                     .1,
                     [0; 4]
                 );
+                if case == BodyCase::PagedDirectoryVisibility {
+                    // No valid materializer runs until the original marker.
+                    // An isolated orphan row is conflicting evidence, not
+                    // something activation may legitimize.
+                    let orphan = c.fixture_directory_shadow_key(leader, 0, &conflict);
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&orphan, b"orphan");
+                    tr.commit().await.unwrap();
+                    assert!(
+                        c.fixture_directory_overlay_snapshot(
+                            leader, &intents, &paths, &root_path, route, &owner, None
+                        )
+                        .await
+                        .is_err()
+                    );
+                    assert!(
+                        c.fixture_activate_directory_overlay(
+                            leader,
+                            route,
+                            epoch,
+                            reservation,
+                            false
+                        )
+                        .await
+                        .is_err()
+                    );
+                    let tr = c.db.create_trx().unwrap();
+                    assert_eq!(
+                        tr.get(&orphan, false).await.unwrap().as_deref(),
+                        Some(b"orphan".as_slice())
+                    );
+                    tr.clear(&orphan);
+                    tr.commit().await.unwrap();
+                    assert_eq!(
+                        c.fixture_directory_overlay_snapshot(
+                            leader, &intents, &paths, &root_path, route, &owner, None
+                        )
+                        .await
+                        .unwrap()
+                        .1,
+                        [0; 4]
+                    );
+                }
                 assert_eq!(device.command_log(), commands);
                 drop(volume);
                 library.reset_drive(0);
@@ -7499,7 +7558,287 @@ async fn run_body_execution(case: BodyCase) {
                     .1,
                     [member_count; 4]
                 );
-                // The local reader projection is not a materialization.
+                if case == BodyCase::PagedDirectoryMaterialization {
+                    let initial = c
+                        .fixture_directory_materialization_state(leader)
+                        .await
+                        .unwrap();
+                    assert_eq!((initial.0, initial.1, initial.2), (0, false, member_count));
+                    assert!(
+                        matches!(c.fixture_materialize_directory_overlay(leader, route, takeover, takeover_key, 1, true).await, Err(CatalogError::Client(error)) if error.code() == 1021)
+                    );
+                    let partial = c
+                        .fixture_directory_materialization_state(leader)
+                        .await
+                        .unwrap();
+                    assert_eq!((partial.0, partial.1, partial.2), (1, false, member_count));
+                    assert_eq!(partial.3, initial.3);
+                    assert_eq!(
+                        c.fixture_directory_overlay_snapshot(
+                            leader, &intents, &paths, &root_path, route, &owner, None
+                        )
+                        .await
+                        .unwrap()
+                        .1,
+                        [member_count; 4]
+                    );
+                    assert!(
+                        c.fixture_finish_directory_materialization(
+                            leader,
+                            route,
+                            takeover,
+                            takeover_key,
+                            false
+                        )
+                        .await
+                        .is_err()
+                    );
+                    for (intent, path) in intents.iter().zip(&paths) {
+                        assert!(
+                            c.active_upload_result(&intent.request(), route)
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                        assert!(
+                            c.resolve_active_metadata_for_route(&serial, path, route)
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                    }
+                    let materializer =
+                        ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap()))
+                            .unwrap();
+                    assert!(
+                        materializer
+                            .fixture_materialize_directory_overlay(
+                                leader,
+                                route,
+                                epoch,
+                                reservation,
+                                2,
+                                false
+                            )
+                            .await
+                            .is_err()
+                    );
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&conflict, Uuid::new_v4().as_bytes());
+                    tr.commit().await.unwrap();
+                    assert!(
+                        materializer
+                            .fixture_materialize_directory_overlay(
+                                leader,
+                                route,
+                                takeover,
+                                takeover_key,
+                                2,
+                                false
+                            )
+                            .await
+                            .is_err()
+                    );
+                    let tr = c.db.create_trx().unwrap();
+                    tr.clear(&conflict);
+                    tr.commit().await.unwrap();
+                    assert_eq!(
+                        materializer
+                            .fixture_directory_materialization_state(leader)
+                            .await
+                            .unwrap(),
+                        partial
+                    );
+                    // Exact already materialized rows are required, not silently
+                    // repaired from a surviving staged page.
+                    let shadow = materializer
+                        .fixture_directory_materialized_row_key(leader, 0)
+                        .await
+                        .unwrap();
+                    let tr = c.db.create_trx().unwrap();
+                    let shadow_saved = tr.get(&shadow, false).await.unwrap().unwrap().to_vec();
+                    tr.set(&shadow, b"corrupt");
+                    tr.commit().await.unwrap();
+                    assert!(
+                        materializer
+                            .fixture_materialize_directory_overlay(
+                                leader,
+                                route,
+                                takeover,
+                                takeover_key,
+                                2,
+                                false
+                            )
+                            .await
+                            .is_err()
+                    );
+                    // Until the completion marker, the intact stage remains
+                    // authoritative even if a shadow member is damaged.
+                    assert_eq!(
+                        materializer
+                            .fixture_directory_overlay_snapshot(
+                                leader, &intents, &paths, &root_path, route, &owner, None
+                            )
+                            .await
+                            .unwrap()
+                            .1,
+                        [member_count; 4]
+                    );
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&shadow, &shadow_saved);
+                    tr.commit().await.unwrap();
+                    // The first member is valid during its replay transaction.
+                    // Corrupt it before the next advancing transaction begins.
+                    let catalog = &c;
+                    let shadow_key = &shadow;
+                    assert!(
+                        materializer
+                            .fixture_materialize_directory_overlay_after_member(
+                                leader,
+                                route,
+                                takeover,
+                                takeover_key,
+                                2,
+                                false,
+                                |ordinal| async move {
+                                    if ordinal == 0 {
+                                        let tr = catalog.db.create_trx()?;
+                                        tr.set(shadow_key, b"inter-transaction corruption");
+                                        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+                                    }
+                                    Ok(())
+                                },
+                            )
+                            .await
+                            .is_err()
+                    );
+                    assert_eq!(
+                        materializer
+                            .fixture_directory_materialization_state(leader)
+                            .await
+                            .unwrap(),
+                        partial
+                    );
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&shadow, &shadow_saved);
+                    tr.commit().await.unwrap();
+                    materializer
+                        .fixture_materialize_directory_overlay(
+                            leader,
+                            route,
+                            takeover,
+                            takeover_key,
+                            member_count,
+                            false,
+                        )
+                        .await
+                        .unwrap();
+                    let ready = materializer
+                        .fixture_directory_materialization_state(leader)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        (ready.0, ready.1, ready.2),
+                        (member_count, false, member_count)
+                    );
+                    assert_eq!(ready.3, initial.3);
+                    let (_, visible) = materializer
+                        .fixture_directory_overlay_snapshot(
+                            leader, &intents, &paths, &root_path, route, &owner, None,
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(visible, [member_count; 4]);
+                    let tr = c.db.create_trx().unwrap();
+                    let before_switch = tr.get_read_version().await.unwrap();
+                    drop(tr);
+                    assert!(
+                        matches!(materializer.fixture_finish_directory_materialization(leader, route, takeover, takeover_key, true).await, Err(CatalogError::Client(error)) if error.code() == 1021)
+                    );
+                    let completed = c
+                        .fixture_directory_materialization_state(leader)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        (completed.0, completed.1, completed.2),
+                        (member_count, true, 0)
+                    );
+                    assert_eq!(completed.3, initial.3);
+                    let recovered =
+                        ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap()))
+                            .unwrap();
+                    // The same original receipt and read source resolve from
+                    // either the pinned staged version or completed shadow.
+                    // All members were checked immediately before the
+                    // switch. Sample the pinned older view after completion:
+                    // even a single receipt authenticates the entire original
+                    // group. Stay within the FDB read-version lifetime.
+                    let pinned_view = c
+                        .fixture_directory_overlay_snapshot(
+                            leader,
+                            &intents[..1],
+                            &paths[..1],
+                            &root_path,
+                            route,
+                            &owner,
+                            Some(before_switch),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(pinned_view.1, [1; 4]);
+                    let new_view = recovered
+                        .fixture_directory_overlay_snapshot(
+                            leader, &intents, &paths, &root_path, route, &owner, None,
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(new_view.1, [member_count; 4]);
+                    recovered
+                        .fixture_finish_directory_materialization(
+                            leader,
+                            route,
+                            takeover,
+                            takeover_key,
+                            false,
+                        )
+                        .await
+                        .unwrap();
+                    recovered
+                        .fixture_activate_directory_overlay(
+                            leader,
+                            route,
+                            takeover,
+                            takeover_key,
+                            false,
+                        )
+                        .await
+                        .unwrap();
+                    let tr = c.db.create_trx().unwrap();
+                    tr.clear(&shadow);
+                    tr.commit().await.unwrap();
+                    assert!(
+                        recovered
+                            .fixture_directory_overlay_snapshot(
+                                leader, &intents, &paths, &root_path, route, &owner, None
+                            )
+                            .await
+                            .is_err()
+                    );
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&shadow, &shadow_saved);
+                    tr.commit().await.unwrap();
+                    assert_eq!(
+                        recovered
+                            .fixture_directory_overlay_snapshot(
+                                leader, &intents, &paths, &root_path, route, &owner, None
+                            )
+                            .await
+                            .unwrap()
+                            .1,
+                        [member_count; 4]
+                    );
+                }
+                // The local reader projection is not a live materialization.
                 for (intent, path) in intents.iter().zip(&paths) {
                     assert!(
                         c.active_upload_result(&intent.request(), route)

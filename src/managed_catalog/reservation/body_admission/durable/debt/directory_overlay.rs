@@ -1,10 +1,13 @@
 //! Isolated experiment: immutable new-file mutations under one visibility marker.
 //! Projected rows only exist in an uncommitted reader transaction. No public
-//! service entry, materialization, implicit parents, overwrite or replicas.
+//! service entry, live canonical writes, implicit parents, overwrite or replicas.
+//! Post-marker materialization is confined to a versioned shadow key space.
 use super::*;
+mod materialization;
 type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 const SUBTYPE: u8 = 24;
 const MAX_PAGE_BYTES: usize = 64 * 1024;
+const MAX_MEMBER_ROWS: usize = 16;
 const ROOT_DOMAIN: &[u8] = b"tape-rs/deferred-directory-root/1";
 const PAGE_DOMAIN: &[u8] = b"tape-rs/deferred-directory-page/1";
 const MARKER_DOMAIN: &[u8] = b"tape-rs/deferred-directory-marker/1";
@@ -45,6 +48,12 @@ fn open<'a>(domain: &[u8], key: &[u8], raw: &'a [u8]) -> Result<&'a [u8]> {
     Ok(&raw[32..])
 }
 fn encode_page(leader: &ActiveFileIntent, ordinal: usize, rows: &Rows) -> Result<Vec<u8>> {
+    if rows.is_empty()
+        || rows.len() > MAX_MEMBER_ROWS
+        || rows.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+    {
+        return Err(CatalogError::Invalid("实验分页目录成员原键数或顺序无效"));
+    }
     let mut bytes = vec![1];
     bytes.extend_from_slice(
         &serde_json::to_vec(rows).map_err(|_| CatalogError::Invalid("实验分页目录编码失败"))?,
@@ -301,6 +310,12 @@ impl ManagedCatalog {
                     let staged = Plan::staged_at(&tr, leader)
                         .await?
                         .ok_or(CatalogError::Incomplete)?;
+                    if let Some(done) = materialization::completed_at(&tr, leader, &staged).await? {
+                        if done.root != plan.root || done.pages != plan.pages {
+                            return Err(CatalogError::Corrupt("实验分页目录原物化终态不同"));
+                        }
+                        return Ok(());
+                    }
                     if staged.root != plan.root || staged.pages != plan.pages {
                         return Err(CatalogError::Incomplete);
                     }
@@ -311,6 +326,7 @@ impl ManagedCatalog {
                             return Err(CatalogError::Corrupt("实验分页目录标记不同"));
                         }
                     } else {
+                        materialization::require_no_orphan_at(&tr, leader).await?;
                         tr.set(&key, &value);
                         namespace_visibility::publish(&tr, leader.namespace);
                     }
@@ -337,6 +353,7 @@ pub(in crate::managed_catalog) async fn project_at(
     leader: &ActiveFileIntent,
 ) -> Result<()> {
     let Some(marker) = tr.get(&marker_key(leader), false).await? else {
+        materialization::require_no_orphan_at(tr, leader).await?;
         return Ok(());
     };
     let staged = Plan::staged_at(tr, leader)
@@ -355,7 +372,12 @@ pub(in crate::managed_catalog) async fn project_at(
         .iter()
         .map(|(proof, debt)| (proof, debt))
         .collect::<Vec<_>>();
-    let plan = Plan::build(leader, ordered_source_proof(&refs)?, staged.pages)?;
+    let pages = if let Some(done) = materialization::completed_at(tr, leader, &staged).await? {
+        done.pages
+    } else {
+        staged.pages
+    };
+    let plan = Plan::build(leader, ordered_source_proof(&refs)?, pages)?;
     if plan.root != staged.root
         || marker.as_ref() != plan.marker(leader)
         || members.len() != plan.pages.len()
