@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::error::{Result, TapeError};
@@ -235,6 +235,9 @@ impl Drop for InFlightCommand<'_> {
 /// 在每条 CDB 提交前、返回后核验许可。已在内核执行的命令不能由时钟撤销；
 /// 新 owner 仍必须执行设备级 PREEMPT AND ABORT 和回读，不能把许可超时当作隔离成功。
 pub struct GuardedTransport {
+    handle_id: uuid::Uuid,
+    handle_continuous: AtomicBool,
+    pinned_lane: AtomicUsize,
     inner: Box<dyn ScsiTransport + Send>,
     permission: Arc<Permission>,
     round: u64,
@@ -252,6 +255,9 @@ impl GuardedTransport {
         round: u64,
     ) -> Self {
         Self {
+            handle_id: uuid::Uuid::new_v4(),
+            handle_continuous: AtomicBool::new(true),
+            pinned_lane: AtomicUsize::new(0),
             inner,
             permission,
             round,
@@ -267,6 +273,9 @@ impl GuardedTransport {
     #[cfg(feature = "fdb")]
     pub(super) fn for_same_device(&self, inner: Box<dyn ScsiTransport + Send>) -> Self {
         Self {
+            handle_id: uuid::Uuid::new_v4(),
+            handle_continuous: AtomicBool::new(true),
+            pinned_lane: AtomicUsize::new(0),
             inner,
             permission: Arc::clone(&self.permission),
             round: self.round,
@@ -370,6 +379,9 @@ impl GuardedTransport {
 
     fn wait_path(&self, deadline: Instant) -> Result<bool> {
         let result = self.inner.wait_for_device_path(deadline);
+        if !matches!(result, Ok(false)) {
+            self.handle_continuous.store(false, Ordering::Release);
+        }
         #[cfg(feature = "fdb")]
         if !matches!(result, Ok(false))
             && let Some(probe) = self.permission.drive_probe.get()
@@ -391,6 +403,9 @@ impl GuardedTransport {
                     detail: "路径已重新核验，发出磁带 READ 前须重新完成读取准入".into(),
                 });
             }
+        }
+        if self.pinned_lane.load(Ordering::Acquire) != 0 && self.guarded_handle_id().is_none() {
+            return Err(TapeError::ReadIntegrity("原设备执行通道已改变，禁止发令"));
         }
         Ok(())
     }
@@ -617,6 +632,22 @@ impl ScsiTransport for GuardedTransport {
     fn session_epoch(&self) -> Option<u64> {
         self.inner.session_epoch()
     }
+    fn guarded_handle_id(&self) -> Option<uuid::Uuid> {
+        (self.handle_continuous.load(Ordering::Acquire)
+            && !self.command_unconfirmed.load(Ordering::Acquire))
+        .then_some(self.handle_id)
+    }
+    fn pin_guarded_lane(
+        &self,
+        expected: Option<uuid::Uuid>,
+    ) -> Result<crate::scsi::transport::GuardedLaneScope<'_>> {
+        if expected.is_none() || self.guarded_handle_id() != expected {
+            return Err(TapeError::ReadIntegrity("原设备执行通道已改变"));
+        }
+        Ok(crate::scsi::transport::GuardedLaneScope::new(
+            &self.pinned_lane,
+        ))
+    }
     fn execution_guard(&self) -> Option<(u64, usize)> {
         Some((self.round, Arc::as_ptr(&self.permission) as usize))
     }
@@ -713,6 +744,90 @@ mod tests {
             current_session,
         ));
         checked.verify_proof().unwrap();
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn guarded_handle_identity_distinguishes_reopened_lane_under_same_permission() {
+        let permit = Arc::new(Permission::default());
+        assert!(permit.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(3)));
+        let original = GuardedTransport::new(Box::new(RecheckedPath(None, true)), permit, 1);
+        let reopened = original.for_same_device(Box::new(RecheckedPath(None, false)));
+        assert_eq!(original.execution_guard(), reopened.execution_guard());
+        assert_ne!(original.guarded_handle_id(), reopened.guarded_handle_id());
+        assert_eq!(original.identity(), reopened.identity());
+        let tracked = crate::daemon::executor::monitor::Tracked::new(&original, "write");
+        let guard = crate::daemon::executor::operation_guard::Guard::new(&tracked, || Ok(()));
+        assert_eq!(original.guarded_handle_id(), guard.guarded_handle_id());
+        assert!(
+            original
+                .wait_for_device_path(Instant::now() + Duration::from_secs(3))
+                .unwrap()
+        );
+        assert!(guard.guarded_handle_id().is_none());
+        assert!(reopened.guarded_handle_id().is_some());
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn pinned_lane_recheck_never_dispatches_mutating_command() {
+        let permit = Arc::new(Permission::default());
+        assert!(permit.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(3)));
+        // The fixture panics if a WRITE is dispatched.
+        let guarded = GuardedTransport::new(Box::new(RecheckedPath(None, true)), permit, 1);
+        let _scope = guarded
+            .pin_guarded_lane(guarded.guarded_handle_id())
+            .unwrap();
+        assert!(guarded.execute_write(&[0x0a], &[1], 1000).is_err());
+        assert!(guarded.guarded_handle_id().is_none());
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn pinned_recovery_read_then_path_recheck_refuses_barrier() {
+        struct ReadThenRecheck(std::cell::Cell<bool>);
+        impl ScsiTransport for ReadThenRecheck {
+            fn identity(&self) -> &str {
+                "cold-recovery-path"
+            }
+            fn wait_for_device_path(&self, _: Instant) -> Result<bool> {
+                Ok(self.0.get())
+            }
+            fn execute_read(&self, _: &[u8], buf: &mut [u8], _: u32) -> Result<ScsiResult> {
+                self.0.set(true);
+                Ok(ScsiResult {
+                    status: 0,
+                    sense: crate::scsi::sense::SenseInfo::from_bytes(&[]),
+                    transferred: buf.len(),
+                    duration_ms: 1,
+                })
+            }
+            fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+                panic!("invalidated recovery lane must not issue WFM")
+            }
+            fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+                panic!("invalidated recovery lane must not issue WRITE")
+            }
+        }
+        let permit = Arc::new(Permission::default());
+        assert!(permit.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(3)));
+        let guarded = GuardedTransport::new(
+            Box::new(ReadThenRecheck(std::cell::Cell::new(false))),
+            permit,
+            1,
+        );
+        let _scope = guarded
+            .pin_guarded_lane(guarded.guarded_handle_id())
+            .unwrap();
+        guarded
+            .execute_read(&crate::scsi::cdb::read_6(false, 1), &mut [0], 1000)
+            .unwrap();
+        assert!(
+            guarded
+                .execute_no_data(&crate::scsi::cdb::write_filemarks(0), 1000)
+                .is_err()
+        );
+        assert!(guarded.guarded_handle_id().is_none());
     }
 
     #[test]

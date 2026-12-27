@@ -700,6 +700,14 @@ impl ManagedCatalog {
                 super::super::super::clear(&tr, member);
             }
         }
+        volume_write_binding::record_deferred_append_tail_at(
+            &tr,
+            intent.namespace,
+            writer_epoch,
+            description.dp.into(),
+            receipt.dp_eod(),
+        )
+        .await?;
         tr.commit().await.map_err(foundationdb::FdbError::from)?;
         Ok(SettledDeferredCheckpoint {
             description,

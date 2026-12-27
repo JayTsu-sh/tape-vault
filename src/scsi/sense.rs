@@ -1,5 +1,49 @@
 //! SCSI Sense Data 解析
 
+/// 同一次 SG_IO 返回的传输诊断。残差表示主机报告的传输情况，不能证明落带。
+#[derive(Debug, Clone, Copy)]
+pub struct SgCompletion {
+    pub status: u8,
+    pub masked_status: u8,
+    pub msg_status: u8,
+    pub host_status: u16,
+    pub driver_status: u16,
+    pub info: u32,
+    pub duration_ms: u32,
+    requested_len: u32,
+    resid: i32,
+}
+
+impl SgCompletion {
+    pub(crate) fn from_header(hdr: &super::sg_io::SgIoHdr) -> Self {
+        Self {
+            status: hdr.status,
+            masked_status: hdr.masked_status,
+            msg_status: hdr.msg_status,
+            host_status: hdr.host_status,
+            driver_status: hdr.driver_status,
+            info: hdr.info,
+            duration_ms: hdr.duration,
+            requested_len: hdr.dxfer_len,
+            resid: hdr.resid,
+        }
+    }
+
+    pub fn requested_len(&self) -> u32 {
+        self.requested_len
+    }
+
+    pub fn resid(&self) -> i32 {
+        self.resid
+    }
+
+    /// Some 仅说明残差在字节分配范围内；驱动可能返回不准确的残差。
+    pub fn reported_transferred(&self) -> Option<u32> {
+        self.requested_len
+            .checked_sub(u32::try_from(self.resid).ok()?)
+    }
+}
+
 /// 解析后的 Sense Data
 ///
 /// 捕获长度由解析器确定，调用方不能将被截断证据改成完整证据：
@@ -16,6 +60,7 @@ pub struct SenseInfo {
     /// 实际数据与 additional sense length 共同限定的有效范围。
     effective_len: usize,
     raw: Vec<u8>,
+    sg_completion: Option<SgCompletion>,
     pub sense_key: u8,
     pub asc: u8,
     pub ascq: u8,
@@ -44,6 +89,7 @@ impl SenseInfo {
             received_len: buf.len(),
             effective_len,
             raw,
+            sg_completion: None,
             sense_key: 0,
             asc: 0,
             ascq: 0,
@@ -79,6 +125,16 @@ impl SenseInfo {
             _ => {}
         }
         sense
+    }
+
+    pub(crate) fn from_sg(buf: &[u8], hdr: &super::sg_io::SgIoHdr) -> Self {
+        let mut sense = Self::from_bytes(buf);
+        sense.sg_completion = Some(SgCompletion::from_header(hdr));
+        sense
+    }
+
+    pub fn sg_completion(&self) -> Option<&SgCompletion> {
+        self.sg_completion.as_ref()
     }
 
     pub fn raw_bytes(&self) -> &[u8] {

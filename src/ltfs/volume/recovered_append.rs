@@ -7,21 +7,26 @@ use crate::scsi::{reservation::ReservationKey, transport::ScsiTransport};
 
 pub(super) struct Witness {
     execution: (u64, usize),
+    guarded_handle: uuid::Uuid,
     medium: Option<[u8; 32]>,
     vcr: Bytes,
     seek: bool,
 }
 
 impl Witness {
+    fn matches_lane(&self, device: &dyn ScsiTransport) -> bool {
+        device.execution_guard() == Some(self.execution)
+            && device.guarded_handle_id() == Some(self.guarded_handle)
+            && device.medium_change_token() == self.medium
+    }
+
     fn verify(&self, device: &dyn ScsiTransport) -> Result<()> {
         let epoch = device.session_epoch();
         if epoch.is_none()
-            || device.execution_guard() != Some(self.execution)
-            || device.medium_change_token() != self.medium
+            || !self.matches_lane(device)
             || Mam::with_partition(device, 0).read_vcr_deferred()?.as_ref() != Some(&self.vcr)
             || device.session_epoch() != epoch
-            || device.execution_guard() != Some(self.execution)
-            || device.medium_change_token() != self.medium
+            || !self.matches_lane(device)
         {
             return Err(TapeError::ReadIntegrity("接管追加的介质或执行权证据已改变"));
         }
@@ -50,7 +55,9 @@ impl Takeover {
         device: &dyn ScsiTransport,
         key: ReservationKey,
     ) -> Result<(LtfsVolume<'_>, Option<Self>)> {
-        let Some(execution) = device.execution_guard() else {
+        let (Some(execution), Some(guarded_handle)) =
+            (device.execution_guard(), device.guarded_handle_id())
+        else {
             return Ok((LtfsVolume::mount(device)?, None));
         };
         let medium = device.medium_change_token();
@@ -62,6 +69,7 @@ impl Takeover {
         };
         let witness = Witness {
             execution,
+            guarded_handle,
             medium,
             vcr,
             seek: true,
@@ -109,11 +117,14 @@ impl LtfsVolume<'_> {
             return Err(TapeError::ReadIntegrity("没有受预留保护的已提交卷尾"));
         }
         self.drive.deferred_position(1, self.p1_write_head)?;
-        if let (Some(execution), Some(vcr)) =
-            (self.device.execution_guard(), self.commit_vcr.take())
-        {
+        if let (Some(execution), Some(vcr), Some(guarded_handle)) = (
+            self.device.execution_guard(),
+            self.commit_vcr.take(),
+            self.device.guarded_handle_id(),
+        ) {
             self.append_witness = Some(Witness {
                 execution,
+                guarded_handle,
                 medium: self.device.medium_change_token(),
                 vcr,
                 seek: false,
@@ -141,9 +152,8 @@ impl VolumeSession {
         if start != Some(self.epoch)
             || self.identity != device.identity()
             || self.reservation_guard != Some(key)
-            || Some(witness.execution) != device.execution_guard()
+            || !witness.matches_lane(device)
             || witness.medium != medium
-            || medium != device.medium_change_token()
             || witness.vcr.as_ref() != vcr
         {
             return false;
@@ -159,7 +169,9 @@ impl VolumeSession {
         key: ReservationKey,
         label: &LtfsLabel,
     ) -> Result<Option<RecoveringAppend>> {
-        let Some(execution) = device.execution_guard() else {
+        let (Some(execution), Some(guarded_handle)) =
+            (device.execution_guard(), device.guarded_handle_id())
+        else {
             return Ok(None);
         };
         if !self.matches_device(device, key)
@@ -191,6 +203,7 @@ impl VolumeSession {
         if !self.matches_device(device, key)
             || medium != device.medium_change_token()
             || Some(execution) != device.execution_guard()
+            || device.guarded_handle_id() != Some(guarded_handle)
         {
             return Err(TapeError::ReadIntegrity("接管前介质状态已改变"));
         }
@@ -198,6 +211,7 @@ impl VolumeSession {
             session: self,
             witness: Witness {
                 execution,
+                guarded_handle,
                 medium,
                 vcr,
                 seek: true,
@@ -224,6 +238,9 @@ impl VolumeSession {
         if self.p1_write_head != confirmed_eod {
             return Err(TapeError::ReadIntegrity("FDB 卷尾与接管追加位置不符"));
         }
+        if !witness.matches_lane(device) {
+            return Err(TapeError::ReadIntegrity("连续追加的设备或介质已变化"));
+        }
         let volume = self.resume_with_guard(device, key, true)?;
         if witness.seek {
             witness.verify(device)?;
@@ -233,12 +250,10 @@ impl VolumeSession {
             crate::scsi::reservation::verify_holder_without_ua_retry(device, key)?;
         } else {
             // No intervening command that could change the head or position.
-            if device.execution_guard() != Some(witness.execution)
-                || device.medium_change_token() != witness.medium
-            {
-                return Err(TapeError::ReadIntegrity("连续追加的设备或介质已变化"));
-            }
             volume.drive.deferred_position(1, confirmed_eod)?;
+        }
+        if !witness.matches_lane(device) {
+            return Err(TapeError::ReadIntegrity("追加卷尾核验期间执行通道已改变"));
         }
         Ok(volume)
     }
@@ -253,6 +268,7 @@ impl RecoveringAppend {
             return Ok(None); // reconciliation changed the mounted state
         }
         if self.witness.execution != captured.witness.execution
+            || self.witness.guarded_handle != captured.witness.guarded_handle
             || self.witness.medium != captured.witness.medium
             || self.witness.vcr != captured.witness.vcr
             || self.session.reservation_guard != Some(captured.key)
@@ -506,6 +522,67 @@ mod tests {
                 assert_eq!(data, expected.as_bytes());
             }
         }
+    }
+
+    #[test]
+    fn saved_volume_session_rejects_a_new_handle_even_with_matching_local_epoch() {
+        let (library, device, key, pending, proof) = mount(false);
+        let head = pending.head();
+        let saved = pending.finish(&device, key, head, &proof).unwrap();
+        let replacement = library.drive(0);
+        replacement.fixture_set_execution_guard(device.execution_guard());
+        // Reproduce equality of the two handle-local epochs; LOCATE to EOD
+        // preserves the simulator's independent physical medium token.
+        for _ in 0..device.session_epoch().unwrap() {
+            TapeDrive::new(&replacement)
+                .deferred_locate(1, None)
+                .unwrap();
+        }
+        assert_eq!(replacement.session_epoch(), device.session_epoch());
+        assert_eq!(
+            replacement.medium_change_token(),
+            device.medium_change_token()
+        );
+        assert!(!saved.matches_device(&replacement, key));
+        assert!(saved.matches_device(&device, key));
+    }
+
+    #[test]
+    fn shared_commit_refuses_end_bound_to_another_handle() {
+        let (library, device, key, pending, proof) = mount(false);
+        let head = pending.head();
+        let mut volume = pending
+            .finish(&device, key, head, &proof)
+            .unwrap()
+            .resume_confirmed(&device, key, proof.dp_eod)
+            .unwrap();
+        let replacement = library.drive(0);
+        let witness = SharedBodyEnd {
+            reservation: key,
+            end_block: proof.dp_eod,
+            session: device.session_epoch(),
+            medium: device.medium_change_token(),
+            execution: device.execution_guard(),
+            guarded_handle: replacement.guarded_handle_id(),
+        };
+        let before = device.command_log().len();
+        assert!(volume.commit_shared_records(witness).is_err());
+        assert_eq!(device.command_log().len(), before);
+    }
+
+    #[test]
+    fn independently_opened_handle_cannot_finish_original_recovery_lane() {
+        let (library, device, key, pending, proof) = mount(false);
+        let head = pending.head();
+        let replacement = library.drive(0);
+        replacement.fixture_set_execution_guard(device.execution_guard());
+        assert_eq!(replacement.identity(), device.identity());
+        assert_eq!(
+            replacement.medium_change_token(),
+            device.medium_change_token()
+        );
+        assert!(pending.finish(&replacement, key, head, &proof).is_err());
+        assert!(replacement.command_log().is_empty());
     }
 
     #[test]

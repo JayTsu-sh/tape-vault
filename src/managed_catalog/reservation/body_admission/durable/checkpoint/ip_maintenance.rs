@@ -843,6 +843,15 @@ impl ManagedCatalog {
             )
             .await
             .map_err(catalog)?;
+            volume_write_binding::record_deferred_append_tail_at(
+                &tr,
+                context.namespace,
+                epoch,
+                plan.description.dp.into(),
+                receipt.dp_eod(),
+            )
+            .await
+            .map_err(catalog)?;
             tr.commit()
                 .await
                 .map_err(foundationdb::FdbError::from)

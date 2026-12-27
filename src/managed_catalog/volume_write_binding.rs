@@ -212,6 +212,22 @@ async fn check_mounted_tail(
     Ok(expected)
 }
 
+/// Record the actual DP tail proved by a deferred checkpoint, in the same
+/// transaction that publishes its physical index identity. The caller has
+/// already checked the current writer/PR and exact checkpoint proof.
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(super) async fn record_deferred_append_tail_at(
+    tr: &Transaction,
+    ns: Uuid,
+    epoch: u64,
+    head: ActiveIndexIdentity,
+    eod: u64,
+) -> Result<()> {
+    let tail = check_mounted_tail(tr, ns, epoch, head, eod).await?;
+    tr.set(&append_tail_key(ns, head.volume_uuid), &tail);
+    Ok(())
+}
+
 async fn writer_at(tr: &Transaction, ns: Uuid, volume: Uuid) -> Result<Option<VolumeWriteBinding>> {
     tr.get(&key(ns, volume), false)
         .await?

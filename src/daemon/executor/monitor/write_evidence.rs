@@ -275,3 +275,165 @@ fn invalid_sg_write_residual_retains_status_sense_and_signed_count() {
     assert!(fault.error.message.contains("requested=16, resid=-1"));
     assert!(fault.transfer.is_none());
 }
+
+#[test]
+fn simulated_sg_check_condition_error_retains_reported_transfer_and_blocks_next_write() {
+    use crate::daemon::executor::operation_guard::Guard;
+    use crate::scsi::onboarding_test_fixture::{Fault, FaultAction, SimCartridge, SimLibrary};
+    let library = SimLibrary::new(1, 2, 1);
+    library
+        .insert_cartridge(SimCartridge::blank("D00010L8", 8 << 30), 0)
+        .unwrap();
+    library.load_into_drive("D00010L8", 0).unwrap();
+    let device = library.drive(0);
+    device.inject(Fault {
+        opcode: opcode::WRITE_6,
+        action: FaultAction::SgCheckCondition {
+            sense_key: 5,
+            asc: 0x24,
+            ascq: 0,
+            residual: 128,
+        },
+        after: 0,
+        remaining: 1,
+    });
+    let tracked = Tracked::new(&device, "write");
+    let guard = Guard::new_bracketed_read(&tracked, || {
+        if tracked.write_fault().is_some() {
+            return Err(TapeError::NotReady("隔离待持久化".into()));
+        }
+        Ok(())
+    });
+    let command = cdb::write_6(false, 512);
+    assert!(guard.execute_write(&command, &[0; 512], 1).is_err());
+    let observation = tracked
+        .write_fault()
+        .expect("contradictory refusal and partial transfer");
+    assert_eq!(observation.fault, WriteFault::Unknown);
+    assert_eq!(
+        observation.transfer,
+        Some(WriteTransferEvidence {
+            requested_bytes: 512,
+            transferred_bytes: 384,
+        })
+    );
+    assert_eq!(observation.error.status, Some(2));
+    assert_eq!(observation.error.sense_key, Some(5));
+    assert!(guard.execute_write(&command, &[0; 512], 1).is_err());
+    assert_eq!(
+        device
+            .command_log()
+            .iter()
+            .filter(|&&opcode| opcode == cdb::opcode::WRITE_6)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn long_sg_sense_cannot_truncate_signed_transfer_diagnostic() {
+    let fixture = Reply {
+        status: 0,
+        sense: vec![],
+        transferred: 0,
+    };
+    let tracked = Tracked::new(&fixture, "write");
+    let mut raw = vec![0x55; 255];
+    raw[0] = 0x72;
+    raw[1] = 5;
+    raw[2] = 0x24;
+    raw[3] = 0;
+    raw[7] = 247;
+    let hdr = crate::scsi::sg_io::SgIoHdr {
+        status: 2,
+        driver_status: 8,
+        dxfer_len: 512,
+        resid: 512,
+        sb_len_wr: 255,
+        ..Default::default()
+    };
+    let command = cdb::write_6(false, 512);
+    let error = crate::scsi::device::decode_completion(&command, &hdr, &raw, "test").unwrap_err();
+    tracked.note_error(&command, &error, None);
+    let observation = tracked.error().unwrap();
+    assert!(
+        observation
+            .message
+            .contains("requested=512 transferred=0 residual=512")
+    );
+    assert!(tracked.write_fault().is_none());
+}
+
+#[test]
+fn sg_full_transfer_and_refusal_is_unknown() {
+    let fixture = Reply {
+        status: 0,
+        sense: vec![],
+        transferred: 0,
+    };
+    let tracked = Tracked::new(&fixture, "write");
+    let raw = [0x72, 5, 0x24, 0, 0, 0, 0, 0];
+    let hdr = crate::scsi::sg_io::SgIoHdr {
+        status: 2,
+        driver_status: 8,
+        dxfer_len: 512,
+        sb_len_wr: 8,
+        ..Default::default()
+    };
+    let command = cdb::write_6(false, 512);
+    let error = crate::scsi::device::decode_completion(&command, &hdr, &raw, "test").unwrap_err();
+    tracked.note_error(&command, &error, None);
+    let observation = tracked.write_fault().unwrap();
+    assert_eq!(observation.fault, WriteFault::Unknown);
+}
+
+#[test]
+fn deferred_index_filemark_must_transfer_zero_bytes() {
+    let mut raw = vec![0; 18];
+    raw[0] = 0x70;
+    raw[2] = 0x80;
+    raw[7] = 10;
+    let fixture = Reply {
+        status: 2,
+        sense: raw,
+        transferred: 1,
+    };
+    assert!(
+        crate::tape::commands::TapeDrive::new(&fixture)
+            .deferred_read_index_record(&mut [0; 4])
+            .is_err()
+    );
+}
+
+#[test]
+fn reverse_space_bop_requires_valid_signed_residual() {
+    struct SgBop;
+    impl ScsiTransport for SgBop {
+        fn identity(&self) -> &str {
+            "sg-bop"
+        }
+        fn execute_no_data(&self, cdb: &[u8], _: u32) -> Result<ScsiResult> {
+            let mut raw = [0; 18];
+            raw[0] = 0x70;
+            raw[2] = 0x40;
+            raw[7] = 10;
+            raw[13] = 4;
+            let hdr = crate::scsi::sg_io::SgIoHdr {
+                status: 2,
+                sb_len_wr: 18,
+                resid: -1,
+                ..Default::default()
+            };
+            crate::scsi::device::decode_completion(cdb, &hdr, &raw, self.identity())
+        }
+        fn execute_read(&self, _: &[u8], _: &mut [u8], _: u32) -> Result<ScsiResult> {
+            unreachable!()
+        }
+        fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+            unreachable!()
+        }
+    }
+    let tracked = Tracked::new(&SgBop, "write");
+    assert!(tracked.execute_no_data(&cdb::space(1, -1), 1).is_err());
+    assert!(tracked.write_fault().is_some());
+}

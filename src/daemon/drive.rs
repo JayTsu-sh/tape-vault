@@ -161,7 +161,13 @@ pub fn spawn_drive_actor_with_handle(
                 writable: options.writable,
                 shared_ie: options.shared_ie,
             }
-            .run(Arc::new(open), requests, ready)
+            .run(
+                Arc::new(open),
+                requests,
+                ready,
+                #[cfg(all(test, feature = "hardware-fault-tests"))]
+                None,
+            )
         })?;
     super::multilib::wait_actor_ready(initialized, handle).map(|handle| (runtime, reader, handle))
 }
@@ -1295,6 +1301,10 @@ impl Worker {
         open: Arc<OpenDrive>,
         requests: mpsc::Receiver<ExecRequest>,
         ready: mpsc::Sender<std::io::Result<()>>,
+        #[cfg(all(test, feature = "hardware-fault-tests"))] initial: Option<(
+            Arc<Permission>,
+            ActiveDrive,
+        )>,
     ) {
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1342,6 +1352,11 @@ impl Worker {
         let _ = ready.send(Ok(()));
         let mut permission: Option<Arc<Permission>> = None;
         let mut active: Option<ActiveDrive> = None;
+        #[cfg(all(test, feature = "hardware-fault-tests"))]
+        if let Some((permit, drive)) = initial {
+            permission = Some(permit);
+            active = Some(drive);
+        }
         let mut shutdown = None;
         let mut deferred = None;
         #[cfg(feature = "hardware-fault-tests")]
@@ -2429,4 +2444,100 @@ mod onboard_proof_tests {
             }
         }
     }
+}
+
+/// Start the real request loop at a verified writer boundary supplied by the
+/// catalog/media fixture. Fencing and mounting are tested independently;
+/// every queued write still goes through the guarded Worker dispatch.
+#[cfg(all(test, feature = "hardware-fault-tests"))]
+pub(crate) fn fixture_queued_deferred_writes(
+    control: DeviceCatalog,
+    owner: DriveReadOwner,
+    epoch: u64,
+    files: Arc<FileService>,
+    library: crate::scsi::onboarding_test_fixture::SimLibrary,
+    inputs: Vec<(crate::managed_catalog::ActiveFileRequest, std::fs::File)>,
+) -> Vec<u8> {
+    use super::executor::write_queue::{WriteArrival, WriteBody};
+    let (events, received) = mpsc::channel();
+    let (send, requests) = mpsc::channel();
+    let mut replies = Vec::new();
+    for (request, file) in inputs {
+        let (reply, result) = mpsc::channel();
+        send.send(ExecRequest::WriteLoadedDrive {
+            round: owner.claim.round,
+            epoch,
+            intent: Box::new(request),
+            body: WriteBody::File(file),
+            queue: WriteArrival {
+                independent: true,
+                parent_plan_free: true,
+                at: Instant::now(),
+            },
+            reply,
+        })
+        .unwrap();
+        replies.push(result);
+    }
+    let (done, stopped) = mpsc::channel();
+    send.send(ExecRequest::Shutdown { done: Some(done) })
+        .unwrap();
+    let (ready, initialized) = mpsc::channel();
+    let raw = library.drive_as(0, u32::from(owner.claim.node));
+    let trace = raw.fixture_command_log_handle();
+    // Debug builds keep nested FDB/media futures on the worker thread.
+    let worker = std::thread::Builder::new()
+        .name("queued-deferred-fixture".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
+            let permit = Arc::new(Permission::default());
+            let deadline = Instant::now() + Duration::from_secs(120);
+            for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
+                assert!(permit.renew(owner.claim.round, phase, deadline));
+            }
+            let node = owner.claim.node;
+            let open = Arc::new(move || -> Result<Box<dyn ScsiTransport + Send>> {
+                Ok(Box::new(library.drive_as(0, u32::from(node))))
+            });
+            let device = GuardedTransport::new(Box::new(raw), permit.clone(), owner.claim.round);
+            reservation::verify_holder(&device, owner.claim.reservation()).unwrap();
+            let mut active = Worker::fenced_drive(owner.claim, None, device);
+            active.writer = Some(epoch);
+            active.owner = Some(owner.clone());
+            active.onboarding_confirmed = true;
+            Worker {
+                control,
+                drive: owner.drive,
+                node,
+                files,
+                events,
+                writable: true,
+                shared_ie: None,
+            }
+            .run(open, requests, ready, Some((permit, active)));
+        })
+        .unwrap();
+    initialized
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    for (i, reply) in replies.into_iter().enumerate() {
+        assert_eq!(
+            reply
+                .recv_timeout(Duration::from_secs(120))
+                .unwrap()
+                .unwrap_or_else(|error| panic!("upload {i}: {error:?}")),
+            1
+        );
+    }
+    stopped.recv_timeout(Duration::from_secs(120)).unwrap();
+    worker.join().unwrap();
+    for event in received.try_iter() {
+        assert!(
+            !matches!(event, NodeInput::Exec(ExecEvent::Lost { .. })),
+            "{event:?}"
+        );
+    }
+    let commands = trace.lock().unwrap().clone();
+    commands
 }

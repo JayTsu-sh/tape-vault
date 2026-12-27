@@ -60,6 +60,14 @@ impl ScsiResult {
         })
     }
 
+    /// Strict proofs must use an in-range SG residual, even if legacy command
+    /// handling normalized it into an apparently usable transfer length.
+    pub(crate) fn valid_transfer_count(&self) -> bool {
+        self.sense.sg_completion().is_none_or(|sg| {
+            sg.reported_transferred().map(|bytes| bytes as usize) == Some(self.transferred)
+        })
+    }
+
     pub(crate) fn good_transfer(self, capacity: usize) -> Result<usize> {
         let actual = self.transferred;
         self.require_good()?;
@@ -433,14 +441,6 @@ impl ScsiDevice {
             };
             counter.fetch_add(1, Ordering::Relaxed);
         }
-        if hdr.sb_len_wr as usize > sense_buf.len() {
-            return Err(TapeError::InvalidResponse {
-                expected: sense_buf.len(),
-                actual: hdr.sb_len_wr as usize,
-            });
-        }
-        // 检查 host/driver 错误。driver_status 低 4 位的 0x08 (DRIVER_SENSE)
-        // 只是表示"sense buffer 有效"，配合 CHECK CONDITION 一起来，不是错误。
         if hdr.host_status != 0 {
             warn!(
                 "SG_IO 主机错误 device={} opcode={:#04x} bytes={} timeout_ms={} wall_us={} duration_ms={} status={:#x} host={:#x} driver={:#x} resid={}",
@@ -455,38 +455,8 @@ impl ScsiDevice {
                 hdr.driver_status,
                 hdr.resid
             );
-            return Err(TapeError::ScsiHost(hdr.host_status));
         }
-        let driver_suggest = hdr.driver_status & 0xF0;
-        let driver_code = hdr.driver_status & 0x0F;
-        if driver_code != 0 && driver_code != 0x08 {
-            return Err(TapeError::ScsiDriver(hdr.driver_status));
-        }
-        if driver_suggest != 0 && driver_suggest != 0x80 {
-            // 0x80 = SUGGEST_SENSE，也无需当错误
-            return Err(TapeError::ScsiDriver(hdr.driver_status));
-        }
-
-        let sense = SenseInfo::from_bytes(&sense_buf[..hdr.sb_len_wr as usize]);
-        let transferred = match transferred_bytes(cdb, hdr.status, hdr.dxfer_len, hdr.resid) {
-            Ok(transferred) => transferred,
-            Err(_) if invalid_write_residual(cdb, hdr.dxfer_len, hdr.resid) => {
-                return Err(TapeError::ScsiWriteResidual {
-                    status: hdr.status,
-                    requested: hdr.dxfer_len,
-                    residual: hdr.resid,
-                    sense: Box::new(sense),
-                });
-            }
-            Err(error) => return Err(error),
-        };
-
-        debug!(
-            "SCSI 命令完成: cdb={:02x?}, status={:#04x}, transferred={}, duration={}ms, info={:#x}, sense={}",
-            cdb, hdr.status, transferred, hdr.duration, hdr.info, sense
-        );
-
-        finish_command(hdr.status, sense, transferred, hdr.duration, &self.path)
+        decode_completion(cdb, &hdr, &sense_buf, &self.path)
     }
 
     /// 执行 SCSI 命令（兼容旧接口，保留可变缓冲区签名）
@@ -523,6 +493,56 @@ impl ScsiDevice {
         let dxfer_len = buf.len();
         self.execute_raw(cdb, Direction::ToDevice, dxferp, dxfer_len, timeout_ms)
     }
+}
+
+/// Interpret the actual SG header before any upper layer loses its residual or sense.
+pub(crate) fn decode_completion(
+    cdb: &[u8],
+    hdr: &SgIoHdr,
+    sense_buf: &[u8],
+    device: &str,
+) -> Result<ScsiResult> {
+    if hdr.sb_len_wr as usize > sense_buf.len() {
+        return Err(TapeError::InvalidResponse {
+            expected: sense_buf.len(),
+            actual: hdr.sb_len_wr as usize,
+        });
+    }
+    // 检查 host/driver 错误。driver_status 低 4 位的 0x08 (DRIVER_SENSE)
+    // 只是表示"sense buffer 有效"，配合 CHECK CONDITION 一起来，不是错误。
+    if hdr.host_status != 0 {
+        return Err(TapeError::ScsiHost(hdr.host_status));
+    }
+    let driver_suggest = hdr.driver_status & 0xF0;
+    let driver_code = hdr.driver_status & 0x0F;
+    if driver_code != 0 && driver_code != 0x08 {
+        return Err(TapeError::ScsiDriver(hdr.driver_status));
+    }
+    if driver_suggest != 0 && driver_suggest != 0x80 {
+        // 0x80 = SUGGEST_SENSE，也无需当错误
+        return Err(TapeError::ScsiDriver(hdr.driver_status));
+    }
+
+    let sense = SenseInfo::from_sg(&sense_buf[..hdr.sb_len_wr as usize], hdr);
+    let transferred = match transferred_bytes(cdb, hdr.status, hdr.dxfer_len, hdr.resid) {
+        Ok(transferred) => transferred,
+        Err(_) if invalid_write_residual(cdb, hdr.dxfer_len, hdr.resid) => {
+            return Err(TapeError::ScsiWriteResidual {
+                status: hdr.status,
+                requested: hdr.dxfer_len,
+                residual: hdr.resid,
+                sense: Box::new(sense),
+            });
+        }
+        Err(error) => return Err(error),
+    };
+
+    debug!(
+        "SCSI 命令完成: cdb={:02x?}, status={:#04x}, transferred={}, duration={}ms, info={:#x}, sense={}",
+        cdb, hdr.status, transferred, hdr.duration, hdr.info, sense
+    );
+
+    finish_command(hdr.status, sense, transferred, hdr.duration, device)
 }
 
 fn pending_io(fd: std::os::fd::RawFd) -> nix::Result<bool> {
@@ -756,6 +776,76 @@ mod tests {
         assert_eq!(completion.sense_bytes, [0x72, 6, 0x29]);
         assert_eq!(completion.resid, -9);
         assert_eq!(completion.requested_len, 4096);
+    }
+
+    #[test]
+    fn sg_check_condition_retains_reported_transfer_on_command_error() {
+        let hdr = SgIoHdr {
+            status: 2,
+            driver_status: 8,
+            dxfer_len: 512,
+            resid: 128,
+            sb_len_wr: 8,
+            duration: 7,
+            ..Default::default()
+        };
+        let raw = [0x72, 3, 0x0c, 0, 0, 0, 0, 0];
+        let error = decode_completion(&[0x0a], &hdr, &raw, "test:drive").unwrap_err();
+        let TapeError::ScsiCommand { status: 2, .. } = error else {
+            panic!("expected CHECK CONDITION error: {error:?}");
+        };
+        let sense = error.sense_info().unwrap();
+        assert_eq!(sense.raw_bytes(), raw);
+        let completion = sense.sg_completion().unwrap();
+        assert_eq!(completion.resid(), 128);
+        assert_eq!(completion.requested_len(), 512);
+        assert_eq!(completion.reported_transferred(), Some(384));
+    }
+
+    #[test]
+    fn sg_completion_preserves_invalid_write_residual_and_does_not_certify_host_error() {
+        let raw = [0x72, 0, 0, 0, 0, 0, 0, 0];
+        let mut hdr = SgIoHdr {
+            status: 2,
+            driver_status: 8,
+            dxfer_len: 512,
+            resid: -1,
+            sb_len_wr: 8,
+            ..Default::default()
+        };
+        for residual in [-1, 513] {
+            hdr.resid = residual;
+            let error = decode_completion(&[0x0a], &hdr, &raw, "test:drive").unwrap_err();
+            assert!(
+                matches!(error, TapeError::ScsiWriteResidual { residual: value, .. } if value == residual)
+            );
+            let completion = error.sense_info().unwrap().sg_completion().unwrap();
+            assert_eq!(completion.resid(), residual);
+            assert_eq!(completion.reported_transferred(), None);
+        }
+        hdr.resid = 0;
+        let reply = decode_completion(&[0x0a], &hdr, &raw, "test:drive").unwrap();
+        let error = reply.into_good().unwrap_err();
+        assert_eq!(
+            error
+                .sense_info()
+                .unwrap()
+                .sg_completion()
+                .unwrap()
+                .reported_transferred(),
+            Some(512)
+        );
+        hdr.host_status = 3;
+        assert!(matches!(
+            decode_completion(&[0x0a], &hdr, &raw, "test:drive"),
+            Err(TapeError::ScsiHost(3))
+        ));
+        hdr.host_status = 0;
+        hdr.driver_status = 4;
+        assert!(matches!(
+            decode_completion(&[0x0a], &hdr, &raw, "test:drive"),
+            Err(TapeError::ScsiDriver(4))
+        ));
     }
 
     #[test]

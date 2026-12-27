@@ -95,10 +95,28 @@ macro_rules! forward_fc_path {
         fn pr_initiator_port(&self)->Option<u64>{self.$($field)+.pr_initiator_port()}
         fn pr_target_port(&self)->Option<$crate::scsi::transport::FcTargetPort>{self.$($field)+.pr_target_port()}
         fn prepare_write_buffer(&self, bytes: usize) {self.$($field)+.prepare_write_buffer(bytes)}
+        fn guarded_handle_id(&self)->Option<uuid::Uuid>{self.$($field)+.guarded_handle_id()}
+        fn pin_guarded_lane(&self, expected: Option<uuid::Uuid>)->$crate::error::Result<$crate::scsi::transport::GuardedLaneScope<'_>>{self.$($field)+.pin_guarded_lane(expected)}
     };
 }
 #[cfg(feature = "fdb")]
 pub(crate) use forward_fc_path;
+
+/// Scoped local dispatch restriction. Does not attest physical continuity.
+pub struct GuardedLaneScope<'a>(Option<&'a std::sync::atomic::AtomicUsize>);
+impl<'a> GuardedLaneScope<'a> {
+    pub(crate) fn new(active: &'a std::sync::atomic::AtomicUsize) -> Self {
+        active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(Some(active))
+    }
+}
+impl Drop for GuardedLaneScope<'_> {
+    fn drop(&mut self) {
+        if let Some(active) = self.0 {
+            active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
 
 pub trait ScsiTransport {
     /// Optional host-buffer preparation, before the next guarded CDB.
@@ -304,6 +322,20 @@ pub trait ScsiTransport {
     /// even when the barcode stays the same.
     fn storage_placement(&self, _address: u16) -> Option<[u8; 24]> {
         None
+    }
+
+    /// Identity of the live process-local command lane. Different device
+    /// opens under the same permission must not share this identity. This
+    /// is not an attestation of physical medium or target continuity.
+    fn guarded_handle_id(&self) -> Option<uuid::Uuid> {
+        None
+    }
+
+    fn pin_guarded_lane(&self, expected: Option<uuid::Uuid>) -> Result<GuardedLaneScope<'_>> {
+        if expected.is_some() || self.guarded_handle_id().is_some() {
+            return Err(TapeError::ReadIntegrity("设备传输不支持固定执行通道"));
+        }
+        Ok(GuardedLaneScope(None))
     }
 
     /// Raft round and opaque permission-object identity checked for every CDB.

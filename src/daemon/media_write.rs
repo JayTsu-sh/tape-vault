@@ -2342,7 +2342,7 @@ pub(crate) async fn fixture_mixed_range_group(
     catalog: &ManagedCatalog,
     volume: LtfsVolume<'_>,
     route: ActiveLibraryRoute,
-    inputs: &[(ActiveFileIntent, bytes::Bytes, bool)],
+    inputs: &[(ActiveFileIntent, bytes::Bytes, usize)],
 ) {
     use crate::daemon::executor::{
         ExecRequest,
@@ -2358,7 +2358,7 @@ pub(crate) async fn fixture_mixed_range_group(
     let mut producers = Vec::new();
     let mut first = None;
     for (index, (intent, data, ranged)) in inputs.iter().enumerate() {
-        let window = UploadWindow::acquire(if *ranged { 8 } else { 0 }).unwrap();
+        let window = UploadWindow::acquire(*ranged).unwrap();
         let (body, sender) = WriteBody::stream_with_window(window.clone());
         let data = data.clone();
         let ranged = *ranged;
@@ -2372,10 +2372,18 @@ pub(crate) async fn fixture_mixed_range_group(
                 .unwrap()
                 .block_on(async move {
                     let size = data.len() as u64;
-                    let body = if ranged {
-                        crate::daemon::http::catalog::fixture_range_body_with_window(data, window)
+                    let body = if ranged != 0 {
+                        crate::daemon::http::catalog::fixture_range_body_with_window(
+                            data, window, ranged,
+                        )
                     } else {
-                        axum::body::Body::from(data)
+                        let mut data = data;
+                        let frames = std::iter::from_fn(move || {
+                            (!data.is_empty()).then(|| {
+                                Ok::<_, std::io::Error>(data.split_to(65539.min(data.len())))
+                            })
+                        });
+                        axum::body::Body::from_stream(futures_util::stream::iter(frames))
                     };
                     crate::daemon::http::receive_stream(
                         body,

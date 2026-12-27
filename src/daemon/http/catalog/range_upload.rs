@@ -1187,12 +1187,16 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) fn fixture_range_body(data: Bytes) -> Body {
-    fixture_range_body_with_abort(data, None, None)
+    fixture_range_body_with_abort(data, None, None, MAX_PARTS)
 }
 
 #[cfg(test)]
-pub(in crate::daemon) fn fixture_range_body_with_window(data: Bytes, window: UploadWindow) -> Body {
-    fixture_range_body_with_abort(data, None, Some(window))
+pub(in crate::daemon) fn fixture_range_body_with_window(
+    data: Bytes,
+    window: UploadWindow,
+    parts: usize,
+) -> Body {
+    fixture_range_body_with_abort(data, None, Some(window), parts)
 }
 
 #[cfg(test)]
@@ -1200,12 +1204,13 @@ fn fixture_range_body_with_abort(
     data: Bytes,
     abort_after_write: Option<Box<dyn Fn() -> bool + Send>>,
     window: Option<UploadWindow>,
+    part_count: usize,
 ) -> Body {
-    let width = data.len() / MAX_PARTS;
-    let parts: Vec<_> = (0..MAX_PARTS)
+    let width = data.len() / part_count;
+    let parts: Vec<_> = (0..part_count)
         .map(|index| {
             let start = index * width;
-            let end = if index == MAX_PARTS - 1 {
+            let end = if index == part_count - 1 {
                 data.len()
             } else {
                 start + width
@@ -1221,7 +1226,7 @@ fn fixture_range_body_with_abort(
     // Each range can be active independently, and the earliest is started
     // last. Use slices of the original receive pages across record boundaries.
     let mut abort = abort_after_write;
-    for index in (0..MAX_PARTS).rev() {
+    for index in (0..part_count).rev() {
         let claim = session.claim(index).unwrap();
         let part = session.parts[index].clone();
         let mut bytes = data.slice(part.start as usize..part.end as usize);
@@ -1274,8 +1279,12 @@ pub(crate) fn fixture_range_reader_with_abort(
             .build()
             .unwrap()
             .block_on(async move {
-                let stream =
-                    fixture_range_body_with_abort(data.into(), Some(abort_after_write), None);
+                let stream = fixture_range_body_with_abort(
+                    data.into(),
+                    Some(abort_after_write),
+                    None,
+                    MAX_PARTS,
+                );
                 assert!(
                     crate::daemon::http::receive_stream(
                         stream,

@@ -2,6 +2,8 @@
 
 [分析器](../../tools/tape_write_report.py)仅复算已采集的 SCSI ftrace 和客户端记录。它不调用服务、FDB 或设备。每份清单只接受一种环境。即使某一项达到阈值，报告的 `hardware_acceptance` 也始终为 `null`。#105 和 #119 的长流、连续读取、版本无回退及[现行业务验收](../design/performance.md)独立执行。
 
+实际隔离 FDB 与模拟带的正文窗口、命令、部分复制及通道计时见[软件采样](write-software-acceptance.md)。该采样没有实带隔离裸写对照。
+
 ## 复现软件样例
 
 在仓库根目录用 Python 3.9 或更高版本运行。示例生成器只创建新目录。

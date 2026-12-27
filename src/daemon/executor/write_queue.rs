@@ -266,13 +266,15 @@ impl DirectRecord {
             };
             let mut aligned = TransferBuffer::try_new(bytes)
                 .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
-            let copied = self.read_into(aligned.as_mut_slice());
+            let copied = self.read_into(aligned.as_mut_slice(), true);
             self.len = copied;
             self.aligned = Some(aligned);
         }
         let frame = data.split_to(n);
         if let Some(aligned) = &mut self.aligned {
             aligned.as_mut_slice()[self.len..self.len + n].copy_from_slice(&frame);
+            #[cfg(all(test, feature = "hardware-fault-tests"))]
+            crate::daemon::write_perf_fixture::copy(n, true);
         } else {
             self.frames.push_back(frame);
         }
@@ -303,7 +305,7 @@ impl DirectRecord {
         }
     }
 
-    fn read_into(&mut self, out: &mut [u8]) -> usize {
+    fn read_into(&mut self, out: &mut [u8], _receive: bool) -> usize {
         use bytes::Buf;
         let mut n = 0;
         while n < out.len()
@@ -311,6 +313,8 @@ impl DirectRecord {
         {
             let count = (out.len() - n).min(frame.len());
             frame.copy_to_slice(&mut out[n..n + count]);
+            #[cfg(all(test, feature = "hardware-fault-tests"))]
+            crate::daemon::write_perf_fixture::copy(count, _receive);
             n += count;
             if frame.is_empty() {
                 self.frames.pop_front();
@@ -354,9 +358,13 @@ impl DirectSender {
         }
         #[cfg(feature = "hardware-fault-tests")]
         let complete = !record.continues;
+        #[cfg(all(test, feature = "hardware-fault-tests"))]
+        let send_start = Instant::now();
         self.sender.send(Some(record)).await.map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, "直接上传消费者已停止")
         })?;
+        #[cfg(all(test, feature = "hardware-fault-tests"))]
+        crate::daemon::write_perf_fixture::channel_time(send_start.elapsed(), true);
         #[cfg(feature = "hardware-fault-tests")]
         if complete {
             self.ready.fetch_add(1, Ordering::Release);
@@ -502,6 +510,8 @@ impl DirectReader {
     fn receive(&mut self) -> std::io::Result<()> {
         // The drive actor runs synchronous tape I/O within a Tokio runtime.
         // A cooperative yield would need that runtime to poll the actor again.
+        #[cfg(all(test, feature = "hardware-fault-tests"))]
+        let receive_start = Instant::now();
         let next = futures_executor::block_on(tokio::task::unconstrained(async {
             tokio::select! {
                 biased;
@@ -509,6 +519,8 @@ impl DirectReader {
                 data = self.receiver.recv() => data,
             }
         }));
+        #[cfg(all(test, feature = "hardware-fault-tests"))]
+        crate::daemon::write_perf_fixture::channel_time(receive_start.elapsed(), false);
         match next {
             Some(Some(mut block)) => {
                 block.freeze();
@@ -530,7 +542,7 @@ impl DirectReader {
     fn fill_record(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         let mut n = 0;
         loop {
-            n += self.block.read_into(&mut out[n..]);
+            n += self.block.read_into(&mut out[n..], false);
             if !self.block.is_empty() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -568,7 +580,7 @@ impl std::io::Read for DirectReader {
             self.block.aligned = Some(record);
             self.block.freeze();
         }
-        Ok(self.block.read_into(buffer))
+        Ok(self.block.read_into(buffer, false))
     }
 }
 

@@ -45,3 +45,6 @@ pub mod state;
 pub mod vip;
 
 mod scheduling;
+
+#[cfg(all(test, feature = "hardware-fault-tests"))]
+pub(crate) mod write_perf_fixture;

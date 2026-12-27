@@ -178,6 +178,16 @@ impl ScsiTransport for ReadOnlyDrive<'_> {
         self.inner.session_epoch()
     }
 
+    fn pin_guarded_lane(
+        &self,
+        expected: Option<uuid::Uuid>,
+    ) -> Result<crate::scsi::transport::GuardedLaneScope<'_>> {
+        self.inner.pin_guarded_lane(expected)
+    }
+    fn guarded_handle_id(&self) -> Option<uuid::Uuid> {
+        self.inner.guarded_handle_id()
+    }
+
     fn execution_guard(&self) -> Option<(u64, usize)> {
         self.inner.execution_guard()
     }

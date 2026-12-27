@@ -76,8 +76,8 @@ impl WriteRestrictionScope {
     }
 }
 
-/// Transfer counts for a transport reply returned to the execution monitor.
-/// An error without a reply may not expose these counts; never infer them.
+/// Transfer counts reported by the transport for the failing command.
+/// They are diagnostics, not physical write progress. Never infer missing counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WriteTransferEvidence {

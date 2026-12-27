@@ -150,16 +150,47 @@ impl<'a> Tracked<'a> {
                 _ => (None, None, None, None, None),
             }
         };
-        let transfer = response.map(|(reply, requested)| WriteTransferEvidence {
-            requested_bytes: requested as u64,
-            transferred_bytes: reply.transferred as u64,
-        });
+        let sg = sense.and_then(|sense| sense.sg_completion());
+        // An SG residual may accompany a failed write. When present, use the
+        // signed original rather than a normalized reply count; it is a
+        // transfer diagnostic, not physical write progress.
+        let transfer = if let Some(sg) = sg {
+            if response.is_some()
+                || matches!(
+                    cdb.first(),
+                    Some(&opcode::WRITE_6 | &opcode::WRITE_FILEMARKS_6 | &opcode::WRITE_ATTRIBUTE)
+                )
+            {
+                sg.reported_transferred()
+                    .map(|bytes| WriteTransferEvidence {
+                        requested_bytes: u64::from(sg.requested_len()),
+                        transferred_bytes: u64::from(bytes),
+                    })
+            } else {
+                None
+            }
+        } else {
+            response.map(|(reply, requested)| WriteTransferEvidence {
+                requested_bytes: requested as u64,
+                transferred_bytes: reply.transferred as u64,
+            })
+        };
         let message = if let Some(transfer) = transfer {
             format!(
-                "{error}; requested={} transferred={} residual={}",
+                "requested={} transferred={} residual={}; {error}",
                 transfer.requested_bytes,
                 transfer.transferred_bytes,
                 i128::from(transfer.requested_bytes) - i128::from(transfer.transferred_bytes)
+            )
+        } else if let Some(sg) = sg {
+            let transferred = sg
+                .reported_transferred()
+                .map_or_else(|| "unknown".into(), |bytes| bytes.to_string());
+            format!(
+                "requested={} transferred={} residual={}; {error}",
+                sg.requested_len(),
+                transferred,
+                sg.resid()
             )
         } else {
             error.to_string()
@@ -189,12 +220,17 @@ impl<'a> Tracked<'a> {
                 if matches!(error, TapeError::ScsiWriteResidual { .. }) {
                     return Some(WriteFault::Unknown);
                 }
-                // A confirmed refusal may be ordinary, but a nonzero partial
-                // transfer during it cannot prove no write occurred.
+                // A refusal with a nonzero reported SG write transfer is
+                // ambiguous even when the full write was transferred.
                 transfer
                     .filter(|value| {
                         value.transferred_bytes != 0
-                            && value.transferred_bytes != value.requested_bytes
+                            && (value.transferred_bytes != value.requested_bytes
+                                || (sg.is_some()
+                                    && matches!(
+                                        cdb.first(),
+                                        Some(&opcode::WRITE_6 | &opcode::WRITE_ATTRIBUTE)
+                                    )))
                     })
                     .map(|_| WriteFault::Unknown)
             });
@@ -281,6 +317,7 @@ impl ScsiTransport for Tracked<'_> {
                 && result.as_ref().is_ok_and(|reply| {
                     reply.status == crate::scsi::sg_io::SCSI_STATUS_CHECK_CONDITION
                         && reply.transferred == 0
+                        && reply.valid_transfer_count()
                         && reply.sense.eom
                         && !reply.sense.ili
                         && !reply.sense.filemark

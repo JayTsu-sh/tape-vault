@@ -183,6 +183,7 @@ pub(crate) struct VerifiedDeferredCheckpoint {
     description: DeferredCheckpointDescription,
     reservation: crate::scsi::reservation::ReservationKey,
     file_count: u64,
+    dp_eod: u64,
 }
 
 #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
@@ -196,6 +197,9 @@ impl VerifiedDeferredCheckpoint {
     pub(crate) fn file_count(&self) -> u64 {
         self.file_count
     }
+    pub(crate) fn dp_eod(&self) -> u64 {
+        self.dp_eod
+    }
     #[cfg(test)]
     pub(crate) fn fixture(
         description: DeferredCheckpointDescription,
@@ -203,6 +207,7 @@ impl VerifiedDeferredCheckpoint {
         file_count: u64,
     ) -> Self {
         Self {
+            dp_eod: description.dp.location.start_block + 2,
             description,
             reservation,
             file_count,
@@ -222,6 +227,7 @@ struct DeferredRecoveryState {
     group_count: u8,
     next_group: Option<u64>,
     execution_guard: Option<(u64, usize)>,
+    guarded_handle: Option<uuid::Uuid>,
 }
 
 /// Original position and current hardware reservation for a clean append.
@@ -241,14 +247,17 @@ pub(crate) struct SharedBodyEnd {
     session: Option<u64>,
     medium: Option<[u8; 32]>,
     execution: Option<(u64, usize)>,
+    guarded_handle: Option<uuid::Uuid>,
 }
 
 impl SharedBodyEnd {
     fn check(&self, device: &dyn crate::scsi::transport::ScsiTransport) -> Result<()> {
         if self.execution.is_none()
+            || self.guarded_handle.is_none()
             || self.medium.is_none()
             || self.session.is_none()
             || device.execution_guard() != self.execution
+            || device.guarded_handle_id() != self.guarded_handle
             || device.medium_change_token() != self.medium
             || device.session_epoch() != self.session
         {
@@ -347,6 +356,7 @@ pub(crate) struct CleanDeferredWitness {
     epoch: u64,
     medium_token: Option<[u8; 32]>,
     execution_guard: (u64, usize),
+    guarded_handle: uuid::Uuid,
 }
 
 #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
@@ -355,6 +365,7 @@ impl CleanDeferredWitness {
         device.session_epoch() == Some(self.epoch)
             && device.medium_change_token() == self.medium_token
             && device.execution_guard() == Some(self.execution_guard)
+            && device.guarded_handle_id() == Some(self.guarded_handle)
     }
 }
 
@@ -363,6 +374,7 @@ impl CleanDeferredWitness {
 pub(crate) struct VolumeSession {
     identity: String,
     epoch: u64,
+    guarded_handle: Option<uuid::Uuid>,
     #[cfg(feature = "fdb")]
     recovered_append: Option<recovered_append::Witness>,
     #[cfg(feature = "hardware-fault-tests")]
@@ -430,6 +442,7 @@ impl DeferredVolumeSession {
             && self.state.continuous
             && self.state.medium_token.is_some()
             && self.state.execution_guard.is_some()
+            && self.state.guarded_handle.is_some()
     }
     pub(crate) fn matches_device(
         &self,
@@ -439,6 +452,7 @@ impl DeferredVolumeSession {
         self.session.matches_device(device, key)
             && self.state.medium_token == device.medium_change_token()
             && self.state.execution_guard == device.execution_guard()
+            && self.state.guarded_handle == device.guarded_handle_id()
     }
     pub(crate) fn resume<'a>(
         self,
@@ -450,6 +464,11 @@ impl DeferredVolumeSession {
                 reason: "延迟正文连续设备状态已改变".into(),
             });
         }
+        let _lane = self
+            .state
+            .guarded_handle
+            .map(|id| device.pin_guarded_lane(Some(id)))
+            .transpose()?;
         let mut volume = self.session.resume_with_guard(device, key, true)?;
         volume.deferred_mount = Some((key, self.state.device_epoch, self.state.medium_token));
         volume.deferred_recovery = Some(self.state);
@@ -471,6 +490,7 @@ impl VolumeSession {
         self.identity == device.identity()
             && self.reservation_guard == Some(key)
             && device.session_epoch() == Some(self.epoch)
+            && device.guarded_handle_id() == self.guarded_handle
     }
 
     #[cfg(feature = "hardware-fault-tests")]
@@ -534,7 +554,10 @@ impl VolumeSession {
         key: crate::scsi::reservation::ReservationKey,
         strict: bool,
     ) -> Result<LtfsVolume<'a>> {
-        if self.identity != device.identity() || self.reservation_guard != Some(key) {
+        if self.identity != device.identity()
+            || self.reservation_guard != Some(key)
+            || device.guarded_handle_id() != self.guarded_handle
+        {
             return Err(TapeError::NotReady("卷会话的设备或执行轮次已改变".into()));
         }
         if device.session_epoch() != Some(self.epoch) {
@@ -550,7 +573,9 @@ impl VolumeSession {
         } else {
             crate::scsi::reservation::verify_holder(device, key)?;
         }
-        if device.session_epoch() != Some(self.epoch) {
+        if device.session_epoch() != Some(self.epoch)
+            || device.guarded_handle_id() != self.guarded_handle
+        {
             return Err(TapeError::NotReady(
                 "资格检查期间设备状态改变，卷会话已失效".into(),
             ));
@@ -993,9 +1018,14 @@ impl<'a> LtfsVolume<'a> {
     }
 
     fn into_session_state(self) -> Option<VolumeSession> {
+        let guarded_handle = self.device.guarded_handle_id();
+        if self.device.execution_guard().is_some() && guarded_handle.is_none() {
+            return None;
+        }
         Some(VolumeSession {
             identity: self.device.identity().to_owned(),
             epoch: self.device.session_epoch()?,
+            guarded_handle,
             #[cfg(feature = "fdb")]
             recovered_append: self.append_witness,
             #[cfg(feature = "hardware-fault-tests")]
@@ -1040,6 +1070,7 @@ impl<'a> LtfsVolume<'a> {
             || state.medium_token.is_none()
             || state.device_epoch.is_none()
             || state.execution_guard.is_none()
+            || state.guarded_handle.is_none()
             || !self.device.supports_single_medium_mutation()
             || state.source_proof != prior.source_proof()
             || state.after_view != prior.after_view()
@@ -1071,6 +1102,10 @@ impl<'a> LtfsVolume<'a> {
             .deferred_recovery
             .as_ref()
             .expect("checked pending state");
+        let _lane = state
+            .guarded_handle
+            .map(|id| self.device.pin_guarded_lane(Some(id)))
+            .transpose()?;
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, start.reservation)?;
         self.drive.deferred_locate(1, None)?;
         let epoch = self.device.session_epoch();
@@ -1078,6 +1113,7 @@ impl<'a> LtfsVolume<'a> {
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, start.reservation)?;
         if state.medium_token != self.device.medium_change_token()
             || state.execution_guard != self.device.execution_guard()
+            || state.guarded_handle != self.device.guarded_handle_id()
             || epoch != self.device.session_epoch()
         {
             return Err(TapeError::ReadIntegrity(
@@ -1119,6 +1155,7 @@ impl<'a> LtfsVolume<'a> {
                 || state.reservation != reservation
                 || self.reservation_guard != Some(reservation)
                 || state.execution_guard != self.device.execution_guard()
+                || state.guarded_handle != self.device.guarded_handle_id()
                 || state.device_epoch != self.device.session_epoch()
                 || state.medium_token != self.device.medium_change_token()
             {
@@ -1492,6 +1529,18 @@ impl<'a> LtfsVolume<'a> {
             .map(|_| ())
     }
 
+    fn check_deferred_handle(&self) -> Result<()> {
+        #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+        if self
+            .deferred_recovery
+            .as_ref()
+            .is_some_and(|state| state.guarded_handle != self.device.guarded_handle_id())
+        {
+            return Err(TapeError::ReadIntegrity("原设备执行通道已改变"));
+        }
+        Ok(())
+    }
+
     fn write_vci_all_mode(
         &self,
         p1_index_block: u64,
@@ -1499,6 +1548,9 @@ impl<'a> LtfsVolume<'a> {
         strict: bool,
         mut shared: Option<&mut SharedBodyEnd>,
     ) -> Result<Option<Bytes>> {
+        if strict {
+            self.check_deferred_handle()?;
+        }
         if let Some(witness) = shared.as_ref() {
             witness.check(self.device)?;
         }
@@ -1511,6 +1563,9 @@ impl<'a> LtfsVolume<'a> {
             debug!("驱动器未提供 VCR，跳过 VCI 更新");
             return Ok(None);
         };
+        if strict {
+            self.check_deferred_handle()?;
+        }
         if let Some(witness) = shared.as_ref() {
             witness.check(self.device)?;
         }
@@ -1537,6 +1592,9 @@ impl<'a> LtfsVolume<'a> {
                 volume_uuid: self.label.volume_uuid,
             };
             let mam = Mam::with_partition(self.device, partition);
+            if strict {
+                self.check_deferred_handle()?;
+            }
             if let Some(witness) = shared.as_ref() {
                 witness.check(self.device)?;
             }
@@ -1548,6 +1606,9 @@ impl<'a> LtfsVolume<'a> {
             if let Some(witness) = shared.as_mut() {
                 witness.advance(self.device, crate::scsi::cdb::opcode::WRITE_ATTRIBUTE)?;
             }
+        }
+        if strict {
+            self.check_deferred_handle()?;
         }
         Ok(Some(vcr))
     }
@@ -1671,6 +1732,16 @@ impl<'a> LtfsVolume<'a> {
         after_view: [u8; 32],
     ) -> Result<()> {
         let prior = self.deferred_recovery.as_ref();
+        let guarded_handle = prior.map_or_else(
+            || self.device.guarded_handle_id(),
+            |state| state.guarded_handle,
+        );
+        if self.device.execution_guard().is_some() && guarded_handle.is_none() {
+            return Err(TapeError::ReadIntegrity("原设备执行通道已改变"));
+        }
+        let _lane = guarded_handle
+            .map(|id| self.device.pin_guarded_lane(Some(id)))
+            .transpose()?;
         let continuing =
             prior.is_some_and(|state| state.next_group.is_some() && state.group_count == 1);
         if self.deferred_mount
@@ -1689,6 +1760,7 @@ impl<'a> LtfsVolume<'a> {
                     state.medium_token != self.device.medium_change_token()
                         || state.device_epoch != self.device.session_epoch()
                         || state.execution_guard != self.device.execution_guard()
+                        || state.guarded_handle != self.device.guarded_handle_id()
                 }))
             || crate::managed_catalog::DeferredBodyRecovery::fingerprint_view(&self.working)?
                 != after_view
@@ -1705,6 +1777,7 @@ impl<'a> LtfsVolume<'a> {
                 self.device.session_epoch(),
                 self.device.medium_change_token(),
             ))
+            || self.device.guarded_handle_id() != guarded_handle
         {
             return Err(TapeError::ReadIntegrity("原延迟正文连续状态在核验期间改变"));
         }
@@ -1728,6 +1801,7 @@ impl<'a> LtfsVolume<'a> {
             group_count: if continuing { 2 } else { 1 },
             next_group: None,
             execution_guard: self.device.execution_guard(),
+            guarded_handle,
         });
         self.writable = true;
         Ok(())
@@ -1758,7 +1832,13 @@ impl<'a> LtfsVolume<'a> {
                 session: state.device_epoch,
                 medium: state.medium_token,
                 execution: state.execution_guard,
+                guarded_handle: state.guarded_handle,
             });
+        let _lane = witness
+            .as_ref()
+            .and_then(|w| w.guarded_handle)
+            .map(|id| self.device.pin_guarded_lane(Some(id)))
+            .transpose()?;
         let exact_position = || {
             if self.reservation_guard != Some(reservation) || self.p1_write_head != end_block {
                 return Err(TapeError::ReadIntegrity("原延迟正文实际末块或预留不同"));
@@ -2314,11 +2394,19 @@ impl<'a> LtfsVolume<'a> {
         };
         let (_, _, medium_before) = self.deferred_mount.ok_or_else(refuse)?;
         let execution_guard = self.device.execution_guard();
+        let guarded_handle = self.device.guarded_handle_id();
+        if execution_guard.is_some() && guarded_handle.is_none() {
+            return Err(refuse());
+        }
+        let _lane = guarded_handle
+            .map(|id| self.device.pin_guarded_lane(Some(id)))
+            .transpose()?;
         let current = crate::managed_catalog::ActiveIndexIdentity::from(
             self.verified_deferred_recovery_index_construct()?,
         );
         if self.device.medium_change_token() != medium_before
             || self.device.execution_guard() != execution_guard
+            || self.device.guarded_handle_id() != guarded_handle
         {
             return Err(refuse());
         }
@@ -2402,6 +2490,7 @@ impl<'a> LtfsVolume<'a> {
         self.drive.deferred_position(1, end)?;
         if self.device.medium_change_token() != medium_before
             || self.device.execution_guard() != execution_guard
+            || self.device.guarded_handle_id() != guarded_handle
         {
             return Err(TapeError::ReadIntegrity(
                 "延迟正文恢复读取期间介质或许可改变",
@@ -2416,6 +2505,7 @@ impl<'a> LtfsVolume<'a> {
         if self.device.medium_change_token() != medium_token
             || self.device.session_epoch() != device_epoch
             || self.device.execution_guard() != execution_guard
+            || self.device.guarded_handle_id() != guarded_handle
         {
             return Err(TapeError::ReadIntegrity("延迟正文恢复屏障后介质或许可改变"));
         }
@@ -2434,6 +2524,7 @@ impl<'a> LtfsVolume<'a> {
             group_count: 1,
             next_group: None,
             execution_guard,
+            guarded_handle,
         });
         Ok(())
     }
@@ -2498,6 +2589,7 @@ impl<'a> LtfsVolume<'a> {
             group_count: 1,
             next_group: None,
             execution_guard: self.device.execution_guard(),
+            guarded_handle: self.device.guarded_handle_id(),
         });
         self.prepare_deferred_checkpoint(update_time, false, checkpoint_ip)
     }
@@ -2708,9 +2800,11 @@ impl<'a> LtfsVolume<'a> {
             || !self.dirty
             || state.physical_done
             || state.next_group.is_some()
+            || (state.execution_guard.is_some() && state.guarded_handle.is_none())
             || self.reservation_guard != Some(state.reservation)
             || self.device.session_epoch() != state.device_epoch
             || self.device.execution_guard() != state.execution_guard
+            || self.device.guarded_handle_id() != state.guarded_handle
             || self.device.medium_change_token() != state.medium_token
             || crate::managed_catalog::DeferredBodyRecovery::fingerprint_view(&self.working)?
                 != state.after_view
@@ -2800,6 +2894,13 @@ impl<'a> LtfsVolume<'a> {
                 reason: "缺少连续原正文设备会话".into(),
             });
         }
+        let guarded_handle = self
+            .deferred_recovery
+            .as_ref()
+            .and_then(|state| state.guarded_handle);
+        let _lane = guarded_handle
+            .map(|id| self.device.pin_guarded_lane(Some(id)))
+            .transpose()?;
         let prepared = sealed.prepared();
         let description = prepared.description();
         let reservation = prepared.reservation();
@@ -2856,6 +2957,7 @@ impl<'a> LtfsVolume<'a> {
         let medium = self.device.medium_change_token();
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
         if expected_medium != medium
+            || self.device.guarded_handle_id() != guarded_handle
             || epoch.is_none()
             || self.device.session_epoch() != epoch
             || self.device.medium_change_token() != medium
@@ -2920,6 +3022,7 @@ impl<'a> LtfsVolume<'a> {
             description: description.clone(),
             reservation,
             file_count,
+            dp_eod: self.recovery.dp.eod,
         })
     }
 
@@ -2997,8 +3100,27 @@ impl<'a> LtfsVolume<'a> {
                 reason: "原延迟索引检查点恢复预留不同".into(),
             });
         }
+        let guarded_handle = self.device.guarded_handle_id();
+        let execution_guard = self.device.execution_guard();
+        if execution_guard.is_some() && guarded_handle.is_none() {
+            return Err(TapeError::ReadIntegrity("原设备执行通道已改变"));
+        }
+        let _lane = guarded_handle
+            .map(|id| self.device.pin_guarded_lane(Some(id)))
+            .transpose()?;
+        let device = self.device;
+        let check_lane = || {
+            if device.guarded_handle_id() != guarded_handle
+                || device.execution_guard() != execution_guard
+            {
+                return Err(TapeError::ReadIntegrity("原设备执行通道已改变"));
+            }
+            Ok(())
+        };
         if !description.updates_ip() {
-            return self.verify_deferred_dp_checkpoint_on_media(description, reservation);
+            let result = self.verify_deferred_dp_checkpoint_on_media(description, reservation)?;
+            check_lane()?;
+            return Ok(result);
         }
         let mut observed = Self::mount_for_deferred_recovery(self.device, reservation)?;
         let expected_medium = observed.device.medium_change_token();
@@ -3059,7 +3181,9 @@ impl<'a> LtfsVolume<'a> {
                     "延迟索引 IP 恢复屏障前介质状态改变",
                 ));
             }
+            check_lane()?;
             observed.drive.deferred_body_barrier()?;
+            check_lane()?;
             let expected_medium = observed.device.medium_change_token();
             observed
                 .drive
@@ -3079,6 +3203,7 @@ impl<'a> LtfsVolume<'a> {
                     "延迟索引 IP 恢复写入前介质状态改变",
                 ));
             }
+            check_lane()?;
             if let Err((stage, error)) = observed.write_ip_xml(&xml, true) {
                 observed.freeze_after_commit_failure(stage, &error);
                 return Err(TapeError::CommitFailed {
@@ -3086,15 +3211,20 @@ impl<'a> LtfsVolume<'a> {
                     source: Box::new(error),
                 });
             }
+            check_lane()?;
             observed.drive.deferred_body_barrier()?;
+            check_lane()?;
             crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
         } else if ip.construct_sha256 != description.ip_sha256 {
             return Err(TapeError::ReadIntegrity(
                 "同代 IP Full 与原延迟索引检查点不同",
             ));
         }
+        check_lane()?;
         *self = observed;
-        self.verify_deferred_full_checkpoint_on_media(description, reservation)
+        let verified = self.verify_deferred_full_checkpoint_on_media(description, reservation)?;
+        check_lane()?;
+        Ok(verified)
     }
 
     #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
@@ -3199,6 +3329,16 @@ impl<'a> LtfsVolume<'a> {
                 reason: "原延迟索引检查点当前预留不同".into(),
             });
         }
+        let guarded_handle = self.deferred_recovery.as_ref().map_or_else(
+            || self.device.guarded_handle_id(),
+            |state| state.guarded_handle,
+        );
+        if self.device.execution_guard().is_some() && guarded_handle.is_none() {
+            return Err(TapeError::ReadIntegrity("原设备执行通道已改变"));
+        }
+        let _lane = guarded_handle
+            .map(|id| self.device.pin_guarded_lane(Some(id)))
+            .transpose()?;
         // Both physical constructs are independently recovered under the
         // current guard, not inferred from a successful WRITE or memory view.
         let mut observed = Self::mount_for_deferred_recovery(self.device, reservation)?;
@@ -3267,6 +3407,7 @@ impl<'a> LtfsVolume<'a> {
         let medium = self.device.medium_change_token();
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
         if expected_medium != medium
+            || self.device.guarded_handle_id() != guarded_handle
             || epoch.is_none()
             || epoch != self.device.session_epoch()
             || medium != self.device.medium_change_token()
@@ -3289,6 +3430,7 @@ impl<'a> LtfsVolume<'a> {
             group_count: 1,
             next_group: None,
             execution_guard: self.device.execution_guard(),
+            guarded_handle,
         });
         observed.writable = false;
         *self = observed;
@@ -3296,6 +3438,7 @@ impl<'a> LtfsVolume<'a> {
             description: description.clone(),
             reservation,
             file_count,
+            dp_eod: self.recovery.dp.eod,
         })
     }
 
@@ -3311,6 +3454,16 @@ impl<'a> LtfsVolume<'a> {
         if description.updates_ip() || self.reservation_guard != Some(reservation) {
             return Err(TapeError::ReadIntegrity("延迟 DP 检查点原计划或预留不同"));
         }
+        let guarded_handle = self.deferred_recovery.as_ref().map_or_else(
+            || self.device.guarded_handle_id(),
+            |state| state.guarded_handle,
+        );
+        if self.device.execution_guard().is_some() && guarded_handle.is_none() {
+            return Err(TapeError::ReadIntegrity("原设备执行通道已改变"));
+        }
+        let _lane = guarded_handle
+            .map(|id| self.device.pin_guarded_lane(Some(id)))
+            .transpose()?;
         let mut observed = Self::mount_for_deferred_recovery(self.device, reservation)?;
         let medium = observed.device.medium_change_token();
         observed.require_exact_deferred_dp(description)?;
@@ -3377,6 +3530,7 @@ impl<'a> LtfsVolume<'a> {
         let epoch = self.device.session_epoch();
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
         if epoch.is_none()
+            || self.device.guarded_handle_id() != guarded_handle
             || self.device.session_epoch() != epoch
             || self.device.medium_change_token() != medium
         {
@@ -3396,6 +3550,7 @@ impl<'a> LtfsVolume<'a> {
             group_count: 1,
             next_group: None,
             execution_guard: self.device.execution_guard(),
+            guarded_handle,
         });
         observed.writable = false;
         *self = observed;
@@ -3403,6 +3558,7 @@ impl<'a> LtfsVolume<'a> {
             description: description.clone(),
             reservation,
             file_count,
+            dp_eod: self.recovery.dp.eod,
         })
     }
 
@@ -3415,6 +3571,7 @@ impl<'a> LtfsVolume<'a> {
         reservation: crate::scsi::reservation::ReservationKey,
     ) -> Result<()> {
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+        self.check_deferred_handle()?;
         let Some(vcr) = self.mam.read_vcr_deferred()? else {
             return Ok(());
         };
@@ -3454,7 +3611,9 @@ impl<'a> LtfsVolume<'a> {
             };
             if !same(mam.read_vci_deferred()?) {
                 crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+                self.check_deferred_handle()?;
                 mam.write_vci_deferred(&expected)?;
+                self.check_deferred_handle()?;
                 if !same(mam.read_vci_deferred()?) {
                     return Err(TapeError::ReadIntegrity("原延迟索引 VCI 回读不同"));
                 }
@@ -3467,7 +3626,8 @@ impl<'a> LtfsVolume<'a> {
         if !super::mam::vcr_matches(&current, &vcr) {
             return Err(TapeError::ReadIntegrity("延迟索引 VCR 在 VCI 更新期间改变"));
         }
-        crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)
+        crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+        self.check_deferred_handle()
     }
 
     #[cfg(all(feature = "fdb", test))]
@@ -3500,6 +3660,7 @@ impl<'a> LtfsVolume<'a> {
             || self.device.session_epoch() != state.device_epoch
             || self.device.medium_change_token() != state.medium_token
             || self.device.execution_guard() != state.execution_guard
+            || self.device.guarded_handle_id() != state.guarded_handle
             || self.committed_construct != settled.description().dp
             || (settled.description().updates_ip() && self.needs_checkpoint())
             || !self.recovery.append_ok
@@ -3518,6 +3679,7 @@ impl<'a> LtfsVolume<'a> {
         if state.device_epoch != self.device.session_epoch()
             || state.medium_token != self.device.medium_change_token()
             || state.execution_guard != self.device.execution_guard()
+            || state.guarded_handle != self.device.guarded_handle_id()
         {
             return Err(TapeError::ReadIntegrity("延迟索引结清核验期间设备状态改变"));
         }
@@ -3525,11 +3687,15 @@ impl<'a> LtfsVolume<'a> {
             state
                 .device_epoch
                 .zip(state.execution_guard)
-                .map(|(epoch, execution_guard)| CleanDeferredWitness {
-                    epoch,
-                    medium_token: state.medium_token,
-                    execution_guard,
-                })
+                .zip(state.guarded_handle)
+                .map(
+                    |((epoch, execution_guard), guarded_handle)| CleanDeferredWitness {
+                        epoch,
+                        medium_token: state.medium_token,
+                        execution_guard,
+                        guarded_handle,
+                    },
+                )
         } else {
             None
         };
@@ -4321,6 +4487,14 @@ impl<'a> LtfsVolume<'a> {
         if let Some((_, batch_bytes)) = fixed {
             self.drive.prepare_write_buffer(batch_bytes);
         }
+        #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+        let _lane = self
+            .deferred_recovery
+            .as_ref()
+            .filter(|state| state.next_group.is_some())
+            .and_then(|state| state.guarded_handle)
+            .map(|id| self.device.pin_guarded_lane(Some(id)))
+            .transpose()?;
         // 写第一个字节之前先确认自己仍是预留持有者：陈旧轮次的实例在这里就停下，什么也不落带。
         self.check_reservation_guard()?;
 
@@ -4335,6 +4509,7 @@ impl<'a> LtfsVolume<'a> {
                 session: state.device_epoch,
                 medium: state.medium_token,
                 execution: state.execution_guard,
+                guarded_handle: state.guarded_handle,
             });
         // 1. 实时核验 P1 write head，仅在位置不同或不精确时定位。
         #[cfg(feature = "fdb")]
@@ -4616,6 +4791,7 @@ impl<'a> LtfsVolume<'a> {
     #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
     pub(crate) fn require_shared_execution_capability(&self) -> Result<()> {
         if self.device.execution_guard().is_none()
+            || self.device.guarded_handle_id().is_none()
             || !self.device.supports_single_medium_mutation()
             || self.device.medium_change_token().is_none()
             || self.device.session_epoch().is_none()
@@ -4648,6 +4824,8 @@ impl<'a> LtfsVolume<'a> {
                 return Err(TapeError::ReadIntegrity("共享记录原执行权、索引或卷尾不同"));
             }
             let execution = self.device.execution_guard();
+            let guarded_handle = self.device.guarded_handle_id();
+            let _lane = self.device.pin_guarded_lane(guarded_handle)?;
             let medium_before = self
                 .device
                 .medium_change_token()
@@ -4687,6 +4865,7 @@ impl<'a> LtfsVolume<'a> {
                 || initial_medium != self.device.medium_change_token()
                 || initial_session != self.device.session_epoch()
                 || execution != self.device.execution_guard()
+                || guarded_handle != self.device.guarded_handle_id()
             {
                 return Err(TapeError::ReadIntegrity("共享记录定位核验期间执行状态改变"));
             }
@@ -4722,6 +4901,7 @@ impl<'a> LtfsVolume<'a> {
                 session: initial_session,
                 medium: initial_medium,
                 execution,
+                guarded_handle,
             };
             for record in packed.records() {
                 witness.check(self.device)?;
@@ -4767,7 +4947,12 @@ impl<'a> LtfsVolume<'a> {
         let reservation = self.shared_recovery_reservation()?;
         let medium = self.device.medium_change_token();
         let execution = self.device.execution_guard();
-        if medium.is_none() || execution.is_none() || self.device.session_epoch().is_none() {
+        let guarded_handle = self.device.guarded_handle_id();
+        if medium.is_none()
+            || execution.is_none()
+            || guarded_handle.is_none()
+            || self.device.session_epoch().is_none()
+        {
             return Err(TapeError::ReadIntegrity("共享 S4 恢复缺少介质连续性"));
         }
         let plan = pending.plan();
@@ -4807,6 +4992,7 @@ impl<'a> LtfsVolume<'a> {
             session: self.device.session_epoch(),
             medium,
             execution,
+            guarded_handle,
         };
         witness.check(self.device)?;
         self.drive.deferred_position(1, eod)?;
@@ -4842,22 +5028,16 @@ impl<'a> LtfsVolume<'a> {
     ) -> Result<(CommittedIndexConstruct, u64)> {
         let result = (|| {
             self.ensure_writable()?;
-            if self.device.execution_guard() != end.execution
-                || self.device.medium_change_token() != end.medium
-                || self.device.session_epoch() != end.session
-                || self.reservation_guard != Some(end.reservation)
+            end.check(self.device)?;
+            let _lane = self.device.pin_guarded_lane(end.guarded_handle)?;
+            if self.reservation_guard != Some(end.reservation)
                 || self.p1_write_head != end.end_block
             {
                 return Err(TapeError::ReadIntegrity("共享记录原正文屏障会话改变"));
             }
             crate::scsi::reservation::verify_holder_without_ua_retry(self.device, end.reservation)?;
             self.drive.deferred_position(1, end.end_block)?;
-            if self.device.execution_guard() != end.execution
-                || self.device.medium_change_token() != end.medium
-                || self.device.session_epoch() != end.session
-            {
-                return Err(TapeError::ReadIntegrity("共享记录 S4 核验期间执行状态改变"));
-            }
+            end.check(self.device)?;
             // Shared S4 uses the existing strict Full DP construct path.
             let result = self.commit_inner_expected(false, false, false, None, Some(end));
             self.finish_commit(result)?;
@@ -5076,13 +5256,32 @@ impl<'a> LtfsVolume<'a> {
         mut shared: Option<SharedBodyEnd>,
     ) -> std::result::Result<(), (&'static str, TapeError)> {
         let strict_shared = shared.is_some();
+        let original_handle = shared.as_ref().and_then(|w| w.guarded_handle);
+        #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+        let original_handle = original_handle.or_else(|| {
+            expected
+                .and(self.deferred_recovery.as_ref())
+                .and_then(|state| state.guarded_handle)
+        });
+        let _lane = original_handle
+            .map(|id| self.device.pin_guarded_lane(Some(id)))
+            .transpose()
+            .map_err(|e| ("guard_pre", e))?;
+        let check_lane = |stage| {
+            if original_handle.is_some() && self.device.guarded_handle_id() != original_handle {
+                return Err((stage, TapeError::ReadIntegrity("原设备执行通道已改变")));
+            }
+            Ok(())
+        };
         let check_shared = |witness: &Option<SharedBodyEnd>, stage| {
+            check_lane(stage)?;
             witness
                 .as_ref()
                 .map_or(Ok(()), |w| w.check(self.device))
                 .map_err(|e| (stage, e))
         };
         let advance_shared = |witness: &mut Option<SharedBodyEnd>, stage, opcode| {
+            check_lane(stage)?;
             witness
                 .as_mut()
                 .map_or(Ok(()), |w| w.advance(self.device, opcode))
@@ -5218,6 +5417,7 @@ impl<'a> LtfsVolume<'a> {
             if self.deferred_recovery.as_ref().is_some_and(|state| {
                 state.medium_token != self.device.medium_change_token()
                     || state.execution_guard != self.device.execution_guard()
+                    || state.guarded_handle != self.device.guarded_handle_id()
             }) {
                 return Err((
                     "opening_fm",
@@ -5281,9 +5481,11 @@ impl<'a> LtfsVolume<'a> {
             let key = self.reservation_guard.expect("checked deferred plan");
             crate::scsi::reservation::verify_holder_without_ua_retry(self.device, key)
                 .map_err(|e| ("dp_barrier", e))?;
+            check_lane("dp_barrier")?;
             self.drive
                 .deferred_body_barrier()
                 .map_err(|e| ("dp_barrier", e))?;
+            check_lane("dp_barrier")?;
             let expected_medium = self.device.medium_change_token();
             self.drive
                 .deferred_position(1, self.p1_write_head)
@@ -5297,6 +5499,7 @@ impl<'a> LtfsVolume<'a> {
                 ));
             }
         }
+        check_lane("index_partition")?;
         if checkpoint {
             if let Some(ip) = prepared_ip {
                 self.write_ip_xml(&ip, true)?;
@@ -5329,6 +5532,7 @@ impl<'a> LtfsVolume<'a> {
             "barrier",
             crate::scsi::cdb::opcode::WRITE_FILEMARKS_6,
         )?;
+        check_lane("vci")?;
         let _vcr = self
             .write_vci_all_mode(p1_index_block, checkpoint, strict, shared.as_mut())
             .map_err(|e| ("vci", e))?;
@@ -5472,6 +5676,8 @@ impl<'a> LtfsVolume<'a> {
             }
             .map_err(|e| ("index_partition", e))?;
             if strict {
+                self.check_deferred_handle()
+                    .map_err(|e| ("index_partition", e))?;
                 self.drive
                     .deferred_allow_overwrite_current(0, P1_DATA_START)
             } else {
@@ -5483,14 +5689,20 @@ impl<'a> LtfsVolume<'a> {
             self.drive
                 .deferred_position(0, P1_DATA_START)
                 .map_err(|e| ("index_partition", e))?;
+            self.check_deferred_handle()
+                .map_err(|e| ("index_partition", e))?;
             self.drive
                 .deferred_filemark(1, true)
                 .map_err(|e| ("index_partition", e))?;
             for chunk in xml.chunks(self.block_size as usize) {
+                self.check_deferred_handle()
+                    .map_err(|e| ("index_partition", e))?;
                 self.drive
                     .deferred_write_record(chunk)
                     .map_err(|e| ("index_partition", e))?;
             }
+            self.check_deferred_handle()
+                .map_err(|e| ("index_partition", e))?;
             self.drive
                 .deferred_filemark(1, false)
                 .map_err(|e| ("index_partition", e))?;
@@ -5499,6 +5711,8 @@ impl<'a> LtfsVolume<'a> {
                     0,
                     P0_INDEX_BLOCK + xml.len().div_ceil(self.block_size as usize) as u64 + 1,
                 )
+                .map_err(|e| ("index_partition", e))?;
+            self.check_deferred_handle()
                 .map_err(|e| ("index_partition", e))?;
         } else {
             self.drive

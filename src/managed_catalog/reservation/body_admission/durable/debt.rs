@@ -2243,13 +2243,14 @@ mod tests {
     #[test]
     fn ordered_body_recovery_requires_complete_tail_and_each_member_digest() {
         use crate::scsi::cdb::opcode;
-        for case in 0..7 {
+        for case in 0..8 {
             let library = SimLibrary::new(1, 2, 1);
             library
                 .insert_cartridge(SimCartridge::blank("D00006L8", 8 << 30), 0)
                 .unwrap();
             library.load_into_drive("D00006L8", 0).unwrap();
             let device = library.drive(0);
+            device.fixture_set_execution_guard(Some((4, 3)));
             mkltfs(&device, &MkltfsOptions::default()).unwrap();
             let reservation = ReservationKey::new(1, 1);
             fence(&device, reservation).unwrap();
@@ -2284,11 +2285,14 @@ mod tests {
                 }
                 _ => {}
             }
-            if case == 6 {
+            if matches!(case, 6 | 7) {
                 device.inject(crate::scsi::onboarding_test_fixture::Fault {
                     opcode: opcode::READ_6,
-                    action:
-                        crate::scsi::onboarding_test_fixture::FaultAction::InvalidateMediumEvidence,
+                    action: if case == 6 {
+                        crate::scsi::onboarding_test_fixture::FaultAction::InvalidateMediumEvidence
+                    } else {
+                        crate::scsi::onboarding_test_fixture::FaultAction::InvalidateGuardedLane
+                    },
                     after: 2,
                     remaining: 1,
                 });
@@ -2332,7 +2336,7 @@ mod tests {
             } else {
                 assert!(result.is_err());
                 assert!(!commands.contains(&opcode::WRITE_FILEMARKS_6));
-                if !matches!(case, 3 | 6) {
+                if !matches!(case, 3 | 6 | 7) {
                     assert!(!commands.contains(&opcode::READ_6));
                     assert!(!commands.contains(&opcode::LOCATE_16));
                 }
@@ -2358,6 +2362,7 @@ mod tests {
             VciUa,
             MountUa,
             IpLag,
+            IpLagLane,
         }
         for case in [
             Case::Success,
@@ -2371,6 +2376,7 @@ mod tests {
             Case::VciUa,
             Case::MountUa,
             Case::IpLag,
+            Case::IpLagLane,
         ] {
             let library = SimLibrary::new(1, 2, 1);
             library
@@ -2378,6 +2384,9 @@ mod tests {
                 .unwrap();
             library.load_into_drive("D00004L8", 0).unwrap();
             let device = library.drive(0);
+            if case == Case::IpLagLane {
+                device.fixture_set_execution_guard(Some((4, 3)));
+            }
             mkltfs(&device, &MkltfsOptions::default()).unwrap();
             let reservation = ReservationKey::new(1, 1);
             fence(&device, reservation).unwrap();
@@ -2540,7 +2549,7 @@ mod tests {
                 assert_eq!(volume.recovery().dp.eod, admission.end_block);
                 continue;
             }
-            if case == Case::IpLag {
+            if matches!(case, Case::IpLag | Case::IpLagLane) {
                 device.inject(Fault {
                     opcode: crate::scsi::cdb::opcode::LOCATE_16,
                     action: FaultAction::CheckCondition {
@@ -2565,6 +2574,44 @@ mod tests {
                     plan.description().clone(),
                     takeover,
                 );
+                if case == Case::IpLagLane {
+                    use crate::scsi::cdb::opcode;
+                    device.inject(Fault {
+                        opcode: opcode::READ_6,
+                        action: FaultAction::InvalidateGuardedLane,
+                        after: 2,
+                        remaining: 1,
+                    });
+                    let before_commands = device.command_log().len();
+                    assert!(
+                        volume
+                            .recover_completed_deferred_checkpoint(&recorded)
+                            .is_err()
+                    );
+                    assert!(device.command_log()[before_commands..].iter().all(
+                        |command| !matches!(
+                            *command,
+                            opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
+                        )
+                    ));
+                    drop(volume);
+                    let replacement = library.drive(0);
+                    replacement.fixture_set_execution_guard(Some((4, 3)));
+                    let mut recovered =
+                        LtfsVolume::mount_for_deferred_recovery(&replacement, takeover).unwrap();
+                    assert_eq!(
+                        recovered
+                            .recover_completed_deferred_checkpoint(&recorded)
+                            .unwrap()
+                            .description(),
+                        plan.description()
+                    );
+                    assert_eq!(
+                        library.cartridge("D00004L8").unwrap().partitions[1].objects,
+                        before.partitions[1].objects
+                    );
+                    continue;
+                }
                 let receipt = volume
                     .recover_completed_deferred_checkpoint(&recorded)
                     .unwrap();

@@ -259,12 +259,22 @@ impl LibState {
 pub enum FaultAction {
     /// Shared medium evidence changes while the original read succeeds.
     InvalidateMediumEvidence,
+    /// The original read succeeds after loss of local lane continuity.
+    InvalidateGuardedLane,
     GoodShort(usize),
     /// 返回 CHECK CONDITION 与指定 sense。
     CheckCondition {
         sense_key: u8,
         asc: u8,
         ascq: u8,
+    },
+    /// Inject a reported SG residual alongside a CHECK CONDITION. The return is
+    /// a fault response, without modeled medium mutation.
+    SgCheckCondition {
+        sense_key: u8,
+        asc: u8,
+        ascq: u8,
+        residual: i32,
     },
     /// 返回 `TapeError::ScsiHost`。
     HostError(u16),
@@ -469,8 +479,13 @@ impl SimLibrary {
             target: Target::Changer,
             initiator,
             faults: Mutex::new(Vec::new()),
-            log: Mutex::new(Vec::new()),
+            log: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(test)]
+            timing: Mutex::new(None),
             session_epoch: std::sync::atomic::AtomicU64::new(0),
+            handle_id: uuid::Uuid::new_v4(),
+            handle_continuous: std::sync::atomic::AtomicBool::new(true),
+            pinned_lane: std::sync::atomic::AtomicUsize::new(0),
             completed_mutation: Mutex::new(None),
             execution_guard: Mutex::new(None),
             identity: "sim:changer".to_string(),
@@ -489,8 +504,13 @@ impl SimLibrary {
             target: Target::Drive(idx),
             initiator,
             faults: Mutex::new(Vec::new()),
-            log: Mutex::new(Vec::new()),
+            log: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(test)]
+            timing: Mutex::new(None),
             session_epoch: std::sync::atomic::AtomicU64::new(0),
+            handle_id: uuid::Uuid::new_v4(),
+            handle_continuous: std::sync::atomic::AtomicBool::new(true),
+            pinned_lane: std::sync::atomic::AtomicUsize::new(0),
             completed_mutation: Mutex::new(None),
             execution_guard: Mutex::new(None),
             identity: format!("sim:drive{}@i{}", idx, initiator),
@@ -624,11 +644,38 @@ pub struct SimTransport {
     target: Target,
     initiator: u32,
     faults: Mutex<Vec<Fault>>,
-    log: Mutex<Vec<u8>>,
+    log: Arc<Mutex<Vec<u8>>>,
+    #[cfg(test)]
+    timing: Mutex<Option<(std::time::Instant, Vec<SimCommandTiming>)>>,
     session_epoch: std::sync::atomic::AtomicU64,
+    handle_id: uuid::Uuid,
+    handle_continuous: std::sync::atomic::AtomicBool,
+    pinned_lane: std::sync::atomic::AtomicUsize,
     completed_mutation: Mutex<Option<CompletedMediumMutation>>,
     execution_guard: Mutex<Option<(u64, usize)>>,
     identity: String,
+}
+
+/// Optional command timing for isolated simulator acceptance.
+#[cfg(test)]
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct SimCommandTiming {
+    pub cdb: Vec<u8>,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub requested_bytes: usize,
+    pub direction: SimTransferDirection,
+    pub transferred_bytes: Option<usize>,
+    pub status: Option<u8>,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SimTransferDirection {
+    ToDevice,
+    FromDevice,
+    None,
 }
 
 impl SimTransport {
@@ -685,6 +732,21 @@ impl SimTransport {
         self.log.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn start_timing(&self, origin: std::time::Instant) {
+        *self.timing.lock().unwrap() = Some((origin, Vec::new()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_timing(&self) -> Vec<SimCommandTiming> {
+        self.timing.lock().unwrap().take().unwrap().1
+    }
+
+    #[cfg(all(test, feature = "hardware-fault-tests"))]
+    pub(crate) fn fixture_command_log_handle(&self) -> Arc<Mutex<Vec<u8>>> {
+        self.log.clone()
+    }
+
     fn take_fault(&self, op: u8) -> Option<FaultAction> {
         let mut faults = self.faults.lock().unwrap_or_else(|e| e.into_inner());
         let idx = faults.iter().position(|f| f.opcode == op)?;
@@ -714,7 +776,31 @@ impl SimTransport {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) = None;
         }
+        #[cfg(test)]
+        let start = std::time::Instant::now();
+        #[cfg(test)]
+        let (direction, requested_bytes) = match (data_in, data_out.as_deref()) {
+            (Some(bytes), None) => (SimTransferDirection::ToDevice, bytes.len()),
+            (None, Some(bytes)) => (SimTransferDirection::FromDevice, bytes.len()),
+            (None, None) => (SimTransferDirection::None, 0),
+            (Some(_), Some(_)) => unreachable!("simulator transport is unidirectional"),
+        };
         let result = self.dispatch_inner(cdb, data_in, data_out);
+        #[cfg(test)]
+        {
+            let end = std::time::Instant::now();
+            if let Some((origin, events)) = self.timing.lock().unwrap().as_mut() {
+                events.push(SimCommandTiming {
+                    cdb: cdb.to_vec(),
+                    start_ns: start.duration_since(*origin).as_nanos() as u64,
+                    end_ns: end.duration_since(*origin).as_nanos() as u64,
+                    requested_bytes,
+                    direction,
+                    transferred_bytes: result.as_ref().ok().map(|r| r.transferred),
+                    status: result.as_ref().ok().map(|r| r.status),
+                });
+            }
+        }
         if result.as_ref().is_err()
             || result.as_ref().is_ok_and(|r| r.status != 0)
             || crate::scsi::transport::changes_session(cdb)
@@ -735,6 +821,11 @@ impl SimTransport {
             expected: 1,
             actual: 0,
         })?;
+        if self.pinned_lane.load(std::sync::atomic::Ordering::Acquire) != 0
+            && self.guarded_handle_id().is_none()
+        {
+            return Err(TapeError::ReadIntegrity("模拟设备执行通道已改变，禁止发令"));
+        }
         self.log.lock().unwrap_or_else(|e| e.into_inner()).push(op);
         #[cfg(all(test, feature = "fdb"))]
         if matches!(self.target, Target::Changer) && op == opcode::MOVE_MEDIUM {
@@ -743,6 +834,9 @@ impl SimTransport {
         if let Some(action) = self.take_fault(op) {
             if matches!(&action, FaultAction::InvalidateMediumEvidence) {
                 lock(&self.lib).invalidate_change_evidence();
+            } else if matches!(&action, FaultAction::InvalidateGuardedLane) {
+                self.handle_continuous
+                    .store(false, std::sync::atomic::Ordering::Release);
             } else {
                 if changes_content(cdb, data_in)
                     || matches!(
@@ -750,6 +844,7 @@ impl SimTransport {
                         FaultAction::HostError(_)
                             | FaultAction::Busy
                             | FaultAction::CheckCondition { sense_key: 6, .. }
+                            | FaultAction::SgCheckCondition { sense_key: 6, .. }
                     )
                 {
                     lock(&self.lib).invalidate_change_evidence();
@@ -766,6 +861,26 @@ impl SimTransport {
                         0,
                         &self.identity,
                     ),
+                    FaultAction::SgCheckCondition {
+                        sense_key,
+                        asc,
+                        ascq,
+                        residual,
+                    } => {
+                        let raw = sense_bytes(sense_key, asc, ascq);
+                        let hdr = crate::scsi::sg_io::SgIoHdr {
+                            status: 2,
+                            driver_status: 8,
+                            dxfer_len: data_in.map_or_else(
+                                || data_out.as_ref().map_or(0, |bytes| bytes.len()),
+                                |bytes| bytes.len(),
+                            ) as u32,
+                            resid: residual,
+                            sb_len_wr: raw.len() as u8,
+                            ..Default::default()
+                        };
+                        crate::scsi::device::decode_completion(cdb, &hdr, &raw, &self.identity)
+                    }
                     FaultAction::GoodShort(transferred) => finish_command(
                         0,
                         SenseInfo::from_bytes(&[]),
@@ -773,7 +888,7 @@ impl SimTransport {
                         0,
                         &self.identity,
                     ),
-                    FaultAction::InvalidateMediumEvidence => {
+                    FaultAction::InvalidateMediumEvidence | FaultAction::InvalidateGuardedLane => {
                         unreachable!("handled before fault return")
                     }
                     FaultAction::HostError(h) => Err(TapeError::ScsiHost(h)),
@@ -837,6 +952,22 @@ impl SimTransport {
 }
 
 impl ScsiTransport for SimTransport {
+    fn pin_guarded_lane(
+        &self,
+        expected: Option<uuid::Uuid>,
+    ) -> Result<super::transport::GuardedLaneScope<'_>> {
+        if expected != self.guarded_handle_id() {
+            return Err(TapeError::ReadIntegrity("模拟设备执行通道已改变"));
+        }
+        Ok(super::transport::GuardedLaneScope::new(&self.pinned_lane))
+    }
+
+    fn guarded_handle_id(&self) -> Option<uuid::Uuid> {
+        self.handle_continuous
+            .load(std::sync::atomic::Ordering::Acquire)
+            .then_some(self.handle_id)
+    }
+
     fn execution_guard(&self) -> Option<(u64, usize)> {
         *self
             .execution_guard
@@ -2034,6 +2165,30 @@ mod tests {
         lib.load_into_drive("T00001L8", 0).unwrap();
         let dev = lib.drive(0);
         (lib, dev)
+    }
+
+    #[test]
+    fn command_timing_records_requested_length_and_direction() {
+        use SimTransferDirection::{FromDevice, ToDevice};
+        let (_lib, dev) = one_drive();
+        dev.start_timing(std::time::Instant::now());
+        dev.execute_write(&cdb::write_6(false, 3), b"abc", 0)
+            .unwrap();
+        dev.execute_no_data(&cdb::rewind(), 0).unwrap();
+        let mut output = [0; 3];
+        dev.execute_read(&cdb::read_6(false, 3), &mut output, 0)
+            .unwrap();
+        assert_eq!(&output, b"abc");
+        let commands = dev.finish_timing();
+        assert_eq!(commands.len(), 3);
+        assert_eq!(commands[0].direction, ToDevice);
+        assert_eq!(commands[0].requested_bytes, 3);
+        assert_eq!(commands[1].direction, SimTransferDirection::None);
+        assert_eq!(commands[1].requested_bytes, 0);
+        assert_eq!(commands[2].direction, FromDevice);
+        assert_eq!(commands[2].requested_bytes, 3);
+        assert_eq!(commands[2].transferred_bytes, Some(3));
+        assert!(commands.iter().all(|command| command.status == Some(0)));
     }
 
     #[cfg(feature = "fdb")]

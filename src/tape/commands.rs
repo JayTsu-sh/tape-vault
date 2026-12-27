@@ -207,11 +207,11 @@ impl<'a> TapeDrive<'a> {
             self.device
                 .execute_read(&cdb::read_6(false, buf.len() as u32), buf, 120_000)?;
         let sense = &result.sense;
-        if result.status == 2 && !sense.eom {
+        if result.status == 2 && !sense.eom && result.valid_transfer_count() {
             if sense.filemark
                 && !sense.ili
                 && matches!(sense.current_condition(), Some((0, 0, 0 | 1)))
-                && result.transferred <= buf.len()
+                && result.transferred == 0
             {
                 return Ok(0);
             }
@@ -1155,7 +1155,11 @@ pub(crate) fn require_strict_deferred_response(
 ) -> Result<()> {
     let sense = &result.sense;
     let clean = sense.received_len() == 0 || sense.current_condition() == Some((0, 0, 0));
+    // SG may normalize an invalid negative residual into a full transfer on
+    // the generic READ path. A strict device position or body proof requires
+    // a valid raw byte count, including after a GOOD response.
     if !clean
+        || !result.valid_transfer_count()
         || sense.ili
         || sense.filemark
         || sense.eom
@@ -1291,6 +1295,34 @@ mod monitor_response_tests {
         fn identity(&self) -> &str {
             "monitor-reply"
         }
+    }
+
+    #[test]
+    fn strict_position_rejects_normalized_negative_sg_residual() {
+        struct Position;
+        impl ScsiTransport for Position {
+            fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+                panic!("position verification is read-only")
+            }
+            fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+                panic!("position verification is read-only")
+            }
+            fn execute_read(&self, cdb: &[u8], out: &mut [u8], _: u32) -> Result<ScsiResult> {
+                assert_eq!(cdb, crate::scsi::cdb::read_position());
+                // An apparently valid position, but the SG byte count is invalid.
+                out[1] = 1;
+                let hdr = crate::scsi::sg_io::SgIoHdr {
+                    dxfer_len: out.len() as u32,
+                    resid: -1,
+                    ..Default::default()
+                };
+                crate::scsi::device::decode_completion(cdb, &hdr, &[], "test:position")
+            }
+            fn identity(&self) -> &str {
+                "test:position"
+            }
+        }
+        assert!(TapeDrive::new(&Position).deferred_position(1, 0).is_err());
     }
 
     #[test]
