@@ -2,7 +2,7 @@
 use super::*;
 use uuid::Uuid;
 
-fn known_query(request: &Request, allowed: &[&str]) -> Result<(), Box<Response>> {
+pub(super) fn known_query(request: &Request, allowed: &[&str]) -> Result<(), Box<Response>> {
     for part in request
         .uri()
         .query()

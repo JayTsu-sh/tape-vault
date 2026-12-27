@@ -744,3 +744,115 @@ fn metadata_route_cache_miss_obeys_admin_budget() {
             server.abort();
         });
 }
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，仅使用 loopback HTTP 和 FDB，不访问设备"]
+fn library_tasks_read_original_receipts_without_device_ownership() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+            let ns = Uuid::new_v4();
+            let serial = format!("TASK-{ns}");
+            let drive = format!("DRIVE-{ns}");
+            let route = catalog
+                .onboard_test_library_with_drives(&serial, ns, &[&drive])
+                .await
+                .unwrap();
+            let operation = Uuid::new_v4();
+            catalog
+                .begin_drive_ha_release(&serial, route, operation)
+                .await
+                .unwrap();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let app = metadata_only_router(catalog.clone(), BTreeMap::new());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let (code, list) = request(
+                &address,
+                &format!("/admin/libraries/{serial}/lifecycle-tasks"),
+                None,
+            )
+            .await;
+            assert_eq!(code, 200, "{list}");
+            let items = list["items"].as_array().unwrap();
+            assert_eq!(items.len(), 2, "{list}");
+            let handoff = format!("/admin/library-tasks/handoff:{serial}:{ns}:{operation}");
+            let (code, mut shown) = request(&address, &handoff, None).await;
+            assert_eq!(code, 200, "{shown}");
+            assert_eq!(shown, items[1]);
+            let (code, onboard) = request(
+                &address,
+                &format!("/admin/library-tasks/onboard:{serial}:{ns}"),
+                None,
+            )
+            .await;
+            assert_eq!(code, 200, "{onboard}");
+            assert_eq!(onboard, items[0]);
+            assert_eq!(
+                request(
+                    &address,
+                    &format!("/admin/library-tasks/onboard:{serial}:{}", Uuid::new_v4()),
+                    None
+                )
+                .await
+                .0,
+                404
+            );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let scoped = listener.local_addr().unwrap().to_string();
+            let app = metadata_only_scoped_router(
+                catalog,
+                BTreeMap::from([(serial.clone(), route)]),
+                Some(serial.clone()),
+            );
+            let scoped_server =
+                tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let (code, original) = request(
+                &scoped,
+                &format!("/libraries/{serial}/admin/library/handoffs/{operation}"),
+                Some(&ns.to_string()),
+            )
+            .await;
+            assert_eq!(code, 200, "{original}");
+            assert_eq!(request(&scoped, &handoff, None).await.0, 200);
+            let other = format!(
+                "/admin/library-tasks/handoff:{serial}:{}:{operation}",
+                Uuid::new_v4()
+            );
+            assert_eq!(request(&scoped, &other, None).await.0, 404);
+            shown.as_object_mut().unwrap().remove("task_id");
+            shown.as_object_mut().unwrap().remove("kind");
+            assert_eq!(shown, original);
+            scoped_server.abort();
+
+            // Simulate a detached catalog route, preserving the original receipt.
+            let db = foundationdb::Database::new(Some(&cluster)).unwrap();
+            let tr = db.create_trx().unwrap();
+            let mut active_key = b"tape-rs/catalog/22/A/".to_vec();
+            active_key.extend_from_slice(serial.as_bytes());
+            active_key.extend_from_slice(b"\0\0");
+            assert!(tr.get(&active_key, false).await.unwrap().is_some());
+            tr.clear(&active_key);
+            tr.commit().await.unwrap();
+            let (code, history) = request(&address, &handoff, None).await;
+            assert_eq!(code, 200, "{history}");
+            assert_eq!(history, items[1]);
+            let (code, detached) = request(
+                &address,
+                &format!("/admin/libraries/{serial}/lifecycle-tasks"),
+                None,
+            )
+            .await;
+            assert_eq!(code, 200, "{detached}");
+            assert_eq!(detached["items"], list["items"]);
+            assert_eq!(detached["active_management"], false);
+            server.abort();
+        });
+}

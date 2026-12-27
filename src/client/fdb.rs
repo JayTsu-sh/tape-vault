@@ -15,6 +15,7 @@ pub use ie_door::{IntakeCheckpoint, PreparedIntake, ReturnCheckpoint};
 mod inventory;
 mod library_handoff;
 mod library_onboard;
+mod library_tasks;
 pub use library_onboard::LibraryOnboardOptions;
 mod listing;
 mod logical_libraries;

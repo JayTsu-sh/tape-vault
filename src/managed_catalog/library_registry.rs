@@ -1519,6 +1519,24 @@ impl ManagedCatalog {
             .map_err(CatalogError::from)?
     }
 
+    /// Metadata queries can identify a registered directory even if device models
+    /// are still incomplete and the library cannot be attached to an executor.
+    pub(crate) async fn registered_library_namespace(&self, serial: &str) -> Result<Option<Uuid>> {
+        control::validate_physical_serial(serial)?;
+        let tr = self.db.create_trx()?;
+        tr.get(&library_key(serial), false)
+            .await?
+            .as_deref()
+            .map(|raw| {
+                let library = decode_library_scope(raw)?;
+                if library.changer_serial != serial {
+                    return Err(CatalogError::Corrupt("受管物理带库登记与序列号不符"));
+                }
+                Ok(library.namespace)
+            })
+            .transpose()
+    }
+
     /// Load a single managed physical library together with its active FDB route
     /// in one consistent read transaction.
     pub async fn get_active_managed_library(

@@ -85,13 +85,39 @@ pub(in crate::managed_catalog) async fn read_at(
     let Some(raw) = tr.get(&key, false).await? else {
         return Ok(None);
     };
-    let value: LibraryHandoff =
-        serde_json::from_slice(&raw).map_err(|_| CatalogError::Corrupt("带库交还记录损坏"))?;
-    let release_key = ReservationKey(value.release_key);
-    let missing_previous_claim = value.release_key == 0
+    let value = decode_handoff(&raw)?;
+    let missing_previous_claim = native_receipt_without_previous_claim(&value)
+        && drive::native_activation_at(tr, ns, serial, &value.devices).await?;
+    validate_handoff(&value, ns, serial, operation, missing_previous_claim)?;
+    if operation.is_none()
+        && tr
+            .get(&receipt_key(ns, serial, value.operation), false)
+            .await?
+            .as_deref()
+            != Some(raw.as_ref())
+    {
+        return Err(CatalogError::Corrupt("当前带库交还状态与原回执不一致"));
+    }
+    Ok(Some(value))
+}
+fn decode_handoff(raw: &[u8]) -> Result<LibraryHandoff> {
+    serde_json::from_slice(raw).map_err(|_| CatalogError::Corrupt("带库交还记录损坏"))
+}
+
+fn native_receipt_without_previous_claim(value: &LibraryHandoff) -> bool {
+    value.release_key == 0
         && !value.release_retry_used
         && (value.attempt_key.is_some() || value.owner_epoch == 0)
-        && drive::native_activation_at(tr, ns, serial, &value.devices).await?;
+}
+
+fn validate_handoff(
+    value: &LibraryHandoff,
+    ns: Uuid,
+    serial: &str,
+    operation: Option<Uuid>,
+    missing_previous_claim: bool,
+) -> Result<()> {
+    let release_key = ReservationKey(value.release_key);
     if value.library_serial != serial
         || value.namespace != ns
         || value.operation.is_nil()
@@ -130,16 +156,26 @@ pub(in crate::managed_catalog) async fn read_at(
     {
         return Err(CatalogError::Corrupt("带库交还记录与原始身份不符"));
     }
-    if operation.is_none()
-        && tr
-            .get(&receipt_key(ns, serial, value.operation), false)
-            .await?
-            .as_deref()
-            != Some(raw.as_ref())
-    {
-        return Err(CatalogError::Corrupt("当前带库交还状态与原回执不一致"));
-    }
-    Ok(Some(value))
+    Ok(())
+}
+
+fn decode_historical_handoff(
+    raw: &[u8],
+    namespace: Uuid,
+    serial: &str,
+    operation: Uuid,
+) -> Result<LibraryHandoff> {
+    let value = decode_handoff(raw)?;
+    // A native receipt can be recorded before any device claim exists. Its historical
+    // shape is independent of the active route required by the execution reader.
+    validate_handoff(
+        &value,
+        namespace,
+        serial,
+        Some(operation),
+        native_receipt_without_previous_claim(&value),
+    )?;
+    Ok(value)
 }
 
 fn save(tr: &Transaction, value: &LibraryHandoff) {
@@ -497,6 +533,60 @@ impl ManagedCatalog {
             require_protected_route(&tr, serial).await?;
         }
         Ok(receipt)
+    }
+
+    /// A historical receipt is keyed by its original catalog and operation.
+    pub(crate) async fn library_handoff_receipt(
+        &self,
+        serial: &str,
+        namespace: Uuid,
+        operation: Uuid,
+    ) -> Result<Option<LibraryHandoff>> {
+        let tr = self.db.create_trx()?;
+        let raw = tr
+            .get(&receipt_key(namespace, serial, operation), false)
+            .await?;
+        raw.as_deref()
+            .map(|raw| decode_historical_handoff(raw, namespace, serial, operation))
+            .transpose()
+    }
+
+    pub(crate) async fn library_handoff_receipts(
+        &self,
+        serial: &str,
+        namespace: Uuid,
+        after: Option<&[u8]>,
+    ) -> Result<Page<LibraryHandoff>> {
+        let prefix = state_key(namespace, serial);
+        if after.is_some_and(|key| !key.starts_with(&prefix)) {
+            return Err(CatalogError::Invalid("交还任务游标与原带库或目录不符"));
+        }
+        let tr = self.db.create_trx()?;
+        let page = read_page(&tr, &prefix, after, 64, false).await?;
+        // Scan bounded storage pages, with a smaller cap on full receipts in each HTTP response.
+        let mut receipts = Vec::new();
+        let mut last_receipt_key = None;
+        let mut next = page.next;
+        for (key, raw) in page.items {
+            // A bare key stores current state. Longer suffixes store per-volume evidence.
+            if key.len() != prefix.len() + 16 {
+                continue;
+            }
+            if receipts.len() == 4 {
+                next = last_receipt_key;
+                break;
+            }
+            let operation = Uuid::from_slice(&key[prefix.len()..])
+                .map_err(|_| CatalogError::Corrupt("带库交还操作键无效"))?;
+            receipts.push(decode_historical_handoff(
+                &raw, namespace, serial, operation,
+            )?);
+            last_receipt_key = Some(key);
+        }
+        Ok(Page {
+            items: receipts,
+            next,
+        })
     }
 
     pub(crate) async fn begin_library_handoff(

@@ -12,6 +12,7 @@ mod reading;
 mod rename;
 mod table;
 mod tape_import;
+mod task_query;
 
 #[derive(Parser)]
 #[command(name = "ltfsctl", about = "ltfsd 客户端")]
@@ -1114,42 +1115,7 @@ fn main() {
                 let client = tape_rs::client::fdb::FdbClient::new(args.endpoints.clone())?;
                 match cmd {
                     TaskCmd::List => {
-                        let libraries = if let Some(serial) = args.library.as_deref() {
-                            vec![serial.to_owned()]
-                        } else {
-                            c.libraries()?["items"]
-                                .as_array()
-                                .ok_or("带库列表无效")?
-                                .iter()
-                                .map(|row| {
-                                    row["library_serial"]
-                                        .as_str()
-                                        .map(str::to_owned)
-                                        .ok_or("带库序列号缺失")
-                                })
-                                .collect::<std::result::Result<Vec<_>, _>>()?
-                        };
-                        let mut items = Vec::new();
-                        for serial in libraries {
-                            let context = client.management_context(&serial)?;
-                            let namespace = context["namespace"].as_str().ok_or("namespace缺失")?;
-                            let mut after = None;
-                            loop {
-                                let page =
-                                    client.management_page(&serial, namespace, after.as_deref())?;
-                                for record in page["items"].as_array().ok_or("任务清单无效")?
-                                {
-                                    let mut row = record.clone();
-                                    row["task_id"]=serde_json::json!(tape_rs::management_task_id::ManagementTaskId::from_receipt(record)?.to_string());
-                                    items.push(row);
-                                }
-                                after = page["next"].as_str().map(str::to_owned);
-                                if after.is_none() {
-                                    break;
-                                }
-                            }
-                        }
-                        print_json(serde_json::json!({"version":1,"items":items}));
+                        print_json(task_query::list(&client, &mut c, args.library.as_deref())?)
                     }
                     command => {
                         let (text, item, cancel) = match command {
@@ -1174,6 +1140,21 @@ fn main() {
                         }
                         if item.is_some() {
                             return Err("--item 只用于 MOVE 批次任务".into());
+                        }
+                        if tape_rs::library_task_id::LibraryTaskId::has_prefix(&text) {
+                            let id = text.parse::<tape_rs::library_task_id::LibraryTaskId>()?;
+                            if args
+                                .library
+                                .as_ref()
+                                .is_some_and(|serial| serial != &id.serial)
+                            {
+                                return Err("任务号与显式带库不符".into());
+                            }
+                            if cancel {
+                                return Err("带库生命周期任务只支持查询".into());
+                            }
+                            print_json(client.library_task(&id)?.ok_or("带库生命周期任务不存在")?);
+                            return Ok(());
                         }
                         let id = text.parse::<tape_rs::management_task_id::ManagementTaskId>()?;
                         if args
