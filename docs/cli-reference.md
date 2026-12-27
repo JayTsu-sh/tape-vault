@@ -275,7 +275,7 @@ ctl tape move TAPE001L8 -l LIBRARY_SERIAL -L ieslot \
   --request /var/lib/tape-client/move-ie.json
 ```
 
-上述为未分池带；已分池带必须附加所属 `-p POOL`。去 I/E 前已分池带须先设为 offline，策略操作见下一节。
+归槽时，`-l` 可填写物理带库序列号或逻辑带库 UUID。介质和驱动器尚未划分时，使用物理带库序列号并省略 `--logical-library`。已划分资源可以使用所属逻辑带库 UUID，或同时传入物理序列号和 `--logical-library UUID`。上述为未分池带；已分池带必须附加所属 `-p POOL`。去 I/E 前已分池带须先设为 offline，策略操作见下一节。
 
 `homeslot` 回到可信原存储槽，`ieslot` 移到可用 I/E 槽，不接受任意整数槽地址。执行前核验条码、实际位置、address map、home、目的槽空闲及当前所有权；已知 home 被占、无效或来源冲突时拒绝。move 不隐式分池或导入目录；从驱动器移出可能先执行正常关闭和退带。
 

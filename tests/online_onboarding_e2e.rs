@@ -6241,6 +6241,49 @@ async fn exercise_preloaded_home_return(unload_fails: bool) {
     )
     .await;
     assert_eq!(status, 201, "{created}");
+    // The CLI resolves this logical UUID to its physical library.
+    let request_path = cluster.root.join("logical-homeslot-request.json");
+    let logical_selector = logical.to_string();
+    let output = tokio::task::spawn_blocking({
+        let request_path = request_path.clone();
+        let logical_selector = logical_selector.clone();
+        move || {
+            std::process::Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+                .args(["-e", &addr.to_string(), "-l", &logical_selector])
+                .args(["tape", "move", barcode, "-L", "homeslot", "--request"])
+                .arg(request_path)
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let saved_move: Value =
+        serde_json::from_reader(std::fs::File::open(&request_path).unwrap()).unwrap();
+    assert_eq!(saved_move["library"], serial);
+    assert_eq!(saved_move["change"]["logical_library"], logical_selector);
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+            .args(["-e", &addr.to_string(), "-l", &logical_selector])
+            .args(["tape", "move", "--request"])
+            .arg(request_path)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
     let pool = Uuid::new_v4();
     let logical_header = logical.to_string();
     let scoped = [
