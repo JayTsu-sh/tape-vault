@@ -544,7 +544,7 @@ impl CopyLayoutBinding {
         source: &reservation::DeferredBodySource,
     ) -> Result<(Self, BodyLayout<'static>)> {
         let receipt = &source.receipt;
-        let partition = source.extent.partition;
+        let partition = source.partition;
         let index_partition = match partition {
             'a' => 'b',
             'b' => 'a',
@@ -556,7 +556,7 @@ impl CopyLayoutBinding {
             receipt.size,
             source.block_size,
             [index_partition, partition],
-            vec![source.extent.clone()],
+            source.extents.clone(),
         )?;
         let binding = Self {
             namespace: receipt.namespace,
@@ -617,12 +617,13 @@ impl CopyLayoutBinding {
                 if *proof == [0; 32]
                     || *request_epoch == 0
                     || operation.is_nil()
-                    || self.length == 0
                     || !matches!(self.content_digest, ContentDigest::Sha256(_))
+                    || (self.length == 0
+                        && self.content_digest != ContentDigest::Sha256(Sha256::digest([]).into()))
                     || Some(digest_pages.len())
                         != range_checksums::deferred_digest_page_count(self.length)
                     || digest_pages.iter().any(|hash| *hash == [0; 32])
-                    || self.manifest.extents != 1
+                    || self.manifest.extents != u32::from(self.length != 0)
                     || self.path == "/"
                     || self.path.starts_with("//")
                 {

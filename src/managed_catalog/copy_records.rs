@@ -173,8 +173,10 @@ fn validate(copy: &PhysicalCopy) -> Result<()> {
             || copy.volume_scan_id.is_nil()
             || copy.volume_generation != 0
             || copy.media.is_some()
-            || copy.size == 0
             || !matches!(copy.content_digest, ContentDigest::Sha256(_))
+            || (copy.size == 0
+                && copy.content_digest
+                    != ContentDigest::Sha256(<sha2::Sha256 as sha2::Digest>::digest([]).into()))
         {
             return Err(CatalogError::Corrupt(
                 "延迟正文副本不得声明物理索引代次或原生介质来源",

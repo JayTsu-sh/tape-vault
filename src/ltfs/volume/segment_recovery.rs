@@ -13,10 +13,32 @@ impl LtfsVolume<'_> {
         key: ReservationKey,
         start: u64,
         length: u64,
+        consume: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let block_size = u64::from(self.block_size);
+        let records = length.div_ceil(block_size);
+        self.inspect_body_records(
+            baseline,
+            key,
+            start,
+            records,
+            (0..records).map(|record| (length - record * block_size).min(block_size) as usize),
+            consume,
+        )
+    }
+
+    /// The group supplies exact record lengths from its immutable admissions.
+    /// Short records at member boundaries never stand for padded full blocks.
+    pub(crate) fn inspect_body_records(
+        &self,
+        baseline: crate::managed_catalog::ActiveIndexIdentity,
+        key: ReservationKey,
+        start: u64,
+        records: u64,
+        mut lengths: impl Iterator<Item = usize>,
         mut consume: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         let refuse = || TapeError::ReadIntegrity("续传前缀的执行权、物理基线或实际尾部不一致");
-        let records = length.div_ceil(u64::from(self.block_size));
         let end = start.checked_add(records).ok_or_else(refuse)?;
         let (_, _, medium, lane) = self.deferred_mount.ok_or_else(refuse)?;
         let guard = self.device.execution_guard().ok_or_else(refuse)?;
@@ -75,14 +97,18 @@ impl LtfsVolume<'_> {
         self.drive.deferred_position(1, start)?;
         let mut block = crate::scsi::buffer::TransferBuffer::try_new(self.block_size as usize)
             .map_err(|_| TapeError::NotReady("无法分配前缀核验缓冲".into()))?;
-        let mut remaining = length;
         for record in start..end {
-            let used = remaining.min(u64::from(self.block_size)) as usize;
+            let used = lengths
+                .next()
+                .filter(|used| *used > 0 && *used <= self.block_size as usize)
+                .ok_or_else(refuse)?;
             self.drive
                 .deferred_read_record(&mut block.as_mut_slice()[..used])?;
             self.drive.deferred_position(1, record + 1)?;
             consume(&block.as_slice()[..used])?;
-            remaining -= used as u64;
+        }
+        if lengths.next().is_some() {
+            return Err(refuse());
         }
         self.drive.deferred_locate(1, None)?;
         self.drive.deferred_position(1, end)?;

@@ -21,10 +21,6 @@ pub(super) fn deferred_request_selected(volume: uuid::Uuid, request: &ActiveFile
         && (crate::daemon::media_write::deferred_experiment_enabled(volume)
             || request.parent_path == b"/")
         && request.expected_version.is_none()
-        && request.expected_size != 0
-        && request
-            .expected_size
-            .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
         && request.expected_size <= crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
         && matches!(
             request.expected_digest,
@@ -1359,12 +1355,10 @@ impl Worker {
                         .all(|&index| writes[index].queue.independent);
             for upload in uploads {
                 if !deferred_request_selected(upload.intent.volume_id, &upload.intent.request())
-                    || !crate::managed_catalog::BodyAppendAdmission::eligible(&upload.intent)
+                    || !crate::managed_catalog::BodyAppendAdmission::eligible_deferred(
+                        &upload.intent,
+                    )
                     || upload.intent.expected_size > crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
-                    || !upload
-                        .intent
-                        .expected_size
-                        .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
                     || control
                         .catalog
                         .has_s3_upload_parents(&upload.intent.request())

@@ -117,9 +117,10 @@ impl DurableBodyEvidence {
         if intent.volume_id != volume
             || !matches_receipt(intent, &receipt)
             || receipt.owner_epoch != intent.owner_epoch
-            || !intent
-                .expected_size
-                .is_multiple_of(u64::from(admission.block_size))
+            || (!admission.is_deferred()
+                && !intent
+                    .expected_size
+                    .is_multiple_of(u64::from(admission.block_size)))
         {
             return Err(corrupt());
         }
@@ -277,7 +278,8 @@ pub(in crate::managed_catalog) struct DeferredBodySource {
     pub(in crate::managed_catalog) baseline: ActiveIndexIdentity,
     pub(in crate::managed_catalog) path: String,
     pub(in crate::managed_catalog) block_size: u32,
-    pub(in crate::managed_catalog) extent: Extent,
+    pub(in crate::managed_catalog) partition: char,
+    pub(in crate::managed_catalog) extents: Vec<Extent>,
     pub(in crate::managed_catalog) proof: [u8; 32],
     pub(in crate::managed_catalog) digest_pages: Vec<[u8; 32]>,
 }
@@ -290,13 +292,8 @@ impl DeferredBodySource {
             baseline: admission.index,
             path: admission.original.ltfs_path()?,
             block_size: admission.block_size,
-            extent: Extent {
-                partition: admission.partition,
-                start_block: admission.start_block,
-                byte_offset: 0,
-                byte_count: admission.original.expected_size,
-                file_offset: 0,
-            },
+            partition: admission.partition,
+            extents: debt.file.extents.clone(),
             digest_pages: debt.digest_pages.clone(),
             proof: Sha256::new()
                 .chain_update(b"tape-rs/deferred-body-source/1")

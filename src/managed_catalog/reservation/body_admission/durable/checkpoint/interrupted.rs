@@ -154,25 +154,43 @@ pub(super) fn inspect(
     if end > last.end_block || end < unpublished_start {
         return Err(invalid());
     }
-    let length = end
-        .checked_sub(first.start_block)
-        .and_then(|n| n.checked_mul(u64::from(first.block_size)))
-        .ok_or_else(invalid)?;
+    let records = end.checked_sub(first.start_block).ok_or_else(invalid)?;
+    let lengths = || {
+        group.iter().flat_map(|member| {
+            let present = end
+                .saturating_sub(member.start_block)
+                .min(member.end_block - member.start_block);
+            let record_size = u64::from(member.block_size);
+            (0..present).map(move |record| {
+                (member.original.expected_size - record * record_size).min(record_size) as usize
+            })
+        })
+    };
     let mut verified = 0;
     let mut bytes = 0;
     let mut hash = Sha256::new();
     let mut chunk = Sha256::new();
     let mut matched = 0;
-    volume.inspect_body_prefix(
+    let skip_empty = |verified: &mut usize| {
+        while group
+            .get(*verified)
+            .is_some_and(|member| member.original.expected_size == 0)
+        {
+            *verified += 1;
+        }
+    };
+    skip_empty(&mut verified);
+    volume.inspect_body_records(
         first.index,
         reservation,
         first.start_block,
-        length,
+        records,
+        lengths(),
         |block| {
             let member = group.get(verified).ok_or_else(invalid)?;
             bytes += block.len() as u64;
             hash.update(block);
-            let record = bytes / u64::from(member.block_size) - 1;
+            let record = bytes.div_ceil(u64::from(member.block_size)) - 1;
             if let Some(expected) = proofs[verified].records.get(record as usize) {
                 chunk.update(block);
                 if <[u8; 32]>::from(chunk.clone().finalize()) != *expected {
@@ -191,6 +209,7 @@ pub(super) fn inspect(
                     ));
                 }
                 verified += 1;
+                skip_empty(&mut verified);
                 bytes = 0;
                 matched = 0;
                 chunk = Sha256::new();
@@ -206,7 +225,7 @@ pub(super) fn inspect(
             "首组已发布正文完整成员摘要匹配 {published_members}/{published_members}，次组 EOD={end}，未观察到正文，无法排除迟到命令，保留两组预约"
         ));
     }
-    if length == 0 {
+    if records == 0 {
         return Ok(format!(
             "原组 EOD={end}，未观察到正文，无法排除迟到命令，保留整组预约"
         ));

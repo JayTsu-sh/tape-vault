@@ -2608,6 +2608,7 @@ pub(crate) async fn fixture_http_deferred_singleton(
     pool: uuid::Uuid,
     files: Arc<FileService>,
     library: crate::scsi::onboarding_test_fixture::SimLibrary,
+    size: usize,
 ) {
     use axum::body::Body;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -2717,17 +2718,20 @@ pub(crate) async fn fixture_http_deferred_singleton(
     // Repeated immutable records exercise the existing bounded 8 MiB batching
     // over 256 MiB without allocating a separate entire HTTP request body.
     let record = bytes::Bytes::from(vec![0x6b; crate::tape::commands::BATCH_RECORD_BYTES]);
-    let records = (256 << 20) / record.len();
-    let size = records * record.len();
+    let records = size / record.len();
+    let tail = size % record.len();
     let mut sha = Sha256::new();
     for _ in 0..records {
         sha.update(&record);
     }
+    sha.update(&record[..tail]);
     let digest = format!("{:x}", sha.finalize());
     let body = || {
         let record = record.clone();
         Body::from_stream(futures_util::stream::iter(
-            (0..records).map(move |_| Ok::<_, std::io::Error>(record.clone())),
+            (0..records)
+                .map(move |_| Ok::<_, std::io::Error>(record.clone()))
+                .chain((tail != 0).then(|| Ok(bytes::Bytes::from(vec![0x6b; tail])))),
         ))
     };
     let prepare = |sha: Option<&str>| {
@@ -2746,6 +2750,25 @@ pub(crate) async fn fixture_http_deferred_singleton(
     for sha in [None, Some("bad")] {
         assert_eq!(native.call(prepare(sha)).await.unwrap().status(), 400);
     }
+    if size == 0 {
+        let wrong_sha = "00".repeat(32);
+        assert_eq!(
+            native
+                .call(prepare(Some(&wrong_sha)))
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+        let wrong = axum::http::Request::builder()
+            .method("PUT")
+            .uri(&s3_url)
+            .header("content-length", 0)
+            .header("x-amz-content-sha256", &wrong_sha)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(s3.call(wrong).await.unwrap().status(), 400);
+    }
     let response = native.call(prepare(Some(&digest))).await.unwrap();
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 8192)
@@ -2754,15 +2777,36 @@ pub(crate) async fn fixture_http_deferred_singleton(
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
     let prepared: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let metadata = prepared["metadata"].as_str().unwrap();
-    let put_native = || {
+    let put_native_with = |data| {
         axum::http::Request::builder()
             .method("PUT")
             .uri(&native_url)
             .header("content-length", size)
             .header("x-tapers-fdb-write", metadata)
-            .body(body())
+            .body(data)
             .unwrap()
     };
+    let put_native = || put_native_with(body());
+    if size == 150 << 10 {
+        let before = trace.lock().unwrap().len();
+        let rejected = native
+            .call(put_native_with(Body::from(vec![0x5a; size])))
+            .await
+            .unwrap();
+        assert!(!rejected.status().is_success());
+        let wrong = axum::http::Request::builder()
+            .method("PUT")
+            .uri(&s3_url)
+            .header("content-length", size)
+            .header("x-amz-content-sha256", &digest)
+            .body(Body::from(vec![0x5a; size]))
+            .unwrap();
+        let rejected = s3.call(wrong).await.unwrap();
+        assert!(!rejected.status().is_success());
+        let commands = trace.lock().unwrap();
+        assert!(!commands[before..].contains(&crate::scsi::cdb::opcode::WRITE_6));
+        assert!(!commands[before..].contains(&crate::scsi::cdb::opcode::WRITE_FILEMARKS_6));
+    }
     let initial_index = catalog
         .observed_active_volume_index(&serial, owner.volume)
         .await
@@ -2777,52 +2821,61 @@ pub(crate) async fn fixture_http_deferred_singleton(
         "{status} {}",
         String::from_utf8_lossy(&bytes)
     );
-    // A second original may not trigger ordinary index/MAM merely to free
-    // the bounded live reservation for its own admission.
-    let second = bytes::Bytes::from(vec![0x71; crate::tape::commands::BATCH_RECORD_BYTES]);
-    let request = axum::http::Request::builder()
-        .method("PUT")
-        .uri(format!("/{bucket}/waiting-for-index"))
-        .header("content-length", second.len())
-        .header(
-            "x-amz-content-sha256",
-            format!("{:x}", Sha256::digest(&second)),
-        )
-        .body(Body::from(second))
-        .unwrap();
-    assert_eq!(s3.call(request).await.unwrap().status(), 503);
-    // Continuously requested catalog reads must not start ordinary index or MAM work.
-    let until = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < until {
+    assert_eq!(
+        catalog
+            .observed_active_volume_index(&serial, owner.volume)
+            .await
+            .unwrap(),
+        initial_index
+    );
+    if size == 256 << 20 {
+        // A second original may not trigger ordinary index/MAM merely to free
+        // the bounded live reservation for its own admission.
+        let second = bytes::Bytes::from(vec![0x71; crate::tape::commands::BATCH_RECORD_BYTES]);
         let request = axum::http::Request::builder()
-            .method("GET")
-            .uri(format!("/{bucket}/native-aligned"))
-            .header("range", "bytes=0-1023")
-            .body(Body::empty())
+            .method("PUT")
+            .uri(format!("/{bucket}/waiting-for-index"))
+            .header("content-length", second.len())
+            .header(
+                "x-amz-content-sha256",
+                format!("{:x}", Sha256::digest(&second)),
+            )
+            .body(Body::from(second))
             .unwrap();
-        let response = s3.call(request).await.unwrap();
-        assert_eq!(response.status(), 206);
-        assert_eq!(
-            axum::body::to_bytes(response.into_body(), 1024)
-                .await
-                .unwrap()
-                .len(),
-            1024
-        );
-        assert_eq!(
-            catalog
-                .observed_active_volume_index(&serial, owner.volume)
-                .await
-                .unwrap(),
-            initial_index
-        );
-        assert!(
-            !trace
-                .lock()
-                .unwrap()
-                .contains(&crate::scsi::cdb::opcode::WRITE_ATTRIBUTE)
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(s3.call(request).await.unwrap().status(), 503);
+        // Continuously requested catalog reads must not start ordinary index or MAM work.
+        let until = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < until {
+            let request = axum::http::Request::builder()
+                .method("GET")
+                .uri(format!("/{bucket}/native-aligned"))
+                .header("range", "bytes=0-1023")
+                .body(Body::empty())
+                .unwrap();
+            let response = s3.call(request).await.unwrap();
+            assert_eq!(response.status(), 206);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 1024)
+                    .await
+                    .unwrap()
+                    .len(),
+                1024
+            );
+            assert_eq!(
+                catalog
+                    .observed_active_volume_index(&serial, owner.volume)
+                    .await
+                    .unwrap(),
+                initial_index
+            );
+            assert!(
+                !trace
+                    .lock()
+                    .unwrap()
+                    .contains(&crate::scsi::cdb::opcode::WRITE_ATTRIBUTE)
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
     let settled = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
@@ -2977,14 +3030,16 @@ pub(crate) async fn fixture_http_deferred_singleton(
         .filter(|run| !run.is_empty())
         .map(<[u8]>::len)
         .collect();
-    assert_eq!(
-        write_runs
-            .iter()
-            .filter(|&&count| count == size / (8 << 20))
-            .count(),
-        2,
-        "expected both original continuous fixed WRITE windows: {write_runs:?}"
-    );
+    if size == 256 << 20 {
+        assert_eq!(
+            write_runs
+                .iter()
+                .filter(|&&count| count == size / (8 << 20))
+                .count(),
+            2,
+            "expected both original continuous fixed WRITE windows: {write_runs:?}"
+        );
+    }
     println!("simulated HTTP/S3 WRITE run lengths: {write_runs:?}");
     drop(commands);
     for event in received.try_iter() {

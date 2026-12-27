@@ -434,12 +434,12 @@ fn stream_request(
     aligned: bool,
 ) -> S3Result<Result<DirectUpload, Request>> {
     let mut headers = UploadHeaders::take(&mut req)?;
-    if headers.length < crate::tape::commands::BATCH_RECORD_BYTES as u64
-        || headers.length > max_bytes.min(crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES)
+    if headers.length > max_bytes.min(crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES)
         || aligned
-            && !headers
-                .length
-                .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
+            && (headers.length == 0
+                || !headers
+                    .length
+                    .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64))
     {
         req.extensions_mut().insert(headers);
         return Ok(Err(req));
@@ -452,6 +452,9 @@ fn stream_request(
         req.extensions_mut().insert(headers);
         return Ok(Err(req));
     };
+    if headers.length == 0 && digest != <[u8; 32]>::from(Sha256::digest([])) {
+        return Err(S3Error::new(400, "BadDigest", "空对象 SHA-256 无效"));
+    }
     headers.checksum.save_crc32(&mut headers.saved, &digest);
     require_metadata_budget(&headers.saved)?;
     use crate::daemon::executor::write_queue::RecordDestination;
@@ -746,19 +749,7 @@ pub(super) async fn put(
     };
     use crate::daemon::executor::write_queue::WriteBody;
     let operation = Uuid::new_v4();
-    #[cfg(feature = "fdb")]
-    let allow_direct = original.is_none()
-        && parent.is_empty()
-        && crate::daemon::media_write::deferred_experiment_enabled(owner.drive.volume)
-        && crate::daemon::media_write::deferred_put_name_selected(
-            owner.drive.volume,
-            path.trim_start_matches('/').as_bytes(),
-        );
-    #[cfg(not(feature = "fdb"))]
-    let allow_direct = false;
-    let direct = if allow_direct {
-        direct_request(req, s.storage.download_bytes)?
-    } else if original.is_none() && parent.is_empty() {
+    let direct = if original.is_none() && parent.is_empty() {
         stream_request(req, s.storage.download_bytes, false)?
     } else {
         Err(req)

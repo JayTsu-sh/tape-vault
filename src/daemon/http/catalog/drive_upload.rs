@@ -236,9 +236,7 @@ async fn select_loaded<'a>(
 pub(super) fn supports_direct(intent: &ActiveFileRequest) -> bool {
     intent.expected_version.is_none()
         && intent.parent_path == b"/"
-        && (crate::tape::commands::BATCH_RECORD_BYTES as u64
-            ..=crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES)
-            .contains(&intent.expected_size)
+        && intent.expected_size <= crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
 }
 
 async fn write_local(
@@ -265,8 +263,7 @@ async fn write_local(
     let deferred =
         crate::daemon::media_write::deferred_put_name_selected(owner.volume, &intent.name)
             && (!range_only
-                || crate::daemon::media_write::deferred_experiment_enabled(owner.volume))
-            && size.is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64);
+                || crate::daemon::media_write::deferred_experiment_enabled(owner.volume));
     #[cfg(not(feature = "fdb"))]
     let deferred = false;
     #[cfg(feature = "fdb")]

@@ -23,8 +23,7 @@ pub(crate) struct UploadChunkDigests<R> {
 impl<R: Read> UploadChunkDigests<R> {
     pub(crate) fn new(inner: R, length: u64, digest: ContentDigest) -> Self {
         let count = length.div_ceil(RANGE_CHUNK_BYTES);
-        let enabled =
-            count != 0 && count <= MAX_DIGESTS as u64 && matches!(digest, ContentDigest::Sha256(_));
+        let enabled = count <= MAX_DIGESTS as u64 && matches!(digest, ContentDigest::Sha256(_));
         Self {
             inner,
             length,
@@ -89,8 +88,7 @@ fn deferred_page_fingerprint(page: u32, bytes: &[u8]) -> [u8; 32] {
 
 pub(in crate::managed_catalog) fn deferred_digest_page_count(size: u64) -> Option<usize> {
     let count = size.div_ceil(RANGE_CHUNK_BYTES);
-    (count != 0 && count <= MAX_DIGESTS as u64)
-        .then_some((count as usize).div_ceil(DIGESTS_PER_PAGE))
+    (count <= MAX_DIGESTS as u64).then_some((count as usize).div_ceil(DIGESTS_PER_PAGE))
 }
 
 #[cfg(feature = "fdb")]
@@ -150,7 +148,7 @@ impl<R: Read> DeferredUploadDigests<R> {
         let ContentDigest::Sha256(expected) = digest else {
             return Err(CatalogError::Invalid("延迟正文要求整文件 SHA-256"));
         };
-        if size == 0 || size.div_ceil(RANGE_CHUNK_BYTES) > MAX_DIGESTS as u64 {
+        if size.div_ceil(RANGE_CHUNK_BYTES) > MAX_DIGESTS as u64 {
             return Err(CatalogError::Invalid("延迟正文分块摘要超出原预算"));
         }
         Ok(Self {
@@ -300,7 +298,7 @@ pub(in crate::managed_catalog) async fn load_deferred_digests_at(
         return Err(CatalogError::Invalid("延迟正文摘要要求原正文证明布局"));
     }
     let count = binding.length.div_ceil(RANGE_CHUNK_BYTES) as usize;
-    if count == 0 || count > MAX_DIGESTS {
+    if count > MAX_DIGESTS {
         return Err(CatalogError::Invalid("延迟正文摘要页数超出预算"));
     }
     let mut hashes = Vec::with_capacity(count);
@@ -693,6 +691,19 @@ impl ManagedCatalog {
 #[cfg(test)]
 mod deferred_tests {
     use super::*;
+
+    #[test]
+    fn empty_deferred_body_rejects_any_byte_before_writer_receives_it() {
+        let empty = ContentDigest::Sha256(Sha256::digest([]).into());
+        let mut body = DeferredUploadDigests::new(&b"x"[..], 0, empty).unwrap();
+        assert_eq!(
+            body.read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let mut body = DeferredUploadDigests::new(&b""[..], 0, empty).unwrap();
+        assert_eq!(body.read(&mut [0]).unwrap(), 0);
+        assert!(body.finish().unwrap().hashes().is_empty());
+    }
 
     #[test]
     fn deferred_range_proof_requires_the_exact_whole_stream() {

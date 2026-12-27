@@ -81,9 +81,12 @@ fn validate_body_start(
 
 impl BodyAppendAdmission {
     pub(crate) fn eligible(intent: &ActiveFileIntent) -> bool {
+        intent.expected_size != 0 && Self::eligible_deferred(intent)
+    }
+
+    pub(crate) fn eligible_deferred(intent: &ActiveFileIntent) -> bool {
         volume_write_binding::is_drive_epoch(intent.owner_epoch)
             && intent.expected_version.is_none()
-            && intent.expected_size != 0
             && matches!(intent.expected_digest, ContentDigest::Sha256(_))
     }
 
@@ -96,6 +99,15 @@ impl BodyAppendAdmission {
         if !Self::eligible(intent) {
             return Err(CatalogError::Invalid("正文准入与原预约或介质基线不符"));
         }
+        Self::new_inner(route, batch, start, intent)
+    }
+
+    fn new_inner(
+        route: ActiveLibraryRoute,
+        batch: Uuid,
+        start: &BodyBatchStart,
+        intent: &ActiveFileIntent,
+    ) -> Result<Self> {
         let index = validate_body_start(route, batch, start, intent)?;
         let end_block = start
             .block
@@ -121,7 +133,7 @@ impl BodyAppendAdmission {
         })
     }
 
-    /// Experimental aligned single-file admission. The different persisted
+    /// Deferred single-file admission. The different persisted
     /// version is written in the original reservation transaction before WRITE.
     #[cfg(feature = "fdb")]
     pub(crate) fn new_deferred(
@@ -130,14 +142,14 @@ impl BodyAppendAdmission {
         start: &BodyBatchStart,
         intent: &ActiveFileIntent,
     ) -> Result<Self> {
-        if intent.expected_size > crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
-            || !intent
-                .expected_size
-                .is_multiple_of(u64::from(start.block_size.max(1)))
+        if !Self::eligible_deferred(intent)
+            || intent.expected_size > crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
+            || (intent.expected_size == 0
+                && intent.expected_digest != ContentDigest::Sha256(sha2::Sha256::digest([]).into()))
         {
-            return Err(CatalogError::Invalid("延迟索引正文长度或记录对齐无效"));
+            return Err(CatalogError::Invalid("延迟索引正文长度或摘要无效"));
         }
-        let mut admission = Self::new(route, batch, start, intent)?;
+        let mut admission = Self::new_inner(route, batch, start, intent)?;
         admission.deferred_index = true;
         Ok(admission)
     }
@@ -359,7 +371,11 @@ impl BodyAppendAdmission {
             || volume.append_position() != self.end_block
             || volume.block_size() != self.block_size
             || file.length != intent.expected_size
-            || file.extents.as_slice() != [expected]
+            || if intent.expected_size == 0 {
+                !file.extents.is_empty()
+            } else {
+                file.extents.as_slice() != [expected]
+            }
             || digest != intent.expected_digest
         {
             return Err(TapeError::Catalog(
@@ -1014,7 +1030,7 @@ mod tests {
     fn deferred_admission_version_cannot_be_reinterpreted_as_ordinary() {
         let (mut intent, route, start) = original();
         let batch = Uuid::new_v4();
-        assert!(BodyAppendAdmission::new_deferred(route, batch, &start, &intent).is_err());
+        assert!(BodyAppendAdmission::new_deferred(route, batch, &start, &intent).is_ok());
         intent.expected_size = u64::from(start.block_size);
         let deferred = BodyAppendAdmission::new_deferred(route, batch, &start, &intent).unwrap();
         let ordinary = BodyAppendAdmission::new(route, batch, &start, &intent).unwrap();

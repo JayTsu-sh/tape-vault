@@ -81,6 +81,9 @@ pub(super) async fn prepare(
     for (i, byte) in digest.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&sha[i * 2..i * 2 + 2], 16).expect("validated hex");
     }
+    if size == 0 && digest != <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest([])) {
+        return invalid("空对象 SHA-256 无效");
+    }
     let previous = if value["previous"].is_null() {
         None
     } else {

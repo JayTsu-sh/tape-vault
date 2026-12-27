@@ -118,9 +118,6 @@ async fn receive_records(
     timeout: std::time::Duration,
     destination: RecordDestination,
 ) -> Result<(), ReadError> {
-    if size == 0 {
-        return Err(ReadError::Failed("流式上传不能为空".into()));
-    }
     let deadline = tokio::time::Instant::now() + timeout;
     let mut remaining = size;
     let mut hash = Sha256::new();
@@ -152,10 +149,12 @@ async fn receive_records(
                 "流式上传长度或 SHA-256 与原归档请求不符".into(),
             ));
         }
-        sender
-            .send_chunk(block)
-            .await
-            .map_err(|e| ReadError::Busy(e.to_string()))?;
+        if !block.is_empty() {
+            sender
+                .send_chunk(block)
+                .await
+                .map_err(|e| ReadError::Busy(e.to_string()))?;
+        }
         sender
             .finish()
             .await

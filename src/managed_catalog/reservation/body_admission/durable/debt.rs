@@ -74,7 +74,7 @@ pub(super) struct IndexDebt {
     after_uid: u64,
     // Complete directory metadata along the exact path, without children.
     parents: Vec<DirectoryNode>,
-    file: FileNode,
+    pub(super) file: FileNode,
 }
 
 /// Recovery input for the exact original proof and replayed directory. Its
@@ -278,14 +278,18 @@ impl IndexDebt {
             || self.file.symlink.is_some()
             || self.file.open_for_write == Some(true)
             || self.file.length != intent.expected_size
-            || self.file.extents.as_slice()
-                != [Extent {
-                    partition: evidence.admission.partition,
-                    start_block: evidence.admission.start_block,
-                    byte_offset: 0,
-                    byte_count: intent.expected_size,
-                    file_offset: 0,
-                }]
+            || if intent.expected_size == 0 {
+                !self.file.extents.is_empty()
+            } else {
+                self.file.extents.as_slice()
+                    != [Extent {
+                        partition: evidence.admission.partition,
+                        start_block: evidence.admission.start_block,
+                        byte_offset: 0,
+                        byte_count: intent.expected_size,
+                        file_offset: 0,
+                    }]
+            }
             || physical::prepare_file_node(&path, intent, &self.file)?.receipt != evidence.receipt
             || u64::from(self.digest_count)
                 != intent
@@ -713,7 +717,7 @@ fn digest_root(receipt: &CommitReceipt, digests: &[[u8; 32]]) -> Result<[u8; 32]
         return Err(CatalogError::Invalid("延迟正文要求整文件 SHA-256"));
     };
     if digests.len() as u64 != receipt.size.div_ceil(body_layouts::RANGE_CHUNK_BYTES)
-        || digests.is_empty()
+        || (receipt.size == 0 && whole != <[u8; 32]>::from(Sha256::digest([])))
         || (digests.len() == 1 && digests[0] != whole)
     {
         return Err(CatalogError::Invalid("延迟正文分块摘要长度或单块摘要不同"));
@@ -1524,7 +1528,14 @@ impl ManagedCatalog {
                     .await
                     .map_err(catalog)?;
             }
-            volume.persist_original_body_append(reservation, end)?;
+            if admissions
+                .iter()
+                .all(|admission| admission.original.expected_size == 0)
+            {
+                volume.require_empty_deferred_body(reservation, end)?;
+            } else {
+                volume.persist_original_body_append(reservation, end)?;
+            }
             volume.retain_deferred_body_attempt(reservation);
             let tr = self
                 .db

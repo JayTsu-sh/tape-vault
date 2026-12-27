@@ -1600,7 +1600,7 @@ impl<'a> LtfsVolume<'a> {
             #[cfg(feature = "fdb")]
             {
                 let start = self.deferred_recovery.as_ref()?.next_group?;
-                if pending.extents.is_empty()
+                if (pending.length != 0 && pending.extents.is_empty())
                     || pending.extents.iter().any(|extent| {
                         extent.partition != self.label.data_partition || extent.start_block < start
                     })
@@ -2065,6 +2065,26 @@ impl<'a> LtfsVolume<'a> {
         });
         self.writable = true;
         Ok(())
+    }
+
+    /// Metadata-only groups have no new body to flush. Recheck the original
+    /// writable session, holder and exact stationary position.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn require_empty_deferred_body(
+        &self,
+        reservation: crate::scsi::reservation::ReservationKey,
+        end: u64,
+    ) -> Result<()> {
+        self.require_deferred_append_writable(reservation)?;
+        if !self.dirty {
+            return Err(TapeError::ReadIntegrity("空正文缺少待提交目录"));
+        }
+        if self.reservation_guard != Some(reservation) || self.p1_write_head != end {
+            return Err(TapeError::ReadIntegrity("空正文原末块或预留不同"));
+        }
+        crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+        self.drive.deferred_position(1, end)?;
+        self.require_deferred_append_writable(reservation)
     }
 
     /// A non-immediate zero-count FILEMARKS barrier for the exact original
@@ -2681,7 +2701,13 @@ impl<'a> LtfsVolume<'a> {
         if self.deferred_recovery.is_some()
             || self.dirty
             || current != baseline
-            || self.recovery.dp.tail != recovery::TailKind::UnindexedData
+            || if bodies.is_empty() {
+                self.recovery.dp.tail != recovery::TailKind::Complete
+                    || self.recovery.ip.tail != recovery::TailKind::Complete
+                    || !self.recovery.append_ok
+            } else {
+                self.recovery.dp.tail != recovery::TailKind::UnindexedData
+            }
             || self.recovery.restricted_reason().is_some()
             || !self.recovery.chain_ok
             || self.recovery.ip_ahead()
@@ -2709,16 +2735,15 @@ impl<'a> LtfsVolume<'a> {
                 || extent.byte_offset != 0
                 || extent.file_offset != 0
                 || extent.byte_count == 0
-                || !extent.byte_count.is_multiple_of(u64::from(self.block_size))
                 || extent.start_block != next
             {
                 return Err(refuse());
             }
             next = next
-                .checked_add(extent.byte_count / u64::from(self.block_size))
+                .checked_add(extent.byte_count.div_ceil(u64::from(self.block_size)))
                 .ok_or_else(refuse)?;
         }
-        if bodies.is_empty() || next != end {
+        if next != end {
             return Err(refuse());
         }
         let mut ip_data = false;
@@ -2734,16 +2759,24 @@ impl<'a> LtfsVolume<'a> {
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, key)?;
         self.drive.deferred_locate(1, None)?;
         self.drive.deferred_position(1, end)?;
-        self.drive.deferred_locate(1, Some(start))?;
-        self.drive.deferred_position(1, start)?;
+        if !bodies.is_empty() {
+            self.drive.deferred_locate(1, Some(start))?;
+            self.drive.deferred_position(1, start)?;
+        }
+        let has_body = !bodies.is_empty();
         let mut buffer = crate::scsi::buffer::TransferBuffer::new(self.block_size as usize);
         for (extent, digest) in bodies {
             let mut hash = Sha256::new();
-            let member_end = extent.start_block + extent.byte_count / u64::from(self.block_size);
+            let member_end =
+                extent.start_block + extent.byte_count.div_ceil(u64::from(self.block_size));
+            let mut remaining = extent.byte_count;
             for block in extent.start_block..member_end {
-                self.drive.deferred_read_record(buffer.as_mut_slice())?;
+                let used = remaining.min(u64::from(self.block_size)) as usize;
+                self.drive
+                    .deferred_read_record(&mut buffer.as_mut_slice()[..used])?;
                 self.drive.deferred_position(1, block + 1)?;
-                hash.update(buffer.as_slice());
+                hash.update(&buffer.as_slice()[..used]);
+                remaining -= used as u64;
             }
             if <[u8; 32]>::from(hash.finalize()) != digest {
                 return Err(TapeError::ReadIntegrity(
@@ -2762,7 +2795,9 @@ impl<'a> LtfsVolume<'a> {
                 "延迟正文恢复读取期间介质或许可改变",
             ));
         }
-        self.drive.deferred_body_barrier()?;
+        if has_body {
+            self.drive.deferred_body_barrier()?;
+        }
         // The known successful WFM0 may advance the device evidence.
         let medium_token = self.device.medium_change_token();
         let device_epoch = self.device.session_epoch();
@@ -4706,7 +4741,7 @@ impl<'a> LtfsVolume<'a> {
         self.require_deferred_append_writable(reservation)?;
         let fixed = managed_write_batch_bytes(self.block_size, size, batch_cap_mib)
             .map(|bytes| (size, bytes));
-        let result = self.append_file_inner_admitted(path, reader, &[], metadata, fixed);
+        let result = self.append_file_inner_admitted(path, reader, &[], metadata, fixed, true);
         if result.is_err() {
             self.retain_deferred_body_attempt(reservation);
         }
@@ -4732,7 +4767,7 @@ impl<'a> LtfsVolume<'a> {
         self.require_deferred_append_writable(reservation)?;
         let fixed = managed_write_batch_bytes(self.block_size, size, batch_cap_mib)
             .map(|bytes| (size, bytes));
-        let result = self.append_blocks_admitted(path, source, &[], metadata, fixed);
+        let result = self.append_blocks_admitted(path, source, &[], metadata, fixed, true);
         if result.is_err() {
             self.retain_deferred_body_attempt(reservation);
         }
@@ -4748,7 +4783,7 @@ impl<'a> LtfsVolume<'a> {
         fixed: Option<(u64, usize)>,
     ) -> Result<u64> {
         self.ensure_writable()?;
-        self.append_file_inner_admitted(path, r, xattrs, preserved, fixed)
+        self.append_file_inner_admitted(path, r, xattrs, preserved, fixed, false)
     }
 
     fn append_file_inner_admitted<R: Read>(
@@ -4758,6 +4793,7 @@ impl<'a> LtfsVolume<'a> {
         xattrs: &[(&str, &str)],
         preserved: Option<&FileMetadata>,
         fixed: Option<(u64, usize)>,
+        deferred: bool,
     ) -> Result<u64> {
         let mut source = StreamBlocks {
             reader: r,
@@ -4765,7 +4801,8 @@ impl<'a> LtfsVolume<'a> {
                 crate::scsi::buffer::TransferBuffer::new(self.block_size as usize)
             }),
         };
-        let result = self.append_blocks_admitted(path, &mut source, xattrs, preserved, fixed);
+        let result =
+            self.append_blocks_admitted(path, &mut source, xattrs, preserved, fixed, deferred);
         self.write_buffer = Some(source.buffer);
         result
     }
@@ -4786,7 +4823,7 @@ impl<'a> LtfsVolume<'a> {
         fixed: Option<(u64, usize)>,
     ) -> Result<u64> {
         self.ensure_writable()?;
-        self.append_blocks_admitted(path, source, xattrs, preserved, fixed)
+        self.append_blocks_admitted(path, source, xattrs, preserved, fixed, false)
     }
 
     fn append_blocks_admitted(
@@ -4796,6 +4833,7 @@ impl<'a> LtfsVolume<'a> {
         xattrs: &[(&str, &str)],
         preserved: Option<&FileMetadata>,
         fixed: Option<(u64, usize)>,
+        deferred: bool,
     ) -> Result<u64> {
         if path.is_empty() || path.ends_with('/') {
             return Err(TapeError::Ltfs(format!("非法文件路径: {}", path)));
@@ -5072,11 +5110,18 @@ impl<'a> LtfsVolume<'a> {
                 self.drive.deferred_write_record(block)?;
                 witness.advance(self.device, crate::scsi::cdb::opcode::WRITE_6)?;
                 Ok(block.len())
+            } else if deferred {
+                self.drive
+                    .deferred_write_record(block)
+                    .map(|()| block.len())
             } else {
                 self.drive.write_block(block)
             };
             #[cfg(not(feature = "fdb"))]
-            let transfer = self.drive.write_block(block);
+            let transfer = {
+                let _ = deferred;
+                self.drive.write_block(block)
+            };
             let written = match transfer {
                 Ok(n) => n,
                 Err(e) => {

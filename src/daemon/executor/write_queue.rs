@@ -110,10 +110,12 @@ impl WriteBody {
                     .input
                     .upgrade()
                     .is_some_and(|sender| sender.capacity() == 0);
-                records != 0
-                    && ready != 0
-                    && (ready >= records || full)
-                    && body.require_live().is_ok()
+                body.require_live().is_ok()
+                    && if records == 0 {
+                        body.finished.load(Ordering::Acquire)
+                    } else {
+                        ready != 0 && (ready >= records || full)
+                    }
             }
         }
     }
@@ -185,6 +187,8 @@ impl WriteBody {
             .unwrap_or_else(|| Arc::new(tokio::sync::Notify::new()));
         #[cfg(feature = "fdb")]
         let ready = Arc::new(AtomicUsize::new(0));
+        #[cfg(feature = "fdb")]
+        let finished = Arc::new(AtomicBool::new(false));
         let reader = DirectReader {
             receiver,
             stopped: stopped.clone(),
@@ -203,6 +207,8 @@ impl WriteBody {
                 _window: window.clone(),
                 #[cfg(feature = "fdb")]
                 ready: ready.clone(),
+                #[cfg(feature = "fdb")]
+                finished: finished.clone(),
             }),
             DirectSender {
                 sender,
@@ -210,6 +216,8 @@ impl WriteBody {
                 _window: window,
                 #[cfg(feature = "fdb")]
                 ready,
+                #[cfg(feature = "fdb")]
+                finished,
                 verified: false,
             },
         )
@@ -332,6 +340,8 @@ pub(in crate::daemon) struct DirectSender {
     _window: Option<UploadWindow>,
     #[cfg(feature = "fdb")]
     ready: Arc<AtomicUsize>,
+    #[cfg(feature = "fdb")]
+    finished: Arc<AtomicBool>,
 }
 
 impl DirectSender {
@@ -377,6 +387,8 @@ impl DirectSender {
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, "直接上传消费者已停止")
         })?;
         self.verified = true;
+        #[cfg(feature = "fdb")]
+        self.finished.store(true, Ordering::Release);
         Ok(())
     }
 }
@@ -401,6 +413,8 @@ pub struct DirectBody {
     _window: Option<UploadWindow>,
     #[cfg(feature = "fdb")]
     ready: Arc<AtomicUsize>,
+    #[cfg(feature = "fdb")]
+    finished: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -434,19 +448,20 @@ impl DirectBody {
         require_live(&self.cancelled)
     }
 
-    /// No original media reservation may be created for an empty or already
-    /// cancelled stream. Retain exactly one complete record for the writer.
+    /// Prime one complete physical record (including a verified short final
+    /// record), or the explicit verified EOF for an empty upload.
     pub(in crate::daemon) fn prime(&self) -> std::io::Result<()> {
         self.require_live()?;
         let mut slot = self.reader.lock().unwrap_or_else(|err| err.into_inner());
         let reader = slot
             .as_mut()
             .ok_or_else(|| std::io::Error::other("直接上传正文只能消费一次"))?;
-        if reader.block.is_empty() {
+        if reader.block.is_empty() && !reader.eof {
             match futures_executor::block_on(tokio::task::unconstrained(reader.receiver.recv())) {
-                Some(Some(record)) if record.len == RECORD && !record.continues => {
+                Some(Some(record)) if !record.is_empty() && !record.continues => {
                     reader.block = record
                 }
+                Some(None) => reader.eof = true,
                 _ => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,

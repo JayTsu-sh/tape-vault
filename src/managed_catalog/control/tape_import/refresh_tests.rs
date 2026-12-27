@@ -1355,7 +1355,79 @@ fn deferred_body_execution_publishes_before_full_and_settles_original() {
 #[test]
 #[ignore = "isolated FDB and simulated tape; normal fdb build, no experiment selection"]
 fn ordinary_http_and_s3_aligned_singletons_publish_deferred_original_versions() {
-    run_body_fixture(BodyCase::WorkerSingleton);
+    run_body_fixture(BodyCase::WorkerSingleton(256 << 20));
+}
+
+#[cfg(not(feature = "hardware-fault-tests"))]
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn ordinary_http_and_s3_short_singletons_publish_deferred_original_versions() {
+    run_body_fixture(BodyCase::WorkerSingleton(150 << 10));
+}
+
+#[cfg(not(feature = "hardware-fault-tests"))]
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn ordinary_http_and_s3_512kib_minus_one_publish_deferred_original_versions() {
+    run_body_fixture(BodyCase::WorkerSingleton((512 << 10) - 1));
+}
+
+#[cfg(not(feature = "hardware-fault-tests"))]
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn ordinary_http_and_s3_512kib_plus_one_publish_deferred_original_versions() {
+    run_body_fixture(BodyCase::WorkerSingleton((512 << 10) + 1));
+}
+
+#[cfg(not(feature = "hardware-fault-tests"))]
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn ordinary_http_and_s3_8mib_minus_one_publish_deferred_original_versions() {
+    run_body_fixture(BodyCase::WorkerSingleton((8 << 20) - 1));
+}
+
+#[cfg(not(feature = "hardware-fault-tests"))]
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn ordinary_http_and_s3_8mib_plus_one_publish_deferred_original_versions() {
+    run_body_fixture(BodyCase::WorkerSingleton((8 << 20) + 1));
+}
+
+#[cfg(not(feature = "hardware-fault-tests"))]
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn ordinary_http_and_s3_empty_singletons_publish_deferred_original_versions() {
+    run_body_fixture(BodyCase::WorkerSingleton(0));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn zero_body_publishes_debt_without_write_or_filemark_and_cold_recovers() {
+    run_body_fixture(BodyCase::ExactShortProof(0, None));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn short_record_publishes_exact_body_without_padding_and_cold_recovers() {
+    run_body_fixture(BodyCase::ExactShortProof((512 << 10) + 1, None));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn short_write_unknown_retains_original_attempt_without_publication() {
+    run_body_fixture(BodyCase::ExactShortProof(
+        150 << 10,
+        Some(crate::scsi::cdb::opcode::WRITE_6),
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn short_body_barrier_unknown_retains_original_attempt_without_publication() {
+    run_body_fixture(BodyCase::ExactShortProof(
+        150 << 10,
+        Some(crate::scsi::cdb::opcode::WRITE_FILEMARKS_6),
+    ));
 }
 
 #[test]
@@ -1716,7 +1788,8 @@ enum BodyCase {
     Frontier,
     FrontierUnpublished,
     WorkerQueued,
-    WorkerSingleton,
+    WorkerSingleton(usize),
+    ExactShortProof(usize, Option<u8>),
     CommonHot,
     CommonDpFull,
     CommonCold,
@@ -1869,7 +1942,8 @@ async fn run_body_execution(case: BodyCase) {
     let common = matches!(
         case,
         BodyCase::WorkerQueued
-            | BodyCase::WorkerSingleton
+            | BodyCase::WorkerSingleton(_)
+            | BodyCase::ExactShortProof(_, _)
             | BodyCase::CommonHot
             | BodyCase::CommonDpFull
             | BodyCase::CommonCold
@@ -1959,7 +2033,7 @@ async fn run_body_execution(case: BodyCase) {
             .insert_cartridge(SimCartridge::blank(barcode, 8 << 30), 0)
             .unwrap();
         library.load_into_drive(barcode, 0).unwrap();
-        let device = if matches!(case, BodyCase::WorkerQueued | BodyCase::WorkerSingleton) {
+        let device = if matches!(case, BodyCase::WorkerQueued | BodyCase::WorkerSingleton(_)) {
             library.drive_as(0, 1)
         } else {
             library.drive(0)
@@ -2064,12 +2138,12 @@ async fn run_body_execution(case: BodyCase) {
             Record {
                 claim: owner.claim,
                 phase: Phase::Reading { volume: volume_id },
-                densities: if case == BodyCase::WorkerSingleton {
+                densities: if matches!(case, BodyCase::WorkerSingleton(_)) {
                     crate::tape::recall_density(0x5e)
                 } else {
                     1
                 },
-                write_densities: if case == BodyCase::WorkerSingleton {
+                write_densities: if matches!(case, BodyCase::WorkerSingleton(_)) {
                     crate::tape::recall_density(0x5e)
                 } else {
                     1
@@ -2121,7 +2195,189 @@ async fn run_body_execution(case: BodyCase) {
         c.verify_append_tail(&serial, route, epoch, head, eod)
             .await
             .unwrap();
-        if case == BodyCase::WorkerSingleton {
+        if let BodyCase::ExactShortProof(size, fault) = case {
+            use crate::managed_catalog::{
+                BodyAppendAdmission, DeferredManifestFormat, DeferredUploadDigests,
+                PreparedDeferredMember, prepare_active_file,
+            };
+            use crate::scsi::{
+                cdb::opcode,
+                onboarding_test_fixture::{Fault, FaultAction},
+            };
+            let data = vec![0x67; size];
+            let spec = ActiveUploadSpec {
+                pool_id: pool.id,
+                path: b"/exact-short".to_vec(),
+                operation_id: Uuid::new_v4(),
+                expected_version: None,
+                size: size as u64,
+                digest: ContentDigest::Sha256(Sha256::digest(&data).into()),
+            };
+            let intent = c
+                .prepare_active_upload(&serial, route, epoch, barcode, &spec)
+                .await
+                .unwrap();
+            let previous = volume.index().clone();
+            volume.set_hash_policy(crate::ltfs::volume::HashPolicy {
+                md5: true,
+                sha256: true,
+            });
+            let (start, _lane) = volume.first_deferred_body_start().unwrap();
+            let admission =
+                BodyAppendAdmission::new_deferred_group(route, Uuid::new_v4(), &start, &intent)
+                    .unwrap();
+            let admissions = [admission];
+            let admission = &admissions[0];
+            c.reserve_active_deferred_group(&admissions).await.unwrap();
+            let mut reader =
+                DeferredUploadDigests::new(data.as_slice(), spec.size, spec.digest).unwrap();
+            let before = device.command_log().len();
+            if fault == Some(opcode::WRITE_6) {
+                device.inject(Fault {
+                    opcode: opcode::WRITE_6,
+                    action: FaultAction::GoodShort(1),
+                    after: 0,
+                    remaining: 1,
+                });
+            }
+            let appended = c.append_group_member(&mut volume, &admissions, &mut reader, None, 8);
+            if fault == Some(opcode::WRITE_6) {
+                assert!(appended.is_err());
+                assert!(!volume.writable());
+            } else {
+                appended.unwrap();
+                let path = intent.ltfs_path().unwrap();
+                let prepared = prepare_active_file(&volume, &path, &intent).unwrap();
+                let written = admission
+                    .require_written(&volume, &path, &prepared.receipt)
+                    .unwrap();
+                let member = PreparedDeferredMember::capture(
+                    written,
+                    &volume,
+                    &previous,
+                    reader.finish().unwrap(),
+                )
+                .unwrap();
+                if fault == Some(opcode::WRITE_FILEMARKS_6) {
+                    device.inject(Fault {
+                        opcode: opcode::WRITE_FILEMARKS_6,
+                        action: FaultAction::HostError(7),
+                        after: 0,
+                        remaining: 1,
+                    });
+                }
+                let registered = c
+                    .register_deferred_group_with_manifest(
+                        &mut volume,
+                        &[member],
+                        DeferredManifestFormat::Legacy,
+                    )
+                    .await;
+                if fault.is_some() {
+                    assert!(registered.is_err());
+                    assert!(!volume.writable());
+                } else {
+                    registered.unwrap();
+                    use crate::tape::commands::BATCH_RECORD_BYTES;
+                    let cart = library.cartridge(barcode).unwrap();
+                    let exact: Vec<_> = data
+                        .chunks(BATCH_RECORD_BYTES)
+                        .map(|part| LogicalObject::Record(part.to_vec()))
+                        .collect();
+                    assert_eq!(
+                        &cart.partitions[1].objects[start.block as usize..],
+                        exact.as_slice()
+                    );
+                    assert_eq!(
+                        device.command_log()[before..]
+                            .iter()
+                            .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
+                            .count(),
+                        usize::from(size != 0)
+                    );
+                    assert_eq!(
+                        device.command_log()[before..]
+                            .iter()
+                            .filter(|&&op| op == opcode::WRITE_6)
+                            .count(),
+                        exact.len()
+                    );
+                    assert_eq!(
+                        c.observed_active_volume_index(&serial, volume_id)
+                            .await
+                            .unwrap(),
+                        base.into()
+                    );
+                    assert_eq!(
+                        c.publish_deferred_group(&intent).await.unwrap(),
+                        vec![PublishOutcome::Applied(1)]
+                    );
+                    assert_eq!(
+                        c.publish_deferred_group(&intent).await.unwrap(),
+                        vec![PublishOutcome::AlreadyApplied(1)]
+                    );
+                    drop(volume);
+                    let recovered = c
+                        .checkpoint_published_deferred_body(
+                            &intent,
+                            route,
+                            epoch,
+                            reservation,
+                            &device,
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(recovered.generation, base.generation + 1);
+                    let cart = library.cartridge(barcode).unwrap();
+                    assert_eq!(
+                        &cart.partitions[1].objects
+                            [start.block as usize..start.block as usize + exact.len()],
+                        exact.as_slice()
+                    );
+                    std::fs::remove_dir_all(root).unwrap();
+                    return;
+                }
+            }
+            assert!(c.publish_deferred_group(&intent).await.is_err());
+            assert_eq!(
+                c.pending_deferred_body(&serial, route, epoch, volume_id, reservation)
+                    .await
+                    .unwrap(),
+                Some(intent.clone())
+            );
+            assert!(c.cancel_active_file_reservation(&intent).await.is_err());
+            assert_eq!(
+                c.observed_active_volume_index(&serial, volume_id)
+                    .await
+                    .unwrap(),
+                base.into()
+            );
+            drop(volume);
+            device.clear_faults();
+            let before = device.command_log().len();
+            let recovery = c
+                .checkpoint_published_deferred_body(&intent, route, epoch, reservation, &device)
+                .await;
+            let error = recovery.unwrap_err();
+            if fault == Some(opcode::WRITE_FILEMARKS_6) {
+                assert!(
+                    error.to_string().contains("完整成员摘要匹配 1/1"),
+                    "{error}"
+                );
+            }
+            let commands = device.command_log();
+            assert!(!commands[before..].contains(&opcode::WRITE_6));
+            assert!(!commands[before..].contains(&opcode::WRITE_FILEMARKS_6));
+            assert_eq!(
+                c.pending_deferred_body(&serial, route, epoch, volume_id, reservation)
+                    .await
+                    .unwrap(),
+                Some(intent)
+            );
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        }
+        if let BodyCase::WorkerSingleton(size) = case {
             drop(volume);
             Box::pin(crate::daemon::drive::fixture_http_deferred_singleton(
                 crate::daemon::executor::DeviceCatalog {
@@ -2135,6 +2391,7 @@ async fn run_body_execution(case: BodyCase) {
                 pool.id,
                 crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
                 library,
+                size,
             ))
             .await;
             std::fs::remove_dir_all(root).unwrap();

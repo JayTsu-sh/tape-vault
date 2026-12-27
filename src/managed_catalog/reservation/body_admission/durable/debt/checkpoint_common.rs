@@ -85,7 +85,9 @@ pub(in super::super) fn recover_members(
                 "延迟正文恢复缺少原 SHA-256",
             ));
         };
-        bodies.push((debt.file.extents[0].clone(), digest));
+        if let Some(extent) = debt.file.extents.first() {
+            bodies.push((extent.clone(), digest));
+        }
     }
     let (last, debt) = members[members.len() - 1];
     Ok(DeferredBodyRecovery {
