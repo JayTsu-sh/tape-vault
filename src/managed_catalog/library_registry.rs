@@ -1193,6 +1193,19 @@ impl ManagedCatalog {
                         } else {
                             tr.clear(&key);
                         }
+                        if current.phase == LibraryOnboardPhase::Blocked {
+                            let resumed = transition_onboard_record(
+                                current,
+                                LibraryOnboardPhase::Onboarding,
+                                None,
+                                now_millis(),
+                            )?;
+                            clear_onboard_retries(&tr, serial);
+                            tr.set(
+                                &onboard_record_key(serial),
+                                &encode_onboard_record(&resumed),
+                            );
+                        }
                         Ok(())
                     }
                     .await

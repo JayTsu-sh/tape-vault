@@ -224,7 +224,7 @@ pub struct CandidateLibrary {
     pub blocking_reasons: Vec<BlockingReason>,
 }
 
-/// 已核实同一机械手、完整 DVCID、空驱动器和 PR 的节点，按 FC 端口归组。
+/// 已核实同一机械手、完整 DVCID 和 PR 的节点，按 FC 端口归组。
 pub(super) struct ChangerFcEvidence<'a> {
     nodes_by_port: BTreeMap<&'a str, BTreeSet<u64>>,
     drive_count: usize,
@@ -237,7 +237,8 @@ impl<'a> ChangerFcEvidence<'a> {
         ports: &'a [String],
         nodes: &[CandidateNodeVisibility],
         unresolved_devices: &BTreeMap<u64, Vec<UnresolvedDevicePath>>,
-        switching: bool,
+        frozen: bool,
+        requires_empty: bool,
     ) -> Self {
         let expected: BTreeSet<_> = drive_serials.iter().collect();
         let mut nodes_by_port = BTreeMap::new();
@@ -259,18 +260,17 @@ impl<'a> ChangerFcEvidence<'a> {
                                         serials.len() == expected.len()
                                             && serials.iter().collect::<BTreeSet<_>>() == expected
                                     })
-                                    && (!switching
-                                        || path
-                                            .loaded_drive_serials
-                                            .as_ref()
-                                            .is_some_and(Vec::is_empty))
+                                    && (!frozen
+                                        || path.loaded_drive_serials.as_ref().is_some_and(
+                                            |loaded| !requires_empty || loaded.is_empty(),
+                                        ))
                                     && path.pr.as_ref().is_some_and(|pr| {
                                         // Frozen switches verify the full registration
                                         // and FDB receipt before committing a binding.
                                         pr.generation.is_some()
                                             && pr.error.is_none()
                                             && !pr.pr_unsupported
-                                            && (switching
+                                            && (frozen
                                                 || (pr.is_clear()
                                                     && pr.keys.is_empty()
                                                     && pr.holder_key.is_none()
@@ -1515,6 +1515,7 @@ pub fn aggregate_cluster_discovery(
             &changer_target_ports,
             &nodes,
             &unresolved_devices,
+            false,
             false,
         );
         let first_dvcid_error = nodes.iter().find_map(|node| {
