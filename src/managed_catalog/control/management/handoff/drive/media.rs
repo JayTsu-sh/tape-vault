@@ -398,7 +398,12 @@ impl ManagedCatalog {
                         {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        scope.changer = claim;
+                        if scope.changer != claim {
+                            scope.changer = claim;
+                            for slot in scope.slots.values_mut() {
+                                slot.proof = None;
+                            }
+                        }
                         write(&tr, &key, &scope)?;
                         row.detail = Some("已封存装载范围，等待各驱动器核验完整 LTFS 索引".into());
                         save(&tr, &row);
