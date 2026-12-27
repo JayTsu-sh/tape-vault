@@ -37,6 +37,7 @@ pub(in crate::managed_catalog::control) use shared_handoff::{
     reconcile_handoff_manifest_at, require_handoff_manifest_at,
 };
 mod intake;
+pub(in crate::managed_catalog::control) use intake::available_storage_homes;
 pub(crate) use intake::{
     InboundPreview, InboundReconciliation, IntakePhase, IntakeProof, IntakeRequest, PrepareIntake,
 };

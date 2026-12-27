@@ -278,6 +278,23 @@ fn fc_relative_target_port_requires_a_unique_well_formed_wwpn_mapping() {
     truncated.pop();
     assert!(read_fc_relative_target_port(&InquiryPages(vpd83, truncated), PORT_2).is_err());
 
+    // Scalar i3-i6 351G returns only a T10 identifier on page 83h and
+    // advertises its WWPN-to-RTPI mapping on page 88h.
+    let mut quantum_t10 = vec![0x02, 0x01, 0x00, 0x20];
+    quantum_t10.extend(b"QUANTUM FQR2533001_LLA");
+    quantum_t10.resize(4 + 32, b' ');
+    let quantum_port = 0x5003_08c4_431f_5001;
+    let quantum_ports = [descriptor(1, quantum_port), descriptor(2, quantum_port + 1)].concat();
+    let quantum = InquiryPages(page(0x83, &quantum_t10), page(0x88, &quantum_ports));
+    assert_eq!(
+        read_fc_relative_target_port(&quantum, quantum_port).unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        parse_unit_serial(b"\x08\x80\x00\x18QUANTUMFQR2533001_LLA   ").as_deref(),
+        Some("QUANTUMFQR2533001_LLA")
+    );
+
     let mut addressed = vec![0x01, 0x93, 0, 8];
     addressed.extend(PORT_1.to_be_bytes());
     addressed.extend([0x01, 0x94, 0, 4, 0, 0, 0, 1]);
@@ -364,7 +381,7 @@ pub fn enumerate_sg_nodes() -> Result<Vec<PathBuf>> {
     Ok(nodes)
 }
 
-fn is_sg_node(p: &std::path::Path) -> bool {
+pub(crate) fn is_sg_node(p: &std::path::Path) -> bool {
     p.file_name()
         .and_then(|s| s.to_str())
         .map(|n| n.starts_with("sg") && n.len() > 2 && n[2..].chars().all(|c| c.is_ascii_digit()))

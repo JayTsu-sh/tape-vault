@@ -480,7 +480,32 @@ pub(super) async fn recheck_mechanical_locations(
     locations: &[&management::moves::MoveLocation],
     home: Option<u16>,
 ) -> Result<()> {
+    mechanical_resources_at(tr, ns, serial, request).await?;
     check_locations_for(tr, ns, serial, request, locations, home, None).await
+}
+
+// The physical-library recovery path expects both endpoints to be unclaimed.
+// Read their claim keys in the same transaction as the original move guard.
+pub(super) async fn recheck_unclaimed_drive_return_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    request: &ManagementRequest,
+    plan: &management::moves::MovePlan,
+) -> Result<()> {
+    if request.logical_library().is_some() {
+        return Err(CatalogError::Invalid("未划分资源归槽必须使用物理库范围"));
+    }
+    check_locations_for(
+        tr,
+        ns,
+        serial,
+        request,
+        &[&plan.source, &plan.destination],
+        plan.home_address,
+        None,
+    )
+    .await
 }
 
 pub(super) async fn recheck_eviction(
@@ -492,6 +517,7 @@ pub(super) async fn recheck_eviction(
     home: u16,
 ) -> Result<()> {
     let ns = request.namespace();
+    mechanical_resources_at(tr, ns, serial, request).await?;
     check_locations_for(tr, ns, serial, request, &[drive], Some(home), Some(barcode)).await
 }
 
@@ -505,7 +531,6 @@ async fn check_locations_for(
     victim: Option<&str>,
 ) -> Result<()> {
     use management::moves::MoveLocationKind;
-    mechanical_resources_at(tr, ns, serial, request).await?;
     let expected = request.logical_library();
     let prefix = at(ns, serial, b'r');
     let mut keys = Vec::with_capacity(locations.len() + 1);
@@ -523,6 +548,7 @@ async fn check_locations_for(
     let barcode = victim.or_else(|| request.value()["change"]["barcode"].as_str());
     if let Some(home) = home {
         tokio::try_join!(
+            management::moves::onboard_homes::require_slot_available(tr, ns, serial, home, barcode),
             management::shared_ie::require_unreserved_storage_at(tr, serial, home),
             management::shared_ie::history::require_home_for_barcode(tr, serial, home, barcode),
             selected_pool::require_home_available(tr, ns, serial, home, own_pool),
@@ -535,6 +561,13 @@ async fn check_locations_for(
         }
         if location.kind == MoveLocationKind::Storage && Some(location.address) != home {
             tokio::try_join!(
+                management::moves::onboard_homes::require_slot_available(
+                    tr,
+                    ns,
+                    serial,
+                    location.address,
+                    barcode
+                ),
                 management::shared_ie::require_unreserved_storage_at(tr, serial, location.address),
                 management::shared_ie::history::require_home_for_barcode(
                     tr,
@@ -585,6 +618,8 @@ pub(in crate::managed_catalog) async fn require_automatic_resource_claims(
     storage: Option<u16>,
 ) -> Result<()> {
     if let Some(storage) = storage {
+        management::moves::onboard_homes::require_slot_available(tr, ns, serial, storage, None)
+            .await?;
         selected_pool::require_home_available(tr, ns, serial, storage, None).await?;
     }
     let expected = pool_library_at(tr, ns, serial, pool).await?;
@@ -966,6 +1001,12 @@ pub(super) async fn pool_selection_at(
     for (barcode, medium, location) in candidates {
         let status = match location {
             Err(reason) => reason,
+            Ok(_)
+                if management::moves::onboard_homes::pending_return_at(tr, ns, serial, barcode)
+                    .await? =>
+            {
+                "reserved"
+            }
             Ok(_)
                 if ManagedCatalog::verified_assignment(tr, serial, barcode)
                     .await?

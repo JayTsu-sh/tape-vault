@@ -42,6 +42,8 @@ async fn require_victim_at(
     {
         return Err(CatalogError::OwnerFenced);
     }
+    management::moves::onboard_homes::require_slot_available(tr, ns, serial, plan.home, None)
+        .await?;
     selected_pool::require_home_available(tr, ns, serial, plan.home, None).await
 }
 

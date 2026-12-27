@@ -81,6 +81,8 @@ async fn eligible(
     plan: &AssignPlan,
 ) -> Result<()> {
     let change = &request.value()["change"];
+    moves::onboard_homes::require_returned_at(tr, request.namespace(), serial, &plan.barcode)
+        .await?;
     let pool_id = Uuid::parse_str(change["pool"].as_str().expect("pool")).expect("validated pool");
     let raw = tr
         .get(&pool_key(request.namespace(), pool_id), false)

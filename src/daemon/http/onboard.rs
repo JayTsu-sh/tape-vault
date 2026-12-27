@@ -34,8 +34,8 @@ use crate::daemon::drive;
 use crate::daemon::executor::{DeviceCatalog, ExecRequest};
 use crate::daemon::file_service::{BatchPolicy, FileService};
 use crate::daemon::http::discover::{
-    self, BlockingReason, CandidateChangerPath, CandidateNodeVisibility, ClusterDiscoveryResponse,
-    DiscoverConfig,
+    self, BlockingReason, CandidateChangerPath, CandidateLibrary, CandidateNodeVisibility,
+    ClusterDiscoveryResponse, DiscoverConfig,
 };
 use crate::daemon::http::{DynamicLibraryRegistry, json_reply as reply};
 use crate::daemon::media_read::ReadStorageBudget;
@@ -105,7 +105,7 @@ impl OnboardConfig {
         mut discover: DiscoverConfig,
         node_tx: Sender<NodeInput>,
     ) -> Self {
-        if discover.authoritative_managed_serials.is_none() {
+        if !discover.has_authoritative_managed_inventory() {
             discover = discover.with_catalog(Arc::clone(&catalog));
         }
         Self {
@@ -149,14 +149,15 @@ pub fn onboard_router(config: OnboardConfig) -> Router {
         .with_state(state)
 }
 
-fn drive_occupancy_unknown(changer_serial: &str) -> PreflightFailure {
-    let message = format!("机械手 {changer_serial} 的目标控制路径缺少驱动器装载状态，请重新发现");
+fn drive_inventory_unknown(changer_serial: &str) -> PreflightFailure {
+    let message =
+        format!("机械手 {changer_serial} 的目标控制路径缺少完整驱动器库存证据，请重新发现");
     PreflightFailure {
         status: StatusCode::PRECONDITION_FAILED,
         error: "preflight_failed",
         detail: message.clone(),
         blocking_reasons: vec![BlockingReason {
-            code: "drive_load_unknown".into(),
+            code: "drive_inventory_unknown".into(),
             message,
             device_serial: Some(changer_serial.to_owned()),
         }],
@@ -166,6 +167,7 @@ fn drive_occupancy_unknown(changer_serial: &str) -> PreflightFailure {
 fn derive_dvcid_for_paths(
     changer_serial: &str,
     paths: &[(u64, &CandidateChangerPath)],
+    require_inventory: bool,
 ) -> std::result::Result<Vec<String>, PreflightFailure> {
     if paths.is_empty() {
         return Err(PreflightFailure {
@@ -180,29 +182,16 @@ fn derive_dvcid_for_paths(
         });
     }
 
-    let loaded: BTreeSet<_> = paths
-        .iter()
-        .flat_map(|(_, path)| path.loaded_drive_serials.iter().flatten())
-        .collect();
-    if !loaded.is_empty() {
-        return Err(PreflightFailure {
-            status: StatusCode::PRECONDITION_FAILED,
-            error: "preflight_failed",
-            detail: format!("机械手 {changer_serial} 的目标控制路径报告驱动器仍装有磁带"),
-            blocking_reasons: loaded
-                .into_iter()
-                .map(|serial| discover::loaded_drive_blocker(serial))
-                .collect(),
-        });
-    }
-    if paths
-        .iter()
-        .all(|(_, path)| path.loaded_drive_serials.is_none())
-        && paths
+    if require_inventory {
+        if paths
             .iter()
-            .any(|(_, path)| path.dvcid_drive_serials.is_some())
-    {
-        return Err(drive_occupancy_unknown(changer_serial));
+            .all(|(_, path)| path.loaded_drive_serials.is_none())
+            && paths
+                .iter()
+                .any(|(_, path)| path.dvcid_drive_serials.is_some())
+        {
+            return Err(drive_inventory_unknown(changer_serial));
+        }
     }
     let mut sets: Vec<(u64, &str, BTreeSet<String>)> = Vec::new();
     for (node_id, path) in paths {
@@ -341,14 +330,26 @@ pub fn validate_preflight(
     changer_serial: &str,
     requested_port: Option<&str>,
 ) -> std::result::Result<ValidatedPreflight, PreflightFailure> {
-    validate_preflight_scope(discovery, changer_serial, requested_port, false)
+    validate_preflight_scope(
+        discovery,
+        changer_serial,
+        requested_port,
+        FcPreflight::Admit,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FcPreflight {
+    Admit,
+    Restore,
+    Rebind,
 }
 
 fn validate_preflight_scope(
     discovery: &ClusterDiscoveryResponse,
     changer_serial: &str,
     requested_port: Option<&str>,
-    switching: bool,
+    mode: FcPreflight,
 ) -> std::result::Result<ValidatedPreflight, PreflightFailure> {
     let Some(candidate) = discovery
         .candidates
@@ -366,6 +367,194 @@ fn validate_preflight_scope(
             }],
         });
     };
+
+    if mode == FcPreflight::Admit {
+        return validate_candidate_preflight(discovery, candidate, requested_port);
+    }
+    validate_candidate_scope(discovery, candidate, requested_port, mode)
+}
+
+pub(super) fn validate_candidate_preflight(
+    discovery: &ClusterDiscoveryResponse,
+    candidate: &CandidateLibrary,
+    requested_port: Option<&str>,
+) -> std::result::Result<ValidatedPreflight, PreflightFailure> {
+    if let Some(failure) = confirmed_external_pr(candidate) {
+        return Err(failure);
+    }
+    if requested_port.is_some() || candidate.changer_target_ports.is_empty() {
+        return validate_candidate_scope(discovery, candidate, requested_port, FcPreflight::Admit);
+    }
+
+    let mut failure = None;
+    for port in candidate
+        .changer_target_ports
+        .iter()
+        .collect::<BTreeSet<_>>()
+    {
+        let result = validate_candidate_scope(discovery, candidate, Some(port), FcPreflight::Admit)
+            .and_then(|verified| {
+                verify_automatic_fc_scope(discovery, candidate, port, &verified.drive_serials)?;
+                Ok(verified)
+            });
+        match result {
+            Ok(verified) => return Ok(verified),
+            Err(error) if error.status == StatusCode::CONFLICT => return Err(error),
+            Err(error) => failure = Some(error),
+        }
+    }
+    Err(failure.unwrap_or_else(|| drive_inventory_unknown(&candidate.changer_serial)))
+}
+
+fn confirmed_external_pr(candidate: &CandidateLibrary) -> Option<PreflightFailure> {
+    let changer = &candidate.changer_serial;
+    let paths = || {
+        candidate
+            .nodes
+            .iter()
+            .flat_map(|node| &node.changer_path_details)
+    };
+    let drives: BTreeSet<_> = paths()
+        .filter(|path| path.dvcid_error.is_none())
+        .filter_map(|path| path.dvcid_drive_serials.as_ref())
+        .flatten()
+        .chain(paths().flat_map(|path| &path.observed_dvcid))
+        .collect();
+    let mut occupied: BTreeSet<_> = candidate
+        .pr_status
+        .iter()
+        .filter(|pr| pr.pr_occupied && (&pr.serial == changer || drives.contains(&pr.serial)))
+        .map(|pr| &pr.serial)
+        .collect();
+    if paths().any(|path| path.pr.as_ref().is_some_and(|pr| pr.pr_occupied)) {
+        occupied.insert(changer);
+    }
+    let detail = format!("设备 {} 存在外部持久预留（PR）占用", occupied.first()?);
+    Some(PreflightFailure {
+        status: StatusCode::CONFLICT,
+        error: "pr_occupied",
+        detail,
+        blocking_reasons: occupied
+            .into_iter()
+            .map(|serial| BlockingReason {
+                code: "pr_occupied".into(),
+                message: format!("设备 {serial} 存在外部持久预留（PR）占用"),
+                device_serial: Some(serial.clone()),
+            })
+            .collect(),
+    })
+}
+
+fn verify_automatic_fc_scope(
+    discovery: &ClusterDiscoveryResponse,
+    candidate: &CandidateLibrary,
+    port: &str,
+    drives: &[String],
+) -> Result<(), PreflightFailure> {
+    let changer = &candidate.changer_serial;
+    let evidence = discover::ChangerFcEvidence::collect(
+        changer,
+        drives,
+        &candidate.changer_target_ports,
+        &candidate.nodes,
+        &discovery.unresolved_devices,
+        false,
+        false,
+    );
+    if !evidence.verifies_port(port) {
+        return Err(drive_inventory_unknown(changer));
+    }
+    let mut paths = Vec::new();
+    for node in candidate.nodes.iter().filter(|node| node.changer_visible) {
+        for path in &node.changer_path_details {
+            let other_port = path
+                .fc_target_port
+                .as_deref()
+                .is_some_and(|wwpn| wwpn != port)
+                && path.fc_target_port_error.is_none();
+            let empty_dvcid_outage = other_port
+                && path.dvcid_unavailable
+                && path.dvcid_error.is_some()
+                && path.dvcid_drive_serials.is_none()
+                && path.observed_drive_count.is_none()
+                && path.loaded_drive_serials.is_none();
+            // A live peer may cover the selected WWPN under its existing rules.
+            // An alternate WWPN may be omitted only before any inventory read.
+            let selected_peer = path.fc_target_port.as_deref() == Some(port)
+                && evidence.covers_dvcid_error(node.node_id, path);
+            if !empty_dvcid_outage && !selected_peer {
+                paths.push((node.node_id, path));
+            }
+            if path.fc_target_port.as_deref() != Some(port)
+                && (path.fc_target_port_error.is_some()
+                    || path.pr.as_ref().is_some_and(|pr| {
+                        pr.pr_unsupported
+                            || pr.error.is_some()
+                                && !(other_port
+                                    && path.pr_unavailable
+                                    && !pr.pr_occupied
+                                    && pr.generation.is_none()
+                                    && pr.keys.is_empty()
+                                    && pr.holder_key.is_none()
+                                    && pr.holder_type.is_none())
+                    }))
+            {
+                let detail = format!(
+                    "机械手 {changer} 在节点 {} 路径 {} 的 FC 身份或 PR 未核实",
+                    node.node_id, path.device_path
+                );
+                return Err(PreflightFailure {
+                    status: StatusCode::PRECONDITION_FAILED,
+                    error: "preflight_failed",
+                    blocking_reasons: vec![BlockingReason {
+                        code: "pr_probe_error".into(),
+                        message: detail.clone(),
+                        device_serial: Some(changer.clone()),
+                    }],
+                    detail,
+                });
+            }
+        }
+    }
+    let complete_scope = derive_dvcid_for_paths(changer, &paths, false)?;
+    if complete_scope != drives {
+        return Err(drive_inventory_unknown(changer));
+    }
+    Ok(())
+}
+
+fn validate_candidate_scope(
+    discovery: &ClusterDiscoveryResponse,
+    candidate: &CandidateLibrary,
+    requested_port: Option<&str>,
+    mode: FcPreflight,
+) -> std::result::Result<ValidatedPreflight, PreflightFailure> {
+    let changer_serial = candidate.changer_serial.as_str();
+    let frozen = mode != FcPreflight::Admit;
+    let requires_empty = mode == FcPreflight::Rebind;
+    if requires_empty {
+        let loaded: BTreeSet<_> = candidate
+            .nodes
+            .iter()
+            .flat_map(|node| &node.changer_path_details)
+            .flat_map(|path| path.loaded_drive_serials.iter().flatten())
+            .collect();
+        if !loaded.is_empty() {
+            return Err(PreflightFailure {
+                status: StatusCode::PRECONDITION_FAILED,
+                error: "preflight_failed",
+                detail: format!("机械手 {changer_serial} 的目标控制路径报告驱动器仍装有磁带"),
+                blocking_reasons: loaded
+                    .into_iter()
+                    .map(|serial| BlockingReason {
+                        code: "drive_loaded".into(),
+                        message: format!("驱动器 {serial} 已装有磁带，当前无法切换 FC 控制路径"),
+                        device_serial: Some(serial.clone()),
+                    })
+                    .collect(),
+            });
+        }
+    }
 
     let has_per_path_dvcid = candidate.nodes.iter().any(|n| {
         n.changer_path_details
@@ -425,7 +614,7 @@ fn validate_preflight_scope(
         .iter()
         .filter(|r| {
             r.code != "changer_multipath_ambiguous"
-                && !(switching && r.code == "pr_occupied")
+                && !(frozen && r.code == "pr_occupied")
                 && !reevaluated_for_explicit_port(&r.code)
         })
         .cloned()
@@ -456,9 +645,6 @@ fn validate_preflight_scope(
         });
     }
 
-    let has_multipath = candidate.changer_target_ports.len() > 1
-        || candidate.nodes.iter().any(|n| n.multipath_ambiguous);
-
     let explicit_evidence = requested_port.and_then(|requested| {
         let port = candidate
             .changer_target_ports
@@ -478,7 +664,8 @@ fn validate_preflight_scope(
             std::slice::from_ref(port),
             &candidate.nodes,
             &discovery.unresolved_devices,
-            switching,
+            frozen,
+            requires_empty,
         ))
     });
 
@@ -620,48 +807,17 @@ fn validate_preflight_scope(
                             .is_some_and(|evidence| evidence.covers_dvcid_error(*node, path))
                     })
                     .collect();
-                derive_dvcid_for_paths(changer_serial, &selected_paths)?
+                derive_dvcid_for_paths(changer_serial, &selected_paths, frozen)?
             } else {
-                return Err(drive_occupancy_unknown(changer_serial));
+                return Err(drive_inventory_unknown(changer_serial));
             };
 
             (Some(port.to_owned()), drives)
         }
         None => {
-            let fc_evidence = discover::ChangerFcEvidence::collect(
-                changer_serial,
-                &candidate.drive_serials,
-                &candidate.changer_target_ports,
-                &candidate.nodes,
-                &discovery.unresolved_devices,
-                false,
-            );
-            let effective = if has_multipath {
-                fc_evidence
-                    .automatic_port(&candidate.drive_serials, &candidate.nodes)
-                    .map(str::to_owned)
-            } else {
-                candidate.changer_target_ports.first().cloned()
-            };
-            if has_multipath && effective.is_none() {
-                return Err(PreflightFailure {
-                    status: StatusCode::PRECONDITION_FAILED,
-                    error: "preflight_failed",
-                    detail: format!(
-                        "机械手 {changer_serial} 存在多条控制路径，无法以现有证据自动选定 FC 目标端口"
-                    ),
-                    blocking_reasons: vec![BlockingReason {
-                        code: "changer_multipath_ambiguous".into(),
-                        message: format!(
-                            "机械手 {changer_serial} 存在多条控制路径，纳管时须通过 changer_target_port 指定唯一 FC 目标端口"
-                        ),
-                        device_serial: Some(changer_serial.to_owned()),
-                    }],
-                });
-            }
             let mut any_unique = false;
             let mut any_port_error = false;
-            let scope = DynamicDeviceSpec::changer(changer_serial, effective.clone());
+            let scope = DynamicDeviceSpec::changer(changer_serial, None);
             let mut unresolved_path = None;
             for n in candidate.nodes.iter().filter(|n| n.changer_visible) {
                 if let Some(path) = n.unresolved_path(&discovery.unresolved_devices, &scope) {
@@ -672,10 +828,10 @@ fn validate_preflight_scope(
                     n.changer_paths.len(),
                     &n.fc_port_path_counts,
                     n.fc_port_error_paths,
-                    effective.as_deref(),
+                    None,
                 ) {
                     ChangerPathBinding::Unique(_) => {
-                        if !n.binds_changer(effective.as_deref()) {
+                        if !n.binds_changer(None) {
                             continue;
                         }
                         any_unique = true;
@@ -727,14 +883,13 @@ fn validate_preflight_scope(
                     .iter()
                     .filter(|n| n.changer_visible)
                     .flat_map(|n| n.changer_path_details.iter().map(move |p| (n.node_id, p)))
-                    .filter(|(node, path)| !fc_evidence.covers_dvcid_error(*node, path))
                     .collect();
-                derive_dvcid_for_paths(changer_serial, &all_paths)?
+                derive_dvcid_for_paths(changer_serial, &all_paths, frozen)?
             } else {
-                return Err(drive_occupancy_unknown(changer_serial));
+                return Err(drive_inventory_unknown(changer_serial));
             };
 
-            (effective, drives)
+            (None, drives)
         }
     };
 
@@ -845,7 +1000,7 @@ fn validate_preflight_scope(
     });
     let mut pr_blockers = Vec::new();
     // Selecting an FC path cannot erase a partial PR response on another path.
-    if !switching
+    if !frozen
         && candidate
             .nodes
             .iter()
@@ -872,7 +1027,7 @@ fn validate_preflight_scope(
         // Initial admission rejects occupancy on any port. During a frozen
         // switch the chosen port must be readable, and FDB verifies its
         // full registration evidence against the original holder.
-        let pr = if aggregate.serial == changer_serial && (switching || !aggregate.pr_occupied) {
+        let pr = if aggregate.serial == changer_serial && (frozen || !aggregate.pr_occupied) {
             scoped_changer_pr.as_ref().unwrap_or(aggregate)
         } else {
             aggregate
@@ -888,7 +1043,7 @@ fn validate_preflight_scope(
                 message: format!("设备 {} 在全集群在线节点均不可见", pr.serial),
                 device_serial: Some(pr.serial.clone()),
             });
-        } else if pr.pr_occupied && !switching {
+        } else if pr.pr_occupied && !frozen {
             pr_blockers.push(BlockingReason {
                 code: "pr_occupied".into(),
                 message: format!("设备 {} 存在外部持久预留（PR）占用", pr.serial),
@@ -2448,10 +2603,7 @@ impl FcNodeEvidence {
             }
             if !path.unconfirmed_dte
                 && path.dvcid_drive_serials.as_ref() == Some(&record.drive_serials)
-                && path
-                    .loaded_drive_serials
-                    .as_ref()
-                    .is_some_and(Vec::is_empty)
+                && path.loaded_drive_serials.is_some()
                 && path.dvcid_error.is_none()
             {
                 match read_fc_changer_proof(
@@ -2765,7 +2917,12 @@ async fn scan_fc_switch(
             .map(String::as_str)
             .filter(|p| *p != original),
     ) {
-        if !validate_preflight_scope(&scan, serial, Some(port), true)
+        let mode = if port == original {
+            FcPreflight::Restore
+        } else {
+            FcPreflight::Rebind
+        };
+        if !validate_preflight_scope(&scan, serial, Some(port), mode)
             .is_ok_and(|p| p.drive_serials == record.drive_serials)
         {
             continue;
@@ -2828,7 +2985,7 @@ fn read_switch_pr(
     initial: Option<&crate::daemon::discovery::PrObservation>,
 ) -> crate::error::Result<FcEvidence> {
     use crate::scsi::reservation;
-    let (result, before_keys, _) = reservation::read_discovery_status(device);
+    let (result, before_keys, _) = reservation::read_discovery_status(device, |_| {});
     let status = result.map_err(|error| {
         if !before_keys && fc_read_unavailable(&error) {
             TapeError::NotReady(format!("已读到 PR 注册表，持有者未核实：{error}"))
@@ -2957,9 +3114,9 @@ fn read_fc_changer_proof(
             "替代端口的驱动器厂商或型号已变化".into(),
         ));
     }
-    if unconfirmed || observed != drives || !loaded.is_empty() {
+    if observed != drives || observed_path.loaded_drive_serials.as_ref() != Some(&loaded) {
         return Err(FcSwitchProofError::Scope(
-            "替代端口的驱动器登记范围或装载状态已变化".into(),
+            "机械手端口的驱动器登记范围或装载状态已变化".into(),
         ));
     }
     let proof = read_switch_pr(device.as_ref(), initial).map_err(FcSwitchProofError::Path)?;
@@ -3905,6 +4062,7 @@ mod tests {
                     fc_target_port: None,
                     fc_target_port_error: None,
                     dvcid_drive_serials: Some(vec!["DRV-01".into(), "DRV-02".into()]),
+                    observed_dvcid: Default::default(),
                     dvcid_error: None,
                     loaded_drive_serials: Some(Vec::new()),
                     pr: Some(crate::daemon::discovery::PrObservation::from_status(
@@ -3935,6 +4093,8 @@ mod tests {
     fn wrap(candidate: CandidateLibrary) -> ClusterDiscoveryResponse {
         ClusterDiscoveryResponse {
             candidates: vec![candidate],
+            visible_changers: Vec::new(),
+            onboard_targets: Vec::new(),
             node_errors: Vec::new(),
             scanned_nodes: vec![1],
             unresolved_devices: BTreeMap::new(),
@@ -4026,6 +4186,15 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "隔离 FDB 和模拟 FC"]
+    async fn fc_switch_recovers_loaded_library_only_on_original_port() {
+        let _network = unsafe { foundationdb::boot() };
+        for original in [true, false] {
+            exercise_split_probe(original, Some(true), SplitFault::Loaded).await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "隔离 FDB 和模拟 FC"]
     async fn fc_switch_checks_unbindable_changer_observation() {
         let _network = unsafe { foundationdb::boot() };
         for different in [true, false] {
@@ -4096,6 +4265,7 @@ mod tests {
         Initial,
         Contention,
         Interrupted,
+        Loaded,
         Lost,
         Third(bool),
         Late(u32),
@@ -4110,7 +4280,7 @@ mod tests {
         use crate::managed_catalog::{DeviceClaim, InitialRegistrationUpdate};
         use crate::scsi::{
             cdb::opcode,
-            onboarding_test_fixture::{Fault, FaultAction, SimLibrary},
+            onboarding_test_fixture::{Fault, FaultAction, SimCartridge, SimLibrary},
             reservation,
         };
         let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
@@ -4136,7 +4306,7 @@ mod tests {
                 name: None,
                 changer_target_port: Some(original.into()),
                 requested_changer_target_port: Some(original.into()),
-                auto_resume: None,
+                auto_resume: (fault == SplitFault::Loaded).then_some(true),
                 drive_serials: drives.clone(),
             })
             .await
@@ -4151,6 +4321,11 @@ mod tests {
             .unwrap();
         let lib = SimLibrary::with_serials(serial.clone(), drives.clone(), 2, 1);
         lib.enable_changer_pr();
+        if fault == SplitFault::Loaded {
+            lib.insert_cartridge(SimCartridge::blank("LOAD01L8", 1024), 0)
+                .unwrap();
+            lib.load_into_drive("LOAD01L8", 0).unwrap();
+        }
         lib.set_changer_pr_nexus(2, 0x5000000000000002, 2);
         let topology = SimTopology::new();
         let permits = Arc::new(tokio::sync::Semaphore::new(1));
@@ -4248,19 +4423,21 @@ mod tests {
                     .await
                     .unwrap();
             }
-            topology.attach_custom(1, "/dev/sg10", Some(serial.clone()), Some(original), {
-                let lib = lib.clone();
-                move || {
-                    let a = lib.changer_as(1);
-                    a.inject(Fault {
-                        opcode: opcode::PERSISTENT_RESERVE_IN,
-                        action: FaultAction::HostError(3),
-                        after: 0,
-                        remaining: 0,
-                    });
-                    Ok(Box::new(a))
-                }
-            });
+            if fault != SplitFault::Loaded {
+                topology.attach_custom(1, "/dev/sg10", Some(serial.clone()), Some(original), {
+                    let lib = lib.clone();
+                    move || {
+                        let a = lib.changer_as(1);
+                        a.inject(Fault {
+                            opcode: opcode::PERSISTENT_RESERVE_IN,
+                            action: FaultAction::HostError(3),
+                            after: 0,
+                            remaining: 0,
+                        });
+                        Ok(Box::new(a))
+                    }
+                });
+            }
             // Model a controller that supports inventory on the second
             // target under the original reservation. PR IN still uses B.
             use crate::scsi::{
@@ -4481,10 +4658,32 @@ mod tests {
                     .is_some_and(|pr| pr.pr_occupied && pr.error.is_none())
             );
             assert!(validate_preflight(&scan, &serial, Some(alternate)).is_err());
-            assert!(
-                validate_preflight_scope(&scan, &serial, Some(alternate), true).is_ok(),
-                "健康端口被原端口的 PR IN 失败屏蔽"
+            assert_eq!(
+                validate_preflight_scope(&scan, &serial, Some(alternate), FcPreflight::Rebind)
+                    .is_ok(),
+                fault != SplitFault::Loaded
             );
+        }
+        let mut record = record;
+        if fault == SplitFault::Loaded && recover_original {
+            try_switch_fc_binding(
+                &catalog,
+                &local.discover,
+                local.switch_probe.as_ref().unwrap(),
+                &record,
+                &AtomicBool::new(true),
+            )
+            .await
+            .unwrap();
+            record = catalog
+                .get_library_onboard_by_serial(&serial)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.phase, LibraryOnboardPhase::Blocked);
+            assert!(catalog.onboard_changer_port(&serial).await.is_err());
+            topology.attach_changer(1, "/dev/sg10", &lib, 1, Some(original));
+            tokio::time::sleep(Duration::from_millis(550)).await;
         }
         try_switch_fc_binding(
             &catalog,
@@ -4503,7 +4702,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        if !matches!(fault, SplitFault::None | SplitFault::ChangerAlias(false))
+        if !(matches!(fault, SplitFault::None | SplitFault::ChangerAlias(false))
+            || fault == SplitFault::Loaded && recover_original)
             || holder_known == Some(false)
         {
             assert_eq!(current.changer_target_port.as_deref(), Some(original));
@@ -4555,6 +4755,17 @@ mod tests {
             })
         );
         assert_eq!(current.namespace, namespace);
+        if fault == SplitFault::Loaded {
+            assert_eq!(
+                catalog
+                    .onboard_changer_port(&serial)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(original)
+            );
+            assert_eq!(lib.loaded_barcode(0).as_deref(), Some("LOAD01L8"));
+        }
     }
 
     #[tokio::test]
@@ -5355,17 +5566,22 @@ mod tests {
     }
 
     #[test]
-    fn preflight_requires_occupancy_evidence_on_selected_path() {
+    fn first_onboard_does_not_require_empty_drive_evidence() {
         let mut candidate = base_candidate();
         candidate.nodes[0].changer_path_details[0].loaded_drive_serials = None;
-        let error = validate_preflight(&wrap(candidate), "CH-01", None).unwrap_err();
-        assert_eq!(error.blocking_reasons[0].code, "drive_load_unknown");
+        let discovery = wrap(candidate);
+        assert!(validate_preflight(&discovery, "CH-01", None).is_ok());
+        let error =
+            validate_preflight_scope(&discovery, "CH-01", None, FcPreflight::Rebind).unwrap_err();
+        assert_eq!(error.blocking_reasons[0].code, "drive_inventory_unknown");
     }
 
     #[test]
     fn preflight_rejects_missing_changer_with_412() {
         let empty = ClusterDiscoveryResponse {
             candidates: Vec::new(),
+            visible_changers: Vec::new(),
+            onboard_targets: Vec::new(),
             node_errors: Vec::new(),
             scanned_nodes: vec![1],
             unresolved_devices: BTreeMap::new(),
@@ -5520,13 +5736,95 @@ mod tests {
         );
         let pr = &scan.candidates[0].pr_status[0];
         assert!(pr.pr_occupied && !pr.keys.is_empty() && pr.error.is_some());
-        for port in [Some(a), None] {
-            assert!(
-                validate_preflight(&scan, serial, port)
-                    .unwrap_err()
-                    .status
-                    .is_client_error()
+        for port in [Some(a), Some(b), None] {
+            assert_eq!(
+                validate_preflight(&scan, serial, port).unwrap_err().status,
+                StatusCode::CONFLICT
             );
+        }
+    }
+
+    #[test]
+    fn preflight_selects_healthy_wwpn_only_after_evidence_free_outage() {
+        use crate::daemon::discovery::{DiscoveryFilter, NodeDeviceDiscovery, SimTopology};
+        use crate::scsi::{
+            cdb::opcode,
+            onboarding_test_fixture::{Fault, FaultAction, SimLibrary},
+        };
+        let serial = "CH-OUTAGE";
+        let healthy = "0x5000a00000000002";
+        let offline = "0x5000a00000000001";
+        let drive = "DR-OUTAGE";
+        let lib = SimLibrary::with_serials(serial, vec![drive.into()], 2, 1);
+        lib.enable_changer_pr();
+        let other = SimLibrary::with_serials(serial, vec![drive.into()], 2, 1);
+        other.enable_changer_pr();
+        other.set_changer_pr_nexus(2, 0x5000000000000002, 2);
+        for (node, command, after, confirmed, eligible) in [
+            (1, opcode::INQUIRY, 0, true, true),
+            (1, opcode::INQUIRY, 0, false, false),
+            (1, opcode::INQUIRY, 1, true, false),
+            (2, opcode::INQUIRY, 1, true, false),
+            (1, opcode::MODE_SENSE_10, 0, true, true),
+            (1, opcode::READ_ELEMENT_STATUS, 0, true, false),
+            (1, opcode::PERSISTENT_RESERVE_IN, 1, true, false),
+        ] {
+            let topology = SimTopology::new();
+            topology.attach_changer(1, "/dev/sg11", &lib, 1, Some(healthy));
+            topology.attach_drive(1, "/dev/sg12", &lib, 0, 1, None);
+            let other = other.clone();
+            let open = move || {
+                let changer = other.changer_as(2);
+                changer.inject(Fault {
+                    opcode: command,
+                    action: FaultAction::HostError(3),
+                    after,
+                    remaining: 0,
+                });
+                Ok(Box::new(changer) as Box<dyn crate::scsi::transport::ScsiTransport + Send>)
+            };
+            if confirmed {
+                topology.attach_custom(node, "/dev/sg10", Some(serial.into()), Some(offline), open);
+            } else {
+                topology.attach_custom_with_sysfs_serial(
+                    node,
+                    "/dev/sg10",
+                    serial.into(),
+                    Some(offline),
+                    open,
+                );
+            }
+            let report = |node| {
+                topology
+                    .discovery_for(node)
+                    .discover(&DiscoveryFilter::default())
+                    .unwrap()
+            };
+            if node == 2 {
+                let isolated = discover::aggregate_cluster_discovery(
+                    vec![(2, None, report(2))],
+                    Vec::new(),
+                    &BTreeSet::new(),
+                );
+                assert!(validate_preflight(&isolated, serial, None).is_err());
+            }
+            let scan = discover::aggregate_cluster_discovery(
+                vec![(1, None, report(1)), (2, None, report(2))],
+                Vec::new(),
+                &BTreeSet::new(),
+            );
+            let actual = validate_preflight(&scan, serial, None);
+            if eligible {
+                let actual =
+                    actual.unwrap_or_else(|error| panic!("{command:#x}: {}", error.detail));
+                assert_eq!(actual.changer_target_port.as_deref(), Some(healthy));
+                assert_eq!(actual.drive_serials, [drive]);
+            } else {
+                assert!(
+                    actual.is_err(),
+                    "{command:#x} after={after} confirmed={confirmed} node={node}"
+                );
+            }
         }
     }
     #[test]
@@ -6130,10 +6428,37 @@ mod tests {
         assert_eq!(err.blocking_reasons[0].code, "pr_probe_error");
 
         report.changers[0].pr.pr_occupied = true;
+        let occupied = aggregate_cluster_discovery(
+            vec![(1, None, report.clone())],
+            Vec::new(),
+            &BTreeSet::new(),
+        );
+        for port in [Some(wwpn_a), Some(wwpn_b), None] {
+            let err = validate_preflight(&occupied, "CH-DUAL-WWPN", port).unwrap_err();
+            assert_eq!(err.status, StatusCode::CONFLICT);
+        }
+
+        report.changers[0].pr.pr_occupied = false;
+        let mut unrelated = report.drives[0].clone();
+        unrelated.serial = "DRV-OUTSIDE".into();
+        unrelated.pr.pr_occupied = true;
+        report.drives.push(unrelated);
+        let unoccupied = aggregate_cluster_discovery(
+            vec![(1, None, report.clone())],
+            Vec::new(),
+            &BTreeSet::new(),
+        );
+        assert!(validate_preflight(&unoccupied, "CH-DUAL-WWPN", Some(wwpn_a)).is_ok());
+
+        report.drives[0].pr.pr_occupied = true;
         let occupied =
             aggregate_cluster_discovery(vec![(1, None, report)], Vec::new(), &BTreeSet::new());
-        let err = validate_preflight(&occupied, "CH-DUAL-WWPN", Some(wwpn_a)).unwrap_err();
+        let err = validate_preflight(&occupied, "CH-DUAL-WWPN", Some(wwpn_b)).unwrap_err();
         assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(
+            err.blocking_reasons[0].device_serial.as_deref(),
+            Some("DRV-A01")
+        );
     }
 
     #[test]

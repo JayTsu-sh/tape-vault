@@ -774,6 +774,7 @@ pub(in crate::managed_catalog) async fn checked_home_address(
     // Only classify missing evidence after checking every recorded claim.
     // Another source cannot replace a missing reverse reservation.
     let reserved = reverse_home_matches(tr, serial, home, barcode).await?;
+    moves::onboard_homes::require_slot_available(tr, ns, serial, home, Some(barcode)).await?;
     if observed_map.is_none()
         || (shared.is_some() && !reserved)
         || (require_shared && shared.is_none())

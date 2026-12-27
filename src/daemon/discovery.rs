@@ -2,14 +2,14 @@
 //!
 //! 本模块负责在不修改任何设备状态的前提下扫描本机可见的未纳管机械手（`0x08`）和
 //! 磁带驱动器（`0x01`），通过只读 `READ ELEMENT STATUS (DVCID=1)` 关联驱动器归属，
-//! 通过只读 `PERSISTENT RESERVE IN` 检测外部系统 PR 占用，并跳过本集群已纳管或
-//! 本机已加锁的设备。
+//! 通过只读 `PERSISTENT RESERVE IN` 检测外部系统 PR 占用，并跳过已核验为本集群纳管的设备。
+//! 遇到本机其他进程持有设备锁时，仅查询设备身份及 PR。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -21,8 +21,9 @@ use crate::daemon::executor::{DeviceKind, DeviceProvider, ManagedDevice};
 use crate::error::{Result, TapeError};
 use crate::scsi::device::{ScsiDevice, ScsiResult};
 use crate::scsi::inquiry::{
-    InquiryStandard, enumerate_sg_nodes, fc_target_port_for_device, normalize_fc_target_port,
-    read_unit_serial, read_unit_serial_checked, standard_inquiry, sysfs_device_unit_serial,
+    InquiryStandard, enumerate_sg_nodes, fc_target_port_for_device, is_sg_node,
+    normalize_fc_target_port, read_unit_serial, read_unit_serial_checked, standard_inquiry,
+    sysfs_device_unit_serial,
 };
 #[cfg(any(test, feature = "onboarding-test-fixtures"))]
 use crate::scsi::onboarding_test_fixture::SimLibrary;
@@ -35,6 +36,9 @@ const DEFAULT_LOCK_DIR: &str = "/run/lock/tape-rs";
 const SG_IDENTITY_WAIT: Duration = Duration::from_millis(300);
 const SG_IDENTITY_WORKERS: usize = 4;
 const SG_IDENTITY_QUEUE_LIMIT: usize = 1024;
+const ACTIVE_DISCOVERY_WORKERS: usize = 4;
+const ACTIVE_DISCOVERY_QUEUE_LIMIT: usize = 1024;
+const ACTIVE_DISCOVERY_REPORT_TIME: Duration = Duration::from_millis(250);
 static SG_SCOPE_REVISION: AtomicU64 = AtomicU64::new(1);
 
 /// 单个设备的只读持久预留（PR）检测摘要。
@@ -211,6 +215,53 @@ pub struct NodeDiscoveryReport {
     pub unresolved_devices: Vec<UnresolvedDevicePath>,
 }
 
+/// 一条从 Linux sysfs 观测到的机械手路径，未发起主动设备探测。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisibleChangerPath {
+    pub device_path: String,
+    pub serial: Option<String>,
+    #[serde(default)]
+    pub serial_conflict: bool,
+    // An invalidated hint with no sysfs serial is repairable only by a fresh
+    // active probe of this exact local identity.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub serial_invalidated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<SgPathIdentity>,
+    pub vendor: String,
+    pub product: String,
+    pub fc_target_port: Option<String>,
+    pub lun: Option<u64>,
+}
+
+/// 节点内经设备身份核对的实时序列号缓存。空序列号表示身份存在冲突。
+pub type ChangerSerialHints = BTreeMap<String, (SgPathIdentity, Option<String>)>;
+
+impl VisibleChangerPath {
+    pub(crate) fn reconcile_serial(&mut self, hints: &ChangerSerialHints) {
+        if self.serial_conflict && !self.serial_invalidated {
+            return;
+        }
+        let Some((_, verified)) = hints
+            .get(&self.device_path)
+            .filter(|(saved, _)| self.identity.as_ref() == Some(saved))
+        else {
+            return;
+        };
+        self.serial_invalidated = verified.is_none() && self.serial.is_none();
+        self.serial_conflict = verified.is_none()
+            || self
+                .serial
+                .as_ref()
+                .is_some_and(|serial| Some(serial) != verified.as_ref());
+        self.serial = if self.serial_conflict {
+            None
+        } else {
+            verified.clone()
+        };
+    }
+}
+
 /// A visible path whose serial could not be established during discovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnresolvedDevicePath {
@@ -220,6 +271,30 @@ pub struct UnresolvedDevicePath {
 }
 
 impl UnresolvedDevicePath {
+    fn failed_observation(&self, message: &str, offline: bool) -> DiscoveredDevicePath {
+        DiscoveredDevicePath {
+            fc_nexus: None,
+            unconfirmed_dte: false,
+            dvcid_models: Default::default(),
+            observed_dvcid: Default::default(),
+            duplicate_dvcid: Default::default(),
+            observed_drive_count: None,
+            shared_ie_out_of_range: false,
+            dvcid_unavailable: offline,
+            pr_unavailable: offline,
+            device_path: self.device_path.clone(),
+            fc_target_port: self.fc_target_port.as_ref().ok().cloned().flatten(),
+            fc_target_port_error: self.fc_target_port.as_ref().err().cloned(),
+            pr: Some(PrObservation {
+                probe_skipped: true,
+                ..PrObservation::probe_error(message)
+            }),
+            dvcid_drive_serials: None,
+            loaded_drive_serials: None,
+            dvcid_error: Some(message.into()),
+        }
+    }
+
     pub(crate) fn may_match(&self, spec: &DynamicDeviceSpec) -> bool {
         unresolved_path_may_match(
             self.peripheral_type,
@@ -269,6 +344,14 @@ impl DiscoveryFilter {
 /// 节点级只读设备发现抽象（Seam）。
 pub trait NodeDeviceDiscovery: Send + Sync {
     fn discover(&self, filter: &DiscoveryFilter) -> Result<NodeDiscoveryReport>;
+
+    fn visible_changers(&self, _deadline: Instant) -> Result<Vec<VisibleChangerPath>> {
+        Ok(Vec::new())
+    }
+
+    fn changer_serial_hints(&self) -> ChangerSerialHints {
+        BTreeMap::new()
+    }
 
     fn discover_until(
         &self,
@@ -625,7 +708,7 @@ fn open_targets_with_explicit_paths(
             target.sg_identity.as_ref(),
             scoped_changer_read,
             || {},
-            || {},
+            |_, _| {},
         ) {
             Ok(Some(probed)) => probed,
             Ok(None) if !requested => continue,
@@ -822,8 +905,8 @@ fn open_targets_with_explicit_paths(
     Ok(found)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SgPathIdentity {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SgPathIdentity {
     device: PathBuf,
     sysfs_inode: u64,
     wwpn: std::result::Result<Option<String>, String>,
@@ -832,7 +915,10 @@ struct SgPathIdentity {
 
 impl SgPathIdentity {
     fn capture(path: &Path) -> Result<Self> {
-        let sysfs = Path::new("/sys");
+        Self::capture_in(Path::new("/sys"), path)
+    }
+
+    fn capture_in(sysfs: &Path, path: &Path) -> Result<Self> {
         let device = std::fs::canonicalize(
             sysfs
                 .join("class/scsi_generic")
@@ -2119,7 +2205,7 @@ impl SimNodeDiscovery {
     }
 }
 
-/// 生产实现：只读扫描本机 `/dev/sg*` 与 sysfs，跳过已纳管或本机已加锁设备。
+/// 生产实现：只读扫描本机 `/dev/sg*` 与 sysfs，跳过已确认属于本集群的设备。
 pub struct SgNodeDiscovery {
     lock_dir: PathBuf,
 }
@@ -2144,7 +2230,97 @@ impl SgNodeDiscovery {
     }
 }
 
+fn visible_changer_paths(
+    sysfs: &Path,
+    hints: &Mutex<SgSerialHints>,
+    deadline: Option<Instant>,
+) -> Result<Vec<VisibleChangerPath>> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(sysfs.join("class/scsi_generic"))? {
+        remaining_discovery_timeout(deadline, u32::MAX)?;
+        let entry = entry?;
+        let device_path = Path::new("/dev").join(entry.file_name());
+        if !is_sg_node(&device_path) {
+            continue;
+        }
+        let Ok(identity) = SgPathIdentity::capture_in(sysfs, &device_path) else {
+            continue;
+        };
+        if identity.peripheral_type != Some(PERIPHERAL_TYPE_CHANGER) {
+            continue;
+        }
+        let device = &identity.device;
+        let attr = |name| {
+            std::fs::read_to_string(device.join(name))
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        };
+        let verified_serial = hints
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&device_path, &identity);
+        let cached_serial = sysfs_device_unit_serial(device);
+        let serial_invalidated = verified_serial == Some(None) && cached_serial.is_none();
+        let serial_conflict = verified_serial.as_ref().is_some_and(|verified| {
+            verified.is_none()
+                || cached_serial
+                    .as_ref()
+                    .is_some_and(|cached| verified.as_ref() != Some(cached))
+        });
+        let serial = if serial_conflict {
+            None
+        } else {
+            verified_serial.flatten().or(cached_serial)
+        };
+        let lun = device
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|hctl| hctl.rsplit_once(':'))
+            .and_then(|(_, lun)| lun.parse().ok());
+        let vendor = attr("vendor");
+        let product = attr("model");
+        if SgPathIdentity::capture_in(sysfs, &device_path).is_ok_and(|now| now == identity) {
+            paths.push(VisibleChangerPath {
+                device_path: device_path.display().to_string(),
+                serial,
+                serial_conflict,
+                serial_invalidated,
+                vendor,
+                product,
+                fc_target_port: identity.wwpn.clone().ok().flatten(),
+                identity: Some(identity),
+                lun,
+            });
+        }
+    }
+    paths.sort_by(|a, b| a.device_path.cmp(&b.device_path));
+    Ok(paths)
+}
+
 impl NodeDeviceDiscovery for SgNodeDiscovery {
+    fn visible_changers(&self, deadline: Instant) -> Result<Vec<VisibleChangerPath>> {
+        visible_changer_paths(Path::new("/sys"), sg_serial_hints(), Some(deadline))
+    }
+
+    fn changer_serial_hints(&self) -> ChangerSerialHints {
+        let hints = sg_serial_hints()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        hints
+            .entries
+            .iter()
+            .filter_map(|(path, (identity, serial))| {
+                (identity.peripheral_type == Some(PERIPHERAL_TYPE_CHANGER)).then(|| {
+                    (
+                        path.display().to_string(),
+                        (identity.clone(), serial.clone()),
+                    )
+                })
+            })
+            .collect()
+    }
+
     fn discover(&self, filter: &DiscoveryFilter) -> Result<NodeDiscoveryReport> {
         Ok(discover_with_budget(
             sg_probe_targets()?,
@@ -2159,11 +2335,12 @@ impl NodeDeviceDiscovery for SgNodeDiscovery {
         filter: &DiscoveryFilter,
         deadline: Instant,
     ) -> Result<NodeDiscoveryReport> {
+        let scan_deadline = active_discovery_deadline(deadline)?;
         let report = discover_with_budget(
             sg_probe_targets()?,
             filter,
             Some(&self.lock_dir),
-            Some(deadline),
+            Some(scan_deadline),
         );
         remaining_discovery_timeout(Some(deadline), u32::MAX)?;
         Ok(report)
@@ -2181,7 +2358,7 @@ impl NodeDeviceDiscovery for SgNodeDiscovery {
             filter,
             Some(&self.lock_dir),
             Some(deadline),
-            Some(serials),
+            serials,
         );
         remaining_discovery_timeout(Some(deadline), u32::MAX)?;
         Ok(report)
@@ -2270,8 +2447,15 @@ struct ProbeTarget {
     open: ProbeOpen,
 }
 
-type ProbeOpen = Box<dyn FnOnce() -> Result<Box<dyn ScsiTransport + Send>>>;
+type ProbeOpen = Box<dyn FnOnce() -> Result<Box<dyn ScsiTransport + Send>> + Send>;
 type ProbedIdentity = (Box<dyn ScsiTransport + Send>, InquiryStandard, String);
+
+#[derive(Clone, Copy)]
+enum IdentityProbeStage {
+    Open,
+    StandardInquiry,
+    UnitSerial(u8),
+}
 
 fn probe_target_identity(
     path: &str,
@@ -2280,12 +2464,10 @@ fn probe_target_identity(
     sg_identity: Option<&SgPathIdentity>,
     scoped_changer_read: bool,
     on_cache_conflict: impl FnOnce(),
-    on_unavailable: impl Fn(),
+    on_probe_failure: impl Fn(IdentityProbeStage, &TapeError),
 ) -> Result<Option<ProbedIdentity>> {
-    let failed_inquiry = |command: &'static str, error: TapeError| {
-        if probe_unavailable(&error) {
-            on_unavailable();
-        }
+    let failed_inquiry = |stage, command: &'static str, error: TapeError| {
+        on_probe_failure(stage, &error);
         if matches!(
             error,
             TapeError::OwnershipLost { .. } | TapeError::ReservationConflict { .. }
@@ -2303,12 +2485,10 @@ fn probe_target_identity(
         }
     };
     let dev = open().map_err(|error| {
-        if probe_unavailable(&error) {
-            on_unavailable();
-        }
         if scoped_changer_read && probe_unavailable(&error) {
-            return failed_inquiry("打开设备", error);
+            return failed_inquiry(IdentityProbeStage::Open, "打开设备", error);
         }
+        on_probe_failure(IdentityProbeStage::Open, &error);
         if matches!(
             error,
             TapeError::OwnershipLost { .. } | TapeError::ReservationConflict { .. }
@@ -2318,8 +2498,9 @@ fn probe_target_identity(
             TapeError::NotReady(format!("打开设备 {path} 失败：{error}"))
         }
     })?;
-    let inquiry =
-        standard_inquiry(dev.as_ref()).map_err(|error| failed_inquiry("标准 INQUIRY", error))?;
+    let inquiry = standard_inquiry(dev.as_ref()).map_err(|error| {
+        failed_inquiry(IdentityProbeStage::StandardInquiry, "标准 INQUIRY", error)
+    })?;
     if sg_identity
         .and_then(|id| id.peripheral_type)
         .is_some_and(|kind| kind != inquiry.peripheral_type)
@@ -2340,8 +2521,14 @@ fn probe_target_identity(
             Ok(None)
         };
     }
-    let serial = read_unit_serial_checked(dev.as_ref(), inquiry.peripheral_type)
-        .map_err(|error| failed_inquiry("VPD 0x80 INQUIRY", error))?;
+    let serial =
+        read_unit_serial_checked(dev.as_ref(), inquiry.peripheral_type).map_err(|error| {
+            failed_inquiry(
+                IdentityProbeStage::UnitSerial(inquiry.peripheral_type),
+                "VPD 0x80 INQUIRY",
+                error,
+            )
+        })?;
     if let Some(cached) = cached
         && cached != serial
     {
@@ -2371,8 +2558,13 @@ fn probe_unavailable(error: &TapeError) -> bool {
     matches!(error, TapeError::Busy { .. } | TapeError::ScsiHost(_))
 }
 
-fn probe_pr(dev: &dyn ScsiTransport, _fc: bool) -> (PrObservation, bool) {
-    let (status, failed_before_keys, partial) = reservation::read_discovery_status(dev);
+fn probe_pr(
+    dev: &dyn ScsiTransport,
+    _fc: bool,
+    observe_keys: impl FnOnce(&reservation::PrStatus),
+) -> (PrObservation, bool) {
+    let (status, failed_before_keys, partial) =
+        reservation::read_discovery_status(dev, observe_keys);
     if let (Err(error), Some(keys)) = (&status, partial) {
         let mut observation = PrObservation::from_status(&keys);
         observation.error = Some(error.to_string());
@@ -2433,11 +2625,9 @@ pub(super) fn probe_changer_dvcid(
     models: &mut BTreeMap<String, (String, String)>,
 ) -> Result<(Vec<String>, Vec<String>)> {
     let mut changer = MediumChanger::new(dev);
-    let map = changer.load_address_map()?;
+    let map = changer.load_address_map()?.clone();
     *observed_drive_count = Some(map.dt_count);
     *shared_ie_out_of_range = map.shared_ie_addresses().is_err();
-    #[cfg(feature = "fdb")]
-    let map = map.clone();
     #[cfg(feature = "fdb")]
     super::executor::management::require_inventory_resource_limit(&map)?;
     let mut serial_to_addr: BTreeMap<String, u16> = BTreeMap::new();
@@ -2446,8 +2636,10 @@ pub(super) fn probe_changer_dvcid(
     let mut duplicate_dtes: Vec<String> = Vec::new();
     let elements = changer.read_all_status_observing(|elements| {
     for elem in elements {
-        if elem.element_type == ElementType::DataTransfer {
-            if !elem.full && !elem.confirmed_empty() {
+        if elem.element_type == ElementType::DataTransfer
+            && map.contains(ElementType::DataTransfer, elem.address)
+        {
+            if elem.exception || elem.disabled {
                 *unconfirmed_dte = true;
             }
             match elem.drive_serial() {
@@ -2710,7 +2902,7 @@ impl ScsiTransport for DiscoveryTransport {
     }
 }
 
-#[cfg(any(test, feature = "onboarding-test-fixtures"))]
+#[cfg(test)]
 fn discover_targets(
     targets: Vec<ProbeTarget>,
     filter: &DiscoveryFilter,
@@ -2719,26 +2911,653 @@ fn discover_targets(
     discover_with_budget(targets, filter, lock_dir, None)
 }
 
+struct ActiveDiscoveryScan {
+    filter: DiscoveryFilter,
+    lock_dir: Option<PathBuf>,
+    deadline: Option<Instant>,
+}
+
+#[derive(PartialEq, Eq)]
+struct DiscoveryLane {
+    namespace: Option<(usize, u64)>,
+    path: String,
+    confirmed_serial: Option<String>,
+}
+
+impl DiscoveryLane {
+    fn conflicts(&self, other: &Self) -> bool {
+        self.namespace == other.namespace
+            && (self.path == other.path
+                || self.confirmed_serial.is_some()
+                    && self.confirmed_serial == other.confirmed_serial)
+    }
+}
+
+struct DiscoveryWork {
+    scan: Arc<ActiveDiscoveryScan>,
+    lane: Arc<DiscoveryLane>,
+    index: usize,
+    target: ProbeTarget,
+    results: mpsc::Sender<(usize, DiscoveryPathUpdate)>,
+}
+
+enum DiscoveryPathUpdate {
+    Identity { serial: String, peripheral_type: u8 },
+    Occupied(Box<DiscoveryPathResult>),
+    Complete(Box<DiscoveryPathResult>),
+}
+
+#[derive(Default)]
+struct DiscoveryProbeState {
+    pending: VecDeque<DiscoveryWork>,
+    active: Vec<Arc<DiscoveryLane>>,
+    workers: usize,
+}
+
+#[derive(Default)]
+struct DiscoveryProbePool {
+    state: Mutex<DiscoveryProbeState>,
+    ready: Condvar,
+}
+
+impl DiscoveryProbePool {
+    fn shared() -> &'static Arc<Self> {
+        static POOL: OnceLock<Arc<DiscoveryProbePool>> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let pool = Arc::new(Self::default());
+            for index in 0..ACTIVE_DISCOVERY_WORKERS {
+                let worker = Arc::clone(&pool);
+                if let Err(error) = std::thread::Builder::new()
+                    .name(format!("tape-discovery-{index}"))
+                    .spawn(move || worker.run())
+                {
+                    log::error!("启动设备发现线程失败：{error}");
+                } else {
+                    pool.state.lock().unwrap().workers += 1;
+                }
+            }
+            pool
+        })
+    }
+
+    fn run(&self) {
+        loop {
+            let work = {
+                let mut state = self.state.lock().unwrap();
+                loop {
+                    state.pending.retain(|work| {
+                        remaining_discovery_timeout(work.scan.deadline, u32::MAX).is_ok()
+                    });
+                    // A queued alias must not stall paths to any other device.
+                    if let Some(index) = state.pending.iter().position(|work| {
+                        !state
+                            .active
+                            .iter()
+                            .any(|active| active.conflicts(&work.lane))
+                    }) {
+                        let work = state.pending.remove(index).expect("已选中探测任务");
+                        state.active.push(Arc::clone(&work.lane));
+                        break work;
+                    }
+                    state = self.ready.wait(state).unwrap();
+                }
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                probe_discovery_path(
+                    work.target,
+                    &work.scan.filter,
+                    work.scan.lock_dir.as_deref(),
+                    work.scan.deadline,
+                    None,
+                    |update| {
+                        if remaining_discovery_timeout(work.scan.deadline, u32::MAX).is_ok() {
+                            let _ = work.results.send((work.index, update));
+                        }
+                    },
+                )
+            }));
+            match result {
+                Ok(result) if remaining_discovery_timeout(work.scan.deadline, u32::MAX).is_ok() => {
+                    let _ = work
+                        .results
+                        .send((work.index, DiscoveryPathUpdate::Complete(Box::new(result))));
+                }
+                Ok(_) => {}
+                Err(_) => log::error!("设备 {} 的发现任务异常中断", work.lane.path),
+            }
+            // Keep the slot and the lane until even an overdue SG_IO has
+            // returned. A new scan can continue on other devices meanwhile.
+            self.state
+                .lock()
+                .unwrap()
+                .active
+                .retain(|active| !Arc::ptr_eq(active, &work.lane));
+            self.ready.notify_all();
+        }
+    }
+}
+
+fn discover_active_paths(
+    targets: Vec<ProbeTarget>,
+    filter: &DiscoveryFilter,
+    lock_dir: Option<&Path>,
+    deadline: Option<Instant>,
+    namespace: Option<(usize, u64)>,
+) -> NodeDiscoveryReport {
+    if targets.is_empty() {
+        return NodeDiscoveryReport::default();
+    }
+    let scan = Arc::new(ActiveDiscoveryScan {
+        filter: filter.clone(),
+        lock_dir: lock_dir.map(Path::to_path_buf),
+        deadline,
+    });
+    let pool = DiscoveryProbePool::shared();
+    let (results_tx, results_rx) = mpsc::channel();
+    let mut paths: Vec<_> = targets
+        .iter()
+        .map(|target| {
+            let path = target.pending_discovery_path();
+            let skipped = path
+                .confirmed_serial
+                .as_ref()
+                .filter(|serial| filter.managed_serials.contains(*serial))
+                .map(|serial| DiscoveryPathResult {
+                    skipped: Some(serial.clone()),
+                    ..DiscoveryPathResult::default()
+                });
+            (path, skipped)
+        })
+        .collect();
+    {
+        let mut state = pool.state.lock().unwrap();
+        state
+            .pending
+            .retain(|work| remaining_discovery_timeout(work.scan.deadline, u32::MAX).is_ok());
+        let available = if state.workers == 0 {
+            0
+        } else {
+            ACTIVE_DISCOVERY_QUEUE_LIMIT - state.pending.len()
+        };
+        let work = targets
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| paths[*index].1.is_none())
+            .take(available);
+        for (index, target) in work {
+            let lane = Arc::new(DiscoveryLane {
+                namespace,
+                path: target.device_path.clone(),
+                confirmed_serial: paths[index].0.confirmed_serial.clone(),
+            });
+            state.pending.push_back(DiscoveryWork {
+                scan: Arc::clone(&scan),
+                lane,
+                index,
+                target,
+                results: results_tx.clone(),
+            });
+        }
+    }
+    pool.ready.notify_all();
+    drop(results_tx);
+
+    loop {
+        let result = match deadline {
+            Some(deadline) => results_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok(),
+            None => results_rx.recv().ok(),
+        };
+        let Some((index, result)) = result else { break };
+        let (pending, complete) = &mut paths[index];
+        match result {
+            DiscoveryPathUpdate::Identity {
+                serial,
+                peripheral_type,
+            } => {
+                pending.confirmed_serial = Some(serial);
+                pending.unresolved.peripheral_type = Some(peripheral_type);
+            }
+            DiscoveryPathUpdate::Occupied(result) | DiscoveryPathUpdate::Complete(result) => {
+                *complete = Some(*result);
+            }
+        }
+    }
+    pool.state
+        .lock()
+        .unwrap()
+        .pending
+        .retain(|work| !Arc::ptr_eq(&work.scan, &scan));
+    summarize_discovery(
+        paths
+            .into_iter()
+            .map(|(path, result)| result.unwrap_or_else(|| DiscoveryPathResult::unfinished(path))),
+        false,
+    )
+}
+
+fn active_discovery_deadline(request_deadline: Instant) -> Result<Instant> {
+    remaining_discovery_timeout(Some(request_deadline), u32::MAX)?;
+    // Leave time to merge and serialize completed observations before the HTTP deadline.
+    let remaining = request_deadline.saturating_duration_since(Instant::now());
+    Ok(request_deadline - ACTIVE_DISCOVERY_REPORT_TIME.min(remaining / 10))
+}
+
+struct PendingDiscoveryPath {
+    unresolved: UnresolvedDevicePath,
+    confirmed_serial: Option<String>,
+}
+
+impl ProbeTarget {
+    fn pending_discovery_path(&self) -> PendingDiscoveryPath {
+        PendingDiscoveryPath {
+            unresolved: self.unresolved(),
+            confirmed_serial: self.cached_serial.clone().filter(|_| self.serial_confirmed),
+        }
+    }
+
+    fn unresolved(&self) -> UnresolvedDevicePath {
+        UnresolvedDevicePath {
+            device_path: self.device_path.clone(),
+            peripheral_type: self.sg_identity.as_ref().and_then(|id| id.peripheral_type),
+            fc_target_port: self
+                .fc_target_port
+                .as_ref()
+                .cloned()
+                .map_err(ToString::to_string),
+        }
+    }
+}
+
+#[derive(Default)]
+struct DiscoveryPathResult {
+    observed: Option<(String, InquiryStandard, DiscoveredDevicePath)>,
+    skipped: Option<String>,
+    unresolved: Option<UnresolvedDevicePath>,
+    failed_path: Option<(String, DiscoveredDevicePath)>,
+    known_failed_changer: bool,
+    known_failed_drive: bool,
+    warnings: Vec<String>,
+}
+
+impl DiscoveryPathResult {
+    fn unfinished(pending: PendingDiscoveryPath) -> Self {
+        let path = pending.unresolved;
+        let message = format!("设备 {} 未完成只读发现", path.device_path);
+        let known_failed_changer = pending.confirmed_serial.is_some()
+            && path.peripheral_type == Some(PERIPHERAL_TYPE_CHANGER);
+        let known_failed_drive = pending.confirmed_serial.is_some()
+            && path.peripheral_type == Some(PERIPHERAL_TYPE_TAPE);
+        // A confirmed alternate FC path needs blocking PR and DVCID evidence
+        // even when the selected WWPN can exclude the generic unresolved path.
+        Self {
+            failed_path: pending
+                .confirmed_serial
+                .map(|serial| (serial, path.failed_observation(&message, false))),
+            known_failed_changer,
+            known_failed_drive,
+            warnings: vec![message],
+            unresolved: Some(path),
+            ..Self::default()
+        }
+    }
+}
+
+fn probe_discovery_path(
+    target: ProbeTarget,
+    filter: &DiscoveryFilter,
+    lock_dir: Option<&Path>,
+    deadline: Option<Instant>,
+    attached: Option<&[String]>,
+    report_update: impl Fn(DiscoveryPathUpdate),
+) -> DiscoveryPathResult {
+    if remaining_discovery_timeout(deadline, u32::MAX).is_err() {
+        return DiscoveryPathResult::unfinished(target.pending_discovery_path());
+    }
+    let mut result = DiscoveryPathResult::default();
+    let unresolved_device = target.unresolved();
+    let owns_lock =
+        |serial: &str| attached.is_some_and(|serials| serials.iter().any(|s| s == serial));
+    let lock = |serial: &str| match lock_for_discovery(
+        if owns_lock(serial) { None } else { lock_dir },
+        serial,
+    ) {
+        Ok(guard) => Ok((guard, false)),
+        Err(TapeError::Nix(nix::errno::Errno::EAGAIN)) if attached.is_none() => Ok((None, true)),
+        Err(error) => Err(error),
+    };
+    let cached_lock = if let Some(serial) = target.cached_serial.as_deref() {
+        let managed = filter.managed_serials.contains(serial);
+        if target.serial_confirmed && (managed || attached.is_some() && !owns_lock(serial)) {
+            result.skipped = Some(serial.to_owned());
+            return result;
+        }
+        if managed && attached.is_some() {
+            result.unresolved = Some(unresolved_device);
+            result.skipped = Some(serial.to_owned());
+            return result;
+        }
+        // A sysfs-only hint for a managed serial still needs live INQUIRY.
+        // Once confirmed, the path never proceeds to PR or inventory polling.
+        let lock_result = if managed {
+            Ok((None, false))
+        } else {
+            lock(serial)
+        };
+        match lock_result {
+            Ok(result) => result,
+            Err(error) => {
+                if !target.serial_confirmed {
+                    result.unresolved = Some(unresolved_device);
+                }
+                result
+                    .warnings
+                    .push(format!("跳过设备 {serial}，无法取得共享探测锁：{error}"));
+                result.skipped = Some(serial.to_owned());
+                return result;
+            }
+        }
+    } else {
+        (None, false)
+    };
+
+    let mut cache_conflict = false;
+    let failed_probe = std::cell::Cell::new(None);
+    let (dev, inq, serial) = match probe_target_identity(
+        &target.device_path,
+        Box::new(move || {
+            remaining_discovery_timeout(deadline, u32::MAX)?;
+            Ok(Box::new(DiscoveryTransport {
+                inner: (target.open)()?,
+                deadline,
+            }))
+        }),
+        target.cached_serial.as_deref(),
+        target.sg_identity.as_ref(),
+        false,
+        || cache_conflict = true,
+        |stage, error| failed_probe.set(Some((stage, probe_unavailable(error)))),
+    ) {
+        Ok(Some(probed)) => probed,
+        Ok(None) => {
+            if target
+                .sg_identity
+                .as_ref()
+                .is_some_and(|id| id.peripheral_type.is_none())
+            {
+                // The scoped census cannot use an unrecorded live type to exclude this path.
+                result.unresolved = Some(unresolved_device);
+            }
+            return result;
+        }
+        Err(error) => {
+            let message = error.to_string();
+            if let Some(hint) = &target.cached_serial
+                && filter.managed_serials.contains(hint)
+            {
+                result.skipped = Some(hint.clone());
+            }
+            if cache_conflict || !target.serial_confirmed || target.cached_serial.is_none() {
+                result.unresolved = Some(unresolved_device.clone());
+            }
+            if let Some(serial) = target.cached_serial {
+                let failed_probe = failed_probe.get();
+                let known_fc_path = target.serial_confirmed
+                    && target.fc_target_port.as_ref().is_ok_and(Option::is_some);
+                if attached.is_none()
+                    && known_fc_path
+                    && matches!(
+                        failed_probe,
+                        Some((IdentityProbeStage::UnitSerial(PERIPHERAL_TYPE_CHANGER), _))
+                    )
+                {
+                    result.known_failed_changer = true;
+                }
+                // Initial discovery can omit a previously verified alias only
+                // before it receives any live identity and with no lock conflict.
+                let offline = known_fc_path
+                    && failed_probe.is_some_and(|(_, unavailable)| unavailable)
+                    && (owns_lock(&serial)
+                        || attached.is_none()
+                            && !matches!(
+                                failed_probe,
+                                Some((IdentityProbeStage::UnitSerial(_), _))
+                            )
+                            && !cached_lock.1
+                            && target.sg_identity.as_ref().is_none_or(|id| {
+                                id.peripheral_type == Some(PERIPHERAL_TYPE_CHANGER)
+                            }));
+                result.failed_path = Some((
+                    serial,
+                    unresolved_device.failed_observation(&message, offline),
+                ));
+            }
+            result.warnings.push(message);
+            return result;
+        }
+    };
+    if let Some(identity) = target.sg_identity {
+        remember_sg_serial(
+            PathBuf::from(&target.device_path),
+            identity,
+            Some(serial.clone()),
+        );
+    }
+
+    if filter.managed_serials.contains(&serial) || attached.is_some() && !owns_lock(&serial) {
+        result.skipped = Some(serial);
+        return result;
+    }
+    // Preserve the proven association if a later PR or inventory read
+    // outlives the reporting window.
+    report_update(DiscoveryPathUpdate::Identity {
+        serial: serial.clone(),
+        peripheral_type: inq.peripheral_type,
+    });
+    let (_probe_guard, lock_contended) = if target.cached_serial.as_deref() == Some(&serial) {
+        cached_lock
+    } else {
+        drop(cached_lock);
+        match lock(&serial) {
+            Ok(result) => result,
+            Err(error) => {
+                result
+                    .warnings
+                    .push(format!("跳过设备 {serial}，无法取得共享探测锁：{error}"));
+                result.skipped = Some(serial);
+                return result;
+            }
+        }
+    };
+
+    let (fc_port, fc_port_error) = match target.fc_target_port {
+        Ok(port) => (port, None),
+        Err(e) => {
+            let err_str = e.to_string();
+            result.warnings.push(format!(
+                "设备 {} ({}) FC 目标端口无效：{}",
+                target.device_path, serial, err_str
+            ));
+            (None, Some(err_str))
+        }
+    };
+
+    // A transport may supply FC evidence absent from enumeration. Never
+    // use it to replace an explicit error or a conflicting sysfs WWPN.
+    let fc_port = if inq.peripheral_type == 1 && fc_port.is_none() && fc_port_error.is_none() {
+        dev.pr_target_port()
+            .filter(|p| p.wwpn != 0)
+            .map(|p| format!("0x{:016x}", p.wwpn))
+    } else {
+        fc_port
+    };
+    let fc_port_error = if inq.peripheral_type == 1 && fc_port.is_none() && dev.has_fc_path() {
+        fc_port_error.or_else(|| Some("无法确认 FC 驱动器目标 WWPN".into()))
+    } else {
+        fc_port_error
+    };
+    let inventory_error = if inq.peripheral_type == PERIPHERAL_TYPE_CHANGER {
+        inq.require_changer_inventory()
+            .err()
+            .map(|error| error.to_string())
+    } else {
+        None
+    };
+    let mut path_entry = DiscoveredDevicePath {
+        fc_nexus: None,
+        unconfirmed_dte: false,
+        dvcid_models: Default::default(),
+        observed_dvcid: Default::default(),
+        duplicate_dvcid: Default::default(),
+        observed_drive_count: None,
+        shared_ie_out_of_range: false,
+        dvcid_unavailable: false,
+        pr_unavailable: false,
+        device_path: target.device_path,
+        fc_target_port: fc_port,
+        fc_target_port_error: fc_port_error,
+        pr: None,
+        dvcid_drive_serials: None,
+        loaded_drive_serials: None,
+        dvcid_error: inventory_error.clone().or_else(|| {
+            (lock_contended && inq.peripheral_type == PERIPHERAL_TYPE_CHANGER)
+                .then(|| "本机其他进程持有设备锁，未读取机械手库存".into())
+        }),
+    };
+    // Preserve positive evidence across later reads. A partial observation
+    // supplies neither a clear PR table nor successful inventory evidence.
+    let report_occupied = |pr: &PrObservation| {
+        if !pr.pr_occupied || deadline.is_none() || attached.is_some() {
+            return;
+        }
+        let message = format!("设备 {} 未完成只读发现", path_entry.device_path);
+        let mut partial_path = path_entry.clone();
+        partial_path.pr = Some(pr.clone());
+        if inq.peripheral_type == PERIPHERAL_TYPE_CHANGER && partial_path.dvcid_error.is_none() {
+            partial_path.dvcid_error = Some(message.clone());
+        }
+        report_update(DiscoveryPathUpdate::Occupied(Box::new(
+            DiscoveryPathResult {
+                observed: Some((serial.clone(), inq.clone(), partial_path)),
+                warnings: vec![message],
+                ..DiscoveryPathResult::default()
+            },
+        )));
+    };
+    let observe_keys = |keys: &reservation::PrStatus| {
+        if !keys.keys.is_empty() {
+            let mut pr = PrObservation::from_status(keys);
+            pr.error = Some("已读取注册键，尚未完成预留持有者查询".into());
+            report_occupied(&pr);
+        }
+    };
+    let (pr, pr_unavailable) = if lock_contended {
+        // Only INQUIRY and PR IN are allowed while another local owner is active.
+        // An empty PR table observed here is not an admission proof.
+        let (mut pr, _) = probe_pr(dev.as_ref(), false, observe_keys);
+        if pr.is_clear() {
+            pr.error = Some("本机其他进程持有设备锁，无法核验纳管就绪".into());
+        }
+        (pr, false)
+    } else {
+        inventory_error.as_ref().map_or_else(
+            // First admission must establish FULL STATUS support even for an empty
+            // table. The attached FC switch scan uses the same snapshot first.
+            || {
+                probe_pr(
+                    dev.as_ref(),
+                    attached.is_none()
+                        && (path_entry.fc_target_port.is_some()
+                            || inq.peripheral_type == 1 && dev.has_fc_path()),
+                    observe_keys,
+                )
+            },
+            |error| (PrObservation::probe_error(error.clone()), false),
+        )
+    };
+    report_occupied(&pr);
+    path_entry.pr = Some(pr);
+    path_entry.pr_unavailable = pr_unavailable;
+    #[cfg(feature = "fdb")]
+    if !lock_contended {
+        path_entry.fc_nexus = reservation::FcPrNexus::read(dev.as_ref())
+            .filter(|n| {
+                path_entry
+                    .fc_target_port
+                    .as_ref()
+                    .is_none_or(|port| *port == format!("0x{:016x}", n.target))
+            })
+            .map(|n| (n.initiator, n.relative_target));
+    }
+
+    if inq.peripheral_type == PERIPHERAL_TYPE_CHANGER {
+        // 逐控制路径（逐 WWPN）独立探测并保留 DVCID 结果，禁止首路径成功后跳过其他路径。
+        if path_entry.dvcid_error.is_none() {
+            match probe_changer_dvcid(
+                dev.as_ref(),
+                #[cfg(feature = "fdb")]
+                &serial,
+                #[cfg(feature = "fdb")]
+                &inq,
+                &mut path_entry.observed_drive_count,
+                &mut path_entry.shared_ie_out_of_range,
+                &mut path_entry.observed_dvcid,
+                &mut path_entry.duplicate_dvcid,
+                &mut path_entry.unconfirmed_dte,
+                &mut path_entry.loaded_drive_serials,
+                &mut path_entry.dvcid_models,
+            ) {
+                Ok((drive_serials, loaded)) => {
+                    path_entry.dvcid_drive_serials = Some(drive_serials);
+                    path_entry.loaded_drive_serials = Some(loaded);
+                }
+                Err(e) => {
+                    path_entry.dvcid_unavailable = probe_unavailable(&e);
+                    path_entry.dvcid_error = Some(e.to_string());
+                }
+            }
+        }
+    }
+    result.observed = Some((serial, inq, path_entry));
+    result
+}
+
 fn discover_with_budget(
     targets: Vec<ProbeTarget>,
     filter: &DiscoveryFilter,
     lock_dir: Option<&Path>,
     deadline: Option<Instant>,
 ) -> NodeDiscoveryReport {
-    discover_with_scope(targets, filter, lock_dir, deadline, None)
+    discover_active_paths(targets, filter, lock_dir, deadline, None)
 }
 
+#[cfg(feature = "fdb")]
 fn discover_with_scope(
     targets: Vec<ProbeTarget>,
     filter: &DiscoveryFilter,
     lock_dir: Option<&Path>,
     deadline: Option<Instant>,
-    attached: Option<&[String]>,
+    attached: &[String],
 ) -> NodeDiscoveryReport {
-    let owns_lock =
-        |serial: &str| attached.is_some_and(|serials| serials.iter().any(|s| s == serial));
-    let lock =
-        |serial: &str| lock_for_discovery(if owns_lock(serial) { None } else { lock_dir }, serial);
+    // The caller owns the exact attached device locks. Finish these reads
+    // before returning control to the caller, including on timeout.
+    summarize_discovery(
+        targets
+            .into_iter()
+            .take_while(|_| remaining_discovery_timeout(deadline, u32::MAX).is_ok())
+            .map(|target| {
+                probe_discovery_path(target, filter, lock_dir, deadline, Some(attached), |_| {})
+            }),
+        true,
+    )
+}
+
+fn summarize_discovery(
+    paths: impl IntoIterator<Item = DiscoveryPathResult>,
+    attached: bool,
+) -> NodeDiscoveryReport {
+    #[derive(Default)]
     struct ChangerAccum {
         vendor: String,
         product: String,
@@ -2746,6 +3565,7 @@ fn discover_with_scope(
         identity_conflict: bool,
         paths: Vec<DiscoveredDevicePath>,
     }
+    #[derive(Default)]
     struct DriveAccum {
         identity_conflict: bool,
         vendor: String,
@@ -2757,255 +3577,32 @@ fn discover_with_scope(
     let mut changers: BTreeMap<String, ChangerAccum> = BTreeMap::new();
     let mut drives: BTreeMap<String, DriveAccum> = BTreeMap::new();
     let mut unresolved_paths = BTreeMap::<String, Vec<DiscoveredDevicePath>>::new();
+    let mut changers_with_failed_paths = BTreeSet::new();
+    let mut drives_with_failed_paths = BTreeSet::new();
     let mut unresolved_devices = Vec::new();
     let mut skipped = BTreeSet::new();
     let mut warnings = Vec::new();
 
-    for target in targets {
-        if remaining_discovery_timeout(deadline, u32::MAX).is_err() {
-            break;
+    for path in paths {
+        skipped.extend(path.skipped);
+        unresolved_devices.extend(path.unresolved);
+        warnings.extend(path.warnings);
+        if let Some((serial, failed_path)) = path.failed_path {
+            if path.known_failed_changer {
+                changers_with_failed_paths.insert(serial.clone());
+            }
+            if path.known_failed_drive {
+                drives_with_failed_paths.insert(serial.clone());
+            }
+            unresolved_paths
+                .entry(serial)
+                .or_default()
+                .push(failed_path);
         }
-        let unresolved_device = || UnresolvedDevicePath {
-            device_path: target.device_path.clone(),
-            peripheral_type: target
-                .sg_identity
-                .as_ref()
-                .and_then(|id| id.peripheral_type),
-            fc_target_port: target
-                .fc_target_port
-                .as_ref()
-                .map(Clone::clone)
-                .map_err(ToString::to_string),
-        };
-        let cached_guard = if let Some(serial) = target.cached_serial.as_deref() {
-            if filter.managed_serials.contains(serial)
-                || attached.is_some() && target.serial_confirmed && !owns_lock(serial)
-            {
-                if !target.serial_confirmed {
-                    unresolved_devices.push(unresolved_device());
-                }
-                skipped.insert(serial.to_owned());
-                continue;
-            }
-            match lock(serial) {
-                Ok(guard) => guard,
-                Err(error) => {
-                    if !target.serial_confirmed {
-                        unresolved_devices.push(unresolved_device());
-                    }
-                    warnings.push(format!("跳过设备 {serial}，无法取得共享探测锁：{error}"));
-                    skipped.insert(serial.to_owned());
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-
-        let mut cache_conflict = false;
-        let unavailable = std::cell::Cell::new(false);
-        let (dev, inq, serial) = match probe_target_identity(
-            &target.device_path,
-            Box::new(move || {
-                remaining_discovery_timeout(deadline, u32::MAX)?;
-                Ok(Box::new(DiscoveryTransport {
-                    inner: (target.open)()?,
-                    deadline,
-                }))
-            }),
-            target.cached_serial.as_deref(),
-            target.sg_identity.as_ref(),
-            false,
-            || cache_conflict = true,
-            || unavailable.set(true),
-        ) {
-            Ok(Some(probed)) => probed,
-            Ok(None) => {
-                if target
-                    .sg_identity
-                    .as_ref()
-                    .is_some_and(|id| id.peripheral_type.is_none())
-                {
-                    // The scoped census cannot use an unrecorded live type to exclude this path.
-                    unresolved_devices.push(unresolved_device());
-                }
-                continue;
-            }
-            Err(error) => {
-                let message = error.to_string();
-                if cache_conflict || !target.serial_confirmed || target.cached_serial.is_none() {
-                    unresolved_devices.push(unresolved_device());
-                }
-                if let Some(serial) = target.cached_serial {
-                    // Only a previously confirmed path in the locked scope can
-                    // be covered by a live peer on this WWPN. Preserve the
-                    // path for alias counting, including on transient failure.
-                    let offline = target.serial_confirmed
-                        && owns_lock(&serial)
-                        && unavailable.get()
-                        && target.fc_target_port.as_ref().is_ok_and(Option::is_some);
-                    unresolved_paths
-                        .entry(serial)
-                        .or_default()
-                        .push(DiscoveredDevicePath {
-                            fc_nexus: None,
-                            unconfirmed_dte: false,
-                            dvcid_models: Default::default(),
-                            observed_dvcid: Default::default(),
-                            duplicate_dvcid: Default::default(),
-                            observed_drive_count: None,
-                            shared_ie_out_of_range: false,
-                            dvcid_unavailable: offline,
-                            pr_unavailable: offline,
-                            device_path: target.device_path,
-                            fc_target_port: target.fc_target_port.as_ref().ok().cloned().flatten(),
-                            fc_target_port_error: target
-                                .fc_target_port
-                                .as_ref()
-                                .err()
-                                .map(ToString::to_string),
-                            pr: Some(PrObservation {
-                                probe_skipped: true,
-                                ..PrObservation::probe_error(message.clone())
-                            }),
-                            dvcid_drive_serials: None,
-                            loaded_drive_serials: None,
-                            dvcid_error: Some(message.clone()),
-                        });
-                }
-                warnings.push(message);
-                continue;
-            }
-        };
-        if let Some(identity) = target.sg_identity {
-            remember_sg_serial(
-                PathBuf::from(&target.device_path),
-                identity,
-                Some(serial.clone()),
-            );
-        }
-
-        if filter.managed_serials.contains(&serial) || attached.is_some() && !owns_lock(&serial) {
-            skipped.insert(serial);
+        let Some((serial, inq, path_entry)) = path.observed else {
             continue;
-        }
-        let _probe_guard = if target.cached_serial.as_deref() == Some(&serial) {
-            cached_guard
-        } else {
-            drop(cached_guard);
-            match lock(&serial) {
-                Ok(guard) => guard,
-                Err(error) => {
-                    warnings.push(format!("跳过设备 {serial}，无法取得共享探测锁：{error}"));
-                    skipped.insert(serial);
-                    continue;
-                }
-            }
         };
-
-        let (fc_port, fc_port_error) = match target.fc_target_port {
-            Ok(port) => (port, None),
-            Err(e) => {
-                let err_str = e.to_string();
-                warnings.push(format!(
-                    "设备 {} ({}) FC 目标端口无效：{}",
-                    target.device_path, serial, err_str
-                ));
-                (None, Some(err_str))
-            }
-        };
-
-        // A transport may supply FC evidence absent from enumeration. Never
-        // use it to replace an explicit error or a conflicting sysfs WWPN.
-        let fc_port = if inq.peripheral_type == 1 && fc_port.is_none() && fc_port_error.is_none() {
-            dev.pr_target_port()
-                .filter(|p| p.wwpn != 0)
-                .map(|p| format!("0x{:016x}", p.wwpn))
-        } else {
-            fc_port
-        };
-        let fc_port_error = if inq.peripheral_type == 1 && fc_port.is_none() && dev.has_fc_path() {
-            fc_port_error.or_else(|| Some("无法确认 FC 驱动器目标 WWPN".into()))
-        } else {
-            fc_port_error
-        };
-        let inventory_error = if inq.peripheral_type == PERIPHERAL_TYPE_CHANGER {
-            inq.require_changer_inventory()
-                .err()
-                .map(|error| error.to_string())
-        } else {
-            None
-        };
-        let (pr_obs, pr_unavailable) = inventory_error.as_ref().map_or_else(
-            // First admission must establish FULL STATUS support even for an empty
-            // table. The attached FC switch scan instead compares this KEYS /
-            // RESERVATION snapshot in read_switch_pr before its mandatory FULL
-            // STATUS read under the validated switch token and the same permit.
-            || {
-                probe_pr(
-                    dev.as_ref(),
-                    attached.is_none()
-                        && (fc_port.is_some() || inq.peripheral_type == 1 && dev.has_fc_path()),
-                )
-            },
-            |error| (PrObservation::probe_error(error.clone()), false),
-        );
-        #[cfg(feature = "fdb")]
-        let fc_nexus = reservation::FcPrNexus::read(dev.as_ref())
-            .filter(|n| {
-                fc_port
-                    .as_ref()
-                    .is_none_or(|port| *port == format!("0x{:016x}", n.target))
-            })
-            .map(|n| (n.initiator, n.relative_target));
-        #[cfg(not(feature = "fdb"))]
-        let fc_nexus = None;
-        let mut path_entry = DiscoveredDevicePath {
-            fc_nexus,
-            unconfirmed_dte: false,
-            dvcid_models: Default::default(),
-            observed_dvcid: Default::default(),
-            duplicate_dvcid: Default::default(),
-            observed_drive_count: None,
-            shared_ie_out_of_range: false,
-            dvcid_unavailable: false,
-            pr_unavailable,
-            device_path: target.device_path,
-            fc_target_port: fc_port,
-            fc_target_port_error: fc_port_error,
-            pr: Some(pr_obs),
-            dvcid_drive_serials: None,
-            loaded_drive_serials: None,
-            dvcid_error: inventory_error,
-        };
-
         if inq.peripheral_type == PERIPHERAL_TYPE_CHANGER {
-            // 逐控制路径（逐 WWPN）独立探测并保留 DVCID 结果，禁止首路径成功后跳过其他路径。
-            if path_entry.dvcid_error.is_none() {
-                match probe_changer_dvcid(
-                    dev.as_ref(),
-                    #[cfg(feature = "fdb")]
-                    &serial,
-                    #[cfg(feature = "fdb")]
-                    &inq,
-                    &mut path_entry.observed_drive_count,
-                    &mut path_entry.shared_ie_out_of_range,
-                    &mut path_entry.observed_dvcid,
-                    &mut path_entry.duplicate_dvcid,
-                    &mut path_entry.unconfirmed_dte,
-                    &mut path_entry.loaded_drive_serials,
-                    &mut path_entry.dvcid_models,
-                ) {
-                    Ok((drive_serials, loaded)) => {
-                        path_entry.dvcid_drive_serials = Some(drive_serials);
-                        path_entry.loaded_drive_serials = Some(loaded);
-                    }
-                    Err(e) => {
-                        path_entry.dvcid_unavailable = probe_unavailable(&e);
-                        path_entry.dvcid_error = Some(e.to_string());
-                    }
-                }
-            }
             let entry = changers.entry(serial).or_insert_with(|| ChangerAccum {
                 vendor: inq.vendor.clone(),
                 product: inq.product.clone(),
@@ -3037,11 +3634,25 @@ fn discover_with_scope(
         }
     }
 
-    for (serial, paths) in unresolved_paths {
+    for (serial, mut paths) in unresolved_paths {
+        // Publish partial evidence even if the live serial is only visible on
+        // another node. Without a live alias, this entry cannot pass preflight.
+        if changers_with_failed_paths.contains(&serial) {
+            changers.entry(serial).or_default().paths.extend(paths);
+            continue;
+        }
         if let Some(changer) = changers.get_mut(&serial) {
             changer.paths.extend(paths);
-        } else if let Some(drive) = drives.get_mut(&serial) {
-            drive.paths.extend(paths);
+        } else if drives.contains_key(&serial) || drives_with_failed_paths.contains(&serial) {
+            // Initial discovery may lack a device type hint. Preserve a failed
+            // drive inquiry as a blocking observation once its type is known.
+            if !attached {
+                for path in &mut paths {
+                    path.dvcid_unavailable = false;
+                    path.pr_unavailable = false;
+                }
+            }
+            drives.entry(serial).or_default().paths.extend(paths);
         }
     }
 
@@ -3113,23 +3724,130 @@ impl NodeDeviceDiscovery for SimNodeDiscovery {
             filter,
             self.lock_dir.as_deref(),
             Some(deadline),
-            Some(serials),
+            serials,
         );
         remaining_discovery_timeout(Some(deadline), u32::MAX)?;
         Ok(report)
     }
 
     fn discover(&self, filter: &DiscoveryFilter) -> Result<NodeDiscoveryReport> {
-        Ok(discover_targets(
+        Ok(self.discover_active(filter, None))
+    }
+
+    fn discover_until(
+        &self,
+        filter: &DiscoveryFilter,
+        deadline: Instant,
+    ) -> Result<NodeDiscoveryReport> {
+        let report = self.discover_active(filter, Some(active_discovery_deadline(deadline)?));
+        remaining_discovery_timeout(Some(deadline), u32::MAX)?;
+        Ok(report)
+    }
+}
+
+#[cfg(any(test, feature = "onboarding-test-fixtures"))]
+impl SimNodeDiscovery {
+    fn discover_active(
+        &self,
+        filter: &DiscoveryFilter,
+        deadline: Option<Instant>,
+    ) -> NodeDiscoveryReport {
+        discover_active_paths(
             sim_probe_targets(&self.topology, self.node_id, false),
             filter,
             self.lock_dir.as_deref(),
-        ))
+            deadline,
+            Some((Arc::as_ptr(&self.topology.state) as usize, self.node_id)),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sysfs_lists_opaque_quantum_changer_without_an_sg_device_node() {
+        let root = std::env::temp_dir().join(format!("tape-visible-{}", uuid::Uuid::new_v4()));
+        let remote = "rport-15:0-10";
+        let port = root.join("class/fc_remote_ports").join(remote);
+        std::fs::create_dir_all(&port).unwrap();
+        std::fs::write(port.join("port_name"), "0x500308c4431f5001\n").unwrap();
+        for (sg, lun, device_type) in [("sg7", 1, 8), ("sg6", 0, 1)] {
+            let device = root
+                .join("devices/host15")
+                .join(remote)
+                .join(format!("target15:0:1/15:0:1:{lun}"));
+            std::fs::create_dir_all(&device).unwrap();
+            let entry = root.join("class/scsi_generic").join(sg);
+            std::fs::create_dir_all(&entry).unwrap();
+            std::os::unix::fs::symlink(&device, entry.join("device")).unwrap();
+            std::fs::write(device.join("type"), device_type.to_string()).unwrap();
+            std::fs::write(device.join("vendor"), "QUANTUM ").unwrap();
+            std::fs::write(device.join("model"), "Scalar i3-i6 ").unwrap();
+        }
+        let mut hints = Mutex::new(SgSerialHints::default());
+        let paths = visible_changer_paths(&root, &hints, None).unwrap();
+
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].device_path, "/dev/sg7");
+        assert_eq!(paths[0].serial, None);
+        assert!(!paths[0].serial_conflict);
+        assert_eq!(paths[0].vendor, "QUANTUM");
+        assert_eq!(paths[0].product, "Scalar i3-i6");
+        assert_eq!(
+            paths[0].fc_target_port.as_deref(),
+            Some("0x500308c4431f5001")
+        );
+        assert_eq!(paths[0].lun, Some(1));
+        let sg = PathBuf::from("/dev/sg7");
+        let identity = SgPathIdentity::capture_in(&root, &sg).unwrap();
+        let vpd = identity.device.join("vpd_pg80");
+        hints
+            .get_mut()
+            .unwrap()
+            .remember(sg.clone(), identity.clone(), Some("QTM-A".into()));
+        let verified = visible_changer_paths(&root, &hints, None).unwrap();
+        assert_eq!(verified[0].serial.as_deref(), Some("QTM-A"));
+
+        let mut parallel = paths[0].clone();
+        let wrong_identity = SgPathIdentity {
+            sysfs_inode: identity.sysfs_inode.wrapping_add(1),
+            ..identity.clone()
+        };
+        parallel.reconcile_serial(&BTreeMap::from([(
+            "/dev/sg7".to_owned(),
+            (wrong_identity, Some("QTM-WRONG".into())),
+        )]));
+        assert_eq!(parallel.serial, None);
+        parallel.reconcile_serial(&BTreeMap::from([(
+            "/dev/sg7".to_owned(),
+            (identity.clone(), Some("QTM-A".into())),
+        )]));
+        assert_eq!(parallel.serial.as_deref(), Some("QTM-A"));
+        std::fs::write(&vpd, b"\x08\x80\x00\x05QTM-B").unwrap();
+        let conflicted = visible_changer_paths(&root, &hints, None).unwrap();
+
+        std::fs::remove_file(vpd).unwrap();
+        hints
+            .get_mut()
+            .unwrap()
+            .remember(sg, identity.clone(), None);
+        let invalidated = visible_changer_paths(&root, &hints, None).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(conflicted[0].serial, None);
+        assert!(conflicted[0].serial_conflict);
+        assert_eq!(invalidated[0].serial, None);
+        assert!(invalidated[0].serial_conflict);
+        let fresh = BTreeMap::from([("/dev/sg7".into(), (identity, Some("QTM-A".into())))]);
+        let mut restored = invalidated[0].clone();
+        restored.reconcile_serial(&fresh);
+        assert_eq!(restored.serial.as_deref(), Some("QTM-A"));
+        assert!(!restored.serial_conflict);
+        let mut hard_conflict = conflicted[0].clone();
+        hard_conflict.reconcile_serial(&fresh);
+        assert!(hard_conflict.serial_conflict);
+        assert_eq!(hard_conflict.serial, None);
+    }
+
     #[cfg(feature = "fdb")]
     #[test]
     fn sg_drive_probe_checks_live_identity_once_and_rejects_changed_ports() {
@@ -3514,7 +4232,7 @@ mod tests {
                 after: 0,
                 remaining: 1,
             });
-            let (obs, _) = probe_pr(&d, false);
+            let (obs, _) = probe_pr(&d, false, |_| {});
             let json = serde_json::to_value(obs).unwrap();
             assert_eq!(json["pr_unsupported"], true);
             let error = json["error"].as_str().expect("missing PR diagnostics");
@@ -4199,40 +4917,48 @@ mod tests {
         assert!(!same_sg_snapshot(&first, &snapshot(&mut hints, 2)));
     }
     #[test]
-    fn discovery_deadline_stops_later_targets_after_current_probe_returns() {
+    fn expired_discovery_does_not_open_queued_alias_after_the_active_path_returns() {
         let (entered, started) = std::sync::mpsc::channel();
         let (resume, release) = std::sync::mpsc::channel();
-        let deadline = Instant::now() + Duration::from_millis(200);
+        let (alias_entered, alias_started) = std::sync::mpsc::channel();
+        let deadline = Instant::now() + Duration::from_secs(1);
         std::thread::scope(|scope| {
             let probe = scope.spawn(move || {
                 let targets = vec![
                     ProbeTarget {
-                        device_path: "/dev/sg1".into(),
-                        cached_serial: None,
-                        serial_confirmed: false,
+                        device_path: "/dev/sg100".into(),
+                        cached_serial: Some("SLOW-ALIAS".into()),
+                        serial_confirmed: true,
                         fc_target_port: Ok(None),
                         sg_identity: None,
                         open: Box::new(move || {
                             entered.send(()).unwrap();
-                            release.recv_timeout(Duration::from_secs(2)).unwrap();
+                            release.recv_timeout(Duration::from_secs(5)).unwrap();
                             Err(TapeError::NotReady("注入慢设备".into()))
                         }),
                     },
                     ProbeTarget {
-                        device_path: "/dev/sg2".into(),
-                        cached_serial: None,
-                        serial_confirmed: false,
+                        device_path: "/dev/sg101".into(),
+                        cached_serial: Some("SLOW-ALIAS".into()),
+                        serial_confirmed: true,
                         fc_target_port: Ok(None),
                         sg_identity: None,
-                        open: Box::new(|| panic!("已过截止时间，后续设备不得被打开")),
+                        open: Box::new(move || {
+                            alias_entered.send(()).unwrap();
+                            Err(TapeError::NotReady("注入别名设备".into()))
+                        }),
                     },
                 ];
                 discover_with_budget(targets, &DiscoveryFilter::default(), None, Some(deadline))
             });
-            started.recv_timeout(Duration::from_secs(2)).unwrap();
-            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            started.recv_timeout(Duration::from_secs(3)).unwrap();
+            let report = probe.join().unwrap();
             resume.send(()).unwrap();
-            assert!(probe.join().unwrap().changers.is_empty());
+            assert_eq!(report.unresolved_devices.len(), 2);
+            assert_eq!(
+                alias_started.recv_timeout(Duration::from_secs(2)),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            );
         });
     }
 
@@ -4678,7 +5404,7 @@ mod tests {
     }
 
     #[test]
-    fn skips_managed_and_locally_locked_devices_without_probing_them() {
+    fn skips_confirmed_managed_paths_and_limits_probes_on_locked_devices() {
         let managed_lib =
             SimLibrary::with_serials("MGD-CHGR-001", vec!["MGD-DRV-001".into()], 2, 1);
         let locked_lib = SimLibrary::with_serials("LCK-CHGR-001", vec!["LCK-DRV-001".into()], 2, 1);
@@ -4706,7 +5432,10 @@ mod tests {
 
         let topo = SimTopology::new();
         topo.attach_changer(1, "/dev/sg1", &managed_lib, 1, None);
-        topo.attach_drive(1, "/dev/sg2", &managed_lib, 0, 1, None);
+        topo.attach_custom_with_sysfs_serial(1, "/dev/sg2", "MGD-DRV-001".into(), None, {
+            let managed_lib = managed_lib.clone();
+            move || Ok(Box::new(managed_lib.drive_as(0, 1)))
+        });
         topo.attach_changer(1, "/dev/sg3", &locked_lib, 1, None);
         topo.attach_drive(1, "/dev/sg4", &locked_lib, 0, 1, None);
         topo.attach_changer(1, "/dev/sg5", &free_lib, 1, None);
@@ -4719,22 +5448,45 @@ mod tests {
             .discover(&filter)
             .expect("discovery should succeed");
 
-        assert_eq!(report.changers.len(), 1);
-        assert_eq!(report.changers[0].serial, "FREE-CHGR-001");
-        assert_eq!(report.drives.len(), 1);
-        assert_eq!(report.drives[0].serial, "FREE-DRV-001");
+        assert_eq!(report.changers.len(), 2);
+        let locked = report
+            .changers
+            .iter()
+            .find(|c| c.serial == "LCK-CHGR-001")
+            .unwrap();
+        assert!(locked.dvcid_drive_serials.is_empty());
+        assert!(locked.dvcid_error.is_some());
+        assert!(locked.pr.error.is_some());
+        assert!(!locked.pr.pr_occupied);
+
+        assert_eq!(report.drives.len(), 2);
+        let locked = report
+            .drives
+            .iter()
+            .find(|d| d.serial == "LCK-DRV-001")
+            .unwrap();
+        assert!(locked.pr.error.is_some());
+        assert!(!locked.pr.pr_occupied);
+        assert!(report.unresolved_devices.is_empty());
         assert_eq!(
             report.skipped_managed_serials,
-            vec!["LCK-CHGR-001", "LCK-DRV-001", "MGD-CHGR-001", "MGD-DRV-001"]
+            ["MGD-CHGR-001", "MGD-DRV-001"]
         );
 
-        // 确认已纳管和已加锁设备未收到任何 SCSI 探测命令
         let commands = topo.command_log();
-        for (_, path, op) in &commands {
-            assert!(
-                path == "/dev/sg5" || path == "/dev/sg6",
-                "已纳管/已加锁设备 {path} 不得收到任何 SCSI 命令 (opcode=0x{op:02x})"
-            );
+        assert!(commands.iter().any(|(_, path, _)| path == "/dev/sg2"));
+        for (_, path, opcode) in commands {
+            match path.as_str() {
+                "/dev/sg1" => panic!("已核验的本集群受管设备不应被重新探测"),
+                "/dev/sg2" => assert_eq!(opcode, opcode::INQUIRY),
+                "/dev/sg3" | "/dev/sg4" => {
+                    assert!(matches!(
+                        opcode,
+                        opcode::INQUIRY | opcode::PERSISTENT_RESERVE_IN
+                    ));
+                }
+                _ => {}
+            }
         }
 
         let _ = std::fs::remove_dir_all(&lock_dir);
