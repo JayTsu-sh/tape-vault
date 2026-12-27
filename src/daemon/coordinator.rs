@@ -14,12 +14,111 @@ use crate::error::{Result, TapeError};
 
 const OWNER_CHECKS_PER_VALIDITY: u32 = 4;
 
+// An old committed candidate can outlive a blocked INQUIRY. Require a
+// recent report for a *new* changer assignment, never evict the incumbent
+// or renew a lease based on this scheduling bound.
+const CHANGER_TAKEOVER_WINDOW: Duration =
+    Duration::from_millis(crate::scsi::inquiry::FC_PORT_VPD_TIMEOUT_MS as u64 / 2);
+
+#[derive(Default)]
+struct ChangerProbes {
+    last_eligible: Option<Instant>,
+}
+
 struct Check {
     context: Vec<u8>,
     term: u64,
     round: u64,
     phase: Phase,
     deadline: Instant,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BusyDriveCheck {
+    pub(super) node: u64,
+    instance: u64,
+    round: u64,
+    serial: u64,
+    term: u64,
+    activity: u64,
+}
+
+impl BusyDriveCheck {
+    fn encode(self, scope: &str) -> Vec<u8> {
+        let Self {
+            node,
+            instance,
+            round,
+            serial,
+            term,
+            activity,
+        } = self;
+        format!("owner-busy:{scope}:{node}:{instance}:{round}:{serial}:{term}:{activity}")
+            .into_bytes()
+    }
+
+    pub(super) fn from_read_index(
+        message: &raft::eraftpb::Message,
+        leader: u64,
+    ) -> Option<(&str, Self)> {
+        if message.get_msg_type() != raft::eraftpb::MessageType::MsgReadIndex
+            || message.to != leader
+        {
+            return None;
+        }
+        let [entry] = message.get_entries() else {
+            return None;
+        };
+        let (scope, check) = Self::decode(entry.get_data())?;
+        (check.node == message.from).then_some((scope, check))
+    }
+
+    pub(super) fn decode(context: &[u8]) -> Option<(&str, Self)> {
+        let mut fields = std::str::from_utf8(context).ok()?.split(':');
+        if fields.next()? != "owner-busy" {
+            return None;
+        }
+        let scope = fields.next()?;
+        scope.strip_prefix("@drive/")?;
+        let check = Self {
+            node: fields.next()?.parse().ok()?,
+            instance: fields.next()?.parse().ok()?,
+            round: fields.next()?.parse().ok()?,
+            serial: fields.next()?.parse().ok()?,
+            term: fields.next()?.parse().ok()?,
+            activity: fields.next()?.parse().ok()?,
+        };
+        fields.next().is_none().then_some((scope, check))
+    }
+
+    fn matches(self, ctl: &ControlState, term: u64, group: &str) -> bool {
+        self.term == term
+            && busy_owner(ctl, group).is_some_and(|a| {
+                a.node == self.node
+                    && a.instance == self.instance
+                    && a.round == self.round
+                    && a.sequence == self.activity
+            })
+    }
+}
+
+fn busy_owner<'a>(
+    ctl: &'a ControlState,
+    group: &str,
+) -> Option<&'a super::permission::DeviceActivityState> {
+    let a = ctl.device_activity.as_ref()?;
+    let e = ctl.executor.as_ref()?;
+    (ctl.executor_ready
+        && e.fenced
+        && a.busy
+        && a.node == e.node
+        && a.round == e.round
+        && a.instance == ctl.executor_instance
+        && ctl
+            .candidates
+            .get(&a.node)
+            .is_some_and(|c| c.eligible && c.instance == a.instance && c.group == group))
+    .then_some(a)
 }
 
 /// 控制循环一次只准备一片目录；磁带目录的所有权直接移入队列，不复制完整目录。
@@ -82,12 +181,15 @@ pub(super) struct Coordinator {
     instance: u64,
     cfg: CoordinationConfig,
     scope: Option<String>,
+    changer: Option<ChangerProbes>,
     cooldown: Duration,
     fc_fence_intervals: u32,
     lost_fence_round: Option<u64>,
     cooldown_until: Instant,
     permission: Arc<Permission>,
     capabilities: BTreeMap<u64, (u64, u64, Instant)>,
+    busy_owner_check: Option<(BusyDriveCheck, Instant)>,
+    scheduler_term: Option<(u64, Instant)>,
     drives: usize,
     up: u8,
     capability_sequence: u64,
@@ -163,12 +265,15 @@ impl Coordinator {
             instance,
             cfg,
             scope: None,
+            changer: None,
             cooldown,
             fc_fence_intervals: 3,
             lost_fence_round: None,
             cooldown_until: now,
             permission: Arc::new(Permission::default()),
             capabilities: BTreeMap::new(),
+            busy_owner_check: None,
+            scheduler_term: None,
             drives: 0,
             up: 0,
             capability_sequence: 0,
@@ -207,12 +312,19 @@ impl Coordinator {
     /// Attach local workers without renewing or losing remote capability leases.
     pub(super) fn inherit_scheduler(&mut self, mut previous: Self) {
         self.capabilities = std::mem::take(&mut previous.capabilities);
+        self.busy_owner_check = previous.busy_owner_check.take();
+        self.scheduler_term = previous.scheduler_term.take();
         self.placement = previous.placement.take();
         self.next_assign = previous.next_assign;
     }
 
-    pub(super) fn set_scope(&mut self, scope: String) {
+    pub(super) fn set_scope(&mut self, scope: String, changer: bool) {
         self.scope = Some(scope);
+        self.changer = changer.then(ChangerProbes::default);
+    }
+
+    pub(super) fn set_activity_waker(&self, wake: Sender<super::net::NodeInput>) {
+        self.permission.set_activity_waker(wake);
     }
 
     pub(super) fn placement_input(&self, ctl: &ControlState) -> placement::Library {
@@ -222,7 +334,7 @@ impl Coordinator {
                 .candidates
                 .keys()
                 .copied()
-                .filter(|id| self.fresh(ctl, *id, now))
+                .filter(|id| self.placement_candidate(ctl, *id, now))
                 .collect(),
             owner: ctl
                 .executor
@@ -373,7 +485,29 @@ impl Coordinator {
                     );
                 }
                 let now = Instant::now();
+                #[cfg(feature = "fdb")]
+                if self.changer.is_some()
+                    && self.up >= 2
+                    && self.round.is_none()
+                    && ctl.executor.is_none()
+                    && let Some((round, started, _, _)) = self.permission.stopped_move()
+                    && self.lost_fence_round == Some(round)
+                    && ctl.history.last() == Some(&(round, self.id))
+                    && now < self.cooldown_until
+                    && now.duration_since(started) >= self.cooldown
+                    && self.cooldown_until.duration_since(now)
+                        <= Duration::from_millis(u64::from(
+                            crate::scsi::inquiry::FC_PORT_VPD_TIMEOUT_MS,
+                        ))
+                {
+                    // Only the stopped MOVE with a fresh matching catalog
+                    // checkpoint gets credit for time already spent blocked.
+                    self.cooldown_until = now;
+                }
                 let eligible = self.up >= 2 && now >= self.cooldown_until;
+                if let Some(changer) = &mut self.changer {
+                    changer.last_eligible = eligible.then_some(now);
+                }
                 // Keep probing. Suppress identical device reports while Raft
                 // catches up, but never grant or refresh eligibility here.
                 // A dropped proposal must be retried within the same bound.
@@ -556,6 +690,9 @@ impl Coordinator {
     }
 
     fn invalidate_capability(&mut self) {
+        if let Some(changer) = &mut self.changer {
+            changer.last_eligible = None;
+        }
         self.pending_healthy = None;
         self.up = 0;
         if self.scope.is_some() {
@@ -602,10 +739,39 @@ impl Coordinator {
         }
     }
 
+    /// This is a leader scheduling observation. Only ReadIndex confirmation
+    /// grants permission, and the usual fencing still guards each command.
+    pub(super) fn observe_busy_drive_check(
+        &mut self,
+        check: BusyDriveCheck,
+        ctl: &ControlState,
+        term: u64,
+        now: Instant,
+    ) {
+        if check.matches(ctl, term, &self.cfg.group)
+            && self.busy_owner_check.is_none_or(|(last, _)| {
+                (last.term, last.round, last.serial) < (check.term, check.round, check.serial)
+            })
+        {
+            self.busy_owner_check = Some((check, now));
+        }
+    }
+
     fn fresh(&self, ctl: &ControlState, id: u64, now: Instant) -> bool {
         ctl.candidates
             .get(&id)
             .is_some_and(|c| c.eligible && self.fresh_capability(id, c, now))
+    }
+
+    fn placement_candidate(&self, ctl: &ControlState, id: u64, now: Instant) -> bool {
+        if !self.fresh(ctl, id, now) {
+            return false;
+        }
+        self.changer.is_none()
+            || ctl.executor.as_ref().is_some_and(|e| {
+                e.node == id && ctl.candidates[&id].instance == ctl.executor_instance
+            })
+            || now.duration_since(self.capabilities[&id].2) < CHANGER_TAKEOVER_WINDOW
     }
 
     fn fresh_capability(&self, id: u64, candidate: &Candidate, now: Instant) -> bool {
@@ -627,6 +793,35 @@ impl Coordinator {
         ctl.candidates.iter().any(|(&id, candidate)| {
             candidate.drives > 0 && self.fresh_capability(id, candidate, now)
         })
+    }
+
+    #[cfg(feature = "fdb")]
+    fn drive_probe_role(
+        &self,
+        ctl: &ControlState,
+        now: Instant,
+    ) -> Option<super::drive::probe::Role> {
+        use super::drive::probe::Role;
+        let owner = ctl.executor.as_ref()?;
+        if !ctl.executor_ready
+            || !owner.fenced
+            || self.up < 2
+            || now < self.cooldown_until
+            || !self.fresh(ctl, self.id, now)
+            || !self.fresh(ctl, owner.node, now)
+            || ctl.candidates.get(&self.id)?.instance != self.instance
+            || ctl.candidates.get(&owner.node)?.instance != ctl.executor_instance
+            || !self.capability_refreshed(ctl, now)
+        {
+            return None;
+        }
+        if owner.node == self.id {
+            self.permission
+                .allows(owner.round, Phase::Serving)
+                .then_some(Role::Serving(owner.round))
+        } else {
+            Some(Role::Standby(owner.round))
+        }
     }
 
     pub(super) fn tick(
@@ -719,15 +914,34 @@ impl Coordinator {
                     self.checks.pop_front();
                 }
                 self.serial += 1;
-                let context = format!(
-                    "owner:{}:{}:{}:{}:{}",
-                    self.scope.as_deref().unwrap_or(""),
-                    self.id,
-                    self.instance,
-                    round,
-                    self.serial
-                )
-                .into_bytes();
+                let scope = self.scope.as_deref().unwrap_or("");
+                let busy = ctl.device_activity.as_ref().and_then(|activity| {
+                    let check = BusyDriveCheck {
+                        node: self.id,
+                        instance: self.instance,
+                        round,
+                        serial: self.serial,
+                        term,
+                        activity: activity.sequence,
+                    };
+                    (scope.starts_with("@drive/")
+                        && self.permission.command_in_flight(round, now)
+                        && check.matches(ctl, term, &self.cfg.group))
+                    .then_some(check)
+                });
+                let context = if let Some(busy) = busy {
+                    let context = busy.encode(scope);
+                    if node.raft.state == StateRole::Leader {
+                        self.observe_busy_drive_check(busy, ctl, term, now);
+                    }
+                    context
+                } else {
+                    format!(
+                        "owner:{scope}:{}:{}:{round}:{}",
+                        self.id, self.instance, self.serial
+                    )
+                    .into_bytes()
+                };
                 self.checks.push_back(Check {
                     context: context.clone(),
                     term,
@@ -741,6 +955,11 @@ impl Coordinator {
             if !self.started
                 && self.catalog_ready
                 && self.capability_refreshed(ctl, now)
+                // A delayed assignment or snapshot can arrive while this
+                // node's independent probe is still waiting on the device.
+                && self.changer.as_ref().is_none_or(|changer| {
+                    changer.last_eligible.is_some_and(|at| now.duration_since(at) < CHANGER_TAKEOVER_WINDOW)
+                })
                 && self.permission.allows(round, Phase::Fencing)
             {
                 self.started = true;
@@ -771,6 +990,15 @@ impl Coordinator {
                 }
             }
         }
+        #[cfg(feature = "fdb")]
+        if let Some(probe) = self.permission.drive_probe.get() {
+            let role = if directory_ready && node.raft.leader_id != 0 {
+                self.drive_probe_role(ctl, now)
+            } else {
+                None
+            };
+            probe.update(role, self.cfg.validity, now);
+        }
         self.schedule(node, ctl, directory_ready);
     }
 
@@ -782,13 +1010,29 @@ impl Coordinator {
     ) {
         let now = Instant::now();
         if node.raft.state == StateRole::Leader && now >= self.next_assign {
+            let term = node.raft.term;
+            if self.scheduler_term.is_none_or(|(last, _)| last != term) {
+                self.scheduler_term = Some((term, now));
+            }
+            // Give the current busy owner two ReadIndex periods to learn the
+            // new Leader. Explicit path loss is excluded by busy_owner.
+            let election_grace = self
+                .scope
+                .as_deref()
+                .is_some_and(|s| s.starts_with("@drive/"))
+                && now.duration_since(self.scheduler_term.unwrap().1)
+                    < (self.cfg.validity / OWNER_CHECKS_PER_VALIDITY) * 2
+                && busy_owner(ctl, &self.cfg.group).is_some();
             let healthy_owner = ctl.executor.as_ref().is_some_and(|e| {
                 self.fresh(ctl, e.node, now)
                     && ctl
                         .candidates
                         .get(&e.node)
                         .is_some_and(|c| c.instance == ctl.executor_instance)
-            });
+            }) || self.busy_owner_check.is_some_and(|(check, at)| {
+                now.duration_since(at) < self.cfg.validity
+                    && check.matches(ctl, term, &self.cfg.group)
+            }) || election_grace;
             let (chosen, replace) = if let Some(preference) = self.placement.as_mut() {
                 let owner = ctl
                     .executor
@@ -809,7 +1053,8 @@ impl Coordinator {
                 let target = preference.target;
                 let chosen = target
                     .filter(|(id, instance)| {
-                        self.fresh(ctl, *id, now) && ctl.candidates[id].instance == *instance
+                        self.placement_candidate(ctl, *id, now)
+                            && ctl.candidates[id].instance == *instance
                     })
                     .map(|(id, _)| id);
                 let differs =
@@ -938,7 +1183,7 @@ mod placement_tests {
     #[test]
     fn duplicate_healthy_device_probes_yield_to_raft_permission_traffic() {
         let mut case = Case::new();
-        case.coordinator.set_scope("@drive/ACQ/D".into());
+        case.coordinator.set_scope("@drive/ACQ/D".into(), false);
         let probe = |case: &mut Case, eligible| {
             case.coordinator.event(
                 ExecEvent::Capability {
@@ -1010,7 +1255,7 @@ mod placement_tests {
     #[test]
     fn pending_changer_probe_does_not_mask_new_term_or_device_change() {
         let mut case = Case::new();
-        case.coordinator.set_scope("LIB".into());
+        case.coordinator.set_scope("LIB".into(), true);
         let probe = |case: &mut Case, drives| {
             case.coordinator.event(
                 ExecEvent::Capability {
@@ -1043,7 +1288,7 @@ mod placement_tests {
     #[test]
     fn path_loss_before_local_assignment_invalidates_old_eligibility() {
         let mut case = Case::new();
-        case.coordinator.set_scope("@drive/ACQ/D".into());
+        case.coordinator.set_scope("@drive/ACQ/D".into(), false);
         case.coordinator.capability_sequence = 1;
         case.coordinator.event(
             ExecEvent::Capability {
@@ -1072,7 +1317,7 @@ mod placement_tests {
     #[test]
     fn reassigned_before_capability_refresh_cannot_start_reload() {
         let mut case = Case::new();
-        case.coordinator.set_scope("@drive/ACQ/D".into());
+        case.coordinator.set_scope("@drive/ACQ/D".into(), false);
         case.coordinator.capability_sequence = 1;
         case.control.executor.as_mut().unwrap().node = 2;
         case.coordinator.set_placement(Some((2, 1)));
@@ -1222,13 +1467,49 @@ mod placement_tests {
                 Instant::now() - self.coordinator.cfg.validity * 2 - Duration::from_millis(1);
         }
         fn last_command(&mut self) -> Command {
-            Command::decode(&self.node.ready().entries().last().unwrap().data).unwrap()
+            let ready = self.node.ready();
+            let data = &ready.entries().last().unwrap().data;
+            if self.coordinator.scope.is_some() {
+                let envelope: serde_json::Value = serde_json::from_slice(data).unwrap();
+                Command::decode(&serde_json::to_vec(&envelope["command"]).unwrap()).unwrap()
+            } else {
+                Command::decode(data).unwrap()
+            }
         }
     }
     impl Drop for Case {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.root).unwrap();
         }
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn adaptive_probing_requires_fresh_identity_and_a_serving_owner() {
+        use crate::daemon::drive::probe::Role;
+        let mut case = Case::new();
+        let c = &mut case.coordinator;
+        let ctl = &mut case.control;
+        let now = Instant::now();
+        assert_eq!(c.drive_probe_role(ctl, now), None);
+        c.up = 2;
+        assert_eq!(c.drive_probe_role(ctl, now), Some(Role::Standby(42)));
+        assert_eq!(c.drive_probe_role(ctl, now + c.cfg.validity * 2), None);
+        ctl.executor_ready = false;
+        assert_eq!(c.drive_probe_role(ctl, now), None);
+        ctl.executor_ready = true;
+        ctl.executor_instance = 2;
+        assert_eq!(c.drive_probe_role(ctl, now), None);
+        ctl.executor_instance = 1;
+        ctl.executor.as_mut().unwrap().node = c.id;
+        assert_eq!(c.drive_probe_role(ctl, now), None);
+        assert!(c.permission.renew(42, Phase::Serving, now + c.cfg.validity));
+        assert_eq!(c.drive_probe_role(ctl, now), Some(Role::Serving(42)));
+        c.permission.close(42);
+        assert_eq!(c.drive_probe_role(ctl, now), None);
+        ctl.executor.as_mut().unwrap().node = 1;
+        c.invalidate_capability();
+        assert_eq!(c.drive_probe_role(ctl, now), None);
     }
 
     #[test]
@@ -1365,6 +1646,139 @@ mod placement_tests {
             1,
             "未提交前不改变实际 owner"
         );
+    }
+
+    #[test]
+    fn positioning_owner_survives_a_blocked_probe_but_can_still_fail_over() {
+        let mut case = Case::new();
+        let now = Instant::now();
+        case.coordinator.set_scope("@drive/LIB/D1".into(), false);
+        case.coordinator.set_placement(Some((3, 1)));
+        case.stable();
+        let activity = case.control.device_activity.as_mut().unwrap();
+        activity.busy = true;
+        activity.sequence = 2;
+        case.coordinator.capabilities.get_mut(&1).unwrap().2 =
+            now - case.coordinator.cfg.validity * 2;
+        let term = case.node.raft.term;
+        let peer = RaftStore::open(&case.root.join("peer.db"), &[1, 2]).unwrap();
+        let mut owner = RawNode::new(
+            &raft::Config {
+                id: 1,
+                ..Default::default()
+            },
+            peer.raft_storage(),
+            &slog::Logger::root(slog::Discard, slog::o!()),
+        )
+        .unwrap();
+        owner.raft.become_follower(term, 2);
+        owner.read_index(format!("owner-busy:@drive/LIB/D1:1:1:42:1:{term}:2").into_bytes());
+        let message = owner.raft.msgs.pop().unwrap();
+        assert!(BusyDriveCheck::from_read_index(&message, 3).is_none());
+        let (scope, check) = BusyDriveCheck::from_read_index(&message, 2).unwrap();
+        assert_eq!(scope, "@drive/LIB/D1");
+        case.coordinator
+            .observe_busy_drive_check(check, &case.control, term, now);
+        assert_eq!(case.coordinator.busy_owner_check.unwrap().1, now);
+        case.coordinator.scheduler_term = Some((term, now - case.coordinator.cfg.validity));
+        let before = case.node.raft.raft_log.last_index();
+        case.tick();
+        assert_eq!(case.node.raft.raft_log.last_index(), before);
+        assert!(!case.coordinator.fresh(&case.control, 1, now));
+
+        // A duplicate, another activity or an earlier term cannot refresh
+        // the owner observation. The next healthy candidate can then fence.
+        let expired = now - case.coordinator.cfg.validity;
+        case.coordinator.scheduler_term = Some((term, expired));
+        case.coordinator.busy_owner_check.as_mut().unwrap().1 = expired;
+        case.coordinator
+            .observe_busy_drive_check(check, &case.control, term, now);
+        case.coordinator.observe_busy_drive_check(
+            BusyDriveCheck {
+                serial: 2,
+                activity: 1,
+                ..check
+            },
+            &case.control,
+            term,
+            now,
+        );
+        case.coordinator.observe_busy_drive_check(
+            BusyDriveCheck {
+                serial: 2,
+                term: term - 1,
+                ..check
+            },
+            &case.control,
+            term,
+            now,
+        );
+        assert_eq!(case.coordinator.busy_owner_check.unwrap().1, expired);
+        case.tick();
+        assert!(matches!(
+            case.last_command(),
+            Command::AssignExecutor {
+                node: 3,
+                expected_round: Some(42),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn positioning_owner_gets_bounded_time_to_contact_the_new_leader() {
+        let mut case = Case::new();
+        case.coordinator.set_scope("@drive/LIB/D1".into(), false);
+        case.coordinator.set_placement(Some((3, 1)));
+        case.control.device_activity.as_mut().unwrap().busy = true;
+        let now = Instant::now();
+        let term = case.node.raft.term;
+        case.coordinator.capabilities.get_mut(&1).unwrap().2 =
+            now - case.coordinator.cfg.validity * 2;
+        case.coordinator.scheduler_term = Some((term - 1, now));
+        let before = case.node.raft.raft_log.last_index();
+        case.tick();
+        assert_eq!(case.node.raft.raft_log.last_index(), before);
+
+        case.coordinator.scheduler_term = Some((term, now - case.coordinator.cfg.validity));
+        case.tick();
+        assert!(matches!(
+            case.last_command(),
+            Command::AssignExecutor { node: 3, .. }
+        ));
+    }
+
+    #[test]
+    fn explicit_device_loss_overrides_a_recent_positioning_check() {
+        let mut case = Case::new();
+        case.coordinator.set_scope("@drive/LIB/D1".into(), false);
+        case.coordinator.set_placement(Some((3, 1)));
+        case.control.device_activity.as_mut().unwrap().busy = true;
+        let term = case.node.raft.term;
+        let now = Instant::now();
+        case.coordinator.observe_busy_drive_check(
+            BusyDriveCheck {
+                node: 1,
+                instance: 1,
+                round: 42,
+                serial: 1,
+                term,
+                activity: 1,
+            },
+            &case.control,
+            term,
+            now,
+        );
+        case.control.candidates.get_mut(&1).unwrap().eligible = false;
+        case.tick();
+        assert!(matches!(
+            case.last_command(),
+            Command::AssignExecutor {
+                node: 3,
+                expected_round: Some(42),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1546,6 +1960,140 @@ mod placement_tests {
         case.coordinator.capabilities.get_mut(&3).unwrap().2 =
             now - case.coordinator.cfg.validity * 2;
         assert!(!case.coordinator.has_visible_device(&case.control, now));
+    }
+
+    #[test]
+    fn changer_skips_blocked_standbys_without_displacing_a_serving_owner() {
+        let mut case = Case::new();
+        case.coordinator.set_scope("LIB".into(), true);
+        let now = Instant::now();
+        // At the B library, the standby was picked 9.89 s into its
+        // own 10 s port query, just before reporting a timeout too.
+        for (_, _, at) in case.coordinator.capabilities.values_mut() {
+            *at = now - Duration::from_millis(9890);
+        }
+        let input = case.coordinator.placement_input(&case.control);
+        assert_eq!(input.owner, Some(1));
+        assert_eq!(input.candidates, [1].into());
+        case.coordinator.set_placement(Some((2, 1)));
+        case.stable();
+        let before = case.node.raft.raft_log.last_index();
+        case.tick();
+        assert_eq!(case.node.raft.raft_log.last_index(), before);
+
+        // Losing the incumbent cannot make the other old reports newer.
+        case.control.executor = None;
+        case.control.executor_ready = false;
+        case.control.candidates.get_mut(&1).unwrap().eligible = false;
+        case.coordinator.observe(&case.control, true);
+        assert!(
+            case.coordinator
+                .placement_input(&case.control)
+                .candidates
+                .is_empty()
+        );
+        case.tick();
+        assert_eq!(case.node.raft.raft_log.last_index(), before);
+
+        // The first genuinely refreshed peer can take over immediately.
+        case.control.candidates.get_mut(&3).unwrap().sequence += 1;
+        case.coordinator.observe(&case.control, true);
+        assert_eq!(
+            case.coordinator.placement_input(&case.control).candidates,
+            [3].into()
+        );
+        case.coordinator.set_placement(Some((3, 1)));
+        case.tick();
+        assert!(matches!(
+            case.last_command(),
+            Command::AssignExecutor {
+                node: 3,
+                expected_round: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn changer_assignment_rechecks_the_local_probe_before_fencing() {
+        let mut case = Case::new();
+        case.coordinator.set_scope("LIB".into(), true);
+        case.coordinator.set_placement(Some((2, 1)));
+        case.control
+            .apply(43, &Command::Takeover { node: 2, term: 1 });
+        case.control.executor_instance = 1;
+        let probe = |case: &mut Case, eligible| {
+            case.coordinator.event(
+                ExecEvent::Capability {
+                    drives: usize::from(eligible),
+                    eligible,
+                },
+                &mut case.node,
+                &case.control,
+                &mut String::new(),
+            );
+        };
+        probe(&mut case, true);
+        probe(&mut case, true);
+        case.control.candidates.get_mut(&2).unwrap().sequence =
+            case.coordinator.capability_sequence;
+        case.coordinator.changer.as_mut().unwrap().last_eligible =
+            Some(Instant::now() - CHANGER_TAKEOVER_WINDOW);
+        case.coordinator.observe(&case.control, true);
+        assert!(case.coordinator.permission.renew(
+            43,
+            Phase::Fencing,
+            Instant::now() + Duration::from_secs(5)
+        ));
+        case.tick();
+        assert!(!case.coordinator.started);
+        assert!(
+            case.requests
+                .try_iter()
+                .all(|r| !matches!(r, ExecRequest::Takeover { .. }))
+        );
+
+        probe(&mut case, true);
+        case.tick();
+        assert!(
+            case.requests
+                .try_iter()
+                .any(|r| matches!(r, ExecRequest::Takeover { round: 43 }))
+        );
+        probe(&mut case, false);
+        assert!(!case.coordinator.permission.allows(43, Phase::Fencing));
+        assert!(
+            case.coordinator
+                .changer
+                .as_ref()
+                .unwrap()
+                .last_eligible
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn changer_window_cannot_override_expiration_or_change_drive_placement() {
+        let mut case = Case::new();
+        case.coordinator.set_scope("LIB".into(), true);
+        let now = Instant::now();
+        let at = now - CHANGER_TAKEOVER_WINDOW;
+        case.coordinator.capabilities.get_mut(&2).unwrap().2 = at;
+        assert!(!case.coordinator.placement_candidate(&case.control, 2, now));
+        assert!(case.coordinator.placement_candidate(
+            &case.control,
+            2,
+            now - Duration::from_millis(1)
+        ));
+        case.coordinator.cfg.validity = Duration::from_secs(1);
+        assert!(!case.coordinator.placement_candidate(
+            &case.control,
+            2,
+            at + Duration::from_secs(2)
+        ));
+        case.coordinator.cfg.validity = Duration::from_secs(6);
+        case.coordinator.set_scope("@drive/LIB/D1".into(), false);
+        assert!(case.coordinator.placement_candidate(&case.control, 2, now));
     }
 
     #[test]

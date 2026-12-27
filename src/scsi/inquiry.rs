@@ -63,11 +63,17 @@ pub(super) fn fc_target_naa(header: &[u8; 4], body: &[u8]) -> Option<u64> {
     (header[..3] == [0x01, 0x93, 0] && naa[0] >> 4 == 5).then(|| u64::from_be_bytes(naa))
 }
 
+pub(crate) const FC_PORT_VPD_TIMEOUT_MS: u32 = 10_000;
+
 #[cfg(feature = "fdb")]
 fn read_fc_port_vpd(dev: &dyn ScsiTransport, page: u8, kind: u8) -> Result<Option<Vec<u8>>> {
     const ALLOCATION: u16 = 4096;
     let mut data = vec![0; usize::from(ALLOCATION)];
-    let reply = match dev.execute_read(&cdb::inquiry_vpd(page, ALLOCATION), &mut data, 10_000) {
+    let reply = match dev.execute_read(
+        &cdb::inquiry_vpd(page, ALLOCATION),
+        &mut data,
+        FC_PORT_VPD_TIMEOUT_MS,
+    ) {
         Ok(reply) => reply,
         Err(crate::error::TapeError::ScsiCommand {
             status: 2,
@@ -120,8 +126,16 @@ pub(super) fn read_fc_relative_target_port(
     dev: &dyn ScsiTransport,
     wwpn: u64,
 ) -> Result<Option<u16>> {
+    read_fc_relative_port_for_type(dev, wwpn, standard_inquiry(dev)?.peripheral_type)
+}
+
+#[cfg(feature = "fdb")]
+pub(super) fn read_fc_relative_port_for_type(
+    dev: &dyn ScsiTransport,
+    wwpn: u64,
+    kind: u8,
+) -> Result<Option<u16>> {
     let mut addressed_relative = None;
-    let kind = standard_inquiry(dev)?.peripheral_type;
     if let Some(vpd) = read_fc_port_vpd(dev, 0x83, kind)? {
         let Some((port, relative)) = fc_port_designators(&vpd[4..]) else {
             return Ok(None);
@@ -264,6 +278,23 @@ fn fc_relative_target_port_requires_a_unique_well_formed_wwpn_mapping() {
     truncated.pop();
     assert!(read_fc_relative_target_port(&InquiryPages(vpd83, truncated), PORT_2).is_err());
 
+    // Scalar i3-i6 351G returns only a T10 identifier on page 83h and
+    // advertises its WWPN-to-RTPI mapping on page 88h.
+    let mut quantum_t10 = vec![0x02, 0x01, 0x00, 0x20];
+    quantum_t10.extend(b"QUANTUM FQR2533001_LLA");
+    quantum_t10.resize(4 + 32, b' ');
+    let quantum_port = 0x5003_08c4_431f_5001;
+    let quantum_ports = [descriptor(1, quantum_port), descriptor(2, quantum_port + 1)].concat();
+    let quantum = InquiryPages(page(0x83, &quantum_t10), page(0x88, &quantum_ports));
+    assert_eq!(
+        read_fc_relative_target_port(&quantum, quantum_port).unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        parse_unit_serial(b"\x08\x80\x00\x18QUANTUMFQR2533001_LLA   ").as_deref(),
+        Some("QUANTUMFQR2533001_LLA")
+    );
+
     let mut addressed = vec![0x01, 0x93, 0, 8];
     addressed.extend(PORT_1.to_be_bytes());
     addressed.extend([0x01, 0x94, 0, 4, 0, 0, 0, 1]);
@@ -350,7 +381,7 @@ pub fn enumerate_sg_nodes() -> Result<Vec<PathBuf>> {
     Ok(nodes)
 }
 
-fn is_sg_node(p: &std::path::Path) -> bool {
+pub(crate) fn is_sg_node(p: &std::path::Path) -> bool {
     p.file_name()
         .and_then(|s| s.to_str())
         .map(|n| n.starts_with("sg") && n.len() > 2 && n[2..].chars().all(|c| c.is_ascii_digit()))

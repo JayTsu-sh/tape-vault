@@ -748,22 +748,40 @@ async fn external_media_import_is_bound_sealed_and_requires_empty_node_exports()
 #[test]
 #[ignore = "需要 FDB_TEST_CLUSTER 指向隔离 FDB；只使用合成索引与临时目录快照"]
 fn audited_candidates_stage_in_fdb_without_becoming_visible() {
-    run_staged_import_synthetic(false, false);
+    run_staged_import_synthetic(false, false, StagedImportCheck::All);
 }
 
 #[test]
 #[ignore = "需要 FDB_TEST_CLUSTER 指向隔离 FDB；仅物化合成 Building 文件"]
 fn confirmed_data_file_materializes_with_all_copies_and_replays() {
-    run_staged_import_synthetic(true, false);
+    run_staged_import_synthetic(true, false, StagedImportCheck::All);
 }
 
 #[test]
 #[ignore = "需要 FDB_TEST_CLUSTER 指向隔离 FDB；发布随机合成的无墓碑目录"]
 fn verified_data_import_seals_and_reclaims_staging() {
-    run_staged_import_synthetic(true, true);
+    run_staged_import_synthetic(true, true, StagedImportCheck::All);
 }
 
-fn run_staged_import_synthetic(project_file: bool, seal: bool) {
+#[test]
+#[ignore = "需要 FDB_TEST_CLUSTER 指向运行后销毁的临时 FDB；核对发布证明读取，不接触设备"]
+fn published_receipt_rejects_wrong_index_digest_and_truncated_marker() {
+    run_staged_import_synthetic(true, true, StagedImportCheck::Publication);
+}
+
+#[test]
+#[ignore = "需要一次性隔离 FDB；同一已发布页的并发归并、部分失败及原请求重放"]
+fn concurrent_materialization_preserves_original_page_after_partial_failure() {
+    run_staged_import_synthetic(true, true, StagedImportCheck::Materialization);
+}
+
+enum StagedImportCheck {
+    All,
+    Publication,
+    Materialization,
+}
+
+fn run_staged_import_synthetic(project_file: bool, seal: bool, check: StagedImportCheck) {
     // This end-to-end async fixture contains many independent checkpoints.
     // Keep its generated future off the test harness's small default stack.
     std::thread::Builder::new()
@@ -773,7 +791,7 @@ fn run_staged_import_synthetic(project_file: bool, seal: bool) {
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(staged_import_synthetic(project_file, seal));
+                .block_on(staged_import_synthetic(project_file, seal, check));
         })
         .unwrap()
         .join()
@@ -1132,7 +1150,7 @@ async fn confirmed_tombstone_is_private_and_verified_with_full_scan() {
     }
 }
 
-async fn staged_import_synthetic(project_file: bool, seal: bool) {
+async fn staged_import_synthetic(project_file: bool, seal: bool, check: StagedImportCheck) {
     let cluster = std::env::var("FDB_TEST_CLUSTER").expect("FDB_TEST_CLUSTER");
     let _network = unsafe { foundationdb::boot() };
     let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
@@ -3532,6 +3550,27 @@ async fn staged_import_synthetic(project_file: bool, seal: bool) {
                     .await
                     .is_err()
             );
+            // Matching markers alone cannot substitute for the observed index.
+            let mut wrong_index = publication.clone();
+            wrong_index[81] ^= 1;
+            for (evidence, expected) in [
+                (&wrong_index[..], "已发布活动目标索引摘要不一致"),
+                (&publication[..80], "活动发布标记与整批准备证明不一致"),
+            ] {
+                let tr = direct.create_trx().unwrap();
+                tr.set(&prepared_batch_key, evidence);
+                tr.set(&publication_key, evidence);
+                tr.commit().await.unwrap();
+                let resolved = reopened.resolve_active_path(&serial, &committed_path).await;
+                let tr = direct.create_trx().unwrap();
+                tr.set(&prepared_batch_key, &publication);
+                tr.set(&publication_key, &publication);
+                tr.commit().await.unwrap();
+                assert!(matches!(
+                    resolved,
+                    Err(tape_rs::managed_catalog::CatalogError::Corrupt(message)) if message == expected
+                ));
+            }
             let tr = direct.create_trx().unwrap();
             tr.clear(&publication_key);
             tr.commit().await.unwrap();
@@ -3590,6 +3629,28 @@ async fn staged_import_synthetic(project_file: bool, seal: bool) {
                     .await
                     .is_err()
             );
+            if matches!(check, StagedImportCheck::Publication) {
+                let tr = direct.create_trx().unwrap();
+                tr.set(&publication_key, &publication);
+                tr.commit().await.unwrap();
+                drop(db);
+                drop(spool);
+                drop(older_spool);
+                for path in [
+                    committed_cache,
+                    node72,
+                    node73,
+                    bad_node,
+                    spool_path,
+                    older_path,
+                    new_cache,
+                    old_cache,
+                    snapshot,
+                ] {
+                    fs::remove_file(path).unwrap();
+                }
+                return;
+            }
             let mut recovery_page_key = b"tape-rs/catalog/22/p/g/".to_vec();
             recovery_page_key.extend_from_slice(volume_id.as_bytes());
             recovery_page_key.extend_from_slice(&observed_index.generation.to_be_bytes());
@@ -3686,7 +3747,7 @@ async fn staged_import_synthetic(project_file: bool, seal: bool) {
                     .unwrap(),
                 ActiveIndexOutcome::AlreadyRecorded
             );
-            assert_eq!(
+            assert!(matches!(
                 catalog
                     .record_active_volume_index(
                         &serial,
@@ -3697,10 +3758,11 @@ async fn staged_import_synthetic(project_file: bool, seal: bool) {
                         observed_index,
                         baseline_file_count + 1,
                     )
-                    .await
-                    .unwrap(),
-                ActiveIndexOutcome::BatchConflict
-            );
+                    .await,
+                Err(tape_rs::managed_catalog::CatalogError::Invalid(
+                    "已观察索引不是原封存批次"
+                ))
+            ));
             let next_index = ActiveIndexIdentity {
                 generation: observed_index.generation + 1,
                 location: tape_rs::ltfs::index::IndexLocation {
@@ -4095,6 +4157,112 @@ async fn staged_import_synthetic(project_file: bool, seal: bool) {
                     .unwrap(),
                 ActiveCompactionOutcome::Incomplete
             );
+            if matches!(check, StagedImportCheck::Materialization) {
+                let materialize = |owner, position: usize| {
+                    reopened.materialize_published_active_file(
+                        &serial,
+                        owner,
+                        next_batch_id,
+                        0,
+                        &next_requests[position],
+                    )
+                };
+                let outcomes = futures_util::future::join_all(
+                    [(12, 0), (11, 1), (12, 2), (12, 3)]
+                        .into_iter()
+                        .map(|(owner, position)| materialize(owner, position)),
+                )
+                .await;
+                for (outcome, expected) in outcomes.into_iter().zip([
+                    ActiveMaterializationOutcome::Materialized,
+                    ActiveMaterializationOutcome::StaleOwner,
+                    ActiveMaterializationOutcome::Materialized,
+                    ActiveMaterializationOutcome::Materialized,
+                ]) {
+                    assert_eq!(outcome.unwrap(), expected);
+                }
+                for start in (4..128).step_by(4) {
+                    for outcome in futures_util::future::join_all(
+                        (start..start + 4).map(|position| materialize(12, position)),
+                    )
+                    .await
+                    {
+                        assert_eq!(outcome.unwrap(), ActiveMaterializationOutcome::Materialized);
+                    }
+                }
+                assert_eq!(
+                    reopened
+                        .finish_materialized_active_batch_page(
+                            &serial,
+                            12,
+                            volume_id,
+                            next_index.generation,
+                            next_batch_id,
+                            0,
+                        )
+                        .await
+                        .unwrap(),
+                    ActiveCompactionOutcome::Incomplete
+                );
+                let recovered = reopened
+                    .recover_observed_active_batch_page(
+                        &serial,
+                        12,
+                        volume_id,
+                        next_index.generation,
+                        next_batch_id,
+                        0,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(recovered.receipts, vec![next_requests[1].clone()]);
+                let [original] = recovered.receipts.as_slice() else {
+                    unreachable!("expected the sole missing original receipt");
+                };
+                assert_eq!(
+                    reopened
+                        .materialize_published_active_file(&serial, 12, next_batch_id, 0, original)
+                        .await
+                        .unwrap(),
+                    ActiveMaterializationOutcome::Materialized
+                );
+                assert_eq!(
+                    materialize(12, 0).await.unwrap(),
+                    ActiveMaterializationOutcome::AlreadyMaterialized
+                );
+                assert_eq!(
+                    reopened
+                        .finish_materialized_active_batch_page(
+                            &serial,
+                            12,
+                            volume_id,
+                            next_index.generation,
+                            next_batch_id,
+                            0,
+                        )
+                        .await
+                        .unwrap(),
+                    ActiveCompactionOutcome::Completed
+                );
+                drop(db);
+                drop(spool);
+                drop(older_spool);
+                for path in [
+                    committed_cache,
+                    node72,
+                    node73,
+                    bad_node,
+                    spool_path,
+                    older_path,
+                    new_cache,
+                    old_cache,
+                    snapshot,
+                ] {
+                    fs::remove_file(path).unwrap();
+                }
+                return;
+            }
             let tr = direct.create_trx().unwrap();
             for (permit, before) in &quota_before {
                 let mut quota = b"tape-rs/catalog/22/B/".to_vec();

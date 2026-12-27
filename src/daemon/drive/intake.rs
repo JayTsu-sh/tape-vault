@@ -26,6 +26,9 @@ impl Worker {
                     .await
                     .map_err(super::catalog)?
             {
+                #[cfg(feature = "hardware-fault-tests")]
+                Box::pin(self.checkpoint_ip_maintenance_if_due(active, permit, true, || true))
+                    .await?;
                 let _activity = permit.begin_device_activity(claim.round)?;
                 reservation::verify_holder(&active.device, claim.reservation())?;
                 let mount = catalog
@@ -189,6 +192,7 @@ impl Worker {
                         &label,
                         self.files.spool_dir(),
                         DriveMoveRecovery::Normal,
+                        None,
                     )
                     .await
                     .map_err(|error| unavailable(format!("{error:?}")))?;

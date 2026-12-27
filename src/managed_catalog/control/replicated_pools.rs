@@ -424,6 +424,37 @@ async fn view_at(tr: &Transaction, creation: &Creation, current_scope: bool) -> 
 }
 
 impl ManagedCatalog {
+    /// Attach pre-imported empty simulated member pools for data-plane tests.
+    /// Pool creation and import are covered independently by the real API tests.
+    #[cfg(test)]
+    pub(crate) async fn fixture_attach_replica_members(&self, input: CreateReplicatedPool) {
+        validate(&input).unwrap();
+        let tr = self.db.create_trx().unwrap();
+        for member in &input.members {
+            assert!(
+                parent_at(&tr, member.namespace, member.pool_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            tr.set(
+                &ownership_key(member.namespace, member.pool_id),
+                input.id.as_bytes(),
+            );
+        }
+        tr.set(&name_key(&input.name), input.id.as_bytes());
+        tr.set(
+            &task_key(input.id, b'i'),
+            &encode(&Creation {
+                input,
+                published: true,
+                failed: false,
+            })
+            .unwrap(),
+        );
+        tr.commit().await.unwrap();
+    }
+
     #[cfg(test)]
     pub(crate) async fn publish_test_replicated_pool(&self, id: Uuid) {
         let tr = self.db.create_trx().unwrap();

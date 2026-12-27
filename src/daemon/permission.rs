@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::error::{Result, TapeError};
 use crate::scsi::cdb::opcode;
@@ -19,6 +19,8 @@ pub enum Phase {
 }
 
 mod activity;
+#[cfg(feature = "fdb")]
+mod move_stop;
 pub(super) use activity::ActivityUpdate;
 pub use activity::{DeviceActivityGuard, DeviceActivityState};
 
@@ -26,6 +28,10 @@ pub use activity::{DeviceActivityGuard, DeviceActivityState};
 pub struct Permission {
     state: Mutex<Option<Grant>>,
     activity: activity::ActivityRegistry,
+    #[cfg(feature = "fdb")]
+    move_stop: Mutex<Option<move_stop::Stop>>,
+    #[cfg(feature = "fdb")]
+    pub(super) drive_probe: std::sync::OnceLock<Arc<super::drive::probe::Schedule>>,
 }
 
 #[derive(Debug)]
@@ -35,6 +41,7 @@ struct Grant {
     deadline: Instant,
     closed: bool,
     classifying_failure: bool,
+    commands: Vec<(Instant, bool)>,
 }
 
 impl Permission {
@@ -62,11 +69,50 @@ impl Permission {
     pub(super) fn enable_activity(&self, node: u64, instance: u64) {
         self.activity.enable(node, instance);
     }
+    pub(super) fn set_activity_waker(&self, wake: std::sync::mpsc::Sender<super::net::NodeInput>) {
+        self.activity.set_waker(wake);
+    }
     pub(super) fn next_activity(&self) -> Option<ActivityUpdate> {
         self.activity.next()
     }
     pub(super) fn observe_activity(&self, proof: Option<&DeviceActivityState>) {
         self.activity.observe(proof);
+    }
+
+    /// An already dispatched CDB can serialize even an independent INQUIRY on
+    /// the same LUN. This observation is for owner scheduling, never I/O admission.
+    pub(super) fn command_in_flight(&self, round: u64, now: Instant) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|g| {
+                g.round == round
+                    && g.phase == Phase::Serving
+                    && !g.closed
+                    && g.deadline > now
+                    && g.commands.iter().any(|(deadline, _)| *deadline > now)
+            })
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(super) fn active_move(&self, now: Instant) -> Option<(u64, Instant)> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|g| {
+                g.phase == Phase::Serving
+                    && !g.closed
+                    && g.deadline > now
+                    && g.commands
+                        .iter()
+                        .any(|(deadline, moving)| *moving && *deadline > now)
+            })
+            .and_then(|g| match g.commands.as_slice() {
+                [(deadline, true)] => Some((g.round, *deadline)),
+                _ => None,
+            })
     }
 
     pub fn renew(&self, round: u64, phase: Phase, deadline: Instant) -> bool {
@@ -85,12 +131,18 @@ impl Permission {
                 return true;
             }
         }
+        let commands = state
+            .as_mut()
+            .filter(|old| old.round == round)
+            .map(|old| std::mem::take(&mut old.commands))
+            .unwrap_or_default();
         *state = Some(Grant {
             round,
             phase,
             deadline,
             closed: false,
             classifying_failure: false,
+            commands,
         });
         drop(state);
         if phase == Phase::Serving {
@@ -144,6 +196,7 @@ impl Permission {
                 deadline: Instant::now(),
                 closed: true,
                 classifying_failure: false,
+                commands: Vec::new(),
             });
         } else if let Some(g) = state.as_mut().filter(|g| g.round == round) {
             g.classifying_failure = classifying && !g.closed;
@@ -151,6 +204,31 @@ impl Permission {
         }
         drop(state);
         self.activity.close(round);
+    }
+}
+
+struct InFlightCommand<'a> {
+    permission: &'a Permission,
+    round: u64,
+    deadline: Instant,
+    moving: bool,
+}
+
+impl Drop for InFlightCommand<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .permission
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(grant) = state.as_mut().filter(|g| g.round == self.round)
+            && let Some(index) = grant
+                .commands
+                .iter()
+                .position(|entry| *entry == (self.deadline, self.moving))
+        {
+            grant.commands.swap_remove(index);
+        }
     }
 }
 
@@ -162,6 +240,8 @@ pub struct GuardedTransport {
     round: u64,
     #[cfg(feature = "fdb")]
     pub(super) fence_nexus: Option<crate::scsi::reservation::FcPrNexus>,
+    #[cfg(feature = "fdb")]
+    move_intent: std::cell::Cell<Option<crate::managed_catalog::ChangerMoveIntent>>,
     command_unconfirmed: Arc<AtomicBool>,
 }
 
@@ -177,6 +257,8 @@ impl GuardedTransport {
             round,
             #[cfg(feature = "fdb")]
             fence_nexus: None,
+            #[cfg(feature = "fdb")]
+            move_intent: Default::default(),
             command_unconfirmed: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -189,6 +271,8 @@ impl GuardedTransport {
             permission: Arc::clone(&self.permission),
             round: self.round,
             fence_nexus: self.fence_nexus,
+            #[cfg(feature = "fdb")]
+            move_intent: Default::default(),
             command_unconfirmed: Arc::clone(&self.command_unconfirmed),
         }
     }
@@ -198,7 +282,7 @@ impl GuardedTransport {
         !self.command_unconfirmed.load(Ordering::Acquire)
     }
 
-    fn check_completion(&self, result: &Result<ScsiResult>) {
+    fn check_completion(&self, _cdb: &[u8], _bytes: usize, result: &Result<ScsiResult>) {
         if matches!(
             result,
             Err(TapeError::Io(_)
@@ -208,31 +292,96 @@ impl GuardedTransport {
         ) {
             self.command_unconfirmed.store(true, Ordering::Release);
         }
+        #[cfg(feature = "fdb")]
+        if let Some(probe) = self.permission.drive_probe.get() {
+            probe.completion(self.round, _cdb, _bytes, result);
+        }
     }
 
-    fn check(&self, cdb: &[u8]) -> Result<Instant> {
+    fn command_deadline(&self, grant: Option<&Grant>, cdb: &[u8], now: Instant) -> Result<Instant> {
         let pr = matches!(cdb.first(), Some(0x5e | 0x5f | 0x12));
         // Execution 阶段只能释放/注销自己的 PR，不可重新注册或抢回。
         let changes_pr = cdb.first() == Some(&0x5f)
             && !matches!(cdb.get(1).map(|v| v & 0x1f), Some(0x00 | 0x02 | 0x06));
-        let fencing = || self.permission.deadline(self.round, Phase::Fencing);
-        let active = || {
-            self.permission
-                .deadline(self.round, Phase::Execution)
-                .or_else(|| self.permission.deadline(self.round, Phase::Serving))
-        };
-        pr.then(fencing)
-            .flatten()
-            .or_else(|| (!changes_pr).then(active).flatten())
+        grant
+            .filter(|g| {
+                g.round == self.round
+                    && !g.closed
+                    && g.deadline > now
+                    && match g.phase {
+                        Phase::Fencing => pr,
+                        Phase::Execution | Phase::Serving => !changes_pr,
+                    }
+            })
+            .map(|g| g.deadline)
             .ok_or_else(|| TapeError::OwnershipLost {
                 device: self.identity().to_string(),
                 detail: format!("轮次 {} 的多数派执行许可已失效或阶段不符", self.round),
             })
     }
 
+    fn check(&self, cdb: &[u8]) -> Result<Instant> {
+        let state = self
+            .permission
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.command_deadline(state.as_ref(), cdb, Instant::now())
+    }
+
+    fn begin_command(
+        &self,
+        cdb: &[u8],
+        timeout_ms: u32,
+        write_payload: Option<&[u8]>,
+    ) -> Result<Option<InFlightCommand<'_>>> {
+        let mut state = self
+            .permission
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        self.command_deadline(state.as_ref(), cdb, now)?;
+        if cdb.first() == Some(&0x5f)
+            && matches!(cdb.get(1).map(|v| v & 0x1f), Some(0x00 | 0x06))
+            && write_payload.is_some_and(|buf| buf.get(8..16) != Some(&[0u8; 8][..]))
+            && !state.as_ref().is_some_and(|g| g.phase == Phase::Fencing)
+        {
+            return Err(TapeError::OwnershipLost {
+                device: self.identity().into(),
+                detail: "持有期间禁止重新注册 PR".into(),
+            });
+        }
+        Ok(state
+            .as_mut()
+            .filter(|grant| grant.phase == Phase::Serving)
+            .map(|grant| {
+                let deadline = now + Duration::from_millis(u64::from(timeout_ms));
+                let moving = cdb.len() == 12 && cdb[0] == opcode::MOVE_MEDIUM;
+                grant.commands.push((deadline, moving));
+                InFlightCommand {
+                    moving,
+                    permission: &self.permission,
+                    round: self.round,
+                    deadline,
+                }
+            }))
+    }
+
+    fn wait_path(&self, deadline: Instant) -> Result<bool> {
+        let result = self.inner.wait_for_device_path(deadline);
+        #[cfg(feature = "fdb")]
+        if !matches!(result, Ok(false))
+            && let Some(probe) = self.permission.drive_probe.get()
+        {
+            probe.expedite();
+        }
+        result
+    }
+
     fn check_before_dispatch(&self, cdb: &[u8]) -> Result<()> {
         let deadline = self.check(cdb)?;
-        if self.inner.wait_for_device_path(deadline)? {
+        if self.wait_path(deadline)? {
             self.check(cdb)?;
             // Tape READ admission can include a shorter PR window than the
             // device lease. End the read so a new attempt rechecks that proof.
@@ -245,9 +394,52 @@ impl GuardedTransport {
         }
         Ok(())
     }
+
+    /// A stopped path can take time to revalidate. Enforce the caller's
+    /// submission deadline after that wait and the command registration.
+    #[cfg(feature = "fdb")]
+    pub(super) fn execute_no_data_before(
+        &self,
+        cdb: &[u8],
+        timeout_ms: u32,
+        submit_before: Instant,
+    ) -> Result<Option<ScsiResult>> {
+        if Instant::now() >= submit_before {
+            return Ok(None);
+        }
+        self.check_before_dispatch(cdb)?;
+        let command = self.begin_command(cdb, timeout_ms, None)?;
+        if Instant::now() >= submit_before {
+            return Ok(None);
+        }
+        self.submit_no_data(cdb, timeout_ms, command).map(Some)
+    }
+
+    fn submit_no_data(
+        &self,
+        cdb: &[u8],
+        timeout_ms: u32,
+        command: Option<InFlightCommand<'_>>,
+    ) -> Result<ScsiResult> {
+        let result = self.inner.execute_no_data(cdb, timeout_ms);
+        #[cfg(feature = "fdb")]
+        if let Some(movement) = command.as_ref().filter(|c| c.moving) {
+            self.complete_interrupted_move(movement.deadline, cdb, &result);
+        }
+        drop(command);
+        self.check_completion(cdb, 0, &result);
+        let result = result?;
+        self.check(cdb)?;
+        Ok(result)
+    }
 }
 
 impl ScsiTransport for GuardedTransport {
+    #[cfg(feature = "fdb")]
+    fn prepare_write_buffer(&self, bytes: usize) {
+        self.inner.prepare_write_buffer(bytes);
+    }
+
     #[cfg(feature = "fdb")]
     fn fenced_fc_path(&self) -> Option<(u64, u64, u16)> {
         self.fence_nexus
@@ -269,24 +461,23 @@ impl ScsiTransport for GuardedTransport {
 
     fn wait_for_device_path(&self, permit_deadline: Instant) -> Result<bool> {
         let deadline = self.check(&[])?.min(permit_deadline);
-        let rechecked = self.inner.wait_for_device_path(deadline)?;
+        let rechecked = self.wait_path(deadline)?;
         self.check(&[])?;
         Ok(rechecked)
     }
 
     fn execute_no_data(&self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult> {
         self.check_before_dispatch(cdb)?;
-        let result = self.inner.execute_no_data(cdb, timeout_ms);
-        self.check_completion(&result);
-        let result = result?;
-        self.check(cdb)?;
-        Ok(result)
+        let command = self.begin_command(cdb, timeout_ms, None)?;
+        self.submit_no_data(cdb, timeout_ms, command)
     }
 
     fn execute_read(&self, cdb: &[u8], buf: &mut [u8], timeout_ms: u32) -> Result<ScsiResult> {
         self.check_before_dispatch(cdb)?;
+        let command = self.begin_command(cdb, timeout_ms, None)?;
         let result = self.inner.execute_read(cdb, buf, timeout_ms);
-        self.check_completion(&result);
+        drop(command);
+        self.check_completion(cdb, buf.len(), &result);
         let result = result?;
         self.check(cdb)?;
         Ok(result)
@@ -307,18 +498,13 @@ impl ScsiTransport for GuardedTransport {
         if let Err(error) = self.check_before_dispatch(cdb) {
             return NotDispatched(error);
         }
-        if cdb.first() == Some(&0x5f)
-            && matches!(cdb.get(1).map(|v| v & 0x1f), Some(0x00 | 0x06))
-            && !self.permission.allows(self.round, Phase::Fencing)
-            && buf.get(8..16) != Some(&[0u8; 8][..])
-        {
-            return NotDispatched(TapeError::OwnershipLost {
-                device: self.identity().into(),
-                detail: "持有期间禁止重新注册 PR".into(),
-            });
-        }
+        let command = match self.begin_command(cdb, timeout_ms, Some(buf)) {
+            Ok(command) => command,
+            Err(error) => return NotDispatched(error),
+        };
         let result = self.inner.execute_write(cdb, buf, timeout_ms);
-        self.check_completion(&result);
+        drop(command);
+        self.check_completion(cdb, buf.len(), &result);
         Dispatched(result.and_then(|result| {
             self.check(cdb)?;
             Ok(result)
@@ -470,14 +656,14 @@ mod tests {
         assert!(!p.classifying_failure(11, Instant::now()));
     }
 
-    struct RecheckedPath(Option<Arc<Permission>>);
+    struct RecheckedPath(Option<Arc<Permission>>, bool);
 
     impl ScsiTransport for RecheckedPath {
         fn wait_for_device_path(&self, _: Instant) -> Result<bool> {
             if let Some(permit) = &self.0 {
                 permit.close(1);
             }
-            Ok(true)
+            Ok(self.1)
         }
 
         fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
@@ -495,6 +681,62 @@ mod tests {
         fn identity(&self) -> &str {
             "TEST"
         }
+    }
+
+    #[test]
+    fn positioning_dispatch_denies_revocation_during_path_check() {
+        for direction in ["no-data", "read", "write"] {
+            let permit = Arc::new(Permission::default());
+            assert!(permit.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(3)));
+            let guarded = GuardedTransport::new(
+                Box::new(RecheckedPath(Some(permit.clone()), false)),
+                permit,
+                1,
+            );
+            let result = match direction {
+                "no-data" => guarded.execute_no_data(&[0x92], 30_000),
+                "read" => guarded.execute_read(&[0x08], &mut [0; 1], 30_000),
+                _ => guarded.execute_write(&[0x0a], &[0; 1], 30_000),
+            };
+            assert!(matches!(result, Err(TapeError::OwnershipLost { .. })));
+        }
+    }
+
+    #[test]
+    fn positioning_final_gate_preserves_registration_phase() {
+        let permit = Arc::new(Permission::default());
+        let end = Instant::now() + Duration::from_secs(3);
+        assert!(permit.renew(1, Phase::Fencing, end));
+        let drive = GuardedTransport::new(Box::new(RecheckedPath(None, false)), permit.clone(), 1);
+        let cdb = [0x5f, 0x06];
+        let mut payload = [0; 24];
+        payload[15] = 1;
+        assert!(drive.begin_command(&cdb, 1000, Some(&payload)).is_ok());
+        assert!(permit.renew(1, Phase::Execution, end));
+        assert!(matches!(
+            drive.begin_command(&cdb, 1000, Some(&payload)),
+            Err(TapeError::OwnershipLost { .. })
+        ));
+        payload[15] = 0;
+        assert!(drive.begin_command(&cdb, 1000, Some(&payload)).is_ok());
+    }
+
+    #[test]
+    fn positioning_progress_is_bounded_by_command_and_permit() {
+        let start = Instant::now();
+        let permit = Arc::new(Permission::default());
+        assert!(permit.renew(1, Phase::Serving, start + Duration::from_secs(2)));
+        let drive = GuardedTransport::new(Box::new(RecheckedPath(None, false)), permit.clone(), 1);
+        let command = drive.begin_command(&[0x92], 3000, None).unwrap().unwrap();
+        assert!(permit.command_in_flight(1, Instant::now()));
+        assert!(permit.renew(1, Phase::Serving, start + Duration::from_secs(6)));
+        assert!(permit.command_in_flight(1, start + Duration::from_secs(2)));
+        assert!(!permit.command_in_flight(1, command.deadline));
+        drop(command);
+        assert!(!permit.command_in_flight(1, Instant::now()));
+        let _command = drive.begin_command(&[0x92], 3000, None).unwrap().unwrap();
+        permit.close(1);
+        assert!(!permit.command_in_flight(1, Instant::now()));
     }
 
     #[cfg(feature = "fdb")]
@@ -537,7 +779,7 @@ mod tests {
     fn path_recheck_requires_fresh_tape_read_admission() {
         let permit = Arc::new(Permission::default());
         assert!(permit.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(5)));
-        let device = GuardedTransport::new(Box::new(RecheckedPath(None)), permit, 1);
+        let device = GuardedTransport::new(Box::new(RecheckedPath(None, true)), permit, 1);
         let cdb = crate::scsi::cdb::read_6(true, 1);
         assert!(matches!(
             device.execute_read(&cdb, &mut [0; 8], 1_000),
@@ -549,8 +791,11 @@ mod tests {
     fn path_recheck_revalidates_permission_before_dispatch() {
         let permit = Arc::new(Permission::default());
         assert!(permit.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(5)));
-        let device =
-            GuardedTransport::new(Box::new(RecheckedPath(Some(permit.clone()))), permit, 1);
+        let device = GuardedTransport::new(
+            Box::new(RecheckedPath(Some(permit.clone()), true)),
+            permit,
+            1,
+        );
         assert!(matches!(
             device.execute_write_with_dispatch(&[0x0a], &[0], 1_000),
             ScsiWriteDispatch::NotDispatched(TapeError::OwnershipLost { .. })

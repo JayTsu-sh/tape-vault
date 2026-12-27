@@ -257,6 +257,8 @@ impl LibState {
 /// 故障注入动作。
 #[derive(Debug, Clone)]
 pub enum FaultAction {
+    /// Shared medium evidence changes while the original read succeeds.
+    InvalidateMediumEvidence,
     /// 返回 CHECK CONDITION 与指定 sense。
     CheckCondition { sense_key: u8, asc: u8, ascq: u8 },
     /// 返回 `TapeError::ScsiHost`。
@@ -464,6 +466,7 @@ impl SimLibrary {
             faults: Mutex::new(Vec::new()),
             log: Mutex::new(Vec::new()),
             session_epoch: std::sync::atomic::AtomicU64::new(0),
+            execution_guard: Mutex::new(None),
             identity: "sim:changer".to_string(),
         }
     }
@@ -482,6 +485,7 @@ impl SimLibrary {
             faults: Mutex::new(Vec::new()),
             log: Mutex::new(Vec::new()),
             session_epoch: std::sync::atomic::AtomicU64::new(0),
+            execution_guard: Mutex::new(None),
             identity: format!("sim:drive{}@i{}", idx, initiator),
         }
     }
@@ -606,10 +610,18 @@ pub struct SimTransport {
     faults: Mutex<Vec<Fault>>,
     log: Mutex<Vec<u8>>,
     session_epoch: std::sync::atomic::AtomicU64,
+    execution_guard: Mutex<Option<(u64, usize)>>,
     identity: String,
 }
 
 impl SimTransport {
+    pub fn fixture_set_execution_guard(&self, guard: Option<(u64, usize)>) {
+        *self
+            .execution_guard
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = guard;
+    }
+
     fn fc_nexus(&self) -> (u64, u16) {
         let state = lock(&self.lib);
         let pr = match self.target {
@@ -691,33 +703,40 @@ impl SimTransport {
             lock(&self.lib).move_commands += 1;
         }
         if let Some(action) = self.take_fault(op) {
-            if changes_content(cdb, data_in)
-                || matches!(
-                    &action,
-                    FaultAction::HostError(_)
-                        | FaultAction::Busy
-                        | FaultAction::CheckCondition { sense_key: 6, .. }
-                )
-            {
+            if matches!(&action, FaultAction::InvalidateMediumEvidence) {
                 lock(&self.lib).invalidate_change_evidence();
+            } else {
+                if changes_content(cdb, data_in)
+                    || matches!(
+                        &action,
+                        FaultAction::HostError(_)
+                            | FaultAction::Busy
+                            | FaultAction::CheckCondition { sense_key: 6, .. }
+                    )
+                {
+                    lock(&self.lib).invalidate_change_evidence();
+                }
+                return match action {
+                    FaultAction::CheckCondition {
+                        sense_key,
+                        asc,
+                        ascq,
+                    } => finish_command(
+                        0x02,
+                        SenseInfo::from_bytes(&sense_bytes(sense_key, asc, ascq)),
+                        0,
+                        0,
+                        &self.identity,
+                    ),
+                    FaultAction::InvalidateMediumEvidence => {
+                        unreachable!("handled before fault return")
+                    }
+                    FaultAction::HostError(h) => Err(TapeError::ScsiHost(h)),
+                    FaultAction::Busy => Err(TapeError::Busy {
+                        device: self.identity.clone(),
+                    }),
+                };
             }
-            return match action {
-                FaultAction::CheckCondition {
-                    sense_key,
-                    asc,
-                    ascq,
-                } => finish_command(
-                    0x02,
-                    SenseInfo::from_bytes(&sense_bytes(sense_key, asc, ascq)),
-                    0,
-                    0,
-                    &self.identity,
-                ),
-                FaultAction::HostError(h) => Err(TapeError::ScsiHost(h)),
-                FaultAction::Busy => Err(TapeError::Busy {
-                    device: self.identity.clone(),
-                }),
-            };
         }
         let mut st = lock(&self.lib);
         let outcome = match self.target {
@@ -747,6 +766,13 @@ impl SimTransport {
 }
 
 impl ScsiTransport for SimTransport {
+    fn execution_guard(&self) -> Option<(u64, usize)> {
+        *self
+            .execution_guard
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
     fn pr_initiator_port(&self) -> Option<u64> {
         Some(self.fc_nexus().0)
     }
@@ -1623,9 +1649,6 @@ fn drive_media_command(
             }
         }
         opcode::WRITE_6 => {
-            if cdb[1] & 0x01 != 0 {
-                return illegal_request();
-            }
             if cart.write_protected {
                 return check(SENSE_KEY_DATA_PROTECT, 0x27, 0x00);
             }
@@ -1633,16 +1656,33 @@ fn drive_media_command(
             let Some(data) = data_in else {
                 return illegal_request();
             };
-            if data.len() != want {
-                return illegal_request();
-            }
+            let record_size = if cdb[1] & 0x01 != 0 {
+                let size = d.fixed_block_bytes;
+                if size == 0 || want.checked_mul(size) != Some(data.len()) {
+                    return illegal_request();
+                }
+                size
+            } else {
+                if data.len() != want {
+                    return illegal_request();
+                }
+                want
+            };
             let p = &mut cart.partitions[part_idx];
             p.truncate_at(d.pos);
             if p.used_bytes() + data.len() as u64 > p.capacity {
                 return check(SENSE_KEY_VOLUME_OVERFLOW, 0x00, 0x02);
             }
-            p.objects.push(LogicalObject::Record(data.to_vec()));
-            d.pos += 1;
+            if record_size == 0 {
+                // Keep the prior variable-length fixture behavior.
+                p.objects.push(LogicalObject::Record(Vec::new()));
+                d.pos += 1;
+            } else {
+                for record in data.chunks_exact(record_size) {
+                    p.objects.push(LogicalObject::Record(record.to_vec()));
+                    d.pos += 1;
+                }
+            }
             if !quirks.vcr_never_changes {
                 cart.vcr = cart.vcr.wrapping_add(1).max(1);
             }
@@ -1895,6 +1935,221 @@ mod tests {
         (lib, dev)
     }
 
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn managed_write_batches_preserve_ltfs_record_boundaries_and_variable_tail() {
+        use crate::ltfs::index::{XATTR_MD5, XATTR_SHA256};
+        use crate::ltfs::volume::HashPolicy;
+        use crate::ltfs::{
+            mkltfs::{MkltfsOptions, mkltfs},
+            volume::LtfsVolume,
+        };
+        use crate::tape::commands::BATCH_RECORD_BYTES;
+        use md5::{Digest, Md5};
+        use sha2::Sha256;
+        let lib = SimLibrary::new(1, 2, 1);
+        lib.insert_cartridge(SimCartridge::blank("T00001L8", 8 << 30), 0)
+            .unwrap();
+        lib.load_into_drive("T00001L8", 0).unwrap();
+        let dev = lib.drive(0);
+        mkltfs(&dev, &MkltfsOptions::default()).unwrap();
+        let mut volume = LtfsVolume::mount(&dev).unwrap();
+        volume.set_hash_policy(HashPolicy {
+            md5: true,
+            sha256: true,
+        });
+        let input: Vec<u8> = (0..17 * BATCH_RECORD_BYTES + 13)
+            .map(|n| (n % 251) as u8)
+            .collect();
+        let mut source = std::io::Cursor::new(&input);
+        assert_eq!(
+            volume
+                .append_managed_file("/large", &mut source, None, input.len() as u64, 2)
+                .unwrap(),
+            input.len() as u64
+        );
+        let node = volume.pending_file_node("/large").unwrap();
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(
+            node.xattr(XATTR_MD5),
+            Some(hex(&Md5::digest(&input)).as_str())
+        );
+        assert_eq!(
+            node.xattr(XATTR_SHA256),
+            Some(hex(&Sha256::digest(&input)).as_str())
+        );
+        let extent = node.extents[0].clone();
+        let cartridge = lib.cartridge("T00001L8").unwrap();
+        let objects = &cartridge.partitions[1].objects;
+        for (at, chunk) in input.chunks(BATCH_RECORD_BYTES).enumerate() {
+            assert_eq!(
+                objects[extent.start_block as usize + at],
+                LogicalObject::Record(chunk.to_vec())
+            );
+        }
+        let small = vec![0x5a; 4 * BATCH_RECORD_BYTES + 13];
+        let before = dev.command_log().len();
+        volume
+            .append_managed_file("/small", &mut &small[..], None, small.len() as u64, 2)
+            .unwrap();
+        assert!(!dev.command_log()[before..].contains(&opcode::MODE_SELECT_10));
+        volume.sync_batch().unwrap();
+        let mut actual = Vec::new();
+        volume.read_file_to_writer("/large", &mut actual).unwrap();
+        assert_eq!(actual, input);
+        actual.clear();
+        volume.read_file_to_writer("/small", &mut actual).unwrap();
+        assert_eq!(actual, small);
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn managed_large_write_batches_keep_records_and_digest_through_mixed_tail() {
+        use crate::ltfs::{
+            index::XATTR_SHA256,
+            mkltfs::{MkltfsOptions, mkltfs},
+            volume::LtfsVolume,
+        };
+        use crate::tape::commands::BATCH_RECORD_BYTES;
+        use sha2::{Digest, Sha256};
+        for cap_mib in [4usize, 8] {
+            let lib = SimLibrary::new(1, 2, 1);
+            lib.insert_cartridge(SimCartridge::blank("T00001L8", 8 << 30), 0)
+                .unwrap();
+            lib.load_into_drive("T00001L8", 0).unwrap();
+            let dev = lib.drive(0);
+            mkltfs(&dev, &MkltfsOptions::default()).unwrap();
+            let mut volume = LtfsVolume::mount(&dev).unwrap();
+            let batch_bytes = cap_mib << 20;
+            let input: Vec<u8> = (0..4 * batch_bytes + 7 * BATCH_RECORD_BYTES + 13)
+                .map(|n| (n % 251) as u8)
+                .collect();
+            let before = dev.command_log().len();
+            assert_eq!(
+                volume
+                    .append_managed_file(
+                        "/large",
+                        &mut &input[..],
+                        None,
+                        input.len() as u64,
+                        cap_mib
+                    )
+                    .unwrap(),
+                input.len() as u64
+            );
+            // Four complete batches, one shorter fixed batch, then the
+            // thirteen byte variable record. No extra data WRITE.
+            assert_eq!(
+                dev.command_log()[before..]
+                    .iter()
+                    .filter(|&&op| op == opcode::WRITE_6)
+                    .count(),
+                6
+            );
+            let node = volume.pending_file_node("/large").unwrap();
+            let hash = Sha256::digest(&input)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            assert_eq!(node.xattr(XATTR_SHA256), Some(hash.as_str()));
+            let extent = &node.extents[0];
+            let cartridge = lib.cartridge("T00001L8").unwrap();
+            for (at, chunk) in input.chunks(BATCH_RECORD_BYTES).enumerate() {
+                assert_eq!(
+                    cartridge.partitions[1].objects[extent.start_block as usize + at],
+                    LogicalObject::Record(chunk.to_vec())
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn managed_write_digest_pipeline_drains_on_source_or_device_failure() {
+        use crate::ltfs::{
+            mkltfs::{MkltfsOptions, mkltfs},
+            volume::LtfsVolume,
+        };
+        use crate::tape::commands::{BATCH_RECORD_BYTES, BATCH_RECORDS};
+        let batch = BATCH_RECORD_BYTES * BATCH_RECORDS;
+        for device_failure in [false, true] {
+            let lib = SimLibrary::new(1, 2, 1);
+            lib.insert_cartridge(SimCartridge::blank("T00001L8", 8 << 30), 0)
+                .unwrap();
+            lib.load_into_drive("T00001L8", 0).unwrap();
+            let dev = lib.drive(0);
+            mkltfs(&dev, &MkltfsOptions::default()).unwrap();
+            let mut volume = LtfsVolume::mount(&dev).unwrap();
+            let input = vec![
+                0x5a;
+                if device_failure {
+                    4 * batch
+                } else {
+                    batch + 13
+                }
+            ];
+            if device_failure {
+                dev.inject(Fault {
+                    opcode: opcode::WRITE_6,
+                    action: FaultAction::CheckCondition {
+                        sense_key: 0x03,
+                        asc: 0x0c,
+                        ascq: 0,
+                    },
+                    after: 1,
+                    remaining: 1,
+                });
+            }
+            let before = dev.command_log().len();
+            assert!(
+                volume
+                    .append_managed_file("/failed", &mut &input[..], None, (4 * batch) as u64, 2)
+                    .is_err()
+            );
+            assert!(!volume.writable());
+            assert!(volume.pending_file_node("/failed").is_none());
+            assert_eq!(
+                dev.command_log()[before..]
+                    .iter()
+                    .filter(|&&op| op == opcode::WRITE_6)
+                    .count(),
+                if device_failure { 2 } else { 1 }
+            );
+        }
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn fixed_write_error_never_reissues_data() {
+        use crate::tape::commands::{BATCH_RECORD_BYTES, BATCH_RECORDS, TapeDrive};
+        let (_lib, dev) = one_drive();
+        let drive = TapeDrive::new(&dev);
+        dev.inject(Fault {
+            opcode: opcode::WRITE_6,
+            action: FaultAction::CheckCondition {
+                sense_key: 0x03,
+                asc: 0x0c,
+                ascq: 0,
+            },
+            after: 0,
+            remaining: 1,
+        });
+        let bytes = vec![0; BATCH_RECORD_BYTES * BATCH_RECORDS];
+        assert!(
+            drive
+                .with_fixed_batches(|| Ok(()), || drive.write_fixed_batch(&bytes))
+                .is_err()
+        );
+        assert_eq!(
+            dev.command_log()
+                .iter()
+                .filter(|&&opcode| opcode == crate::scsi::cdb::opcode::WRITE_6)
+                .count(),
+            1
+        );
+        assert_eq!(read_pos(&dev), (0, 0));
+    }
+
     #[test]
     fn shared_medium_change_token_covers_other_handles_and_library_events() {
         let (lib, dev) = one_drive();
@@ -1994,6 +2249,23 @@ mod tests {
         dev.execute_read(&cdb::read_position(), &mut buf, 0)
             .unwrap();
         (buf[1], u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]))
+    }
+
+    #[test]
+    fn deferred_index_record_rejects_truncated_overlong_record() {
+        let (_lib, dev) = one_drive();
+        let drive = crate::tape::commands::TapeDrive::new(&dev);
+        drive.write_filemark(1).unwrap();
+        drive.write_block(b"abc").unwrap();
+        drive.write_block(b"123456789").unwrap();
+        drive.write_filemark(1).unwrap();
+        dev.execute_no_data(&cdb::rewind(), 0).unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(drive.deferred_read_index_record(&mut buf).unwrap(), 0);
+        assert_eq!(drive.deferred_read_index_record(&mut buf).unwrap(), 3);
+        assert_eq!(&buf[..3], b"abc");
+        assert!(drive.deferred_read_index_record(&mut buf).is_err());
+        assert_eq!(drive.deferred_read_index_record(&mut buf).unwrap(), 0);
     }
 
     #[test]

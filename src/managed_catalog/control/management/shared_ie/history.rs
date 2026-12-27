@@ -5,6 +5,25 @@ mod review;
 pub(crate) use review::HistoryReview;
 pub(super) use review::{confirmed_label_identity, revision};
 
+// A newly admitted item can be refused before it owns any resource. An
+// existing task must preserve its original evidence if history cannot be read.
+#[derive(Clone, Copy)]
+pub(super) enum CheckMode {
+    Admission,
+    Execution,
+}
+
+impl CheckMode {
+    pub(super) fn classify(self, error: CatalogError) -> CatalogError {
+        match (self, error) {
+            (Self::Admission, CatalogError::Corrupt(reason)) => {
+                CatalogError::DamagedHistory(reason)
+            }
+            (_, error) => error,
+        }
+    }
+}
+
 fn identity_key(identity: Uuid) -> Vec<u8> {
     [PREFIX, b"shared-ie/identity/1/", identity.as_bytes()].concat()
 }
@@ -755,6 +774,7 @@ pub(in crate::managed_catalog) async fn checked_home_address(
     // Only classify missing evidence after checking every recorded claim.
     // Another source cannot replace a missing reverse reservation.
     let reserved = reverse_home_matches(tr, serial, home, barcode).await?;
+    moves::onboard_homes::require_slot_available(tr, ns, serial, home, Some(barcode)).await?;
     if observed_map.is_none()
         || (shared.is_some() && !reserved)
         || (require_shared && shared.is_none())

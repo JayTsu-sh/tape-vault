@@ -90,6 +90,52 @@ fn cli(endpoint: &str, args: &[&str]) -> std::process::Output {
 }
 
 #[test]
+fn cli_discover_displays_pr_status_alongside_onboarding_status() {
+    let report = json!({
+        "candidates": [{
+            "changer_serial": "IBM-01",
+            "eligible": false,
+            "pr_status": [{
+                "serial": "IBM-01",
+                "pr_occupied": true,
+                "holder_key": "0x42",
+                "holder_type": 3
+            }]
+        }],
+        "visible_changers": [
+            {"changer_serial": "IBM-02", "managed": true},
+            {"changer_serial": "IBM-03", "managed": false}
+        ],
+        "node_errors": []
+    });
+    let (address, _, task) = serve_sequence(vec![(200, report.to_string())]);
+    let output = cli(&address, &["discover"]);
+    task.join().unwrap();
+    assert!(output.status.success());
+    let table = String::from_utf8(output.stdout).unwrap();
+    assert!(table.lines().next().unwrap().contains("PR_STATUS"));
+    let row = |serial: &str| table.lines().find(|line| line.starts_with(serial)).unwrap();
+    let status_columns = |serial| {
+        row(serial)
+            .split_whitespace()
+            .rev()
+            .take(3)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        status_columns("IBM-01"),
+        ["-", "纳管受阻", "reserved"],
+        "{table}"
+    );
+    assert_eq!(
+        status_columns("IBM-02"),
+        ["-", "已纳管", "registered"],
+        "{table}"
+    );
+    assert!(row("IBM-03").contains("unknown"), "{table}");
+}
+
+#[test]
 fn cli_onboards_and_retries_by_serial_with_original_namespace() {
     let namespace = Uuid::new_v4();
     let (address, requests, task) = serve_sequence(vec![
@@ -261,6 +307,25 @@ fn cli_rejects_removed_fdb_init_and_native_barrier_subcommands() {
 }
 
 #[test]
+fn cli_rejects_manual_onboard_target_port() {
+    let help = cli("127.0.0.1:1", &["onboard", "--help"]);
+    assert!(help.status.success());
+    assert!(!String::from_utf8_lossy(&help.stdout).contains("--changer-target-port"));
+
+    let output = cli(
+        "127.0.0.1:1",
+        &[
+            "onboard",
+            "IBM-01",
+            "--changer-target-port",
+            "0x5000a00000000001",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--changer-target-port"));
+}
+
+#[test]
 fn cli_validates_requested_and_effective_ports_after_rebind() {
     let original = "0x5000a00000000001";
     let mut body: serde_json::Value =
@@ -275,7 +340,7 @@ fn cli_validates_requested_and_effective_ports_after_rebind() {
         let (address, _, task) =
             serve_sequence(vec![(200, body.to_string()), (200, body.to_string())]);
         for args in [
-            &["onboard", "IBM-01", "--changer-target-port", original][..],
+            &["onboard", "IBM-01"][..],
             &["onboard-status", "IBM-01"][..],
         ] {
             let out = cli(&address, args);

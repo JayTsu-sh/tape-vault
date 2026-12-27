@@ -1,6 +1,10 @@
 //! The source drive unthreads a cartridge under its own permit and PR.
 use super::*;
-use crate::managed_catalog::{MovePhase, RejectedUnload, UnloadAdmission, UnloadHold};
+use crate::managed_catalog::{
+    MovePhase, RejectedUnload, UnloadAdmission, UnloadAdmissionOutcome, UnloadHold,
+};
+use crate::scsi::cdb;
+use crate::tape::commands::UNLOAD_TIMEOUT_MS;
 use uuid::Uuid;
 
 impl Worker {
@@ -231,7 +235,7 @@ impl Worker {
         // Nomination only binds the mount. Do not position or read tape
         // until the changer has confirmed this exact command.
         let nominating = work.phase == MovePhase::Prepared
-            && work.drive_return.is_some()
+            && work.requires_preflight
             && work.nominated != Some(command);
         if work.phase == MovePhase::Prepared && work.nominated == Some(command) {
             // Authorization can block. A cancellation now must stop here,
@@ -257,7 +261,7 @@ impl Worker {
         }
         let already_unthreaded = if nominating {
             false
-        } else if work.drive_return.is_some() {
+        } else if work.requires_preflight {
             observed_media_unthreaded(&tape)?
         } else {
             no_medium(&active.device)?
@@ -279,10 +283,14 @@ impl Worker {
             };
         }
         active.move_command = Some((operation, command));
-        if !(work.phase == MovePhase::Unloading
+        let unload_started = std::time::Instant::now();
+        let outcome = if work.phase == MovePhase::Unloading
             && owns_prepared_intent
-            && work.drive_return.is_some())
-            && !control
+            && work.drive_return.is_some()
+        {
+            UnloadAdmissionOutcome::Accepted
+        } else {
+            control
                 .catalog
                 .start_drive_unload(
                     serial,
@@ -298,10 +306,11 @@ impl Worker {
                 )
                 .await
                 .map_err(catalog)?
-        {
+        };
+        if matches!(outcome, UnloadAdmissionOutcome::Pending) {
             // Keep the proposed command while the changer verifies this
             // exact request. A new owner must propose its own command.
-            if work.phase != MovePhase::Prepared || work.drive_return.is_none() {
+            if work.phase != MovePhase::Prepared || !work.requires_preflight {
                 active.move_command = None;
             }
             return Ok(true);
@@ -366,8 +375,8 @@ impl Worker {
                     )
                     .await
                 {
-                    Ok(true) => {}
-                    Ok(false) => return Ok(true),
+                    Ok(UnloadAdmissionOutcome::Accepted) => {}
+                    Ok(_) => return Ok(true),
                     Err(error)
                         if matches!(
                             error.domain(),
@@ -433,6 +442,39 @@ impl Worker {
         active.move_command = None;
         let submitted = if already_unthreaded {
             Ok(())
+        } else if let UnloadAdmissionOutcome::UnassignedFreshFor(remaining) = outcome {
+            // Charge everything since the first transaction attempt, including
+            // commit retries, the final PR check and any device-path wait.
+            match active.device.execute_no_data_before(
+                &cdb::load_unload(false),
+                UNLOAD_TIMEOUT_MS,
+                unload_started + remaining,
+            ) {
+                Ok(Some(response)) => response.require_good(),
+                Err(error) => Err(error),
+                Ok(None) => {
+                    // Only explicit pre-dispatch expiry proves there was no CDB.
+                    active.move_command = Some((operation, command));
+                    if matches!(
+                        control
+                            .catalog
+                            .start_drive_unload(
+                                serial,
+                                route,
+                                (&self.drive, claim),
+                                (operation, command),
+                                UnloadAdmission::RecheckUnassigned,
+                                None,
+                            )
+                            .await
+                            .map_err(catalog)?,
+                        UnloadAdmissionOutcome::Pending
+                    ) {
+                        active.move_command = None;
+                    }
+                    return Ok(true);
+                }
+            }
         } else {
             tape.set_threaded_once(false)
         };

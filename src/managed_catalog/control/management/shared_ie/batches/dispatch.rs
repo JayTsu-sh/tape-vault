@@ -1,6 +1,9 @@
 //! Shared export uses the physical mechanical gate used by ordinary tasks.
 use super::*;
 use crate::scsi::transport::IeLockState;
+use futures_util::{StreamExt, stream};
+
+const POLL_READ_CONCURRENCY: usize = 32;
 
 mod reconciliation;
 pub(crate) use reconciliation::{
@@ -387,6 +390,34 @@ async fn export_task(tr: &Transaction, gate: ExportDispatch) -> Result<Option<Va
     ))
 }
 
+// All slot proof reads share the polling transaction and read version.
+async fn free_export_targets(
+    tr: &Transaction,
+    serial: &str,
+    layout: &SharedIeLayout,
+) -> Result<Vec<u16>> {
+    let mut checks = Box::pin(
+        stream::iter(layout.slots.iter().copied())
+            .map(|address| async move {
+                let free = tr
+                    .get(&physical_key(serial, b's', &address.to_be_bytes()), false)
+                    .await?
+                    .is_none()
+                    && door::deposit_at(tr, serial, address).await?.is_none()
+                    && door::quarantine_case_at(tr, serial, address)
+                        .await?
+                        .is_none();
+                Ok::<_, CatalogError>(free.then_some(address))
+            })
+            .buffered(POLL_READ_CONCURRENCY),
+    );
+    let mut targets = Vec::new();
+    while let Some(check) = checks.next().await {
+        targets.extend(check?);
+    }
+    Ok(targets)
+}
+
 async fn return_target(
     tr: &Transaction,
     serial: &str,
@@ -440,6 +471,32 @@ async fn library_available(tr: &Transaction, ns: Uuid, serial: &str) -> Result<b
     }
 }
 
+pub(super) async fn validated_waiter(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    domain: Uuid,
+    key: &[u8],
+    raw: &[u8],
+) -> Result<(QueuedItem, AcceptedBatch, usize)> {
+    let index: QueuedItem =
+        serde_json::from_slice(raw).map_err(|_| CatalogError::Corrupt("共享出库队列编码无效"))?;
+    if index.domain != domain {
+        return Err(CatalogError::Corrupt("共享 MOVE 等待项管理域不符"));
+    }
+    let (_, batch, pos) = indexed(tr, &index).await?;
+    validate_waiter_binding(ns, serial, key, &index, &batch, pos)?;
+    if tr
+        .get(&batch_operation_key(serial, index.item), false)
+        .await?
+        .as_deref()
+        != Some(index.batch.as_bytes().as_slice())
+    {
+        return Err(CatalogError::Corrupt("共享 MOVE 等待项目缺少批次绑定"));
+    }
+    Ok((index, batch, pos))
+}
+
 async fn recheck_source(
     tr: &Transaction,
     ns: Uuid,
@@ -456,6 +513,7 @@ async fn recheck_source(
         barcode,
         &batch.prepared.request,
         scope.logical_library,
+        history::CheckMode::Execution,
     )
     .await?;
     Ok(source_change_reason(fresh.as_ref(), source))
@@ -472,7 +530,12 @@ impl ManagedCatalog {
         let tr = self.db.create_trx()?;
         require_management_domain(&tr, domain).await?;
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
-        if let Some(gate) = dispatch_at(&tr, ns, serial).await? {
+        if let Some(gate) = mechanical_gate_at(&tr, ns, serial).await? {
+            // The expiry sweep is independent of the current mechanical operation.
+            if gate.version != 2 {
+                return Ok(ExportWork::Waiting(Vec::new()));
+            }
+            let gate = dispatch_from(ns, serial, &gate.raw)?;
             rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
             if gate.domain() != domain {
                 return Err(CatalogError::OwnerFenced);
@@ -490,36 +553,44 @@ impl ManagedCatalog {
         let layout = layout_at(&tr, serial).await?;
         let mut export_targets = None;
         let prefix = physical_key(serial, b'q', &[]);
-        let page = read_page(&tr, &prefix, None, MAX_WAITING_ITEMS, false).await?;
+        let rows = scheduling_rows(&tr, &prefix, MAX_WAITING_ITEMS).await?;
         let mut jobs = Vec::new();
-        let available = page.items.is_empty() || library_available(&tr, ns, serial).await?;
+        let available = rows.is_empty() || library_available(&tr, ns, serial).await?;
         let now = chrono::Utc::now().timestamp();
-        for (key, raw) in page.items {
-            let index: QueuedItem = serde_json::from_slice(&raw)
-                .map_err(|_| CatalogError::Corrupt("共享出库队列编码无效"))?;
-            let (_, batch, pos) = indexed(&tr, &index).await?;
+        // Bound independent queue proof reads as well as slot reads. The
+        // ordered stream retains FIFO even if later point reads finish first.
+        let mut candidates = Box::pin(
+            stream::iter(rows)
+                .map(|(key, raw)| {
+                    let tr = &tr;
+                    async move { validated_waiter(tr, ns, serial, domain, &key, &raw).await }
+                })
+                .buffered(POLL_READ_CONCURRENCY),
+        );
+        while let Some(candidate) = candidates.next().await {
+            // No mutations or gate acquisition occur during this scan.
+            // Skip only corrupt unarmed rows; leave their durable evidence
+            // and all conflict checks of the eventual admission intact.
+            let (index, batch, pos) = match candidate {
+                Ok(candidate) => candidate,
+                Err(error)
+                    if matches!(
+                        error.domain(),
+                        CatalogError::Corrupt(_) | CatalogError::Incomplete
+                    ) =>
+                {
+                    log::warn!("带库 {serial} 保留异常共享 MOVE 等待项：{error}");
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let resolution = &batch.prepared.items[pos].resolution;
-            let order = batch.items[pos]
-                .queue_order
-                .ok_or(CatalogError::Corrupt("共享 MOVE 缺少排队顺序"))?;
-            if index.domain != domain
-                || resolution
-                    .scope
-                    .as_ref()
-                    .is_none_or(|scope| scope.library_serial != serial)
-                || queue_key(serial, order) != key
-            {
-                return Err(CatalogError::Corrupt("共享 MOVE 队列与原请求不符"));
-            }
-            if resolution.drive.is_some() && batch.items[pos].state == BatchItemState::Dispatching {
-                // The ordinary MOVE actor owns scheduling, but admission and
-                // expiry still count this child until gate acquisition.
+            let order = batch.items[pos].queue_order.expect("validated queue order");
+            if batch.items[pos].state == BatchItemState::Dispatching {
                 continue;
             }
-            if batch.items[pos].state != BatchItemState::WaitingResource {
-                return Err(CatalogError::Corrupt("共享 MOVE 队列状态与原请求不符"));
-            }
-            if !available && batch.queue_deadline > now {
+            let expired = batch.queue_deadline <= now;
+            if !available && !expired {
                 continue;
             }
             let operation = index.item;
@@ -539,22 +610,9 @@ impl ManagedCatalog {
                 return Err(CatalogError::OwnerFenced);
             }
             // Intake, drive jobs and returns never need a free export slot.
-            if source.returning.is_none() && export_targets.is_none() {
-                let mut targets = Vec::new();
-                for &address in &layout.slots {
-                    if tr
-                        .get(&physical_key(serial, b's', &address.to_be_bytes()), false)
-                        .await?
-                        .is_none()
-                        && door::deposit_at(&tr, serial, address).await?.is_none()
-                        && door::quarantine_case_at(&tr, serial, address)
-                            .await?
-                            .is_none()
-                    {
-                        targets.push(address);
-                    }
-                }
-                export_targets = Some(targets);
+            // Expired work is only returned for terminal settlement.
+            if !expired && source.returning.is_none() && export_targets.is_none() {
+                export_targets = Some(free_export_targets(&tr, serial, layout).await?);
             }
             jobs.push(QueuedMove::Export(Box::new(QueuedExport {
                 queue_deadline: batch.queue_deadline,
@@ -567,10 +625,12 @@ impl ManagedCatalog {
                 robot_only: source.placement.robot_map.is_some(),
                 returning: source.returning.is_some(),
                 return_home: match source.returning {
-                    Some((_, home)) => return_target(&tr, serial, source, scope, home).await?,
-                    None => None,
+                    Some((_, home)) if !expired => {
+                        return_target(&tr, serial, source, scope, home).await?
+                    }
+                    _ => None,
                 },
-                targets: if source.returning.is_some() {
+                targets: if expired || source.returning.is_some() {
                     Vec::new()
                 } else {
                     export_targets.clone().unwrap_or_default()
@@ -1065,13 +1125,10 @@ impl ManagedCatalog {
                             .await?;
                             history::record(&tr, serial, &gate.binding).await?;
                         }
-                        library_observations::commit_changer_inventory_at(
-                            &tr, ns, serial, claim, inventory,
+                        library_observations::commit_changer_inventory_with_elements_at(
+                            &tr, ns, serial, claim, inventory, placements,
                         )
                         .await?;
-                        library_observations::write_element_placements_at(
-                            &tr, ns, serial, inventory, placements,
-                        );
                         if gate.robot_only {
                             saved.items[pos].state = BatchItemState::Succeeded;
                             tr.clear(&native_device::library_gate(ns, serial));
@@ -1204,13 +1261,10 @@ impl ManagedCatalog {
                             library_observations::validate_element_placements(
                                 serial, claim, inventory, placements,
                             )?;
-                            library_observations::commit_changer_inventory_at(
-                                &tr, ns, serial, claim, inventory,
+                            library_observations::commit_changer_inventory_with_elements_at(
+                                &tr, ns, serial, claim, inventory, placements,
                             )
                             .await?;
-                            library_observations::write_element_placements_at(
-                                &tr, ns, serial, inventory, placements,
-                            );
                         }
                         if gate.robot_only {
                             saved.items[pos].state = if gate.cancel_requested {

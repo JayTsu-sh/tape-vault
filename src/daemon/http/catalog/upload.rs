@@ -160,15 +160,29 @@ pub(super) async fn status(
     {
         return *error;
     }
-    match ctx.catalog.active_upload_result(&intent, route).await {
-        Ok(Some(PublishOutcome::AlreadyApplied(version))) => reply(
-            StatusCode::OK,
-            json!({"status":"committed", "version":version}),
-        ),
-        Ok(Some(result)) => reply(StatusCode::CONFLICT, json!({"error":format!("{result:?}")})),
-        Ok(None) => reply(StatusCode::ACCEPTED, json!({"status":"unconfirmed"})),
-        Err(error) => catalog_error(error),
+    use crate::managed_catalog::ActiveUploadProgress::*;
+    let (status, phase, version) = match ctx.catalog.active_upload_progress(&intent, route).await {
+        Ok(Terminal(PublishOutcome::AlreadyApplied(version))) => {
+            (StatusCode::OK, "published", Some(version))
+        }
+        Ok(Terminal(result)) => {
+            return reply(StatusCode::CONFLICT, json!({"error":format!("{result:?}")}));
+        }
+        Ok(Ready) => (StatusCode::ACCEPTED, "ready", None),
+        Ok(Pending) => (StatusCode::ACCEPTED, "pending", None),
+        Err(error) => return catalog_error(error),
+    };
+    let mut value = json!({
+        "status":if version.is_some() {"committed"} else {"unconfirmed"},
+        "mode":"whole-v1", "phase":phase, "operation":intent.operation_id,
+        "epoch":intent.request_epoch,"size":intent.expected_size,
+        "confirmed_bytes":if version.is_some(){intent.expected_size}else{0},
+        "retry_allowed":phase=="ready",
+    });
+    if let Some(version) = version {
+        value["version"] = json!(version);
     }
+    reply(status, value)
 }
 
 /// Read immutable original S4 evidence without an executor or current path.

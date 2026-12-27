@@ -314,7 +314,7 @@ mod tests {
                         expected_size: 43,
                         expected_digest: ContentDigest::Sha256([n; 32]),
                     },
-                    spool: path.join("unused-payload"),
+                    source: path.join("unused-payload").into(),
                 })
                 .collect();
             let mut operations: Vec<_> = uploads

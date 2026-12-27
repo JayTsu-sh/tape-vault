@@ -193,6 +193,19 @@ impl ManagedCatalog {
         Ok(Some(devices_at(&tr, ns, serial).await?))
     }
 
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(crate) async fn drive_ha_releasing(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+    ) -> Result<bool> {
+        let tr = self.db.create_trx()?;
+        let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        Ok(read_at(&tr, ns, serial, None)
+            .await?
+            .is_some_and(|row| row.phase == LibraryHandoffPhase::Releasing))
+    }
+
     pub(crate) async fn drive_ha_admitting(
         &self,
         serial: &str,
@@ -230,6 +243,9 @@ impl ManagedCatalog {
                             return Err(CatalogError::OnboardPaused);
                         }
                         require_admitting(&tr, ns, serial).await?;
+                        // Reacquire verifies a loaded drive using its LTFS volume
+                        // identity. A preloaded unassigned cartridge has none.
+                        moves::onboard_homes::require_library_returned_at(&tr, ns, serial).await?;
                         if let Some(gate) = shared_ie::mechanical_gate_at(&tr, ns, serial).await?
                             && let Some(task) = shared_ie::shared_gate_from(&tr, ns, serial, gate).await?
                         {
@@ -240,6 +256,18 @@ impl ManagedCatalog {
                         }
                         shared_ie::require_handoff_manifest_at(&tr, ns, serial, operation).await?;
                         let activation = activation_at(&tr, ns, serial).await?;
+                        for drive in activation.devices.iter().filter(|device| *device != serial) {
+                            let owner = drive_ownership::current(
+                                &tr,
+                                &drive_ownership::owner_key(ns, serial, drive),
+                            )
+                            .await?;
+                            if owner.is_some_and(|record| {
+                                matches!(record.phase, Phase::UnassignedLoaded | Phase::Fencing { prior_unassigned: true, .. })
+                            }) {
+                                return Err(CatalogError::Invalid("未分池的已装载磁带须先归槽，再交还带库"));
+                            }
+                        }
                         let fallback = if let Some(release) = activation.release {
                             let origin = read_at(&tr, ns, serial, Some(release))
                                 .await?

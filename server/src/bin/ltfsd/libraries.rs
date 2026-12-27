@@ -46,6 +46,7 @@ pub(super) fn run_libraries(
     mut vip: Option<HttpVip>,
     mode: LibraryMode,
 ) -> tape_rs::error::Result<()> {
+    let s3_limit = config::load(args.config.as_deref(), args.s3_max_inflight)?;
     let (control, drive_service) = match &mode {
         LibraryMode::ControlOnly(control) => (Some(control), None),
         LibraryMode::DriveService(service) => (None, Some(service)),
@@ -295,7 +296,7 @@ pub(super) fn run_libraries(
             let mode = drive_service.ok_or_else(|| {
                 tape_rs::error::TapeError::NotReady("S3 入口要求 FDB owner".into())
             })?;
-            tape_rs::daemon::http::s3::serve_with_drive_ha_registry(
+            tape_rs::daemon::http::s3::serve_with_drive_ha_registry_limited(
                 listen,
                 mode.catalog.clone(),
                 registry.clone(),
@@ -303,6 +304,7 @@ pub(super) fn run_libraries(
                 s3_peer_addrs(&args, &peers),
                 mode.writable,
                 mode.storage,
+                s3_limit,
             )?;
         }
     }

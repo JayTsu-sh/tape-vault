@@ -833,7 +833,7 @@ async fn try_complete_onboarding_at(
     else {
         return Ok(false);
     };
-    if observed_drives != current.drive_serials
+    if !observed_drives.keys().eq(current.drive_serials.iter())
         || control::logical_libraries::inventory_mechanically_stale_at(tr, ns, serial, observed_at)
             .await?
         || control::library_observations::inventory_monitor_at(tr, ns, serial)
@@ -862,7 +862,7 @@ async fn try_complete_onboarding_at(
             )
         })
         .collect();
-    for (owner, proof) in reads {
+    for ((_, occupied), (owner, proof)) in observed_drives.into_iter().zip(reads) {
         let Some(record) = drive_ownership::decode_owner(owner.await?.as_deref())? else {
             return Ok(false);
         };
@@ -872,14 +872,18 @@ async fn try_complete_onboarding_at(
             .map(serde_json::from_slice)
             .transpose()
             .map_err(|_| CatalogError::Corrupt("带库纳管就绪证明损坏"))?;
-        if !matches!(
-            record.phase,
-            drive_ownership::Phase::Idle | drive_ownership::Phase::Reading { .. }
-        ) || proof
-            != Some(OnboardDriveProof {
-                check: check.id,
-                claim: record.claim,
-            })
+        let ready = match record.phase {
+            drive_ownership::Phase::Idle => !occupied,
+            drive_ownership::Phase::UnassignedLoaded => occupied,
+            drive_ownership::Phase::Reading { .. } => true,
+            _ => false,
+        };
+        if !ready
+            || proof
+                != Some(OnboardDriveProof {
+                    check: check.id,
+                    claim: record.claim,
+                })
         {
             return Ok(false);
         }
@@ -1188,6 +1192,19 @@ impl ManagedCatalog {
                             );
                         } else {
                             tr.clear(&key);
+                        }
+                        if current.phase == LibraryOnboardPhase::Blocked {
+                            let resumed = transition_onboard_record(
+                                current,
+                                LibraryOnboardPhase::Onboarding,
+                                None,
+                                now_millis(),
+                            )?;
+                            clear_onboard_retries(&tr, serial);
+                            tr.set(
+                                &onboard_record_key(serial),
+                                &encode_onboard_record(&resumed),
+                            );
                         }
                         Ok(())
                     }
@@ -2084,6 +2101,7 @@ impl ManagedCatalog {
                                 && matches!(
                                     owner.phase,
                                     drive_ownership::Phase::Idle
+                                        | drive_ownership::Phase::UnassignedLoaded
                                         | drive_ownership::Phase::Reading { .. }
                                 )
                         }) {

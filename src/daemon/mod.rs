@@ -17,6 +17,8 @@ pub mod discovery;
 pub mod drive;
 #[cfg(feature = "fdb")]
 mod drive_upload_spool;
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) use drive_upload_spool::check_interrupted_spool;
 pub mod executor;
 pub mod file_service;
 pub mod http;

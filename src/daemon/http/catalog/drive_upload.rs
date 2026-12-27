@@ -1,12 +1,13 @@
 //! Native upload admission on an independently fenced drive.
 use super::*;
 use crate::daemon::drive::{DriveAccessError, DriveHandle, DriveRouting};
-use crate::daemon::drive_upload_spool::DriveSpool;
 use crate::daemon::{
     executor::{ExecRequest, ReadError},
     runtime::RuntimeContext,
 };
-use crate::managed_catalog::{ActiveFileRequest, DriveReadOwner, PublishOutcome};
+use crate::managed_catalog::{
+    ActiveFileRequest, ActiveUploadProgress, DriveReadOwner, PublishOutcome,
+};
 use std::time::Duration;
 
 const DESTINATION: &str = "x-tapers-native-drive-write";
@@ -27,7 +28,7 @@ pub(super) async fn write(
     let Ok(permit) = runtime.requests.clone().try_acquire_owned() else {
         return unavailable("http_busy");
     };
-    if let Some(response) = completed(ctx, route, &intent).await {
+    if let Some(response) = preflight(ctx, route, &intent).await {
         return response;
     }
     if let Err(error) = ctx.catalog.drive_ha_admitting(serial, route).await {
@@ -42,10 +43,6 @@ pub(super) async fn write(
         Ok(None) => return reply(StatusCode::NOT_FOUND, json!({"error":"pool_not_found"})),
         Err(error) => return catalog_error(error),
     };
-    let original = match ctx.catalog.active_file_attempt(&intent, route).await {
-        Ok(original) => original,
-        Err(error) => return catalog_error(error),
-    };
     let routing = DriveRouting {
         catalog: &ctx.catalog,
         serial,
@@ -53,17 +50,10 @@ pub(super) async fn write(
         drives,
     };
     let forwarded = request.headers().contains_key("x-tapers-forwarded");
-    let selected = select_loaded(
-        &routing,
-        &pool,
-        &intent,
-        original.as_ref().map(|attempt| attempt.volume_id),
-        request.headers(),
-    )
-    .await;
+    let selected = select_loaded(&routing, &pool, &intent, request.headers()).await;
     let (drive, owner) = match selected {
         Ok(Some(target)) => target,
-        Ok(None) if forwarded || original.is_some() => {
+        Ok(None) if forwarded => {
             return unavailable("原上传目标正在等待驱动器或原尝试恢复");
         }
         Ok(None) => match routing
@@ -147,7 +137,6 @@ async fn select_loaded<'a>(
     routing: &DriveRouting<'a, '_>,
     pool: &crate::managed_catalog::PoolRecord,
     intent: &ActiveFileRequest,
-    original_volume: Option<uuid::Uuid>,
     headers: &axum::http::HeaderMap,
 ) -> Result<Option<(&'a DriveHandle, DriveReadOwner)>, CatalogError> {
     let forwarded = headers.contains_key("x-tapers-forwarded");
@@ -164,11 +153,10 @@ async fn select_loaded<'a>(
         else {
             continue;
         };
-        if original_volume.is_some_and(|volume| volume != candidate.owner.volume)
-            || intent
-                .barcode
-                .as_ref()
-                .is_some_and(|barcode| barcode != &candidate.barcode)
+        if intent
+            .barcode
+            .as_ref()
+            .is_some_and(|barcode| barcode != &candidate.barcode)
             || !crate::daemon::scheduling::barcode_density(&candidate.barcode).is_some_and(
                 |density| candidate.densities & crate::daemon::drive::recall_density(density) != 0,
             )
@@ -207,84 +195,105 @@ async fn write_local(
     let ContentDigest::Sha256(digest) = intent.expected_digest else {
         return Err(ReadError::Failed("原请求缺少 SHA-256".into()));
     };
-    let scratch = context.files.spool_dir();
-    let spool = DriveSpool::stage_member(scratch).map_err(|e| busy(&e))?;
-    let file = crate::local_read_storage::retained_upload_file(
-        &spool.body(),
-        intent.expected_size,
-        budget,
-    )
-    .map_err(|e| busy(&e))?;
-    let file = http::upload::receive(
-        body,
-        file,
-        intent.expected_size,
-        digest,
-        context.wait_timeout,
-    )
-    .await?;
+    use crate::daemon::executor::write_queue::WriteBody;
+    let timeout = context.wait_timeout;
+    let size = intent.expected_size;
+    let stream = intent.expected_version.is_none()
+        && intent.parent_path == b"/"
+        && (crate::tape::commands::BATCH_RECORD_BYTES as u64
+            ..=crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES)
+            .contains(&size);
+    #[cfg(feature = "hardware-fault-tests")]
+    let stream = stream
+        && !crate::daemon::media_write::deferred_put_name_selected(owner.volume, &intent.name);
+    let (source, transfer) = if stream {
+        let (source, sender) = WriteBody::stream();
+        (
+            source,
+            Some(http::upload::receive_stream(
+                body, sender, size, digest, timeout,
+            )),
+        )
+    } else {
+        let file =
+            crate::local_read_storage::volatile_upload_file(size, budget).map_err(|e| busy(&e))?;
+        (
+            http::upload::receive(body, file, size, digest, timeout)
+                .await?
+                .into(),
+            None,
+        )
+    };
     let round = owner.claim.round;
     if context.files.serving_deadline(round).is_none() {
         return Err(ReadError::Busy("目标写驱许可已变化".into()));
     }
-    if let Some(outcome) = catalog
-        .active_upload_result(&intent, route)
+    // Intake can outlive a change of owner or a concurrent replay. Observe
+    // the receipt and physical attempt at the same FDB read version.
+    match catalog
+        .active_upload_progress(&intent, route)
         .await
         .map_err(|e| busy(&e))?
     {
-        return match outcome {
-            PublishOutcome::AlreadyApplied(version) => Ok(version),
-            other => Err(ReadError::Failed(format!("原上传已结清：{other:?}"))),
-        };
-    }
-    // The receiving drive may change during intake. Recheck any durable
-    // binding before acquiring a writer epoch or sending the original body.
-    if catalog
-        .active_file_attempt(&intent, route)
-        .await
-        .map_err(|e| busy(&e))?
-        .is_some_and(|attempt| attempt.volume_id != owner.volume)
-    {
-        return Err(ReadError::Busy("该原请求已绑定另一卷".into()));
+        ActiveUploadProgress::Ready => {}
+        ActiveUploadProgress::Pending => {
+            return Err(ReadError::Lost(
+                "原上传已有物理尝试，请查询原请求结果".into(),
+            ));
+        }
+        ActiveUploadProgress::Terminal(PublishOutcome::AlreadyApplied(version)) => {
+            return Ok(version);
+        }
+        ActiveUploadProgress::Terminal(other) => {
+            return Err(ReadError::Failed(format!("原上传已结清：{other:?}")));
+        }
     }
     let context = context.clone();
-    let scratch = scratch.to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    let mut writer = tokio::task::spawn_blocking(move || {
         let epoch = context.execute(|reply| ExecRequest::ClaimLoadedWriter {
             round,
             volume: owner.volume,
             reply,
         })?;
-        let (file, mut spool) = spool
-            .seal_member(&scratch, file, &intent)
-            .map_err(|e| busy(&e))?;
-        let result = context.execute(|reply| ExecRequest::WriteLoadedDrive {
+        context.execute(|reply| ExecRequest::WriteLoadedDrive {
             round,
             epoch,
             intent: Box::new(intent),
-            file,
+            body: source,
             reply,
-        });
-        if result.is_ok()
-            && let Some(spool) = &mut spool
-        {
-            spool.settled();
+        })
+    });
+    if let Some(transfer) = transfer {
+        // A concurrent original receipt may finish before the first byte.
+        // If intake fails, the sender drops and wakes the reader. Drain the
+        // executor before releasing the permit, even after a disconnect.
+        tokio::select! {
+            result=&mut writer => return result.map_err(|e|busy(&e))?,
+            received=transfer => {
+                let outcome=writer.await.map_err(|e|busy(&e))?;
+                return match (received,outcome) {
+                    (_,Ok(version))=>Ok(version),
+                    (Err(e),Err(_))=>Err(e),
+                    (Ok(()),Err(e))=>Err(e),
+                };
+            }
         }
-        result
-    })
-    .await
-    .map_err(|e| busy(&e))?
+    }
+    writer.await.map_err(|e| busy(&e))?
 }
 
-async fn completed(
+async fn preflight(
     ctx: &Context,
     route: ActiveLibraryRoute,
     intent: &ActiveFileRequest,
 ) -> Option<Response> {
-    match ctx.catalog.active_upload_result(intent, route).await {
-        Ok(None) => None,
-        Ok(Some(PublishOutcome::AlreadyApplied(version))) => Some(committed(version)),
-        Ok(Some(other)) => Some(reply(
+    match ctx.catalog.active_upload_progress(intent, route).await {
+        Ok(ActiveUploadProgress::Ready) => None,
+        Ok(ActiveUploadProgress::Pending) => Some(pending()),
+        Ok(ActiveUploadProgress::Terminal(PublishOutcome::AlreadyApplied(version))) => {
+            Some(committed(version))
+        }
+        Ok(ActiveUploadProgress::Terminal(other)) => Some(reply(
             StatusCode::CONFLICT,
             json!({"error":"upload_terminal","detail":format!("{other:?}")}),
         )),

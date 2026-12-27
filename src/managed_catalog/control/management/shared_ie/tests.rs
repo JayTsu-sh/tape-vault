@@ -488,3 +488,118 @@ impl ManagedCatalog {
         (door_id, intake_id)
     }
 }
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，使用固定库存样本"]
+async fn discovery_rejects_oversized_shared_ie_range_without_partial_layout() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (serial, domain, _, route, claim) = new_physical_library(&catalog).await;
+    for count in [257, 256, 257] {
+        let before = catalog
+            .shared_ie_physical_view(&serial, route, domain)
+            .await
+            .unwrap();
+        let previous = catalog
+            .active_library_inventory(&serial, route)
+            .await
+            .unwrap();
+        let map = ElementAddressMap {
+            transport_start: 0,
+            transport_count: 1,
+            storage_start: 1001,
+            storage_count: 2,
+            ie_start: 101,
+            ie_count: count,
+            dt_start: 1,
+            dt_count: 1,
+        };
+        let sample = json!({"num_of_slots":2,"num_of_ieslots":count,"scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
+            "library_serial":serial,"owner":claim.node,"round":claim.round,"observed_at":chrono::Utc::now().to_rfc3339(),
+            "slot_layout":{"storage_start":map.storage_start,"ie_start":map.ie_start},"move_map":map,
+            "volumes":[],"drives":[{"serial":format!("DRV-{serial}"),"address":map.dt_start,"barcode":null}]});
+        let result = catalog
+            .publish_changer_inventory(
+                &serial,
+                route,
+                claim,
+                &sample,
+                &[],
+                None,
+                Some((domain, true)),
+            )
+            .await;
+        let view = catalog
+            .shared_ie_physical_view(&serial, route, domain)
+            .await
+            .unwrap();
+        if count == 257 {
+            assert_eq!(view["layout_generation"], before["layout_generation"]);
+            assert_eq!(view["slots"], before["slots"]);
+            assert_eq!(
+                catalog
+                    .active_library_inventory(&serial, route)
+                    .await
+                    .unwrap(),
+                previous
+            );
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("共享 I/E") && error.contains("256"),
+                "{error}"
+            );
+        } else {
+            result.unwrap();
+            assert_eq!(view["slots"].as_array().unwrap().len(), 256);
+            assert_eq!(view["slots"][255]["address"], 356);
+        }
+    }
+
+    let tr = catalog.db.create_trx().unwrap();
+    let layout = layout_at(&tr, &serial).await.unwrap().unwrap();
+    let mut deposits = BTreeMap::new();
+    for &address in &layout.slots {
+        let deposit = door::Deposit {
+            generation: Uuid::new_v4(),
+            layout: layout.generation,
+            barcode: format!("T{address:03}L8"),
+            placement: [1; 24],
+            quarantined: false,
+            media_identity: Some(Uuid::new_v4()),
+        };
+        write(&tr, &door::deposit_key(&serial, address), &deposit).unwrap();
+        deposits.insert(address, deposit);
+    }
+    let case = door::isolate(&tr, &serial, 356, layout.generation)
+        .await
+        .unwrap();
+    tr.commit().await.unwrap();
+
+    let view = catalog
+        .shared_ie_physical_view(&serial, route, domain)
+        .await
+        .unwrap();
+    let slots = view["slots"].as_array().unwrap();
+    assert_eq!(slots.len(), 256);
+    for (slot, (address, deposit)) in slots.iter().zip(&deposits) {
+        assert_eq!(slot["address"], *address);
+        assert_eq!(slot["reservation"]["generation"], json!(deposit.generation));
+        assert_eq!(slot["reservation"]["barcode"], deposit.barcode);
+        if *address == 356 {
+            assert_eq!(slot["case_id"], json!(case));
+            assert_eq!(slot["reservation"]["state"], "needs_reconciliation");
+        } else {
+            assert_eq!(slot["case_id"], Value::Null);
+            assert_eq!(slot["reservation"]["state"], "pending_claim");
+        }
+    }
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(&door::deposit_key(&serial, 356), b"invalid");
+    tr.commit().await.unwrap();
+    let error = catalog
+        .shared_ie_physical_view(&serial, route, domain)
+        .await
+        .unwrap_err();
+    assert!(matches!(error.domain(), CatalogError::Corrupt(_)));
+}

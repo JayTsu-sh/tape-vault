@@ -166,6 +166,70 @@ pub(crate) enum RecallPhase {
     },
 }
 
+/// In-memory reference to an existing checkpoint. Never persisted independently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChangerMoveIntent {
+    pub(crate) operation: Uuid,
+    pub(crate) command: Option<Uuid>,
+    pub(crate) source: u16,
+    pub(crate) destination: u16,
+}
+
+impl ChangerMoveIntent {
+    async fn require_pending(
+        self,
+        tr: &Transaction,
+        ns: Uuid,
+        serial: &str,
+        prior: DeviceClaim,
+    ) -> Result<()> {
+        let matches = match self.command {
+            Some(command) => {
+                control::management::moves::matches_interrupted_move(
+                    tr, ns, serial, prior, self, command,
+                )
+                .await?
+            }
+            None => pending(tr, ns, serial).await?.is_some_and(|recall| {
+                if recall.id != self.operation {
+                    return false;
+                }
+                match recall.phase {
+                    RecallPhase::Moving { plan, changer } => {
+                        changer == prior
+                            && (self.source, self.destination) == (plan.source, plan.destination)
+                    }
+                    RecallPhase::Returning { plan, changer } => {
+                        changer == prior
+                            && plan.eviction.is_some_and(|old| {
+                                (self.source, self.destination) == (plan.destination, old.home)
+                            })
+                    }
+                    _ => false,
+                }
+            }),
+        };
+        if matches {
+            Ok(())
+        } else {
+            Err(CatalogError::OwnerFenced)
+        }
+    }
+}
+
+impl DriveRecall {
+    pub(crate) fn matches_read_movement(&self, request: &RecallRequest) -> bool {
+        request.write.is_none()
+            && self.write.is_none()
+            && self.pool == request.pool
+            && self.volume == request.volume
+            && matches!(
+                self.phase,
+                RecallPhase::Moving { .. } | RecallPhase::Threading { .. }
+            )
+    }
+}
+
 impl RecallPhase {
     pub(crate) fn state(&self) -> &'static str {
         match self {
@@ -905,7 +969,7 @@ async fn mount_space_at(
                 .is_none_or(|v| v.pool_id == pool),
             Some(Phase::Idle) => false,
             // An unverified drive can occupy at most one of this pool's mounts.
-            Some(Phase::Fencing { .. }) | None => true,
+            Some(Phase::Fencing { .. } | Phase::UnassignedLoaded) | None => true,
         };
         if occupied {
             remaining -= 1;
@@ -1138,7 +1202,7 @@ async fn require_plan(
             }
             if matches!(recall.phase, RecallPhase::Waiting) {
                 let (_, index) = active_volume::observed_at(tr, serial, old.volume).await?;
-                volume_write_binding::require_settled_eviction(tr, serial, old.volume, index)
+                volume_write_binding::require_eviction_preflight(tr, serial, old.volume, index)
                     .await?;
             }
         }
@@ -1294,6 +1358,54 @@ impl ManagedCatalog {
             .await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn changer_reentry_blocked(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        prior: DeviceClaim,
+    ) -> Result<bool> {
+        self.changer_reentry_after_move(serial, route, prior, None)
+            .await
+    }
+
+    /// Only used after a negative capability and a successful reopen.
+    /// True means an independent stop proof is still required on this node.
+    pub(crate) async fn changer_reentry_after_move(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        prior: DeviceClaim,
+        intent: Option<ChangerMoveIntent>,
+    ) -> Result<bool> {
+        prior.validate()?;
+        let tr = self.db.create_trx()?;
+        tr.set_option(foundationdb::options::TransactionOption::Timeout(250))?;
+        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+        if ready_changer_at(&tr, ns, serial).await? != Some(prior) {
+            return Ok(false);
+        }
+        // An explicit reload has its own release proof and admission path.
+        if control::management::handoff::read_at(&tr, ns, serial, None)
+            .await?
+            .is_some_and(|h| h.phase == LibraryHandoffPhase::Acquiring)
+        {
+            return Ok(false);
+        }
+        let key = super::quiesced_device_key(ns, serial, serial);
+        let saved = super::load_quiesced_device(&tr, &key).await?;
+        if let Some(intent) = intent {
+            if saved.as_ref().is_some_and(|s| s.prior != prior) {
+                return Err(CatalogError::OwnerFenced);
+            }
+            if saved.is_none() {
+                intent.require_pending(&tr, ns, serial, prior).await?;
+            }
+        }
+        Ok(saved.is_none_or(|saved| saved.prior != prior))
+    }
+
+    #[cfg(test)]
     pub(crate) async fn begin_recall_changer_on_target(
         &self,
         serial: &str,
@@ -1301,6 +1413,19 @@ impl ManagedCatalog {
         claim: DeviceClaim,
         observed: &PrStatus,
         scope: Option<super::FcPrNexus>,
+    ) -> Result<super::DeviceFencePlan> {
+        self.begin_changer_fence(serial, route, claim, observed, scope, None)
+            .await
+    }
+
+    pub(crate) async fn begin_changer_fence(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        observed: &PrStatus,
+        scope: Option<super::FcPrNexus>,
+        stopped: Option<(DeviceClaim, ChangerMoveIntent)>,
     ) -> Result<super::DeviceFencePlan> {
         claim.validate()?;
         self.db
@@ -1340,6 +1465,32 @@ impl ManagedCatalog {
                             }
                             Some(old) if old.ready && old.claim.round < claim.round => {
                                 let prior = if old.claim.node == claim.node {
+                                    if let Some((prior, intent)) = stopped {
+                                        if prior != old.claim
+                                            || scope.is_none()
+                                            || inventory_changer_at(&tr, ns, serial).await?
+                                                != Some(prior)
+                                        {
+                                            return Err(CatalogError::OwnerFenced);
+                                        }
+                                        intent.require_pending(&tr, ns, serial, prior).await?;
+                                        let key = super::quiesced_device_key(ns, serial, serial);
+                                        if super::load_quiesced_device(&tr, &key).await?.is_some() {
+                                            return Err(CatalogError::OwnerFenced);
+                                        }
+                                        // Publish the stop proof only with admission of the
+                                        // new fence. Any mismatch rolls back both writes.
+                                        write(
+                                            &tr,
+                                            &key,
+                                            &super::QuiescedDevice {
+                                                prior,
+                                                targets: vec![],
+                                                target_issues: vec![],
+                                                target_paths: vec![],
+                                            },
+                                        )?;
+                                    }
                                     super::admit_quiesced_rekey(
                                         &tr, ns, serial, serial, old.claim, claim, observed,
                                     )
@@ -1476,6 +1627,66 @@ impl ManagedCatalog {
                             },
                         )?;
                         Ok(())
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    /// A loaded, unfamiliar cartridge remains in place and cannot be scheduled as idle.
+    pub(crate) async fn confirm_unassigned_loaded_drive(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        drive: &str,
+        claim: DeviceClaim,
+        densities: (u16, u16),
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = drive_namespace(&tr, serial, route).await?;
+                        library_registry::require_device_onboard_advance_at(&tr, serial, drive)
+                            .await?;
+                        require_read_role(&tr, ns, drive).await?;
+                        let key = owner_key(ns, serial, drive);
+                        let record = current(&tr, &key).await?.ok_or(CatalogError::OwnerFenced)?;
+                        if record.claim != claim
+                            || record.identity_wait
+                            || record.loaded_volume().is_some()
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        if record.phase == Phase::UnassignedLoaded
+                            && (record.densities, record.write_densities) == densities
+                        {
+                            return Ok(());
+                        }
+                        let Phase::Fencing {
+                            prior_unassigned, ..
+                        } = record.phase
+                        else {
+                            return Err(CatalogError::OwnerFenced);
+                        };
+                        if !prior_unassigned
+                            && !library_registry::pending_onboard_at(&tr, serial)
+                                .await?
+                                .is_some_and(|record| record.namespace == ns)
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        store(
+                            &tr,
+                            &key,
+                            Record {
+                                phase: Phase::UnassignedLoaded,
+                                densities: densities.0,
+                                write_densities: densities.1,
+                                ..record
+                            },
+                        )
                     }
                     .await,
                 )
@@ -1788,6 +1999,29 @@ impl ManagedCatalog {
         let tr = self.db.create_trx()?;
         let ns = read_namespace(&tr, serial, route).await?;
         pending(&tr, ns, serial).await
+    }
+
+    /// Use a changed pending record only as a wakeup. Route and owner are
+    /// checked by the caller again before it can use a drive.
+    pub(crate) async fn subscribe_read_recall_movement(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        original: &DriveRecall,
+    ) -> Result<Option<impl std::future::Future<Output = Result<()>> + Send + use<>>> {
+        let tr = self.db.create_trx()?;
+        let ns = read_namespace(&tr, serial, route).await?;
+        if pending(&tr, ns, serial).await?.as_ref() != Some(original) {
+            return Ok(None);
+        }
+        let wake = tr.watch(&recall_key(ns, serial));
+        tr.commit()
+            .await
+            .map_err(|error| FdbBindingError::from(foundationdb::FdbError::from(error)))?;
+        Ok(Some(async move {
+            wake.await.map_err(FdbBindingError::from)?;
+            Ok(())
+        }))
     }
 
     /// The current changer measures elapsed time locally. Only the original
@@ -2537,17 +2771,56 @@ mod tests {
                 "{error:?}"
             );
         }
-        let tr = catalog.db.create_trx().unwrap();
-        assert_eq!(
-            pending(&tr, ns, serial).await.unwrap(),
-            Some(recall.clone())
-        );
-        let mut moved = recall.clone();
-        moved.phase = RecallPhase::Moved {
+        let mut moving = recall.clone();
+        moving.phase = RecallPhase::Moving {
             plan: plan.clone(),
             changer: DeviceClaim { node: 2, round: 90 },
         };
-        write(&tr, &key, &moved).unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        write(&tr, &key, &moving).unwrap();
+        tr.commit().await.unwrap();
+        assert!(
+            catalog
+                .subscribe_read_recall_movement(serial, route, &recall)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let wake = catalog
+            .subscribe_read_recall_movement(serial, route, &moving)
+            .await
+            .unwrap()
+            .expect("watch attached to the original record");
+        tokio::pin!(wake);
+        let cancelled = catalog
+            .subscribe_read_recall_movement(serial, route, &moving)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(cancelled);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut wake)
+                .await
+                .is_err()
+        );
+        let mut advanced = moving.clone();
+        advanced.phase = RecallPhase::Moved {
+            plan: plan.clone(),
+            changer: DeviceClaim { node: 2, round: 90 },
+        };
+        let tr = catalog.db.create_trx().unwrap();
+        write(&tr, &key, &advanced).unwrap();
+        tr.commit().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), wake)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            catalog.pending_drive_recall(serial, route).await.unwrap(),
+            Some(advanced.clone())
+        );
+        let tr = catalog.db.create_trx().unwrap();
         let owner = DriveReadOwner {
             drive,
             claim: stale,
@@ -2557,7 +2830,63 @@ mod tests {
             require_recalled_at(&tr, serial, route, &owner).await,
             Err(CatalogError::OwnerFenced)
         ));
-        assert_eq!(pending(&tr, ns, serial).await.unwrap(), Some(moved));
+        assert_eq!(pending(&tr, ns, serial).await.unwrap(), Some(advanced));
+        drop(tr);
+
+        let mut threading = moving.clone();
+        threading.phase = RecallPhase::Threading {
+            plan: plan.clone(),
+            changer: DeviceClaim { node: 2, round: 90 },
+        };
+        let tr = catalog.db.create_trx().unwrap();
+        write(&tr, &key, &threading).unwrap();
+        tr.commit().await.unwrap();
+        let wake = catalog
+            .subscribe_read_recall_movement(serial, route, &threading)
+            .await
+            .unwrap()
+            .unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        tr.clear(&key);
+        tr.commit().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), wake)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            catalog.pending_drive_recall(serial, route).await.unwrap(),
+            None
+        );
+
+        let tr = catalog.db.create_trx().unwrap();
+        write(&tr, &key, &moving).unwrap();
+        tr.commit().await.unwrap();
+        catalog
+            .db
+            .set_option(foundationdb::options::DatabaseOption::MaxWatches(0))
+            .unwrap();
+        let error = match catalog
+            .subscribe_read_recall_movement(serial, route, &moving)
+            .await
+        {
+            Ok(Some(wake)) => tokio::time::timeout(Duration::from_secs(3), wake)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Err(error) => error,
+            Ok(None) => panic!("the watched record did not change"),
+        };
+        assert!(matches!(
+            error.domain(),
+            CatalogError::Fdb(error)
+                if error.get_fdb_error().is_some_and(|error| error.code() == 1032)
+        ));
+        assert_eq!(
+            catalog.pending_drive_recall(serial, route).await.unwrap(),
+            Some(moving)
+        );
+
+        let tr = catalog.db.create_trx().unwrap();
         let old = plan.eviction.as_mut().unwrap();
         old.map.dt_count = 2;
         recall.phase = RecallPhase::Offered { plan: plan.clone() };
@@ -2601,6 +2930,7 @@ mod tests {
                 phase: Phase::Fencing {
                     prior: None,
                     prior_volume: None,
+                    prior_unassigned: false,
                 },
                 ..record
             },

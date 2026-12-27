@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 mod drive;
+pub(super) use drive::next_parallel_task_at;
 pub(in crate::managed_catalog) mod load;
 mod refresh;
 mod target;
@@ -45,6 +46,43 @@ impl TapeImportSource {
     pub fn index(&self) -> ExpectedIndex {
         index_evidence::expected_index(&self.identity)
     }
+}
+
+/// A fully loaded import no longer needs mechanical-handling exclusivity for
+/// inventory observation. The original task and all data reservations remain.
+pub(super) async fn loaded_for_inventory_at(
+    tr: &Transaction,
+    route: ActiveLibraryRoute,
+    task: &Value,
+) -> Result<bool> {
+    if task["request"]["change"]["kind"] != "media-import" {
+        return Ok(false);
+    }
+    let import = TapeImport {
+        request: ManagementRequest::parse(task["request"].clone())?,
+        route,
+        refresh: None,
+        actor: MediaActor::Library,
+    };
+    native_device::require_import_gate_at(tr, &import).await?;
+    load::loaded_for_inventory_at(tr, &import).await
+}
+
+pub(super) async fn loaded_import_drive_at(
+    tr: &Transaction,
+    route: ActiveLibraryRoute,
+    task: &Value,
+) -> Result<Option<String>> {
+    if task["request"]["change"]["kind"] != "media-import" {
+        return Ok(None);
+    }
+    let import = TapeImport {
+        request: ManagementRequest::parse(task["request"].clone())?,
+        route,
+        refresh: None,
+        actor: MediaActor::Library,
+    };
+    load::loaded_drive_at(tr, &import).await
 }
 
 impl TapeImport {
@@ -128,6 +166,10 @@ impl TapeImport {
             .map(refresh::Refresh::volume)
             .transpose()
     }
+    pub(super) fn changer_actor(&self) -> bool {
+        matches!(self.actor, MediaActor::Changer(_))
+    }
+
     pub fn request(&self) -> &ManagementRequest {
         &self.request
     }
@@ -239,11 +281,17 @@ fn pool_gate(ns: Uuid, pool: Uuid) -> Vec<u8> {
     k
 }
 pub(crate) async fn require_pool_readable(tr: &Transaction, ns: Uuid, pool: Uuid) -> Result<()> {
-    selected_pool::require_published_at(tr, ns, pool).await?;
-    if tr.get(&pool_gate(ns, pool), false).await?.is_some() {
+    let gate = pool_gate(ns, pool);
+    let (published, importing, native) = tokio::join!(
+        selected_pool::require_published_at(tr, ns, pool),
+        tr.get(&gate, false),
+        native_device::require_pool_available(tr, ns, pool),
+    );
+    published?;
+    if importing?.is_some() {
         return Err(CatalogError::PoolImporting);
     }
-    native_device::require_pool_available(tr, ns, pool).await?;
+    native?;
     Ok(())
 }
 pub(crate) async fn require_app_pool_readable(
@@ -251,8 +299,12 @@ pub(crate) async fn require_app_pool_readable(
     ns: Uuid,
     pool: Uuid,
 ) -> Result<()> {
-    require_pool_readable(tr, ns, pool).await?;
-    replicated_pools::require_independent_at(tr, ns, pool).await
+    let (readable, independent) = tokio::join!(
+        require_pool_readable(tr, ns, pool),
+        replicated_pools::require_independent_at(tr, ns, pool),
+    );
+    readable?;
+    independent
 }
 pub(super) async fn replica_origin_target_at(
     tr: &Transaction,
@@ -997,6 +1049,7 @@ impl ManagedCatalog {
             let placement=VolumePlacement{volume_id:volume,namespace:ns,pool_id:import.pool(),library_serial:import.serial().into(),barcode:import.barcode().into()};
             let mut task=management::read_task(&tr,import.serial(),&import.request).await?;
             task["status"]=json!("succeeded");task["result"]=json!({"pool":import.pool().to_string(),"barcode":import.barcode(),"source":source_value(&proof)});task["completed_at_millis"]=json!(management::now().max(task["created_at_millis"].as_u64().expect("validated time")));
+            native_device::clear_import_gate_at(&tr,import).await?;
             native_device::publish_intake_home_at(&tr,import,volume).await?;
             tr.set(&placement_key(volume),&encode_placement(&placement));tr.set(&barcode_key(import.serial(),import.barcode()),volume.as_bytes());
             tr.set(&assignment_key(import.serial(),import.barcode()),&encode_assignment(ns,import.pool(),Some(volume)));
@@ -1004,7 +1057,7 @@ impl ManagedCatalog {
             tr.set(&source_key(volume,scan.id),&index_evidence::encode_source(&proof.identity,proof.files));tr.set(&source_revision_key(ns),&revision.to_be_bytes());
             tr.set(&refresh::base_key(ns,volume),target::base(import)?.as_bytes());
             management::write_task(&tr,&import.request,&task).await?;management::clear_queued(&tr,&import.request);
-            tr.clear(&volume_claim_key(volume));tr.clear(&import.gate());native_device::clear_import_gate_at(&tr,import);
+            tr.clear(&volume_claim_key(volume));tr.clear(&import.gate());
             let journal=import.journal();tr.clear_range(&journal,&prefix_end(&journal));
             let mapping=target::prefix(import);tr.clear_range(&mapping,&prefix_end(&mapping));
             notifications::tape_changed_at(&tr, ns, import.serial(), import.barcode(), "import_completed").await?;
@@ -1075,6 +1128,7 @@ impl ManagedCatalog {
             }
             let mut import=TapeImport{request,route,refresh:None,actor:actor.clone()};
             if task["status"]=="queued" {
+                management::moves::onboard_homes::require_returned_at(&tr, ns, serial, import.barcode()).await?;
                 let pool=decode_pool(import.pool(),&tr.get(&pool_key(route.route.namespace,import.pool()),false).await?.ok_or(CatalogError::Invalid("目标池不存在"))?)?;
                 require_pool_library(&tr,route.route.namespace,import.pool(),serial).await?;
                 reclaim::require_pool_write_at(&tr,route.route.namespace,import.pool()).await?;
@@ -1692,7 +1746,7 @@ impl ManagedCatalog {
                         ));
                         clear_import_layouts_at(&tr, import);
                         tr.clear(&import.gate());
-                        native_device::clear_import_gate_at(&tr, import);
+                        native_device::clear_import_gate_at(&tr, import).await?;
                         native_device::clear_intake_home_at(&tr, import);
                         let mapping = target::prefix(import);
                         tr.clear_range(&mapping, &prefix_end(&mapping));
@@ -1882,6 +1936,218 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+    async fn inventory_observation_requires_original_loaded_import() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let (serial, route, pool) = fixture(&catalog).await;
+        let import = start(&catalog, &serial, route, pool.id, 100, "RESCANL8").await;
+        let task =
+            management::read_task(&catalog.db.create_trx().unwrap(), &serial, import.request())
+                .await
+                .unwrap();
+        assert!(
+            !loaded_for_inventory_at(&catalog.db.create_trx().unwrap(), route, &task)
+                .await
+                .unwrap()
+        );
+        let plan = TapeImportLoadPlan {
+            source: 1,
+            destination: 1,
+            drive_serial: "SIMDRV0000".into(),
+            home: Some(1001),
+            eviction: None,
+        };
+        catalog
+            .prepare_tape_import_load(&import, 100, &plan)
+            .await
+            .unwrap();
+        assert!(
+            !loaded_for_inventory_at(&catalog.db.create_trx().unwrap(), route, &task)
+                .await
+                .unwrap()
+        );
+        catalog
+            .confirm_tape_import_moved(&import, 100)
+            .await
+            .unwrap();
+        assert!(
+            !loaded_for_inventory_at(&catalog.db.create_trx().unwrap(), route, &task)
+                .await
+                .unwrap()
+        );
+        catalog
+            .confirm_tape_import_loaded(&import, 100)
+            .await
+            .unwrap();
+        assert!(
+            loaded_for_inventory_at(&catalog.db.create_trx().unwrap(), route, &task)
+                .await
+                .unwrap()
+        );
+        let scan = ManagementRequest::parse(json!({"version":1,"library":serial,
+            "namespace":route.route.namespace,"epoch":1,"operation":Uuid::new_v4(),
+            "change":{"kind":"library-rescan"}}))
+        .unwrap();
+        catalog
+            .admit_management(&serial, route, 100, &scan)
+            .await
+            .unwrap();
+        assert!(matches!(
+            catalog
+                .begin_library_rescan(&serial, route, 100, &scan)
+                .await,
+            Err(CatalogError::PoolBusy)
+        ));
+        let tr = catalog.db.create_trx().unwrap();
+        tr.clear(&native_device::library_gate(route.route.namespace, &serial));
+        tr.commit().await.unwrap();
+        assert!(
+            loaded_for_inventory_at(&catalog.db.create_trx().unwrap(), route, &task)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+    async fn loaded_import_keeps_its_drive_claim_when_changer_moves_to_next_import() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let (serial, route, pool) = fixture(&catalog).await;
+        let ns = route.route.namespace;
+        let other = PoolRecord {
+            id: Uuid::new_v4(),
+            name: "other".into(),
+            ..pool.clone()
+        };
+        catalog
+            .create_active_pool(&serial, route, 100, &other)
+            .await
+            .unwrap();
+        let original = start(&catalog, &serial, route, pool.id, 100, "FIRST0L8").await;
+        let plan = TapeImportLoadPlan {
+            source: 1,
+            destination: 1,
+            drive_serial: "SIMDRV0000".into(),
+            home: Some(1001),
+            eviction: None,
+        };
+        catalog
+            .prepare_tape_import_load(&original, 100, &plan)
+            .await
+            .unwrap();
+        catalog
+            .confirm_tape_import_moved(&original, 100)
+            .await
+            .unwrap();
+        catalog
+            .confirm_tape_import_loaded(&original, 100)
+            .await
+            .unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        native_device::register_loaded_import_at(&tr, &original, &plan.drive_serial)
+            .await
+            .unwrap();
+        tr.commit().await.unwrap();
+
+        let task = ManagementRequest::parse(json!({"version":1,"library":serial,"namespace":ns,"epoch":1,
+            "operation":Uuid::new_v4(),"change":{"kind":"media-import","pool":other.id,"barcode":"SECOND0L8",
+                "volume":null,"path":"/","merge_tapes":true}})).unwrap();
+        catalog
+            .admit_management(&serial, route, 100, &task)
+            .await
+            .unwrap();
+        // Model the lower-level drive-HA admission transaction on the legacy FDB
+        // fixture. The production actor's route/claim check precedes this step.
+        let next = TapeImport {
+            request: task,
+            route,
+            refresh: None,
+            actor: MediaActor::Changer(DeviceClaim {
+                node: 1,
+                round: 100,
+            }),
+        };
+        let tr = catalog.db.create_trx().unwrap();
+        native_device::acquire_import_gate_at(&tr, &next)
+            .await
+            .unwrap();
+        let mut task = management::read_task(&tr, &serial, next.request())
+            .await
+            .unwrap();
+        task["status"] = json!("running");
+        task["owner_epoch"] = json!(100);
+        management::write_task(&tr, next.request(), &task)
+            .await
+            .unwrap();
+        tr.set(
+            &next.gate(),
+            &encode(&json!({"version":1,"namespace":ns,"pool":other.id,
+            "epoch":1,"operation":next.request().operation(),"source":null,"phase":"preflight",
+            "after":null,"rows":0,"abort":false,"error":null})),
+        );
+        tr.commit().await.unwrap();
+
+        let tr = catalog.db.create_trx().unwrap();
+        native_device::require_import_gate_at(&tr, &original)
+            .await
+            .unwrap();
+        native_device::require_import_gate_at(&tr, &next)
+            .await
+            .unwrap();
+        let retained =
+            native_device::loaded_device_task_at(&tr, route, &serial, &plan.drive_serial)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            retained["operation"],
+            original.request().operation().to_string()
+        );
+        assert!(matches!(
+            native_device::require_library_available(&tr, ns, &serial).await,
+            Err(CatalogError::PoolBusy)
+        ));
+        drop(tr);
+        let root = std::env::temp_dir().join(format!("parallel-import-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let (spool, proof) = target_source(&root, 0);
+        catalog
+            .bind_tape_import_source(&original, 100, &proof)
+            .await
+            .unwrap();
+        catalog
+            .begin_tape_import_projection(&original, 100)
+            .await
+            .unwrap();
+        let completed = catalog
+            .finish_tape_import(&original, 100, &proof)
+            .await
+            .unwrap();
+        assert_eq!(completed["status"], "succeeded");
+        drop(spool);
+        std::fs::remove_dir_all(root).unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        assert!(
+            native_device::loaded_device_task_at(&tr, route, &serial, &plan.drive_serial)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        native_device::require_import_gate_at(&tr, &next)
+            .await
+            .unwrap();
+        assert!(
+            native_device::require_import_gate_at(&tr, &original)
+                .await
+                .is_err()
+        );
     }
 
     pub(super) async fn start_target(

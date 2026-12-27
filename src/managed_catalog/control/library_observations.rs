@@ -1,6 +1,7 @@
 //! Owner-fenced historical observations, never an authority to issue device I/O.
 //! Only semantic changes append events; poll timestamps remain in the cache.
 use super::*;
+use crate::changer::element::{ElementAddressMap, ElementType};
 use crate::managed_catalog::DeviceClaim;
 use crate::managed_catalog::drive_ownership::recall::inventory_changer_at;
 use serde::{Deserialize, Serialize};
@@ -131,7 +132,7 @@ fn element_sample_key(ns: Uuid, serial: &str) -> Vec<u8> {
     cache_key(ns, serial, b"/element-sample/1/")
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ElementSample {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -333,7 +334,7 @@ fn input(serial: &str, owner: u64, value: &Value) -> Result<Observation> {
         }
         names.push("slot_layout");
     }
-    if let Some(map) = value.get("move_map") {
+    let move_map = if let Some(map) = value.get("move_map") {
         if !fields(
             map,
             &[
@@ -359,19 +360,35 @@ fn input(serial: &str, owner: u64, value: &Value) -> Result<Observation> {
         {
             return Err(CatalogError::Invalid("带库库存搬带布局无效"));
         }
-        for field in ["unavailable_storage", "unavailable_drives", "deposit_slots"] {
+        let map: ElementAddressMap = serde_json::from_value(map.clone())
+            .map_err(|_| CatalogError::Invalid("带库库存搬带布局无效"))?;
+        map.validate_ranges().map_err(CatalogError::Invalid)?;
+        if map.resource_count() > crate::logical_library::MAX_RESOURCES {
+            return Err(CatalogError::Invalid("机械手库存资源总数超过上限"));
+        }
+        for (field, kind) in [
+            ("unavailable_storage", ElementType::Storage),
+            ("unavailable_drives", ElementType::DataTransfer),
+            ("deposit_slots", ElementType::ImportExport),
+        ] {
             if let Some(addresses) = value.get(field) {
-                if !addresses
-                    .as_array()
-                    .is_some_and(|items| items.iter().all(|v| number(v, u16::MAX.into())))
-                {
+                if !addresses.as_array().is_some_and(|items| {
+                    items.iter().all(|v| {
+                        v.as_u64()
+                            .and_then(|n| u16::try_from(n).ok())
+                            .is_some_and(|address| map.contains(kind, address))
+                    })
+                }) {
                     return Err(CatalogError::Invalid("库存槽位能力清单无效"));
                 }
                 names.push(field);
             }
         }
         names.push("move_map");
-    }
+        Some(map)
+    } else {
+        None
+    };
     if !fields(value, &names)
         || !number(&value["num_of_slots"], u16::MAX.into())
         || !number(&value["num_of_ieslots"], u16::MAX.into())
@@ -452,6 +469,20 @@ fn input(serial: &str, owner: u64, value: &Value) -> Result<Observation> {
     let mut observation: Observation = serde_json::from_value(inventory)
         .map_err(|_| CatalogError::Invalid("带库观测字段类型无效"))?;
     normalize(&mut observation, serial, owner)?;
+    if let Some(map) = move_map
+        && (observation
+            .drives
+            .iter()
+            .any(|drive| !map.contains(ElementType::DataTransfer, drive.address))
+            || observation.volumes.iter().any(|volume| {
+                ElementType::from_u8(volume.element_type)
+                    .is_none_or(|kind| !map.contains(kind, volume.address))
+            }))
+    {
+        return Err(CatalogError::Invalid(
+            "带库库存元素类型或地址与搬带布局不符",
+        ));
+    }
     Ok(observation)
 }
 fn inventory_view(observation: &Observation) -> Value {
@@ -662,8 +693,54 @@ pub(super) async fn commit_changer_inventory_at(
     claim: DeviceClaim,
     value: &Value,
 ) -> Result<Value> {
+    commit_changer_observation(tr, ns, serial, claim, value, InventoryElements::Unrecorded).await
+}
+
+pub(super) async fn commit_changer_inventory_with_elements_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    claim: DeviceClaim,
+    value: &Value,
+    placements: Option<&BTreeMap<u16, [u8; 24]>>,
+) -> Result<Value> {
+    validate_element_placements(serial, claim, value, placements)?;
+    commit_changer_observation(
+        tr,
+        ns,
+        serial,
+        claim,
+        value,
+        InventoryElements::Captured(placements),
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum InventoryElements<'a> {
+    Unrecorded,
+    Captured(Option<&'a BTreeMap<u16, [u8; 24]>>),
+}
+
+async fn commit_changer_observation(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    claim: DeviceClaim,
+    value: &Value,
+    elements: InventoryElements<'_>,
+) -> Result<Value> {
     let observation = changer_inventory(serial, claim, value)?;
-    record_inventory(tr, serial, ns, claim.round, value, CHANGER_INVENTORY).await?;
+    record_inventory(
+        tr,
+        serial,
+        ns,
+        claim.round,
+        value,
+        CHANGER_INVENTORY,
+        elements,
+    )
+    .await?;
     record_monitor_at(tr, ns, serial, claim.round, &observation.observed_at, None).await?;
     Ok(rescan_receipt(&observation))
 }
@@ -710,49 +787,97 @@ pub(super) fn validate_element_placements(
     Ok(())
 }
 
-pub(super) fn write_element_placements_at(
+fn element_sample(value: &Value, observed_at: &str) -> Option<ElementSample> {
+    let map = value.get("move_map")?;
+    let media = |kind: u8| {
+        value["volumes"]
+            .as_array()
+            .expect("validated volumes")
+            .iter()
+            .filter(|volume| volume["element_type"] == json!(kind))
+            .filter_map(|volume| {
+                let identity = volume["media_identity"].as_str()?.parse().ok()?;
+                let address = u16::try_from(volume["address"].as_u64()?).ok()?;
+                Some((address, identity))
+            })
+            .collect()
+    };
+    Some(ElementSample {
+        deposit_slots: value
+            .get("deposit_slots")
+            .map(|v| serde_json::from_value(v.clone()).expect("validated deposit slots"))
+            .unwrap_or_default(),
+        unavailable_drives: value
+            .get("unavailable_drives")
+            .map(|v| serde_json::from_value(v.clone()).expect("validated drive addresses"))
+            .unwrap_or_default(),
+        unavailable_storage: value
+            .get("unavailable_storage")
+            .map(|v| serde_json::from_value(v.clone()).expect("validated storage addresses"))
+            .unwrap_or_default(),
+        observed_at: observed_at.to_owned(),
+        map: serde_json::from_value(map.clone()).expect("validated map"),
+        drive_media: media(4),
+        ie_media: media(3),
+        storage_media: media(2),
+    })
+}
+
+async fn same_element_evidence(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    value: &Value,
+    observed_at: &str,
+    elements: InventoryElements<'_>,
+) -> Result<bool> {
+    let (expected, placements) = match elements {
+        InventoryElements::Unrecorded => (None, None),
+        InventoryElements::Captured(placements) => (element_sample(value, observed_at), placements),
+    };
+    let saved: Option<ElementSample> = tr
+        .get(&element_sample_key(ns, serial), false)
+        .await?
+        .map(|raw| {
+            serde_json::from_slice(&raw)
+                .map_err(|_| CatalogError::Corrupt("机械布局或驱动器介质证据损坏"))
+        })
+        .transpose()?;
+    if saved != expected {
+        return Ok(false);
+    }
+    let stamp = tr.get(&placement_stamp(ns, serial), false).await?;
+    let Some(placements) = placements.filter(|slots| !slots.is_empty()) else {
+        // Invalidating a sample removes its stamp; old unstamped rows are not evidence.
+        return Ok(stamp.is_none());
+    };
+    if stamp.as_deref() != Some(observed_at.as_bytes()) {
+        return Ok(false);
+    }
+    let prefix = placement_prefix(ns, serial);
+    let saved = read_page(tr, &prefix, None, placements.len(), false).await?;
+    Ok(saved.next.is_none()
+        && saved
+            .items
+            .iter()
+            .map(|(key, value)| (key.clone(), value.as_slice()))
+            .eq(placements.iter().map(|(&address, generation)| {
+                (placement_key(&prefix, address), generation.as_slice())
+            })))
+}
+
+async fn write_element_placements_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     value: &Value,
     placements: Option<&BTreeMap<u16, [u8; 24]>>,
-) {
+) -> Result<()> {
     let observed_at = value["observed_at"]
         .as_str()
         .expect("validated observation time");
-    if let Some(map) = value.get("move_map") {
-        let media = |kind: u8| {
-            value["volumes"]
-                .as_array()
-                .expect("validated volumes")
-                .iter()
-                .filter(|volume| volume["element_type"] == json!(kind))
-                .filter_map(|volume| {
-                    let identity = volume["media_identity"].as_str()?.parse().ok()?;
-                    let address = u16::try_from(volume["address"].as_u64()?).ok()?;
-                    Some((address, identity))
-                })
-                .collect()
-        };
-        let sample = ElementSample {
-            deposit_slots: value
-                .get("deposit_slots")
-                .map(|v| serde_json::from_value(v.clone()).expect("validated deposit slots"))
-                .unwrap_or_default(),
-            unavailable_drives: value
-                .get("unavailable_drives")
-                .map(|v| serde_json::from_value(v.clone()).expect("validated drive addresses"))
-                .unwrap_or_default(),
-            unavailable_storage: value
-                .get("unavailable_storage")
-                .map(|v| serde_json::from_value(v.clone()).expect("validated storage addresses"))
-                .unwrap_or_default(),
-            observed_at: observed_at.to_owned(),
-            map: serde_json::from_value(map.clone()).expect("validated map"),
-            drive_media: media(4),
-            ie_media: media(3),
-            storage_media: media(2),
-        };
+    if let Some(sample) = element_sample(value, observed_at) {
+        management::shared_ie::record_pickup_conflicts_at(tr, ns, serial, &sample.ie_media).await?;
         tr.set(
             &element_sample_key(ns, serial),
             &json_value(&sample).to_string().into_bytes(),
@@ -766,6 +891,7 @@ pub(super) fn write_element_placements_at(
         }
         tr.set(&placement_stamp(ns, serial), observed_at.as_bytes());
     }
+    Ok(())
 }
 
 /// Check the full persisted representation without accessing a transaction.
@@ -805,7 +931,16 @@ pub(super) async fn record_inventory_at(
     owner: u64,
     value: &Value,
 ) -> Result<()> {
-    record_inventory(tr, serial, ns, owner, value, LIBRARY_INVENTORY).await
+    record_inventory(
+        tr,
+        serial,
+        ns,
+        owner,
+        value,
+        LIBRARY_INVENTORY,
+        InventoryElements::Unrecorded,
+    )
+    .await
 }
 
 async fn record_inventory(
@@ -815,10 +950,45 @@ async fn record_inventory(
     owner: u64,
     value: &Value,
     version: u8,
+    elements: InventoryElements<'_>,
 ) -> Result<()> {
     let observation = input(serial, owner, value)?;
     let (record, raw) = inventory_record(ns, owner, version, observation)?;
     let old = inventory_at(tr, ns, serial).await?;
+    // Within one changer grant, a late response must not supersede a newer
+    // capture. A retry at the same instant must match all published evidence.
+    if version == CHANGER_INVENTORY
+        && let Some(previous) = &old
+        && previous.version == version
+        && previous.owner_epoch == owner
+        && previous.observation.owner == record.observation.owner
+    {
+        let captured = |time: &str| {
+            chrono::DateTime::parse_from_rfc3339(time)
+                .map_err(|_| CatalogError::Corrupt("机械手库存观测时间无效"))
+        };
+        let current = captured(&record.observation.observed_at)?;
+        let last = captured(&previous.observation.observed_at)?;
+        if current == last
+            && raw == encode(previous)?
+            && same_element_evidence(
+                tr,
+                ns,
+                serial,
+                value,
+                &record.observation.observed_at,
+                elements,
+            )
+            .await?
+        {
+            return Ok(());
+        }
+        if current <= last {
+            return Err(CatalogError::Invalid(
+                "机械手库存观测版本落后或冲突，须重新盘点",
+            ));
+        }
+    }
     logical_libraries::reconcile_after_acquire(tr, ns, serial, owner, value).await?;
     let before = old.as_ref().map(|r| inventory_view(&r.observation));
     notifications::changed_at(
@@ -835,6 +1005,9 @@ async fn record_inventory(
     // Every new inventory invalidates the previous proof set. The specific
     // changer sample can publish new proof in this same transaction.
     invalidate_element_placements(tr, ns, serial);
+    if let InventoryElements::Captured(placements) = elements {
+        write_element_placements_at(tr, ns, serial, value, placements).await?;
+    }
     let mut names = std::collections::BTreeSet::new();
     for observation in [
         old.as_ref().map(|r| json_value(&r.observation)),
@@ -868,13 +1041,18 @@ pub(super) async fn matches_changer_inventory_at(
     }))
 }
 
-/// Return the sorted drive serials and sample time for the current changer claim.
+/// Return drive occupancy keyed by serial, and sample time for the current changer claim.
 pub(in crate::managed_catalog) async fn changer_inventory_scope_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     claim: DeviceClaim,
-) -> Result<Option<(Vec<String>, chrono::DateTime<chrono::FixedOffset>)>> {
+) -> Result<
+    Option<(
+        BTreeMap<String, bool>,
+        chrono::DateTime<chrono::FixedOffset>,
+    )>,
+> {
     let Some(record) = inventory_at(tr, ns, serial).await? else {
         return Ok(None);
     };
@@ -886,13 +1064,12 @@ pub(in crate::managed_catalog) async fn changer_inventory_scope_at(
     }
     let observed_at = chrono::DateTime::parse_from_rfc3339(&record.observation.observed_at)
         .map_err(|_| CatalogError::Corrupt("机械手库存观测时间无效"))?;
-    let mut drives: Vec<String> = record
+    let drives = record
         .observation
         .drives
         .into_iter()
-        .map(|d| d.serial)
+        .map(|d| (d.serial, d.barcode.is_some()))
         .collect();
-    drives.sort();
     Ok(Some((drives, observed_at)))
 }
 
@@ -1219,6 +1396,12 @@ pub(super) struct IeInventory {
     pub(super) ie_media: BTreeMap<u16, Uuid>,
 }
 
+impl IeInventory {
+    pub(super) fn storage_blocked(&self, address: u16) -> bool {
+        self.occupied_storage.contains(&address) || self.unavailable_storage.contains(&address)
+    }
+}
+
 pub(super) async fn current_ie_inventory_at(
     tr: &Transaction,
     ns: Uuid,
@@ -1361,6 +1544,23 @@ pub(super) async fn current_barcode_location_at(
                 .find(|volume| volume.barcode == barcode)
                 .map(|volume| (volume.element_type, volume.address))
         }))
+}
+
+pub(super) async fn current_loaded_drive_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    barcode: &str,
+) -> Result<Option<String>> {
+    let Some((_, inventory)) = current_changer_inventory_at(tr, ns, serial).await? else {
+        return Err(CatalogError::PoolBusy);
+    };
+    Ok(inventory
+        .observation
+        .drives
+        .into_iter()
+        .find(|drive| drive.barcode.as_deref() == Some(barcode))
+        .map(|drive| drive.serial))
 }
 
 /// Require the generation of the *current* empty I/E slot, attested by the
@@ -1848,8 +2048,14 @@ impl ManagedCatalog {
         placements: Option<&BTreeMap<u16, [u8; 24]>>,
         gateway: Option<(Uuid, bool)>,
     ) -> Result<()> {
-        let discovery = gateway.map(|(domain, robot_only)| (domain, robot_only, Uuid::new_v4()));
         validate_element_placements(serial, claim, value, placements)?;
+        let discovery = gateway
+            .map(|(domain, robot_only)| {
+                management::shared_ie::SharedIeLayout::for_discovery(value, robot_only)
+                    .map(|layout| (domain, layout))
+            })
+            .transpose()?;
+        let discovery = discovery.as_ref();
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
@@ -1864,7 +2070,8 @@ impl ManagedCatalog {
                         }
                         crate::managed_catalog::library_registry::require_device_onboard_advance_at(&tr,serial,serial).await?;
                         use crate::managed_catalog::library_registry as registry;
-                        if registry::pending_onboard_at(&tr,serial).await?.is_some() {
+                        let onboarding = registry::pending_onboard_at(&tr,serial).await?.is_some();
+                        if onboarding {
                             let raw=tr.get(&registry::library_key(serial),false).await?.ok_or(CatalogError::OwnerFenced)?;
                             let library=registry::decode_library(&raw)?;
                             if !library.device_models.get(serial).is_some_and(|(vendor, product)| {
@@ -1874,7 +2081,9 @@ impl ManagedCatalog {
                                 return Err(CatalogError::Invalid("首次库存机械手厂商或型号与登记不一致"));
                             }
                             for row in rows.iter().filter(|row| row.element_type==crate::changer::element::ElementType::DataTransfer) {
-                                if !row.confirmed_empty() { return Err(CatalogError::Invalid("首次库存无法确认驱动器空载")); }
+                                if row.exception || row.disabled {
+                                    return Err(CatalogError::Invalid("首次库存存在异常或禁用的驱动器元素"));
+                                }
                                 let drive=row.drive_serial().ok_or(CatalogError::Invalid("首次库存缺少驱动器身份"))?;
                                 if let Some((vendor,product))=row.drive_identifier.as_ref().and_then(|id|id.t10_model())
                                     && !library.device_models.get(drive).is_some_and(|(v,p)|v==vendor && p==product)
@@ -1885,17 +2094,21 @@ impl ManagedCatalog {
                         }
                         // Ownership checks are read-only. Preserve their domain errors.
                         // Once discovery can stage index writes, any error must abort.
-                        if let Some((domain, robot_only, generation)) = discovery {
+                        if let Some((domain, layout)) = discovery {
                             management::shared_ie::discover_at(
-                                &tr, ns, serial, value, domain, robot_only, generation,
+                                &tr, ns, serial, value, *domain, layout,
                             )
                             .await
                             .map_err(notifications::atomic_error)?;
                         }
-                        record_inventory(&tr, serial, ns, claim.round, value, CHANGER_INVENTORY)
+                        if onboarding {
+                            management::moves::onboard_homes::record_at(&tr, ns, serial, value, rows)
+                                .await
+                                .map_err(notifications::atomic_error)?;
+                        }
+                        record_inventory(&tr, serial, ns, claim.round, value, CHANGER_INVENTORY, InventoryElements::Captured(placements))
                             .await
                             .map_err(notifications::atomic_error)?;
-                        write_element_placements_at(&tr, ns, serial, value, placements);
                         Ok(())
                     }
                     .await,

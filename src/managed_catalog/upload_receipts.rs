@@ -324,6 +324,18 @@ pub(super) async fn replica_commit_at(
     {
         return Err(CatalogError::Corrupt("底层池原提交证明与请求不符"));
     }
+    // A live original reservation normally means the member is unresolved.
+    // ADR 0009 permits the published body to retain only its index debt.
+    // Require the exact proof and layout before recognizing that distinction.
+    let attempt = reservation::active_file_attempt_at(tr, intent).await?;
+    if terminal.first() == Some(&2) {
+        #[cfg(any(test, feature = "hardware-fault-tests"))]
+        reservation::confirmed_deferred_member_at(tr, intent, &receipt, attempt.as_ref()).await?;
+        #[cfg(not(any(test, feature = "hardware-fault-tests")))]
+        return Err(CatalogError::Incomplete);
+    } else if attempt.is_some() {
+        return Ok(None);
+    }
     Ok(Some((receipt, record.barcode)))
 }
 

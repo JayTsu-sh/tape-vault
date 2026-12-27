@@ -8,8 +8,6 @@ use http_body_util::BodyExt;
 use std::sync::{Mutex, Weak};
 use tokio::io::AsyncWriteExt;
 
-use crate::daemon::drive_upload_spool::DriveSpool;
-
 type PrefixKey = (Uuid, Uuid, String);
 
 #[derive(Default)]
@@ -363,6 +361,178 @@ impl UploadHeaders {
     }
 }
 
+/// The direct path is admitted only with a declared SHA-256 and a bounded,
+/// exact aligned length. The consumer receives EOF only after HTTP verification.
+pub(super) struct DirectUpload {
+    headers: UploadHeaders,
+    pub(super) digest: [u8; 32],
+    request: Request,
+}
+
+pub(super) fn direct_request(
+    req: Request,
+    max_bytes: u64,
+) -> S3Result<Result<DirectUpload, Request>> {
+    stream_request(req, max_bytes, true)
+}
+
+// The legacy deferred/replica protocols require aligned lengths. Ordinary
+// S4 permits a final short record, released only after EOF verification.
+fn stream_request(
+    req: Request,
+    max_bytes: u64,
+    aligned: bool,
+) -> S3Result<Result<DirectUpload, Request>> {
+    let mut headers = UploadHeaders::parse(req.headers())?;
+    if headers.length < crate::tape::commands::BATCH_RECORD_BYTES as u64
+        || headers.length > max_bytes.min(crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES)
+        || aligned
+            && !headers
+                .length
+                .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
+    {
+        return Ok(Err(req));
+    }
+    let sha_header = headers
+        .sha
+        .as_ref()
+        .map(|text| {
+            let mut digest = [0; 32];
+            for (offset, byte) in digest.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&text[offset * 2..offset * 2 + 2], 16)
+                    .map_err(|_| invalid("SHA-256 无效"))?;
+            }
+            Ok::<_, S3Error>(digest)
+        })
+        .transpose()?;
+    let sha_checksum = match headers.checksum {
+        UploadChecksum::Sha256(digest) => Some(digest),
+        _ => None,
+    };
+    if sha_header
+        .zip(sha_checksum)
+        .is_some_and(|(left, right)| left != right)
+    {
+        return Err(S3Error::new(400, "BadDigest", "上传 SHA-256 声明不一致"));
+    }
+    let Some(digest) = sha_header.or(sha_checksum) else {
+        return Ok(Err(req));
+    };
+    headers.checksum.save_crc32(&mut headers.saved, &digest);
+    if headers.saved.len() > 128
+        || serde_json::to_vec(&headers.saved)
+            .expect("string map")
+            .len()
+            > 8192
+    {
+        return Err(S3Error::new(400, "MetadataTooLarge", "对象元数据超过预算"));
+    }
+    Ok(Ok(DirectUpload {
+        headers,
+        digest,
+        request: req,
+    }))
+}
+
+impl DirectUpload {
+    pub(super) fn length(&self) -> u64 {
+        self.headers.length
+    }
+
+    pub(super) fn checksum(&self) -> UploadChecksum {
+        self.headers.checksum
+    }
+
+    pub(super) fn saved(&self) -> &BTreeMap<String, String> {
+        &self.headers.saved
+    }
+
+    pub(super) fn into_request(self) -> Request {
+        self.request
+    }
+
+    async fn pump(
+        self,
+        sender: crate::daemon::executor::write_queue::DirectSender,
+    ) -> S3Result<()> {
+        let output = &sender;
+        self.pump_records(move |record| async move {
+            output
+                .send_chunk(record)
+                .await
+                .map_err(|_| unavailable("写驱已停止接收正文"))
+        })
+        .await?;
+        sender
+            .finish()
+            .await
+            .map_err(|_| unavailable("写驱已停止接收正文"))
+    }
+
+    pub(super) async fn pump_records<F, Fut>(self, mut send: F) -> S3Result<()>
+    where
+        F: FnMut(Vec<u8>) -> Fut + Send,
+        Fut: std::future::Future<Output = S3Result<()>> + Send,
+    {
+        let mut body = self.request.into_body();
+        const BLOCK: usize = crate::tape::commands::BATCH_RECORD_BYTES;
+        let mut block = Vec::with_capacity(BLOCK);
+        let mut remaining = self.headers.length;
+        let mut sha = Sha256::new();
+        let mut md5 = self.headers.md5.as_ref().map(|_| Md5::new());
+        let mut crc32 = crc32fast::Hasher::new();
+        while let Some(frame) = body.frame().await {
+            let data = frame
+                .map_err(|error| S3Error::new(400, "IncompleteBody", error.to_string()))?
+                .into_data()
+                .map_err(|_| invalid("不支持上传 trailer"))?;
+            remaining = remaining
+                .checked_sub(data.len() as u64)
+                .ok_or_else(|| invalid("正文超过 Content-Length"))?;
+            sha.update(&data);
+            if let Some(hash) = &mut md5 {
+                hash.update(&data);
+            }
+            if matches!(self.headers.checksum, UploadChecksum::Crc32(_)) {
+                crc32.update(&data);
+            }
+            let mut rest = data.as_ref();
+            while !rest.is_empty() {
+                let (head, tail) = rest.split_at(rest.len().min(BLOCK - block.len()));
+                block.extend_from_slice(head);
+                rest = tail;
+                // Retain the final record until the HTTP EOF and all hashes
+                // are verified, including excess bytes after Content-Length.
+                if block.len() == BLOCK && (remaining != 0 || !rest.is_empty()) {
+                    send(block).await?;
+                    block = Vec::with_capacity(BLOCK);
+                }
+            }
+        }
+        if remaining != 0 {
+            return Err(S3Error::new(
+                400,
+                "IncompleteBody",
+                "正文短于 Content-Length",
+            ));
+        }
+        if <[u8; 32]>::from(sha.finalize()) != self.digest
+            || md5
+                .is_some_and(|hash| self.headers.md5.as_deref() != Some(hash.finalize().as_slice()))
+            || !self
+                .headers
+                .checksum
+                .matches(&self.digest, crc32.finalize())
+        {
+            return Err(S3Error::new(400, "BadDigest", "上传正文摘要不匹配"));
+        }
+        if !block.is_empty() {
+            send(block).await?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct StagedUpload {
     pub file: std::fs::File,
     pub length: u64,
@@ -377,30 +547,12 @@ pub(super) async fn stage(
     storage: crate::daemon::media_read::ReadStorageBudget,
     req: Request,
 ) -> S3Result<StagedUpload> {
-    stage_upload(context, storage, req, None).await
-}
-
-async fn stage_upload(
-    context: &RuntimeContext,
-    storage: crate::daemon::media_read::ReadStorageBudget,
-    req: Request,
-    spool: Option<&DriveSpool>,
-) -> S3Result<StagedUpload> {
     let mut headers = UploadHeaders::parse(req.headers())?;
     if headers.length > storage.download_bytes {
         return Err(S3Error::new(413, "EntityTooLarge", "上传超过本地暂存预算"));
     }
-    let file = match spool {
-        Some(spool) => {
-            crate::local_read_storage::retained_upload_file(&spool.body(), headers.length, storage)
-        }
-        None => crate::local_read_storage::download_file(
-            context.files.spool_dir(),
-            headers.length,
-            storage,
-        ),
-    }
-    .map_err(|err| unavailable(format!("上传暂存不可用：{err}")))?;
+    let file = crate::local_read_storage::volatile_upload_file(headers.length, storage)
+        .map_err(|err| unavailable(format!("上传内存缓冲不可用：{err}")))?;
     let mut file = tokio::fs::File::from_std(file);
     let mut body = req.into_body();
     let mut length = 0u64;
@@ -572,17 +724,53 @@ pub(super) async fn put(
     } else {
         None
     };
+    use crate::daemon::executor::write_queue::WriteBody;
     let operation = Uuid::new_v4();
-    let mut spool = DriveSpool::create(owner.context.files.spool_dir(), operation)
-        .map_err(|error| unavailable(format!("写入暂存不可用：{error}")))?;
-    let StagedUpload {
-        file,
-        length,
-        digest,
-        md5,
-        checksum,
-        saved,
-    } = stage_upload(owner.context, s.storage, req, Some(&spool)).await?;
+    #[cfg(feature = "hardware-fault-tests")]
+    let allow_direct = original.is_none()
+        && parent.is_empty()
+        && crate::daemon::media_write::deferred_put_name_selected(
+            owner.drive.volume,
+            path.trim_start_matches('/').as_bytes(),
+        );
+    #[cfg(not(feature = "hardware-fault-tests"))]
+    let allow_direct = false;
+    let direct = if allow_direct {
+        direct_request(req, s.storage.download_bytes)?
+    } else if original.is_none() && parent.is_empty() {
+        stream_request(req, s.storage.download_bytes, false)?
+    } else {
+        Err(req)
+    };
+    let mut pump = None;
+    let (body, length, digest, md5, checksum, saved) = match direct {
+        Ok(mut input) => {
+            let (body, sender) = WriteBody::stream();
+            let length = input.headers.length;
+            let digest = input.digest;
+            let md5 = input.headers.md5.as_ref().map(|bytes| {
+                bytes
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            });
+            let checksum = input.headers.checksum;
+            let saved = std::mem::take(&mut input.headers.saved);
+            pump = Some(input.pump(sender));
+            (body, length, digest, md5, checksum, saved)
+        }
+        Err(req) => {
+            let upload = stage(owner.context, s.storage, req).await?;
+            (
+                upload.file.into(),
+                upload.length,
+                upload.digest,
+                Some(upload.md5),
+                upload.checksum,
+                upload.saved,
+            )
+        }
+    };
     let _turn = match &nested {
         Some((prefix, _, (path, _))) if path != parent => Some(
             tokio::time::timeout_at(deadline, prefix.turn.lock())
@@ -648,18 +836,20 @@ pub(super) async fn put(
             return Err(conflict());
         }
         let request = intent.request();
-        let metadata = FileMetadata::replacement(vec![
-            Xattr {
+        let mut xattrs = Vec::new();
+        if let Some(md5) = md5 {
+            xattrs.push(Xattr {
                 key: XATTR_MD5.into(),
                 value: md5,
                 base64: false,
-            },
-            Xattr {
-                key: HEADERS_XATTR.into(),
-                value: STANDARD.encode(serde_json::to_vec(&saved).expect("string map")),
-                base64: true,
-            },
-        ]);
+            });
+        }
+        xattrs.push(Xattr {
+            key: HEADERS_XATTR.into(),
+            value: STANDARD.encode(serde_json::to_vec(&saved).expect("string map")),
+            base64: true,
+        });
+        let metadata = FileMetadata::replacement(xattrs);
         s.catalog
             .remember_s3_upload_metadata(s.routes[serial], owner.epoch, &request, &metadata)
             .await
@@ -687,18 +877,11 @@ pub(super) async fn put(
         }
     };
     let original_wire = http::upload::encode_intent(&request).map_err(invalid)?;
-    let to_save = request.clone();
-    let (file, mut spool) = tokio::task::spawn_blocking(move || {
-        spool.seal(&file, &to_save)?;
-        std::io::Result::Ok((file, spool))
-    })
-    .await
-    .map_err(|error| unavailable(error.to_string()))?
-    .map_err(|error| unavailable(format!("保存原上传暂存失败：{error}")))?;
+    let direct_body = body.file().is_none();
     let library = owner.context.clone();
     let file_id = intent.file_id;
     let (round, epoch) = (owner.drive.claim.round, owner.epoch);
-    let result = tokio::task::spawn_blocking(move || {
+    let mut writer = tokio::task::spawn_blocking(move || {
         let (reply, received) = std::sync::mpsc::channel();
         library
             .exec
@@ -708,19 +891,61 @@ pub(super) async fn put(
                 round,
                 epoch,
                 intent: Box::new(request),
-                file,
+                body,
                 reply,
             })
             .map_err(|_| ReadError::Busy("设备线程已停止".into()))?;
         received
             .recv()
             .map_err(|_| ReadError::Lost("写入回执已断开".into()))?
-    })
-    .await
-    .map_err(|err| unavailable(err.to_string()))?;
+    });
+    let (input, result) = if let Some(pump) = pump {
+        tokio::select! {
+            biased;
+            input = tokio::time::timeout_at(deadline, pump) => {
+                let input = input.unwrap_or_else(|_| Err(S3Error::new(408, "RequestTimeout", "上传正文超时")));
+                (input, writer.await)
+            }
+            result = &mut writer => (Err(unavailable("写驱提前结束接收")), result),
+        }
+    } else {
+        (Ok(()), writer.await)
+    };
+    let original_status = format!(
+        "{}:{}:{}",
+        intent.namespace, intent.request_epoch, intent.operation_id
+    );
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            return Ok(upload_failure_response(
+                input,
+                &ReadError::Lost(error.to_string()),
+                "结果未确认",
+                &original_status,
+                original_wire,
+            ));
+        }
+    };
     let version = match result {
         Ok(version) => {
-            spool.settled();
+            if input.is_err() {
+                return Ok(upload_failure_response(
+                    input,
+                    &ReadError::Lost("写带回执已返回但正文终态未确认".into()),
+                    "结果未确认",
+                    &original_status,
+                    original_wire,
+                ));
+            }
+            if direct_body {
+                log::info!(
+                    "直接上传正文已发布 volume={} operation={} bytes={}",
+                    intent.volume_id,
+                    operation,
+                    length
+                );
+            }
             version
         }
         Err(err) => {
@@ -741,14 +966,15 @@ pub(super) async fn put(
                 }
             }
             if matches!(err, ReadError::Failed(_) | ReadError::Busy(_)) {
-                spool.settled();
                 outcome = "写带前已拒绝";
             }
-            let error = unavailable(format!(
-                "原上传 {}:{}:{} {outcome}：{err}",
-                intent.namespace, intent.request_epoch, intent.operation_id
+            return Ok(upload_failure_response(
+                input,
+                &err,
+                outcome,
+                &original_status,
+                original_wire,
             ));
-            return Ok(with_upload_identity(error.response(false), original_wire));
         }
     };
     if let Some(((prefix, _, _), (_, dirs))) = nested.as_ref().zip(plan) {
@@ -767,6 +993,27 @@ pub(super) async fn put(
             .insert(name, value.parse().expect("digest"));
     }
     Ok(with_upload_identity(response, original_wire))
+}
+
+fn upload_failure_response(
+    input: S3Result<()>,
+    error: &ReadError,
+    outcome: &str,
+    identity: &str,
+    wire: String,
+) -> Response {
+    let failure = match input {
+        Err(mut failure) if (400..500).contains(&failure.status) => {
+            if matches!(error, ReadError::Lost(_)) {
+                failure
+                    .message
+                    .push_str(&format!("。原上传 {identity} 结果未确认，原尝试待恢复"));
+            }
+            failure
+        }
+        _ => unavailable(format!("原上传 {identity} {outcome}：{error}")),
+    };
+    with_upload_identity(failure.response(false), wire)
 }
 
 fn with_upload_identity(mut response: Response, encoded: String) -> Response {
@@ -806,6 +1053,149 @@ pub(super) async fn delete_on_drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_unknown_result_retains_original_identity_even_on_bad_digest() {
+        let response = upload_failure_response(
+            Err(S3Error::new(400, "BadDigest", "invalid body")),
+            &ReadError::Lost("device stopped".into()),
+            "结果未确认",
+            "namespace:1:operation",
+            "original-wire".into(),
+        );
+        assert_eq!(response.status(), 400);
+        assert_eq!(response.headers()["x-tapers-fdb-write"], "original-wire");
+        let body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let message = std::str::from_utf8(&body).unwrap();
+        assert!(message.contains("namespace:1:operation") && message.contains("结果未确认"));
+    }
+
+    #[tokio::test]
+    async fn direct_body_requires_matching_sha_and_verified_eof() {
+        use crate::daemon::executor::write_queue::WriteBody;
+        use std::io::Read;
+        let data = vec![0x5a; 2 * crate::tape::commands::BATCH_RECORD_BYTES];
+        let digest: [u8; 32] = Sha256::digest(&data).into();
+        let sha_hex = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let request = |sha: &str, payload: Vec<u8>| {
+            axum::http::Request::builder()
+                .header("content-length", data.len())
+                .header("x-amz-content-sha256", sha)
+                .body(Body::from(payload))
+                .unwrap()
+        };
+        for valid in [true, false] {
+            let mut payload = data.clone();
+            if !valid {
+                payload[0] ^= 1;
+            }
+            let input = match direct_request(request(&sha_hex, payload.clone()), data.len() as u64)
+                .unwrap()
+            {
+                Ok(input) => input,
+                Err(_) => panic!("direct input was not selected"),
+            };
+            let (body, sender) = WriteBody::stream();
+            let crate::daemon::media_write::UploadSource::Direct(body) = body.media_source() else {
+                panic!("direct input")
+            };
+            let reader = tokio::task::spawn_blocking(move || {
+                let mut bytes = Vec::new();
+                let result = match body.open() {
+                    Ok(mut reader) => reader.read_to_end(&mut bytes),
+                    Err(error) => Err(error),
+                };
+                assert!(body.open().is_err());
+                (result, bytes)
+            });
+            let pumped = input.pump(sender).await;
+            let (read, bytes) = reader.await.unwrap();
+            if valid {
+                pumped.unwrap();
+                read.unwrap();
+                assert_eq!(bytes, data);
+            } else {
+                assert_eq!(pumped.unwrap_err().status, 400);
+                assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+                // The blocking reader can observe cancellation between two
+                // reads of the first record. The unverified final record stays
+                // withheld even when a prefix has reached the consumer.
+                assert!(bytes.len() <= crate::tape::commands::BATCH_RECORD_BYTES);
+                assert!(payload.starts_with(&bytes));
+            }
+        }
+        let req = axum::http::Request::builder()
+            .header("content-length", data.len())
+            .header("x-amz-content-sha256", &sha_hex)
+            .header("x-amz-checksum-sha256", STANDARD.encode([0u8; 32]))
+            .body(Body::empty())
+            .unwrap();
+        assert!(direct_request(req, data.len() as u64).is_err());
+        let req = axum::http::Request::builder()
+            .header("content-length", data.len())
+            .body(Body::from(data.clone()))
+            .unwrap();
+        assert!(direct_request(req, data.len() as u64).unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn ordinary_stream_verifies_short_tail_before_release() {
+        use std::io::Read;
+        let n = crate::tape::commands::BATCH_RECORD_BYTES;
+        let data = vec![0x5a; n * 3 + 17];
+        let sha = format!("{:x}", Sha256::digest(&data));
+        let req = |payload: Vec<u8>| {
+            Request::builder()
+                .header("content-length", data.len())
+                .header("x-amz-content-sha256", &sha)
+                .body(Body::from(payload))
+                .unwrap()
+        };
+        assert!(
+            direct_request(req(data.clone()), u64::MAX)
+                .unwrap()
+                .is_err()
+        );
+        for fault in 0..4 {
+            let mut payload = data.clone();
+            match fault {
+                1 => payload[n * 3] ^= 1,
+                2 => {
+                    payload.pop();
+                }
+                3 => payload.push(1),
+                _ => {}
+            }
+            let input = stream_request(req(payload), u64::MAX, false)
+                .unwrap()
+                .unwrap();
+            let (body, sender) = crate::daemon::executor::write_queue::WriteBody::stream();
+            let crate::daemon::media_write::UploadSource::Direct(body) = body.media_source() else {
+                panic!("stream")
+            };
+            let read = tokio::task::spawn_blocking(move || {
+                let mut saved = Vec::new();
+                let result = body.open().and_then(|mut r| r.read_to_end(&mut saved));
+                (saved, result)
+            });
+            let pumped = input.pump(sender).await;
+            let (got, result) = read.await.unwrap();
+            if fault == 0 {
+                pumped.unwrap();
+                result.unwrap();
+                assert_eq!(got, data);
+            } else {
+                assert!(pumped.is_err() && result.is_err());
+                assert!(got.len() <= n * 3);
+            }
+        }
+    }
+
     #[test]
     fn sdk_default_crc32_headers_are_accepted() {
         let request = Request::builder()
