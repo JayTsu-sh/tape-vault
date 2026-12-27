@@ -231,7 +231,7 @@ pub(super) async fn retained_at(
     {
         return Err(CatalogError::Corrupt("原上传回执与终态不一致"));
     }
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     if terminal.first() == Some(&2) {
         Box::pin(reservation::confirmed_deferred_receipt_at(
             tr, intent, &receipt,
@@ -354,12 +354,12 @@ pub(super) async fn replica_commit_at(
     // Require the exact proof and layout before recognizing that distinction.
     let attempt = reservation::active_file_attempt_at(tr, intent).await?;
     if terminal.first() == Some(&2) {
-        #[cfg(any(test, feature = "hardware-fault-tests"))]
+        #[cfg(feature = "fdb")]
         reservation::confirmed_deferred_member_at(tr, intent, &receipt, attempt.as_ref()).await?;
-        #[cfg(not(any(test, feature = "hardware-fault-tests")))]
+        #[cfg(not(feature = "fdb"))]
         return Err(CatalogError::Incomplete);
     } else {
-        #[cfg(any(test, feature = "hardware-fault-tests"))]
+        #[cfg(feature = "fdb")]
         reservation::DeferredBodySource::require_ordinary_receipt_at(tr, &receipt).await?;
         if attempt.is_some() {
             return Ok(None);

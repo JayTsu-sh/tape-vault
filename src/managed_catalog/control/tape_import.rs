@@ -1892,6 +1892,13 @@ mod tests {
     pub(super) async fn fixture(
         catalog: &ManagedCatalog,
     ) -> (String, ActiveLibraryRoute, PoolRecord) {
+        fixture_with_file_limit(catalog, 200_000).await
+    }
+
+    pub(super) async fn fixture_with_file_limit(
+        catalog: &ManagedCatalog,
+        file_limit: u64,
+    ) -> (String, ActiveLibraryRoute, PoolRecord) {
         let ns = Uuid::new_v4();
         let serial = format!("SIM-INTAKE-{ns}");
         let route = catalog
@@ -1906,7 +1913,7 @@ mod tests {
             id: Uuid::new_v4(),
             library_serial: serial.clone(),
             name: "intake".into(),
-            file_limit: 200_000,
+            file_limit,
             created_at_millis: management::now(),
             policy: PoolPolicy::default(),
             revision: 1,

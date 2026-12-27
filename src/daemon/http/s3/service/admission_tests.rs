@@ -49,6 +49,10 @@ async fn ordinary_put_admission() {
             .method("PUT")
             .uri(format!("/{bucket}/key"))
             .header(header::CONTENT_LENGTH, 1)
+            .header(
+                "x-amz-content-sha256",
+                "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+            )
             .body(Body::from("x"))
             .unwrap()
     };
@@ -88,6 +92,22 @@ async fn ordinary_put_admission() {
     *invalid_replica.uri_mut() = "/replica-not-a-uuid/key".parse().unwrap();
     let mut missing_length = put();
     missing_length.headers_mut().remove(header::CONTENT_LENGTH);
+    let mut absent_sha = put();
+    absent_sha.headers_mut().remove("x-amz-content-sha256");
+    let mut md5_only = put();
+    md5_only.headers_mut().remove("x-amz-content-sha256");
+    md5_only.headers_mut().insert(
+        "content-md5",
+        "ndTkYSaMgDT1yFZOFVxnpg==".parse().unwrap(), // MD5 of "x".
+    );
+    let mut unsigned_sha = put();
+    unsigned_sha
+        .headers_mut()
+        .insert("x-amz-content-sha256", "UNSIGNED-PAYLOAD".parse().unwrap());
+    let mut invalid_sha = put();
+    invalid_sha
+        .headers_mut()
+        .insert("x-amz-content-sha256", "bad".parse().unwrap());
     let mut invalid_digest = put();
     invalid_digest
         .headers_mut()
@@ -125,6 +145,10 @@ async fn ordinary_put_admission() {
         (invalid_bucket, 404, "NoSuchBucket"),
         (invalid_replica, 404, "NoSuchBucket"),
         (missing_length, 411, "MissingContentLength"),
+        (absent_sha, 400, "InvalidDigest"),
+        (md5_only, 400, "InvalidDigest"),
+        (unsigned_sha, 400, "InvalidDigest"),
+        (invalid_sha, 400, "InvalidDigest"),
         (invalid_digest, 400, "InvalidDigest"),
         (unsupported, 501, "NotImplemented"),
         (put_key("a//b"), 400, "InvalidArgument"),
@@ -188,7 +212,7 @@ async fn ordinary_put_admission() {
     // The HTTP/1 server must not solicit a body, even on the deadline path.
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let headers = format!(
-        "PUT /{bucket}/key HTTP/1.1\r\nHost: test\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n"
+        "PUT /{bucket}/key HTTP/1.1\r\nHost: test\r\nContent-Length: 1\r\nx-amz-content-sha256: 2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881\r\nExpect: 100-continue\r\n\r\n"
     );
     let (mut client, server) = connection().await;
     let mut serving = Box::pin(http::serve_connection(
@@ -237,8 +261,9 @@ async fn ordinary_put_admission() {
         router,
         http::ListenerKind::S3,
     ));
-    let complete =
-        format!("PUT /{bucket}/key HTTP/1.1\r\nHost: test\r\nContent-Length: 1\r\n\r\nx");
+    let complete = format!(
+        "PUT /{bucket}/key HTTP/1.1\r\nHost: test\r\nContent-Length: 1\r\nx-amz-content-sha256: 2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881\r\n\r\nx"
+    );
     client.write_all(complete.as_bytes()).await.unwrap();
     assert!(
         timeout(Duration::from_millis(5), &mut serving)

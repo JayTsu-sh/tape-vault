@@ -8,30 +8,26 @@ use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, io, sync::Mutex, time::Duration};
 use tokio::sync::{mpsc, watch};
 
-const MAX_PARTS: usize = 8;
+const MAX_PARTS: usize = crate::managed_catalog::MAX_RANGE_PARTS;
+use crate::managed_catalog::OriginalRangePart as Part;
 const SESSION_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_FRAME: usize = 512 << 10;
 
 type PartSender = mpsc::Sender<Option<Bytes>>;
-
-#[derive(Clone, Debug)]
-struct Part {
-    start: u64,
-    end: u64,
-    digest: [u8; 32],
-}
 
 struct Session {
     parts: Vec<Part>,
     lanes: Arc<Mutex<Vec<Lane>>>,
     stop: watch::Sender<bool>,
     window: Option<UploadWindow>,
+    durable_prefix: u64,
 }
 
 enum Lane {
     Ready(PartSender),
     Receiving,
     Received,
+    Durable,
 }
 
 fn is_stopped(stopped: bool, window: Option<&UploadWindow>) -> bool {
@@ -120,15 +116,36 @@ impl Session {
         total: u64,
         window: Option<UploadWindow>,
     ) -> io::Result<(Self, Body)> {
+        Self::with_prefix_window(parts, total, 0, window)
+    }
+
+    fn with_prefix_window(
+        parts: Vec<Part>,
+        total: u64,
+        durable_prefix: u64,
+        window: Option<UploadWindow>,
+    ) -> io::Result<(Self, Body)> {
         Self::validate(&parts, total)?;
+        if durable_prefix >= total
+            || (durable_prefix != 0 && !parts.iter().any(|part| part.end == durable_prefix))
+        {
+            return Err(invalid_input("原区间持久前缀不同"));
+        }
         let (stop, stopped) = watch::channel(false);
         // An independent one-frame credit for every lane prevents a distant
         // range from consuming the earliest gap's receive credit. The next
         // frame cannot be polled while a lane already holds its credit.
-        let (senders, receivers): (Vec<_>, VecDeque<_>) = (0..parts.len())
-            .map(|_| mpsc::channel(1))
-            .map(|(tx, rx)| (Lane::Ready(tx), rx))
-            .unzip();
+        let mut senders = Vec::with_capacity(parts.len());
+        let mut receivers = VecDeque::new();
+        for part in &parts {
+            if part.end <= durable_prefix {
+                senders.push(Lane::Durable);
+            } else {
+                let (tx, rx) = mpsc::channel(1);
+                senders.push(Lane::Ready(tx));
+                receivers.push_back(rx);
+            }
+        }
         let window_signal = window.as_ref().map(UploadWindow::cancellation);
         let body = Body::from_stream(futures_util::stream::try_unfold(
             (
@@ -174,6 +191,7 @@ impl Session {
                 lanes: Arc::new(Mutex::new(senders)),
                 stop,
                 window,
+                durable_prefix,
             },
             body,
         ))
@@ -197,10 +215,13 @@ impl Session {
                 Lane::Ready(_) => "awaiting",
                 Lane::Receiving => "receiving",
                 Lane::Received => "received",
+                Lane::Durable => "durable",
             };
             json!({"start":part.start,"end":part.end,"status":status,"retry_allowed":lane.retry_allowed(stopped)})
         }).collect();
-        Ok(json!({"status":if stopped {"cancelling"} else {"active"},"parts":parts}))
+        Ok(
+            json!({"status":if stopped {"cancelling"} else {"active"},"parts":parts,"durable_prefix":self.durable_prefix}),
+        )
     }
 
     fn retry_allowed(&self, index: usize) -> bool {
@@ -310,6 +331,24 @@ const MAX_SESSIONS: usize = 4;
 #[derive(Clone, Default)]
 pub(super) struct Registry(Arc<Mutex<HashMap<Uuid, Arc<Upload>>>>);
 
+/// Releases a local slot if the request disappears during FDB registration.
+struct PendingSession {
+    registry: Registry,
+    id: Uuid,
+    registered: bool,
+}
+
+impl Drop for PendingSession {
+    fn drop(&mut self) {
+        if !self.registered
+            && let Ok(mut entries) = self.registry.0.lock()
+            && let Some(upload) = entries.remove(&self.id)
+        {
+            upload.transfer.cancel();
+        }
+    }
+}
+
 struct Upload {
     intent: ActiveFileRequest,
     route: ActiveLibraryRoute,
@@ -414,6 +453,14 @@ pub(super) async fn capabilities(
     )
 }
 
+fn range_plan_error(error: CatalogError) -> Response {
+    if matches!(error.domain(), CatalogError::IdempotencyMismatch) {
+        reply(StatusCode::CONFLICT, json!({"error":"range_plan_mismatch"}))
+    } else {
+        catalog_error(error)
+    }
+}
+
 pub(super) async fn create(
     State(ctx): State<Arc<Context>>,
     Path(serial): Path<String>,
@@ -426,7 +473,11 @@ pub(super) async fn create(
     let Some(budget) = ctx.upload_budget else {
         return unavailable("未启用 FDB writer");
     };
-    if !drive_upload::supports_direct(&intent) || intent.expected_size > budget.download_bytes {
+    if intent.expected_version.is_some()
+        || intent.parent_path != b"/"
+        || !drive_upload::supports_direct(&intent)
+        || intent.expected_size > budget.download_bytes
+    {
         return invalid("区间会话需要支持直写的新根目录文件");
     }
     if header_value(request.headers(), "content-length") != Some("0")
@@ -441,8 +492,20 @@ pub(super) async fn create(
     if let Err(error) = Session::validate(&parts, intent.expected_size) {
         return invalid(&error.to_string());
     }
-    match ctx.catalog.active_upload_progress(&intent, route).await {
-        Ok(ActiveUploadProgress::Ready) => {}
+    if let Err(error) = ctx.catalog.check_range_plan(route, &intent, &parts).await {
+        return range_plan_error(error);
+    }
+    let resume = match ctx.catalog.active_upload_progress(&intent, route).await {
+        Ok(ActiveUploadProgress::Ready) => None,
+        Ok(ActiveUploadProgress::Pending) => {
+            match ctx.catalog.range_resume_target(route, &intent).await {
+                Ok(Some(target)) => Some(target),
+                Ok(None) => {
+                    return reply(StatusCode::CONFLICT, json!({"error":"upload_not_ready"}));
+                }
+                Err(error) => return catalog_error(error),
+            }
+        }
         Ok(ActiveUploadProgress::Terminal(PublishOutcome::AlreadyApplied(version))) => {
             return reply(
                 StatusCode::OK,
@@ -451,7 +514,7 @@ pub(super) async fn create(
         }
         Ok(_) => return reply(StatusCode::CONFLICT, json!({"error":"upload_not_ready"})),
         Err(e) => return catalog_error(e),
-    }
+    };
     let drives = ctx.drives_for_library(&serial);
     if drives.is_empty() {
         return upload::not_dispatched();
@@ -466,11 +529,16 @@ pub(super) async fn create(
         Ok(window) => window,
         Err(error) => return unavailable(&error.to_string()),
     };
-    let (session, body) =
-        match Session::with_window(parts, intent.expected_size, Some(window.clone())) {
-            Ok(value) => value,
-            Err(error) => return invalid(&error.to_string()),
-        };
+    let durable_prefix = resume.as_ref().map_or(0, |target| target.length);
+    let (session, body) = match Session::with_prefix_window(
+        parts,
+        intent.expected_size,
+        durable_prefix,
+        Some(window.clone()),
+    ) {
+        Ok(value) => value,
+        Err(error) => return invalid(&error.to_string()),
+    };
     let id = Uuid::new_v4();
     let upload = Arc::new(Upload {
         intent: intent.clone(),
@@ -495,6 +563,21 @@ pub(super) async fn create(
         }
         entries.insert(id, upload.clone());
     }
+    // Only an admitted session may allocate a persistent plan. Keep the
+    // bounded registry entry while the FDB commit is pending.
+    let mut pending_session = PendingSession {
+        registry: ctx.range_uploads.clone(),
+        id,
+        registered: false,
+    };
+    if let Err(error) = ctx
+        .catalog
+        .remember_range_plan(route, &intent, &upload.transfer.parts)
+        .await
+    {
+        return range_plan_error(error);
+    }
+    pending_session.registered = true;
     // Keep a single original whole-object executor; no range is an independent
     // physical member. The synthetic body preserves the direct transfer path.
     let (mut request_parts, _) = request.into_parts();
@@ -502,12 +585,15 @@ pub(super) async fn create(
     request_parts.headers.remove(MODE);
     request_parts.headers.insert(
         header::CONTENT_LENGTH,
-        intent.expected_size.to_string().parse().expect("数字长度"),
+        (intent.expected_size - durable_prefix)
+            .to_string()
+            .parse()
+            .expect("数字长度"),
     );
     let request = Request::from_parts(request_parts, body);
     tokio::spawn(async move {
         let work = drive_upload::write_range(
-            &ctx, route, intent, request, &drives, budget, permit, window,
+            &ctx, route, intent, request, &drives, budget, permit, window, resume,
         );
         tokio::pin!(work);
         let response = tokio::select! {
@@ -528,7 +614,7 @@ pub(super) async fn create(
     });
     reply(
         StatusCode::ACCEPTED,
-        json!({"mode":PROTOCOL,"session":id,"status":"receiving"}),
+        json!({"mode":PROTOCOL,"session":id,"status":"receiving","durable_prefix":durable_prefix}),
     )
 }
 
@@ -882,6 +968,162 @@ mod tests {
         assert!(stream.next().await.is_none());
         second.await.unwrap().unwrap();
         assert!(session.claim(1).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated FDB; bounded Range plan admission and request retention"]
+    async fn rejected_range_sessions_do_not_allocate_persistent_plans() {
+        use crate::daemon::{
+            drive::DriveHandle, file_service::FileService, runtime::RuntimeContext,
+        };
+        use crate::managed_catalog::{PoolPolicy, PoolRecord, WindowOutcome};
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+        let ns = Uuid::new_v4();
+        let serial = format!("RANGE-SLOTS-{ns}");
+        let route = catalog
+            .init_test_whole_library_route(&serial, ns)
+            .await
+            .unwrap();
+        catalog
+            .claim_active_owner_epoch(&serial, 100)
+            .await
+            .unwrap();
+        let pool = PoolRecord {
+            id: Uuid::new_v4(),
+            library_serial: serial.clone(),
+            name: "range".into(),
+            file_limit: 10,
+            created_at_millis: 1_793_405_000_123,
+            policy: PoolPolicy::default(),
+            revision: 1,
+        };
+        catalog
+            .create_active_pool(&serial, route, 100, &pool)
+            .await
+            .unwrap();
+        let window = catalog.request_window(ns).await.unwrap();
+        let root = std::env::temp_dir().join(format!("range-slots-{ns}"));
+        let (exec, _device) = std::sync::mpsc::channel();
+        let (node, _events) = std::sync::mpsc::channel();
+        let drive = DriveHandle {
+            library: serial.clone(),
+            drive: "range-no-device".into(),
+            context: Arc::new(RuntimeContext {
+                files: FileService::new(root.clone()).unwrap(),
+                status: Arc::new(Mutex::new(Default::default())),
+                exec: Mutex::new(exec),
+                node: Mutex::new(node),
+                client_addrs: Default::default(),
+                wait_timeout: Duration::from_secs(10),
+            }),
+        };
+        let registry = http::DynamicLibraryRegistry::from_static(
+            BTreeMap::from([(serial.clone(), route)]),
+            BTreeMap::new(),
+            vec![drive],
+            Default::default(),
+            Vec::new(),
+            String::new(),
+        );
+        let ctx = owner_context_with_registry(
+            catalog.clone(),
+            registry,
+            HashMap::new(),
+            Some(Default::default()),
+        );
+        let bytes = vec![0; MAX_FRAME];
+        let digest = Sha256::digest(&bytes);
+        let plan = vec![part(0, MAX_FRAME as u64, 0)];
+        let request = |operation: Uuid| {
+            let wire = json!({
+                "version":2,"namespace":ns,"operation":operation,"epoch":window.accepting,
+                "parent":Uuid::new_v4(),"file":Uuid::new_v4(),"previous":null,"barcode":null,
+                "size":MAX_FRAME,"sha256":http::upload::hex(&digest)
+            });
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/v1/fdb/range-uploads/{serial}?pool={}&path={}",
+                    pool.id,
+                    URL_SAFE_NO_PAD.encode(b"/original")
+                ))
+                .header(MODE, PROTOCOL)
+                .header("content-length", 0)
+                .header(
+                    "x-tapers-fdb-write",
+                    URL_SAFE_NO_PAD.encode(wire.to_string()),
+                )
+                .header(
+                    PLAN,
+                    URL_SAFE_NO_PAD.encode(
+                        json!([{"start":0,"end":MAX_FRAME,"sha256":http::upload::hex(&digest)}])
+                            .to_string(),
+                    ),
+                )
+                .body(Body::empty())
+                .unwrap()
+        };
+        for _ in 0..MAX_SESSIONS {
+            let original = upload::parse(&request(Uuid::new_v4()), &serial, route).unwrap();
+            let (transfer, _body) = Session::new(plan.clone(), MAX_FRAME as u64).unwrap();
+            ctx.range_uploads.0.lock().unwrap().insert(
+                Uuid::new_v4(),
+                Arc::new(Upload {
+                    intent: original,
+                    route,
+                    transfer,
+                }),
+            );
+        }
+        for _ in 0..(2 * MAX_SESSIONS) {
+            let rejected = create(
+                State(ctx.clone()),
+                Path(serial.clone()),
+                request(Uuid::new_v4()),
+            )
+            .await;
+            assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        assert_eq!(catalog.fixture_range_plan_count(ns).await.unwrap(), 0);
+        ctx.range_uploads.0.lock().unwrap().clear();
+        let original = upload::parse(&request(Uuid::new_v4()), &serial, route).unwrap();
+        catalog
+            .remember_range_plan(route, &original, &plan)
+            .await
+            .unwrap();
+        assert_eq!(catalog.fixture_range_plan_count(ns).await.unwrap(), 1);
+        assert!(matches!(
+            catalog
+                .rotate_active_request_epoch(ns, &serial, 100, window.accepting)
+                .await
+                .unwrap(),
+            WindowOutcome::Advanced(_)
+        ));
+        assert!(matches!(
+            catalog
+                .advance_active_request_floor(
+                    ns,
+                    &serial,
+                    100,
+                    window.first_retained,
+                    window.accepting + 1
+                )
+                .await
+                .unwrap(),
+            WindowOutcome::Advanced(_)
+        ));
+        assert_eq!(
+            catalog
+                .purge_active_expired_requests(ns, &serial, 100, 1)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(catalog.fixture_range_plan_count(ns).await.unwrap(), 0);
+        drop(ctx);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

@@ -5,6 +5,8 @@ use super::*;
 
 mod checkpoint;
 mod debt;
+mod range_resume;
+pub(in crate::managed_catalog) use range_resume::expired_range_record_keys_at;
 mod segment_proof;
 pub(crate) use checkpoint::{
     RecordedDeferredCheckpoint, SealedDeferredCheckpoint, SettledDeferredCheckpoint,
@@ -13,10 +15,12 @@ pub(in crate::managed_catalog) use checkpoint::{
     deferred_maintenance_retains_ip_at, require_deferred_ip_catchup_at,
     require_deferred_maintenance_history_at, require_history_plan_at,
 };
+pub(in crate::managed_catalog) use debt::occupied_file_count_at;
 pub(crate) use debt::{
     DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember, PublishedDeferredGroup,
 };
 pub(super) use debt::{group_manifest_exists, member_evidence_exists, require_frontier_append_at};
+pub(crate) use range_resume::{MAX_RANGE_PARTS, OriginalRangePart, RangeResumeTarget};
 const SUBTYPE: u8 = 11;
 const DOMAIN: &[u8] = b"tape-rs/durable-body-proof/1";
 
@@ -117,9 +121,10 @@ impl DurableBodyEvidence {
         if intent.volume_id != volume
             || !matches_receipt(intent, &receipt)
             || receipt.owner_epoch != intent.owner_epoch
-            || !intent
-                .expected_size
-                .is_multiple_of(u64::from(admission.block_size))
+            || (!admission.is_deferred()
+                && !intent
+                    .expected_size
+                    .is_multiple_of(u64::from(admission.block_size)))
         {
             return Err(corrupt());
         }
@@ -274,10 +279,13 @@ fn record_key_for_identity(
 #[derive(Clone, Debug)]
 pub(in crate::managed_catalog) struct DeferredBodySource {
     pub(in crate::managed_catalog) receipt: CommitReceipt,
+    /// The original receipt stays immutable when a node publication inherits its body.
+    pub(in crate::managed_catalog) inherited_copy: Option<(Uuid, u64)>,
     pub(in crate::managed_catalog) baseline: ActiveIndexIdentity,
     pub(in crate::managed_catalog) path: String,
     pub(in crate::managed_catalog) block_size: u32,
-    pub(in crate::managed_catalog) extent: Extent,
+    pub(in crate::managed_catalog) partition: char,
+    pub(in crate::managed_catalog) extents: Vec<Extent>,
     pub(in crate::managed_catalog) proof: [u8; 32],
     pub(in crate::managed_catalog) digest_pages: Vec<[u8; 32]>,
 }
@@ -287,16 +295,12 @@ impl DeferredBodySource {
         let admission = &evidence.admission;
         Ok(Self {
             receipt: evidence.receipt.clone(),
+            inherited_copy: None,
             baseline: admission.index,
             path: admission.original.ltfs_path()?,
             block_size: admission.block_size,
-            extent: Extent {
-                partition: admission.partition,
-                start_block: admission.start_block,
-                byte_offset: 0,
-                byte_count: admission.original.expected_size,
-                file_offset: 0,
-            },
+            partition: admission.partition,
+            extents: debt.file.extents.clone(),
             digest_pages: debt.digest_pages.clone(),
             proof: Sha256::new()
                 .chain_update(b"tape-rs/deferred-body-source/1")
@@ -604,15 +608,27 @@ pub(in crate::managed_catalog) async fn deferred_body_source_at(
         .await?
         .ok_or(CatalogError::Incomplete)?;
     saved_debt.validate(&evidence)?;
-    let source = DeferredBodySource::from_evidence(&evidence, &saved_debt)?;
+    let mut source = DeferredBodySource::from_evidence(&evidence, &saved_debt)?;
+    let original = source.copy()?;
+    let mut expected = original.clone();
+    expected.version = copy.version;
     if source.proof != proof
         || source.receipt.file_id != file
-        || source.receipt.copy_id != copy_id
-        || source.copy()? != *copy
+        || expected != *copy
+        || copy.version < original.version
     {
         return Err(CatalogError::Corrupt("延迟正文副本与原持久化证明不同"));
     }
     source.require_publication_at(tr).await?;
+    if copy_id != source.receipt.copy_id {
+        if copy.version <= original.version {
+            return Err(CatalogError::Corrupt("延迟正文继承版本必须推进"));
+        }
+        body_layouts::require_deferred_inheritance_at(tr, &source, copy_id, copy.version).await?;
+        source.inherited_copy = Some((copy_id, copy.version));
+    } else if copy.version != original.version {
+        return Err(CatalogError::Corrupt("延迟正文原副本版本不可变"));
+    }
     Ok(source)
 }
 

@@ -3,6 +3,7 @@ use super::*;
 use crate::daemon::application::replica_member::{Member, MemberError, MemberWriter, RecallPolicy};
 use crate::managed_catalog::{ReplicaFile, ReplicaUpload};
 use crate::replicated_pool::ReplicatedArchive;
+use sha2::Digest;
 use uuid::Uuid;
 
 pub(in crate::daemon) const BASE: &str = "/v1/fdb/replicated-pools";
@@ -50,7 +51,7 @@ async fn admit(
     Path(id): Path<Uuid>,
     request: Request,
 ) -> Response {
-    let Some(budget) = ctx.upload_budget else {
+    let Some(_budget) = ctx.upload_budget else {
         return unavailable("未启用 FDB writer");
     };
     let Ok(_permit) = ctx.admin_requests.clone().try_acquire_owned() else {
@@ -67,11 +68,14 @@ async fn admit(
     let Ok(input) = serde_json::from_slice::<ReplicatedArchive>(&body) else {
         return invalid("多副本原请求 JSON 无效");
     };
-    if input.size > budget.download_bytes {
+    if input.size > crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES {
         return reply(
             StatusCode::PAYLOAD_TOO_LARGE,
             json!({"error":"upload_too_large"}),
         );
+    }
+    if input.size == 0 && input.sha256 != <[u8; 32]>::from(sha2::Sha256::digest([])) {
+        return invalid("空对象 SHA-256 无效");
     }
     match ctx
         .catalog
@@ -156,7 +160,7 @@ pub(in crate::daemon) async fn upload_member(
     Path((id, operation, member)): Path<(Uuid, Uuid, Uuid)>,
     request: Request,
 ) -> Response {
-    let Some(budget) = ctx.upload_budget else {
+    let Some(_budget) = ctx.upload_budget else {
         return unavailable("未启用 FDB writer");
     };
     // Reconcile a possibly lost S4 response before considering this request body.
@@ -181,7 +185,7 @@ pub(in crate::daemon) async fn upload_member(
     if !replica_write::valid_body_headers(&request, planned.spec.size) {
         return invalid("副本上传需要与原请求一致的唯一 Content-Length");
     }
-    if planned.spec.size > budget.download_bytes {
+    if planned.spec.size > crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES {
         return reply(
             StatusCode::PAYLOAD_TOO_LARGE,
             json!({"error":"upload_too_large"}),
@@ -192,13 +196,7 @@ pub(in crate::daemon) async fn upload_member(
     let Some(drive) = drives.iter().find(|drive| drive.library == planned.serial) else {
         return unavailable("原副本写驱不可用");
     };
-    let writer = MemberWriter::new(
-        &ctx.catalog,
-        &routes,
-        &drives,
-        budget,
-        drive.context.wait_timeout,
-    );
+    let writer = MemberWriter::new(&ctx.catalog, &routes, &drives, drive.context.wait_timeout);
     let member = Member {
         parent: id,
         archive: operation,

@@ -479,7 +479,7 @@ ctl fdb rename status /var/lib/tape-client/rename-one
 
 修改/删除节点须提供原逻辑版本；创建要求父目录存在。rename 准备阶段固定两端身份，替换目标须用其原 `--expected-target-version`，与 `--no-replace` 互斥。rename 的 run/status/cancel 从原目录读取作用域，不再附加 `-l/-p`。
 
-S3 客户端也访问同一 FDB 目录：List/HEAD/GET、PutObject 创建/覆盖、DeleteObject 和 RenameObject 统一走此权威。S3 PUT/DELETE 等待磁带提交及 FDB 发布，不把受理当作成功；具体请求和 SDK 配置见 [S3接口](s3.md)。
+S3 客户端也访问同一 FDB 目录：List/HEAD/GET、PutObject 创建/覆盖、DeleteObject 和 RenameObject 统一走此权威。S3 PUT 等待原正文持久证明及 FDB 发布，DELETE 等待索引提交及 FDB 发布，不把受理当作成功；具体请求和 SDK 配置见 [S3接口](s3.md)。
 
 完整文件系统变更 JSON 契约、取消与物理提交边界见 [FoundationDB](foundationdb.md)。顶层 `put/get/delete/copy/list/stat/file-task` 的参数也列在附录中；本节为当前 FDB 部署的推荐持久请求工作流。
 

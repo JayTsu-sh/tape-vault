@@ -55,7 +55,7 @@ pub(in crate::daemon) struct Tracked<'a> {
     error: Mutex<Option<TapeMonitorError>>,
     write_fault: Mutex<Option<WriteFaultObservation>>,
     body: Cell<Option<BodyReadTiming>>,
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     last_write: Cell<Option<Instant>>,
 }
 impl<'a> Tracked<'a> {
@@ -66,7 +66,7 @@ impl<'a> Tracked<'a> {
             error: Mutex::new(None),
             write_fault: Mutex::new(None),
             body: Cell::new(None),
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             last_write: Cell::new(None),
         }
     }
@@ -290,7 +290,7 @@ impl<'a> Tracked<'a> {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     pub fn last_write(&self) -> Option<Instant> {
         self.last_write.get()
     }
@@ -394,7 +394,7 @@ impl ScsiTransport for Tracked<'_> {
         } else {
             result
         };
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         if cdb.first() == Some(&opcode::WRITE_6)
             && result
                 .as_ref()

@@ -71,6 +71,12 @@ pub(super) async fn prepare(
     let Some(size) = value["size"].as_u64() else {
         return invalid("size 无效");
     };
+    if size > crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES {
+        return reply(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({"error":"upload_too_large"}),
+        );
+    }
     let Some(sha) = value["sha256"]
         .as_str()
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -80,6 +86,9 @@ pub(super) async fn prepare(
     let mut digest = [0; 32];
     for (i, byte) in digest.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&sha[i * 2..i * 2 + 2], 16).expect("validated hex");
+    }
+    if size == 0 && digest != <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest([])) {
+        return invalid("空对象 SHA-256 无效");
     }
     let previous = if value["previous"].is_null() {
         None

@@ -77,7 +77,7 @@ pub(in crate::daemon) fn confirmed_response(cdb: &[u8], error: &TapeError) -> bo
 
 type Preflight<'a> = &'a dyn Fn(&[u8]) -> Result<()>;
 
-#[cfg(feature = "hardware-fault-tests")]
+#[cfg(feature = "fdb")]
 struct FixedBodyWriteLane<'a> {
     handle: uuid::Uuid,
     _scope: crate::scsi::transport::GuardedLaneScope<'a>,
@@ -91,9 +91,9 @@ pub(in crate::daemon) struct Guard<'a, F> {
     preflight: Option<Preflight<'a>>,
     lost: Mutex<Option<String>>,
     latch_unit_attention: bool,
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     fixed_body_authority: Option<&'a dyn Fn() -> Result<()>>,
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     fixed_body_lane: Mutex<Option<FixedBodyWriteLane<'a>>>,
 }
 
@@ -106,9 +106,9 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
             preflight: None,
             lost: Mutex::new(None),
             latch_unit_attention: false,
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             fixed_body_authority: None,
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             fixed_body_lane: Mutex::new(None),
         }
     }
@@ -143,7 +143,7 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
     /// checked before the first WRITE and at the next control command. Each
     /// body CDB still checks the original FDB task before and after dispatch.
     /// The transport's per-CDB majority permit and physical PR remain active.
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     pub(in crate::daemon) fn with_fixed_body_authority(
         mut self,
         authority: &'a dyn Fn() -> Result<()>,
@@ -153,7 +153,7 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
     }
 
     fn check(&self) -> Result<()> {
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         if self.fixed_body_authority.is_some() {
             let mut lane = self
                 .fixed_body_lane
@@ -245,7 +245,7 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
         }
     }
 
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     fn is_fixed_body_write(cdb: &[u8], bytes: usize) -> bool {
         use crate::tape::commands::{BATCH_RECORD_BYTES, MAX_BATCH_RECORDS};
         let [crate::scsi::cdb::opcode::WRITE_6, 1, high, mid, low, 0] = cdb else {
@@ -255,7 +255,7 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
         (1..=MAX_BATCH_RECORDS).contains(&records) && bytes == records * BATCH_RECORD_BYTES
     }
 
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     fn invoke_fixed_body_write(
         &self,
         cdb: &[u8],
@@ -441,7 +441,7 @@ impl<F: Fn() -> Result<()>> ScsiTransport for Guard<'_, F> {
         self.invoke(cdb, || self.inner.execute_read(cdb, data, timeout))
     }
     fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         if let Some(task) = self.fixed_body_authority
             && self.inner.execution_guard().is_some()
             && Self::is_fixed_body_write(cdb, data.len())
@@ -504,7 +504,7 @@ mod tests {
     use crate::error::TapeError;
     use crate::scsi::device::ScsiResult;
 
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     #[test]
     fn managed_fixed_write_checks_original_task_per_cdb_and_pr_at_boundaries() {
         use crate::daemon::executor::monitor::Tracked;

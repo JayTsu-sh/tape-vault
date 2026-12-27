@@ -428,7 +428,22 @@ pub(super) async fn require_published_at(
     Ok(())
 }
 
+async fn verify_large_checkpoint_pages(
+    catalog: &ManagedCatalog,
+    members: &[(DurableBodyEvidence, IndexDebt)],
+) -> Result<()> {
+    for (proof, debt) in members {
+        if proof.receipt.size > MAX_UPLOAD_DIGEST_BYTES {
+            let source = DeferredBodySource::from_evidence(proof, debt)?;
+            let (binding, _) = body_layouts::CopyLayoutBinding::from_deferred(&source)?;
+            body_layouts::paged_digests::verify(catalog, &binding).await?;
+        }
+    }
+    Ok(())
+}
+
 impl ManagedCatalog {
+    #[cfg(test)]
     async fn seal_deferred_full_checkpoint(
         &self,
         intent: &ActiveFileIntent,
@@ -436,6 +451,36 @@ impl ManagedCatalog {
         writer_epoch: u64,
         prepared: &PreparedDeferredCheckpoint,
     ) -> Result<SealedDeferredCheckpoint> {
+        self.seal_deferred_full_checkpoint_with_admission(
+            intent,
+            route,
+            writer_epoch,
+            prepared,
+            || true,
+        )
+        .await?
+        .ok_or(CatalogError::Incomplete)
+    }
+
+    async fn seal_deferred_full_checkpoint_with_admission(
+        &self,
+        intent: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        prepared: &PreparedDeferredCheckpoint,
+        mut admit: impl FnMut() -> bool,
+    ) -> Result<Option<SealedDeferredCheckpoint>> {
+        // The large-object pages are immutable across short verification
+        // transactions. Recheck the original group below in the actual seal
+        // transaction before issuing the first physical checkpoint command.
+        if intent.expected_size > MAX_UPLOAD_DIGEST_BYTES {
+            let tr = self.db.create_trx()?;
+            let (members, _) = checkpoint_common::load_at(&tr, intent)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            drop(tr);
+            verify_large_checkpoint_pages(self, &members).await?;
+        }
         let tr = self.db.create_trx()?;
         let (members, _) = checkpoint_common::load_at(&tr, intent)
             .await?
@@ -449,12 +494,17 @@ impl ManagedCatalog {
                 return Err(CatalogError::Corrupt("原延迟索引检查点计划不可替换"));
             }
         } else {
+            // Re-arbitrate after reconstruction, immutable page verification,
+            // and original authority checks, immediately before a new seal.
+            if !admit() {
+                return Ok(None);
+            }
             tr.set(&key, &raw);
         }
         tr.commit().await.map_err(foundationdb::FdbError::from)?;
-        Ok(SealedDeferredCheckpoint {
+        Ok(Some(SealedDeferredCheckpoint {
             prepared: prepared.clone(),
-        })
+        }))
     }
 
     async fn load_deferred_full_checkpoint(
@@ -679,11 +729,11 @@ impl ManagedCatalog {
                 &intent.library_serial,
                 description.base.into(),
                 &history,
-                members.len() as u64,
+                members.iter().map(|(_, debt)| debt.added_files()).sum(),
             )
             .await?;
             if has_frontier {
-                super::debt::retire_frontier_at(&tr, &members[0].0.admission.original);
+                super::debt::retire_frontier_at(&tr, &members[0].0.admission.original).await?;
             }
             // Retire every exact original reservation in the same transaction
             // as the group physical history, never a successful prefix.
@@ -754,6 +804,36 @@ impl ManagedCatalog {
         ActiveIndexIdentity,
         Option<crate::ltfs::volume::CleanDeferredWitness>,
     )> {
+        self.checkpoint_continuous_deferred_body_with_admission(
+            intent,
+            route,
+            writer_epoch,
+            reservation,
+            volume,
+            dp_only,
+            || true,
+        )
+        .await?
+        .ok_or(crate::error::TapeError::ReadIntegrity(
+            "原延迟索引维护准入不符",
+        ))
+    }
+
+    pub(crate) async fn checkpoint_continuous_deferred_body_with_admission(
+        &self,
+        intent: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        reservation: ReservationKey,
+        volume: &mut LtfsVolume<'_>,
+        dp_only: bool,
+        mut admit: impl FnMut() -> bool,
+    ) -> crate::error::Result<
+        Option<(
+            ActiveIndexIdentity,
+            Option<crate::ltfs::volume::CleanDeferredWitness>,
+        )>,
+    > {
         #[cfg(not(test))]
         if volume.guarded_execution().is_none() {
             return Err(crate::error::TapeError::Refused {
@@ -765,6 +845,9 @@ impl ManagedCatalog {
             .load_deferred_full_checkpoint(intent, route, writer_epoch, reservation)
             .await
             .map_err(catalog)?;
+        if stored.is_none() && !admit() {
+            return Ok(None);
+        }
         let prepared = if let Some(plan) = stored {
             let updates_ip = plan.updates_ip();
             volume.prepare_deferred_checkpoint(plan.update_time, plan.dp.incremental, updates_ip)?
@@ -774,17 +857,26 @@ impl ManagedCatalog {
                 dp_only,
             )?
         };
-        let sealed = self
-            .seal_deferred_full_checkpoint(intent, route, writer_epoch, &prepared)
+        let Some(sealed) = self
+            .seal_deferred_full_checkpoint_with_admission(
+                intent,
+                route,
+                writer_epoch,
+                &prepared,
+                &mut admit,
+            )
             .await
-            .map_err(catalog)?;
+            .map_err(catalog)?
+        else {
+            return Ok(None);
+        };
         let receipt = volume.commit_continuous_deferred_checkpoint(&sealed)?;
         let settled = self
             .settle_deferred_checkpoint(intent, route, writer_epoch, &receipt)
             .await
             .map_err(catalog)?;
         let witness = volume.finish_deferred_checkpoint(&settled)?;
-        Ok((settled.description().dp.into(), witness))
+        Ok(Some((settled.description().dp.into(), witness)))
     }
 
     /// Recover a single published original attempt via a fresh, specialized
@@ -797,6 +889,34 @@ impl ManagedCatalog {
         reservation: ReservationKey,
         device: &dyn crate::scsi::transport::ScsiTransport,
     ) -> crate::error::Result<ActiveIndexIdentity> {
+        self.checkpoint_published_deferred_body_with_admission(
+            intent,
+            route,
+            writer_epoch,
+            reservation,
+            device,
+            false,
+            || true,
+        )
+        .await?
+        .ok_or(crate::error::TapeError::ReadIntegrity(
+            "原延迟索引维护准入不符",
+        ))
+    }
+
+    /// Ordinary idle reconstruction retains the physical IP baseline. An
+    /// existing sealed plan and unpublished original recovery keep their
+    /// original contract regardless of the current policy.
+    pub(crate) async fn checkpoint_published_deferred_body_with_admission(
+        &self,
+        intent: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        reservation: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        dp_only: bool,
+        mut admit: impl FnMut() -> bool,
+    ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
         #[cfg(not(test))]
         if device.execution_guard().is_none() {
             return Err(crate::error::TapeError::Refused {
@@ -821,7 +941,7 @@ impl ManagedCatalog {
                     .map_err(catalog)?;
                 drop(tr);
                 return Err(crate::error::TapeError::RecoveryRestricted {
-                    reason: interrupted::inspect(&pending, reservation, device)?,
+                    reason: interrupted::inspect(self, &pending, reservation, device)?,
                 });
             };
             if let Some(pending) =
@@ -831,7 +951,7 @@ impl ManagedCatalog {
             {
                 drop(tr);
                 return Err(crate::error::TapeError::RecoveryRestricted {
-                    reason: interrupted::inspect(&pending, reservation, device)?,
+                    reason: interrupted::inspect(self, &pending, reservation, device)?,
                 });
             }
             let raw = tr
@@ -874,6 +994,12 @@ impl ManagedCatalog {
             }
             (members, plan, published)
         };
+        verify_large_checkpoint_pages(self, &members)
+            .await
+            .map_err(catalog)?;
+        if plan.is_none() && published && !admit() {
+            return Ok(None);
+        }
         let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
         let current = volume.verified_deferred_recovery_index_construct()?;
         let receipt = if plan.as_ref().is_some_and(|plan| plan.dp == current) {
@@ -926,7 +1052,11 @@ impl ManagedCatalog {
                 }
             }
             let input = checkpoint_common::recover_members(&member_refs(&members), &mut volume)?;
-            volume.restore_deferred_body(input)?;
+            if !volume.restore_deferred_body_with_admission(input, || {
+                plan.is_some() || !published || admit()
+            })? {
+                return Ok(None);
+            }
             if !published {
                 for group in checkpoint_common::groups(&members) {
                     let tr = self
@@ -955,13 +1085,27 @@ impl ManagedCatalog {
                     plan.dp.incremental,
                     updates_ip,
                 )?
+            } else if dp_only && published {
+                volume.prepare_periodic_deferred_checkpoint(
+                    crate::ltfs::label::ltfs_time_now(),
+                    true,
+                )?
             } else {
                 volume.prepare_deferred_full_checkpoint(crate::ltfs::label::ltfs_time_now())?
             };
-            let sealed = self
-                .seal_deferred_full_checkpoint(intent, route, writer_epoch, &prepared)
+            let Some(sealed) = self
+                .seal_deferred_full_checkpoint_with_admission(
+                    intent,
+                    route,
+                    writer_epoch,
+                    &prepared,
+                    || !published || admit(),
+                )
                 .await
-                .map_err(catalog)?;
+                .map_err(catalog)?
+            else {
+                return Ok(None);
+            };
             volume.commit_sealed_deferred_checkpoint(&sealed)?
         };
         let settled = self
@@ -969,7 +1113,7 @@ impl ManagedCatalog {
             .await
             .map_err(catalog)?;
         volume.finish_deferred_checkpoint(&settled)?;
-        Ok(settled.description().dp.into())
+        Ok(Some(settled.description().dp.into()))
     }
 }
 

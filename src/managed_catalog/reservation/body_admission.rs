@@ -8,25 +8,34 @@ use crate::ltfs::volume::{BodyBatchStart, LtfsVolume};
 
 const SUBTYPE: u8 = 10;
 const FRONTIER_SUBTYPE: u8 = 17;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 mod durable;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) mod shared_records;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) use durable::{
     DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember, PublishedDeferredGroup,
     RecordedDeferredCheckpoint, SealedDeferredCheckpoint, SettledDeferredCheckpoint,
 };
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use durable::{
     DeferredBodySource, confirmed_deferred_member_at, confirmed_deferred_receipt_at,
     deferred_body_source_at,
 };
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use durable::{
     deferred_maintenance_retains_ip_at, require_deferred_ip_catchup_at,
     require_deferred_maintenance_history_at, require_history_plan_at,
 };
+
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) use durable::occupied_file_count_at;
+
+#[cfg(feature = "fdb")]
+pub(crate) use durable::{MAX_RANGE_PARTS, OriginalRangePart, RangeResumeTarget};
+
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) use durable::expired_range_record_keys_at;
 
 #[derive(Clone, Debug)]
 pub(crate) struct BodyAppendAdmission {
@@ -43,6 +52,7 @@ pub(crate) struct BodyAppendAdmission {
     grouped: bool,
     paged_group: bool,
     frontier_group: bool,
+    sequence: Option<u8>,
 }
 
 /// A successful guarded append whose exact original range and receipt match.
@@ -71,7 +81,8 @@ fn validate_body_start(
         || index.generation.checked_add(1) != Some(intent.volume_generation)
         || start.partition != index.location.partition
         || start.block <= index.location.start_block
-        || start.block_size as usize != crate::tape::commands::BATCH_RECORD_BYTES
+        || start.block_size == 0
+        || start.block_size as usize > crate::tape::commands::SCSI_6_TRANSFER_MAX
         || start.reservation.0 == 0
     {
         return Err(CatalogError::Invalid("正文准入与原预约或介质基线不符"));
@@ -81,9 +92,13 @@ fn validate_body_start(
 
 impl BodyAppendAdmission {
     pub(crate) fn eligible(intent: &ActiveFileIntent) -> bool {
-        volume_write_binding::is_drive_epoch(intent.owner_epoch)
+        intent.expected_size != 0
             && intent.expected_version.is_none()
-            && intent.expected_size != 0
+            && Self::eligible_deferred(intent)
+    }
+
+    pub(crate) fn eligible_deferred(intent: &ActiveFileIntent) -> bool {
+        volume_write_binding::is_drive_epoch(intent.owner_epoch)
             && matches!(intent.expected_digest, ContentDigest::Sha256(_))
     }
 
@@ -93,9 +108,20 @@ impl BodyAppendAdmission {
         start: &BodyBatchStart,
         intent: &ActiveFileIntent,
     ) -> Result<Self> {
-        if !Self::eligible(intent) {
+        if !Self::eligible(intent)
+            || start.block_size as usize != crate::tape::commands::BATCH_RECORD_BYTES
+        {
             return Err(CatalogError::Invalid("正文准入与原预约或介质基线不符"));
         }
+        Self::new_inner(route, batch, start, intent)
+    }
+
+    fn new_inner(
+        route: ActiveLibraryRoute,
+        batch: Uuid,
+        start: &BodyBatchStart,
+        intent: &ActiveFileIntent,
+    ) -> Result<Self> {
         let index = validate_body_start(route, batch, start, intent)?;
         let end_block = start
             .block
@@ -118,33 +144,34 @@ impl BodyAppendAdmission {
             grouped: false,
             paged_group: false,
             frontier_group: false,
+            sequence: None,
         })
     }
 
-    /// Experimental aligned single-file admission. The different persisted
+    /// Deferred single-file admission. The different persisted
     /// version is written in the original reservation transaction before WRITE.
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn new_deferred(
         route: ActiveLibraryRoute,
         batch: Uuid,
         start: &BodyBatchStart,
         intent: &ActiveFileIntent,
     ) -> Result<Self> {
-        if intent.expected_size > crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
-            || !intent
-                .expected_size
-                .is_multiple_of(u64::from(start.block_size.max(1)))
+        if !Self::eligible_deferred(intent)
+            || intent.expected_size > crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES
+            || (intent.expected_size == 0
+                && intent.expected_digest != ContentDigest::Sha256(sha2::Sha256::digest([]).into()))
         {
-            return Err(CatalogError::Invalid("延迟索引正文长度或记录对齐无效"));
+            return Err(CatalogError::Invalid("延迟索引正文长度或摘要无效"));
         }
-        let mut admission = Self::new(route, batch, start, intent)?;
+        let mut admission = Self::new_inner(route, batch, start, intent)?;
         admission.deferred_index = true;
         Ok(admission)
     }
 
     /// Group admission requires an immutable membership manifest, even when
     /// only one body is ready. Legacy singleton source proof remains readable.
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn new_deferred_group(
         route: ActiveLibraryRoute,
         batch: Uuid,
@@ -157,7 +184,7 @@ impl BodyAppendAdmission {
     }
 
     /// Explicit opt-in for the expanded, authoritative paged protocol.
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn new_deferred_paged_group(
         route: ActiveLibraryRoute,
         batch: Uuid,
@@ -169,7 +196,7 @@ impl BodyAppendAdmission {
         Ok(admission)
     }
 
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn new_deferred_frontier_group(
         route: ActiveLibraryRoute,
         batch: Uuid,
@@ -181,17 +208,42 @@ impl BodyAppendAdmission {
         Ok(admission)
     }
 
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    /// A persisted sequence distinguishes stationary empty members sharing
+    /// the same physical start block. Existing admission versions remain readable.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn new_ordered_deferred_group(
+        route: ActiveLibraryRoute,
+        batch: Uuid,
+        start: &BodyBatchStart,
+        intent: &ActiveFileIntent,
+        sequence: usize,
+        frontier: bool,
+    ) -> Result<Self> {
+        if sequence >= MAX_DEFERRED_GROUP_FILES {
+            return Err(CatalogError::Invalid("原延迟正文成员顺序超限"));
+        }
+        let mut admission = Self::new_deferred_group(route, batch, start, intent)?;
+        admission.sequence = Some(sequence as u8);
+        admission.frontier_group = frontier;
+        Ok(admission)
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) fn sequence(&self) -> Option<usize> {
+        self.sequence.map(usize::from)
+    }
+
+    #[cfg(feature = "fdb")]
     pub(super) fn is_grouped(&self) -> bool {
         self.grouped
     }
 
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn is_paged_group(&self) -> bool {
         self.paged_group
     }
 
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn group_file_limit(&self) -> usize {
         if self.paged_group {
             MAX_PAGED_GROUP_FILES
@@ -204,18 +256,20 @@ impl BodyAppendAdmission {
         self.deferred_index
     }
 
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn end_block(&self) -> u64 {
         self.end_block
     }
 
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
-    pub(super) fn original(&self) -> &ActiveFileIntent {
+    #[cfg(feature = "fdb")]
+    pub(crate) fn original(&self) -> &ActiveFileIntent {
         &self.original
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut value = vec![if self.frontier_group {
+        let mut value = vec![if self.sequence.is_some() {
+            if self.frontier_group { 7 } else { 6 }
+        } else if self.frontier_group {
             5
         } else if self.paged_group {
             4
@@ -234,6 +288,9 @@ impl BodyAppendAdmission {
         value.extend_from_slice(&self.start_block.to_be_bytes());
         value.extend_from_slice(&self.end_block.to_be_bytes());
         value.extend_from_slice(&self.reservation.0.to_be_bytes());
+        if let Some(sequence) = self.sequence {
+            value.push(sequence);
+        }
         // The existing reservation encoding binds the complete physical and
         // logical identity, independent of the quota permit assigned by FDB.
         value.extend_from_slice(&encode(&self.original, 0));
@@ -252,18 +309,22 @@ impl BodyAppendAdmission {
     fn decode(bytes: &[u8], namespace: Uuid, request_epoch: u64, operation: Uuid) -> Result<Self> {
         // Version 1: version, batch, 73-byte active route, 50-byte
         // index identity, partition, block size, start/end, reservation.
-        const HEADER: usize = 169;
+        let header = if matches!(bytes.first(), Some(6 | 7)) {
+            170
+        } else {
+            169
+        };
         let corrupt = || CatalogError::Corrupt("原正文准入记录身份或范围");
         let payload_end = match bytes.first() {
             Some(1) => bytes.len(),
-            Some(2 | 3 | 4 | 5) => bytes.len().checked_sub(32).ok_or_else(corrupt)?,
+            Some(2 | 3 | 4 | 5 | 6 | 7) => bytes.len().checked_sub(32).ok_or_else(corrupt)?,
             _ => return Err(corrupt()),
         };
-        if !(HEADER + 33..=HEADER + 8192).contains(&payload_end) {
+        if !(header + 33..=header + 8192).contains(&payload_end) {
             return Err(corrupt());
         }
         let (original, permit) = decode(
-            &bytes[HEADER..payload_end],
+            &bytes[header..payload_end],
             namespace,
             request_epoch,
             operation,
@@ -291,14 +352,23 @@ impl BodyAppendAdmission {
         };
         let admission = match bytes[0] {
             1 => Self::new(route, batch, &start, &original),
-            #[cfg(any(test, feature = "hardware-fault-tests"))]
+            #[cfg(feature = "fdb")]
             2 => Self::new_deferred(route, batch, &start, &original),
-            #[cfg(any(test, feature = "hardware-fault-tests"))]
+            #[cfg(feature = "fdb")]
             3 => Self::new_deferred_group(route, batch, &start, &original),
-            #[cfg(any(test, feature = "hardware-fault-tests"))]
+            #[cfg(feature = "fdb")]
             4 => Self::new_deferred_paged_group(route, batch, &start, &original),
-            #[cfg(any(test, feature = "hardware-fault-tests"))]
+            #[cfg(feature = "fdb")]
             5 => Self::new_deferred_frontier_group(route, batch, &start, &original),
+            #[cfg(feature = "fdb")]
+            6 | 7 => Self::new_ordered_deferred_group(
+                route,
+                batch,
+                &start,
+                &original,
+                usize::from(bytes[169]),
+                bytes[0] == 7,
+            ),
             _ => return Err(corrupt()),
         }
         .map_err(|_| corrupt())?;
@@ -359,7 +429,11 @@ impl BodyAppendAdmission {
             || volume.append_position() != self.end_block
             || volume.block_size() != self.block_size
             || file.length != intent.expected_size
-            || file.extents.as_slice() != [expected]
+            || if intent.expected_size == 0 {
+                !file.extents.is_empty()
+            } else {
+                file.extents.as_slice() != [expected]
+            }
             || digest != intent.expected_digest
         {
             return Err(TapeError::Catalog(
@@ -378,15 +452,15 @@ impl BodyAppendAdmission {
     }
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) const MAX_DEFERRED_GROUP_FILES: usize = 16;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 const MAX_PAGED_GROUP_FILES: usize = 17;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) const MAX_DEFERRED_GROUP_BYTES: u64 = 64 << 30;
 
 /// Validate the common physical group and exact consecutive member ranges.
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) fn validate_ordered_group(members: &[&BodyAppendAdmission]) -> Result<()> {
     let invalid = || CatalogError::Invalid("原延迟正文组成员、范围或执行身份不同");
     let original = members.first().ok_or_else(invalid)?;
@@ -399,7 +473,7 @@ pub(super) fn validate_ordered_group(members: &[&BodyAppendAdmission]) -> Result
     let mut file_ids = std::collections::HashSet::new();
     let mut paths = std::collections::HashSet::new();
     let mut ltfs_paths = std::collections::HashSet::new();
-    for member in members {
+    for (offset, member) in members.iter().enumerate() {
         let intent = &member.original;
         if member.batch != original.batch
             || member.route != original.route
@@ -408,6 +482,7 @@ pub(super) fn validate_ordered_group(members: &[&BodyAppendAdmission]) -> Result
             || member.partition != original.partition
             || member.block_size != original.block_size
             || member.start_block != end
+            || member.sequence() != original.sequence().map(|sequence| sequence + offset)
             || intent.namespace != original.original.namespace
             || intent.library_serial != original.original.library_serial
             || intent.volume_scan_id != original.original.volume_scan_id
@@ -418,7 +493,7 @@ pub(super) fn validate_ordered_group(members: &[&BodyAppendAdmission]) -> Result
             || member.paged_group != original.paged_group
             || member.deferred_index != original.deferred_index
             || (members.len() > 1 && !member.is_grouped())
-            || intent.expected_size > crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
+            || intent.expected_size > crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES
             || !original_ids.insert((intent.request_epoch, intent.operation_id))
             || !file_ids.insert(intent.file_id)
             || !paths.insert((intent.parent, intent.name.as_slice()))
@@ -431,7 +506,7 @@ pub(super) fn validate_ordered_group(members: &[&BodyAppendAdmission]) -> Result
             .ok_or_else(invalid)?;
         end = member.end_block;
     }
-    if bytes > MAX_DEFERRED_GROUP_BYTES {
+    if members.len() > 1 && bytes > MAX_DEFERRED_GROUP_BYTES {
         return Err(invalid());
     }
     Ok(())
@@ -503,7 +578,7 @@ pub(in crate::managed_catalog) async fn require_no_deferred_at(
     }
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 impl ManagedCatalog {
     /// Discover the first original member of the deferred volume group under
     /// the current writer authority. Physical order determines its leader.
@@ -550,7 +625,7 @@ impl ManagedCatalog {
         if group.len() == 1 && !group[0].is_deferred() {
             return Ok(None);
         }
-        group.sort_by_key(|member| member.start_block);
+        sort_volume_members(&mut group)?;
         validate_volume_groups(&group)?;
         for member in &group {
             let intent = &member.original;
@@ -572,7 +647,7 @@ fn record_key(intent: &ActiveFileIntent) -> Vec<u8> {
     out
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 async fn deferred_volume_rows(
     tr: &Transaction,
     intent: &ActiveFileIntent,
@@ -595,28 +670,51 @@ async fn deferred_volume_rows(
         }
         group.push(admission);
     }
-    group.sort_by_key(|member| member.start_block);
+    sort_volume_members(&mut group)?;
     if !group.is_empty() {
         validate_volume_groups(&group)?;
     }
     Ok(group)
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
+fn sort_volume_members(group: &mut [BodyAppendAdmission]) -> Result<()> {
+    if group.iter().any(|member| member.sequence.is_some()) {
+        group.sort_by_key(|member| member.sequence);
+        if group
+            .iter()
+            .enumerate()
+            .any(|(index, member)| member.sequence() != Some(index))
+        {
+            return Err(CatalogError::Corrupt("原延迟正文成员顺序不同"));
+        }
+    } else {
+        group.sort_by_key(|member| member.start_block);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "fdb")]
 fn validate_volume_groups(group: &[BodyAppendAdmission]) -> Result<()> {
     let Some(first) = group.first() else {
         return Ok(());
     };
-    let split = group
-        .iter()
-        .position(|member| member.batch != first.batch)
-        .unwrap_or(group.len());
-    validate_ordered_group(&group[..split].iter().collect::<Vec<_>>())?;
-    if split < group.len() {
-        let next = &group[split];
-        validate_ordered_group(&group[split..].iter().collect::<Vec<_>>())?;
-        if !first.frontier_group
-            || !next.frontier_group
+    if first.sequence.is_some()
+        && group
+            .iter()
+            .enumerate()
+            .any(|(index, member)| member.sequence() != Some(index))
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    let mut prior_end = first.start_block;
+    let mut batches = std::collections::HashSet::new();
+    let groups = group.chunk_by(|a, b| a.batch == b.batch);
+    for members in groups {
+        let next = &members[0];
+        validate_ordered_group(&members.iter().collect::<Vec<_>>())?;
+        if !batches.insert(next.batch)
+            || (next.batch != first.batch && (!first.frontier_group || !next.frontier_group))
             || first.route != next.route
             || first.index != next.index
             || first.reservation != next.reservation
@@ -626,22 +724,29 @@ fn validate_volume_groups(group: &[BodyAppendAdmission]) -> Result<()> {
             || first.original.volume_scan_id != next.original.volume_scan_id
             || first.original.library_serial != next.original.library_serial
             || first.original.pool_id != next.original.pool_id
-            || group[split - 1].end_block != next.start_block
-            || group.len() > MAX_DEFERRED_GROUP_FILES
+            || first.original.namespace != next.original.namespace
+            || prior_end != next.start_block
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        prior_end = members.last().unwrap().end_block;
+    }
+    if batches.len() > 1
+        && (group.len() > MAX_DEFERRED_GROUP_FILES
             || group
                 .iter()
                 .try_fold(0u64, |sum, member| {
                     sum.checked_add(member.original.expected_size)
                 })
                 .is_none_or(|sum| sum > MAX_DEFERRED_GROUP_BYTES)
-        {
-            return Err(CatalogError::PoolBusy);
-        }
+            || (first.sequence.is_none() && batches.len() > 2))
+    {
+        return Err(CatalogError::PoolBusy);
     }
     Ok(())
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 async fn deferred_group_rows(
     tr: &Transaction,
     intent: &ActiveFileIntent,
@@ -663,7 +768,7 @@ async fn deferred_group_rows(
     Ok(all)
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 fn admission_group_matches(
     actual: &[BodyAppendAdmission],
     expected: &[&BodyAppendAdmission],
@@ -675,7 +780,7 @@ fn admission_group_matches(
             .all(|(left, right)| left.encode() == right.encode())
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) async fn require_exact_group_at(
     tr: &Transaction,
     expected: &[&BodyAppendAdmission],
@@ -689,7 +794,7 @@ pub(super) async fn require_exact_group_at(
     Ok(())
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) async fn require_frontier_append_tail_at(
     tr: &Transaction,
     expected: &[&BodyAppendAdmission],
@@ -710,7 +815,7 @@ pub(super) async fn require_frontier_append_tail_at(
     .await
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) async fn require_checkpoint_groups_at(
     tr: &Transaction,
     expected: &[Vec<&BodyAppendAdmission>],
@@ -729,7 +834,7 @@ pub(super) async fn require_checkpoint_groups_at(
     Ok(())
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) async fn require_initial_group_at(
     tr: &Transaction,
     expected: &[&BodyAppendAdmission],
@@ -775,7 +880,7 @@ pub(super) async fn require_initial_group_at(
 
 /// A rolling extension requires the entire original open group, with no
 /// already registered durable proof or immutable member manifest.
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) async fn require_open_group_at(
     tr: &Transaction,
     previous: &[&BodyAppendAdmission],
@@ -786,7 +891,7 @@ pub(super) async fn require_open_group_at(
 
 /// The current volume generation may contain only the original members of
 /// this open deferred group, never ordinary or upgraded reservations.
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(super) async fn group_reservations_match(
     tr: &Transaction,
     intent: &ActiveFileIntent,
@@ -841,7 +946,7 @@ pub(super) async fn require_available(
     admission: Option<&BodyAppendAdmission>,
     replay: bool,
 ) -> Result<()> {
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     if let Some(candidate) = admission.filter(|candidate| candidate.is_grouped()) {
         let group = deferred_group_rows(tr, intent).await?;
         if replay {
@@ -1014,7 +1119,7 @@ mod tests {
     fn deferred_admission_version_cannot_be_reinterpreted_as_ordinary() {
         let (mut intent, route, start) = original();
         let batch = Uuid::new_v4();
-        assert!(BodyAppendAdmission::new_deferred(route, batch, &start, &intent).is_err());
+        assert!(BodyAppendAdmission::new_deferred(route, batch, &start, &intent).is_ok());
         intent.expected_size = u64::from(start.block_size);
         let deferred = BodyAppendAdmission::new_deferred(route, batch, &start, &intent).unwrap();
         let ordinary = BodyAppendAdmission::new(route, batch, &start, &intent).unwrap();
@@ -1164,10 +1269,12 @@ mod tests {
         }
         let mut oversize = intent;
         oversize.expected_size = crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES + 524_288;
-        assert!(BodyAppendAdmission::new_deferred_group(route, batch, &start, &oversize).is_err());
-        assert!(
-            BodyAppendAdmission::new_deferred_paged_group(route, batch, &start, &oversize).is_err()
-        );
+        let large =
+            BodyAppendAdmission::new_deferred_group(route, batch, &start, &oversize).unwrap();
+        assert!(validate_ordered_group(&[&large]).is_ok());
+        let paged =
+            BodyAppendAdmission::new_deferred_paged_group(route, batch, &start, &oversize).unwrap();
+        assert!(validate_ordered_group(&[&paged]).is_ok());
     }
 
     #[test]

@@ -13,10 +13,32 @@ impl LtfsVolume<'_> {
         key: ReservationKey,
         start: u64,
         length: u64,
+        consume: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let block_size = u64::from(self.block_size);
+        let records = length.div_ceil(block_size);
+        self.inspect_body_records(
+            baseline,
+            key,
+            start,
+            records,
+            (0..records).map(|record| (length - record * block_size).min(block_size) as usize),
+            consume,
+        )
+    }
+
+    /// The group supplies exact record lengths from its immutable admissions.
+    /// Short records at member boundaries never stand for padded full blocks.
+    pub(crate) fn inspect_body_records(
+        &self,
+        baseline: crate::managed_catalog::ActiveIndexIdentity,
+        key: ReservationKey,
+        start: u64,
+        records: u64,
+        mut lengths: impl Iterator<Item = usize>,
         mut consume: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         let refuse = || TapeError::ReadIntegrity("续传前缀的执行权、物理基线或实际尾部不一致");
-        let records = length.div_ceil(u64::from(self.block_size));
         let end = start.checked_add(records).ok_or_else(refuse)?;
         let (_, _, medium, lane) = self.deferred_mount.ok_or_else(refuse)?;
         let guard = self.device.execution_guard().ok_or_else(refuse)?;
@@ -45,7 +67,6 @@ impl LtfsVolume<'_> {
             || self.recovery.dp.eod != end
             || self.p1_write_head != end
             || last.end_block.checked_add(1) != Some(start)
-            || self.block_size as usize != crate::tape::commands::BATCH_RECORD_BYTES
             || !self.index.unknown_elements.is_empty()
             || self
                 .index
@@ -75,18 +96,191 @@ impl LtfsVolume<'_> {
         self.drive.deferred_position(1, start)?;
         let mut block = crate::scsi::buffer::TransferBuffer::try_new(self.block_size as usize)
             .map_err(|_| TapeError::NotReady("无法分配前缀核验缓冲".into()))?;
-        let mut remaining = length;
         for record in start..end {
-            let used = remaining.min(u64::from(self.block_size)) as usize;
+            let used = lengths
+                .next()
+                .filter(|used| *used > 0 && *used <= self.block_size as usize)
+                .ok_or_else(refuse)?;
             self.drive
                 .deferred_read_record(&mut block.as_mut_slice()[..used])?;
             self.drive.deferred_position(1, record + 1)?;
             consume(&block.as_slice()[..used])?;
-            remaining -= used as u64;
+        }
+        if lengths.next().is_some() {
+            return Err(refuse());
         }
         self.drive.deferred_locate(1, None)?;
         self.drive.deferred_position(1, end)?;
         verify()
+    }
+
+    /// The original plan and readback establish the exact prefix. This
+    /// barrier confirms its durability without creating a writable session.
+    pub(crate) fn persist_recovered_range_prefix(
+        &self,
+        key: ReservationKey,
+        end: u64,
+    ) -> Result<SharedBodyEnd> {
+        let refuse = || TapeError::ReadIntegrity("原区间前缀持久性执行权不同");
+        let (_, _, medium, lane) = self.deferred_mount.ok_or_else(refuse)?;
+        let guard = self.device.execution_guard().ok_or_else(refuse)?;
+        let lane = lane.ok_or_else(refuse)?;
+        let _scope = self.device.pin_guarded_lane(Some(lane))?;
+        if guard.0 != key.round()
+            || self.reservation_guard != Some(key)
+            || self.p1_write_head != end
+            || self.device.medium_change_token() != medium
+            || self.device.guarded_handle_id() != Some(lane)
+            || self.dirty
+        {
+            return Err(refuse());
+        }
+        self.drive.deferred_locate(1, None)?;
+        verify_holder_without_ua_retry(self.device, key)?;
+        self.drive.deferred_position(1, end)?;
+        if self.device.medium_change_token() != medium
+            || self.device.execution_guard() != Some(guard)
+            || self.device.guarded_handle_id() != Some(lane)
+        {
+            return Err(refuse());
+        }
+        self.drive.deferred_body_barrier()?;
+        let medium = self.device.medium_change_token();
+        let session = self.device.session_epoch();
+        verify_holder_without_ua_retry(self.device, key)?;
+        self.drive.deferred_position(1, end)?;
+        if self.device.medium_change_token() != medium
+            || self.device.session_epoch() != session
+            || self.device.execution_guard() != Some(guard)
+            || self.device.guarded_handle_id() != Some(lane)
+        {
+            return Err(refuse());
+        }
+        let witness = SharedBodyEnd {
+            reservation: key,
+            end_block: end,
+            session,
+            medium,
+            execution: Some(guard),
+            guarded_handle: Some(lane),
+        };
+        witness.check_original(self.device)?;
+        Ok(witness)
+    }
+
+    /// A complete readback may recover the final metadata without rewriting
+    /// any body records. Only a fresh verified durability witness can enter
+    /// this restricted registration path.
+    pub(crate) fn register_recovered_range_complete(
+        &mut self,
+        witness: SharedBodyEnd,
+        path: &str,
+        start: u64,
+        size: u64,
+        md5: Md5,
+        sha: Sha256,
+    ) -> Result<()> {
+        witness.check_original(self.device)?;
+        if self.dirty
+            || self.reservation_guard != Some(witness.reservation)
+            || self.p1_write_head != witness.end_block
+            || start.checked_add(size.div_ceil(u64::from(self.block_size)))
+                != Some(witness.end_block)
+            || self.working.find_file(path).is_some()
+        {
+            return Err(TapeError::ReadIntegrity("原区间整文件恢复布局不同"));
+        }
+        self.require_body_append_end(witness.reservation, witness.end_block)?;
+        witness.check_original(self.device)?;
+        self.register_appended_file(path, start, size, &[], None, Some(md5), Some(sha))?;
+        self.retain_deferred_body_attempt(witness.reservation);
+        Ok(())
+    }
+
+    /// Continue only a separately claimed and readback-verified original
+    /// Range tail. The specialized mount stays restricted. No ordinary
+    /// append, sync or unload is enabled by this method.
+    pub(crate) fn append_recovered_range_suffix(
+        &mut self,
+        key: ReservationKey,
+        start: u64,
+        prefix: u64,
+        size: u64,
+        mut source: impl Read,
+        mut observe: impl FnMut(&[u8]) -> Result<()>,
+        path: &str,
+        mut md5: Md5,
+        mut sha: Sha256,
+        expected: [u8; 32],
+    ) -> Result<()> {
+        let refuse = || TapeError::ReadIntegrity("原区间续写布局或执行权不同");
+        let block = u64::from(self.block_size);
+        let end = start.checked_add(size.div_ceil(block)).ok_or_else(refuse)?;
+        let current = start.checked_add(prefix / block).ok_or_else(refuse)?;
+        let (_, _, medium, lane) = self.deferred_mount.ok_or_else(refuse)?;
+        let guard = self.device.execution_guard().ok_or_else(refuse)?;
+        let lane = lane.ok_or_else(refuse)?;
+        let _scope = self.device.pin_guarded_lane(Some(lane))?;
+        if self.reservation_guard != Some(key)
+            || guard.0 != key.round()
+            || self.p1_write_head != current
+            || prefix == 0
+            || prefix >= size
+            || !prefix.is_multiple_of(block)
+            || self.dirty
+            || self.device.medium_change_token() != medium
+            || self.device.guarded_handle_id() != Some(lane)
+            || self.working.find_file(path).is_some()
+        {
+            return Err(refuse());
+        }
+        self.drive.deferred_locate(1, None)?;
+        verify_holder_without_ua_retry(self.device, key)?;
+        self.drive.deferred_position(1, current)?;
+        let mut witness = SharedBodyEnd {
+            reservation: key,
+            end_block: end,
+            session: self.device.session_epoch(),
+            medium,
+            execution: Some(guard),
+            guarded_handle: Some(lane),
+        };
+        witness.check_original(self.device)?;
+        let result = (|| {
+            let mut buffer = crate::scsi::buffer::TransferBuffer::try_new(self.block_size as usize)
+                .map_err(|_| TapeError::NotReady("无法分配区间续写缓冲".into()))?;
+            let mut remaining = size - prefix;
+            while remaining != 0 {
+                let used = remaining.min(block) as usize;
+                let bytes = &mut buffer.as_mut_slice()[..used];
+                source.read_exact(bytes)?;
+                observe(bytes)?;
+                md5.update(&*bytes);
+                sha.update(&*bytes);
+                witness.check_original(self.device)?;
+                self.drive.deferred_write_record(bytes)?;
+                witness.advance_original(self.device, crate::scsi::cdb::opcode::WRITE_6)?;
+                remaining -= used as u64;
+                self.p1_write_head += 1;
+            }
+            if source.read(&mut [0u8; 1])? != 0
+                || <[u8; 32]>::from(sha.clone().finalize()) != expected
+            {
+                return Err(TapeError::ReadIntegrity("原区间续写整文件摘要或长度不同"));
+            }
+            verify_holder_without_ua_retry(self.device, key)?;
+            self.drive.deferred_position(1, end)?;
+            witness.check_original(self.device)?;
+            self.drive.deferred_body_barrier()?;
+            witness.advance_original(self.device, crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)?;
+            verify_holder_without_ua_retry(self.device, key)?;
+            self.drive.deferred_position(1, end)?;
+            witness.check_original(self.device)?;
+            self.register_appended_file(path, start, size, &[], None, Some(md5), Some(sha))?;
+            Ok(())
+        })();
+        self.retain_deferred_body_attempt(key);
+        result
     }
 
     #[cfg(test)]

@@ -54,7 +54,11 @@ pub(super) async fn load_at(
             return Err(CatalogError::Corrupt("未登记原组已有检查点或终态"));
         }
     }
-    let proofs = segment_proof::load_at(tr, &group.iter().collect::<Vec<_>>()).await?;
+    let proofs = if group.len() == 1 && first.original.expected_size > MAX_UPLOAD_DIGEST_BYTES {
+        vec![segment_proof::Proof::default()]
+    } else {
+        segment_proof::load_at(tr, &group.iter().collect::<Vec<_>>()).await?
+    };
     // A second open original group shares the previously published group's
     // physical base. The open-group check above authenticates that prior
     // group, every original Q, the live frontier and its publication.
@@ -90,11 +94,7 @@ pub(super) async fn load_following_at(
     reservation: ReservationKey,
 ) -> Result<Option<Pending>> {
     let first = &members.first().ok_or(CatalogError::Incomplete)?.0.admission;
-    if !first.frontier_group
-        || members
-            .iter()
-            .any(|(proof, _)| proof.admission.batch != first.batch)
-    {
+    if !first.frontier_group {
         return Ok(None);
     }
     // A settled historical group may be queried while an unrelated original
@@ -110,12 +110,12 @@ pub(super) async fn load_following_at(
         // Historical receipt or unrelated next physical generation.
         return Ok(None);
     }
-    let split = all
-        .iter()
-        .position(|member| member.batch != first.batch)
-        .unwrap_or(all.len());
+    let split = members.len();
     if split == all.len() {
         return Ok(None);
+    }
+    if split > all.len() {
+        return Err(CatalogError::Corrupt("原正文前沿范围不足"));
     }
     let expected = members
         .iter()
@@ -133,6 +133,7 @@ pub(super) async fn load_following_at(
 /// whole-file commitments. Never extrapolate beyond the intersection of
 /// evidence and the physically observed prefix.
 pub(super) fn inspect(
+    catalog: &ManagedCatalog,
     pending: &Pending,
     reservation: ReservationKey,
     device: &dyn ScsiTransport,
@@ -154,33 +155,81 @@ pub(super) fn inspect(
     if end > last.end_block || end < unpublished_start {
         return Err(invalid());
     }
-    let length = end
-        .checked_sub(first.start_block)
-        .and_then(|n| n.checked_mul(u64::from(first.block_size)))
-        .ok_or_else(invalid)?;
+    let records = end.checked_sub(first.start_block).ok_or_else(invalid)?;
+    let lengths = || {
+        group.iter().flat_map(|member| {
+            let present = end
+                .saturating_sub(member.start_block)
+                .min(member.end_block - member.start_block);
+            let record_size = u64::from(member.block_size);
+            (0..present).map(move |record| {
+                (member.original.expected_size - record * record_size).min(record_size) as usize
+            })
+        })
+    };
     let mut verified = 0;
     let mut bytes = 0;
     let mut hash = Sha256::new();
     let mut chunk = Sha256::new();
     let mut matched = 0;
-    volume.inspect_body_prefix(
+    let large = group
+        .get(*published_members)
+        .filter(|member| member.original.expected_size > MAX_UPLOAD_DIGEST_BYTES);
+    if let Some(member) = large {
+        futures_executor::block_on(Box::pin(segment_proof::verify_large(catalog, member, None)))
+            .map_err(|error| TapeError::Catalog(error.to_string()))?;
+    }
+    let mut large_cursor = large.map(|member| segment_proof::LargeCursor::new(catalog, member));
+    let skip_empty = |verified: &mut usize| {
+        while group
+            .get(*verified)
+            .is_some_and(|member| member.original.expected_size == 0)
+        {
+            *verified += 1;
+        }
+    };
+    skip_empty(&mut verified);
+    volume.inspect_body_records(
         first.index,
         reservation,
         first.start_block,
-        length,
+        records,
+        lengths(),
         |block| {
             let member = group.get(verified).ok_or_else(invalid)?;
-            bytes += block.len() as u64;
             hash.update(block);
-            let record = bytes / u64::from(member.block_size) - 1;
-            if let Some(expected) = proofs[verified].records.get(record as usize) {
-                chunk.update(block);
-                if <[u8; 32]>::from(chunk.clone().finalize()) != *expected {
-                    return Err(TapeError::ReadIntegrity("原组部分正文与分段证明不同"));
-                }
-                matched = bytes;
-                if bytes.is_multiple_of(RANGE_CHUNK_BYTES) {
-                    chunk = Sha256::new();
+            // Segment digests are cumulative at logical 512 KiB boundaries
+            // inside each 2 MiB range chunk. Physical records follow the
+            // actual LTFS label, which may cross or fall inside a boundary.
+            let mut input = block;
+            let proof_bytes = crate::tape::commands::BATCH_RECORD_BYTES as u64;
+            while !input.is_empty() {
+                let take = input
+                    .len()
+                    .min((proof_bytes - bytes % proof_bytes) as usize);
+                chunk.update(&input[..take]);
+                input = &input[take..];
+                bytes += take as u64;
+                if bytes.is_multiple_of(proof_bytes) {
+                    let record = bytes / proof_bytes - 1;
+                    let expected = if verified == *published_members && large_cursor.is_some() {
+                        large_cursor
+                            .as_mut()
+                            .unwrap()
+                            .next_record()
+                            .map_err(|error| TapeError::Catalog(error.to_string()))?
+                    } else {
+                        proofs[verified].records.get(record as usize).copied()
+                    };
+                    if let Some(expected) = expected {
+                        if <[u8; 32]>::from(chunk.clone().finalize()) != expected {
+                            return Err(TapeError::ReadIntegrity("原组部分正文与分段证明不同"));
+                        }
+                        matched = bytes;
+                    }
+                    if bytes.is_multiple_of(RANGE_CHUNK_BYTES) {
+                        chunk = Sha256::new();
+                    }
                 }
             }
             if bytes == member.original.expected_size {
@@ -191,6 +240,7 @@ pub(super) fn inspect(
                     ));
                 }
                 verified += 1;
+                skip_empty(&mut verified);
                 bytes = 0;
                 matched = 0;
                 chunk = Sha256::new();
@@ -199,14 +249,14 @@ pub(super) fn inspect(
         },
     )?;
     if verified < *published_members {
-        return Err(TapeError::ReadIntegrity("首组已发布正文缺失或不完整"));
+        return Err(TapeError::ReadIntegrity("此前各已发布正文组缺失或不完整"));
     }
     if *published_members != 0 && end == unpublished_start {
         return Ok(format!(
-            "首组已发布正文完整成员摘要匹配 {published_members}/{published_members}，次组 EOD={end}，未观察到正文，无法排除迟到命令，保留两组预约"
+            "此前已发布正文完整成员摘要匹配 {published_members}/{published_members}，后续原组 EOD={end}，未观察到正文，无法排除迟到命令，保留全部原组预约"
         ));
     }
-    if length == 0 {
+    if records == 0 {
         return Ok(format!(
             "原组 EOD={end}，未观察到正文，无法排除迟到命令，保留整组预约"
         ));
@@ -227,7 +277,7 @@ pub(super) fn inspect(
     };
     if *published_members != 0 {
         return Ok(format!(
-            "首组已发布正文完整成员摘要匹配 {published_members}/{published_members}，次组 EOD={end}，完整成员摘要匹配 {}/{}{partial}，持久性未确认，保留两组预约",
+            "此前已发布正文完整成员摘要匹配 {published_members}/{published_members}，后续原组 EOD={end}，完整成员摘要匹配 {}/{}{partial}，持久性未确认，保留全部原组预约",
             verified - published_members,
             group.len() - published_members
         ));

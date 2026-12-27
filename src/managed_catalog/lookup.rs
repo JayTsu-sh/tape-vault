@@ -1,6 +1,7 @@
 //! Read a logical path, current copy and physical placement at one FDB version.
 
 use super::*;
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
@@ -545,10 +546,9 @@ async fn require_serving_copy_with_scan_at(
     Ok(placement)
 }
 
-// Experimental ordinary read source. Management paths still require the
-// current physical-index copy contract until the deferred checkpoint and
-// compatibility gates are implemented.
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+// Original deferred body source, including a metadata publication that
+// independently binds a new logical copy to the same immutable body.
+#[cfg(feature = "fdb")]
 pub(super) async fn deferred_serving_source_at(
     tr: &Transaction,
     namespace: Uuid,
@@ -563,7 +563,7 @@ pub(super) async fn deferred_serving_source_at(
     deferred_serving_source_with_scan_at(tr, namespace, file, copy_id, copy, None).await
 }
 
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 async fn deferred_serving_source_with_scan_at(
     tr: &Transaction,
     namespace: Uuid,
@@ -630,11 +630,17 @@ async fn deferred_serving_source_with_scan_at(
         .await?
         .ok_or(CatalogError::Incomplete)?;
     let mut expected_reverse = copy.version.to_be_bytes().to_vec();
-    expected_reverse.extend_from_slice(&receipt_fingerprint(&deferred.receipt));
+    if deferred.inherited_copy.is_some() {
+        expected_reverse.extend_from_slice(&Sha256::digest(encode_physical_copy(copy)?));
+    } else {
+        expected_reverse.extend_from_slice(&receipt_fingerprint(&deferred.receipt));
+    }
     if node.kind != NodeKind::File
-        || node.parent != deferred.receipt.parent
-        || node.name != deferred.receipt.name
-        || node.attributes.as_ref().map(NodeAttributes::digest) != deferred.receipt.metadata_digest
+        || (deferred.inherited_copy.is_none()
+            && (node.parent != deferred.receipt.parent
+                || node.name != deferred.receipt.name
+                || node.attributes.as_ref().map(NodeAttributes::digest)
+                    != deferred.receipt.metadata_digest))
         || raw_reverse.as_ref() != expected_reverse
     {
         return Err(CatalogError::Corrupt("延迟正文原发布 inode 或卷倒排不同"));
@@ -739,7 +745,7 @@ impl ManagedCatalog {
         else {
             return Ok(None);
         };
-        #[cfg(any(test, feature = "hardware-fault-tests"))]
+        #[cfg(feature = "fdb")]
         if matches!(source.copy().origin, CopyOrigin::DeferredBody { .. }) {
             let layout = source
                 .body_layout(self, body_layouts::MAX_READ_LAYOUT_BYTES)
@@ -2046,7 +2052,7 @@ async fn resolve_node_at(
             "文件 head 与物理副本版本或长度不一致",
         ));
     }
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     let placement = if matches!(copy.origin, CopyOrigin::DeferredBody { .. }) {
         deferred_serving_source_with_scan_at(tr, namespace, id, head.copy_id, &copy, queued)
             .await?
@@ -2054,7 +2060,7 @@ async fn resolve_node_at(
     } else {
         require_serving_copy_with_scan_at(tr, namespace, &copy, queued).await?
     };
-    #[cfg(not(any(test, feature = "hardware-fault-tests")))]
+    #[cfg(not(feature = "fdb"))]
     let placement = require_serving_copy_with_scan_at(tr, namespace, &copy, queued).await?;
     let scan = VolumeScan {
         generation: copy.volume_generation,
@@ -2126,7 +2132,7 @@ async fn read_source_core_at(
     if placement.library_serial != serial || copy.media.as_ref().is_some_and(|m| m.native_symlink) {
         return Err(CatalogError::Invalid("读取来源带库不符或为原生符号链接"));
     }
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     if matches!(copy.origin, CopyOrigin::DeferredBody { .. }) {
         if ledger.is_some() {
             return Err(CatalogError::Invalid("延迟正文欠账尚不支持保留账本读取"));

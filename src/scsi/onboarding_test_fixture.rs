@@ -481,12 +481,14 @@ impl SimLibrary {
             faults: Mutex::new(Vec::new()),
             log: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
-            timing: Mutex::new(None),
+            timing: Arc::new(Mutex::new(None)),
             session_epoch: std::sync::atomic::AtomicU64::new(0),
             handle_id: uuid::Uuid::new_v4(),
             handle_continuous: std::sync::atomic::AtomicBool::new(true),
             pinned_lane: std::sync::atomic::AtomicUsize::new(0),
             completed_mutation: Mutex::new(None),
+            #[cfg(test)]
+            expose_medium_token: true,
             execution_guard: Mutex::new(None),
             identity: "sim:changer".to_string(),
         }
@@ -506,12 +508,14 @@ impl SimLibrary {
             faults: Mutex::new(Vec::new()),
             log: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
-            timing: Mutex::new(None),
+            timing: Arc::new(Mutex::new(None)),
             session_epoch: std::sync::atomic::AtomicU64::new(0),
             handle_id: uuid::Uuid::new_v4(),
             handle_continuous: std::sync::atomic::AtomicBool::new(true),
             pinned_lane: std::sync::atomic::AtomicUsize::new(0),
             completed_mutation: Mutex::new(None),
+            #[cfg(test)]
+            expose_medium_token: true,
             execution_guard: Mutex::new(None),
             identity: format!("sim:drive{}@i{}", idx, initiator),
         }
@@ -646,15 +650,20 @@ pub struct SimTransport {
     faults: Mutex<Vec<Fault>>,
     log: Arc<Mutex<Vec<u8>>>,
     #[cfg(test)]
-    timing: Mutex<Option<(std::time::Instant, Vec<SimCommandTiming>)>>,
+    timing: SimTimingHandle,
     session_epoch: std::sync::atomic::AtomicU64,
     handle_id: uuid::Uuid,
     handle_continuous: std::sync::atomic::AtomicBool,
     pinned_lane: std::sync::atomic::AtomicUsize,
     completed_mutation: Mutex<Option<CompletedMediumMutation>>,
+    #[cfg(test)]
+    expose_medium_token: bool,
     execution_guard: Mutex<Option<(u64, usize)>>,
     identity: String,
 }
+
+#[cfg(test)]
+pub(crate) type SimTimingHandle = Arc<Mutex<Option<(std::time::Instant, Vec<SimCommandTiming>)>>>;
 
 /// Optional command timing for isolated simulator acceptance.
 #[cfg(test)]
@@ -679,6 +688,12 @@ pub(crate) enum SimTransferDirection {
 }
 
 impl SimTransport {
+    #[cfg(test)]
+    pub(crate) fn fixture_without_medium_token(mut self) -> Self {
+        self.expose_medium_token = false;
+        self
+    }
+
     fn medium_token_at(&self, st: &LibState) -> Option<[u8; 32]> {
         let Target::Drive(drive) = self.target else {
             return None;
@@ -738,11 +753,16 @@ impl SimTransport {
     }
 
     #[cfg(test)]
+    pub(crate) fn fixture_timing_handle(&self) -> SimTimingHandle {
+        self.timing.clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn finish_timing(&self) -> Vec<SimCommandTiming> {
         self.timing.lock().unwrap().take().unwrap().1
     }
 
-    #[cfg(all(test, feature = "hardware-fault-tests"))]
+    #[cfg(test)]
     pub(crate) fn fixture_command_log_handle(&self) -> Arc<Mutex<Vec<u8>>> {
         self.log.clone()
     }
@@ -988,10 +1008,18 @@ impl ScsiTransport for SimTransport {
     }
 
     fn medium_change_token(&self) -> Option<[u8; 32]> {
+        #[cfg(test)]
+        if !self.expose_medium_token {
+            return None;
+        }
         self.medium_token_at(&lock(&self.lib))
     }
 
     fn supports_single_medium_mutation(&self) -> bool {
+        #[cfg(test)]
+        if !self.expose_medium_token {
+            return false;
+        }
         matches!(self.target, Target::Drive(_))
     }
 
@@ -1003,6 +1031,10 @@ impl ScsiTransport for SimTransport {
         current: [u8; 32],
         current_session: u64,
     ) -> bool {
+        #[cfg(test)]
+        if !self.expose_medium_token {
+            return false;
+        }
         // The exact handle must have executed the real drive command.
         // Merely observing a logged opcode and changed counters cannot prove
         // that a zero-count FILEMARKS actually flushed the medium.

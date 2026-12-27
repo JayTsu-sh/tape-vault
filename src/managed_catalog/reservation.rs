@@ -10,21 +10,21 @@ use sha2::{Digest, Sha256};
 mod body_admission;
 pub(crate) use body_admission::BodyAppendAdmission;
 use body_admission::VerifiedBodyAppend;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) use body_admission::shared_records;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) use body_admission::{
     DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember, PublishedDeferredGroup,
     RecordedDeferredCheckpoint, SealedDeferredCheckpoint, SettledDeferredCheckpoint,
 };
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use body_admission::{
     DeferredBodySource, confirmed_deferred_member_at, confirmed_deferred_receipt_at,
     deferred_body_source_at,
 };
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) use body_admission::{MAX_DEFERRED_GROUP_BYTES, MAX_DEFERRED_GROUP_FILES};
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use body_admission::{
     deferred_maintenance_retains_ip_at, require_deferred_ip_catchup_at,
     require_deferred_maintenance_history_at, require_history_plan_at,
@@ -32,6 +32,15 @@ pub(in crate::managed_catalog) use body_admission::{
 pub(in crate::managed_catalog) use body_admission::{
     require_no_deferred_at, require_no_live_frontier_at,
 };
+
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) use body_admission::occupied_file_count_at;
+
+#[cfg(feature = "fdb")]
+pub(crate) use body_admission::{MAX_RANGE_PARTS, OriginalRangePart, RangeResumeTarget};
+
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) use body_admission::expired_range_record_keys_at;
 
 /// A point-in-time disposition, never a substitute for atomic write admission.
 #[derive(Debug, PartialEq, Eq)]
@@ -756,7 +765,7 @@ impl ManagedCatalog {
             .as_deref()
             .map(|bytes| requests::reservation_terminal_result(bytes, &intent.fingerprint()))
             .transpose()?;
-        #[cfg(any(test, feature = "hardware-fault-tests"))]
+        #[cfg(feature = "fdb")]
         if let (Some(bytes), Some(PublishOutcome::AlreadyApplied(version))) =
             (terminal.as_deref(), result)
         {
@@ -815,43 +824,55 @@ impl ManagedCatalog {
         .await
     }
 
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(crate) async fn reserve_active_deferred_group(
         &self,
         members: &[BodyAppendAdmission],
     ) -> Result<()> {
         let expected = members.iter().collect::<Vec<_>>();
         body_admission::validate_ordered_group(&expected)?;
-        let tr = self.db.create_trx()?;
-        body_admission::require_initial_group_at(&tr, &expected).await?;
-        body_admission::require_frontier_append_tail_at(&tr, &expected).await?;
-        members[0].require_no_segments_at(&tr).await?;
-        for member in members {
-            let intent = member.original();
-            validate_active_file_intent(intent)?;
-            if !member.is_grouped()
-                || Self::reserve_active_file_at(
-                    &tr,
-                    intent,
-                    control::reclaim::ReclaimProtocolContext::Single,
-                    Some(member),
-                    true,
-                )
-                .await?
-                    != PublishOutcome::Registered
-            {
-                return Err(CatalogError::PoolBusy);
+        let mut tr = self.db.create_trx()?;
+        let mut retries = 0;
+        loop {
+            body_admission::require_initial_group_at(&tr, &expected).await?;
+            body_admission::require_frontier_append_tail_at(&tr, &expected).await?;
+            members[0].require_no_segments_at(&tr).await?;
+            for member in members {
+                let intent = member.original();
+                validate_active_file_intent(intent)?;
+                if !member.is_grouped()
+                    || Self::reserve_active_file_at(
+                        &tr,
+                        intent,
+                        control::reclaim::ReclaimProtocolContext::Single,
+                        Some(member),
+                        true,
+                    )
+                    .await?
+                        != PublishOutcome::Registered
+                {
+                    return Err(CatalogError::PoolBusy);
+                }
+            }
+            body_admission::require_exact_group_at(&tr, &expected).await?;
+            match tr.commit().await {
+                Ok(_) => return Ok(()),
+                // Parallel members update the same original parent permit row.
+                // Only a proven noncommit may be retried; the exact group has
+                // not issued any media command, and all gates are rechecked.
+                Err(error) if error.is_retryable_not_committed() && retries < 3 => {
+                    retries += 1;
+                    tr = error.on_error().await?;
+                }
+                Err(error) => return Err(foundationdb::FdbError::from(error).into()),
             }
         }
-        body_admission::require_exact_group_at(&tr, &expected).await?;
-        tr.commit().await.map_err(foundationdb::FdbError::from)?;
-        Ok(())
     }
 
     /// Extend only an exact open original group at a file boundary. A lost
     /// extension response retains the original group; callers must not write
     /// the new member without the successful reservation result.
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(crate) async fn extend_active_deferred_group(
         &self,
         previous: &[BodyAppendAdmission],
@@ -1045,12 +1066,12 @@ impl ManagedCatalog {
                 let pool = intent
                     .pool_id
                     .ok_or(CatalogError::Invalid("延迟索引缺少原物理池"))?;
-                #[cfg(any(test, feature = "hardware-fault-tests"))]
+                #[cfg(feature = "fdb")]
                 let replica = control::replicated_pools::archive::authorize_deferred_member(
                     tr, intent, false,
                 )
                 .await?;
-                #[cfg(not(any(test, feature = "hardware-fault-tests")))]
+                #[cfg(not(feature = "fdb"))]
                 let replica = false;
                 if replica {
                     control::tape_import::require_pool_readable(tr, intent.namespace, pool).await?;
@@ -1072,7 +1093,6 @@ impl ManagedCatalog {
                     .await?;
                 }
                 if sealed_reclaim.is_some()
-                    || s3_upload::parents::for_receipt(tr, &stub).await?.is_some()
                     || tr
                         .get(
                             &active_batch::batch_key(intent.volume_id, intent.volume_generation),
@@ -1098,14 +1118,14 @@ impl ManagedCatalog {
             }
 
             if existing.is_none() && !group_verified {
-                #[cfg(any(test, feature = "hardware-fault-tests"))]
+                #[cfg(feature = "fdb")]
                 let available = if body.is_grouped() {
                     body_admission::group_reservations_match(tr, intent).await?
                 } else {
                     volume_reservations_empty(tr, intent.volume_id, intent.volume_generation)
                         .await?
                 };
-                #[cfg(not(any(test, feature = "hardware-fault-tests")))]
+                #[cfg(not(feature = "fdb"))]
                 let available =
                     volume_reservations_empty(tr, intent.volume_id, intent.volume_generation)
                         .await?;

@@ -138,35 +138,13 @@ async fn put(
     };
     let if_match = header_text(req.headers(), "if-match")?.map(str::to_owned);
     let if_none_match = header_text(req.headers(), "if-none-match")?.map(str::to_owned);
-    // An explicitly supplied operation can be replayed concurrently by
-    // another gateway. Only a fresh gateway-generated identity may be
-    // admitted before body verification and cancelled on a definite rejection.
-    let direct = if new_operation && generated_operation {
-        write::direct_request(req, s.storage.download_bytes)?
-    } else {
-        Err(req)
-    };
-    let (length, digest, checksum, saved, direct, staged) = match direct {
-        Ok(input) => (
-            input.length(),
-            input.digest,
-            input.checksum(),
-            input.saved().clone(),
-            Some(input),
-            None,
-        ),
-        Err(req) => {
-            let mut staged = write::stage(&s.gateway, s.storage, req).await?;
-            (
-                staged.length,
-                staged.digest,
-                staged.checksum,
-                std::mem::take(&mut staged.saved),
-                None,
-                Some(staged),
-            )
-        }
-    };
+    // Every member consumes the declared immutable body. A replay only
+    // supplies pending members and must never cancel another gateway's job.
+    let direct = write::direct_request(req, crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES)?;
+    let length = direct.length();
+    let digest = direct.digest;
+    let checksum = direct.checksum();
+    let saved = direct.saved().clone();
     let input = ReplicatedArchive {
         operation,
         path,
@@ -199,7 +177,7 @@ async fn put(
         Vec::new()
     };
     let permit = Arc::new(permit);
-    let staged = if let Some(direct) = direct {
+    let staged =
         match replica_write::stream_members(s, pool, operation, &members, direct, permit.clone())
             .await
         {
@@ -208,18 +186,23 @@ async fn put(
                 match write::stage(&s.gateway, s.storage, direct.into_request()).await {
                     Ok(staged) => Err(staged),
                     Err(error) => {
-                        return Err(cancel_rejected_upload(s, pool, operation, error).await);
+                        return Err(if generated_operation && new_operation {
+                            cancel_rejected_upload(s, pool, operation, error).await
+                        } else {
+                            error
+                        });
                     }
                 }
             }
             Err(error) if error.status == 400 => {
-                return Err(cancel_rejected_upload(s, pool, operation, error).await);
+                return Err(if generated_operation && new_operation {
+                    cancel_rejected_upload(s, pool, operation, error).await
+                } else {
+                    error
+                });
             }
             Err(error) => return Err(error),
-        }
-    } else {
-        Err(staged.expect("staged upload"))
-    };
+        };
     let timed_out = match staged {
         Ok(timed_out) => timed_out,
         Err(staged) => {

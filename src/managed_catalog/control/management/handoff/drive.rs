@@ -193,7 +193,7 @@ impl ManagedCatalog {
         Ok(Some(devices_at(&tr, ns, serial).await?))
     }
 
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     pub(crate) async fn drive_ha_releasing(
         &self,
         serial: &str,

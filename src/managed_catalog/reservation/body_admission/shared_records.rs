@@ -699,6 +699,7 @@ impl ManagedCatalog {
     /// Experimental admission only. Reserve the exact original member set,
     /// physical range and proof in one transaction. No physical execution
     /// authority, release, or publication follows from success.
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
     pub(crate) async fn reserve_active_shared_records(
         &self,
         packed: &PackedSharedRecords,
@@ -812,7 +813,7 @@ impl ManagedCatalog {
         }
         let padding = (plan.physical_bytes - plan.valid_bytes) as u64;
         if padding != 0 {
-            volume_write_binding::plan_space_debit_bytes(&tr, first, padding)
+            volume_write_binding::plan_space_debit_bytes(&tr, first, padding, false)
                 .await?
                 .ok_or(CatalogError::OwnerFenced)?
                 .apply(&tr);
@@ -825,6 +826,7 @@ impl ManagedCatalog {
 
     /// Consume execution exactly once. A lost transaction reply is itself
     /// indeterminate and never permits a subsequent caller to reissue WRITE.
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
     pub(in crate::managed_catalog) async fn begin_shared_execution<'a>(
         &self,
         packed: &'a PackedSharedRecords,
@@ -875,6 +877,7 @@ impl ManagedCatalog {
 
     /// Experimental guarded physical producer, with the ordinary S4 batch as
     /// its publication boundary. The exact shared proof remains durable.
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
     pub(crate) async fn append_shared_group(
         &self,
         volume: &mut LtfsVolume<'_>,
@@ -905,6 +908,7 @@ impl ManagedCatalog {
             .await
     }
 
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
     async fn append_shared_group_inner(
         &self,
         volume: &mut LtfsVolume<'_>,
@@ -1154,7 +1158,7 @@ impl ManagedCatalog {
     /// Recover an observed-on-device SRS1 whose final catalog observation was
     /// not committed. Only the original exact sealed history may be consumed.
     /// An issued SRR1, even with a complete physical tail, cannot use this path.
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(crate) async fn recover_shared_s4_observation(
         &self,
         volume: &mut LtfsVolume<'_>,

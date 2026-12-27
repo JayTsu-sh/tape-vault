@@ -83,7 +83,7 @@ pub(super) async fn receive_direct(
         body,
         sender,
         size,
-        expected,
+        Some(expected),
         timeout,
         RecordDestination::WholeRecords,
     )
@@ -103,7 +103,27 @@ pub(in crate::daemon) async fn receive_stream(
         body,
         sender,
         size,
-        expected,
+        Some(expected),
+        timeout,
+        RecordDestination::Drive(size),
+    )
+    .await
+}
+
+/// Only the synthesized concurrent Range session calls this receiver. Its
+/// lanes verify the original part commitments; the recovery actor independently
+/// verifies all parts and the full original SHA against media plus suffix.
+pub(in crate::daemon) async fn receive_verified_range_suffix(
+    body: Body,
+    sender: DirectSender,
+    size: u64,
+    timeout: std::time::Duration,
+) -> Result<(), ReadError> {
+    receive_records(
+        body,
+        sender,
+        size,
+        None,
         timeout,
         RecordDestination::Drive(size),
     )
@@ -114,13 +134,10 @@ async fn receive_records(
     mut body: Body,
     sender: DirectSender,
     size: u64,
-    expected: [u8; 32],
+    expected: Option<[u8; 32]>,
     timeout: std::time::Duration,
     destination: RecordDestination,
 ) -> Result<(), ReadError> {
-    if size == 0 {
-        return Err(ReadError::Failed("流式上传不能为空".into()));
-    }
     let deadline = tokio::time::Instant::now() + timeout;
     let mut remaining = size;
     let mut hash = Sha256::new();
@@ -147,15 +164,19 @@ async fn receive_records(
                 }
             }
         }
-        if remaining != 0 || <[u8; 32]>::from(hash.finalize()) != expected {
+        if remaining != 0
+            || expected.is_some_and(|expected| <[u8; 32]>::from(hash.finalize()) != expected)
+        {
             return Err(ReadError::Failed(
                 "流式上传长度或 SHA-256 与原归档请求不符".into(),
             ));
         }
-        sender
-            .send_chunk(block)
-            .await
-            .map_err(|e| ReadError::Busy(e.to_string()))?;
+        if !block.is_empty() {
+            sender
+                .send_chunk(block)
+                .await
+                .map_err(|e| ReadError::Busy(e.to_string()))?;
+        }
         sender
             .finish()
             .await

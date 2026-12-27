@@ -9,9 +9,6 @@
 在已启动的独立测试 FDB 上，每档使用独立测试进程和私有 namespace。确认 `FDB_TEST_CLUSTER` 指向本地临时测试 FDB。需要当前项目支持的 FDB SDK 和构建环境。
 
 ```sh
-export TAPE_RS_DEFERRED_PUT_VOLUME=00000000-0000-4000-8000-000000000284
-export TAPE_RS_DEFERRED_FRONTIER_VOLUME=$TAPE_RS_DEFERRED_PUT_VOLUME
-export TAPE_RS_DEFERRED_TWO_GROUP_VOLUME=$TAPE_RS_DEFERRED_PUT_VOLUME
 export TAPE_RS_SOFTWARE_PART_MIB=8
 for workload in single256 single2g multi range mixed; do
     TAPE_RS_SOFTWARE_WORKLOAD=$workload \

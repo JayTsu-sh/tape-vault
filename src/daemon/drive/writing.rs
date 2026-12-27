@@ -4,10 +4,7 @@ use crate::daemon::executor::{
     operation_guard::Guard,
     write_queue::{QueuedWrite, RollingWriteQueue, WriteBody},
 };
-use crate::daemon::media_write::{
-    ActiveMediaUpload, commit_active_drive_media_batch, publish_active_drive_media_batch,
-    reconcile_active_media_on_takeover,
-};
+use crate::daemon::media_write::{ActiveMediaUpload, reconcile_active_media_on_takeover};
 use crate::ltfs::volume::LtfsVolume;
 use crate::managed_catalog::{
     ActiveFileIntent, ActiveFileRequest, ActiveIndexIdentity, ActiveLoadedVolumeHead,
@@ -15,31 +12,27 @@ use crate::managed_catalog::{
 };
 use std::collections::VecDeque;
 
-#[cfg(feature = "hardware-fault-tests")]
-pub(super) fn deferred_request_selected(volume: uuid::Uuid, request: &ActiveFileRequest) -> bool {
-    crate::daemon::media_write::deferred_put_name_selected(volume, &request.name)
-        && request.expected_version.is_none()
-        && request.expected_size != 0
-        && request
-            .expected_size
-            .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
-        && request.expected_size <= crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
+pub(super) fn deferred_request_selected(request: &ActiveFileRequest) -> bool {
+    request.expected_size <= crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES
         && matches!(
             request.expected_digest,
             crate::managed_catalog::ContentDigest::Sha256(_)
         )
 }
 
-#[cfg(feature = "hardware-fault-tests")]
+fn deferred_write_selected(write: &QueuedWrite) -> bool {
+    deferred_request_selected(&write.request)
+}
+
+#[cfg(feature = "fdb")]
 fn deferred_group_budget(
-    two_groups: bool,
     prior: Option<(usize, u64)>,
     first_bytes: u64,
     format_files: usize,
 ) -> (usize, u64) {
     use crate::managed_catalog::{MAX_DEFERRED_GROUP_BYTES, MAX_DEFERRED_GROUP_FILES};
-    if !two_groups {
-        return (format_files, MAX_DEFERRED_GROUP_BYTES);
+    if prior.is_none() && first_bytes > MAX_DEFERRED_GROUP_BYTES {
+        return (1, first_bytes);
     }
     if let Some((files, bytes)) = prior {
         return (
@@ -50,8 +43,8 @@ fn deferred_group_budget(
         );
     }
     (
-        format_files.min(MAX_DEFERRED_GROUP_FILES / 2),
-        (MAX_DEFERRED_GROUP_BYTES / 2).max(first_bytes),
+        format_files.min(MAX_DEFERRED_GROUP_FILES),
+        MAX_DEFERRED_GROUP_BYTES,
     )
 }
 
@@ -94,7 +87,7 @@ impl Worker {
                 .await
                 .map_err(catalog)?;
             let _activity = permission.begin_device_activity(active.claim.round)?;
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             let (deferred, shared) =
                 match crate::daemon::media_write::discover_writer_body_recovery(
                     &control.catalog,
@@ -114,12 +107,7 @@ impl Worker {
                         (None, Some(index))
                     }
                 };
-            #[cfg(feature = "hardware-fault-tests")]
-            if deferred.is_some() && !crate::daemon::media_write::deferred_put_enabled(owner.volume)
-            {
-                return Err(unavailable("原延迟索引卷未启用当前实验执行"));
-            }
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             let ip_maintenance = deferred.is_none()
                 && shared.is_none()
                 && control
@@ -134,17 +122,11 @@ impl Worker {
                     )
                     .await
                     .map_err(catalog)?;
-            #[cfg(feature = "hardware-fault-tests")]
-            if ip_maintenance && !crate::daemon::media_write::deferred_put_enabled(owner.volume) {
-                return Err(unavailable("原周期 IP 欠账卷未启用当前实验执行"));
-            }
-            #[cfg(feature = "hardware-fault-tests")]
-            let clean_dp_only_restart = capture.is_some()
-                && ip_maintenance
-                && crate::daemon::media_write::deferred_dp_only_full_enabled(owner.volume);
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
+            let clean_dp_only_restart = capture.is_some() && ip_maintenance;
+            #[cfg(feature = "fdb")]
             let strict = deferred.is_some() || ip_maintenance || shared.is_some();
-            #[cfg(not(feature = "hardware-fault-tests"))]
+            #[cfg(not(feature = "fdb"))]
             let strict = false;
             if strict {
                 capture = None;
@@ -173,9 +155,38 @@ impl Worker {
             } else {
                 Guard::new(&tracked, authority)
             };
+            #[cfg(feature = "fdb")]
+            let mut range_resume = None;
             let result = async {
-                #[cfg(feature = "hardware-fault-tests")]
+                #[cfg(feature = "fdb")]
                 if let Some(intent) = deferred {
+                    if let Some(predecessor) = active.range_predecessor {
+                        let proof = Guard::new_bracketed_read(&checked, || {
+                            futures_executor::block_on(control.catalog.require_range_probe_writer(
+                                &intent,
+                                control.route,
+                                epoch,
+                                active.claim.reservation(),
+                                predecessor,
+                            ))
+                            .map_err(catalog)
+                        });
+                        range_resume = control
+                            .catalog
+                            .recover_range_prefix(
+                                &intent,
+                                control.route,
+                                epoch,
+                                owner,
+                                predecessor,
+                                &proof,
+                            )
+                            .await?;
+                        if range_resume.is_some() {
+                            checked.verify_proof()?;
+                            return Ok(None);
+                        }
+                    }
                     control
                         .catalog
                         .checkpoint_published_deferred_body(
@@ -191,7 +202,7 @@ impl Worker {
                     volume.set_reservation_guard(Some(active.claim.reservation()));
                     return Ok(volume.into_session());
                 }
-                #[cfg(feature = "hardware-fault-tests")]
+                #[cfg(feature = "fdb")]
                 if ip_maintenance {
                     if clean_dp_only_restart {
                         if let Some(volume) =
@@ -233,7 +244,7 @@ impl Worker {
                     LtfsVolume::mount(&checked)?
                 };
                 volume.set_reservation_guard(Some(active.claim.reservation()));
-                #[cfg(feature = "hardware-fault-tests")]
+                #[cfg(feature = "fdb")]
                 if let Some(expected) = shared {
                     let recovered =
                         Box::pin(crate::daemon::media_write::recover_confirmed_shared_writer(
@@ -290,16 +301,170 @@ impl Worker {
             }
             active.session = result?;
             active.writer = Some(epoch);
+            #[cfg(feature = "fdb")]
+            {
+                active.range_resume = range_resume;
+            }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(super) async fn resume_original_range(
+        &self,
+        active: &mut ActiveDrive,
+        permit: &Permission,
+        target: &crate::managed_catalog::RangeResumeTarget,
+        body: WriteBody,
+    ) -> std::result::Result<u64, ReadError> {
+        let lost = |error: TapeError| ReadError::Lost(error.to_string());
+        let control = &self.control;
+        let _activity = permit
+            .begin_device_activity(active.claim.round)
+            .map_err(lost)?;
+        let crate::daemon::media_write::UploadSource::Direct(source) = body.media_source() else {
+            return Err(ReadError::Failed("续传需要原区间直写流".into()));
+        };
+        let source = source
+            .open()
+            .map_err(|error| ReadError::Lost(error.to_string()))?;
+        control
+            .catalog
+            .claim_range_resume(control.route, target)
+            .await
+            .map_err(catalog)
+            .map_err(lost)?;
+        let key = active.claim.reservation();
+        let tracked =
+            crate::daemon::executor::monitor::Tracked::new(&active.device, "resume-range");
+        let checked = Guard::new_bracketed_read(&tracked, || {
+            if tracked.write_fault().is_some() {
+                return Err(unavailable("原区间续传故障等待核验"));
+            }
+            futures_executor::block_on(control.catalog.require_range_resume_writer(
+                control.route,
+                target,
+                true,
+            ))
+            .map_err(catalog)?;
+            futures_executor::block_on(control.catalog.require_volume_writer(
+                &control.serial,
+                control.route,
+                target.epoch,
+                target.owner.volume,
+            ))
+            .map_err(catalog)?;
+            reservation::verify_holder_without_ua_retry(&active.device, key)
+        });
+        let result = control
+            .catalog
+            .append_range_resume(control.route, target, &checked, source)
+            .await;
+        if let Some(error) = self
+            .persist_write_fault(&target.owner, target.epoch, &tracked)
+            .await
+        {
+            return Err(lost(error));
+        }
+        result.map_err(lost)
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(super) async fn finish_original_range_recovery(
+        &self,
+        active: &mut ActiveDrive,
+        permit: &Permission,
+        target: &crate::managed_catalog::RangeResumeTarget,
+    ) -> Result<()> {
+        let control = &self.control;
+        let _activity = permit.begin_device_activity(active.claim.round)?;
+        let key = active.claim.reservation();
+        let tracked =
+            crate::daemon::executor::monitor::Tracked::new(&active.device, "settle-resumed-range");
+        let checked = Guard::new_bracketed_read(&tracked, || {
+            if tracked.write_fault().is_some() {
+                return Err(unavailable("原区间恢复索引命令失败"));
+            }
+            futures_executor::block_on(control.catalog.require_volume_writer(
+                &control.serial,
+                control.route,
+                target.epoch,
+                target.owner.volume,
+            ))
+            .map_err(catalog)?;
+            reservation::verify_holder_without_ua_retry(&active.device, key)
+        });
+        let result = async {
+            let intent = control
+                .catalog
+                .pending_deferred_body(
+                    &control.serial,
+                    control.route,
+                    target.epoch,
+                    target.owner.volume,
+                    key,
+                )
+                .await
+                .map_err(catalog)?
+                .ok_or_else(|| unavailable("续传原正文欠账缺失"))?;
+            let settled = control
+                .catalog
+                .checkpoint_published_deferred_body(
+                    &intent,
+                    control.route,
+                    target.epoch,
+                    key,
+                    &checked,
+                )
+                .await?;
+            let mut volume = LtfsVolume::mount(&checked)?;
+            volume.set_reservation_guard(Some(key));
+            let append = volume.body_append_start()?;
+            if ActiveIndexIdentity::from(append.index) != settled {
+                return Err(unavailable("原区间恢复检查点与当前卷不同"));
+            }
+            checked.verify_proof()?;
+            control
+                .catalog
+                .confirm_recovered_writer(
+                    &control.serial,
+                    control.route,
+                    target.epoch,
+                    settled,
+                    append.block,
+                )
+                .await
+                .map_err(catalog)?;
+            Ok::<_, TapeError>(volume.into_session())
+        }
+        .await;
+        if let Some(error) = self
+            .persist_write_fault(&target.owner, target.epoch, &tracked)
+            .await
+        {
+            return Err(error);
+        }
+        active.session = result?;
+        active.range_resume = None;
+        active.range_predecessor = None;
+        active.pending_deferred_volume = None;
         Ok(())
     }
 
     pub(super) async fn verify_writer_boundary(
         &self,
-        active: &ActiveDrive,
+        active: &mut ActiveDrive,
+        permit: &Permission,
         epoch: u64,
         id: uuid::Uuid,
     ) -> Result<ActiveIndexIdentity> {
+        #[cfg(feature = "fdb")]
+        Box::pin(self.checkpoint_ip_maintenance_if_due(active, permit, true, || true)).await?;
+        #[cfg(not(feature = "fdb"))]
+        let _ = permit;
+        active.session = None;
+        active.read_session = None;
+        active.recalled_label = None;
         let control = &self.control;
         let key = active.claim.reservation();
         let tracked = crate::daemon::executor::monitor::Tracked::new(
@@ -312,43 +477,6 @@ impl Worker {
             volume: id,
         };
         let result = async {
-            #[cfg(feature = "hardware-fault-tests")]
-            if control
-                .catalog
-                .deferred_ip_maintenance_due(&control.serial, control.route, epoch, id, key, true)
-                .await
-                .map_err(catalog)?
-            {
-                if !crate::daemon::media_write::deferred_put_enabled(id) {
-                    return Err(unavailable("原周期 IP 欠账卷未启用当前实验执行"));
-                }
-                let checked = Guard::new_bracketed_read(&tracked, || {
-                    if tracked.write_fault().is_some() {
-                        return Err(unavailable("原边界写带命令失败，等待故障隔离与核验"));
-                    }
-                    futures_executor::block_on(control.catalog.require_volume_writer(
-                        &control.serial,
-                        control.route,
-                        epoch,
-                        id,
-                    ))
-                    .map_err(catalog)?;
-                    reservation::verify_holder_without_ua_retry(&active.device, key)
-                });
-                if let Some(index) = Box::pin(control.catalog.checkpoint_deferred_ip_maintenance(
-                    &control.serial,
-                    control.route,
-                    epoch,
-                    id,
-                    key,
-                    &checked,
-                ))
-                .await?
-                {
-                    checked.verify_proof()?;
-                    return Ok(index);
-                }
-            }
             let checked = Guard::new(&tracked, || {
                 if tracked.write_fault().is_some() {
                     return Err(unavailable("原边界写带命令失败，等待故障隔离与核验"));
@@ -362,12 +490,15 @@ impl Worker {
                 .map_err(catalog)?;
                 reservation::verify_holder(&active.device, key)
             });
-            // S4 made the DP construct durable. Mount verifies the complete tail
-            // and exact construct again. IP may lag; a new checkpoint here would
-            // be another media write without an upload or recovery intent.
+            // The forced checkpoint above settled deferred obligations.
+            // Verify the actual final tail and exact construct before the
+            // original unload transaction can record its admission.
             let mut volume = LtfsVolume::mount(&checked)?;
             volume.set_reservation_guard(Some(key));
-            let index = volume.verified_committed_index_construct()?.into();
+            let index = ActiveIndexIdentity::from(volume.verified_committed_index_construct()?);
+            if index.volume_uuid != id {
+                return Err(unavailable("退带前实际 LTFS 卷身份不匹配"));
+            }
             checked.verify_proof()?;
             Ok::<_, TapeError>(index)
         }
@@ -410,21 +541,11 @@ impl Worker {
 
     pub(super) fn defer_upload(
         &self,
-        request: &ActiveFileRequest,
-        volume: uuid::Uuid,
-        body: &WriteBody,
+        _request: &ActiveFileRequest,
+        _volume: uuid::Uuid,
+        _body: &WriteBody,
     ) -> ReadError {
-        use std::os::unix::fs::MetadataExt;
-        if !body
-            .file()
-            .is_some_and(|file| file.metadata().is_ok_and(|m| m.nlink() > 0))
-        {
-            return ReadError::Busy("未进入写带批次，请按原请求重新提交正文".into());
-        }
-        match super::super::drive_upload_spool::defer(self.files.spool_dir(), request, volume) {
-            Ok(()) => ReadError::Deferred,
-            Err(error) => ReadError::Lost(format!("无法保存原上传等待记录：{error}")),
-        }
+        ReadError::Busy("未进入写带批次，请按原请求重新提交正文".into())
     }
 
     pub(super) async fn resume_deferred(
@@ -479,6 +600,7 @@ impl Worker {
                             upload: None,
                             node_epoch: None,
                             rotate_writer: false,
+                            capacity_required: None,
                         }),
                     },
                     &[&self.drive],
@@ -546,9 +668,9 @@ impl Worker {
             let before = active
                 .writer
                 .zip(active.owner.as_ref().map(|owner| owner.volume));
-            #[cfg(feature = "hardware-fault-tests")]
+            #[cfg(feature = "fdb")]
             let continuing = active.deferred_session.is_some();
-            #[cfg(not(feature = "hardware-fault-tests"))]
+            #[cfg(not(feature = "fdb"))]
             let continuing = false;
             if !continuing && let Err(error) = self.recall(active, permit).await {
                 if reservation::ownership_lost(&error) {
@@ -576,82 +698,7 @@ impl Worker {
                 }
                 return None;
             }
-            #[cfg(feature = "hardware-fault-tests")]
-            if let Some((_, volume)) = before
-                && (!deferred_request_selected(volume, &first.request)
-                    || self
-                        .control
-                        .catalog
-                        .has_s3_upload_parents(&first.request)
-                        .await
-                        .unwrap_or(true))
-                && let Err(error) =
-                    Box::pin(self.checkpoint_ip_maintenance_if_due(active, permit, true, || true))
-                        .await
-            {
-                for write in std::iter::once(first).chain(pending) {
-                    let _ = write.reply.send(Err(self.defer_upload(
-                        &write.request,
-                        volume,
-                        &write.body,
-                    )));
-                }
-                return Some(error.to_string());
-            }
             let mut group = vec![first];
-            // Implicit S3 parent plans use the single-object checkpoint.
-            #[cfg(feature = "hardware-fault-tests")]
-            let deferred_single = active.owner.as_ref().is_some_and(|owner| {
-                crate::daemon::media_write::deferred_put_enabled(owner.volume)
-            });
-            #[cfg(not(feature = "hardware-fault-tests"))]
-            let deferred_single = false;
-            #[cfg(feature = "hardware-fault-tests")]
-            if deferred_single && group[0].request.parent_path.as_slice() == b"/" {
-                let volume = active.owner.as_ref().expect("selected volume").volume;
-                if deferred_request_selected(volume, &group[0].request) {
-                    let mut bytes = group[0].request.expected_size;
-                    let (member_limit, byte_limit) = deferred_group_budget(
-                        crate::daemon::media_write::deferred_two_group_enabled(volume)
-                            && active.device.supports_single_medium_mutation(),
-                        active
-                            .deferred_session
-                            .as_ref()
-                            .and_then(|session| session.first_group_usage()),
-                        bytes,
-                        crate::daemon::media_write::deferred_group_file_limit(volume),
-                    );
-                    while group.len() < member_limit {
-                        let Some(next) = pending.front() else {
-                            break;
-                        };
-                        if next.request.parent_path.as_slice() != b"/"
-                            || !deferred_request_selected(volume, &next.request)
-                            || bytes
-                                .checked_add(next.request.expected_size)
-                                .is_none_or(|total| total > byte_limit)
-                            || self
-                                .control
-                                .catalog
-                                .has_s3_upload_parents(&next.request)
-                                .await
-                                .unwrap_or(true)
-                        {
-                            break;
-                        }
-                        bytes += next.request.expected_size;
-                        group.push(pending.pop_front().expect("front exists"));
-                    }
-                }
-            }
-            if !deferred_single && group[0].request.parent_path.as_slice() == b"/" {
-                while pending
-                    .front()
-                    .is_some_and(|write| write.request.parent_path.as_slice() == b"/")
-                {
-                    group.push(pending.pop_front().expect("front exists"));
-                }
-            }
             let next = if pending.is_empty() {
                 rolling.as_deref_mut()
             } else {
@@ -660,82 +707,12 @@ impl Worker {
             let result = Box::pin(self.write_group(active, permit, &mut group, next)).await;
             match result {
                 Ok(versions) => {
-                    #[cfg(feature = "hardware-fault-tests")]
-                    let prior_request = group[0].request.clone();
                     for (write, version) in group.into_iter().zip(versions) {
                         let _ = write.reply.send(version);
                     }
-                    #[cfg(feature = "hardware-fault-tests")]
+                    #[cfg(feature = "fdb")]
                     if let Some(queue) = rolling.as_deref_mut() {
                         queue.replies_sent();
-                    }
-                    #[cfg(feature = "hardware-fault-tests")]
-                    if deferred_single {
-                        let continuation_budget = active.owner.as_ref().and_then(|owner| {
-                            let session = active.deferred_session.as_ref()?;
-                            if !crate::daemon::media_write::deferred_two_group_enabled(owner.volume)
-                                || !session
-                                    .matches_device(&active.device, active.claim.reservation())
-                                || !active.device.supports_single_medium_mutation()
-                            {
-                                return None;
-                            }
-                            let prior = session.first_group_usage()?;
-                            let (files, bytes) = deferred_group_budget(
-                                true,
-                                Some(prior),
-                                0,
-                                crate::daemon::media_write::deferred_group_file_limit(owner.volume),
-                            );
-                            (files != 0 && bytes != 0).then_some((owner.volume, files, bytes))
-                        });
-                        if pending.is_empty()
-                            && let Some((volume, files, bytes)) = continuation_budget
-                            && let Some(queue) = rolling.as_deref_mut()
-                            && let Some(write) =
-                                queue.take_ready_with_member_limit(&[], files, |request| {
-                                    request.parent_path.as_slice() == b"/"
-                                        && request.namespace == prior_request.namespace
-                                        && request.pool_id == prior_request.pool_id
-                                        && request.barcode == prior_request.barcode
-                                        && request.library_serial == prior_request.library_serial
-                                        && deferred_request_selected(volume, request)
-                                        && request.expected_size <= bytes
-                                })
-                        {
-                            pending.push_back(write);
-                        }
-                        let can_continue = continuation_budget.is_some_and(|(volume, _, bytes)| {
-                            pending.front().is_some_and(|next| {
-                                next.request.parent_path.as_slice() == b"/"
-                                    && deferred_request_selected(volume, &next.request)
-                                    && next.request.expected_size <= bytes
-                            })
-                        });
-                        let can_continue = can_continue
-                            && !self
-                                .control
-                                .catalog
-                                .has_s3_upload_parents(
-                                    &pending.front().expect("continuing request").request,
-                                )
-                                .await
-                                .unwrap_or(true);
-                        if !can_continue
-                            && let Err(error) =
-                                Box::pin(self.checkpoint_deferred_after_reply(active, permit)).await
-                        {
-                            for write in pending {
-                                let result = active.owner.as_ref().map_or_else(
-                                    || ReadError::Busy("延迟索引等待恢复".into()),
-                                    |owner| {
-                                        self.defer_upload(&write.request, owner.volume, &write.body)
-                                    },
-                                );
-                                let _ = write.reply.send(Err(result));
-                            }
-                            return Some(error.to_string());
-                        }
                     }
                 }
                 Err(error) => {
@@ -754,25 +731,13 @@ impl Worker {
                         }
                         return Some(reason.clone());
                     }
-                    #[cfg(feature = "hardware-fault-tests")]
-                    if continuing
-                        && let Err(error) =
-                            Box::pin(self.checkpoint_deferred_after_reply(active, permit)).await
-                    {
-                        for write in pending {
-                            let _ = write
-                                .reply
-                                .send(Err(ReadError::Busy("延迟索引等待恢复".into())));
-                        }
-                        return Some(error.to_string());
-                    }
                 }
             }
         }
         None
     }
 
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     pub(super) async fn checkpoint_ip_maintenance_if_due(
         &self,
         active: &mut ActiveDrive,
@@ -783,7 +748,13 @@ impl Worker {
         let (Some(epoch), Some(owner)) = (active.writer, active.owner.clone()) else {
             return Ok(());
         };
-        if !crate::daemon::media_write::deferred_put_enabled(owner.volume) {
+        if self
+            .checkpoint_pending_deferred_body(active, permit, &mut admit)
+            .await?
+            && !force
+        {
+            // A completed body checkpoint is a separate admitted maintenance
+            // turn. Recheck foreground work before planning periodic Full.
             return Ok(());
         }
         let control = &self.control;
@@ -797,7 +768,7 @@ impl Worker {
                 owner.volume,
                 key,
                 force,
-                !crate::daemon::media_write::deferred_dp_only_full_enabled(owner.volume),
+                false,
             )
             .await
             .map_err(catalog)?
@@ -841,7 +812,7 @@ impl Worker {
                 owner.volume,
                 key,
                 &checked,
-                !crate::daemon::media_write::deferred_dp_only_full_enabled(owner.volume),
+                false,
                 || {
                     let admitted = admit();
                     if !checked_pre_mount {
@@ -881,7 +852,17 @@ impl Worker {
         if let Some(error) = self.persist_write_fault(&owner, epoch, &tracked).await {
             return Err(error);
         }
-        if let Some(index) = outcome? {
+        let outcome = outcome.map_err(|error| {
+            if deferred_before_mount {
+                error
+            } else {
+                TapeError::OwnershipLost {
+                    device: owner.drive.clone(),
+                    detail: format!("原周期索引维护需要恢复：{error}"),
+                }
+            }
+        })?;
+        if let Some(index) = outcome {
             checked.verify_proof()?;
             self.note_tape_io(&owner, permit, &tracked, Some(index))
                 .await;
@@ -896,17 +877,20 @@ impl Worker {
         Ok(())
     }
 
-    #[cfg(feature = "hardware-fault-tests")]
-    async fn checkpoint_deferred_after_reply(
+    #[cfg(feature = "fdb")]
+    async fn checkpoint_pending_deferred_body(
         &self,
         active: &mut ActiveDrive,
         permit: &Permission,
-    ) -> Result<()> {
-        self.require_current_mount(active).await?;
+        mut admit: impl FnMut() -> bool,
+    ) -> Result<bool> {
+        if !admit() {
+            return Ok(true);
+        }
         let control = &self.control;
         let owner = active
             .owner
-            .as_ref()
+            .clone()
             .ok_or_else(|| unavailable("延迟索引缺少原已装卷"))?;
         let epoch = active
             .writer
@@ -918,8 +902,16 @@ impl Worker {
             .await
             .map_err(catalog)?
         else {
-            return Ok(());
+            active.pending_deferred_volume = None;
+            return Ok(false);
         };
+        self.require_current_mount(active).await?;
+        if active.writer != Some(epoch) || active.owner.as_ref() != Some(&owner) {
+            return Err(unavailable("延迟索引原会话已改变"));
+        }
+        if !admit() {
+            return Ok(true);
+        }
         let _activity = permit.begin_device_activity(active.claim.round)?;
         let tracked =
             crate::daemon::executor::monitor::Tracked::new(&active.device, "deferred-index");
@@ -943,33 +935,47 @@ impl Worker {
             .filter(|session| session.matches_device(&checked, key));
         let continuous = session.is_some();
         active.session = None;
+        active.read_session = None;
         let outcome = async {
             let settled = if let Some(session) = session {
+                let usage = session.first_group_usage();
                 let mut volume = session.resume(&checked, key)?;
-                let (settled, witness) = control
+                let Some((settled, witness)) = control
                     .catalog
-                    .checkpoint_continuous_deferred_body_policy(
+                    .checkpoint_continuous_deferred_body_with_admission(
                         &intent,
                         control.route,
                         epoch,
                         key,
                         &mut volume,
-                        crate::daemon::media_write::deferred_dp_only_full_enabled(owner.volume),
+                        true,
+                        &mut admit,
                     )
-                    .await?;
+                    .await?
+                else {
+                    active.deferred_session = volume.into_deferred_session().map(|mut session| {
+                        if let Some((files, bytes)) = usage {
+                            session.record_first_group_usage(files, bytes);
+                        }
+                        Box::new(session)
+                    });
+                    return Ok(None);
+                };
                 checked.verify_proof()?;
                 active.session =
                     witness.and_then(|witness| volume.into_clean_deferred_session(witness));
-                settled
+                Some(settled)
             } else {
                 control
                     .catalog
-                    .checkpoint_published_deferred_body(
+                    .checkpoint_published_deferred_body_with_admission(
                         &intent,
                         control.route,
                         epoch,
                         key,
                         &checked,
+                        true,
+                        &mut admit,
                     )
                     .await?
             };
@@ -977,12 +983,19 @@ impl Worker {
             Ok::<_, TapeError>(settled)
         }
         .await;
-        if let Some(error) = self.persist_write_fault(owner, epoch, &tracked).await {
+        if let Some(error) = self.persist_write_fault(&owner, epoch, &tracked).await {
             return Err(error);
         }
-        let settled = outcome?;
+        let Some(settled) = outcome.map_err(|error| TapeError::OwnershipLost {
+            device: owner.drive.clone(),
+            detail: format!("原延迟索引维护需要恢复：{error}"),
+        })?
+        else {
+            return Ok(true);
+        };
+        active.pending_deferred_volume = None;
         active.recalled_label = None;
-        self.note_tape_io(owner, permit, &tracked, Some(settled))
+        self.note_tape_io(&owner, permit, &tracked, Some(settled))
             .await;
         log::info!(
             "延迟索引后台结清 volume={} generation={} continuous={} elapsed_us={}",
@@ -991,7 +1004,7 @@ impl Worker {
             continuous,
             started.elapsed().as_micros()
         );
-        Ok(())
+        Ok(true)
     }
 
     async fn prepare_intent(
@@ -1003,6 +1016,13 @@ impl Worker {
     ) -> std::result::Result<ActiveFileIntent, ReadError> {
         let control = &self.control;
         let lost = |error: TapeError| ReadError::Lost(error.to_string());
+        if request
+            .barcode
+            .as_deref()
+            .is_some_and(|requested| requested != barcode)
+        {
+            return Err(ReadError::Busy("上传原目标卷与已装卷不同".into()));
+        }
         let spec = ActiveUploadSpec {
             pool_id: pool,
             path: request
@@ -1114,12 +1134,12 @@ impl Worker {
             .await
             .map_err(catalog)
             .map_err(lost)?;
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         let admitted_count = active
             .deferred_session
             .as_ref()
             .map_or(file_count, |session| session.staged_file_count());
-        #[cfg(not(feature = "hardware-fault-tests"))]
+        #[cfg(not(feature = "fdb"))]
         let admitted_count = file_count;
         let slots = policy.file_limit.saturating_sub(admitted_count);
         let mut results =
@@ -1143,6 +1163,40 @@ impl Worker {
                         PublishOutcome::AlreadyApplied(version) => Ok(Err(version)),
                         _ => Err(ReadError::Failed(format!("原上传已结清：{outcome:?}"))),
                     };
+                }
+                #[cfg(feature = "fdb")]
+                if active.pending_deferred_volume == Some(owner.volume) {
+                    let can_continue = active.deferred_session.as_ref().is_some_and(|session| {
+                        session.first_group_pending()
+                            && session.matches_device(&active.device, active.claim.reservation())
+                            && session.first_group_usage().is_some_and(|prior| {
+                                let (files, bytes) = deferred_group_budget(
+                                    Some(prior),
+                                    request.expected_size,
+                                    crate::daemon::media_write::DEFERRED_GROUP_FILE_LIMIT,
+                                );
+                                files > uploads.len()
+                                    && prior.1 <= crate::managed_catalog::MAX_DEFERRED_GROUP_BYTES
+                                    && uploads
+                                        .iter()
+                                        .try_fold(
+                                            request.expected_size,
+                                            |total, upload: &ActiveMediaUpload| {
+                                                total.checked_add(upload.intent.expected_size)
+                                            },
+                                        )
+                                        .is_some_and(|total| total <= bytes)
+                            })
+                            && deferred_write_selected(write)
+                    });
+                    if !can_continue {
+                        return Err(ReadError::Busy("卷原延迟正文组等待空闲索引检查点".into()));
+                    }
+                }
+                if !deferred_write_selected(write) {
+                    return Err(ReadError::Failed(
+                        "原上传缺少有效 SHA-256 或超过正文布局范围".into(),
+                    ));
                 }
                 if let Some(file) = write.body.file() {
                     crate::daemon::executor::writing::verify_spool(
@@ -1197,31 +1251,33 @@ impl Worker {
         // The deferred publication transaction already returned the versions
         // in admission order, including rolling members. Replaying each one
         // here would revalidate the entire group once per member.
-        if let Some(versions) = published {
-            if versions.len() != positions.len() {
-                return Err(ReadError::Lost("延迟正文组发布回执数量不符".into()));
-            }
-            for (index, version) in positions.into_iter().zip(versions) {
-                results[index] = Ok(version);
-            }
-            return Ok(results);
+        if published.len() != positions.len() {
+            return Err(ReadError::Lost("延迟正文组发布回执数量不符".into()));
         }
-        for (index, upload) in positions.into_iter().zip(uploads) {
-            let request = upload.intent.request();
-            let outcome = control
-                .catalog
-                .active_upload_result(&request, control.route)
-                .await
-                .map_err(catalog)
-                .map_err(lost)?;
-            let Some(PublishOutcome::AlreadyApplied(version)) = outcome else {
-                return Err(ReadError::Lost("找不到原上传发布结果".into()));
-            };
+        for (index, version) in positions.into_iter().zip(published) {
             results[index] = Ok(version);
         }
         Ok(results)
     }
 
+    #[cfg(not(feature = "fdb"))]
+    async fn commit_group(
+        &self,
+        _active: &mut ActiveDrive,
+        _permit: &Permission,
+        _head: ActiveLoadedVolumeHead,
+        _file_count: u64,
+        _uploads: &[ActiveMediaUpload],
+        _barcode: &str,
+        _slots: u64,
+        _writes: &mut Vec<QueuedWrite>,
+        _positions: &mut Vec<usize>,
+        _rolling: Option<&mut RollingWriteQueue<'_>>,
+    ) -> std::result::Result<Vec<u64>, ReadError> {
+        Err(ReadError::Failed("受管上传需要 FDB 支持".into()))
+    }
+
+    #[cfg(feature = "fdb")]
     async fn commit_group(
         &self,
         active: &mut ActiveDrive,
@@ -1234,22 +1290,14 @@ impl Worker {
         writes: &mut Vec<QueuedWrite>,
         positions: &mut Vec<usize>,
         mut rolling: Option<&mut RollingWriteQueue<'_>>,
-    ) -> std::result::Result<Option<Vec<u64>>, ReadError> {
+    ) -> std::result::Result<Vec<u64>, ReadError> {
         // Only a newly verified and published write may renew this label proof.
         active.recalled_label = None;
-        let read_session = active.read_session.take();
+        active.read_session = None;
         // Only a pre-admission interruption is eligible for the spool queue.
         // A potentially issued append must go through original-attempt recovery.
-        let interrupted = std::cell::Cell::new(false);
-        let mut before_admission = true;
-        let lost = |error: TapeError| {
-            interrupted.set(reservation::ownership_lost(&error));
-            ReadError::Lost(error.to_string())
-        };
-        let catalog_guard = |error: CatalogError| {
-            interrupted.set(matches!(error.domain(), CatalogError::OwnerFenced));
-            ReadError::Lost(catalog(error).to_string())
-        };
+        let lost = |error: TapeError| ReadError::Lost(error.to_string());
+        let catalog_guard = |error: CatalogError| ReadError::Lost(catalog(error).to_string());
         let control = &self.control;
         let intents: Vec<_> = uploads.iter().map(|upload| upload.intent.clone()).collect();
         let epoch = intents[0].owner_epoch;
@@ -1264,32 +1312,16 @@ impl Worker {
         let fixed_body_task_fdb_time = std::cell::Cell::new(std::time::Duration::ZERO);
         let started = std::time::Instant::now();
         let tracked = crate::daemon::executor::monitor::Tracked::new(&active.device, "write");
-        #[cfg(feature = "hardware-fault-tests")]
-        let deferred = {
-            let mut selected = true;
-            for upload in uploads {
-                if !crate::daemon::media_write::deferred_put_selected(&upload.intent)
-                    || !crate::managed_catalog::BodyAppendAdmission::eligible(&upload.intent)
-                    || upload.intent.expected_size > crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
-                    || !upload
-                        .intent
-                        .expected_size
-                        .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
-                    || control
-                        .catalog
-                        .has_s3_upload_parents(&upload.intent.request())
-                        .await
-                        .map_err(catalog)
-                        .map_err(lost)?
-                {
-                    selected = false;
-                    break;
-                }
-            }
-            selected
-        };
-        #[cfg(not(feature = "hardware-fault-tests"))]
-        let deferred = false;
+        if (uploads.len() > 1
+            && !positions
+                .iter()
+                .all(|&index| writes[index].queue.independent))
+            || uploads.iter().any(|upload| {
+                !crate::managed_catalog::BodyAppendAdmission::eligible_deferred(&upload.intent)
+            })
+        {
+            return Err(ReadError::Failed("原上传不满足延迟正文准入".into()));
+        }
         let task_authority = || {
             if tracked.write_fault().is_some() {
                 return Err(unavailable("原写带命令失败，等待故障隔离与核验"));
@@ -1306,7 +1338,7 @@ impl Worker {
             let observed = observed.map_err(catalog)?;
             observe_original_reservations(&mut seen.borrow_mut(), observed)
         };
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         let body_authority = || {
             let before_checks = fdb_checks.get();
             let before_time = fdb_time.get();
@@ -1329,13 +1361,9 @@ impl Worker {
             pr_time.set(pr_time.get() + begin.elapsed());
             holder
         };
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         let (pending_session, prior) = if let Some(session) = active.deferred_session.take() {
-            if !deferred
-                || !crate::daemon::media_write::deferred_two_group_enabled(head.volume_id)
-                || !session.first_group_pending()
-                || !session.matches_device(&tracked, key)
-            {
+            if !session.first_group_pending() || !session.matches_device(&tracked, key) {
                 return Err(ReadError::Lost("下一延迟正文组的连续设备资格改变".into()));
             }
             let original = control
@@ -1353,19 +1381,17 @@ impl Worker {
         } else {
             (None, None)
         };
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         let continuation = pending_session.is_some();
-        #[cfg(feature = "hardware-fault-tests")]
+        #[cfg(feature = "fdb")]
         let continuation_usage = pending_session
             .as_ref()
             .and_then(|session| session.first_group_usage());
-        #[cfg(not(feature = "hardware-fault-tests"))]
+        #[cfg(not(feature = "fdb"))]
         let continuation = false;
         let write_session = active.session.take().filter(|session| {
-            #[cfg(feature = "hardware-fault-tests")]
-            if session.is_clean_deferred() != deferred
-                || (deferred && !session.matches_deferred_device(&tracked, key))
-            {
+            #[cfg(feature = "fdb")]
+            if !session.is_clean_deferred() || !session.matches_deferred_device(&tracked, key) {
                 return false;
             }
             session.matches_device(&tracked, key)
@@ -1374,102 +1400,29 @@ impl Worker {
         let confirmed_eod = write_session
             .as_ref()
             .and_then(VolumeSession::confirmed_eod);
-        let mut reused_label = false;
         let result = async {
-            let label_proof = if let Some(session) = read_session
-                .as_ref()
-                .filter(|_| write_session.is_none() && !deferred)
-            {
-                let observer = Guard::new_bracketed_read(&tracked, || authority(true));
-                let label = session
-                    .label_for_append(&observer, control.route, key, head)
-                    .map_err(lost)?;
-                observer.verify_proof().map_err(lost)?;
-                label.map(|label| (session, label.clone()))
-            } else {
-                None
-            };
-            reused_label = label_proof.is_some();
-            let strict = deferred || reused_label || confirmed_eod.is_some();
-            let write_authority = || authority(strict);
-            let checked = if strict {
-                Guard::new_bracketed_read(&tracked, write_authority)
-            } else {
-                Guard::new(&tracked, write_authority)
-            };
-            #[cfg(feature = "hardware-fault-tests")]
-            let checked = if deferred {
-                checked.with_fixed_body_authority(&body_authority)
-            } else {
-                checked
-            };
-            #[cfg(feature = "hardware-fault-tests")]
+            let checked = Guard::new_bracketed_read(&tracked, || authority(true))
+                .with_fixed_body_authority(&body_authority);
+            #[cfg(feature = "fdb")]
             let pending_volume = pending_session
                 .map(|session| session.resume(&checked, key))
                 .transpose()
                 .map_err(lost)?;
-            #[cfg(not(feature = "hardware-fault-tests"))]
+            #[cfg(not(feature = "fdb"))]
             let pending_volume: Option<LtfsVolume<'_>> = None;
             let mut volume = if let Some(volume) = pending_volume {
                 volume
             } else {
                 match write_session {
-                    #[cfg(feature = "hardware-fault-tests")]
-                    Some(session) if deferred => {
-                        session.resume_deferred(&checked, key).inspect(|_| {
-                            log::info!(
-                                "复用连续延迟索引卷会话 volume={} generation={}",
-                                head.index.volume_uuid,
-                                head.index.generation
-                            );
-                        })
-                    }
-                    Some(session) => {
-                        if let Some(eod) = confirmed_eod {
-                            control
-                                .catalog
-                                .verify_append_tail(
-                                    &control.serial,
-                                    control.route,
-                                    epoch,
-                                    head.index,
-                                    eod,
-                                )
-                                .await
-                                .map_err(catalog_guard)?;
-                            session.resume_confirmed(&checked, key, eod).inspect(|_| {
-                                log::info!(
-                                    "追加已核对 FDB 与实际卷尾 volume={} generation={} eod={}",
-                                    head.volume_id,
-                                    head.index.generation,
-                                    eod
-                                );
-                            })
-                        } else {
-                            session.resume(&checked, key)
-                        }
-                    }
-                    None => (|| {
-                        let Some((session, label)) = label_proof else {
-                            return LtfsVolume::mount(&checked);
-                        };
-                        let volume = LtfsVolume::mount_after_verified_read(&checked, label)?;
-                        if ActiveIndexIdentity::from(volume.committed_index_construct())
-                            != head.index
-                            || !session.append_medium_matches(&checked)?
-                        {
-                            return Err(TapeError::ReadIntegrity(
-                                "首次追加的物理卷头或介质证据发生变化",
-                            ));
-                        }
-                        checked.verify_proof()?;
+                    #[cfg(feature = "fdb")]
+                    Some(session) => session.resume_deferred(&checked, key).inspect(|_| {
                         log::info!(
-                            "首次追加复用已核验读取标签 volume={} generation={}",
-                            head.volume_id,
+                            "复用连续延迟索引卷会话 volume={} generation={}",
+                            head.index.volume_uuid,
                             head.index.generation
                         );
-                        Ok(volume)
-                    })(),
+                    }),
+                    None => LtfsVolume::mount(&checked),
                 }
                 .map_err(lost)?
             };
@@ -1496,16 +1449,8 @@ impl Worker {
                 staged_count.saturating_add(uploads.len() as u64),
             )
             .ok_or_else(|| ReadError::Busy("目标写卷容量不可用".into()))?;
-            if tape.write_protected().map_err(lost)?
-                || (!continuation && !volume.writable())
-                || uploads
-                    .iter()
-                    .try_fold(0u64, |sum, upload| {
-                        sum.checked_add(upload.intent.expected_size)
-                    })
-                    .is_none_or(|bytes| bytes > remaining)
-            {
-                return Err(ReadError::Busy("目标卷只读或剩余容量不足".into()));
+            if tape.write_protected().map_err(lost)? || (!continuation && !volume.writable()) {
+                return Err(ReadError::Busy("目标卷只读".into()));
             }
             if !continuation {
                 control
@@ -1524,18 +1469,37 @@ impl Worker {
                     .await
                     .map_err(catalog_guard)?;
             }
-            before_admission = false;
-            #[cfg(feature = "hardware-fault-tests")]
-            if deferred && volume.block_size() as usize == crate::tape::commands::BATCH_RECORD_BYTES
+            if remaining == 0
+                || uploads
+                    .iter()
+                    .try_fold(0u64, |sum, upload| {
+                        sum.checked_add(upload.intent.expected_size)
+                    })
+                    .is_none_or(|bytes| bytes > remaining)
+            {
+                #[cfg(feature = "fdb")]
+                if let Some(prior) = prior.as_ref() {
+                    // The actual closing-space witness is valid for this
+                    // exact physical session. Persist only a conservative
+                    // reduction; capacity recall can then select another
+                    // eligible volume without releasing these original Qs.
+                    checked.verify_proof().map_err(lost)?;
+                    volume.next_deferred_body_start(prior).map_err(lost)?;
+                    control
+                        .catalog
+                        .reduce_deferred_write_space(prior, control.route, epoch, remaining)
+                        .await
+                        .map_err(catalog_guard)?;
+                }
+                return Err(ReadError::Busy("目标卷剩余容量不足".into()));
+            }
             {
                 let max_attributes = usize::try_from(control.storage.index_bytes)
                     .map_err(|error| ReadError::Failed(error.to_string()))?;
                 let (member_limit, byte_limit) = deferred_group_budget(
-                    crate::daemon::media_write::deferred_two_group_enabled(head.volume_id)
-                        && active.device.supports_single_medium_mutation(),
                     continuation_usage,
                     uploads[0].intent.expected_size,
-                    crate::daemon::media_write::deferred_group_file_limit(head.volume_id),
+                    crate::daemon::media_write::DEFERRED_GROUP_FILE_LIMIT,
                 );
                 let can_roll = rolling.is_some()
                     && writes[0].request.parent_path.as_slice() == b"/"
@@ -1572,7 +1536,11 @@ impl Worker {
                         admissions[0].group_file_limit().min(member_limit),
                         |request| {
                             request.parent_path.as_slice() == b"/"
-                                && deferred_request_selected(head.volume_id, request)
+                                && request
+                                    .barcode
+                                    .as_deref()
+                                    .is_none_or(|requested| requested == barcode)
+                                && deferred_request_selected(request)
                                 && bytes
                                     .checked_add(request.expected_size)
                                     .is_some_and(|total| {
@@ -1719,7 +1687,15 @@ impl Worker {
                         || seen.borrow_mut().fill(true),
                     ))
                     .await
-                    .map_err(lost)?;
+                    .map_err(|error| {
+                        if matches!(error, TapeError::PoolBusy { .. })
+                            && !seen.borrow().iter().any(|admitted| *admitted)
+                        {
+                            ReadError::Busy(error.to_string())
+                        } else {
+                            lost(error)
+                        }
+                    })?;
                 if let Some(last_write) = tracked.last_write()
                     && let Some(queue) = rolling.as_deref_mut()
                 {
@@ -1733,46 +1709,9 @@ impl Worker {
                     queue.body_completed(bytes, small_only, started, last_write);
                 }
                 active.deferred_session = session;
-                return Ok((index, Some(versions)));
+                active.pending_deferred_volume = Some(head.volume_id);
+                Ok((index, versions))
             }
-            if uploads.iter().any(|upload| upload.source.is_direct())
-                && (deferred
-                    || uploads.len() != 1
-                    || !crate::managed_catalog::BodyAppendAdmission::eligible(&uploads[0].intent)
-                    || volume.block_size() as usize != crate::tape::commands::BATCH_RECORD_BYTES)
-            {
-                return Err(ReadError::Failed("直接上传不满足原正文准入条件".into()));
-            }
-            let committed = commit_active_drive_media_batch(
-                &control.catalog,
-                volume,
-                uuid::Uuid::new_v4(),
-                uploads,
-                usize::try_from(control.storage.index_bytes)
-                    .map_err(|error| ReadError::Failed(error.to_string()))?,
-            )
-            .await
-            .map_err(lost)?;
-            if reused_label || confirmed_eod.is_some() {
-                checked.verify_proof().map_err(lost)?;
-            }
-            let committed = publish_active_drive_media_batch(&control.catalog, committed)
-                .await
-                .map_err(lost)?;
-            let volume = committed.into_volume();
-            let index = ActiveIndexIdentity::from(volume.committed_index_construct());
-            let label = volume.label().clone();
-            active.session = volume.into_session();
-            let witness =
-                super::super::media_read::MountedReadLabel::witnessed(label, &active.device);
-            if active
-                .session
-                .as_ref()
-                .is_some_and(|session| session.matches_device(&active.device, key))
-            {
-                active.recalled_label = witness;
-            }
-            Ok((index, None))
         }
         .await;
         let final_intents = intents.borrow();
@@ -1793,29 +1732,6 @@ impl Worker {
             fixed_body_task_fdb_time.get().as_micros(),
         );
         drop(final_intents);
-        if before_admission && interrupted.get() && matches!(result, Err(ReadError::Lost(_))) {
-            for upload in uploads.iter().filter(|upload| !upload.source.is_direct()) {
-                let request = upload.intent.request();
-                let operation = request.operation_id;
-                match super::super::drive_upload_spool::defer_unadmitted(
-                    &control.catalog,
-                    control.route,
-                    self.files.spool_dir(),
-                    &request,
-                    head.volume_id,
-                )
-                .await
-                {
-                    Ok(true) => {
-                        log::info!("写带准入前失权，已保留原上传等待接管 operation={operation}")
-                    }
-                    Ok(false) => log::debug!("原上传等待物理尝试核验 operation={operation}"),
-                    Err(error) => {
-                        log::warn!("保存原上传等待记录失败 operation={operation}：{error}")
-                    }
-                }
-            }
-        }
         if let Some(owner) = &active.owner
             && let Some(error) = self.persist_write_fault(owner, epoch, &tracked).await
         {
@@ -1824,7 +1740,6 @@ impl Worker {
         // After a failed append under the reused label, no diagnostic CDB
         // may go around the guard that may have fenced the original medium.
         if !matches!(result, Err(ReadError::Lost(_)))
-            && (!(reused_label || confirmed_eod.is_some()) || result.is_ok())
             && let Some(owner) = &active.owner
         {
             self.note_tape_io(
@@ -1843,30 +1758,32 @@ impl Worker {
 mod write_authority_tests {
     use super::observe_original_reservations;
 
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     #[test]
     fn deferred_actor_closes_first_group_and_respects_remaining_budget() {
         use crate::managed_catalog::{
             MAX_DEFERRED_GROUP_BYTES as BYTES, MAX_DEFERRED_GROUP_FILES as FILES,
         };
+        assert_eq!(super::deferred_group_budget(None, 1, FILES), (FILES, BYTES));
         assert_eq!(
-            super::deferred_group_budget(false, None, 1, FILES),
+            super::deferred_group_budget(None, BYTES + 524_288, FILES),
+            (1, BYTES + 524_288)
+        );
+        assert_eq!(
+            super::deferred_group_budget(None, BYTES + 524_288, FILES),
+            (1, BYTES + 524_288)
+        );
+        assert_eq!(super::deferred_group_budget(None, 1, FILES), (FILES, BYTES));
+        assert_eq!(
+            super::deferred_group_budget(None, BYTES - 1, FILES),
             (FILES, BYTES)
         );
         assert_eq!(
-            super::deferred_group_budget(true, None, 1, FILES),
+            super::deferred_group_budget(Some((FILES / 2, BYTES / 2)), 1, FILES),
             (FILES / 2, BYTES / 2)
         );
         assert_eq!(
-            super::deferred_group_budget(true, None, BYTES - 1, FILES),
-            (FILES / 2, BYTES - 1)
-        );
-        assert_eq!(
-            super::deferred_group_budget(true, Some((FILES / 2, BYTES / 2)), 1, FILES),
-            (FILES / 2, BYTES / 2)
-        );
-        assert_eq!(
-            super::deferred_group_budget(true, Some((FILES, BYTES)), 1, FILES),
+            super::deferred_group_budget(Some((FILES, BYTES)), 1, FILES),
             (0, 0)
         );
     }

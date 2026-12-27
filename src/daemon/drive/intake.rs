@@ -26,7 +26,7 @@ impl Worker {
                     .await
                     .map_err(super::catalog)?
             {
-                #[cfg(feature = "hardware-fault-tests")]
+                #[cfg(feature = "fdb")]
                 Box::pin(self.checkpoint_ip_maintenance_if_due(active, permit, true, || true))
                     .await?;
                 let _activity = permit.begin_device_activity(claim.round)?;
@@ -86,25 +86,8 @@ impl Worker {
             .map_err(super::catalog)?;
         verify_identity(&active.device, mount)?;
         let index = if work.command.is_none() {
-            if active
-                .owner
-                .as_ref()
-                .is_none_or(|owner| owner.volume != work.volume)
-                || read_label_only(&active.device)?.volume_uuid != work.volume
-            {
-                return Err(unavailable("导入退带前原卷身份不符"));
-            }
-            if let Some(epoch) = work.writer {
-                if active.writer != Some(epoch) {
-                    return Err(unavailable("导入退带的原写驱尚未恢复"));
-                }
-                Some(
-                    self.verify_writer_boundary(active, epoch, work.volume)
-                        .await?,
-                )
-            } else {
-                None
-            }
+            self.verify_unload_source(active, permit, work.volume, work.writer, mount)
+                .await?
         } else {
             None
         };

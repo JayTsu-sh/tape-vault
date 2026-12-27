@@ -44,6 +44,8 @@ struct Child {
     drive_volume: Option<Uuid>,
     permit: Option<u16>,
     commit: Option<CommittedMember>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    large_binding: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -56,6 +58,50 @@ struct Job {
     object: Option<ReplicaObjectMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     modified: Option<i64>,
+}
+
+// The paged digest tree can exceed a single FDB transaction. Verify all
+// immutable leaves before parent publication and recheck the precise binding
+// in the final transaction, following the deferred checkpoint protocol.
+#[cfg(feature = "fdb")]
+async fn large_member_binding_at(
+    tr: &Transaction,
+    request: &ActiveFileRequest,
+    file: Uuid,
+    copy: Uuid,
+) -> Result<Option<body_layouts::CopyLayoutBinding>> {
+    let namespace = request.namespace;
+    let raw = tr
+        .get(&copy_key(namespace, file, copy), false)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let record = decode_copy(&raw)?;
+    if record.size != request.expected_size
+        || record.content_digest != request.expected_digest
+        || record.version != 1
+        || file != request.file_id
+    {
+        return Err(CatalogError::Corrupt(
+            "大对象副本与原成员身份、长度或摘要不同",
+        ));
+    }
+    match record.origin {
+        CopyOrigin::DeferredBody {
+            request_epoch,
+            operation,
+            ..
+        } if request_epoch == request.request_epoch && operation == request.operation_id => {}
+        CopyOrigin::FileRequest { request_epoch } if request_epoch == request.request_epoch => {
+            // Retain previously committed ordinary member copies.
+            return Ok(None);
+        }
+        _ => return Err(CatalogError::Corrupt("大对象副本与原成员来源不同")),
+    }
+    let source = reservation::deferred_body_source_at(tr, namespace, file, copy, &record).await?;
+    Ok(Some(
+        body_layouts::deferred_layout_at(tr, &source, body_layouts::DeferredLayoutAction::Require)
+            .await?,
+    ))
 }
 
 impl Job {
@@ -305,7 +351,7 @@ pub(in crate::managed_catalog) async fn authorize_request(
 }
 
 /// Exact original member identity for the deferred body admission/publication.
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) async fn authorize_deferred_member(
     tr: &Transaction,
     intent: &ActiveFileIntent,
@@ -456,6 +502,8 @@ impl ManagedCatalog {
             || input.path == "/"
             || input.previous == Some(0)
             || input.previous == Some(u64::MAX)
+            || input.size > MAX_DEFERRED_UPLOAD_BYTES
+            || (input.size == 0 && input.sha256 != <[u8; 32]>::from(Sha256::digest([])))
             || !crate::ltfs::xml_text_valid(&input.path)
         {
             return Err(CatalogError::Invalid("多副本归档 UUID、路径或版本无效"));
@@ -524,6 +572,7 @@ impl ManagedCatalog {
                                 drive_volume: None,
                                 permit: None,
                                 commit: None,
+                                large_binding: None,
                             });
                         }
                         let job = Job {
@@ -739,13 +788,75 @@ impl ManagedCatalog {
         routes: &BTreeMap<String, ActiveLibraryRoute>,
         owner_query: bool,
     ) -> Result<Option<Value>> {
+        #[cfg(feature = "fdb")]
+        let verified = {
+            let mut verified = BTreeMap::new();
+            let tr = self.db.create_trx()?;
+            if let Some(job) = job_at(&tr, parent, operation).await? {
+                if job.input.size > MAX_UPLOAD_DIGEST_BYTES
+                    && !matches!(job.state, ArchivePhase::Cancelled | ArchivePhase::Committed)
+                {
+                    let creation = require_published_query(&tr, parent, Some(routes)).await?;
+                    job.require_original_members(&creation.input.members)?;
+                    for child in job.children {
+                        let Some(request) = child.request else {
+                            continue;
+                        };
+                        let tr = self.db.create_trx()?;
+                        let identity = if let Some(commit) = child.commit {
+                            Some((commit.file_id, commit.copy_id))
+                        } else {
+                            upload_receipts::replica_commit_at(&tr, &request)
+                                .await?
+                                .map(|(receipt, _)| (receipt.file_id, receipt.copy_id))
+                        };
+                        if let Some((file, copy)) = identity {
+                            if let Some(binding) =
+                                large_member_binding_at(&tr, &request, file, copy).await?
+                            {
+                                body_layouts::paged_digests::verify(self, &binding).await?;
+                                verified.insert(copy, binding.fingerprint()?);
+                            }
+                        }
+                    }
+                }
+            }
+            verified
+        };
+        #[cfg(feature = "fdb")]
+        let verified = &verified;
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let creation =
-                            require_published_query(&tr, parent, (!owner_query).then_some(routes))
-                                .await?;
+                        let creation = if owner_query {
+                            // Terminal owner queries can discover registered remote
+                            // members. An explicitly configured legacy route is
+                            // also valid when the library has no registry row.
+                            let creation = read_at(&tr, parent)
+                                .await?
+                                .ok_or(CatalogError::Invalid("多副本池或成员不存在"))?;
+                            for member in &creation.input.members {
+                                let legacy = if member.logical_library.is_none()
+                                    && !logical_libraries::logical_business_enabled_at(
+                                        &tr,
+                                        &member.library_serial,
+                                    )
+                                    .await?
+                                {
+                                    Some(routes)
+                                } else {
+                                    None
+                                };
+                                require_catalog_member(&tr, member, legacy).await?;
+                            }
+                            if !creation.published {
+                                return Err(CatalogError::PoolImporting);
+                            }
+                            creation
+                        } else {
+                            require_published_query(&tr, parent, Some(routes)).await?
+                        };
                         let Some(mut job) = job_at(&tr, parent, operation).await? else {
                             return Ok(None);
                         };
@@ -764,12 +875,57 @@ impl ManagedCatalog {
                             let Some(request) = &child.request else {
                                 continue;
                             };
-                            if child.commit.is_some() {
+                            if let Some(commit) = &child.commit {
+                                #[cfg(feature = "fdb")]
+                                if job.input.size > MAX_UPLOAD_DIGEST_BYTES {
+                                    let binding = large_member_binding_at(
+                                        &tr,
+                                        request,
+                                        commit.file_id,
+                                        commit.copy_id,
+                                    )
+                                    .await?
+                                    .map(|binding| binding.fingerprint())
+                                    .transpose()?;
+                                    if child.large_binding.is_some()
+                                        && child.large_binding != binding
+                                    {
+                                        return Err(CatalogError::Corrupt(
+                                            "原大对象成员布局证明已改变",
+                                        ));
+                                    }
+                                    if let Some(binding) = binding {
+                                        if verified.get(&commit.copy_id) != Some(&binding) {
+                                            active = true;
+                                        } else if child.large_binding.is_none() {
+                                            child.large_binding = Some(binding);
+                                            progressed = true;
+                                        }
+                                    }
+                                }
                                 continue;
                             }
                             if let Some((receipt, barcode)) =
                                 upload_receipts::replica_commit_at(&tr, request).await?
                             {
+                                #[cfg(feature = "fdb")]
+                                if receipt.size > MAX_UPLOAD_DIGEST_BYTES {
+                                    if let Some(binding) = large_member_binding_at(
+                                        &tr,
+                                        request,
+                                        receipt.file_id,
+                                        receipt.copy_id,
+                                    )
+                                    .await?
+                                    {
+                                        let fingerprint = binding.fingerprint()?;
+                                        if verified.get(&receipt.copy_id) != Some(&fingerprint) {
+                                            active = true;
+                                            continue;
+                                        }
+                                        child.large_binding = Some(fingerprint);
+                                    }
+                                }
                                 if child
                                     .drive_volume
                                     .is_some_and(|volume| volume != receipt.volume_id)
@@ -994,6 +1150,7 @@ mod tests {
                     drive_volume: None,
                     permit: None,
                     commit: None,
+                    large_binding: None,
                 })
                 .collect(),
             object: None,

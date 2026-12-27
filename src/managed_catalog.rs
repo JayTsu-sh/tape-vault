@@ -9,12 +9,12 @@ use uuid::Uuid;
 
 mod attribute_objects;
 mod body_layouts;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) use body_layouts::DeferredUploadDigests;
 pub(crate) use body_layouts::{
-    BodyLayout, CommittedLayoutSource, CopyLayoutBinding, MAX_UPLOAD_DIGEST_BYTES,
-    RANGE_CHUNK_BYTES, RangeChecksumBuilder, RangeChecksums, UploadChunkDigests,
-    VerifiedExistingCopyLayout,
+    BodyLayout, CommittedLayoutSource, CopyLayoutBinding, MAX_DEFERRED_UPLOAD_BYTES,
+    MAX_UPLOAD_DIGEST_BYTES, RANGE_CHUNK_BYTES, RangeChecksumBuilder, RangeChecksums,
+    UploadChunkDigests, VerifiedExistingCopyLayout,
 };
 mod upload_receipts;
 pub use upload_receipts::{ActiveUploadReceipt, UploadReceiptOutcome};
@@ -133,16 +133,18 @@ pub use library_registry::{
 };
 mod requests;
 mod reservation;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) use reservation::shared_records;
 pub(crate) use reservation::{ActiveUploadProgress, BodyAppendAdmission};
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) use reservation::{
     DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember, PublishedDeferredGroup,
     RecordedDeferredCheckpoint, SealedDeferredCheckpoint, SettledDeferredCheckpoint,
 };
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) use reservation::{MAX_DEFERRED_GROUP_BYTES, MAX_DEFERRED_GROUP_FILES};
+#[cfg(feature = "fdb")]
+pub(crate) use reservation::{MAX_RANGE_PARTS, OriginalRangePart, RangeResumeTarget};
 mod retired_nodes;
 mod upload;
 pub use upload::ActiveUploadSpec;

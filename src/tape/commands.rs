@@ -488,7 +488,7 @@ impl<'a> TapeDrive<'a> {
 
     /// Select once for an already pinned, contiguous deferred body group.
     /// Unsupported mode is a fallback only before any body command is issued.
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     pub(crate) fn begin_deferred_fixed_group(&self) -> Result<Option<u8>> {
         let Some((header, size)) = self.block_mode()? else {
             return Ok(None);
@@ -509,7 +509,7 @@ impl<'a> TapeDrive<'a> {
         Ok(Some(header))
     }
 
-    #[cfg(feature = "hardware-fault-tests")]
+    #[cfg(feature = "fdb")]
     pub(crate) fn finish_deferred_fixed_group(&self, header: u8) -> Result<()> {
         self.require_variable_blocks(header)
     }

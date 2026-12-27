@@ -581,13 +581,6 @@ async fn dispatch_inner(s: FdbS3, mut req: Request) -> S3Result<Response> {
         if !s.drive_writes {
             return Err(S3Error::new(405, "MethodNotAllowed", "此带库当前为只读"));
         }
-        if operation {
-            return Err(S3Error::new(
-                400,
-                "InvalidArgument",
-                "归档操作 UUID 需要多副本池",
-            ));
-        }
         if key.is_empty() {
             return Err(S3Error::new(
                 501,
@@ -599,12 +592,23 @@ async fn dispatch_inner(s: FdbS3, mut req: Request) -> S3Result<Response> {
             .map_err(catalog_error)?;
         write::preflight(&mut req, s.storage.download_bytes)?;
         let Some(permit) = acquire_put(&s.requests, peer).await? else {
+            if operation {
+                return Err(unavailable("S3 上传等待已达上限，请核实原操作结果"));
+            }
             let mut response = error_response(503, "SlowDown", "S3 上传等待已达上限", false);
             response.headers_mut().insert(header::RETRY_AFTER, 1.into());
             return Ok(response);
         };
         permit
     } else {
+        if req.method() == "PUT" && !is_rename && !key.is_empty() {
+            let limit = if replica_pool(&bucket).is_some() {
+                crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES
+            } else {
+                s.storage.download_bytes
+            };
+            write::preflight(&mut req, limit)?;
+        }
         s.requests.acquire().ok_or_else(|| {
             if req.method() == "PUT" && (forwarded || operation) {
                 unavailable("S3 并发请求已达上限，请核实原操作结果")
@@ -680,11 +684,15 @@ async fn dispatch_bucket_request(
     } else {
         Some(ordinary_bucket(&mut s, &bucket).await?)
     };
-    if req.headers().contains_key(replica::OPERATION) {
+    if req.headers().contains_key(replica::OPERATION)
+        && (!s.drive_writes
+            || req.method() != "PUT"
+            || scope.as_ref().is_none_or(|bucket| bucket.serial.is_none()))
+    {
         return Err(S3Error::new(
             400,
             "InvalidArgument",
-            "归档操作 UUID 需要多副本池",
+            "上传操作 UUID 需要可写池 PUT",
         ));
     }
     if let Some(Bucket {
@@ -713,15 +721,26 @@ async fn dispatch_bucket_request(
                 "对象请求需要对象键且不支持此查询参数",
             ));
         }
+        let path = object_path(&key)?;
+        if s.drive_writes && req.method() == "PUT" {
+            s.refresh_devices(Some(serial));
+            let operation = write::operation_identity(&req, serial, *pool, &path)?;
+            let response =
+                drive_write::dispatch_loaded_put(&s, serial, *pool, &path, req, permit).await;
+            if let Some((operation, _)) = operation {
+                let mut response = response.unwrap_or_else(|error| error.response(false));
+                response.headers_mut().insert(
+                    replica::OPERATION,
+                    operation.to_string().parse().expect("UUID"),
+                );
+                return Ok(response);
+            }
+            return response;
+        }
         s.catalog
             .drive_ha_admitting(serial, s.routes[serial])
             .await
             .map_err(catalog_error)?;
-        let path = object_path(&key)?;
-        if s.drive_writes && req.method() == "PUT" {
-            s.refresh_devices(Some(serial));
-            return drive_write::dispatch_loaded_put(&s, serial, *pool, &path, req, permit).await;
-        }
         if req.method() == "DELETE" {
             return write::delete_on_drive(&s, serial, *pool, &path, req).await;
         }
