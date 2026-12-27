@@ -648,6 +648,55 @@ async fn deferred_serving_source_with_scan_at(
     Ok((placement, deferred, baseline))
 }
 
+/// The typed directory experiment proves canonical member bytes independently.
+/// Verify the same physical baseline and placement as an ordinary deferred
+/// source without requiring unpublished canonical inode and reverse rows.
+#[cfg(all(test, feature = "fdb"))]
+pub(super) async fn fixture_verify_paged_body_source_at(
+    tr: &Transaction,
+    source: &reservation::DeferredBodySource,
+) -> Result<VolumePlacement> {
+    let copy = source.copy()?;
+    let receipt = &source.receipt;
+    let namespace = receipt.namespace;
+    let (ready, placement) = tokio::join!(
+        ready_scan_for_copy_at(tr, &copy, None),
+        control::verified_placement(tr, copy.volume_id),
+    );
+    let (scan, serial) = ready?;
+    let placement = placement?.ok_or(CatalogError::Incomplete)?;
+    if placement.namespace != namespace
+        || placement.library_serial != serial
+        || receipt.library_serial != serial
+        || receipt.pool_id != Some(placement.pool_id)
+        || routing::require_active_namespace(tr, &serial).await? != namespace
+        || copy.volume_scan_id != scan.id
+        || source.baseline.generation < scan.generation
+    {
+        return Err(CatalogError::Corrupt("分页正文来源卷、扫描或活动路由不同"));
+    }
+    let index = if source.baseline.generation == scan.generation {
+        ActiveIndexIdentity::from(
+            index_evidence::require_identity(tr, copy.volume_id, scan)
+                .await?
+                .head(),
+        )
+    } else {
+        active_volume::observed_deferred_base_at(
+            tr,
+            &serial,
+            copy.volume_id,
+            source.baseline.generation,
+        )
+        .await?
+        .ok_or(CatalogError::Incomplete)?
+    };
+    if index != source.baseline {
+        return Err(CatalogError::Corrupt("分页正文来源原物理基线不同"));
+    }
+    Ok(placement)
+}
+
 impl ManagedCatalog {
     async fn hydrate_resolved(
         &self,
@@ -1650,7 +1699,16 @@ pub(super) async fn published_child_id_at(
     let Some(raw) = tr.get(&key, true).await? else {
         return Ok(None);
     };
-    let locator = target_reference::TargetReference::path(&key, &raw)?.require_s4()?;
+    let reference = target_reference::TargetReference::path(&key, &raw)?;
+    #[cfg(test)]
+    if let target_reference::TargetReference::Paged(reference) = reference {
+        return Ok(
+            reservation::directory_overlay::typed::read_member_at(tr, reference)
+                .await?
+                .map(|member| member.receipt.file_id),
+        );
+    }
+    let locator = reference.require_s4()?;
     let Some((receipt, _)) = published_receipt_at(tr, namespace, locator).await? else {
         return Ok(None);
     };
@@ -1671,7 +1729,16 @@ async fn published_target_at(
     let Some(raw) = tr.get(&key, true).await? else {
         return Ok(None);
     };
-    let locator = target_reference::TargetReference::path(&key, &raw)?.require_s4()?;
+    let reference = target_reference::TargetReference::path(&key, &raw)?;
+    #[cfg(test)]
+    if let target_reference::TargetReference::Paged(reference) = reference {
+        return Ok(
+            reservation::directory_overlay::typed::read_member_at(tr, reference)
+                .await?
+                .map(|member| member.metadata),
+        );
+    }
+    let locator = reference.require_s4()?;
     let Some((receipt, placement)) = published_receipt_at(tr, namespace, locator).await? else {
         return Ok(None);
     };
@@ -1728,6 +1795,8 @@ pub(super) async fn list_active_children_at(
     let mut items = Vec::with_capacity(limit);
     let mut last_suffix = None;
     let mut published = HashMap::new();
+    #[cfg(test)]
+    let mut paged = HashMap::new();
     while (base_pos < base.items.len() || target_pos < targets.items.len()) && processed < limit {
         let base_suffix = base
             .items
@@ -1752,14 +1821,37 @@ pub(super) async fn list_active_children_at(
         };
         let target = if target_suffix == Some(suffix) {
             let (key, raw) = &targets.items[target_pos];
-            let locator = target_reference::TargetReference::path(key, raw)?.require_s4()?;
+            let reference = target_reference::TargetReference::path(key, raw)?;
             target_pos += 1;
-            Some(locator)
+            Some(reference)
         } else {
             None
         };
         let mut id = base_id;
-        if let Some(locator) = target {
+        #[cfg(test)]
+        let target = if let Some(target_reference::TargetReference::Paged(reference)) = target {
+            let key = reference.leader();
+            let group = match paged.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+                    reservation::directory_overlay::typed::read_group_at(tr, reference).await?,
+                ),
+            };
+            if let Some(member) = group.member(tr, reference)? {
+                if base_id.is_some()
+                    || member.receipt.parent != parent
+                    || member.receipt.name != decode_name(suffix)?
+                {
+                    return Err(CatalogError::Corrupt("分页目录项与原目标不同"));
+                }
+                id = Some(member.receipt.file_id);
+            }
+            None
+        } else {
+            target
+        };
+        if let Some(reference) = target {
+            let locator = reference.require_s4()?;
             let key = (locator.volume, locator.generation, locator.batch_id);
             let committed = if let Some(committed) = published.get(&key) {
                 *committed

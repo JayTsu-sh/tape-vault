@@ -297,6 +297,22 @@ impl ManagedCatalog {
         let Some(terminal) = tr.get(&terminal_key, false).await? else {
             return Ok(UploadReceiptOutcome::Unconfirmed);
         };
+        #[cfg(test)]
+        if let Some(reference) = target_reference::paged_result(&terminal_key, &terminal)? {
+            let Some(member) =
+                reservation::directory_overlay::typed::read_member_at(&tr, reference).await?
+            else {
+                return Ok(UploadReceiptOutcome::Unconfirmed);
+            };
+            if !member.matches_request(intent) {
+                return Ok(UploadReceiptOutcome::Rejected(
+                    PublishOutcome::OperationConflict,
+                ));
+            }
+            return Ok(UploadReceiptOutcome::Committed(Box::new(
+                member.upload_receipt(max_attributes_bytes)?,
+            )));
+        }
         target_reference::require_legacy_result(&terminal_key, &terminal)?;
         let version = match requests::reservation_terminal_result(&terminal, &intent.fingerprint())?
         {

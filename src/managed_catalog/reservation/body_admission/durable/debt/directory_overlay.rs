@@ -4,6 +4,7 @@
 //! Post-marker materialization is confined to a versioned shadow key space.
 use super::*;
 mod materialization;
+pub(in crate::managed_catalog) mod typed;
 type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 
 // Measure the actual proof entry points only in the scoped test snapshot.
@@ -217,6 +218,7 @@ async fn prepare_at(
         .map(|(proof, debt)| (proof, debt))
         .collect::<Vec<_>>();
     let source = ordered_source_proof(&refs)?;
+    let references = typed::existing_at(tr, leader, &members).await?;
     let mut pages = Vec::with_capacity(members.len());
     let mut keys = std::collections::HashSet::new();
     for (ordinal, (proof, debt)) in members.iter().enumerate() {
@@ -229,6 +231,9 @@ async fn prepare_at(
                 &attributes,
                 Some((route, epoch, reservation)),
                 Some(&mut rows),
+                references
+                    .as_ref()
+                    .map(|refs| refs.rows[ordinal].as_slice()),
             )
             .await?
             != PublishOutcome::Applied(1)
@@ -241,7 +246,11 @@ async fn prepare_at(
         }
         pages.push(encode_page(leader, ordinal, &rows)?);
     }
-    Plan::build(leader, source, pages)
+    let plan = Plan::build(leader, source, pages)?;
+    if let Some(references) = references {
+        references.require_plan(&plan)?;
+    }
+    Ok(plan)
 }
 
 impl ManagedCatalog {
@@ -256,6 +265,13 @@ impl ManagedCatalog {
             volume_key(original),
             super::super::super::record_key(original),
         ]
+    }
+
+    pub(in crate::managed_catalog) fn fixture_directory_overlay_marker_key(
+        &self,
+        leader: &ActiveFileIntent,
+    ) -> Vec<u8> {
+        marker_key(leader)
     }
 
     pub(in crate::managed_catalog) fn fixture_directory_overlay_page_key(
@@ -374,7 +390,14 @@ impl ManagedCatalog {
                         }
                     } else {
                         materialization::require_no_orphan_at(&tr, leader).await?;
+                        let members = load_ordered_group(&tr, leader)
+                            .await?
+                            .ok_or(CatalogError::Incomplete)?;
+                        let references = typed::existing_at(&tr, leader, &members).await?;
                         tr.set(&key, &value);
+                        if let Some(references) = references {
+                            references.publish_at(&tr, leader);
+                        }
                         namespace_visibility::publish(&tr, leader.namespace);
                     }
                     Ok(())
@@ -569,6 +592,7 @@ pub(in crate::managed_catalog) async fn project_at<'tx>(
     leader: &ActiveFileIntent,
 ) -> Result<ProjectedRead<'tx>> {
     let tr = &*tr;
+    typed::require_untyped_at(tr, leader).await?;
     let Some(marker) = tr.get(&marker_key(leader), false).await? else {
         materialization::require_no_orphan_at(tr, leader).await?;
         return Ok(ProjectedRead {

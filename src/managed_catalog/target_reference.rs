@@ -119,6 +119,110 @@ impl PagedTargetReference {
         Ok(reference)
     }
 
+    #[cfg(test)]
+    pub(super) fn for_member(
+        leader: &physical::ActiveFileIntent,
+        original: &physical::ActiveFileIntent,
+        receipt: &CommitReceipt,
+        ordinal: usize,
+        root_sha: [u8; 32],
+        source_sha: [u8; 32],
+    ) -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            namespace: original.namespace,
+            volume: original.volume_id,
+            leader_epoch: leader.request_epoch,
+            leader_operation: leader.operation_id,
+            request_epoch: original.request_epoch,
+            operation: original.operation_id,
+            file: receipt.file_id,
+            copy: receipt.copy_id,
+            parent: receipt.parent,
+            name_sha: Sha256::digest(&receipt.name).into(),
+            ordinal: ordinal.try_into().expect("bounded member ordinal"),
+            root_sha,
+            source_sha,
+            request_sha: original.request().fingerprint(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn leader(self) -> (Uuid, Uuid, u64, Uuid) {
+        (
+            self.namespace,
+            self.volume,
+            self.leader_epoch,
+            self.leader_operation,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn ordinal(self) -> usize {
+        usize::from(self.ordinal)
+    }
+
+    #[cfg(test)]
+    pub(super) fn staged_rows(self, name: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        use sha2::{Digest, Sha256};
+        let mut rows = Vec::new();
+        for (purpose, key) in [
+            (
+                Purpose::Path,
+                active_batch::path_claim_key_for(self.namespace, self.parent, name),
+            ),
+            (
+                Purpose::File,
+                active_batch::file_claim_key_for(self.namespace, self.file),
+            ),
+            (
+                Purpose::Reverse,
+                [
+                    active_batch::reverse_claim_prefix_for(self.volume).as_slice(),
+                    self.namespace.as_bytes(),
+                    self.file.as_bytes(),
+                    self.copy.as_bytes(),
+                ]
+                .concat(),
+            ),
+            (
+                Purpose::Result,
+                op_key(self.namespace, self.request_epoch, self.operation),
+            ),
+        ] {
+            let mut raw = vec![purpose.version(), purpose.tag()];
+            for bytes in [
+                self.namespace.as_bytes().as_slice(),
+                self.volume.as_bytes(),
+                &self.leader_epoch.to_be_bytes(),
+                self.leader_operation.as_bytes(),
+                &self.request_epoch.to_be_bytes(),
+                self.operation.as_bytes(),
+                self.file.as_bytes(),
+                self.copy.as_bytes(),
+                self.parent.as_bytes(),
+                &self.name_sha,
+                &self.ordinal.to_be_bytes(),
+                &self.root_sha,
+                &self.source_sha,
+                &self.request_sha,
+            ] {
+                raw.extend_from_slice(bytes);
+            }
+            let digest = Sha256::new()
+                .chain_update(DOMAIN)
+                .chain_update(&key)
+                .chain_update(&raw)
+                .finalize();
+            raw.extend_from_slice(&digest);
+            if Self::decode(&key, &raw, purpose)? != self {
+                return Err(corrupt());
+            }
+            rows.push((key, raw));
+        }
+        Ok(rows)
+    }
+
     fn require_key(&self, key: &[u8], purpose: Purpose) -> Result<()> {
         let expected = match purpose {
             Purpose::Path => {
@@ -184,6 +288,14 @@ impl TargetReference {
             Self::Paged(_) => Err(CatalogError::Incomplete),
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn paged_result(key: &[u8], raw: &[u8]) -> Result<Option<PagedTargetReference>> {
+    if raw.first() != Some(&TERMINAL_VERSION) {
+        return Ok(None);
+    }
+    PagedTargetReference::decode(key, raw, Purpose::Result).map(Some)
 }
 
 /// Existing legacy result parsers continue to reject new records. Public

@@ -302,6 +302,7 @@ impl ManagedCatalog {
                     tr.set_option(foundationdb::options::TransactionOption::Timeout(4000))?;
                     tr.set_option(foundationdb::options::TransactionOption::RetryLimit(3))?;
                     let result = async {
+                        typed::require_untyped_at(&tr, leader).await?;
                         let plan = prepare_at(&tr, leader, route, epoch, reservation).await?;
                         if count > plan.pages.len() {
                             return Err(CatalogError::Invalid("实验分页目录物化成员数超限"));

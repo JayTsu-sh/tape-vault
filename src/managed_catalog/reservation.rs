@@ -775,6 +775,18 @@ impl ManagedCatalog {
         let key = op_key(namespace, intent.request_epoch, intent.operation_id);
         let terminal = tr.get(&key, false).await?;
         if let Some(raw) = terminal.as_deref() {
+            #[cfg(test)]
+            if let Some(reference) = target_reference::paged_result(&key, raw)? {
+                let member = directory_overlay::typed::read_member_at(tr, reference).await?;
+                let result = member.map(|member| {
+                    if member.matches_request(intent) {
+                        PublishOutcome::AlreadyApplied(1)
+                    } else {
+                        PublishOutcome::OperationConflict
+                    }
+                });
+                return Ok((result, intent.request_epoch == window.accepting));
+            }
             target_reference::require_legacy_result(&key, raw)?;
         }
         let result = terminal

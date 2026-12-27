@@ -183,6 +183,60 @@ impl DurableBodyEvidence {
     }
 }
 
+/// Build the same exact member page for experimental staging and public
+/// read verification. Ordinary publication keeps its existing row writes.
+#[cfg(test)]
+fn captured_member_rows(
+    evidence: &DurableBodyEvidence,
+    source: &DeferredBodySource,
+    attributes: &NodeAttributes,
+    prepared: upload_receipts::Preparation,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let receipt = &source.receipt;
+    let ns = receipt.namespace;
+    let copy = source.copy()?;
+    let head = FileHead {
+        version: copy.version,
+        size: copy.size,
+        copy_id: receipt.copy_id,
+    };
+    let node = Node {
+        kind: NodeKind::File,
+        directory_version: None,
+        parent: receipt.parent,
+        name: receipt.name.clone(),
+        attributes: Some(attributes.clone()),
+    };
+    let mut reverse_value = copy.version.to_be_bytes().to_vec();
+    reverse_value.extend_from_slice(&receipt_fingerprint(receipt));
+    let mut rows = body_layouts::fixture_deferred_layout_rows(source)?;
+    rows.extend(prepared.fixture_rows());
+    rows.extend([
+        (source.publication_key(), source.publication_value()?),
+        (
+            child_key(ns, receipt.parent, &receipt.name),
+            receipt.file_id.as_bytes().to_vec(),
+        ),
+        (node_key(ns, receipt.file_id), encode_node(&node)),
+        (head_key(ns, receipt.file_id), encode_head(&head)),
+        (
+            copy_key(ns, receipt.file_id, receipt.copy_id),
+            copy_records::encode_physical_copy(&copy)?,
+        ),
+        (
+            crate::managed_catalog::volume_key(
+                receipt.volume_id,
+                receipt.volume_scan_id,
+                ns,
+                receipt.file_id,
+                receipt.copy_id,
+            ),
+            reverse_value,
+        ),
+        evidence.deferred_terminal(copy.version),
+    ]);
+    Ok(rows)
+}
 impl IndexDebt {
     #[cfg(test)]
     fn confirm(
@@ -578,6 +632,7 @@ impl IndexDebt {
             crate::scsi::reservation::ReservationKey,
         )>,
         #[cfg(test)] capture: Option<&mut Vec<(Vec<u8>, Vec<u8>)>>,
+        #[cfg(test)] expected_references: Option<&[(Vec<u8>, Vec<u8>)]>,
     ) -> Result<PublishOutcome> {
         let source = DeferredBodySource::from_evidence(evidence, self)?;
         let (initial_binding, _) = body_layouts::CopyLayoutBinding::from_deferred(&source)?;
@@ -691,8 +746,21 @@ impl IndexDebt {
             return Err(CatalogError::Invalid("实验延迟正文发布不支持回收成员"));
         }
         if let Some((route, epoch, reservation)) = takeover {
+            #[cfg(test)]
+            let expected_terminal = expected_references.and_then(|rows| {
+                rows.iter()
+                    .find(|(key, _)| *key == op)
+                    .map(|(_, value)| value.as_slice())
+            });
             evidence
-                .require_recovered_registration_at(tr, route, epoch, reservation)
+                .require_recovered_registration_with_terminal_at(
+                    tr,
+                    route,
+                    epoch,
+                    reservation,
+                    #[cfg(test)]
+                    expected_terminal,
+                )
                 .await?;
         } else if evidence.store_at(tr).await? {
             return Err(CatalogError::Corrupt("延迟正文发布前缺少原持久化证明配对"));
@@ -713,7 +781,16 @@ impl IndexDebt {
             active_batch::file_claim_key_for(namespace, receipt.file_id),
             op.clone(),
         ] {
-            if tr.get(&key, false).await?.is_some() {
+            let saved = tr.get(&key, false).await?;
+            #[cfg(test)]
+            let expected = expected_references.and_then(|rows| {
+                rows.iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.as_slice())
+            });
+            #[cfg(not(test))]
+            let expected: Option<&[u8]> = None;
+            if saved.as_deref() != expected {
                 return Ok(PublishOutcome::OperationConflict);
             }
         }
@@ -741,18 +818,20 @@ impl IndexDebt {
                 body_layouts::DeferredLayoutAction::CheckStage,
             )
             .await?;
-            rows.extend(body_layouts::fixture_deferred_layout_rows(&source)?);
-            rows.extend(original_receipt.fixture_rows());
-            rows.push((source.publication_key(), source.publication_value()?));
-            rows.extend(
-                logical_rows
-                    .iter()
-                    .map(|(key, value)| (key.to_vec(), value.to_vec())),
-            );
-            rows.push((op, terminal));
+            rows.extend(captured_member_rows(
+                evidence,
+                &source,
+                attributes,
+                original_receipt,
+            )?);
             // The experiment does not overlay existing canonical rows.
             for (key, _) in rows.iter() {
-                if tr.get(key, false).await?.is_some() {
+                let expected = expected_references.and_then(|refs| {
+                    refs.iter()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, v)| v.as_slice())
+                });
+                if tr.get(key, false).await?.as_deref() != expected {
                     return Err(CatalogError::Invalid("实验分页目录要求原目标记录未物化"));
                 }
             }
@@ -2159,6 +2238,8 @@ impl ManagedCatalog {
                         &tr,
                         attributes,
                         takeover,
+                        #[cfg(test)]
+                        None,
                         #[cfg(test)]
                         None,
                     )

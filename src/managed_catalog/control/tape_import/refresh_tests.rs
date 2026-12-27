@@ -2194,6 +2194,12 @@ fn paged_directory_overlay_is_invisible_until_original_marker() {
 }
 
 #[test]
+#[ignore = "隔离 FDB；公开路径按分页定位记录读取原组"]
+fn paged_public_metadata_and_results_follow_original_marker() {
+    run_body_fixture(BodyCase::PagedDirectoryPublicRefs);
+}
+
+#[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；实验目录逐页物化及接管"]
 fn paged_directory_materialization_preserves_original_marker_and_receipts() {
     run_body_fixture(BodyCase::PagedDirectoryMaterialization);
@@ -2556,6 +2562,7 @@ enum BodyCase {
     PagedBarrierReply,
     PagedUnknownBarrier,
     PagedDirectoryVisibility,
+    PagedDirectoryPublicRefs,
     PagedDirectoryMaterialization,
     LegacyCompanion,
     Frontier,
@@ -2820,6 +2827,7 @@ async fn run_body_execution(case: BodyCase) {
                 | BodyCase::PagedBarrierReply
                 | BodyCase::PagedUnknownBarrier
                 | BodyCase::PagedDirectoryVisibility
+                | BodyCase::PagedDirectoryPublicRefs
                 | BodyCase::PagedDirectoryMaterialization
                 | BodyCase::LegacyCompanion
                 | BodyCase::Frontier
@@ -7475,6 +7483,7 @@ async fn run_body_execution(case: BodyCase) {
                     | BodyCase::PagedBarrierReply
                     | BodyCase::PagedUnknownBarrier
                     | BodyCase::PagedDirectoryVisibility
+                    | BodyCase::PagedDirectoryPublicRefs
                     | BodyCase::PagedDirectoryMaterialization
             );
             let batch = Uuid::new_v4();
@@ -7488,11 +7497,14 @@ async fn run_body_execution(case: BodyCase) {
                     | BodyCase::PagedBarrierReply
                     | BodyCase::PagedUnknownBarrier
                     | BodyCase::PagedDirectoryVisibility
+                    | BodyCase::PagedDirectoryPublicRefs
                     | BodyCase::PagedDirectoryMaterialization
             );
             let new_group = if matches!(
                 case,
-                BodyCase::PagedDirectoryVisibility | BodyCase::PagedDirectoryMaterialization
+                BodyCase::PagedDirectoryVisibility
+                    | BodyCase::PagedDirectoryMaterialization
+                    | BodyCase::PagedDirectoryPublicRefs
             ) {
                 crate::managed_catalog::BodyAppendAdmission::new_deferred_paged_visibility_group
             } else if registration_paged {
@@ -8173,7 +8185,9 @@ async fn run_body_execution(case: BodyCase) {
             use crate::managed_catalog::DeferredManifestFormat;
             if matches!(
                 case,
-                BodyCase::PagedDirectoryVisibility | BodyCase::PagedDirectoryMaterialization
+                BodyCase::PagedDirectoryVisibility
+                    | BodyCase::PagedDirectoryMaterialization
+                    | BodyCase::PagedDirectoryPublicRefs
             ) {
                 c.register_deferred_group_with_manifest(
                     &mut volume,
@@ -8215,6 +8229,260 @@ async fn run_body_execution(case: BodyCase) {
                 c.fixture_stage_directory_overlay(leader, member_count, false)
                     .await
                     .unwrap();
+                if case == BodyCase::PagedDirectoryPublicRefs {
+                    assert!(matches!(
+                        c.fixture_stage_directory_references(leader, route, epoch, reservation, true).await,
+                        Err(CatalogError::Client(error)) if error.code() == 1021
+                    ));
+                    c.fixture_stage_directory_references(leader, route, epoch, reservation, false)
+                        .await
+                        .unwrap();
+                    assert!(
+                        c.resolve_active_metadata_for_route(&serial, &paths[0], route)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert!(
+                        c.active_upload_result(&leader.request(), route)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert!(matches!(
+                        c.active_upload_progress(&leader.request(), route)
+                            .await
+                            .unwrap(),
+                        crate::managed_catalog::ActiveUploadProgress::Pending
+                    ));
+                    assert!(matches!(
+                        c.active_upload_receipt(&leader.request(), route, 1 << 20)
+                            .await
+                            .unwrap(),
+                        UploadReceiptOutcome::Unconfirmed
+                    ));
+                    assert_eq!(
+                        c.list_active_children_for_route(&serial, &root_path, None, 100, route)
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .items
+                            .len(),
+                        0
+                    );
+
+                    let sibling = &intents[member_count - 1];
+                    let sibling_file = active_batch::file_claim_key_for(namespace, sibling.file_id);
+                    let tr = c.db.create_trx().unwrap();
+                    let saved = tr
+                        .get(&sibling_file, false)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .to_vec();
+                    tr.clear(&sibling_file);
+                    tr.commit().await.unwrap();
+                    assert!(
+                        c.fixture_activate_directory_overlay(
+                            leader,
+                            route,
+                            epoch,
+                            reservation,
+                            false
+                        )
+                        .await
+                        .is_err()
+                    );
+                    assert!(
+                        c.resolve_active_metadata_for_route(&serial, &paths[0], route)
+                            .await
+                            .is_err()
+                    );
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&sibling_file, &saved);
+                    tr.commit().await.unwrap();
+
+                    assert!(
+                        c.fixture_activate_directory_overlay(
+                            leader,
+                            route,
+                            epoch + 1,
+                            reservation,
+                            false
+                        )
+                        .await
+                        .is_err()
+                    );
+                    let old_version = c.db.create_trx().unwrap().get_read_version().await.unwrap();
+                    assert!(matches!(
+                        c.fixture_activate_directory_overlay(leader, route, epoch, reservation, true).await,
+                        Err(CatalogError::Client(error)) if error.code() == 1021
+                    ));
+                    let mut pinned = c.db.create_trx().unwrap();
+                    pinned.set_read_version(old_version);
+                    assert_eq!(
+                        routing::require_expected_active_namespace(&pinned, &serial, Some(route))
+                            .await
+                            .unwrap(),
+                        namespace
+                    );
+                    assert!(
+                        lookup::resolve_read_path_at(
+                            &pinned,
+                            namespace,
+                            lookup::path_components(&paths[0]).unwrap(),
+                            false
+                        )
+                        .await
+                        .unwrap()
+                        .is_none()
+                    );
+                    drop(pinned);
+                    c.fixture_activate_directory_overlay(leader, route, epoch, reservation, false)
+                        .await
+                        .unwrap();
+                    let restarted = ManagedCatalog::open(Some(&cluster)).unwrap();
+                    for (intent, path) in [(leader, &paths[0]), (sibling, &paths[member_count - 1])]
+                    {
+                        assert!(
+                            matches!(restarted.resolve_active_metadata_for_route(&serial, path, route).await.unwrap(), Some(ResolvedPath::File { id, head, copy, .. }) if id == intent.file_id && head.version == 1 && head.size == intent.expected_size && copy.content_digest == intent.expected_digest)
+                        );
+                        assert_eq!(
+                            restarted
+                                .active_upload_result(&intent.request(), route)
+                                .await
+                                .unwrap(),
+                            Some(PublishOutcome::AlreadyApplied(1))
+                        );
+                        let UploadReceiptOutcome::Committed(receipt) = restarted
+                            .active_upload_receipt(&intent.request(), route, 1 << 20)
+                            .await
+                            .unwrap()
+                        else {
+                            panic!("expected original receipt");
+                        };
+                        assert_eq!(receipt.receipt.file_id, intent.file_id);
+                        assert_eq!(receipt.version, 1);
+                    }
+                    let listed = restarted
+                        .list_active_children_for_route(&serial, &root_path, None, 100, route)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(listed.items.len(), member_count);
+                    assert!(intents.iter().all(|intent| {
+                        listed
+                            .items
+                            .iter()
+                            .any(|child| child.id == intent.file_id && child.name == intent.name)
+                    }));
+                    assert!(
+                        c.fixture_materialize_directory_overlay(
+                            leader,
+                            route,
+                            epoch,
+                            reservation,
+                            1,
+                            false
+                        )
+                        .await
+                        .is_err()
+                    );
+                    // Body-plan access is still explicitly unsupported.
+                    assert!(
+                        restarted
+                            .resolve_active_read_source_for_drive(&serial, &paths[0], route, &owner)
+                            .await
+                            .is_err()
+                    );
+
+                    // An intact discovered member cannot authorize visibility
+                    // if any sibling locator or original page/marker is missing or changed.
+                    let sibling_path =
+                        active_batch::path_claim_key_for(namespace, sibling.parent, &sibling.name);
+                    let sibling_op = op_key(namespace, sibling.request_epoch, sibling.operation_id);
+                    let page = c.fixture_directory_overlay_page_key(leader, member_count - 1);
+                    let marker = c.fixture_directory_overlay_marker_key(leader);
+                    for (key, missing) in [
+                        (sibling_file, true),
+                        (sibling_path, false),
+                        (sibling_op, true),
+                        (page, false),
+                        (marker, true),
+                    ] {
+                        let tr = c.db.create_trx().unwrap();
+                        let raw = tr.get(&key, false).await.unwrap().unwrap().to_vec();
+                        if missing {
+                            tr.clear(&key);
+                        } else {
+                            let mut changed = raw.clone();
+                            *changed.last_mut().unwrap() ^= 1;
+                            tr.set(&key, &changed);
+                        }
+                        tr.commit().await.unwrap();
+                        assert!(
+                            restarted
+                                .resolve_active_metadata_for_route(&serial, &paths[0], route)
+                                .await
+                                .is_err()
+                        );
+                        assert!(
+                            restarted
+                                .active_upload_result(&leader.request(), route)
+                                .await
+                                .is_err()
+                        );
+                        assert!(
+                            restarted
+                                .list_active_children_for_route(
+                                    &serial, &root_path, None, 100, route
+                                )
+                                .await
+                                .is_err()
+                        );
+                        let tr = c.db.create_trx().unwrap();
+                        tr.set(&key, &raw);
+                        tr.commit().await.unwrap();
+                    }
+                    assert_eq!(
+                        restarted
+                            .active_upload_result(&leader.request(), route)
+                            .await
+                            .unwrap(),
+                        Some(PublishOutcome::AlreadyApplied(1))
+                    );
+                    let mut changed_request = leader.request();
+                    changed_request.expected_size += 1;
+                    assert_eq!(
+                        restarted
+                            .active_upload_result(&changed_request, route)
+                            .await
+                            .unwrap(),
+                        Some(PublishOutcome::OperationConflict)
+                    );
+                    let tr = c.db.create_trx().unwrap();
+                    assert!(
+                        tr.get(&child_key(namespace, leader.parent, &leader.name), false)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert!(
+                        tr.get(&node_key(namespace, leader.file_id), false)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert!(
+                        tr.get(&head_key(namespace, leader.file_id), false)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert_eq!(device.command_log(), commands);
+                    std::fs::remove_dir_all(root).unwrap();
+                    return;
+                }
                 // A concurrent competing child invalidates the original
                 // conditions and blocks the single visibility marker.
                 let conflict = child_key(namespace, intents[1].parent, &intents[1].name);
