@@ -6310,7 +6310,10 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
     let saved_move: Value =
         serde_json::from_reader(std::fs::File::open(&request_path).unwrap()).unwrap();
     assert_eq!(saved_move["library"], serial);
-    assert_eq!(saved_move["change"]["logical_library"], logical_selector);
+    assert_eq!(
+        saved_move["request"]["change"]["logical_library"],
+        logical_selector
+    );
     let output = tokio::task::spawn_blocking(move || {
         std::process::Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
             .args(["-e", &addr.to_string(), "-l", &logical_selector])
