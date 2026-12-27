@@ -474,6 +474,89 @@ async fn last_full_time_at(
 }
 
 impl ManagedCatalog {
+    /// An ordinary loaded-drive restart may preserve settled DP Full debt.
+    /// A previously sealed maintenance operation still follows its recovery path.
+    pub(crate) async fn recover_clean_deferred_dp_full<'a>(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        volume_id: Uuid,
+        reservation: ReservationKey,
+        device: &'a dyn crate::scsi::transport::ScsiTransport,
+    ) -> crate::error::Result<Option<LtfsVolume<'a>>> {
+        #[cfg(not(test))]
+        if device.execution_guard().is_none() {
+            return Err(crate::error::TapeError::Refused {
+                reason: "DP Full 恢复需要逐命令执行许可".into(),
+            });
+        }
+        let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
+        let context = {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            let Some(context) = context_at(&tr, serial, route, epoch, volume_id, reservation)
+                .await
+                .map_err(catalog)?
+            else {
+                return Ok(None);
+            };
+            if context.stored.is_some() || context.base.incremental {
+                return Ok(None);
+            }
+            require_quiet(&tr, &context).await.map_err(catalog)?;
+            context
+        };
+        let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
+        let lane = device.guarded_handle_id();
+        let _lane = lane
+            .map(|id| device.pin_guarded_lane(Some(id)))
+            .transpose()?;
+        let guard = device.execution_guard();
+        let medium = device.medium_change_token();
+        volume.verify_clean_deferred_dp_full(
+            committed(context.base),
+            &context.original,
+            context.source_proof,
+        )?;
+        let verified_epoch = device.session_epoch();
+        let tr = self
+            .db
+            .create_trx()
+            .map_err(CatalogError::from)
+            .map_err(catalog)?;
+        let fresh = context_at(&tr, serial, route, epoch, volume_id, reservation)
+            .await
+            .map_err(catalog)?;
+        if fresh.as_ref() != Some(&context) {
+            return Err(catalog(CatalogError::Incomplete));
+        }
+        require_quiet(&tr, &context).await.map_err(catalog)?;
+        volume_write_binding::require_review_tail_at(
+            &tr,
+            context.namespace,
+            context.base,
+            volume.append_position(),
+        )
+        .await
+        .map_err(catalog)?;
+        crate::scsi::reservation::verify_holder_without_ua_retry(device, reservation)?;
+        if verified_epoch.is_none()
+            || verified_epoch != device.session_epoch()
+            || lane != device.guarded_handle_id()
+            || guard != device.execution_guard()
+            || medium != device.medium_change_token()
+        {
+            return Err(crate::error::TapeError::ReadIntegrity(
+                "DP Full 恢复期间设备状态改变",
+            ));
+        }
+        Ok(Some(volume))
+    }
+
     pub(crate) async fn deferred_ip_maintenance_due(
         &self,
         serial: &str,

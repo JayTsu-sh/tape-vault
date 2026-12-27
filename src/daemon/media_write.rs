@@ -2034,6 +2034,21 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     let result = async {
         if let Some(prior) = prior {
             volume.begin_next_deferred_group(prior)?;
+        } else if (inputs.len() > 1 || rolling.is_some())
+            && inputs.iter().all(|member| {
+                member
+                    .intent
+                    .expected_size
+                    .is_multiple_of(u64::from(volume.block_size()))
+                    && crate::ltfs::volume::managed_write_batch_bytes(
+                        volume.block_size(),
+                        member.intent.expected_size,
+                        cap,
+                    )
+                    .is_some()
+            })
+        {
+            volume.begin_deferred_fixed_group()?;
         }
         let mut previous_view = volume.staged_index().clone();
         let mut members = Vec::with_capacity(uploads.len());
@@ -2068,6 +2083,7 @@ pub(in crate::daemon) async fn append_deferred_active_group(
             )?);
             previous_view = volume.staged_index().clone();
         }
+        volume.finish_deferred_fixed_group()?;
         catalog
             .register_deferred_group_with_manifest(&mut volume, &members, format)
             .await?;

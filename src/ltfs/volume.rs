@@ -298,6 +298,67 @@ impl SharedBodyEnd {
     }
 }
 
+/// One fixed-mode run inside an already admitted and pinned original group.
+/// This is local command evidence, not a physical durability proof.
+#[cfg(feature = "hardware-fault-tests")]
+struct DeferredFixedGroup {
+    header: u8,
+    end: u64,
+    epoch: u64,
+    medium: Option<[u8; 32]>,
+    execution: (u64, usize),
+    handle: uuid::Uuid,
+    reservation: crate::scsi::reservation::ReservationKey,
+}
+
+#[cfg(feature = "hardware-fault-tests")]
+impl DeferredFixedGroup {
+    fn check(&self, device: &dyn crate::scsi::transport::ScsiTransport) -> Result<()> {
+        if device.guarded_handle_id() != Some(self.handle)
+            || device.execution_guard() != Some(self.execution)
+            || device.session_epoch() != Some(self.epoch)
+            || device.medium_change_token() != self.medium
+        {
+            return Err(TapeError::ReadIntegrity("连续正文组原设备证据改变"));
+        }
+        Ok(())
+    }
+
+    fn advance(
+        &mut self,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        blocks: u64,
+    ) -> Result<()> {
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(TapeError::ReadIntegrity("正文设备代次溢出"))?;
+        let medium = device.medium_change_token();
+        if device.session_epoch() != Some(epoch)
+            || match (self.medium, medium) {
+                (None, None) => false,
+                (Some(before), Some(after)) => !device.verify_single_medium_mutation(
+                    crate::scsi::cdb::opcode::WRITE_6,
+                    before,
+                    self.epoch,
+                    after,
+                    epoch,
+                ),
+                _ => true,
+            }
+        {
+            return Err(TapeError::ReadIntegrity("连续正文组命令结果变化无法证明"));
+        }
+        self.end = self
+            .end
+            .checked_add(blocks)
+            .ok_or(TapeError::ReadIntegrity("正文块范围溢出"))?;
+        self.epoch = epoch;
+        self.medium = medium;
+        self.check(device)
+    }
+}
+
 #[cfg(feature = "fdb")]
 mod recovered_append;
 #[cfg(feature = "fdb")]
@@ -350,6 +411,8 @@ pub struct LtfsVolume<'a> {
     )>,
     #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
     guarded_baseline: Option<uuid::Uuid>,
+    #[cfg(feature = "hardware-fault-tests")]
+    deferred_fixed_group: Option<DeferredFixedGroup>,
 }
 
 /// Original device evidence retained only after confirmed FDB settlement.
@@ -622,6 +685,8 @@ impl VolumeSession {
             deferred_mount: None,
             #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
             guarded_baseline: self.guarded_handle,
+            #[cfg(feature = "hardware-fault-tests")]
+            deferred_fixed_group: None,
         })
     }
 }
@@ -1467,6 +1532,8 @@ impl<'a> LtfsVolume<'a> {
             deferred_mount: None,
             #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
             guarded_baseline: device.guarded_handle_id(),
+            #[cfg(feature = "hardware-fault-tests")]
+            deferred_fixed_group: None,
         })
     }
 
@@ -1740,6 +1807,100 @@ impl<'a> LtfsVolume<'a> {
         Ok((expected, lane))
     }
 
+    /// The caller has reserved the entire initial member sequence and holds
+    /// the first-group lane. Do not enable this scope for a second group.
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(crate) fn begin_deferred_fixed_group(&mut self) -> Result<()> {
+        if self.deferred_recovery.is_some() || self.dirty || self.deferred_fixed_group.is_some() {
+            return Err(TapeError::ReadIntegrity("固定正文组原基线不同"));
+        }
+        let (Some(handle), Some(execution), Some(reservation)) = (
+            self.device.guarded_handle_id(),
+            self.device.execution_guard(),
+            self.reservation_guard,
+        ) else {
+            return Ok(());
+        };
+        if self.device.session_epoch().is_none()
+            || (self.device.medium_change_token().is_some()
+                && !self.device.supports_single_medium_mutation())
+        {
+            return Ok(());
+        }
+        if self.guarded_baseline != Some(handle) {
+            return Err(TapeError::ReadIntegrity("固定正文组原执行通道不同"));
+        }
+        self.require_deferred_append_writable(reservation)?;
+        crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+        self.drive.locate_if_needed(1, self.p1_write_head)?;
+        self.drive.deferred_position(1, self.p1_write_head)?;
+        let Some(header) = self.drive.begin_deferred_fixed_group()? else {
+            return Ok(());
+        };
+        let epoch = self
+            .device
+            .session_epoch()
+            .ok_or(TapeError::ReadIntegrity("固定正文组缺少设备代次"))?;
+        let group = DeferredFixedGroup {
+            header,
+            end: self.p1_write_head,
+            epoch,
+            medium: self.device.medium_change_token(),
+            execution,
+            handle,
+            reservation,
+        };
+        group.check(self.device)?;
+        self.deferred_fixed_group = Some(group);
+        Ok(())
+    }
+
+    /// Recheck the actual device once at the group boundary before returning
+    /// to variable mode; the original WFM0 protocol still independently
+    /// checks the physical end and holder before publishing any member.
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(crate) fn finish_deferred_fixed_group(&mut self) -> Result<()> {
+        if let Some(mut group) = self.deferred_fixed_group.take() {
+            group.check(self.device)?;
+            if group.end != self.p1_write_head || self.reservation_guard != Some(group.reservation)
+            {
+                return Err(TapeError::ReadIntegrity("固定正文组实际末块或预留不同"));
+            }
+            self.require_body_append_end(group.reservation, group.end)?;
+            group.check(self.device)?;
+            self.drive.finish_deferred_fixed_group(group.header)?;
+            group.epoch = group
+                .epoch
+                .checked_add(1)
+                .ok_or(TapeError::ReadIntegrity("正文设备代次溢出"))?;
+            group.check(self.device)?;
+            self.drive.deferred_position(1, group.end)?;
+            group.check(self.device)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) fn require_group_member_append_end(
+        &self,
+        reservation: crate::scsi::reservation::ReservationKey,
+        end_block: u64,
+    ) -> Result<()> {
+        #[cfg(feature = "hardware-fault-tests")]
+        if let Some(group) = &self.deferred_fixed_group {
+            group.check(self.device)?;
+            if group.reservation != reservation
+                || self.reservation_guard != Some(reservation)
+                || group.end != end_block
+                || self.p1_write_head != end_block
+            {
+                return Err(TapeError::ReadIntegrity("固定正文组成员末块或预留不同"));
+            }
+            return Ok(());
+        }
+        self.require_body_append_end(reservation, end_block)
+    }
+
     #[cfg(feature = "fdb")]
     pub(crate) fn append_position(&self) -> u64 {
         self.p1_write_head
@@ -1776,6 +1937,10 @@ impl<'a> LtfsVolume<'a> {
         reservation: crate::scsi::reservation::ReservationKey,
     ) {
         self.writable = false;
+        #[cfg(feature = "hardware-fault-tests")]
+        {
+            self.deferred_fixed_group = None;
+        }
         let guarded_handle = self
             .deferred_recovery
             .as_ref()
@@ -3100,6 +3265,28 @@ impl<'a> LtfsVolume<'a> {
             file_count,
             dp_eod: self.recovery.dp.eod,
         })
+    }
+
+    /// Release only the strict mount restriction after confirming a clean,
+    /// already committed DP Full and its exact retained IP. The caller still
+    /// verifies the FDB debt and the independent loaded-drive append proof.
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    pub(crate) fn verify_clean_deferred_dp_full(
+        &mut self,
+        base: CommittedIndexConstruct,
+        original: &DeferredIncrementalProof,
+        source_proof: [u8; 32],
+    ) -> Result<()> {
+        self.describe_deferred_ip_catchup(base, original, source_proof)?;
+        if !self.writable
+            || self.dirty
+            || self.deferred_recovery.is_some()
+            || self.p1_write_head != self.recovery.dp.eod
+        {
+            return Err(TapeError::ReadIntegrity("DP Full 恢复缺少干净可追加卷尾"));
+        }
+        self.deferred_mount = None;
+        Ok(())
     }
 
     /// Construct the IP copy from the already verified DP Full. The original
@@ -4600,8 +4787,29 @@ impl<'a> LtfsVolume<'a> {
             .and_then(|state| state.guarded_handle)
             .map(|id| self.device.pin_guarded_lane(Some(id)))
             .transpose()?;
-        // 写第一个字节之前先确认自己仍是预留持有者：陈旧轮次的实例在这里就停下，什么也不落带。
-        self.check_reservation_guard()?;
+        #[cfg(feature = "hardware-fault-tests")]
+        if self.deferred_fixed_group.is_some()
+            && fixed.is_none_or(|(size, _)| !size.is_multiple_of(u64::from(self.block_size)))
+        {
+            self.finish_deferred_fixed_group()?;
+        }
+        #[cfg(feature = "hardware-fault-tests")]
+        let grouped_fixed = self.deferred_fixed_group.is_some();
+        #[cfg(not(feature = "hardware-fault-tests"))]
+        let grouped_fixed = false;
+        #[cfg(feature = "hardware-fault-tests")]
+        if let Some(group) = &self.deferred_fixed_group {
+            group.check(self.device)?;
+            if group.end != self.p1_write_head || Some(group.reservation) != self.reservation_guard
+            {
+                return Err(TapeError::ReadIntegrity("固定正文组成员起点不同"));
+            }
+        }
+        // The pinned group has already checked its holder and exact start.
+        // Ordinary or incompatible members keep the existing checks.
+        if !grouped_fixed {
+            self.check_reservation_guard()?;
+        }
 
         #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
         let mut continuation = self
@@ -4623,10 +4831,12 @@ impl<'a> LtfsVolume<'a> {
         let is_continuation = continuation.is_some();
         #[cfg(not(all(feature = "fdb", any(test, feature = "hardware-fault-tests"))))]
         let is_continuation = false;
-        if is_continuation {
-            self.drive.deferred_position(1, self.p1_write_head)?;
-        } else {
-            self.drive.locate_if_needed(1, self.p1_write_head)?;
+        if !grouped_fixed {
+            if is_continuation {
+                self.drive.deferred_position(1, self.p1_write_head)?;
+            } else {
+                self.drive.locate_if_needed(1, self.p1_write_head)?;
+            }
         }
         #[cfg(feature = "fdb")]
         let located = std::time::Instant::now();
@@ -4660,99 +4870,115 @@ impl<'a> LtfsVolume<'a> {
         if let Some((size, batch_bytes)) = fixed {
             let record_bytes = self.block_size as usize;
             let mut complete_bytes = size / record_bytes as u64 * record_bytes as u64;
-            let result = self.drive.with_fixed_batches(
-                || Ok(()),
-                || {
-                    use crate::scsi::buffer::TransferBuffer;
-                    use std::sync::mpsc::sync_channel;
+            let mut transfer = || {
+                use crate::scsi::buffer::TransferBuffer;
+                use std::sync::mpsc::sync_channel;
 
-                    let allocate = || {
-                        TransferBuffer::try_new(batch_bytes)
-                            .map_err(|_| TapeError::NotReady("无法分配批量写带缓冲区".into()))
-                    };
-                    let mut buffer = allocate()?;
-                    let mut standby = Some(allocate()?);
-                    std::thread::scope(|scope| {
-                        let (written, completed) = sync_channel::<(TransferBuffer, usize)>(1);
-                        let (recycle, available) = sync_channel(2);
-                        let md5 = &mut md5;
-                        let sha256 = &mut sha256;
-                        // The digest worker owns the exact successfully written
-                        // buffer. It returns it only after hashing in tape order.
-                        let worker = std::thread::Builder::new()
-                            .name("ltfsd-write-digest".into())
-                            .spawn_scoped(scope, move || {
-                                while let Ok((buffer, used)) = completed.recv() {
-                                    let data = &buffer.as_slice()[..used];
-                                    if let Some(hash) = md5.as_mut() {
-                                        hash.update(data);
-                                    }
-                                    if let Some(hash) = sha256.as_mut() {
-                                        hash.update(data);
-                                    }
-                                    if recycle.send(buffer).is_err() {
-                                        break;
-                                    }
+                let allocate = || {
+                    TransferBuffer::try_new(batch_bytes)
+                        .map_err(|_| TapeError::NotReady("无法分配批量写带缓冲区".into()))
+                };
+                let mut buffer = allocate()?;
+                let mut standby = Some(allocate()?);
+                std::thread::scope(|scope| {
+                    let (written, completed) = sync_channel::<(TransferBuffer, usize)>(1);
+                    let (recycle, available) = sync_channel(2);
+                    let md5 = &mut md5;
+                    let sha256 = &mut sha256;
+                    // The digest worker owns the exact successfully written
+                    // buffer. It returns it only after hashing in tape order.
+                    let worker = std::thread::Builder::new()
+                        .name("ltfsd-write-digest".into())
+                        .spawn_scoped(scope, move || {
+                            while let Ok((buffer, used)) = completed.recv() {
+                                let data = &buffer.as_slice()[..used];
+                                if let Some(hash) = md5.as_mut() {
+                                    hash.update(data);
                                 }
-                            })?;
-                        let stopped =
-                            || TapeError::Io(std::io::Error::other("写带摘要线程异常退出"));
-                        let transfer = (|| {
-                            while complete_bytes != 0 {
-                                let used = complete_bytes.min(batch_bytes as u64) as usize;
-                                let reading = std::time::Instant::now();
-                                source.fill_fixed_batch(&mut buffer, used, record_bytes)?;
-                                let writing = std::time::Instant::now();
-                                input_time += writing - reading;
-                                #[cfg(any(test, feature = "hardware-fault-tests"))]
-                                if let Some(witness) = continuation.as_mut() {
-                                    if writes == 0 {
-                                        witness.after_non_medium_command(self.device)?;
-                                    } else {
-                                        witness.check(self.device)?;
-                                    }
+                                if let Some(hash) = sha256.as_mut() {
+                                    hash.update(data);
                                 }
-                                if let Err(error) = self.drive.write_fixed_batch(&buffer.as_slice()[..used]) {
-                                    log::warn!(
-                                        "正文固定批次未确认 volume={} batch={} preceding_bytes={} block={} bytes={} guarded_us={} error={}",
-                                        self.label.volume_uuid, writes + 1, byte_count, cur_block,
-                                        used, writing.elapsed().as_micros(), error,
-                                    );
-                                    return Err(error);
+                                if recycle.send(buffer).is_err() {
+                                    break;
                                 }
-                                #[cfg(any(test, feature = "hardware-fault-tests"))]
-                                if let Some(witness) = continuation.as_mut() {
-                                    witness.advance(self.device, crate::scsi::cdb::opcode::WRITE_6)?;
-                                }
-                                last_write = std::time::Instant::now();
-                                if writes == 0 {
-                                    first_write_time = last_write - writing;
-                                }
-                                if writes != 0 && used == batch_bytes {
-                                    batches.record(writes + 1, last_write - writing);
-                                }
-                                write_time += last_write - writing;
-                                writes += 1;
-                                written.send((buffer, used)).map_err(|_| stopped())?;
-                                buffer = match standby.take() {
-                                    Some(buffer) => buffer,
-                                    None => available.recv().map_err(|_| stopped())?,
-                                };
-                                recycle_time += last_write.elapsed();
-                                complete_bytes -= used as u64;
-                                byte_count += used as u64;
-                                cur_block += (used / record_bytes) as u64;
                             }
-                            Ok(())
-                        })();
-                        // There are only two buffers and two recycle slots.
-                        // Joining drains every successful WRITE even on error.
-                        drop(written);
-                        let hashed = worker.join().map_err(|_| stopped());
-                        transfer.and(hashed)
-                    })
-                },
-            );
+                        })?;
+                    let stopped = || TapeError::Io(std::io::Error::other("写带摘要线程异常退出"));
+                    let transfer = (|| {
+                        while complete_bytes != 0 {
+                            let used = complete_bytes.min(batch_bytes as u64) as usize;
+                            let reading = std::time::Instant::now();
+                            source.fill_fixed_batch(&mut buffer, used, record_bytes)?;
+                            let writing = std::time::Instant::now();
+                            input_time += writing - reading;
+                            #[cfg(any(test, feature = "hardware-fault-tests"))]
+                            if let Some(witness) = continuation.as_mut() {
+                                if writes == 0 {
+                                    witness.after_non_medium_command(self.device)?;
+                                } else {
+                                    witness.check(self.device)?;
+                                }
+                            }
+                            #[cfg(feature = "hardware-fault-tests")]
+                            if let Some(group) = self.deferred_fixed_group.as_ref() {
+                                group.check(self.device)?;
+                            }
+                            if let Err(error) =
+                                self.drive.write_fixed_batch(&buffer.as_slice()[..used])
+                            {
+                                log::warn!(
+                                    "正文固定批次未确认 volume={} batch={} preceding_bytes={} block={} bytes={} guarded_us={} error={}",
+                                    self.label.volume_uuid,
+                                    writes + 1,
+                                    byte_count,
+                                    cur_block,
+                                    used,
+                                    writing.elapsed().as_micros(),
+                                    error,
+                                );
+                                return Err(error);
+                            }
+                            #[cfg(any(test, feature = "hardware-fault-tests"))]
+                            if let Some(witness) = continuation.as_mut() {
+                                witness.advance(self.device, crate::scsi::cdb::opcode::WRITE_6)?;
+                            }
+                            #[cfg(feature = "hardware-fault-tests")]
+                            if let Some(group) = self.deferred_fixed_group.as_mut() {
+                                group.advance(self.device, (used / record_bytes) as u64)?;
+                            }
+                            last_write = std::time::Instant::now();
+                            if writes == 0 {
+                                first_write_time = last_write - writing;
+                            }
+                            if writes != 0 && used == batch_bytes {
+                                batches.record(writes + 1, last_write - writing);
+                            }
+                            write_time += last_write - writing;
+                            writes += 1;
+                            written.send((buffer, used)).map_err(|_| stopped())?;
+                            buffer = match standby.take() {
+                                Some(buffer) => buffer,
+                                None => available.recv().map_err(|_| stopped())?,
+                            };
+                            recycle_time += last_write.elapsed();
+                            complete_bytes -= used as u64;
+                            byte_count += used as u64;
+                            cur_block += (used / record_bytes) as u64;
+                        }
+                        Ok(())
+                    })();
+                    // There are only two buffers and two recycle slots.
+                    // Joining drains every successful WRITE even on error.
+                    drop(written);
+                    let hashed = worker.join().map_err(|_| stopped());
+                    transfer.and(hashed)
+                })
+            };
+            let result = if grouped_fixed {
+                transfer().map(Some)
+            } else {
+                self.drive.with_fixed_batches(|| Ok(()), transfer)
+            };
             // Mode rejection is a fallback only before any data was consumed.
             // Verify the physical write head before switching back to ordinary
             // records. A mismatch is an unknown tail, never a seek-and-retry.
@@ -4761,7 +4987,7 @@ impl<'a> LtfsVolume<'a> {
                 if let Some(witness) = continuation.as_mut() {
                     witness.after_non_medium_command(self.device)?;
                 }
-                if written.is_some() {
+                if written.is_some() && !grouped_fixed {
                     self.drive.require_exact_position(1, cur_block)?;
                 }
                 Ok(())
@@ -4783,6 +5009,11 @@ impl<'a> LtfsVolume<'a> {
                     return Err(e);
                 }
             };
+            if grouped_fixed {
+                let error = TapeError::ReadIntegrity("固定正文组成员超出原长度");
+                self.freeze_after_commit_failure("data_source", &error);
+                return Err(error);
+            }
             #[cfg(feature = "fdb")]
             let writing = reading.map(|reading| {
                 let now = std::time::Instant::now();

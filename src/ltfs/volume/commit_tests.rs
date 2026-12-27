@@ -210,6 +210,8 @@ fn commit_faults_and_reservation_loss_freeze_without_publish_or_retry() {
             deferred_recovery: None,
             deferred_mount: None,
             guarded_baseline: None,
+            #[cfg(feature = "hardware-fault-tests")]
+            deferred_fixed_group: None,
         };
         let result = if stage == "index_partition" {
             volume.commit()
@@ -328,4 +330,82 @@ fn steady_batch_timing_counts_threshold_and_retains_first_maximum() {
     assert_eq!((timing.count, timing.slow, timing.longest_index), (4, 3, 4));
     assert_eq!(timing.elapsed, Duration::from_millis(383));
     assert_eq!(timing.longest, Duration::from_millis(102));
+}
+
+#[cfg(feature = "hardware-fault-tests")]
+#[test]
+fn fixed_original_group_unknown_second_member_never_restores_or_barriers() {
+    use crate::ltfs::mkltfs::{MkltfsOptions, mkltfs};
+    use crate::scsi::cdb::opcode;
+    use crate::scsi::onboarding_test_fixture::{Fault, FaultAction, SimCartridge, SimLibrary};
+    use crate::scsi::reservation::{ReservationKey, fence};
+
+    let library = SimLibrary::new(1, 1, 1);
+    library
+        .insert_cartridge(SimCartridge::blank("G00001L8", 8 << 30), 0)
+        .unwrap();
+    library.load_into_drive("G00001L8", 0).unwrap();
+    let device = library.drive(0);
+    mkltfs(&device, &MkltfsOptions::default()).unwrap();
+    let key = ReservationKey::new(1, 1);
+    fence(&device, key).unwrap();
+    device.fixture_set_execution_guard(Some((1, 1)));
+    let mut volume = LtfsVolume::mount(&device).unwrap();
+    volume.set_reservation_guard(Some(key));
+    let (start, _lane) = volume.first_deferred_body_start().unwrap();
+    volume.begin_deferred_fixed_group().unwrap();
+    let data = vec![0x58; 8 << 20];
+    assert_eq!(
+        volume
+            .append_deferred_managed_file(
+                "/first",
+                &mut data.as_slice(),
+                None,
+                data.len() as u64,
+                2,
+                key
+            )
+            .unwrap(),
+        data.len() as u64
+    );
+    let before = device.command_log().len();
+    device.inject(Fault {
+        opcode: opcode::WRITE_6,
+        action: FaultAction::GoodShort(1),
+        after: 0,
+        remaining: 1,
+    });
+    assert!(
+        volume
+            .append_deferred_managed_file(
+                "/second",
+                &mut data.as_slice(),
+                None,
+                data.len() as u64,
+                2,
+                key
+            )
+            .is_err()
+    );
+    assert!(!volume.writable());
+    let trace = device.command_log();
+    assert_eq!(&trace[before..], &[opcode::WRITE_6]);
+    assert!(
+        volume
+            .append_deferred_managed_file(
+                "/second",
+                &mut data.as_slice(),
+                None,
+                data.len() as u64,
+                2,
+                key
+            )
+            .is_err()
+    );
+    assert!(
+        volume
+            .persist_original_body_append(key, start.block + 32)
+            .is_err()
+    );
+    assert_eq!(device.command_log(), trace);
 }

@@ -366,7 +366,11 @@ impl BodyAppendAdmission {
                 "正文实际布局、长度或摘要超出原准入".into(),
             ));
         }
-        volume.require_body_append_end(self.reservation, self.end_block)?;
+        if self.is_grouped() {
+            volume.require_group_member_append_end(self.reservation, self.end_block)?;
+        } else {
+            volume.require_body_append_end(self.reservation, self.end_block)?;
+        }
         Ok(VerifiedBodyAppend {
             admission: self,
             receipt,

@@ -239,7 +239,7 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
         self.finish(cdb, result, true).map(|_| true)
     }
 
-    fn latch_unconfirmed(&self, error: &TapeError) {
+    pub(in crate::daemon) fn latch_unconfirmed(&self, error: &TapeError) {
         if let Ok(mut lost) = self.lost.lock() {
             *lost = Some(format!("原设备命令结果未确认: {error}"));
         }

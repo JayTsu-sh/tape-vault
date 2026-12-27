@@ -481,6 +481,34 @@ impl<'a> TapeDrive<'a> {
         Ok(())
     }
 
+    /// Select once for an already pinned, contiguous deferred body group.
+    /// Unsupported mode is a fallback only before any body command is issued.
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(crate) fn begin_deferred_fixed_group(&self) -> Result<Option<u8>> {
+        let Some((header, size)) = self.block_mode()? else {
+            return Ok(None);
+        };
+        if size != 0 {
+            return Err(TapeError::NotReady("传输前的驱动器变长块模式未确认".into()));
+        }
+        let selected = self.select_block_mode(header, BATCH_RECORD_BYTES);
+        if matches!(&selected, Ok(Some((observed, 0))) if *observed == header)
+            || (selected.as_ref().is_err_and(block_mode_rejected)
+                && self.block_mode()? == Some((header, 0)))
+        {
+            return Ok(None);
+        }
+        if selected? != Some((header, BATCH_RECORD_BYTES)) {
+            return Err(TapeError::NotReady("驱动器固定块模式未获回读确认".into()));
+        }
+        Ok(Some(header))
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(crate) fn finish_deferred_fixed_group(&self, header: u8) -> Result<()> {
+        self.require_variable_blocks(header)
+    }
+
     #[cfg(feature = "fdb")]
     pub(crate) fn with_fixed_batches<T>(
         &self,
@@ -618,8 +646,15 @@ impl<'a> TapeDrive<'a> {
         }
         let cdb = cdb::read_6(true, records as u32);
         let result = self.device.execute_read(&cdb, buf, 120_000)?;
+        if !result.valid_transfer_count() {
+            return Err(TapeError::InvalidResponse {
+                expected: buf.len(),
+                actual: result.transferred,
+            });
+        }
         let sense = result.sense;
         if result.status == 0
+            && sense.sense_key == 0
             && !sense.ili
             && !sense.filemark
             && !sense.eom

@@ -139,6 +139,10 @@ impl Worker {
                 return Err(unavailable("原周期 IP 欠账卷未启用当前实验执行"));
             }
             #[cfg(feature = "hardware-fault-tests")]
+            let clean_dp_only_restart = capture.is_some()
+                && ip_maintenance
+                && crate::daemon::media_write::deferred_dp_only_full_enabled(owner.volume);
+            #[cfg(feature = "hardware-fault-tests")]
             let strict = deferred.is_some() || ip_maintenance || shared.is_some();
             #[cfg(not(feature = "hardware-fault-tests"))]
             let strict = false;
@@ -189,6 +193,26 @@ impl Worker {
                 }
                 #[cfg(feature = "hardware-fault-tests")]
                 if ip_maintenance {
+                    if clean_dp_only_restart {
+                        if let Some(volume) =
+                            Box::pin(control.catalog.recover_clean_deferred_dp_full(
+                                &control.serial,
+                                control.route,
+                                epoch,
+                                owner.volume,
+                                active.claim.reservation(),
+                                &checked,
+                            ))
+                            .await?
+                        {
+                            checked.verify_proof()?;
+                            // Loaded-drive verification and writer confirmation still
+                            // run independently before Serving.
+                            return Ok(Some(volume.into_session().ok_or(
+                                TapeError::ReadIntegrity("DP Full 恢复缺少干净写入会话"),
+                            )?));
+                        }
+                    }
                     Box::pin(control.catalog.checkpoint_deferred_ip_maintenance(
                         &control.serial,
                         control.route,

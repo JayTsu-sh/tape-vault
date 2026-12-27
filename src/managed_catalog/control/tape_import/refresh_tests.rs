@@ -3496,6 +3496,49 @@ async fn run_body_execution(case: BodyCase) {
             let first = writes.first().unwrap().start_ns;
             let last = writes.last().unwrap().end_ns;
             assert!(last > first);
+            if workload == "multi" && part_mib == 8 {
+                use crate::scsi::cdb::opcode;
+                let middle = commands
+                    .iter()
+                    .filter(|c| c.start_ns > first && c.end_ns < last);
+                assert!(
+                    middle.clone().all(|c| !matches!(
+                        c.cdb[0],
+                        opcode::MODE_SELECT_10
+                            | opcode::MODE_SENSE_10
+                            | opcode::READ_POSITION
+                            | opcode::PERSISTENT_RESERVE_IN
+                    )),
+                    "aligned original group interrupted by redundant per-file controls: {:?}",
+                    middle.map(|c| c.cdb[0]).collect::<Vec<_>>()
+                );
+                let tail = commands
+                    .iter()
+                    .filter(|c| c.start_ns >= last)
+                    .map(|c| c.cdb[0])
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    tail.iter()
+                        .filter(|&&op| op == opcode::MODE_SELECT_10)
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    tail.iter()
+                        .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
+                        .count(),
+                    1
+                );
+                assert!(
+                    tail.iter()
+                        .position(|&op| op == opcode::MODE_SELECT_10)
+                        .unwrap()
+                        < tail
+                            .iter()
+                            .position(|&op| op == opcode::WRITE_FILEMARKS_6)
+                            .unwrap()
+                );
+            }
             let mut clients = Vec::new();
             for (intent, data, parts) in inputs {
                 let path = intent.ltfs_path().unwrap();
@@ -6834,6 +6877,80 @@ async fn run_body_execution(case: BodyCase) {
                     .unwrap()
                 );
                 if dp_only_full {
+                    let before_restart = library.cartridge(barcode).unwrap();
+                    library.reset_drive(0);
+                    owner.claim.round += 1;
+                    let tr = c.db.create_trx().unwrap();
+                    store(
+                        &tr,
+                        &owner_key(namespace, &serial, &drive),
+                        Record {
+                            claim: owner.claim,
+                            phase: Phase::Reading { volume: volume_id },
+                            densities: 1,
+                            write_densities: 1,
+                            write_after_unix_ms: None,
+                            recall_mount: None,
+                            identity_wait: false,
+                        },
+                    )
+                    .unwrap();
+                    tr.commit().await.unwrap();
+                    reservation = owner.claim.reservation();
+                    device.fixture_set_execution_guard(Some((owner.claim.round, 43)));
+                    fence(&device, reservation).unwrap();
+                    epoch = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
+                    let before = device.command_log().len();
+                    let recovered = Box::pin(c.recover_clean_deferred_dp_full(
+                        &serial,
+                        route,
+                        epoch,
+                        volume_id,
+                        reservation,
+                        &device,
+                    ))
+                    .await
+                    .unwrap()
+                    .expect("clean DP Full retains IP debt on restart");
+                    let recovered_tail = recovered.append_position();
+                    assert_eq!(
+                        recovered_tail,
+                        before_restart.partitions[1].objects.len() as u64
+                    );
+                    assert!(recovered.into_session().is_some());
+                    c.confirm_recovered_writer(&serial, route, epoch, settled, recovered_tail)
+                        .await
+                        .unwrap();
+                    let commands = device.command_log();
+                    for opcode in [
+                        crate::scsi::cdb::opcode::WRITE_6,
+                        crate::scsi::cdb::opcode::WRITE_ATTRIBUTE,
+                        crate::scsi::cdb::opcode::WRITE_FILEMARKS_6,
+                    ] {
+                        assert!(!commands[before..].contains(&opcode));
+                    }
+                    let after_restart = library.cartridge(barcode).unwrap();
+                    for partition in [0, 1] {
+                        assert_eq!(
+                            before_restart.partitions[partition].objects,
+                            after_restart.partitions[partition].objects
+                        );
+                    }
+                    let tr = c.db.create_trx().unwrap();
+                    assert_eq!(
+                        active_volume::deferred_ip_debt_at(&tr, volume_id)
+                            .await
+                            .unwrap(),
+                        Some(settled)
+                    );
+                    assert!(
+                        volume_write_binding::require_settled_eviction(
+                            &tr, &serial, volume_id, settled
+                        )
+                        .await
+                        .is_err()
+                    );
+
                     let mut key = key(BODY_LAYOUT_KIND);
                     key.extend_from_slice(namespace.as_bytes());
                     key.push(17);
@@ -6842,6 +6959,18 @@ async fn run_body_execution(case: BodyCase) {
                     tr.set(&key, b"orphan live frontier during IP debt");
                     tr.commit().await.unwrap();
                     let commands = device.command_log();
+                    assert!(
+                        Box::pin(c.recover_clean_deferred_dp_full(
+                            &serial,
+                            route,
+                            epoch,
+                            volume_id,
+                            reservation,
+                            &device,
+                        ))
+                        .await
+                        .is_err()
+                    );
                     for force_ip in [false, true] {
                         assert!(
                             Box::pin(c.checkpoint_deferred_maintenance_with_policy(
@@ -6933,6 +7062,18 @@ async fn run_body_execution(case: BodyCase) {
                     }));
                     let before = device.command_log().len();
                     assert!(
+                        Box::pin(c.recover_clean_deferred_dp_full(
+                            &serial,
+                            route,
+                            epoch,
+                            volume_id,
+                            reservation,
+                            &device,
+                        ))
+                        .await
+                        .is_err()
+                    );
+                    assert!(
                         Box::pin(c.checkpoint_deferred_ip_maintenance(
                             &serial,
                             route,
@@ -6979,6 +7120,23 @@ async fn run_body_execution(case: BodyCase) {
                     settled
                 );
                 let written = library.cartridge(barcode).unwrap();
+                if dp_only_full {
+                    let before = device.command_log().len();
+                    assert!(
+                        Box::pin(c.recover_clean_deferred_dp_full(
+                            &serial,
+                            route,
+                            epoch,
+                            volume_id,
+                            reservation,
+                            &device,
+                        ))
+                        .await
+                        .unwrap()
+                        .is_none()
+                    );
+                    assert_eq!(device.command_log().len(), before);
+                }
                 let full = Box::pin(c.checkpoint_deferred_ip_maintenance(
                     &serial,
                     route,
