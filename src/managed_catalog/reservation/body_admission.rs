@@ -28,6 +28,15 @@ pub(in crate::managed_catalog) use durable::{
     require_deferred_maintenance_history_at, require_history_plan_at,
 };
 
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) use durable::occupied_file_count_at;
+
+#[cfg(feature = "fdb")]
+pub(crate) use durable::{MAX_RANGE_PARTS, OriginalRangePart, RangeResumeTarget};
+
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) use durable::expired_range_record_keys_at;
+
 #[derive(Clone, Debug)]
 pub(crate) struct BodyAppendAdmission {
     route: ActiveLibraryRoute,
@@ -72,7 +81,8 @@ fn validate_body_start(
         || index.generation.checked_add(1) != Some(intent.volume_generation)
         || start.partition != index.location.partition
         || start.block <= index.location.start_block
-        || start.block_size as usize != crate::tape::commands::BATCH_RECORD_BYTES
+        || start.block_size == 0
+        || start.block_size as usize > crate::tape::commands::SCSI_6_TRANSFER_MAX
         || start.reservation.0 == 0
     {
         return Err(CatalogError::Invalid("正文准入与原预约或介质基线不符"));
@@ -98,7 +108,9 @@ impl BodyAppendAdmission {
         start: &BodyBatchStart,
         intent: &ActiveFileIntent,
     ) -> Result<Self> {
-        if !Self::eligible(intent) {
+        if !Self::eligible(intent)
+            || start.block_size as usize != crate::tape::commands::BATCH_RECORD_BYTES
+        {
             return Err(CatalogError::Invalid("正文准入与原预约或介质基线不符"));
         }
         Self::new_inner(route, batch, start, intent)

@@ -282,11 +282,165 @@ async fn stage_range_page(
     identity: &body_layouts::paged_digests::Identity,
     hashes: &[[u8; 32]],
 ) -> Result<()> {
-    let tr = catalog.db.create_trx()?;
-    require_page_writer(&tr, group).await?;
-    forest.stage(&tr, identity, hashes).await?;
-    tr.commit().await.map_err(foundationdb::FdbError::from)?;
+    stage_range_page_impl(
+        catalog,
+        group,
+        forest,
+        identity,
+        hashes,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+async fn stage_range_page_impl(
+    catalog: &ManagedCatalog,
+    group: &[&BodyAppendAdmission],
+    forest: &mut body_layouts::paged_digests::Forest,
+    identity: &body_layouts::paged_digests::Identity,
+    hashes: &[[u8; 32]],
+    #[cfg(test)] fault: Option<&RangePageRetryFault>,
+) -> Result<()> {
+    // The local peaks only advance after the immutable page transaction
+    // succeeds. A conflict or lost commit reply retries the same page and
+    // verifies existing page/node equality under the original writer fence.
+    let previous = &*forest;
+    let next = catalog
+        .db
+        .run(|tr, _| async move {
+            tr.set_option(foundationdb::options::TransactionOption::RetryLimit(3))?;
+            let result = async {
+                require_page_writer(&tr, group).await?;
+                let mut tentative = previous.clone();
+                tentative.stage(&tr, identity, hashes).await?;
+                #[cfg(test)]
+                if let Some(fault) = fault {
+                    fault
+                        .apply(catalog, &tr, group, previous, identity, hashes)
+                        .await?;
+                }
+                Ok(tentative)
+            }
+            .await;
+            // A domain error from immutable node validation may follow staged
+            // mutations. Abort the entire transaction rather than committing
+            // a partially prepared page through retry_result's inner Err.
+            requests::retry_result(result)?
+                .map_err(|error| FdbBindingError::CustomError(Box::new(error)))
+        })
+        .await?;
+    *forest = next;
     Ok(())
+}
+
+#[cfg(test)]
+struct RangePageRetryFault {
+    conflict_key: Vec<u8>,
+    unknown: bool,
+    attempts: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl RangePageRetryFault {
+    async fn apply(
+        &self,
+        catalog: &ManagedCatalog,
+        tr: &Transaction,
+        group: &[&BodyAppendAdmission],
+        previous: &body_layouts::paged_digests::Forest,
+        identity: &body_layouts::paged_digests::Identity,
+        hashes: &[[u8; 32]],
+    ) -> Result<()> {
+        if self.attempts.fetch_add(1, Ordering::SeqCst) != 0 {
+            return Ok(());
+        }
+        let other = catalog.db.create_trx()?;
+        if self.unknown {
+            // Materialize the exact immutable commit in a real isolated FDB
+            // transaction, then inject a commit-unknown reply to the retry
+            // closure. Its next attempt must adopt the same page only once.
+            require_page_writer(&other, group).await?;
+            previous.clone().stage(&other, identity, hashes).await?;
+            other.commit().await.map_err(foundationdb::FdbError::from)?;
+            return Err(CatalogError::Client(foundationdb::FdbError::from_code(
+                1021,
+            )));
+        }
+        // Force an actual FDB read conflict after staging the page.
+        tr.get(&self.conflict_key, false).await?;
+        other.set(&self.conflict_key, b"conflict");
+        other.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl ManagedCatalog {
+    pub(in crate::managed_catalog) async fn fixture_retry_large_range_page(
+        &self,
+        admission: &BodyAppendAdmission,
+    ) -> Result<()> {
+        use body_layouts::paged_digests::{Forest, Identity};
+        let identity = Identity::original(&admission.original)?;
+        let mut forest = Forest::default();
+        let count = admission.original.expected_size.div_ceil(RANGE_CHUNK_BYTES);
+        let mut leaves = Vec::new();
+        let conflict_key = [
+            b"test/large-range-conflict/".as_slice(),
+            admission.original.operation_id.as_bytes(),
+        ]
+        .concat();
+        for page in 0..count.div_ceil(1024) {
+            let hashes = vec![[page as u8; 32]; (count - page * 1024).min(1024) as usize];
+            let expected_leaf: [u8; 32] = Sha256::new()
+                .chain_update(b"tape-rs/deferred-range-page/1")
+                .chain_update((page as u32).to_be_bytes())
+                .chain_update(hashes.as_flattened())
+                .finalize()
+                .into();
+            leaves.push(expected_leaf);
+            if page < 2 {
+                let fault = RangePageRetryFault {
+                    conflict_key: conflict_key.clone(),
+                    unknown: page == 1,
+                    attempts: std::sync::atomic::AtomicUsize::new(0),
+                };
+                stage_range_page_impl(
+                    self,
+                    &[admission],
+                    &mut forest,
+                    &identity,
+                    &hashes,
+                    Some(&fault),
+                )
+                .await?;
+                assert_eq!(fault.attempts.load(Ordering::SeqCst), 2);
+            } else {
+                stage_range_page(self, &[admission], &mut forest, &identity, &hashes).await?;
+            }
+        }
+        assert_eq!(leaves.len(), 33);
+        let last = leaves.pop().unwrap();
+        while leaves.len() > 1 {
+            leaves = leaves
+                .chunks_exact(2)
+                .map(|pair| {
+                    Sha256::new()
+                        .chain_update(b"tape-rs/deferred-range-tree/1")
+                        .chain_update(pair[0])
+                        .chain_update(pair[1])
+                        .finalize()
+                        .into()
+                })
+                .collect();
+        }
+        assert_eq!(forest.finish(&identity)?, vec![leaves[0], last]);
+        let tr = self.db.create_trx()?;
+        tr.clear(&conflict_key);
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(())
+    }
 }
 
 async fn store(

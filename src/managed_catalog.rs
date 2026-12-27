@@ -143,6 +143,8 @@ pub(crate) use reservation::{
 };
 #[cfg(feature = "fdb")]
 pub(crate) use reservation::{MAX_DEFERRED_GROUP_BYTES, MAX_DEFERRED_GROUP_FILES};
+#[cfg(feature = "fdb")]
+pub(crate) use reservation::{MAX_RANGE_PARTS, OriginalRangePart, RangeResumeTarget};
 mod retired_nodes;
 mod upload;
 pub use upload::ActiveUploadSpec;

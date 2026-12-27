@@ -33,6 +33,15 @@ pub(in crate::managed_catalog) use body_admission::{
     require_no_deferred_at, require_no_live_frontier_at,
 };
 
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) use body_admission::occupied_file_count_at;
+
+#[cfg(feature = "fdb")]
+pub(crate) use body_admission::{MAX_RANGE_PARTS, OriginalRangePart, RangeResumeTarget};
+
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) use body_admission::expired_range_record_keys_at;
+
 /// A point-in-time disposition, never a substitute for atomic write admission.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ActiveUploadProgress {

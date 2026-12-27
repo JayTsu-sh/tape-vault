@@ -32,7 +32,20 @@ pub(super) async fn write_range(
     budget: crate::daemon::media_read::ReadStorageBudget,
     permit: OwnedSemaphorePermit,
     window: UploadWindow,
+    resume: Option<crate::managed_catalog::RangeResumeTarget>,
 ) -> Response {
+    if let Some(target) = resume {
+        return write_resumed_range(
+            ctx,
+            route,
+            target,
+            request.into_body(),
+            drives,
+            permit,
+            window,
+        )
+        .await;
+    }
     write_inner(
         ctx,
         route,
@@ -43,6 +56,76 @@ pub(super) async fn write_range(
         Some((permit, window)),
     )
     .await
+}
+
+/// Route an already bound recovery target directly to its current parked
+/// actor. It cannot enter ordinary placement or fresh-Q admission.
+async fn write_resumed_range(
+    ctx: &Context,
+    route: ActiveLibraryRoute,
+    target: crate::managed_catalog::RangeResumeTarget,
+    input: Body,
+    drives: &[DriveHandle],
+    _permit: OwnedSemaphorePermit,
+    window: UploadWindow,
+) -> Response {
+    let result = async {
+        let drive = drives.iter().find(|drive| drive.drive == target.owner.drive)
+            .ok_or_else(|| ReadError::Busy("原区间续传驱动不可见".into()))?;
+        if drive.ready_node(&target.owner).ok() != Some(u64::from(target.owner.claim.node))
+            || drive.context.files.serving_deadline(target.owner.claim.round).is_none()
+        {
+            return Err(ReadError::Busy("原区间续传需要当前本地执行者".into()));
+        }
+        ctx.catalog.require_range_resume_writer(route, &target, false).await
+            .map_err(|error| ReadError::Lost(error.to_string()))?;
+        let context = drive.context.clone();
+        let length = target.request.expected_size - target.length;
+        let (body, sender) = crate::daemon::executor::write_queue::WriteBody::stream_with_window(window);
+        let mut transfer = Box::pin(http::upload::receive_verified_range_suffix(
+            input, sender, length, context.wait_timeout,
+        ));
+        let crate::daemon::media_write::UploadSource::Direct(source) = body.media_source() else {
+            return Err(ReadError::Failed("原区间续传直写流无效".into()));
+        };
+        let mut prime = tokio::task::spawn_blocking(move || source.prime());
+        let mut input_done = false;
+        let busy = |error: &dyn std::fmt::Display| ReadError::Busy(error.to_string());
+        tokio::select! {
+            result = &mut prime => result.map_err(|error| busy(&error))?.map_err(|error| busy(&error))?,
+            result = &mut transfer => {
+                prime.await.map_err(|error| busy(&error))?.map_err(|error| busy(&error))?;
+                result?;
+                input_done = true;
+            }
+        };
+        let mut writer = tokio::task::spawn_blocking(move || {
+            context.execute(|reply| ExecRequest::ResumeRange {
+                target: Box::new(target), body, reply,
+            })
+        });
+        if !input_done {
+            tokio::select! {
+                result = &mut writer => return result.map_err(|error| busy(&error))?,
+                result = &mut transfer => {
+                    let outcome = writer.await.map_err(|error| busy(&error))?;
+                    return match (result, outcome) {
+                        (_, Ok(version)) => Ok(version),
+                        (Err(error), Err(_)) => Err(error),
+                        (Ok(()), Err(error)) => Err(error),
+                    };
+                }
+            }
+        }
+        writer.await.map_err(|error| busy(&error))?
+    }.await;
+    match result {
+        Ok(version) => committed(version),
+        Err(error) => reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error":"upload_unconfirmed","detail":error.to_string()}),
+        ),
+    }
 }
 
 async fn write_inner(

@@ -66,19 +66,22 @@ pub(super) async fn capacity_rotation_required_at(
         .await?
         .ok_or(CatalogError::Incomplete)?;
     let policy = control::decode_pool(pool, &raw)?;
-    let remaining = match writer_at(tr, ns, volume)
-        .await?
-        .and_then(|writer| writer.space)
-    {
+    let writer = writer_at(tr, ns, volume).await?;
+    if writer.as_ref().is_some_and(|writer| writer.recovering) {
+        // Original recovery owns this loaded drive until its physical
+        // attempt and index obligations have been resolved.
+        return Ok(false);
+    }
+    let remaining = match writer.and_then(|writer| writer.space) {
         Some(space) => Some(space.remaining),
         None => known_remaining_at(tr, volume).await?,
     };
     if !capacity_fits(remaining, requested) {
         return Ok(true);
     }
-    match active_volume::file_count_at(tr, serial, volume).await {
+    match reservation::occupied_file_count_at(tr, ns, serial, volume).await {
         Ok(count) => Ok(count >= policy.file_limit),
-        Err(CatalogError::Incomplete) => Ok(false),
+        Err(CatalogError::Incomplete | CatalogError::PoolBusy) => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -931,9 +934,9 @@ async fn appendable_at(
             _ => Err(error),
         };
     }
-    match active_volume::file_count_at(tr, serial, volume).await {
+    match reservation::occupied_file_count_at(tr, ns, serial, volume).await {
         Ok(count) if count < pool.file_limit => {}
-        Ok(_) | Err(CatalogError::Incomplete) => return Ok(None),
+        Ok(_) | Err(CatalogError::Incomplete | CatalogError::PoolBusy) => return Ok(None),
         Err(error) => return Err(error),
     }
     Ok(Some(placement.barcode))
@@ -1056,6 +1059,18 @@ fn write_window_open(at: Option<u64>) -> bool {
 }
 
 impl ManagedCatalog {
+    #[cfg(test)]
+    pub(crate) async fn fixture_occupied_files(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        volume: Uuid,
+    ) -> Result<u64> {
+        let tr = self.db.create_trx()?;
+        let namespace = read_namespace(&tr, serial, route).await?;
+        reservation::occupied_file_count_at(&tr, namespace, serial, volume).await
+    }
+
     pub(crate) async fn write_recall_drive(
         &self,
         serial: &str,

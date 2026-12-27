@@ -155,9 +155,38 @@ impl Worker {
             } else {
                 Guard::new(&tracked, authority)
             };
+            #[cfg(feature = "fdb")]
+            let mut range_resume = None;
             let result = async {
                 #[cfg(feature = "fdb")]
                 if let Some(intent) = deferred {
+                    if let Some(predecessor) = active.range_predecessor {
+                        let proof = Guard::new_bracketed_read(&checked, || {
+                            futures_executor::block_on(control.catalog.require_range_probe_writer(
+                                &intent,
+                                control.route,
+                                epoch,
+                                active.claim.reservation(),
+                                predecessor,
+                            ))
+                            .map_err(catalog)
+                        });
+                        range_resume = control
+                            .catalog
+                            .recover_range_prefix(
+                                &intent,
+                                control.route,
+                                epoch,
+                                owner,
+                                predecessor,
+                                &proof,
+                            )
+                            .await?;
+                        if range_resume.is_some() {
+                            checked.verify_proof()?;
+                            return Ok(None);
+                        }
+                    }
                     control
                         .catalog
                         .checkpoint_published_deferred_body(
@@ -272,7 +301,153 @@ impl Worker {
             }
             active.session = result?;
             active.writer = Some(epoch);
+            #[cfg(feature = "fdb")]
+            {
+                active.range_resume = range_resume;
+            }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(super) async fn resume_original_range(
+        &self,
+        active: &mut ActiveDrive,
+        permit: &Permission,
+        target: &crate::managed_catalog::RangeResumeTarget,
+        body: WriteBody,
+    ) -> std::result::Result<u64, ReadError> {
+        let lost = |error: TapeError| ReadError::Lost(error.to_string());
+        let control = &self.control;
+        let _activity = permit
+            .begin_device_activity(active.claim.round)
+            .map_err(lost)?;
+        let crate::daemon::media_write::UploadSource::Direct(source) = body.media_source() else {
+            return Err(ReadError::Failed("续传需要原区间直写流".into()));
+        };
+        let source = source
+            .open()
+            .map_err(|error| ReadError::Lost(error.to_string()))?;
+        control
+            .catalog
+            .claim_range_resume(control.route, target)
+            .await
+            .map_err(catalog)
+            .map_err(lost)?;
+        let key = active.claim.reservation();
+        let tracked =
+            crate::daemon::executor::monitor::Tracked::new(&active.device, "resume-range");
+        let checked = Guard::new_bracketed_read(&tracked, || {
+            if tracked.write_fault().is_some() {
+                return Err(unavailable("原区间续传故障等待核验"));
+            }
+            futures_executor::block_on(control.catalog.require_range_resume_writer(
+                control.route,
+                target,
+                true,
+            ))
+            .map_err(catalog)?;
+            futures_executor::block_on(control.catalog.require_volume_writer(
+                &control.serial,
+                control.route,
+                target.epoch,
+                target.owner.volume,
+            ))
+            .map_err(catalog)?;
+            reservation::verify_holder_without_ua_retry(&active.device, key)
+        });
+        let result = control
+            .catalog
+            .append_range_resume(control.route, target, &checked, source)
+            .await;
+        if let Some(error) = self
+            .persist_write_fault(&target.owner, target.epoch, &tracked)
+            .await
+        {
+            return Err(lost(error));
+        }
+        result.map_err(lost)
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(super) async fn finish_original_range_recovery(
+        &self,
+        active: &mut ActiveDrive,
+        permit: &Permission,
+        target: &crate::managed_catalog::RangeResumeTarget,
+    ) -> Result<()> {
+        let control = &self.control;
+        let _activity = permit.begin_device_activity(active.claim.round)?;
+        let key = active.claim.reservation();
+        let tracked =
+            crate::daemon::executor::monitor::Tracked::new(&active.device, "settle-resumed-range");
+        let checked = Guard::new_bracketed_read(&tracked, || {
+            if tracked.write_fault().is_some() {
+                return Err(unavailable("原区间恢复索引命令失败"));
+            }
+            futures_executor::block_on(control.catalog.require_volume_writer(
+                &control.serial,
+                control.route,
+                target.epoch,
+                target.owner.volume,
+            ))
+            .map_err(catalog)?;
+            reservation::verify_holder_without_ua_retry(&active.device, key)
+        });
+        let result = async {
+            let intent = control
+                .catalog
+                .pending_deferred_body(
+                    &control.serial,
+                    control.route,
+                    target.epoch,
+                    target.owner.volume,
+                    key,
+                )
+                .await
+                .map_err(catalog)?
+                .ok_or_else(|| unavailable("续传原正文欠账缺失"))?;
+            let settled = control
+                .catalog
+                .checkpoint_published_deferred_body(
+                    &intent,
+                    control.route,
+                    target.epoch,
+                    key,
+                    &checked,
+                )
+                .await?;
+            let mut volume = LtfsVolume::mount(&checked)?;
+            volume.set_reservation_guard(Some(key));
+            let append = volume.body_append_start()?;
+            if ActiveIndexIdentity::from(append.index) != settled {
+                return Err(unavailable("原区间恢复检查点与当前卷不同"));
+            }
+            checked.verify_proof()?;
+            control
+                .catalog
+                .confirm_recovered_writer(
+                    &control.serial,
+                    control.route,
+                    target.epoch,
+                    settled,
+                    append.block,
+                )
+                .await
+                .map_err(catalog)?;
+            Ok::<_, TapeError>(volume.into_session())
+        }
+        .await;
+        if let Some(error) = self
+            .persist_write_fault(&target.owner, target.epoch, &tracked)
+            .await
+        {
+            return Err(error);
+        }
+        active.session = result?;
+        active.range_resume = None;
+        active.range_predecessor = None;
+        active.pending_deferred_volume = None;
         Ok(())
     }
 
@@ -1317,9 +1492,6 @@ impl Worker {
                         .map_err(catalog_guard)?;
                 }
                 return Err(ReadError::Busy("目标卷剩余容量不足".into()));
-            }
-            if volume.block_size() as usize != crate::tape::commands::BATCH_RECORD_BYTES {
-                return Err(ReadError::Failed("卷块大小不满足延迟正文准入".into()));
             }
             {
                 let max_attributes = usize::try_from(control.storage.index_bytes)

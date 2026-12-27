@@ -5,6 +5,8 @@ use super::*;
 
 mod checkpoint;
 mod debt;
+mod range_resume;
+pub(in crate::managed_catalog) use range_resume::expired_range_record_keys_at;
 mod segment_proof;
 pub(crate) use checkpoint::{
     RecordedDeferredCheckpoint, SealedDeferredCheckpoint, SettledDeferredCheckpoint,
@@ -13,10 +15,12 @@ pub(in crate::managed_catalog) use checkpoint::{
     deferred_maintenance_retains_ip_at, require_deferred_ip_catchup_at,
     require_deferred_maintenance_history_at, require_history_plan_at,
 };
+pub(in crate::managed_catalog) use debt::occupied_file_count_at;
 pub(crate) use debt::{
     DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember, PublishedDeferredGroup,
 };
 pub(super) use debt::{group_manifest_exists, member_evidence_exists, require_frontier_append_at};
+pub(crate) use range_resume::{MAX_RANGE_PARTS, OriginalRangePart, RangeResumeTarget};
 const SUBTYPE: u8 = 11;
 const DOMAIN: &[u8] = b"tape-rs/durable-body-proof/1";
 

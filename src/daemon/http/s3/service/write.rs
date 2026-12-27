@@ -2,7 +2,7 @@
 use super::*;
 use crate::managed_catalog::{
     ActiveUploadSpec, FilesystemNodeTaskKind, FilesystemNodeTaskState, NodeMutation,
-    NodeMutationRequest, NodeMutationSpec, ReadCatalogFence,
+    NodeMutationRequest, NodeMutationSpec, PublishOutcome, ReadCatalogFence,
 };
 use http_body_util::BodyExt;
 use std::sync::{Mutex, Weak};
@@ -709,6 +709,103 @@ impl<'a> PutOwner<'a> {
     }
 }
 
+/// A caller-supplied operation fixes all logical PUT input before routing.
+pub(super) fn operation_identity(
+    req: &Request,
+    serial: &str,
+    pool: Uuid,
+    path: &str,
+) -> S3Result<Option<(Uuid, [u8; 32])>> {
+    let Some(operation) = header_text(req.headers(), replica::OPERATION)? else {
+        return Ok(None);
+    };
+    let operation = Uuid::parse_str(operation)
+        .ok()
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| invalid("上传操作 UUID 无效"))?;
+    let headers = UploadHeaders::parse(req.headers())?;
+    let input = serde_json::to_vec(&(
+        serial,
+        pool,
+        path,
+        headers.length,
+        headers.sha,
+        headers.md5,
+        headers.checksum.header(),
+        headers.saved,
+        header_text(req.headers(), "if-match")?,
+        header_text(req.headers(), "if-none-match")?,
+    ))
+    .map_err(|_| invalid("上传原操作身份编码失败"))?;
+    Ok(Some((
+        operation,
+        Sha256::new()
+            .chain_update(b"tape-rs/s3-original-put/1")
+            .chain_update(input)
+            .finalize()
+            .into(),
+    )))
+}
+
+fn replay_error(error: CatalogError) -> S3Error {
+    if matches!(error.domain(), CatalogError::IdempotencyMismatch) {
+        S3Error::new(409, "OperationAborted", error.to_string())
+    } else {
+        catalog_error(error)
+    }
+}
+
+pub(super) async fn original_upload(
+    s: &FdbS3,
+    serial: &str,
+    identity: Option<(Uuid, [u8; 32])>,
+) -> S3Result<Option<crate::managed_catalog::ActiveFileRequest>> {
+    let Some((operation, fingerprint)) = identity else {
+        return Ok(None);
+    };
+    s.catalog
+        .s3_original_upload(serial, s.routes[serial], operation, fingerprint)
+        .await
+        .map_err(replay_error)
+}
+
+pub(super) async fn original_response(
+    s: &FdbS3,
+    serial: &str,
+    request: &crate::managed_catalog::ActiveFileRequest,
+    headers: &HeaderMap,
+) -> S3Result<Option<Response>> {
+    use crate::managed_catalog::ActiveUploadProgress;
+    let outcome = s
+        .catalog
+        .active_upload_progress(request, s.routes[serial])
+        .await
+        .map_err(replay_error)?;
+    let wire = http::upload::encode_intent(request).map_err(invalid)?;
+    Ok(match outcome {
+        ActiveUploadProgress::Ready => None,
+        ActiveUploadProgress::Pending => Some(with_upload_identity(
+            S3Error::new(504, "RequestTimeout", "原 S3 上传结果未定，等待恢复").response(false),
+            wire,
+        )),
+        ActiveUploadProgress::Terminal(PublishOutcome::AlreadyApplied(version)) => {
+            let checksum = UploadHeaders::parse(headers)?.checksum;
+            Some(put_response(
+                request.namespace,
+                request.file_id,
+                version,
+                checksum,
+                wire,
+            ))
+        }
+        ActiveUploadProgress::Terminal(outcome) => Some(with_upload_identity(
+            S3Error::new(409, "OperationAborted", format!("原上传终态：{outcome:?}"))
+                .response(false),
+            wire,
+        )),
+    })
+}
+
 pub(super) async fn put(
     s: &FdbS3,
     serial: &str,
@@ -719,15 +816,27 @@ pub(super) async fn put(
 ) -> S3Result<Response> {
     let arrived = std::time::Instant::now();
     let deadline = tokio::time::Instant::now() + owner.context.wait_timeout;
-    let before = resolve(s, serial, pool, path).await?;
-    let original = file_version(before.as_ref(), serial, pool)?;
+    let identity = operation_identity(&req, serial, pool, path)?;
+    let replay = original_upload(s, serial, identity).await?;
     let route = s.routes[serial];
-    conditions(req.headers(), route.route.namespace, original)?;
+    let original = if let Some(request) = replay.as_ref() {
+        if let Some(response) = original_response(s, serial, request, req.headers()).await? {
+            return Ok(response);
+        }
+        request
+            .expected_version
+            .map(|version| (request.file_id, version))
+    } else {
+        let before = resolve(s, serial, pool, path).await?;
+        let original = file_version(before.as_ref(), serial, pool)?;
+        conditions(req.headers(), route.route.namespace, original)?;
+        original
+    };
     let if_absent = req.headers().contains_key(header::IF_NONE_MATCH);
     let parent = path.rsplit_once('/').expect("absolute path").0;
     // Register before reading the ancestry, so another PUT publishing during
     // body intake can hand off the exact directory IDs to this request.
-    let nested = if original.is_none() && !parent.is_empty() {
+    let nested = if replay.is_none() && original.is_none() && !parent.is_empty() {
         let (prefix, waiting) = s.parent_writes.join(route.route.namespace, pool, parent);
         let anchor = s
             .catalog
@@ -739,7 +848,9 @@ pub(super) async fn put(
         None
     };
     use crate::daemon::executor::write_queue::WriteBody;
-    let operation = Uuid::new_v4();
+    let operation = identity
+        .map(|(operation, _)| operation)
+        .unwrap_or_else(Uuid::new_v4);
     let mut input = stream_request(req, s.storage.download_bytes)?;
     let (body, sender) = WriteBody::try_stream().map_err(|error| unavailable(error.to_string()))?;
     let length = input.headers.length;
@@ -800,6 +911,12 @@ pub(super) async fn put(
     let planned_parent = plan.as_ref().map(|(parent, _)| *parent);
     let created_parents = plan.as_ref().is_some_and(|(_, dirs)| !dirs.is_empty());
     let prepared = async {
+        if let Some(request) = replay {
+            if request.barcode.as_deref() != Some(owner.barcode) {
+                return Err(unavailable("原 S3 上传目标卷未装载"));
+            }
+            return Ok((None, request));
+        }
         if planned_parent.is_some() && if_absent && resolve(s, serial, pool, path).await?.is_some()
         {
             return Err(precondition());
@@ -832,17 +949,25 @@ pub(super) async fn put(
             base64: true,
         });
         let metadata = FileMetadata::replacement(xattrs);
-        s.catalog
-            .remember_s3_upload_metadata(s.routes[serial], owner.epoch, &request, &metadata)
-            .await
-            .map_err(catalog_error)?;
-        Ok((intent, request))
+        if let Some((_, fingerprint)) = identity {
+            s.catalog
+                .remember_s3_upload_operation(route, owner.epoch, &request, &metadata, fingerprint)
+                .await
+                .map_err(replay_error)?;
+        } else {
+            s.catalog
+                .remember_s3_upload_metadata(route, owner.epoch, &request, &metadata)
+                .await
+                .map_err(catalog_error)?;
+        }
+        Ok((Some(intent), request))
     }
     .await;
     let (intent, request) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
-            if created_parents
+            if identity.is_none()
+                && created_parents
                 && let Err(cleanup) = s
                     .catalog
                     .discard_unsubmitted_s3_parents(
@@ -871,7 +996,12 @@ pub(super) async fn put(
         at: arrived,
     };
     let library = owner.context.clone();
-    let file_id = intent.file_id;
+    let file_id = request.file_id;
+    let namespace = request.namespace;
+    let original_status = format!(
+        "{}:{}:{}",
+        namespace, request.request_epoch, request.operation_id
+    );
     let (round, epoch) = (owner.drive.claim.round, owner.epoch);
     let mut writer = tokio::task::spawn_blocking(move || {
         let (reply, received) = std::sync::mpsc::channel();
@@ -900,10 +1030,6 @@ pub(super) async fn put(
             }
             result = &mut writer => (Err(unavailable("写驱提前结束接收")), result),
     };
-    let original_status = format!(
-        "{}:{}:{}",
-        intent.namespace, intent.request_epoch, intent.operation_id
-    );
     let result = match result {
         Ok(result) => result,
         Err(error) => {
@@ -929,7 +1055,7 @@ pub(super) async fn put(
             }
             log::info!(
                 "直接上传正文已发布 volume={} operation={} bytes={}",
-                intent.volume_id,
+                owner.drive.volume,
                 operation,
                 length
             );
@@ -941,10 +1067,14 @@ pub(super) async fn put(
             } else {
                 "结果未确认"
             };
-            if created_parents && matches!(err, ReadError::Failed(_) | ReadError::Busy(_)) {
+            if identity.is_none()
+                && created_parents
+                && let Some(intent) = intent.as_ref()
+                && matches!(err, ReadError::Failed(_) | ReadError::Busy(_))
+            {
                 match s
                     .catalog
-                    .discard_rejected_s3_parents(route, owner.epoch, &intent)
+                    .discard_rejected_s3_parents(route, owner.epoch, intent)
                     .await
                 {
                     Ok(true) => outcome = "写带前已拒绝",
@@ -967,19 +1097,33 @@ pub(super) async fn put(
     if let Some(((prefix, _, _), (_, dirs))) = nested.as_ref().zip(plan) {
         prefix.published(dirs);
     }
+    Ok(put_response(
+        namespace,
+        file_id,
+        version,
+        checksum,
+        original_wire,
+    ))
+}
+
+fn put_response(
+    namespace: Uuid,
+    file_id: Uuid,
+    version: u64,
+    checksum: UploadChecksum,
+    original_wire: String,
+) -> Response {
     let mut response = xml_response(200, "", true);
     response.headers_mut().insert(
         header::ETAG,
-        tag(intent.namespace, file_id, version)
-            .parse()
-            .expect("ETag"),
+        tag(namespace, file_id, version).parse().expect("ETag"),
     );
     if let Some((name, value)) = checksum.header() {
         response
             .headers_mut()
             .insert(name, value.parse().expect("digest"));
     }
-    Ok(with_upload_identity(response, original_wire))
+    with_upload_identity(response, original_wire)
 }
 
 fn upload_failure_response(

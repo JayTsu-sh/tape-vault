@@ -236,6 +236,12 @@ pub enum ExecRequest {
         reply: Sender<std::result::Result<u64, ReadError>>,
     },
     #[cfg(feature = "fdb")]
+    ResumeRange {
+        target: Box<crate::managed_catalog::RangeResumeTarget>,
+        body: write_queue::WriteBody,
+        reply: Sender<std::result::Result<u64, ReadError>>,
+    },
+    #[cfg(feature = "fdb")]
     ReadLoadedDrive {
         round: u64,
         volume: uuid::Uuid,

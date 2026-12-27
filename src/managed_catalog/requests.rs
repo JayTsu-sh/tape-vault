@@ -868,9 +868,25 @@ pub(super) async fn purge_expired_page(
         ..RangeOption::default()
     };
     let rows = tr.get_range(&range, 1, false).await?;
+    #[cfg(feature = "fdb")]
+    let range_keys = reservation::expired_range_record_keys_at(
+        tr,
+        namespace,
+        w.first_retained,
+        limit - rows.len(),
+    )
+    .await?;
     for row in rows.iter() {
         tr.clear(row.key());
     }
+    #[cfg(feature = "fdb")]
+    {
+        for key in &range_keys {
+            tr.clear(key);
+        }
+        return Ok(rows.len() + range_keys.len());
+    }
+    #[cfg(not(feature = "fdb"))]
     Ok(rows.len())
 }
 

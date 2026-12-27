@@ -16,7 +16,7 @@ mod paged_manifest;
 const LEGACY_GROUP_MANIFEST: u8 = 1;
 const REQUIRED_PAGES_GROUP_MANIFEST: u8 = 2;
 const AUTHORITATIVE_GROUP_MANIFEST: u8 = 3;
-const FRONTIER_GROUP_MANIFEST: u8 = 4;
+pub(super) const FRONTIER_GROUP_MANIFEST: u8 = 4;
 
 /// Required pages deliberately use a new exact manifest version. A v1
 /// executor cannot interpret this authority as an optional companion.
@@ -211,7 +211,7 @@ impl IndexDebt {
         Ok((evidence, debt))
     }
 
-    fn capture(
+    pub(super) fn capture(
         evidence: &DurableBodyEvidence,
         verified: ActiveIndexIdentity,
         base: &LtfsIndex,
@@ -470,6 +470,16 @@ impl IndexDebt {
         tr: &Transaction,
         digests: &[[u8; 32]],
     ) -> Result<bool> {
+        evidence.require_registration_at(tr).await?;
+        self.store_immutable_at(evidence, tr, digests).await
+    }
+
+    pub(super) async fn store_immutable_at(
+        &self,
+        evidence: &DurableBodyEvidence,
+        tr: &Transaction,
+        digests: &[[u8; 32]],
+    ) -> Result<bool> {
         let key = key_for(&evidence.admission.original);
         let raw = self.encode(evidence)?;
         self.require_digest_root(evidence, digests)?;
@@ -487,7 +497,7 @@ impl IndexDebt {
         let pages =
             body_layouts::prepare_deferred_digest_registration_at(tr, &binding, digests, existing)
                 .await?;
-        let inserted = evidence.store_at(tr).await?;
+        let inserted = evidence.store_immutable_at(tr).await?;
         if inserted {
             tr.set(&key, &raw);
             for (key, value) in pages {
@@ -985,7 +995,7 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn group_manif
         .is_empty())
 }
 
-fn encode_group_manifest(
+pub(super) fn encode_group_manifest(
     members: &[(&DurableBodyEvidence, &IndexDebt)],
     version: u8,
 ) -> Result<Vec<u8>> {
@@ -1061,6 +1071,124 @@ async fn store_group_manifest(
     for (key, value) in pages {
         tr.set(key, value);
     }
+    Ok(())
+}
+
+/// Count the physical directory and its still-outstanding original writes
+/// at one read version. Durable debt authenticates the actual file delta;
+/// unregistered reservations conservatively occupy one slot each.
+pub(in crate::managed_catalog) async fn occupied_file_count_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    serial: &str,
+    volume: Uuid,
+) -> Result<u64> {
+    let prefix = volume_prefix_for(namespace, volume);
+    let (count, rows) = tokio::join!(
+        active_volume::file_count_at(tr, serial, volume),
+        read_page(tr, &prefix, None, MAX_PAGED_GROUP_FILES, false),
+    );
+    let count = count?;
+    let rows = rows?;
+    if rows.next.is_some() {
+        return Err(CatalogError::Corrupt("原正文占用超过范围预算"));
+    }
+    if rows.items.is_empty() {
+        require_no_live_frontier_at(tr, namespace, volume).await?;
+        return Ok(count);
+    }
+    let mut admissions = Vec::with_capacity(rows.items.len());
+    let (_, index) = active_volume::observed_at(tr, serial, volume).await?;
+    for (key, raw) in rows.items {
+        if key.len() != prefix.len() + 24 {
+            return Err(CatalogError::Corrupt("原正文占用记录键无效"));
+        }
+        let epoch = read_u64(&key[prefix.len()..]);
+        let operation = uuid_from(&key[prefix.len() + 8..])?;
+        let admission = BodyAppendAdmission::decode(&raw, namespace, epoch, operation)?;
+        if !admission.is_deferred() {
+            // A legacy synchronous append may have advanced the physical
+            // index without settling its original attempt yet.
+            return Err(CatalogError::PoolBusy);
+        }
+        let intent = &admission.original;
+        if intent.volume_id != volume
+            || intent.library_serial != serial
+            || admission.index != index
+            || !claims_match(tr, intent).await?
+            || matching_at(tr, &receipt_stub(intent))
+                .await?
+                .is_none_or(|(saved, _)| saved != *intent)
+        {
+            return Err(CatalogError::Corrupt("原正文占用预约不同"));
+        }
+        admissions.push(admission);
+    }
+    sort_volume_members(&mut admissions)?;
+    validate_volume_groups(&admissions)?;
+    let mut occupied = count;
+    for group in admissions.chunk_by(|a, b| a.batch == b.batch) {
+        let leader = &group[0];
+        let added = if let Some(members) = load_ordered_group(tr, &leader.original).await? {
+            let proofs = members
+                .iter()
+                .map(|(proof, _)| &proof.admission)
+                .collect::<Vec<_>>();
+            if !admission_group_matches(group, &proofs) {
+                return Err(CatalogError::Corrupt("原正文占用成员不同"));
+            }
+            members
+                .iter()
+                .map(|(_, debt)| debt.added_files())
+                .sum::<u64>()
+        } else {
+            if leader.is_grouped() {
+                require_open_group_at(tr, &group.iter().collect::<Vec<_>>()).await?;
+            } else {
+                require_no_live_frontier_at(tr, namespace, volume).await?;
+            }
+            group.len() as u64
+        };
+        occupied = occupied
+            .checked_add(added)
+            .ok_or(CatalogError::Corrupt("原正文文件占用溢出"))?;
+    }
+    Ok(occupied)
+}
+
+/// The restricted continuation already re-read the original prefix, checked
+/// every stored segment hash and proved the completed suffix with the same
+/// original extent. Register immutable proof under current recovery authority.
+pub(super) async fn register_recovered_range_at(
+    tr: &Transaction,
+    evidence: &DurableBodyEvidence,
+    debt: &IndexDebt,
+    digests: &body_layouts::VerifiedDeferredDigests,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    reservation: crate::scsi::reservation::ReservationKey,
+) -> Result<()> {
+    let admission = &evidence.admission;
+    require_exact_group_at(tr, &[admission]).await?;
+    evidence
+        .require_recovered_registration_at(tr, route, epoch, reservation)
+        .await?;
+    let proofs = segment_proof::load_seals_at(tr, &[admission]).await?;
+    if proofs[0].seal != digests.segment_seal
+        || !admission.frontier_group
+        || group_manifest_exists(tr, &admission.original).await?
+        || member_evidence_exists(tr, &admission.original).await?
+    {
+        return Err(CatalogError::Corrupt("续传原正文证明不同"));
+    }
+    let refs = [(evidence, debt)];
+    frontier::require_new_at(tr, &refs).await?;
+    let manifest = encode_group_manifest(&refs, FRONTIER_GROUP_MANIFEST)?;
+    debt.store_immutable_at(evidence, tr, digests.hashes())
+        .await?;
+    tr.set(&group_key(&admission.original), &manifest);
+    frontier::register_at(tr, &refs).await?;
+    segment_proof::clear_at(tr, &admission.original);
     Ok(())
 }
 

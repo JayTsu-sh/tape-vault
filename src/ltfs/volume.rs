@@ -2738,11 +2738,23 @@ impl<'a> LtfsVolume<'a> {
     /// prior durable proof supplies the original start/end, content SHA and
     /// replayed directory. No new body WRITE is issued. The caller still
     /// needs the FDB checkpoint plan and permission before committing indexes.
-    #[cfg(feature = "fdb")]
+    #[cfg(all(feature = "fdb", test))]
     pub(crate) fn restore_deferred_body(
         &mut self,
         plan: crate::managed_catalog::DeferredBodyRecovery,
     ) -> Result<()> {
+        if !self.restore_deferred_body_with_admission(plan, || true)? {
+            return Err(TapeError::ReadIntegrity("原延迟正文恢复未准入"));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) fn restore_deferred_body_with_admission(
+        &mut self,
+        plan: crate::managed_catalog::DeferredBodyRecovery,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<bool> {
         let (baseline, working, bodies, end, source_proof, after_view) = plan.into_parts();
         let refuse = || TapeError::RecoveryRestricted {
             reason: "延迟正文恢复的原物理基线或卷尾不同".into(),
@@ -2866,6 +2878,9 @@ impl<'a> LtfsVolume<'a> {
                 "延迟正文恢复读取期间介质或许可改变",
             ));
         }
+        if !admit() {
+            return Ok(false);
+        }
         if has_body {
             self.drive.deferred_body_barrier()?;
         }
@@ -2898,7 +2913,7 @@ impl<'a> LtfsVolume<'a> {
             execution_guard,
             guarded_handle,
         });
-        Ok(())
+        Ok(true)
     }
 
     #[cfg(feature = "fdb")]

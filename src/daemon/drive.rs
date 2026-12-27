@@ -210,6 +210,14 @@ impl DriveRecovery {
 }
 
 impl ActiveDrive {
+    fn ordinary_io_blocked(&self) -> bool {
+        #[cfg(feature = "fdb")]
+        if self.range_resume.is_some() {
+            return true;
+        }
+        self.reclaim_borrowed()
+    }
+
     fn finish_catalog_read(
         &mut self,
         saved: Option<super::media_read::ReadSession>,
@@ -245,6 +253,10 @@ struct ActiveDrive {
     deferred_session: Option<Box<crate::ltfs::volume::DeferredVolumeSession>>,
     #[cfg(feature = "fdb")]
     pending_deferred_volume: Option<uuid::Uuid>,
+    #[cfg(feature = "fdb")]
+    range_predecessor: Option<reservation::ReservationKey>,
+    #[cfg(feature = "fdb")]
+    range_resume: Option<crate::managed_catalog::RangeResumeTarget>,
     read_session: Option<super::media_read::ReadSession>,
     recalled_label: Option<super::media_read::MountedReadLabel>,
     yielded: Option<(u64, uuid::Uuid)>,
@@ -452,7 +464,7 @@ impl Worker {
         self.refresh_reclaim_owner(drive)
             .await
             .map_err(|error| busy(&error))?;
-        if drive.reclaim_borrowed()
+        if drive.ordinary_io_blocked()
             || drive
                 .owner
                 .as_ref()
@@ -506,6 +518,8 @@ impl Worker {
             device.fence_nexus = nexus;
             operation
         });
+        #[cfg(feature = "fdb")]
+        let mut range_predecessor = None;
         if reload.is_none() {
             // A predecessor may have fenced the LUN and lost its FDB receipt.
             // Verify the exact holder before accepting a successor intent.
@@ -525,6 +539,17 @@ impl Worker {
                 )
                 .await
                 .map_err(catalog)?;
+            #[cfg(feature = "fdb")]
+            let predecessor = match &plan {
+                crate::managed_catalog::DeviceFencePlan::Existing(Some(prior))
+                    if observed
+                        .holder
+                        .is_some_and(|(holder, _)| holder == prior.reservation().0) =>
+                {
+                    Some(prior.reservation())
+                }
+                _ => None,
+            };
             let (outcome, nexus) = super::device_handoff::fence_with_dispatch_nexus(
                 control,
                 &self.drive,
@@ -534,14 +559,28 @@ impl Worker {
                 &observed,
             )?;
             match outcome {
-                FenceOutcome::Fenced { .. } => {
+                FenceOutcome::Fenced { before, .. } => {
+                    #[cfg(feature = "fdb")]
+                    if let Some(prior) = predecessor
+                        && before.holder.is_some_and(|(holder, _)| holder == prior.0)
+                        && prior != claim.reservation()
+                    {
+                        // The exact Known fence path either completed the
+                        // original PREEMPT AND ABORT or proved a drained rekey.
+                        range_predecessor = Some(prior);
+                    }
                     device.fence_nexus = nexus;
                 }
                 FenceOutcome::Unconfirmed { reason, .. } => return Err(unavailable(reason)),
                 _ => return Err(unavailable("驱动器持久预留未确认")),
             }
         }
-        Ok(Self::fenced_drive(claim, reload, device))
+        let mut active = Self::fenced_drive(claim, reload, device);
+        #[cfg(feature = "fdb")]
+        {
+            active.range_predecessor = range_predecessor;
+        }
+        Ok(active)
     }
 
     fn fenced_drive(
@@ -564,6 +603,10 @@ impl Worker {
             deferred_session: None,
             #[cfg(feature = "fdb")]
             pending_deferred_volume: None,
+            #[cfg(feature = "fdb")]
+            range_predecessor: None,
+            #[cfg(feature = "fdb")]
+            range_resume: None,
             read_session: None,
             recalled_label: None,
             yielded: None,
@@ -940,6 +983,17 @@ impl Worker {
             matches!(recovery, DriveMoveRecovery::Normal).then_some(&mut captured),
         )
         .await?;
+        #[cfg(feature = "fdb")]
+        if active.range_resume.is_some() {
+            // The original unindexed tail has affirmative, fenced durability
+            // evidence. Serve only its restricted continuation until resolved.
+            verify_identity(&active.device, recall_mount)?;
+            reservation::verify_holder_without_ua_retry(
+                &active.device,
+                active.claim.reservation(),
+            )?;
+            return Ok(DriveRecovery::Volume(owner));
+        }
         let key = active.claim.reservation();
         let check = || {
             verify_identity(&active.device, recall_mount)?;
@@ -1416,7 +1470,7 @@ impl Worker {
             let release_due = last_release_check.elapsed() >= Duration::from_secs(1)
                 && active
                     .as_ref()
-                    .is_none_or(|drive| !drive.reclaim_borrowed());
+                    .is_none_or(|drive| !drive.ordinary_io_blocked());
             let read_checks_release = release_due
                 && !poll_after_read
                 && deferred.is_none()
@@ -1468,7 +1522,7 @@ impl Worker {
                 let held = active
                     .as_ref()
                     .zip(permission.as_deref())
-                    .filter(|(a, _)| !a.reclaim_borrowed())
+                    .filter(|(a, _)| !a.ordinary_io_blocked())
                     .and_then(|(a, permit)| {
                         permit
                             .allows(a.claim.round, Phase::Serving)
@@ -1523,7 +1577,7 @@ impl Worker {
                     #[cfg(feature = "fdb")]
                     let quiet = quiet_since.get_or_insert_with(Instant::now).elapsed();
                     if let (Some(drive), Some(permit)) = (active.as_mut(), permission.as_deref())
-                        && !drive.reclaim_borrowed()
+                        && !drive.ordinary_io_blocked()
                         && permit.allows(drive.claim.round, Phase::Serving)
                         && let Err(error) =
                             runtime.block_on(self.check_onboard_device(drive, permit))
@@ -1545,7 +1599,7 @@ impl Worker {
                         continue;
                     }
                     if let (Some(drive), Some(permit)) = (active.as_mut(), permission.as_deref())
-                        && !drive.reclaim_borrowed()
+                        && !drive.ordinary_io_blocked()
                         && permit.allows(drive.claim.round, Phase::Serving)
                         && let Err(error) = runtime.block_on(self.recall(drive, permit))
                     {
@@ -1572,10 +1626,13 @@ impl Worker {
                     {
                         last_ip_maintenance = Instant::now();
                         if let Some((drive, permit)) = active.as_mut().zip(permission.as_deref())
-                            && !drive.reclaim_borrowed()
+                            && !drive.ordinary_io_blocked()
                             && permit.allows(drive.claim.round, Phase::Serving)
                             && let Err(error) = runtime.block_on(Box::pin(
                                 self.checkpoint_ip_maintenance_if_due(drive, permit, false, || {
+                                    if deferred.is_some() {
+                                        return false;
+                                    }
                                     match requests.try_recv() {
                                         Ok(request) => {
                                             deferred = Some(request);
@@ -1621,7 +1678,7 @@ impl Worker {
                         });
                         if let Some(((drive, permit), queued)) =
                             active.as_mut().zip(permission.as_deref()).zip(queued)
-                            && !drive.reclaim_borrowed()
+                            && !drive.ordinary_io_blocked()
                             && permit.allows(drive.claim.round, Phase::Serving)
                         {
                             let round = drive.claim.round;
@@ -1639,7 +1696,7 @@ impl Worker {
                             }
                         }
                         if let Some((drive, permit)) = active.as_mut().zip(permission.as_deref())
-                            && !drive.reclaim_borrowed()
+                            && !drive.ordinary_io_blocked()
                             && permit.allows(drive.claim.round, Phase::Serving)
                         {
                             let round = drive.claim.round;
@@ -1662,7 +1719,7 @@ impl Worker {
                         }
                     }
                     if let Some((drive, permit)) = active.as_mut().zip(permission.as_deref())
-                        && !drive.reclaim_borrowed()
+                        && !drive.ordinary_io_blocked()
                         && permit.allows(drive.claim.round, Phase::Serving)
                         && let Err(error) = runtime.block_on(self.poll_tape(drive, permit))
                     {
@@ -1805,7 +1862,7 @@ impl Worker {
                         continue;
                     }
                     let result = match (active.as_mut(), permission.as_deref()) {
-                        (Some(drive), Some(permit)) if !drive.reclaim_borrowed() => runtime
+                        (Some(drive), Some(permit)) if !drive.ordinary_io_blocked() => runtime
                             .block_on(async {
                                 self.refresh_reclaim_owner(drive)
                                     .await
@@ -1840,7 +1897,7 @@ impl Worker {
                     }
                     let result = match (active.as_mut(), permission.as_ref()) {
                         (Some(drive), Some(permit))
-                            if drive.claim.round == round && !drive.reclaim_borrowed() =>
+                            if drive.claim.round == round && !drive.ordinary_io_blocked() =>
                         {
                             runtime.block_on(self.borrow_reclaim_drive(
                                 drive,
@@ -1853,6 +1910,51 @@ impl Worker {
                         _ => Err(ReadError::Busy("回收驱动器当前不可出借".into())),
                     };
                     let _ = reply.send(result);
+                }
+                #[cfg(feature = "fdb")]
+                ExecRequest::ResumeRange {
+                    target,
+                    body,
+                    reply,
+                } => {
+                    let Some((drive, permit)) =
+                        active
+                            .as_mut()
+                            .zip(permission.as_deref())
+                            .filter(|(drive, permit)| {
+                                self.writable
+                                    && drive.range_resume.as_ref() == Some(&*target)
+                                    && permit.allows(drive.claim.round, Phase::Serving)
+                            })
+                    else {
+                        let _ = reply.send(Err(ReadError::Busy("原区间续传执行者已改变".into())));
+                        continue;
+                    };
+                    let round = drive.claim.round;
+                    let result = runtime.block_on(Box::pin(
+                        self.resume_original_range(drive, permit, &target, body),
+                    ));
+                    // Successful receipt is independent of the mandatory
+                    // post-takeover index closure and writer activation.
+                    let succeeded = result.is_ok();
+                    let lost = result.as_ref().err().map(ToString::to_string);
+                    let _ = reply.send(result);
+                    let closure = if succeeded {
+                        runtime
+                            .block_on(Box::pin(
+                                self.finish_original_range_recovery(drive, permit, &target),
+                            ))
+                            .err()
+                            .map(|error| error.to_string())
+                    } else {
+                        lost
+                    };
+                    if let Some(reason) = closure {
+                        permit.close(round);
+                        runtime.block_on(self.clear_onboard_proof(drive));
+                        active = None;
+                        self.event(ExecEvent::Lost { round, reason });
+                    }
                 }
                 ExecRequest::WriteLoadedDrive {
                     round,
@@ -1871,7 +1973,7 @@ impl Worker {
                             .as_mut()
                             .zip(permission.as_deref())
                             .filter(|(drive, permit)| {
-                                !drive.reclaim_borrowed()
+                                !drive.ordinary_io_blocked()
                                     && drive.claim.round == round
                                     && permit.allows(round, Phase::Serving)
                             })
@@ -2193,7 +2295,7 @@ impl Worker {
                             &drive.device,
                             permit,
                             round.is_none()
-                                && (!drive.reclaim_borrowed()
+                                && (!drive.ordinary_io_blocked()
                                     && drive.writer.is_none()
                                     && drive.yielded.is_none()),
                         ));
@@ -2215,7 +2317,7 @@ impl Worker {
                 &drive.device,
                 permit,
                 shutdown.is_some()
-                    && (!drive.reclaim_borrowed()
+                    && (!drive.ordinary_io_blocked()
                         && drive.writer.is_none()
                         && drive.yielded.is_none()),
             ));
@@ -2511,6 +2613,332 @@ pub(crate) async fn fixture_capacity_recall_worker(
     }
     .recall(&mut active, &permit)
     .await
+}
+
+/// Recover a physically retained original prefix through the writer's
+/// takeover logic, then negotiate only the missing native Range interval.
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) async fn fixture_http_cold_range_resume(
+    control: DeviceCatalog,
+    owner: DriveReadOwner,
+    predecessor: reservation::ReservationKey,
+    original: crate::managed_catalog::ActiveFileIntent,
+    pool: uuid::Uuid,
+    files: Arc<FileService>,
+    library: crate::scsi::onboarding_test_fixture::SimLibrary,
+    parts: Vec<crate::managed_catalog::OriginalRangePart>,
+    data: &[u8],
+    start: u64,
+) {
+    use axum::body::Body;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use hyper::service::Service;
+    use hyper_util::service::TowerToHyperService;
+    use sha2::{Digest, Sha256};
+    let (events, received) = mpsc::channel();
+    let (send, requests) = mpsc::channel();
+    let (ready, initialized) = mpsc::channel();
+    let node = owner.claim.node;
+    let round = owner.claim.round;
+    let raw = library.drive_as(0, u32::from(node));
+    let trace = raw.fixture_command_log_handle();
+    let context = Arc::new(RuntimeContext {
+        status: Arc::new(Mutex::new(RaftNodeStatus {
+            id: u64::from(node),
+            executor: Some(super::state::Executor {
+                node: u64::from(node),
+                term: 1,
+                round,
+                fenced: true,
+            }),
+            executor_ready: true,
+            ..Default::default()
+        })),
+        files: files.clone(),
+        exec: Mutex::new(send.clone()),
+        node: Mutex::new(events.clone()),
+        client_addrs: Default::default(),
+        wait_timeout: Duration::from_secs(120),
+    });
+    let drive = DriveHandle {
+        library: control.serial.clone(),
+        drive: owner.drive.clone(),
+        context: context.clone(),
+    };
+    let catalog = control.catalog.clone();
+    let serial = control.serial.clone();
+    let route = control.route;
+    let worker_owner = owner.clone();
+    let worker_files = files.clone();
+    let span = parts[0].end as usize;
+    let worker = std::thread::Builder::new()
+        .name("http-cold-range-fixture".into())
+        .stack_size(32 << 20)
+        .spawn(move || {
+            let permit = Arc::new(Permission::default());
+            let deadline = Instant::now() + Duration::from_secs(600);
+            for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
+                assert!(permit.renew(round, phase, deadline));
+            }
+            let device = GuardedTransport::new(Box::new(raw), permit.clone(), round);
+            let mut active = Worker::fenced_drive(worker_owner.claim, None, device);
+            active.owner = Some(worker_owner.clone());
+            active.range_predecessor = Some(predecessor);
+            active.onboarding_confirmed = true;
+            let worker = Worker {
+                control,
+                drive: worker_owner.drive.clone(),
+                node,
+                files: worker_files,
+                events,
+                writable: true,
+                shared_ie: None,
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime
+                .block_on(Box::pin(worker.recover_writer(
+                    &mut active,
+                    &permit,
+                    &worker_owner,
+                    None,
+                    None,
+                )))
+                .unwrap();
+            assert_eq!(active.range_resume.as_ref().unwrap().length, span as u64);
+            drop(runtime);
+            let open = Arc::new(move || -> Result<Box<dyn ScsiTransport + Send>> {
+                Ok(Box::new(library.drive_as(0, u32::from(node))))
+            });
+            worker.run(open, requests, ready, Some((permit, active)));
+        })
+        .unwrap();
+    initialized
+        .recv_timeout(Duration::from_secs(20))
+        .unwrap()
+        .unwrap();
+    let target = catalog
+        .range_resume_target(route, &original.request())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(target.length, span as u64);
+    assert_eq!(
+        catalog
+            .active_file_attempt(&original.request(), route)
+            .await
+            .unwrap(),
+        Some(original.clone())
+    );
+    assert!(
+        catalog
+            .active_upload_result(&original.request(), route)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let routes = std::collections::BTreeMap::from([(serial.clone(), route)]);
+    let native = TowerToHyperService::new(
+        super::http::catalog::drive_ha_writer_router(
+            catalog.clone(),
+            routes.clone(),
+            Default::default(),
+            Default::default(),
+            vec![drive.clone()],
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let s3 = TowerToHyperService::new(super::http::s3::drive_write_router(
+        catalog.clone(),
+        routes,
+        context,
+        Default::default(),
+        vec![drive],
+        Default::default(),
+    ));
+    let path = original.ltfs_path().unwrap();
+    let query = format!("pool={pool}&path={}", URL_SAFE_NO_PAD.encode(&path));
+    let range_url = format!("/v1/fdb/range-uploads/{serial}?{query}");
+    let metadata = URL_SAFE_NO_PAD.encode(serde_json::json!({
+        "version":2, "namespace":original.namespace.to_string(), "operation":original.operation_id.to_string(),
+        "epoch":original.request_epoch, "parent":original.parent.to_string(), "file":original.file_id.to_string(),
+        "previous":original.expected_version, "barcode":original.barcode_constraint,
+        "size":original.expected_size, "sha256":format!("{:x}", Sha256::digest(data)),
+    }).to_string());
+    let wire_plan = parts.iter().map(|part| serde_json::json!({
+        "start":part.start,"end":part.end,"sha256":part.digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+    })).collect::<Vec<_>>();
+    let wire_plan = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&wire_plan).unwrap());
+    let negotiate = || {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(&range_url)
+            .header("x-tapers-fdb-write", &metadata)
+            .header("x-tapers-range-mode", "concurrent-v1")
+            .header("x-tapers-range-plan", &wire_plan)
+            .header("content-length", 0)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = native.call(negotiate()).await.unwrap();
+    let status = response.status();
+    let raw = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&raw));
+    let session: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(session["durable_prefix"], span as u64);
+    let session = session["session"].as_str().unwrap();
+    let status = native
+        .call(
+            axum::http::Request::builder()
+                .uri(&range_url)
+                .header("x-tapers-fdb-write", &metadata)
+                .header("x-tapers-range-mode", "concurrent-v1")
+                .header("x-tapers-range-session", session)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(status.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status["parts"][0]["status"], "durable");
+    assert_eq!(status["parts"][0]["retry_allowed"], false);
+    assert_eq!(status["parts"][1]["status"], "awaiting");
+
+    let send_part = |index: usize| {
+        let part = &parts[index];
+        let frames = data[part.start as usize..part.end as usize]
+            .chunks(crate::tape::commands::BATCH_RECORD_BYTES)
+            .map(|block| Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(block)))
+            .collect::<Vec<_>>();
+        axum::http::Request::builder()
+            .method("PUT")
+            .uri(&range_url)
+            .header("x-tapers-fdb-write", &metadata)
+            .header("x-tapers-range-mode", "concurrent-v1")
+            .header("x-tapers-range-session", session)
+            .header(
+                "content-range",
+                format!("bytes {}-{}/{}", part.start, part.end - 1, data.len()),
+            )
+            .header("content-length", part.end - part.start)
+            .body(Body::from_stream(futures_util::stream::iter(frames)))
+            .unwrap()
+    };
+    let before = trace.lock().unwrap().len();
+    assert!(
+        !native
+            .call(send_part(0))
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert_eq!(native.call(send_part(1)).await.unwrap().status(), 202);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if catalog
+                .active_upload_result(&original.request(), route)
+                .await
+                .unwrap()
+                == Some(crate::managed_catalog::PublishOutcome::AlreadyApplied(1))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut commands = trace.lock().unwrap()[before..].to_vec();
+    commands.truncate(
+        commands
+            .iter()
+            .position(|op| *op == crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)
+            .unwrap(),
+    );
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|&&op| op == crate::scsi::cdb::opcode::WRITE_6)
+            .count(),
+        (data.len() - span).div_ceil(crate::tape::commands::BATCH_RECORD_BYTES)
+    );
+    let replay = native.call(negotiate()).await.unwrap();
+    assert_eq!(replay.status(), 200);
+    let replay: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(replay.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(replay["version"], 1);
+    let bucket = super::http::s3::bucket_name(&serial, &pool.to_string());
+    let uri = format!("/{bucket}{path}");
+    // Post-takeover index closure may be executing after the original
+    // response. Wait until this original writer is again readable.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let response = s3
+                .call(
+                    axum::http::Request::builder()
+                        .uri(&uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if response.status() == 200 {
+                let actual = axum::body::to_bytes(response.into_body(), data.len())
+                    .await
+                    .unwrap();
+                assert_eq!(actual.as_ref(), data);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let source = catalog
+        .resolve_active_read_source_for_drive(
+            &serial,
+            &crate::managed_catalog::pool_catalog_path(pool, path.as_bytes()).unwrap(),
+            route,
+            &owner,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let layout = source
+        .body_layout(&catalog, 1 << 20)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(layout.extents()[0].start_block, start);
+    assert_eq!(layout.extents()[0].byte_count, data.len() as u64);
+    let (done, stopped) = mpsc::channel();
+    send.send(ExecRequest::Shutdown { done: Some(done) })
+        .unwrap();
+    stopped.recv_timeout(Duration::from_secs(120)).unwrap();
+    worker.join().unwrap();
+    assert_eq!(std::fs::read_dir(files.spool_dir()).unwrap().count(), 0);
+    for event in received.try_iter() {
+        assert!(
+            !matches!(event, NodeInput::Exec(ExecEvent::Lost { .. })),
+            "{event:?}"
+        );
+    }
 }
 
 /// Exercise the actual native and S3 routers against a fenced simulated
@@ -3143,11 +3571,14 @@ pub(crate) async fn fixture_http_deferred_singleton(
     crc32.update(&record[..tail]);
     let crc32 = base64::engine::general_purpose::STANDARD.encode(crc32.finalize().to_be_bytes());
     let before_invalid = trace.lock().unwrap().clone();
+    let s3_operation = uuid::Uuid::new_v4().to_string();
     let put_s3 = |sha: Option<&str>| {
         let mut req = axum::http::Request::builder()
             .method("PUT")
             .uri(&s3_url)
             .header("content-length", size)
+            .header("x-tapers-operation", &s3_operation)
+            .header("if-none-match", "*")
             .header("x-amz-checksum-crc32", &crc32)
             .header("x-amz-sdk-checksum-algorithm", "CRC32");
         if let Some(sha) = sha {
@@ -3174,7 +3605,10 @@ pub(crate) async fn fixture_http_deferred_singleton(
     }
     let s3_start = trace_start();
     let response = s3.call(put_s3(Some(&digest))).await.unwrap();
+    let original_etag = response.headers()["etag"].clone();
+    let original_identity = response.headers()["x-tapers-fdb-write"].clone();
     assert_eq!(response.headers()["x-amz-checksum-crc32"], crc32);
+    assert_eq!(response.headers()["x-tapers-operation"], s3_operation);
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 8192)
         .await
@@ -3182,6 +3616,26 @@ pub(crate) async fn fixture_http_deferred_singleton(
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
 
     assert_body_commands(s3_start);
+    // The retry knows only the client-generated operation. It uses the
+    // original If-None-Match after the initial response has been discarded.
+    let before_replay = trace.lock().unwrap().clone();
+    let replay = s3.call(put_s3(Some(&digest))).await.unwrap();
+    assert_eq!(replay.status(), 200);
+    assert_eq!(replay.headers()["etag"], original_etag);
+    assert_eq!(replay.headers()["x-tapers-fdb-write"], original_identity);
+    assert_eq!(replay.headers()["x-amz-checksum-crc32"], crc32);
+    let mut wrong_condition = put_s3(Some(&digest));
+    wrong_condition.headers_mut().remove("if-none-match");
+    assert_eq!(s3.call(wrong_condition).await.unwrap().status(), 409);
+    let mut wrong_path = put_s3(Some(&digest));
+    *wrong_path.uri_mut() = format!("/{bucket}/wrong-operation-path").parse().unwrap();
+    assert_eq!(s3.call(wrong_path).await.unwrap().status(), 409);
+    let mut wrong_metadata = put_s3(Some(&digest));
+    wrong_metadata
+        .headers_mut()
+        .insert("x-amz-meta-replay", "changed".parse().unwrap());
+    assert_eq!(s3.call(wrong_metadata).await.unwrap().status(), 409);
+    assert_eq!(trace.lock().unwrap().as_slice(), before_replay.as_slice());
 
     for key in ["native-aligned", "s3-aligned"] {
         let uri = format!("/{bucket}/{key}");
@@ -3348,11 +3802,54 @@ pub(crate) async fn fixture_http_deferred_singleton(
             .call(put(&s3_url, Some(("if-match", &etag))))
             .await
             .unwrap();
+        let replacement_etag = response.headers()["etag"].clone();
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), 8192)
             .await
             .unwrap();
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+        // The replacement removes its previous physical file in the staged
+        // directory; its published debt occupies zero additional file slots.
+        assert_eq!(
+            catalog
+                .fixture_occupied_files(&serial, route, owner.volume)
+                .await
+                .unwrap(),
+            2
+        );
+        let before = trace
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&op| op == crate::scsi::cdb::opcode::WRITE_6)
+            .count();
+        let original_replay = s3.call(put_s3(Some(&digest))).await.unwrap();
+        assert_eq!(original_replay.status(), 200);
+        assert_eq!(original_replay.headers()["etag"], original_etag);
+        assert_eq!(
+            original_replay.headers()["x-tapers-fdb-write"],
+            original_identity
+        );
+        assert_eq!(
+            trace
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&op| op == crate::scsi::cdb::opcode::WRITE_6)
+                .count(),
+            before
+        );
+        let current = s3
+            .call(
+                axum::http::Request::builder()
+                    .method("HEAD")
+                    .uri(&s3_url)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(current.headers()["etag"], replacement_etag);
         await_idle(settled.generation + 2).await;
         let failed_url = format!("/{bucket}/unpublished/parent/aligned");
         let failed = s3

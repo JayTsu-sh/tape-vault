@@ -191,6 +191,12 @@ impl<R: Read> DeferredUploadDigests<R> {
             paged_peaks: None,
         })
     }
+    pub(in crate::managed_catalog) fn observe(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.chunks.observe(data)?;
+        self.whole.update(data);
+        Ok(())
+    }
+
     pub(in crate::managed_catalog) fn starts_at(&self, size: u64, digest: ContentDigest) -> bool {
         self.chunks.offset == 0
             && self.chunks.length == size

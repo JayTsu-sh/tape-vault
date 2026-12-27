@@ -1471,38 +1471,83 @@ fn deferred_body_execution_publishes_before_full_and_settles_original() {
 
 #[test]
 #[ignore = "isolated FDB and simulated tape"]
+fn cold_range_resume_proves_prefix_and_publishes_original_suffix() {
+    run_body_fixture(BodyCase::ColdRangeResume(ColdRangeCase::Suffix));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn cold_range_resume_retains_unaligned_partial_part() {
+    run_body_fixture(BodyCase::ColdRangeResume(ColdRangeCase::Partial));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn cold_range_resume_barrier_unknown_keeps_original_unissued() {
+    run_body_fixture(BodyCase::ColdRangeResume(ColdRangeCase::Barrier));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn cold_range_complete_tail_registers_without_rewrite() {
+    run_body_fixture(BodyCase::ColdRangeResume(ColdRangeCase::Complete));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
 fn capacity_swap_forces_published_body_and_ip_before_unload_receipt() {
-    run_body_fixture(BodyCase::CapacitySwap(None));
+    run_body_fixture(BodyCase::CapacitySwap(None, false));
 }
 
 #[test]
 #[ignore = "isolated FDB and simulated tape"]
 fn capacity_swap_retains_original_when_forced_index_write_fails() {
-    run_body_fixture(BodyCase::CapacitySwap(Some(
-        crate::scsi::cdb::opcode::WRITE_6,
-    )));
+    run_body_fixture(BodyCase::CapacitySwap(
+        Some(crate::scsi::cdb::opcode::WRITE_6),
+        false,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn deferred_file_limit_rotates_writer_before_checkpoint() {
+    run_body_fixture(BodyCase::CapacitySwap(None, true));
 }
 
 #[test]
 #[ignore = "isolated FDB and simulated tape"]
 fn capacity_swap_retains_original_when_forced_mam_write_fails() {
-    run_body_fixture(BodyCase::CapacitySwap(Some(
-        crate::scsi::cdb::opcode::WRITE_ATTRIBUTE,
-    )));
+    run_body_fixture(BodyCase::CapacitySwap(
+        Some(crate::scsi::cdb::opcode::WRITE_ATTRIBUTE),
+        false,
+    ));
 }
 
 #[test]
 #[ignore = "isolated FDB and simulated tape"]
 fn capacity_swap_retains_original_when_unload_result_is_unknown() {
-    run_body_fixture(BodyCase::CapacitySwap(Some(
-        crate::scsi::cdb::opcode::LOAD_UNLOAD,
-    )));
+    run_body_fixture(BodyCase::CapacitySwap(
+        Some(crate::scsi::cdb::opcode::LOAD_UNLOAD),
+        false,
+    ));
 }
 
 #[test]
 #[ignore = "isolated FDB and simulated tape"]
 fn capacity_exhausted_writer_is_removed_from_new_upload_selection() {
     run_body_fixture(BodyCase::CapacitySelection);
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn ordinary_http_and_s3_nonstandard_label_short_records() {
+    run_body_fixture(BodyCase::WorkerLabel((700 << 10) + 1, 256 << 10));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn ordinary_http_and_s3_nonstandard_label_empty() {
+    run_body_fixture(BodyCase::WorkerLabel(0, 1024 << 10));
 }
 
 #[test]
@@ -1641,6 +1686,12 @@ fn ordinary_native_range_streams_continuous_prefix_and_publishes_complete_object
 #[ignore = "isolated FDB; declared >64GiB singleton, real simulated segment-prefix takeover"]
 fn large_deferred_interruption_recovers_bounded_prefix_without_rewriting() {
     run_body_fixture(BodyCase::LargeInterrupted);
+}
+
+#[test]
+#[ignore = "isolated FDB; original large digest page conflict and commit-unknown replay"]
+fn large_deferred_digest_staging_retries_same_immutable_page() {
+    run_body_fixture(BodyCase::DigestRetry);
 }
 
 #[test]
@@ -1995,13 +2046,16 @@ enum BodyCase {
     Frontier,
     FrontierUnpublished,
     WorkerSingleton(usize),
+    WorkerLabel(usize, u32),
     CapacitySelection,
-    CapacitySwap(Option<u8>),
+    CapacitySwap(Option<u8>, bool),
     WorkerConditions,
     WorkerRename,
     WorkerDeleteRecreate,
     WorkerRange,
+    ColdRangeResume(ColdRangeCase),
     LargeInterrupted,
+    DigestRetry,
     ExactShortProof(usize, Option<u8>),
     CommonHot,
     CommonDpFull,
@@ -2009,6 +2063,13 @@ enum BodyCase {
     CommonLostReply,
     CommonInterrupted,
     Segments,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum ColdRangeCase {
+    Suffix,
+    Partial,
+    Barrier,
+    Complete,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Interruption {
@@ -2155,13 +2216,16 @@ async fn run_body_execution(case: BodyCase) {
     let common = matches!(
         case,
         BodyCase::WorkerSingleton(_)
+            | BodyCase::WorkerLabel(..)
             | BodyCase::CapacitySelection
-            | BodyCase::CapacitySwap(_)
+            | BodyCase::CapacitySwap(..)
             | BodyCase::WorkerConditions
             | BodyCase::WorkerRename
             | BodyCase::WorkerDeleteRecreate
             | BodyCase::WorkerRange
+            | BodyCase::ColdRangeResume(_)
             | BodyCase::LargeInterrupted
+            | BodyCase::DigestRetry
             | BodyCase::ExactShortProof(_, _)
             | BodyCase::CommonHot
             | BodyCase::CommonDpFull
@@ -2243,17 +2307,20 @@ async fn run_body_execution(case: BodyCase) {
         if dp_only_full && !aged_ip {
             continue;
         }
-        let (serial, route, pool) = fixture(&c).await;
+        let file_limit_swap = matches!(case, BodyCase::CapacitySwap(_, true));
+        let (serial, route, pool) =
+            super::tests::fixture_with_file_limit(&c, if file_limit_swap { 1 } else { 200_000 })
+                .await;
         let namespace = route.route.namespace;
         let drive = format!("DRV-{namespace}");
-        let library = if matches!(case, BodyCase::CapacitySwap(_)) {
+        let library = if matches!(case, BodyCase::CapacitySwap(..)) {
             SimLibrary::with_serials(&serial, vec![drive.clone()], 2, 1)
         } else {
             SimLibrary::new(1, 2, 1)
         };
         let barcode = "D00005L8";
         let alternate_barcode = "D00006L8";
-        let alternate = if matches!(case, BodyCase::CapacitySwap(_)) {
+        let alternate = if matches!(case, BodyCase::CapacitySwap(..)) {
             library
                 .insert_cartridge(SimCartridge::blank(alternate_barcode, 8 << 30), 1)
                 .unwrap();
@@ -2300,7 +2367,7 @@ async fn run_body_execution(case: BodyCase) {
         library
             .insert_cartridge(SimCartridge::blank(barcode, 8 << 30), 0)
             .unwrap();
-        if matches!(case, BodyCase::CapacitySwap(_)) {
+        if matches!(case, BodyCase::CapacitySwap(..)) {
             let robot_transport = library.changer();
             let mut robot = crate::changer::commands::MediumChanger::new(&robot_transport);
             let map = robot.load_address_map().unwrap().clone();
@@ -2314,18 +2381,26 @@ async fn run_body_execution(case: BodyCase) {
         let device = if matches!(
             case,
             BodyCase::WorkerSingleton(_)
+                | BodyCase::WorkerLabel(..)
                 | BodyCase::WorkerConditions
                 | BodyCase::WorkerRename
                 | BodyCase::WorkerDeleteRecreate
-                | BodyCase::CapacitySwap(_)
+                | BodyCase::CapacitySwap(..)
                 | BodyCase::WorkerRange
+                | BodyCase::ColdRangeResume(_)
         ) {
             library.drive_as(0, 1)
         } else {
             library.drive(0)
         };
         device.fixture_set_execution_guard(Some((101, 42)));
-        let options = MkltfsOptions::default();
+        let options = match case {
+            BodyCase::WorkerLabel(_, block_size) => MkltfsOptions {
+                block_size,
+                ..MkltfsOptions::default()
+            },
+            _ => MkltfsOptions::default(),
+        };
         #[cfg(feature = "hardware-fault-tests")]
         let options = match case {
             BodyCase::Adaptive => MkltfsOptions {
@@ -2447,10 +2522,11 @@ async fn run_body_execution(case: BodyCase) {
                 densities: if matches!(
                     case,
                     BodyCase::WorkerSingleton(_)
+                        | BodyCase::WorkerLabel(..)
                         | BodyCase::WorkerConditions
                         | BodyCase::WorkerRename
                         | BodyCase::WorkerDeleteRecreate
-                        | BodyCase::CapacitySwap(_)
+                        | BodyCase::CapacitySwap(..)
                         | BodyCase::WorkerRange
                 ) {
                     crate::tape::recall_density(0x5e)
@@ -2460,10 +2536,11 @@ async fn run_body_execution(case: BodyCase) {
                 write_densities: if matches!(
                     case,
                     BodyCase::WorkerSingleton(_)
+                        | BodyCase::WorkerLabel(..)
                         | BodyCase::WorkerConditions
                         | BodyCase::WorkerRename
                         | BodyCase::WorkerDeleteRecreate
-                        | BodyCase::CapacitySwap(_)
+                        | BodyCase::CapacitySwap(..)
                         | BodyCase::WorkerRange
                 ) {
                     crate::tape::recall_density(0x5e)
@@ -2517,7 +2594,265 @@ async fn run_body_execution(case: BodyCase) {
         c.verify_append_tail(&serial, route, epoch, head, eod)
             .await
             .unwrap();
-        if case == BodyCase::LargeInterrupted {
+        if let BodyCase::ColdRangeResume(cold_case) = case {
+            use crate::managed_catalog::OriginalRangePart;
+            use crate::scsi::cdb::opcode;
+            use crate::scsi::reservation::{FenceOutcome, fence_expected};
+            let span = 2 << 20;
+            let mut data = vec![0x53; span];
+            data.extend(vec![0x92; span]);
+            let spec = ActiveUploadSpec {
+                pool_id: pool.id,
+                path: b"/cold-range".to_vec(),
+                operation_id: Uuid::new_v4(),
+                expected_version: None,
+                size: data.len() as u64,
+                digest: ContentDigest::Sha256(Sha256::digest(&data).into()),
+            };
+            let intent = c
+                .prepare_active_upload(&serial, route, epoch, barcode, &spec)
+                .await
+                .unwrap();
+            let parts = vec![
+                OriginalRangePart {
+                    start: 0,
+                    end: span as u64,
+                    digest: Sha256::digest(&data[..span]).into(),
+                },
+                OriginalRangePart {
+                    start: span as u64,
+                    end: data.len() as u64,
+                    digest: Sha256::digest(&data[span..]).into(),
+                },
+            ];
+            c.remember_range_plan(route, &intent.request(), &parts)
+                .await
+                .unwrap();
+            let (start, lane) = volume.first_deferred_body_start().unwrap();
+            let admission = BodyAppendAdmission::new_ordered_deferred_group(
+                route,
+                Uuid::new_v4(),
+                &start,
+                &intent,
+                0,
+                true,
+            )
+            .unwrap();
+            c.reserve_active_deferred_group(std::slice::from_ref(&admission))
+                .await
+                .unwrap();
+            let prefix = match cold_case {
+                ColdRangeCase::Complete => data.len(),
+                ColdRangeCase::Partial => span + volume.block_size() as usize,
+                _ => span,
+            };
+            let mut reader = crate::managed_catalog::DeferredUploadDigests::new(
+                &data[..prefix],
+                spec.size,
+                spec.digest,
+            )
+            .unwrap();
+            let result = c.append_group_member(
+                &mut volume,
+                std::slice::from_ref(&admission),
+                &mut reader,
+                None,
+                0,
+            );
+            if cold_case == ColdRangeCase::Complete {
+                result.unwrap();
+                reader.finish().unwrap();
+            } else {
+                assert!(result.is_err());
+                assert!(reader.finish().is_err());
+            }
+            drop(lane);
+            drop(volume);
+            let prior = library.cartridge(barcode).unwrap();
+            let prior_records = prior.partitions[1].objects[eod as usize..].to_vec();
+            assert_eq!(
+                prior_records.len(),
+                prefix / crate::tape::commands::BATCH_RECORD_BYTES
+            );
+            // Old process has ended, but no device power cycle or inferred
+            // barrier. A distinct initiator actually aborts the previous PR.
+            let terminated = owner.claim.reservation();
+            owner.claim = DeviceClaim {
+                node: 2,
+                round: 102,
+            };
+            let next_device = library.drive_as(0, 2);
+            let next_key = owner.claim.reservation();
+            next_device.fixture_set_execution_guard(Some((owner.claim.round, 43)));
+            let outcome = fence_expected(&next_device, next_key, Some(terminated)).unwrap();
+            assert!(matches!(outcome, FenceOutcome::Fenced { before, after }
+                if before.holder.is_some_and(|(holder, _)| holder == terminated.0)
+                && after.holder.is_some_and(|(holder, _)| holder == next_key.0)));
+            let tr = c.db.create_trx().unwrap();
+            store(
+                &tr,
+                &owner_key(namespace, &serial, &drive),
+                Record {
+                    claim: owner.claim,
+                    phase: Phase::Reading { volume: volume_id },
+                    densities: crate::tape::recall_density(0x5e),
+                    write_densities: crate::tape::recall_density(0x5e),
+                    write_after_unix_ms: None,
+                    recall_mount: None,
+                    identity_wait: false,
+                },
+            )
+            .unwrap();
+            tr.commit().await.unwrap();
+            if cold_case == ColdRangeCase::Partial {
+                let epoch = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
+                let before = next_device.command_log().len();
+                assert!(
+                    c.recover_range_prefix(&intent, route, epoch, &owner, terminated, &next_device)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(matches!(
+                    c.checkpoint_published_deferred_body(
+                        &intent,
+                        route,
+                        epoch,
+                        next_key,
+                        &next_device
+                    )
+                    .await,
+                    Err(crate::error::TapeError::RecoveryRestricted { .. })
+                ));
+                assert!(
+                    !next_device.command_log()[before..]
+                        .iter()
+                        .any(|op| matches!(*op, opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6))
+                );
+                assert_eq!(
+                    c.active_file_attempt(&intent.request(), route)
+                        .await
+                        .unwrap(),
+                    Some(intent)
+                );
+            } else if cold_case == ColdRangeCase::Barrier {
+                use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+                let epoch = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
+                next_device.inject(Fault {
+                    opcode: opcode::WRITE_FILEMARKS_6,
+                    action: FaultAction::HostError(7),
+                    after: 0,
+                    remaining: 1,
+                });
+                let before = next_device.command_log().len();
+                assert!(
+                    c.recover_range_prefix(&intent, route, epoch, &owner, terminated, &next_device)
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    c.range_resume_target(route, &intent.request())
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(
+                    c.active_file_attempt(&intent.request(), route)
+                        .await
+                        .unwrap(),
+                    Some(intent)
+                );
+                assert!(!next_device.command_log()[before..].contains(&opcode::WRITE_6));
+            } else if cold_case == ColdRangeCase::Complete {
+                let epoch = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
+                let before = next_device.command_log().len();
+                assert!(
+                    c.recover_range_prefix(&intent, route, epoch, &owner, terminated, &next_device)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(!next_device.command_log()[before..].contains(&opcode::WRITE_6));
+                assert_eq!(
+                    next_device.command_log()[before..]
+                        .iter()
+                        .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
+                        .count(),
+                    1
+                );
+                assert!(
+                    c.active_upload_result(&intent.request(), route)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                Box::pin(c.checkpoint_published_deferred_body(
+                    &intent,
+                    route,
+                    epoch,
+                    next_key,
+                    &next_device,
+                ))
+                .await
+                .unwrap();
+                assert_eq!(
+                    c.active_upload_result(&intent.request(), route)
+                        .await
+                        .unwrap(),
+                    Some(PublishOutcome::AlreadyApplied(1))
+                );
+                let mounted = LtfsVolume::mount(&next_device).unwrap();
+                let mut actual = Vec::new();
+                mounted
+                    .read_file_to_writer("/cold-range", &mut actual)
+                    .unwrap();
+                assert_eq!(actual, data);
+            } else {
+                let epoch = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
+                let before = next_device.command_log();
+                assert!(
+                    c.recover_range_prefix(
+                        &intent,
+                        route,
+                        epoch,
+                        &owner,
+                        DeviceClaim { node: 1, round: 99 }.reservation(),
+                        &next_device,
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+                );
+                assert_eq!(next_device.command_log(), before);
+                Box::pin(crate::daemon::drive::fixture_http_cold_range_resume(
+                    crate::daemon::executor::DeviceCatalog {
+                        catalog: std::sync::Arc::new(c),
+                        serial: serial.clone(),
+                        route,
+                        storage: Default::default(),
+                    },
+                    owner,
+                    terminated,
+                    intent,
+                    pool.id,
+                    crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
+                    library.clone(),
+                    parts,
+                    &data,
+                    eod,
+                ))
+                .await;
+                let cartridge = library.cartridge(barcode).unwrap();
+                assert_eq!(
+                    &cartridge.partitions[1].objects
+                        [eod as usize..eod as usize + prior_records.len()],
+                    prior_records.as_slice()
+                );
+            }
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        }
+        if matches!(case, BodyCase::LargeInterrupted | BodyCase::DigestRetry) {
             use crate::scsi::cdb::opcode;
             let length = (64u64 << 30) + 524_288;
             let prefix_bytes = 65u64 << 20;
@@ -2546,6 +2881,19 @@ async fn run_body_execution(case: BodyCase) {
             c.reserve_active_deferred_group(std::slice::from_ref(&admission))
                 .await
                 .unwrap();
+            if case == BodyCase::DigestRetry {
+                let before = device.command_log();
+                c.fixture_retry_large_range_page(&admission).await.unwrap();
+                assert_eq!(device.command_log(), before);
+                assert!(
+                    c.active_upload_result(&intent.request(), route)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                std::fs::remove_dir_all(root).unwrap();
+                return;
+            }
             let input = std::io::Read::take(std::io::repeat(0x73), prefix_bytes);
             let mut reader =
                 crate::managed_catalog::DeferredUploadDigests::new(input, length, spec.digest)
@@ -2661,7 +3009,7 @@ async fn run_body_execution(case: BodyCase) {
         }
         if let Some((size, fault)) = match case {
             BodyCase::ExactShortProof(size, fault) => Some((size, fault)),
-            BodyCase::CapacitySwap(_) => Some((512 << 10, None)),
+            BodyCase::CapacitySwap(..) => Some((512 << 10, None)),
             _ => None,
         } {
             use crate::managed_catalog::{
@@ -2672,7 +3020,7 @@ async fn run_body_execution(case: BodyCase) {
                 cdb::opcode,
                 onboarding_test_fixture::{Fault, FaultAction},
             };
-            if matches!(case, BodyCase::CapacitySwap(_)) {
+            if matches!(case, BodyCase::CapacitySwap(..)) {
                 c.record_drive_write_space(
                     &serial,
                     route,
@@ -2703,7 +3051,7 @@ async fn run_body_execution(case: BodyCase) {
                 sha256: true,
             });
             let (start, _lane) = volume.first_deferred_body_start().unwrap();
-            let admission = if matches!(case, BodyCase::CapacitySwap(_)) {
+            let admission = if matches!(case, BodyCase::CapacitySwap(..)) {
                 BodyAppendAdmission::new_ordered_deferred_group(
                     route,
                     Uuid::new_v4(),
@@ -2760,7 +3108,7 @@ async fn run_body_execution(case: BodyCase) {
                     .register_deferred_group_with_manifest(
                         &mut volume,
                         &[member],
-                        if matches!(case, BodyCase::CapacitySwap(_)) {
+                        if matches!(case, BodyCase::CapacitySwap(..)) {
                             DeferredManifestFormat::Frontier
                         } else {
                             DeferredManifestFormat::Legacy
@@ -2802,6 +3150,27 @@ async fn run_body_execution(case: BodyCase) {
                             .unwrap(),
                         base.into()
                     );
+                    if file_limit_swap {
+                        let tr = c.db.create_trx().unwrap();
+                        assert_eq!(
+                            reservation::occupied_file_count_at(&tr, namespace, &serial, volume_id)
+                                .await
+                                .unwrap(),
+                            1
+                        );
+                        assert!(
+                            volume_write_binding::capacity_rotation_required_at(
+                                &tr,
+                                namespace,
+                                &serial,
+                                pool.id,
+                                volume_id,
+                                size as u64
+                            )
+                            .await
+                            .unwrap()
+                        );
+                    }
                     assert_eq!(
                         c.publish_deferred_group(&intent).await.unwrap(),
                         vec![PublishOutcome::Applied(1)]
@@ -2810,7 +3179,7 @@ async fn run_body_execution(case: BodyCase) {
                         c.publish_deferred_group(&intent).await.unwrap(),
                         vec![PublishOutcome::AlreadyApplied(1)]
                     );
-                    if matches!(case, BodyCase::CapacitySwap(_)) {
+                    if matches!(case, BodyCase::CapacitySwap(..)) && !file_limit_swap {
                         // The initial debit alone still leaves a candidate.
                         // A later closing-space measurement can only lower
                         // that budget under the exact published frontier.
@@ -2830,7 +3199,7 @@ async fn run_body_execution(case: BodyCase) {
                             .unwrap();
                     }
                     drop(volume);
-                    if let BodyCase::CapacitySwap(fault) = case {
+                    if let BodyCase::CapacitySwap(fault, _) = case {
                         drop(_lane);
                         use crate::managed_catalog::{
                             RecallCandidate, RecallCandidateKind, RecallPhase, RecallRequest,
@@ -3188,7 +3557,7 @@ async fn run_body_execution(case: BodyCase) {
             return;
         }
         if let Some(size) = match case {
-            BodyCase::WorkerSingleton(size) => Some(size),
+            BodyCase::WorkerSingleton(size) | BodyCase::WorkerLabel(size, _) => Some(size),
             BodyCase::WorkerConditions => Some(8 << 20),
             BodyCase::WorkerRename => Some(150 << 10),
             BodyCase::WorkerDeleteRecreate => Some(150 << 10),
@@ -8553,6 +8922,37 @@ async fn run_body_execution(case: BodyCase) {
         let reservation = takeover.claim.reservation();
         fence(&device, reservation).unwrap();
         let epoch = next_epoch;
+        if !lost_publication {
+            let before = device.command_log().len();
+            let mut idle_checks = 0;
+            assert_eq!(
+                Box::pin(c.checkpoint_published_deferred_body_with_admission(
+                    &intent,
+                    route,
+                    epoch,
+                    reservation,
+                    &device,
+                    true,
+                    || {
+                        idle_checks += 1;
+                        idle_checks == 1
+                    },
+                ))
+                .await
+                .unwrap(),
+                None
+            );
+            assert_eq!(idle_checks, 2);
+            let commands = device.command_log();
+            assert!(!commands[before..].contains(&crate::scsi::cdb::opcode::WRITE_6));
+            assert!(!commands[before..].contains(&crate::scsi::cdb::opcode::WRITE_FILEMARKS_6));
+            assert_eq!(
+                c.pending_deferred_body(&serial, route, epoch, volume_id, reservation)
+                    .await
+                    .unwrap(),
+                Some(intent.clone())
+            );
+        }
         // The physical DP/IP write completes but the VCI response fails. FDB
         // must retain the original plan, and recovery must not append DP again.
         device.inject(crate::scsi::onboarding_test_fixture::Fault {

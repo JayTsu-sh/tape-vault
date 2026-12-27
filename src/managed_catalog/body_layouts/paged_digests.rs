@@ -116,7 +116,7 @@ async fn immutable(tr: &Transaction, key: &[u8], bytes: &[u8]) -> Result<()> {
 
 /// Ordered Merkle peaks, highest tree first. This representation has at
 /// most 32 hashes independently of object size.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::managed_catalog) struct Forest {
     next: u32,
     peaks: Vec<[u8; 32]>,

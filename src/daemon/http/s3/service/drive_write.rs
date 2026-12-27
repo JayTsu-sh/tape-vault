@@ -13,6 +13,21 @@ pub(super) async fn dispatch_loaded_put(
     const DRIVE: &str = "x-tapers-write-drive";
     const ROUND: &str = "x-tapers-write-drive-round";
     const VOLUME: &str = "x-tapers-write-volume";
+    let identity = super::write::operation_identity(&req, serial, pool, path)?;
+    let original = super::write::original_upload(s, serial, identity).await?;
+    if let Some(request) = original.as_ref()
+        && let Some(response) =
+            super::write::original_response(s, serial, request, req.headers()).await?
+    {
+        return Ok(response);
+    }
+    let required_barcode = original
+        .as_ref()
+        .and_then(|request| request.barcode.as_deref());
+    s.catalog
+        .drive_ha_admitting(serial, s.routes[serial])
+        .await
+        .map_err(catalog_error)?;
     let required_bytes = super::write::upload_length(&req)?;
     let forwarded = req.headers().contains_key("x-tapers-forwarded");
     let policy = s
@@ -39,9 +54,10 @@ pub(super) async fn dispatch_loaded_put(
         else {
             continue;
         };
-        if candidate
-            .remaining
-            .is_some_and(|bytes| bytes < required_bytes)
+        if required_barcode.is_some_and(|barcode| barcode != candidate.barcode)
+            || candidate
+                .remaining
+                .is_some_and(|bytes| bytes < required_bytes)
             || !crate::daemon::scheduling::barcode_density(&candidate.barcode).is_some_and(
                 |density| candidate.densities & crate::daemon::drive::recall_density(density) != 0,
             )
@@ -93,8 +109,8 @@ pub(super) async fn dispatch_loaded_put(
             read_routing(s, serial).recall_write_volume(
                 &policy,
                 avoid_node,
-                None,
-                None,
+                required_barcode,
+                identity.map(|(operation, _)| operation),
                 required_bytes,
                 s.gateway.wait_timeout,
             ),

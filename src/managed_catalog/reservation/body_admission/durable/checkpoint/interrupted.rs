@@ -197,26 +197,39 @@ pub(super) fn inspect(
         lengths(),
         |block| {
             let member = group.get(verified).ok_or_else(invalid)?;
-            bytes += block.len() as u64;
             hash.update(block);
-            let record = bytes.div_ceil(u64::from(member.block_size)) - 1;
-            let expected = if verified == *published_members && large_cursor.is_some() {
-                large_cursor
-                    .as_mut()
-                    .unwrap()
-                    .next_record()
-                    .map_err(|error| TapeError::Catalog(error.to_string()))?
-            } else {
-                proofs[verified].records.get(record as usize).copied()
-            };
-            if let Some(expected) = expected {
-                chunk.update(block);
-                if <[u8; 32]>::from(chunk.clone().finalize()) != expected {
-                    return Err(TapeError::ReadIntegrity("原组部分正文与分段证明不同"));
-                }
-                matched = bytes;
-                if bytes.is_multiple_of(RANGE_CHUNK_BYTES) {
-                    chunk = Sha256::new();
+            // Segment digests are cumulative at logical 512 KiB boundaries
+            // inside each 2 MiB range chunk. Physical records follow the
+            // actual LTFS label, which may cross or fall inside a boundary.
+            let mut input = block;
+            let proof_bytes = crate::tape::commands::BATCH_RECORD_BYTES as u64;
+            while !input.is_empty() {
+                let take = input
+                    .len()
+                    .min((proof_bytes - bytes % proof_bytes) as usize);
+                chunk.update(&input[..take]);
+                input = &input[take..];
+                bytes += take as u64;
+                if bytes.is_multiple_of(proof_bytes) {
+                    let record = bytes / proof_bytes - 1;
+                    let expected = if verified == *published_members && large_cursor.is_some() {
+                        large_cursor
+                            .as_mut()
+                            .unwrap()
+                            .next_record()
+                            .map_err(|error| TapeError::Catalog(error.to_string()))?
+                    } else {
+                        proofs[verified].records.get(record as usize).copied()
+                    };
+                    if let Some(expected) = expected {
+                        if <[u8; 32]>::from(chunk.clone().finalize()) != expected {
+                            return Err(TapeError::ReadIntegrity("原组部分正文与分段证明不同"));
+                        }
+                        matched = bytes;
+                    }
+                    if bytes.is_multiple_of(RANGE_CHUNK_BYTES) {
+                        chunk = Sha256::new();
+                    }
                 }
             }
             if bytes == member.original.expected_size {
