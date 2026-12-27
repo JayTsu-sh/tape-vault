@@ -488,7 +488,7 @@ impl ManagedCatalog {
             Some(original) => original.clone(),
             None => binding.encode()?,
         };
-        let key = proof.location.key(binding);
+        let key = proof.location.key(binding)?;
         #[cfg(test)]
         attach_test_fault::fire(
             binding.namespace,

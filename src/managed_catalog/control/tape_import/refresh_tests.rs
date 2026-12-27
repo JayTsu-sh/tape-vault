@@ -2932,7 +2932,20 @@ async fn run_body_execution(case: BodyCase) {
         } else {
             library.drive(0)
         };
-        device.fixture_set_execution_guard(Some((101, 42)));
+        let paged_get_permission = crate::daemon::permission::Permission::default();
+        if case == BodyCase::PagedDirectoryPublicRefs {
+            assert!(paged_get_permission.renew(
+                101,
+                crate::daemon::permission::Phase::Execution,
+                std::time::Instant::now() + std::time::Duration::from_secs(120),
+            ));
+            device.fixture_set_execution_guard(Some((
+                101,
+                &paged_get_permission as *const _ as usize,
+            )));
+        } else {
+            device.fixture_set_execution_guard(Some((101, 42)));
+        }
         let options = match case {
             BodyCase::WorkerLabel(_, block_size) => MkltfsOptions {
                 block_size,
@@ -7358,7 +7371,19 @@ async fn run_body_execution(case: BodyCase) {
             .unwrap();
             tr.commit().await.unwrap();
             let new_key = successor.claim.reservation();
-            device.fixture_set_execution_guard(Some((successor.claim.round, 43)));
+            if case == BodyCase::PagedDirectoryPublicRefs {
+                assert!(paged_get_permission.renew(
+                    successor.claim.round,
+                    crate::daemon::permission::Phase::Execution,
+                    std::time::Instant::now() + std::time::Duration::from_secs(120),
+                ));
+                device.fixture_set_execution_guard(Some((
+                    successor.claim.round,
+                    &paged_get_permission as *const _ as usize,
+                )));
+            } else {
+                device.fixture_set_execution_guard(Some((successor.claim.round, 43)));
+            }
             fence(&device, new_key).unwrap();
             let next = c
                 .bind_volume_writer(&serial, route, &successor)
@@ -8244,6 +8269,12 @@ async fn run_body_execution(case: BodyCase) {
                             .is_none()
                     );
                     assert!(
+                        c.resolve_active_read_source_for_drive(&serial, &paths[0], route, &owner)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert!(
                         c.active_upload_result(&leader.request(), route)
                             .await
                             .unwrap()
@@ -8388,12 +8419,60 @@ async fn run_body_execution(case: BodyCase) {
                         .await
                         .is_err()
                     );
-                    // Body-plan access is still explicitly unsupported.
+                    let selected = restarted
+                        .resolve_active_read_source_for_drive(&serial, &paths[0], route, &owner)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let binding = selected.layout_binding().unwrap();
+                    let plan = selected
+                        .prepare_inline_body_plan(&restarted, 64 << 10)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(plan.length(), leader.expected_size);
                     assert!(
-                        restarted
-                            .resolve_active_read_source_for_drive(&serial, &paths[0], route, &owner)
+                        selected
+                            .prepare_inline_body_plan(&restarted, 1)
                             .await
                             .is_err()
+                    );
+                    let layout = selected
+                        .body_layout(&restarted, 64 << 10)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let temporary = crate::local_read_storage::download_file(
+                        &root,
+                        binding.encoded_bytes(),
+                        crate::daemon::media_read::ReadStorageBudget::default(),
+                    )
+                    .unwrap();
+                    let file_plan = selected
+                        .prepare_body_plan(&restarted, temporary, 64 << 10)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        file_plan
+                            .extents()
+                            .collect::<crate::error::Result<Vec<_>>>()
+                            .unwrap(),
+                        layout.extents()
+                    );
+                    let extent = plan.extents().next().unwrap().unwrap();
+                    assert_eq!(extent.partition, volume.label().data_partition);
+                    let checksums = restarted
+                        .read_range_checksums(binding, 0, leader.expected_size)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(checksums.first_offset, 0);
+                    assert_eq!(
+                        checksums.digests,
+                        sources[0]
+                            .chunks(crate::managed_catalog::RANGE_CHUNK_BYTES as usize)
+                            .map(|data| <[u8; 32]>::from(Sha256::digest(data)))
+                            .collect::<Vec<_>>()
                     );
 
                     // An intact discovered member cannot authorize visibility
@@ -8403,12 +8482,14 @@ async fn run_body_execution(case: BodyCase) {
                     let sibling_op = op_key(namespace, sibling.request_epoch, sibling.operation_id);
                     let page = c.fixture_directory_overlay_page_key(leader, member_count - 1);
                     let marker = c.fixture_directory_overlay_marker_key(leader);
+                    let digest_page = body_layouts::fixture_range_key(binding, 0).unwrap();
                     for (key, missing) in [
                         (sibling_file, true),
                         (sibling_path, false),
                         (sibling_op, true),
                         (page, false),
                         (marker, true),
+                        (digest_page, false),
                     ] {
                         let tr = c.db.create_trx().unwrap();
                         let raw = tr.get(&key, false).await.unwrap().unwrap().to_vec();
@@ -8423,6 +8504,24 @@ async fn run_body_execution(case: BodyCase) {
                         assert!(
                             restarted
                                 .resolve_active_metadata_for_route(&serial, &paths[0], route)
+                                .await
+                                .is_err()
+                        );
+                        assert!(
+                            selected
+                                .prepare_inline_body_plan(&restarted, 64 << 10)
+                                .await
+                                .is_err()
+                        );
+                        assert!(
+                            restarted
+                                .read_range_checksums(binding, 0, leader.expected_size)
+                                .await
+                                .is_err()
+                        );
+                        assert!(
+                            restarted
+                                .require_current_read_copy(&serial, route, &owner, binding)
                                 .await
                                 .is_err()
                         );
@@ -8480,6 +8579,124 @@ async fn run_body_execution(case: BodyCase) {
                             .is_none()
                     );
                     assert_eq!(device.command_log(), commands);
+                    let label = volume.label().clone();
+                    drop(volume);
+                    assert_eq!(
+                        crate::scsi::transport::ScsiTransport::execution_guard(&device),
+                        Some((
+                            owner.claim.round,
+                            &paged_get_permission as *const _ as usize
+                        ))
+                    );
+                    assert!(paged_get_permission.allows(
+                        owner.claim.round,
+                        crate::daemon::permission::Phase::Execution
+                    ));
+                    let checked_at = std::time::Instant::now();
+                    restarted
+                        .require_current_read_copy(&serial, route, &owner, binding)
+                        .await
+                        .unwrap();
+                    eprintln!(
+                        "typed GET exact current copy authorization elapsed_ms={}",
+                        checked_at.elapsed().as_millis()
+                    );
+                    let mounted = crate::daemon::media_read::MountedReadLabel::witnessed(
+                        label.clone(),
+                        &device,
+                    )
+                    .unwrap();
+                    let reader = crate::daemon::media_read::ActiveMediaReader {
+                        catalog: &restarted,
+                        device: &device,
+                        serial: &serial,
+                        route,
+                        key: reservation,
+                        permission: &paged_get_permission,
+                        storage: crate::daemon::media_read::ReadStorageBudget::default(),
+                        reclaim: None,
+                    };
+                    let mut session = None;
+                    device.start_timing(std::time::Instant::now());
+                    let mut file = reader
+                        .read_loaded_with_session(
+                            &owner,
+                            &paths[0],
+                            pool.id,
+                            &root,
+                            (&mut session, Some(mounted)),
+                            Some((leader.file_id, 1)),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let trace = device.finish_timing();
+                    let mut actual = Vec::new();
+                    std::io::Read::read_to_end(&mut file, &mut actual).unwrap();
+                    assert_eq!(actual, sources[0]);
+                    assert_eq!(
+                        ContentDigest::Sha256(Sha256::digest(&actual).into()),
+                        leader.expected_digest
+                    );
+                    use crate::scsi::cdb::opcode;
+                    let read_bytes = trace
+                        .iter()
+                        .filter(|entry| entry.cdb[0] == opcode::READ_6)
+                        .map(|entry| entry.transferred_bytes.unwrap())
+                        .sum::<usize>();
+                    assert_eq!(read_bytes, actual.len());
+                    assert!(trace.iter().all(|entry| !matches!(
+                        entry.cdb[0],
+                        opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::SPACE_6
+                    )));
+                    assert!(trace.iter().any(|entry| entry.cdb[0] == opcode::LOCATE_16));
+                    for locate in trace
+                        .iter()
+                        .filter(|entry| entry.cdb[0] == opcode::LOCATE_16)
+                    {
+                        assert_eq!(
+                            u64::from_be_bytes(locate.cdb[4..12].try_into().unwrap()),
+                            extent.start_block
+                        );
+                    }
+                    // A changed simulator record must never produce success
+                    // from the immutable selected whole-file SHA. The existing
+                    // read-integrity path quarantines this exact typed binding.
+                    library.with_cartridge_mut(barcode, |tape| {
+                        let partition = usize::from(extent.partition == 'b');
+                        let LogicalObject::Record(bytes) =
+                            &mut tape.partitions[partition].objects[extent.start_block as usize]
+                        else {
+                            panic!("missing original body record");
+                        };
+                        bytes[0] ^= 1;
+                    });
+                    let mut session = None;
+                    let mounted =
+                        crate::daemon::media_read::MountedReadLabel::witnessed(label, &device)
+                            .unwrap();
+                    let error = reader
+                        .read_loaded_with_session(
+                            &owner,
+                            &paths[0],
+                            pool.id,
+                            &root,
+                            (&mut session, Some(mounted)),
+                            Some((leader.file_id, 1)),
+                        )
+                        .await
+                        .err()
+                        .expect("damaged original body must fail");
+                    assert!(
+                        matches!(error, crate::error::TapeError::ReadIntegrity(_)),
+                        "{error:?}"
+                    );
+                    assert!(
+                        restarted
+                            .require_copy_not_quarantined(binding)
+                            .await
+                            .is_err()
+                    );
                     std::fs::remove_dir_all(root).unwrap();
                     return;
                 }

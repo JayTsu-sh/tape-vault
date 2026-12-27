@@ -4,6 +4,8 @@ use super::*;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::managed_catalog) enum BindingLocation {
     Ordinary,
+    #[cfg(test)]
+    Paged(target_reference::PagedTargetReference),
     Retained {
         snapshot: Arc<CopyReadSnapshot>,
         authority: RetainedLedgerAuthority,
@@ -11,9 +13,13 @@ pub(in crate::managed_catalog) enum BindingLocation {
     },
 }
 impl BindingLocation {
-    pub(super) fn key(&self, binding: &CopyLayoutBinding) -> Vec<u8> {
-        match self {
+    pub(super) fn key(&self, binding: &CopyLayoutBinding) -> Result<Vec<u8>> {
+        Ok(match self {
             Self::Ordinary => binding_key(binding.namespace, binding.file, binding.copy),
+            #[cfg(test)]
+            Self::Paged(_) => {
+                return Err(CatalogError::Invalid("分页正文布局位置不允许现行键写入"));
+            }
             Self::Retained {
                 authority, scoped, ..
             } => {
@@ -23,9 +29,31 @@ impl BindingLocation {
                     binding_key(binding.namespace, binding.file, binding.copy)
                 }
             }
+        })
+    }
+    #[cfg(test)]
+    pub(super) async fn paged_member_at(
+        &self,
+        tr: &Transaction,
+        binding: &CopyLayoutBinding,
+    ) -> Result<Option<reservation::directory_overlay::typed::ReadMember>> {
+        if let Self::Paged(reference) = self {
+            return reservation::directory_overlay::typed::require_binding_at(
+                tr, *reference, binding,
+            )
+            .await
+            .map(Some);
         }
+        Ok(None)
     }
     pub(super) async fn require_at(&self, tr: &Transaction) -> Result<()> {
+        #[cfg(test)]
+        if let Self::Paged(reference) = self {
+            reservation::directory_overlay::typed::read_member_at(tr, *reference)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            return Ok(());
+        }
         if let Self::Retained {
             snapshot,
             authority,
@@ -46,11 +74,17 @@ impl BindingLocation {
         tr: &Transaction,
         binding: &CopyLayoutBinding,
     ) -> Result<Option<CopyLayoutBinding>> {
+        #[cfg(test)]
+        if let Some(member) = self.paged_member_at(tr, binding).await? {
+            return Ok(Some(member.binding));
+        }
         // A corrupt or required-but-missing ordinary value cannot be hidden by
         // a scoped reference. Ordinary lookup never searches this scope space.
         let ordinary = binding_at(tr, binding.namespace, binding.file, binding.copy).await?;
         match self {
             Self::Ordinary | Self::Retained { scoped: false, .. } => Ok(ordinary),
+            #[cfg(test)]
+            Self::Paged(_) => unreachable!("typed selection handled above"),
             Self::Retained {
                 authority,
                 scoped: true,

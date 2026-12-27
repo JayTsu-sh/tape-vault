@@ -211,13 +211,22 @@ pub(in crate::managed_catalog) struct ReadGroup<'tx> {
 
 #[derive(Clone)]
 pub(in crate::managed_catalog) struct ReadMember {
-    reference: PagedTargetReference,
+    pub(in crate::managed_catalog) reference: PagedTargetReference,
     request: ActiveFileRequest,
     pub(in crate::managed_catalog) receipt: CommitReceipt,
     pub(in crate::managed_catalog) metadata: ResolvedPath,
+    pub(in crate::managed_catalog) binding: CopyLayoutBinding,
+    pub(in crate::managed_catalog) layout: BodyLayout<'static>,
+    pub(in crate::managed_catalog) layout_chunk: Vec<u8>,
+    pub(in crate::managed_catalog) baseline: Option<crate::ltfs::recovery::IndexSourceIdentity>,
+    source: ActiveIndexIdentity,
 }
 
 impl ReadMember {
+    pub(in crate::managed_catalog) fn source_index(&self) -> ActiveIndexIdentity {
+        self.source
+    }
+
     pub(in crate::managed_catalog) fn matches_request(&self, request: &ActiveFileRequest) -> bool {
         self.request == *request
     }
@@ -325,7 +334,7 @@ async fn verify_member_at(
     {
         return Err(CatalogError::Corrupt("分页原尝试进入其他发布状态"));
     }
-    let placement = lookup::fixture_verify_paged_body_source_at(tr, &source).await?;
+    let (placement, baseline) = lookup::fixture_verify_paged_body_source_at(tr, &source).await?;
     control::tape_import::require_app_pool_readable(tr, ns, placement.pool_id).await?;
     let attributes = NodeAttributes::from_file(&debt.file)?;
     if receipt.metadata_digest != Some(attributes.digest()) {
@@ -358,8 +367,23 @@ async fn verify_member_at(
             return Err(CatalogError::Corrupt("分页成员原目录键冲突"));
         }
     }
+    let (expected_binding, layout) = CopyLayoutBinding::from_deferred(&source)?;
+    if expected_binding != binding {
+        return Err(CatalogError::Corrupt("分页正文布局绑定不同"));
+    }
+    let chunk_key = binding.fixture_chunk_key(0);
+    let layout_chunk = rows
+        .into_iter()
+        .find(|(key, _)| *key == chunk_key)
+        .map(|(_, value)| value)
+        .ok_or(CatalogError::Incomplete)?;
     let object_metadata = object_metadata::read_at(tr, ns, receipt.metadata_digest).await?;
     Ok(ReadMember {
+        binding,
+        layout,
+        layout_chunk,
+        baseline,
+        source: source.baseline,
         reference: member_reference(leader, plan, ordinal, proof, debt)?,
         request: original.request(),
         receipt: receipt.clone(),
@@ -465,4 +489,37 @@ pub(in crate::managed_catalog) fn read_member_at(
         let group = read_group_at(tr, reference).await?;
         Ok(group.member(tr, reference)?.cloned())
     })
+}
+
+/// Discover the typed source at an already existing inode locator. Callers
+/// distinguish an absent locator from an authenticated but unpublished one.
+pub(in crate::managed_catalog) async fn file_reference_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    file: Uuid,
+) -> Result<Option<PagedTargetReference>> {
+    let key = active_batch::file_claim_key_for(namespace, file);
+    let Some(raw) = tr.get(&key, true).await? else {
+        return Ok(None);
+    };
+    match target_reference::TargetReference::file(&key, &raw)? {
+        target_reference::TargetReference::Paged(reference) => Ok(Some(reference)),
+        target_reference::TargetReference::S4(_) => Ok(None),
+    }
+}
+
+/// Reopened reads authenticate the original selected locator and every peer;
+/// no cached body layout is authority across FDB read versions.
+pub(in crate::managed_catalog) async fn require_binding_at(
+    tr: &Transaction,
+    reference: PagedTargetReference,
+    binding: &CopyLayoutBinding,
+) -> Result<ReadMember> {
+    let member = read_member_at(tr, reference)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    if member.binding != *binding {
+        return Err(CatalogError::Corrupt("分页正文读取原绑定不同"));
+    }
+    Ok(member)
 }

@@ -272,6 +272,10 @@ async fn require_read_plan_binding_at(
     location: &BindingLocation,
 ) -> Result<()> {
     require_namespace(tr, binding.namespace).await?;
+    #[cfg(test)]
+    if let Some(_member) = location.paged_member_at(tr, binding).await? {
+        return Ok(());
+    }
     require_complete(tr, binding.storage(), binding.manifest).await?;
     location.require_at(tr).await?;
     if location.selected_binding_at(tr, binding).await?.as_ref() != Some(binding) {
@@ -301,6 +305,20 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
+                        #[cfg(test)]
+                        if let Some(member) = location.paged_member_at(&tr, binding).await? {
+                            if manifest.chunks != 1 {
+                                return Err(CatalogError::Corrupt("分页正文布局不是单分片"));
+                            }
+                            require_layout_chunk(
+                                storage,
+                                manifest,
+                                0,
+                                &chunk_key(storage, manifest, 0),
+                                &member.layout_chunk,
+                            )?;
+                            return Ok(member.layout_chunk);
+                        }
                         require_read_plan_binding_at(&tr, binding, location).await?;
                         let prefix = chunk_prefix(storage, manifest);
                         let rows = layout_chunks_at(&tr, &prefix, None, 2).await?;
@@ -384,9 +402,14 @@ impl ManagedCatalog {
                 "正文读取计划要求空的私有匿名文件".into(),
             ));
         }
-        let inline_chunk = if file.is_none()
+        #[cfg(test)]
+        let paged = matches!(location, BindingLocation::Paged(_));
+        #[cfg(not(test))]
+        let paged = false;
+        let inline_chunk = if (file.is_none()
             && manifest.chunks == 1
-            && matches!(location, BindingLocation::Ordinary)
+            && matches!(location, BindingLocation::Ordinary))
+            || paged
         {
             Some(
                 self.read_inline_plan_chunk_at(binding, location)

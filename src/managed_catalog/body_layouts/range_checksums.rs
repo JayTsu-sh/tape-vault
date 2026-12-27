@@ -526,9 +526,22 @@ pub(in crate::managed_catalog) fn range_key(
 
 async fn require_current(tr: &Transaction, binding: &CopyLayoutBinding) -> Result<bool> {
     require_namespace(tr, binding.namespace).await?;
-    let head = if let Some((_, receipt, _)) =
-        lookup::published_file_receipt_at(tr, binding.namespace, binding.file).await?
-    {
+    let published = lookup::published_file_receipt_at(tr, binding.namespace, binding.file).await;
+    #[cfg(test)]
+    if matches!(&published, Err(CatalogError::Incomplete)) {
+        if let Some(reference) = reservation::directory_overlay::typed::file_reference_at(
+            tr,
+            binding.namespace,
+            binding.file,
+        )
+        .await?
+        {
+            reservation::directory_overlay::typed::require_binding_at(tr, reference, binding)
+                .await?;
+            return Ok(true);
+        }
+    }
+    let head = if let Some((_, receipt, _)) = published? {
         lookup::candidate_head(&receipt)?
     } else {
         let Some(raw) = tr

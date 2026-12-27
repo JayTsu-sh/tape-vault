@@ -1261,6 +1261,29 @@ impl ManagedCatalog {
                             return Err(CatalogError::OwnerFenced);
                         }
                         let location = source.binding_location();
+                        #[cfg(test)]
+                        if let Some(member) = location.paged_member_at(&tr, binding).await? {
+                            let ResolvedPath::File {
+                                id,
+                                head,
+                                copy,
+                                placement,
+                                ..
+                            } = member.metadata
+                            else {
+                                return Err(CatalogError::OwnerFenced);
+                            };
+                            let selected = source.metadata();
+                            if id != selected.id
+                                || head != selected.head
+                                || *copy != selected.copy
+                                || placement != selected.placement
+                            {
+                                return Err(CatalogError::OwnerFenced);
+                            }
+                            tr.set(&read_quarantine_key(binding), b"body_integrity");
+                            return Ok(());
+                        }
                         location.require_at(&tr).await?;
                         if location.selected_binding_at(&tr, binding).await?.as_ref()
                             != Some(binding)
