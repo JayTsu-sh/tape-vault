@@ -1389,6 +1389,7 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
     )
     .await;
     assert_eq!(status, 202, "{cancelled}");
+    let release_commands = topology.command_log().len();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let (status, response) =
@@ -1403,7 +1404,6 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
     })
     .await
     .expect("取消区间会话后允许交还");
-    let release_commands = topology.command_log().len();
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let (status, receipt) = http_request(addr, "GET", &release, &headers, None).await;
