@@ -276,6 +276,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn detached_first_record_still_requires_exact_verified_tail_and_eof() {
+        use bytes::Bytes;
+        let block = crate::tape::commands::BATCH_RECORD_BYTES;
+        let data = Bytes::from(
+            (0..block + 3073)
+                .map(|i| (i % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let digest = Sha256::digest(&data).into();
+        // The tail cannot reach the HTTP verifier until the consumer has
+        // detached its first already aligned record.
+        for fault in 0..4 {
+            let (body, sender) = WriteBody::stream();
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            let crate::daemon::media_write::UploadSource::Direct(source) = body.media_source()
+            else {
+                unreachable!()
+            };
+            let consumer = tokio::task::spawn_blocking(move || {
+                let (mut reader, first) = source
+                    .open_deferred_transfer((block + 3073) as u64, block, false)
+                    .unwrap();
+                let first = first.expect("fragmented first record owns the aligned buffer");
+                resume.send(()).unwrap();
+                let mut tail = Vec::new();
+                let result = reader.read_to_end(&mut tail);
+                (first.as_slice()[..block].to_vec(), tail, result)
+            });
+            let mut tail = data[block..].to_vec();
+            match fault {
+                0 => {}
+                1 => tail.push(0),
+                2 => {
+                    tail.pop();
+                }
+                _ => *tail.last_mut().unwrap() ^= 1,
+            }
+            let first = data.slice(..block);
+            let frames = futures_util::stream::iter(
+                (0..block)
+                    .step_by(19)
+                    .map(move |i| Ok::<_, std::io::Error>(first.slice(i..(i + 19).min(block)))),
+            );
+            use futures_util::StreamExt;
+            let frames = frames.chain(futures_util::stream::once(async move {
+                wait.await.unwrap();
+                Ok(Bytes::from(tail))
+            }));
+            let result = receive_stream(
+                Body::from_stream(frames),
+                sender,
+                data.len() as u64,
+                digest,
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+            let (first, tail, read) = consumer.await.unwrap();
+            assert_eq!(first, data[..block]);
+            if fault == 0 {
+                result.unwrap();
+                read.unwrap();
+                assert_eq!(tail, data[block..]);
+            } else {
+                assert!(result.is_err() && read.is_err());
+                assert!(tail.is_empty(), "unverified final record escaped");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_read_keeps_fragmented_records_exact_with_whole_and_subrecord_destinations() {
+        use bytes::Bytes;
+        let block = crate::tape::commands::BATCH_RECORD_BYTES;
+        let payload = Bytes::from(
+            (0..2 * block + 17)
+                .map(|i| (i % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        for piece_size in [block, 8191] {
+            let (body, sender) = WriteBody::stream();
+            let crate::daemon::media_write::UploadSource::Direct(source) = body.media_source()
+            else {
+                unreachable!()
+            };
+            let size = payload.len();
+            let consumer = tokio::task::spawn_blocking(move || {
+                let mut buffer = vec![0; size];
+                let mut reader = source.open().unwrap();
+                for record in buffer.chunks_mut(block) {
+                    for piece in record.chunks_mut(piece_size) {
+                        reader.read_exact(piece).unwrap();
+                    }
+                }
+                assert_eq!(reader.read(&mut [0; 1]).unwrap(), 0);
+                buffer
+            });
+            let input = payload.clone();
+            let frames = futures_util::stream::iter(
+                (0..size)
+                    .step_by(19)
+                    .map(move |i| Ok::<_, std::io::Error>(input.slice(i..(i + 19).min(size)))),
+            );
+            receive_stream(
+                Body::from_stream(frames),
+                sender,
+                size as u64,
+                Sha256::digest(&payload).into(),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            assert_eq!(consumer.await.unwrap(), payload);
+        }
+    }
+
+    #[tokio::test]
     async fn replica_direct_receiver_verifies_final_record_and_eof() {
         let block = crate::tape::commands::BATCH_RECORD_BYTES;
         let data = vec![0x37; 3 * block];
