@@ -2558,8 +2558,13 @@ fn probe_unavailable(error: &TapeError) -> bool {
     matches!(error, TapeError::Busy { .. } | TapeError::ScsiHost(_))
 }
 
-fn probe_pr(dev: &dyn ScsiTransport, _fc: bool) -> (PrObservation, bool) {
-    let (status, failed_before_keys, partial) = reservation::read_discovery_status(dev);
+fn probe_pr(
+    dev: &dyn ScsiTransport,
+    _fc: bool,
+    observe_keys: impl FnOnce(&reservation::PrStatus),
+) -> (PrObservation, bool) {
+    let (status, failed_before_keys, partial) =
+        reservation::read_discovery_status(dev, observe_keys);
     if let (Err(error), Some(keys)) = (&status, partial) {
         let mut observation = PrObservation::from_status(&keys);
         observation.error = Some(error.to_string());
@@ -2938,6 +2943,7 @@ struct DiscoveryWork {
 
 enum DiscoveryPathUpdate {
     Identity { serial: String, peripheral_type: u8 },
+    Occupied(Box<DiscoveryPathResult>),
     Complete(Box<DiscoveryPathResult>),
 }
 
@@ -3003,14 +3009,10 @@ impl DiscoveryProbePool {
                     work.scan.lock_dir.as_deref(),
                     work.scan.deadline,
                     None,
-                    |serial, peripheral_type| {
-                        let _ = work.results.send((
-                            work.index,
-                            DiscoveryPathUpdate::Identity {
-                                serial: serial.to_owned(),
-                                peripheral_type,
-                            },
-                        ));
+                    |update| {
+                        if remaining_discovery_timeout(work.scan.deadline, u32::MAX).is_ok() {
+                            let _ = work.results.send((work.index, update));
+                        }
                     },
                 )
             }));
@@ -3117,7 +3119,9 @@ fn discover_active_paths(
                 pending.confirmed_serial = Some(serial);
                 pending.unresolved.peripheral_type = Some(peripheral_type);
             }
-            DiscoveryPathUpdate::Complete(result) => *complete = Some(*result),
+            DiscoveryPathUpdate::Occupied(result) | DiscoveryPathUpdate::Complete(result) => {
+                *complete = Some(*result);
+            }
         }
     }
     pool.state
@@ -3173,6 +3177,7 @@ struct DiscoveryPathResult {
     unresolved: Option<UnresolvedDevicePath>,
     failed_path: Option<(String, DiscoveredDevicePath)>,
     known_failed_changer: bool,
+    known_failed_drive: bool,
     warnings: Vec<String>,
 }
 
@@ -3182,6 +3187,8 @@ impl DiscoveryPathResult {
         let message = format!("设备 {} 未完成只读发现", path.device_path);
         let known_failed_changer = pending.confirmed_serial.is_some()
             && path.peripheral_type == Some(PERIPHERAL_TYPE_CHANGER);
+        let known_failed_drive = pending.confirmed_serial.is_some()
+            && path.peripheral_type == Some(PERIPHERAL_TYPE_TAPE);
         // A confirmed alternate FC path needs blocking PR and DVCID evidence
         // even when the selected WWPN can exclude the generic unresolved path.
         Self {
@@ -3189,6 +3196,7 @@ impl DiscoveryPathResult {
                 .confirmed_serial
                 .map(|serial| (serial, path.failed_observation(&message, false))),
             known_failed_changer,
+            known_failed_drive,
             warnings: vec![message],
             unresolved: Some(path),
             ..Self::default()
@@ -3202,7 +3210,7 @@ fn probe_discovery_path(
     lock_dir: Option<&Path>,
     deadline: Option<Instant>,
     attached: Option<&[String]>,
-    confirmed_identity: impl FnOnce(&str, u8),
+    report_update: impl Fn(DiscoveryPathUpdate),
 ) -> DiscoveryPathResult {
     if remaining_discovery_timeout(deadline, u32::MAX).is_err() {
         return DiscoveryPathResult::unfinished(target.pending_discovery_path());
@@ -3343,7 +3351,10 @@ fn probe_discovery_path(
     }
     // Preserve the proven association if a later PR or inventory read
     // outlives the reporting window.
-    confirmed_identity(&serial, inq.peripheral_type);
+    report_update(DiscoveryPathUpdate::Identity {
+        serial: serial.clone(),
+        peripheral_type: inq.peripheral_type,
+    });
     let (_probe_guard, lock_contended) = if target.cached_serial.as_deref() == Some(&serial) {
         cached_lock
     } else {
@@ -3393,46 +3404,8 @@ fn probe_discovery_path(
     } else {
         None
     };
-    let (pr_obs, pr_unavailable) = if lock_contended {
-        // Only INQUIRY and PR IN are allowed while another local owner is active.
-        // An empty PR table observed here is not an admission proof.
-        let (mut pr, _) = probe_pr(dev.as_ref(), false);
-        if pr.is_clear() {
-            pr.error = Some("本机其他进程持有设备锁，无法核验纳管就绪".into());
-        }
-        (pr, false)
-    } else {
-        inventory_error.as_ref().map_or_else(
-            // First admission must establish FULL STATUS support even for an empty
-            // table. The attached FC switch scan instead compares this KEYS /
-            // RESERVATION snapshot in read_switch_pr before its mandatory FULL
-            // STATUS read under the validated switch token and the same permit.
-            || {
-                probe_pr(
-                    dev.as_ref(),
-                    attached.is_none()
-                        && (fc_port.is_some() || inq.peripheral_type == 1 && dev.has_fc_path()),
-                )
-            },
-            |error| (PrObservation::probe_error(error.clone()), false),
-        )
-    };
-    #[cfg(feature = "fdb")]
-    let fc_nexus = if lock_contended {
-        None
-    } else {
-        reservation::FcPrNexus::read(dev.as_ref())
-            .filter(|n| {
-                fc_port
-                    .as_ref()
-                    .is_none_or(|port| *port == format!("0x{:016x}", n.target))
-            })
-            .map(|n| (n.initiator, n.relative_target))
-    };
-    #[cfg(not(feature = "fdb"))]
-    let fc_nexus = None;
     let mut path_entry = DiscoveredDevicePath {
-        fc_nexus,
+        fc_nexus: None,
         unconfirmed_dte: false,
         dvcid_models: Default::default(),
         observed_dvcid: Default::default(),
@@ -3440,18 +3413,83 @@ fn probe_discovery_path(
         observed_drive_count: None,
         shared_ie_out_of_range: false,
         dvcid_unavailable: false,
-        pr_unavailable,
+        pr_unavailable: false,
         device_path: target.device_path,
         fc_target_port: fc_port,
         fc_target_port_error: fc_port_error,
-        pr: Some(pr_obs),
+        pr: None,
         dvcid_drive_serials: None,
         loaded_drive_serials: None,
-        dvcid_error: inventory_error.or_else(|| {
+        dvcid_error: inventory_error.clone().or_else(|| {
             (lock_contended && inq.peripheral_type == PERIPHERAL_TYPE_CHANGER)
                 .then(|| "本机其他进程持有设备锁，未读取机械手库存".into())
         }),
     };
+    // Preserve positive evidence across later reads. A partial observation
+    // supplies neither a clear PR table nor successful inventory evidence.
+    let report_occupied = |pr: &PrObservation| {
+        if !pr.pr_occupied || deadline.is_none() || attached.is_some() {
+            return;
+        }
+        let message = format!("设备 {} 未完成只读发现", path_entry.device_path);
+        let mut partial_path = path_entry.clone();
+        partial_path.pr = Some(pr.clone());
+        if inq.peripheral_type == PERIPHERAL_TYPE_CHANGER && partial_path.dvcid_error.is_none() {
+            partial_path.dvcid_error = Some(message.clone());
+        }
+        report_update(DiscoveryPathUpdate::Occupied(Box::new(
+            DiscoveryPathResult {
+                observed: Some((serial.clone(), inq.clone(), partial_path)),
+                warnings: vec![message],
+                ..DiscoveryPathResult::default()
+            },
+        )));
+    };
+    let observe_keys = |keys: &reservation::PrStatus| {
+        if !keys.keys.is_empty() {
+            let mut pr = PrObservation::from_status(keys);
+            pr.error = Some("已读取注册键，尚未完成预留持有者查询".into());
+            report_occupied(&pr);
+        }
+    };
+    let (pr, pr_unavailable) = if lock_contended {
+        // Only INQUIRY and PR IN are allowed while another local owner is active.
+        // An empty PR table observed here is not an admission proof.
+        let (mut pr, _) = probe_pr(dev.as_ref(), false, observe_keys);
+        if pr.is_clear() {
+            pr.error = Some("本机其他进程持有设备锁，无法核验纳管就绪".into());
+        }
+        (pr, false)
+    } else {
+        inventory_error.as_ref().map_or_else(
+            // First admission must establish FULL STATUS support even for an empty
+            // table. The attached FC switch scan uses the same snapshot first.
+            || {
+                probe_pr(
+                    dev.as_ref(),
+                    attached.is_none()
+                        && (path_entry.fc_target_port.is_some()
+                            || inq.peripheral_type == 1 && dev.has_fc_path()),
+                    observe_keys,
+                )
+            },
+            |error| (PrObservation::probe_error(error.clone()), false),
+        )
+    };
+    report_occupied(&pr);
+    path_entry.pr = Some(pr);
+    path_entry.pr_unavailable = pr_unavailable;
+    #[cfg(feature = "fdb")]
+    if !lock_contended {
+        path_entry.fc_nexus = reservation::FcPrNexus::read(dev.as_ref())
+            .filter(|n| {
+                path_entry
+                    .fc_target_port
+                    .as_ref()
+                    .is_none_or(|port| *port == format!("0x{:016x}", n.target))
+            })
+            .map(|n| (n.initiator, n.relative_target));
+    }
 
     if inq.peripheral_type == PERIPHERAL_TYPE_CHANGER {
         // 逐控制路径（逐 WWPN）独立探测并保留 DVCID 结果，禁止首路径成功后跳过其他路径。
@@ -3509,14 +3547,7 @@ fn discover_with_scope(
             .into_iter()
             .take_while(|_| remaining_discovery_timeout(deadline, u32::MAX).is_ok())
             .map(|target| {
-                probe_discovery_path(
-                    target,
-                    filter,
-                    lock_dir,
-                    deadline,
-                    Some(attached),
-                    |_, _| {},
-                )
+                probe_discovery_path(target, filter, lock_dir, deadline, Some(attached), |_| {})
             }),
         true,
     )
@@ -3534,6 +3565,7 @@ fn summarize_discovery(
         identity_conflict: bool,
         paths: Vec<DiscoveredDevicePath>,
     }
+    #[derive(Default)]
     struct DriveAccum {
         identity_conflict: bool,
         vendor: String,
@@ -3546,6 +3578,7 @@ fn summarize_discovery(
     let mut drives: BTreeMap<String, DriveAccum> = BTreeMap::new();
     let mut unresolved_paths = BTreeMap::<String, Vec<DiscoveredDevicePath>>::new();
     let mut changers_with_failed_paths = BTreeSet::new();
+    let mut drives_with_failed_paths = BTreeSet::new();
     let mut unresolved_devices = Vec::new();
     let mut skipped = BTreeSet::new();
     let mut warnings = Vec::new();
@@ -3557,6 +3590,9 @@ fn summarize_discovery(
         if let Some((serial, failed_path)) = path.failed_path {
             if path.known_failed_changer {
                 changers_with_failed_paths.insert(serial.clone());
+            }
+            if path.known_failed_drive {
+                drives_with_failed_paths.insert(serial.clone());
             }
             unresolved_paths
                 .entry(serial)
@@ -3607,7 +3643,7 @@ fn summarize_discovery(
         }
         if let Some(changer) = changers.get_mut(&serial) {
             changer.paths.extend(paths);
-        } else if let Some(drive) = drives.get_mut(&serial) {
+        } else if drives.contains_key(&serial) || drives_with_failed_paths.contains(&serial) {
             // Initial discovery may lack a device type hint. Preserve a failed
             // drive inquiry as a blocking observation once its type is known.
             if !attached {
@@ -3616,7 +3652,7 @@ fn summarize_discovery(
                     path.pr_unavailable = false;
                 }
             }
-            drive.paths.extend(paths);
+            drives.entry(serial).or_default().paths.extend(paths);
         }
     }
 
@@ -4196,7 +4232,7 @@ mod tests {
                 after: 0,
                 remaining: 1,
             });
-            let (obs, _) = probe_pr(&d, false);
+            let (obs, _) = probe_pr(&d, false, |_| {});
             let json = serde_json::to_value(obs).unwrap();
             assert_eq!(json["pr_unsupported"], true);
             let error = json["error"].as_str().expect("missing PR diagnostics");

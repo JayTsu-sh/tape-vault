@@ -6120,6 +6120,11 @@ async fn onboarding_preloaded_tape_assigns_distinct_empty_slots() {
     let (status, context) = http_request(addr, "GET", &format!("{admin}/context"), &[], None).await;
     assert_eq!(status, 200, "{context}");
     let epoch = context["window"]["accepting"].as_u64().unwrap();
+    let handoff = format!("{admin}/library/handoffs/{}", Uuid::new_v4());
+    let release = json!({"action":"release"});
+    let (status, body) = http_request(addr, "PUT", &handoff, &headers, Some(&release)).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("须先归槽，再交还带库"), "{body}");
     for slot in [1002, 1003] {
         let (status, body) = http_request(
             addr,
@@ -6163,6 +6168,8 @@ async fn onboarding_preloaded_tape_assigns_distinct_empty_slots() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
+    let (status, body) = http_request(addr, "PUT", &handoff, &headers, Some(&release)).await;
+    assert!(matches!(status, 200 | 202), "{body}");
     cluster.shutdown();
 }
 
@@ -6304,7 +6311,7 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
         delay: Arc<AtomicBool>,
         inventory_sampled: AtomicBool,
         drive_delay: Arc<AtomicBool>,
-        unload_intent_committed: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        task_in_stage: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
         expire_at_dispatch: bool,
     }
 
@@ -6348,8 +6355,14 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
         fn execute_read(&self, cdb: &[u8], buf: &mut [u8], timeout: u32) -> Result<ScsiResult> {
             let reply = self.transport.execute_read(cdb, buf, timeout)?;
             if cdb[0] == opcode::READ_ELEMENT_STATUS {
-                self.inventory_sampled
-                    .store(self.delay.load(Ordering::Acquire), Ordering::Release);
+                let nominated = self
+                    .task_in_stage
+                    .as_ref()
+                    .is_none_or(|check| check("prepared"));
+                self.inventory_sampled.store(
+                    nominated && self.delay.load(Ordering::Acquire),
+                    Ordering::Release,
+                );
             }
             if cdb[0] == opcode::PERSISTENT_RESERVE_IN {
                 if self.inventory_sampled.swap(false, Ordering::AcqRel)
@@ -6358,7 +6371,7 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
                     if self.expire_at_dispatch {
                         // The two PR delays individually fit the one-second
                         // window and exhaust it when charged to one sample.
-                        thread::sleep(Duration::from_millis(530));
+                        thread::sleep(Duration::from_millis(350));
                         self.drive_delay.store(true, Ordering::Release);
                     } else if self.delay.swap(false, Ordering::AcqRel) {
                         thread::sleep(Duration::from_millis(1300));
@@ -6369,13 +6382,13 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
                 // drive's check after its original unload intent has committed.
                 if self.drive_delay.load(Ordering::Acquire)
                     && self
-                        .unload_intent_committed
+                        .task_in_stage
                         .as_ref()
-                        .is_some_and(|check| check())
+                        .is_some_and(|check| check("unloading"))
                     && self.drive_delay.swap(false, Ordering::AcqRel)
                 {
                     self.delay.store(false, Ordering::Release);
-                    thread::sleep(Duration::from_millis(760));
+                    thread::sleep(Duration::from_millis(780));
                     self.occupy_home();
                 }
             }
@@ -6407,21 +6420,27 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
     let delay = Arc::new(AtomicBool::new(false));
     let drive_delay = Arc::new(AtomicBool::new(false));
     let task_identity = Arc::new(OnceLock::new());
-    let unload_intent_committed: Arc<dyn Fn() -> bool + Send + Sync> = {
+    let task_in_stage: Arc<dyn Fn(&str) -> bool + Send + Sync> = {
         let catalog = catalog.clone();
         let serial = serial.clone();
         let task_identity = task_identity.clone();
-        Arc::new(move || {
+        Arc::new(move |phase| {
             let Some(&(route, epoch, operation)) = task_identity.get() else {
                 return false;
             };
             let task = futures_executor::block_on(
                 catalog.management_task(&serial, route, epoch, operation),
             )
-            .unwrap()
             .unwrap();
-            task["execution"]["phase"] == "unloading"
-                && task["execution"]["unload"]["settled"] == false
+            task.is_some_and(|task| {
+                let execution = &task["execution"];
+                execution["phase"] == phase
+                    && if phase == "prepared" {
+                        execution["unload_check"]["command"].is_string()
+                    } else {
+                        execution["unload"]["settled"] == false
+                    }
+            })
         })
     };
     for node in 1..=3 {
@@ -6429,14 +6448,14 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
             let library = library.clone();
             let delay = delay.clone();
             let drive_delay = drive_delay.clone();
-            move |transport, unload_intent_committed| -> Box<dyn ScsiTransport + Send> {
+            move |transport, task_in_stage| -> Box<dyn ScsiTransport + Send> {
                 Box::new(SlowUnloadPreflight {
                     transport,
                     library: library.clone(),
                     delay: delay.clone(),
                     inventory_sampled: AtomicBool::new(false),
                     drive_delay: drive_delay.clone(),
-                    unload_intent_committed,
+                    task_in_stage,
                     expire_at_dispatch,
                 })
             }
@@ -6444,18 +6463,19 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
         if delay_pr {
             let library = library.clone();
             let wrap = wrap.clone();
+            let task_in_stage = expire_at_dispatch.then(|| task_in_stage.clone());
             topology.attach_custom(node, "/dev/sg10", Some(serial.clone()), None, move || {
-                Ok(wrap(library.changer_as(node as u32), None))
+                Ok(wrap(library.changer_as(node as u32), task_in_stage.clone()))
             });
         } else {
             topology.attach_changer(node, "/dev/sg10", &library, node as u32, None);
         }
         let fixture = library.clone();
-        let unload_intent_committed = unload_intent_committed.clone();
+        let task_in_stage = task_in_stage.clone();
         topology.attach_custom(node, "/dev/sg11", Some(drive.clone()), None, move || {
             let transport = fixture.drive_as(0, node as u32);
             if expire_at_dispatch {
-                return Ok(wrap(transport, Some(unload_intent_committed.clone())));
+                return Ok(wrap(transport, Some(task_in_stage.clone())));
             }
             if matches!(scenario, PreloadedHome::UnknownUnload) {
                 transport.inject(Fault {
@@ -6508,6 +6528,7 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
             .unwrap()
             .unwrap();
         task_identity.set((route, epoch, operation)).unwrap();
+        delay.store(true, Ordering::Release);
     }
     let (status, queued) = http_request(
         addr,
@@ -6543,17 +6564,21 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
         .await
         .unwrap();
         if delay_pr {
-            delay.store(true, Ordering::Release);
+            if !expire_at_dispatch {
+                delay.store(true, Ordering::Release);
+            }
         } else {
             library
                 .insert_cartridge(SimCartridge::blank("OTHER1L8", 1 << 30), 0)
                 .unwrap();
         }
         let mut saw_unloading = false;
+        let mut last_task = Value::Null;
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let (status, task) = http_request(addr, "GET", &task_path, &headers, None).await;
                 assert_eq!(status, 200, "{task}");
+                last_task = task.clone();
                 if expire_at_dispatch && task["execution"]["phase"] == "unloading" {
                     saw_unloading = true;
                     assert_eq!(task["execution"]["unload"]["command"], nominated);
@@ -6572,7 +6597,7 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("归槽期限测试未到预期阶段，原任务 {last_task}"));
         assert!(!expire_at_dispatch || saw_unloading, "未观察到原卸带意图");
         assert_eq!(library.loaded_barcode(0).as_deref(), Some(barcode));
         cluster.shutdown();

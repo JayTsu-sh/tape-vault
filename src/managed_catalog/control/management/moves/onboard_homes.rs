@@ -29,9 +29,14 @@ fn root(ns: Uuid, serial: &str) -> Vec<u8> {
     key
 }
 
-fn cartridge_key(ns: Uuid, serial: &str, barcode: &str) -> Vec<u8> {
+fn cartridge_prefix(ns: Uuid, serial: &str) -> Vec<u8> {
     let mut key = root(ns, serial);
     key.push(b'c');
+    key
+}
+
+fn cartridge_key(ns: Uuid, serial: &str, barcode: &str) -> Vec<u8> {
+    let mut key = cartridge_prefix(ns, serial);
     append_component(&mut key, barcode.as_bytes());
     key
 }
@@ -125,6 +130,23 @@ pub(in crate::managed_catalog::control) async fn require_returned_at(
 ) -> Result<()> {
     if pending_return_at(tr, ns, serial, barcode).await? {
         return Err(CatalogError::Invalid("纳管时已装载的磁带须先归槽"));
+    }
+    Ok(())
+}
+
+pub(in crate::managed_catalog::control) async fn require_library_returned_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<()> {
+    if !read_page(tr, &cartridge_prefix(ns, serial), None, 1, false)
+        .await?
+        .items
+        .is_empty()
+    {
+        return Err(CatalogError::Invalid(
+            "首次纳管时已装载的磁带须先归槽，再交还带库",
+        ));
     }
     Ok(())
 }

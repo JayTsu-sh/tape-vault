@@ -302,36 +302,36 @@ fn resolve_homeslot_library(
 ) -> Result<(String, Option<Uuid>)> {
     let response = control.libraries()?;
     let libraries = response["items"].as_array().ok_or("带库清单无效")?;
-    let mut matches = libraries
+    if libraries
         .iter()
-        .filter_map(|entry| {
-            (entry["library_serial"].as_str() == Some(selector))
-                .then(|| (selector.to_owned(), logical))
-        })
-        .collect::<Vec<_>>();
+        .any(|entry| entry["library_serial"].as_str() == Some(selector))
+    {
+        return Ok((selector.to_owned(), logical));
+    }
 
+    let mut matches = None;
     if logical.is_none_or(|logical| logical == id) {
+        let logical_id = id.to_string();
         for entry in libraries {
             let Some(namespace) = entry["namespace"].as_str() else {
                 continue;
             };
             let serial = entry["library_serial"].as_str().ok_or("带库序列号缺失")?;
-            let listing = client.list_logical_libraries(serial, namespace.parse()?)?;
-            if listing["items"]
-                .as_array()
-                .ok_or("逻辑带库清单无效")?
-                .iter()
-                .any(|item| item["id"] == json!(id))
-            {
-                matches.push((serial.to_owned(), Some(id)));
+            match client.logical_library(serial, namespace.parse()?, &logical_id) {
+                Ok(_) if matches.is_some() => {
+                    return Err("带库选择器不唯一，请指定物理带库和 --logical-library".into());
+                }
+                Ok(_) => matches = Some((serial.to_owned(), Some(id))),
+                Err(ClientError::Rejected {
+                    status: 404,
+                    ref body,
+                }) if serde_json::from_str::<Value>(body)
+                    .is_ok_and(|value| value["error"] == "logical_library_not_found") => {}
+                Err(error) => return Err(error.into()),
             }
         }
     }
-    match matches.len() {
-        0 => Err("未找到匹配的物理带库或逻辑带库 UUID".into()),
-        1 => Ok(matches.remove(0)),
-        _ => Err("带库选择器不唯一，请指定物理带库和 --logical-library".into()),
-    }
+    matches.ok_or_else(|| "未找到匹配的物理带库或逻辑带库 UUID".into())
 }
 
 fn run(

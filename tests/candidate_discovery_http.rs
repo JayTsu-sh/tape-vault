@@ -153,40 +153,46 @@ fn timed_out_confirmed_fc_alias_remains_visible_and_blocks_onboarding() {
     assert!(tape_rs::daemon::http::onboard::validate_preflight(&result, "CH-FC", None).is_err());
 }
 
+use tape_rs::scsi::device::ScsiResult;
+use tape_rs::scsi::onboarding_test_fixture::SimTransport;
+use tape_rs::scsi::transport::ScsiTransport;
+
+struct BlockedDiscoveryRead {
+    inner: SimTransport,
+    opcode: u8,
+    service_action: Option<u8>,
+    started: mpsc::Sender<()>,
+    release: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+
+impl ScsiTransport for BlockedDiscoveryRead {
+    fn identity(&self) -> &str {
+        self.inner.identity()
+    }
+
+    fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout_ms: u32) -> Result<ScsiResult> {
+        if cdb[0] == self.opcode
+            && self
+                .service_action
+                .is_none_or(|action| cdb[1] & 0x1f == action)
+        {
+            self.started.send(()).unwrap();
+            let _ = self.release.lock().unwrap().recv();
+        }
+        self.inner.execute_read(cdb, data, timeout_ms)
+    }
+
+    fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+        panic!("发现只允许读取")
+    }
+
+    fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+        panic!("发现只允许读取")
+    }
+}
+
 #[test]
 fn alternate_fc_path_confirmed_during_scan_blocks_onboarding_after_pr_timeout() {
-    use tape_rs::scsi::device::ScsiResult;
-    use tape_rs::scsi::onboarding_test_fixture::SimTransport;
-    use tape_rs::scsi::transport::ScsiTransport;
-
-    struct BlockedPr {
-        inner: SimTransport,
-        started: mpsc::Sender<()>,
-        release: Arc<Mutex<mpsc::Receiver<()>>>,
-    }
-
-    impl ScsiTransport for BlockedPr {
-        fn identity(&self) -> &str {
-            self.inner.identity()
-        }
-
-        fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout_ms: u32) -> Result<ScsiResult> {
-            if cdb[0] == opcode::PERSISTENT_RESERVE_IN {
-                self.started.send(()).unwrap();
-                let _ = self.release.lock().unwrap().recv();
-            }
-            self.inner.execute_read(cdb, data, timeout_ms)
-        }
-
-        fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
-            panic!("发现只允许读取")
-        }
-
-        fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
-            panic!("发现只允许读取")
-        }
-    }
-
     const PRIMARY_PORT: &str = "0x500507630f001111";
     const ALTERNATE_PORT: &str = "0x500507630f002222";
     let library = SimLibrary::with_serials("CH-COLD-FC", vec!["DR-COLD-FC".into()], 4, 1);
@@ -210,8 +216,10 @@ fn alternate_fc_path_confirmed_during_scan_blocks_onboarding_after_pr_timeout() 
     let (release_tx, release_rx) = mpsc::channel();
     let release_rx = Arc::new(Mutex::new(release_rx));
     topology.attach_custom(1, "/dev/sg0", None, Some(ALTERNATE_PORT), move || {
-        Ok(Box::new(BlockedPr {
+        Ok(Box::new(BlockedDiscoveryRead {
             inner: library.changer_as(2),
+            opcode: opcode::PERSISTENT_RESERVE_IN,
+            service_action: None,
             started: started_tx.clone(),
             release: Arc::clone(&release_rx),
         }))
@@ -495,8 +503,8 @@ fn degrades_to_200_with_node_errors_when_peers_are_down_busy_or_time_out() {
 }
 
 #[test]
-fn local_active_overload_skips_authoritative_inventory_and_keeps_peer_and_sysfs_results() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+fn local_catalog_failure_disables_admission_but_keeps_peer_and_sysfs_results() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tape_rs::daemon::discovery::VisibleChangerPath;
 
     struct LocalVisibility;
@@ -540,12 +548,21 @@ fn local_active_overload_skips_authoritative_inventory_and_keeps_peer_and_sysfs_
     .unwrap();
 
     let inventory_calls = Arc::new(AtomicUsize::new(0));
+    let catalog_available = Arc::new(AtomicBool::new(true));
     let local = DiscoverConfig::new(1, peers, Arc::new(LocalVisibility), Arc::new(BTreeSet::new))
         .with_authoritative_managed_serials({
             let inventory_calls = Arc::clone(&inventory_calls);
+            let catalog_available = Arc::clone(&catalog_available);
             Arc::new(move || {
                 inventory_calls.fetch_add(1, Ordering::Relaxed);
-                Box::pin(async { Ok(BTreeSet::from(["CH-MANAGED-LOCAL".into()])) })
+                let available = catalog_available.load(Ordering::Relaxed);
+                Box::pin(async move {
+                    if available {
+                        Ok(BTreeSet::from(["CH-MANAGED-LOCAL".into()]))
+                    } else {
+                        Err("模拟 FDB 清单不可用".into())
+                    }
+                })
             })
         });
     let occupied = local
@@ -577,6 +594,20 @@ fn local_active_overload_skips_authoritative_inventory_and_keeps_peer_and_sysfs_
     assert!(resumed.node_errors.is_empty());
     assert_eq!(resumed.visible_changers[0].managed, Some(true));
     assert!(resumed.candidates[0].eligible);
+
+    catalog_available.store(false, Ordering::Relaxed);
+    let failed = fetch_discover(&local_addr);
+    assert_eq!(failed.scanned_nodes, [2]);
+    assert_eq!(failed.node_errors[0].code, "catalog_unavailable");
+    assert_eq!(failed.visible_changers[0].managed, None);
+    assert!(!failed.candidates[0].eligible);
+    assert!(
+        failed.candidates[0]
+            .blocking_reasons
+            .iter()
+            .any(|reason| reason.code == "catalog_unavailable")
+    );
+    assert!(failed.onboard_targets.is_empty());
 }
 
 #[test]
@@ -1161,4 +1192,49 @@ fn cluster_keeps_peer_evidence_when_inventory_consumes_part_of_the_scan_budget()
     assert_eq!(report.candidates[0].changer_serial, "CH-REMOTE");
     assert_eq!(report.candidates[0].drive_serials, ["DR-REMOTE"]);
     assert_eq!(report.unresolved_devices[&1][0].device_path, "/dev/sg0");
+}
+
+#[test]
+fn occupied_changer_pr_survives_later_read_timeout() {
+    for (blocked_opcode, service_action, holder_known) in [
+        (opcode::PERSISTENT_RESERVE_IN, Some(1), false),
+        (opcode::MODE_SENSE_10, None, true),
+    ] {
+        const SERIAL: &str = "CH-SLOW-INVENTORY-RESERVED";
+        let library = SimLibrary::with_serials(SERIAL, vec!["DR-SLOW-INVENTORY".into()], 4, 1);
+        library.enable_changer_pr();
+        reservation::fence(&library.changer_as(99), ReservationKey::new(99, 1)).unwrap();
+        let topology = SimTopology::new();
+        let (started, entered) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let resume = Arc::new(Mutex::new(resume));
+        topology.attach_custom(1, "/dev/sg0", None, None, move || {
+            Ok(Box::new(BlockedDiscoveryRead {
+                inner: library.changer_as(1),
+                opcode: blocked_opcode,
+                service_action,
+                started: started.clone(),
+                release: Arc::clone(&resume),
+            }))
+        });
+        let report = discover_with_blocked_path(&topology, entered, release);
+        let result = aggregate_cluster_discovery(vec![(1, None, report)], vec![], &BTreeSet::new());
+        let candidate = &result.candidates[0];
+        assert_eq!(candidate.changer_serial, SERIAL);
+        assert!(!candidate.eligible);
+        let pr = candidate
+            .pr_status
+            .iter()
+            .find(|pr| pr.serial == SERIAL)
+            .unwrap();
+        assert!(pr.pr_occupied && !pr.keys.is_empty());
+        assert_eq!(pr.holder_key.is_some(), holder_known);
+        #[cfg(feature = "fdb")]
+        assert_eq!(
+            tape_rs::daemon::http::onboard::validate_preflight(&result, SERIAL, None)
+                .unwrap_err()
+                .error,
+            "pr_occupied",
+        );
+    }
 }

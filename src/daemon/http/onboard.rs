@@ -2985,7 +2985,7 @@ fn read_switch_pr(
     initial: Option<&crate::daemon::discovery::PrObservation>,
 ) -> crate::error::Result<FcEvidence> {
     use crate::scsi::reservation;
-    let (result, before_keys, _) = reservation::read_discovery_status(device);
+    let (result, before_keys, _) = reservation::read_discovery_status(device, |_| {});
     let status = result.map_err(|error| {
         if !before_keys && fc_read_unavailable(&error) {
             TapeError::NotReady(format!("已读到 PR 注册表，持有者未核实：{error}"))

@@ -1148,11 +1148,11 @@ async fn collect_active_discovery(
         .collect();
     let mut result = aggregate_cluster_discovery(reports, errors, &managed);
     for candidate in &mut result.candidates {
-        if catalog_skipped {
+        if managed_changers.is_none() {
             candidate.eligible = false;
             candidate.blocking_reasons.push(BlockingReason {
                 code: "catalog_unavailable".into(),
-                message: "本节点设备发现并发已满，未核验权威受管清单".into(),
+                message: "未能核验权威受管清单，无法确认纳管资格".into(),
                 device_serial: Some(candidate.changer_serial.clone()),
             });
         }
