@@ -14,7 +14,7 @@ use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::daemon::discovery::{
     ChangerPathBinding, ChangerSerialHints, DiscoveredChanger, DiscoveredDrive, DiscoveryFilter,
@@ -32,7 +32,6 @@ const LOCAL_DISCOVERY_CONCURRENCY: usize = 8;
 const CLUSTER_DISCOVERY_CONCURRENCY: usize = 8;
 static CLUSTER_DISCOVERY_SCANS: Semaphore = Semaphore::const_new(CLUSTER_DISCOVERY_CONCURRENCY);
 static LOCAL_VISIBILITY_SCANS: Semaphore = Semaphore::const_new(LOCAL_DISCOVERY_CONCURRENCY);
-static CLUSTER_VISIBILITY_SCANS: Semaphore = Semaphore::const_new(CLUSTER_DISCOVERY_CONCURRENCY);
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
@@ -964,20 +963,14 @@ async fn collect_bounded(
     cluster_scans: &Semaphore,
     include_visibility: bool,
 ) -> std::result::Result<ClusterDiscoveryResponse, &'static str> {
-    let cluster_permit = cluster_scans
+    // 集群许可覆盖主动发现、sysfs 枚举及两者的汇总。
+    let _cluster_permit = cluster_scans
         .try_acquire()
         .map_err(|_| "集群设备发现并发已满，请稍后重试")?;
-    let active = collect_active_discovery(config, local_scans, cluster_permit, include_visibility);
+    let active = collect_active_discovery(config, local_scans, include_visibility);
     if !include_visibility {
         return Ok(active.await.0);
     }
-    let Ok(_visibility_permit) = CLUSTER_VISIBILITY_SCANS.try_acquire() else {
-        let (mut result, managed_changers, _) = active.await;
-        set_onboard_targets(&mut result, managed_changers.is_some());
-        result.warnings.push("集群 sysfs 机械手枚举并发已满".into());
-        return Ok(result);
-    };
-
     let ((mut result, managed_changers, serial_hints), (mut visibility, warnings)) =
         tokio::join!(active, collect_visibility(config));
     result.warnings.extend(warnings);
@@ -1037,7 +1030,6 @@ fn set_onboard_targets(_discovery: &mut ClusterDiscoveryResponse, _managed_known
 async fn collect_active_discovery(
     config: &DiscoverConfig,
     local_scans: &Arc<Semaphore>,
-    _cluster_permit: SemaphorePermit<'_>,
     include_visibility: bool,
 ) -> (
     ClusterDiscoveryResponse,
@@ -2776,6 +2768,133 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(sem.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn cluster_discovery_rejects_overload_until_sysfs_scan_finishes() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::{Notify, oneshot};
+
+        struct SlowVisibility {
+            started: Arc<Notify>,
+            release: Mutex<Option<oneshot::Receiver<()>>>,
+        }
+
+        impl NodeDeviceDiscovery for SlowVisibility {
+            fn discover(&self, _: &DiscoveryFilter) -> crate::error::Result<NodeDiscoveryReport> {
+                panic!("权威清单不可用时不应主动探测")
+            }
+
+            fn visible_changers(
+                &self,
+                _: std::time::Instant,
+            ) -> crate::error::Result<Vec<VisibleChangerPath>> {
+                let release = self.release.lock().unwrap().take();
+                if let Some(release) = release {
+                    self.started.notify_one();
+                    release.blocking_recv().unwrap();
+                }
+                Ok(vec![VisibleChangerPath {
+                    device_path: "/dev/sg7".into(),
+                    serial: Some("CH-SYSFS".into()),
+                    serial_conflict: false,
+                    identity: None,
+                    vendor: "QUANTUM".into(),
+                    product: "Scalar i3-i6".into(),
+                    fc_target_port: None,
+                    lun: Some(1),
+                }])
+            }
+        }
+
+        let started = Arc::new(Notify::new());
+        let (release, wait_for_release) = oneshot::channel();
+        let loads = Arc::new(AtomicUsize::new(0));
+        let config = DiscoverConfig::new(
+            1,
+            HashMap::new(),
+            Arc::new(SlowVisibility {
+                started: Arc::clone(&started),
+                release: Mutex::new(Some(wait_for_release)),
+            }),
+            Arc::new(BTreeSet::new),
+        )
+        .with_authoritative_managed_serials(Arc::new({
+            let loads = Arc::clone(&loads);
+            move || {
+                loads.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Err("权威清单不可用".into()) })
+            }
+        }));
+        let cluster_scans = Arc::new(Semaphore::new(1));
+        let scan = tokio::spawn({
+            let config = config.clone();
+            let cluster_scans = Arc::clone(&cluster_scans);
+            async move { collect_bounded(&config, &config.local_scans, &cluster_scans, true).await }
+        });
+        // 主动汇总的首轮轮询立即返回权威清单错误，随后启动阻塞的 sysfs 枚举。
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        let overloaded = collect_bounded(&config, &config.local_scans, &cluster_scans, true).await;
+        release.send(()).unwrap();
+        assert!(overloaded.is_err());
+        assert_eq!(loads.load(Ordering::Relaxed), 1);
+
+        let degraded = scan.await.unwrap().unwrap();
+        assert!(degraded.scanned_nodes.is_empty());
+        assert!(degraded.candidates.is_empty());
+        assert_eq!(degraded.node_errors[0].code, "catalog_unavailable");
+        assert_eq!(
+            degraded.visible_changers[0].changer_serial.as_deref(),
+            Some("CH-SYSFS")
+        );
+        assert_eq!(degraded.visible_changers[0].managed, None);
+        assert!(degraded.warnings.is_empty());
+        assert!(
+            collect_bounded(&config, &config.local_scans, &cluster_scans, true)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn conflicted_visible_path_never_inherits_a_peer_serial() {
+        let verified = [VisibleChangerPath {
+            device_path: "/dev/sg3".into(),
+            serial: Some("CH-KNOWN".into()),
+            serial_conflict: false,
+            identity: None,
+            vendor: "IBM".into(),
+            product: "3573-TL".into(),
+            fc_target_port: Some("0x500507630f001111".into()),
+            lun: Some(1),
+        }];
+        let conflicted = [VisibleChangerPath {
+            device_path: "/dev/sg7".into(),
+            serial: None,
+            serial_conflict: true,
+            ..verified[0].clone()
+        }];
+        let unknown = [VisibleChangerPath {
+            serial_conflict: false,
+            ..conflicted[0].clone()
+        }];
+        let changers = aggregate_visible_changers(
+            [(1, &verified[..]), (2, &conflicted[..]), (3, &unknown[..])].into_iter(),
+            Some(&BTreeSet::from(["CH-KNOWN".into()])),
+        );
+        assert_eq!(changers.len(), 2);
+        let verified = &changers[0];
+        assert_eq!(verified.changer_serial.as_deref(), Some("CH-KNOWN"));
+        assert_eq!(verified.managed, Some(true));
+        assert_eq!(verified.paths.keys().copied().collect::<Vec<_>>(), [1, 3]);
+        let conflicted = &changers[1];
+        assert!(conflicted.serial_conflict);
+        assert_eq!(conflicted.changer_serial, None);
+        assert_eq!(conflicted.managed, None);
+        assert_eq!(conflicted.paths.keys().copied().collect::<Vec<_>>(), [2]);
     }
 
     #[tokio::test]

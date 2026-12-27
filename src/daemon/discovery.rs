@@ -2230,9 +2230,10 @@ fn visible_changer_paths(
             .get(&device_path, &identity);
         let cached_serial = sysfs_device_unit_serial(device);
         let serial_conflict = verified_serial.as_ref().is_some_and(|verified| {
-            cached_serial
-                .as_ref()
-                .is_some_and(|cached| verified.as_ref() != Some(cached))
+            verified.is_none()
+                || cached_serial
+                    .as_ref()
+                    .is_some_and(|cached| verified.as_ref() != Some(cached))
         });
         let serial = if serial_conflict {
             None
@@ -3333,6 +3334,7 @@ mod tests {
         assert_eq!(paths.len(), 1);
         assert_eq!(paths[0].device_path, "/dev/sg7");
         assert_eq!(paths[0].serial, None);
+        assert!(!paths[0].serial_conflict);
         assert_eq!(paths[0].vendor, "QUANTUM");
         assert_eq!(paths[0].product, "Scalar i3-i6");
         assert_eq!(
@@ -3346,7 +3348,7 @@ mod tests {
         hints
             .get_mut()
             .unwrap()
-            .remember(sg, identity.clone(), Some("QTM-A".into()));
+            .remember(sg.clone(), identity.clone(), Some("QTM-A".into()));
         let verified = visible_changer_paths(&root, &hints, None).unwrap();
         assert_eq!(verified[0].serial.as_deref(), Some("QTM-A"));
 
@@ -3362,14 +3364,20 @@ mod tests {
         assert_eq!(parallel.serial, None);
         parallel.reconcile_serial(&BTreeMap::from([(
             "/dev/sg7".to_owned(),
-            (identity, Some("QTM-A".into())),
+            (identity.clone(), Some("QTM-A".into())),
         )]));
         assert_eq!(parallel.serial.as_deref(), Some("QTM-A"));
-        std::fs::write(vpd, b"\x08\x80\x00\x05QTM-B").unwrap();
+        std::fs::write(&vpd, b"\x08\x80\x00\x05QTM-B").unwrap();
         let conflicted = visible_changer_paths(&root, &hints, None).unwrap();
+
+        std::fs::remove_file(vpd).unwrap();
+        hints.get_mut().unwrap().remember(sg, identity, None);
+        let invalidated = visible_changer_paths(&root, &hints, None).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(conflicted[0].serial, None);
         assert!(conflicted[0].serial_conflict);
+        assert_eq!(invalidated[0].serial, None);
+        assert!(invalidated[0].serial_conflict);
     }
 
     #[cfg(feature = "fdb")]
