@@ -6068,16 +6068,29 @@ async fn onboarding_preserves_tapes_in_drives_and_storage_slots() {
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn onboarding_preloaded_tape_can_return_to_home_and_be_assigned_and_validated() {
-    exercise_preloaded_home_return(false).await;
+    exercise_preloaded_home_return(PreloadedHome::Free).await;
 }
 
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn onboarding_preloaded_tape_unknown_unload_survives_restart_without_reissue() {
-    exercise_preloaded_home_return(true).await;
+    exercise_preloaded_home_return(PreloadedHome::UnknownUnload).await;
 }
 
-async fn exercise_preloaded_home_return(unload_fails: bool) {
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn onboarding_preloaded_tape_rechecks_home_before_unload() {
+    exercise_preloaded_home_return(PreloadedHome::OccupiedAfterPrepare).await;
+}
+
+#[derive(Clone, Copy)]
+enum PreloadedHome {
+    Free,
+    UnknownUnload,
+    OccupiedAfterPrepare,
+}
+
+async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
     use tape_rs::changer::commands::MediumChanger;
     use tape_rs::scsi::{
         cdb::opcode,
@@ -6108,7 +6121,7 @@ async fn exercise_preloaded_home_return(unload_fails: bool) {
         let fixture = library.clone();
         topology.attach_custom(node, "/dev/sg11", Some(drive.clone()), None, move || {
             let transport = fixture.drive_as(0, node as u32);
-            if unload_fails {
+            if matches!(scenario, PreloadedHome::UnknownUnload) {
                 transport.inject(Fault {
                     opcode: opcode::LOAD_UNLOAD,
                     action: FaultAction::HostError(3),
@@ -6144,6 +6157,13 @@ async fn exercise_preloaded_home_return(unload_fails: bool) {
     assert_eq!(status, 503, "{body}");
     assert_eq!(library.loaded_barcode(0).as_deref(), Some(barcode));
     let before = topology.command_log().len();
+    let move_opcodes = || {
+        topology.command_log()[before..]
+            .iter()
+            .map(|(_, _, op)| *op)
+            .filter(|op| matches!(*op, opcode::LOAD_UNLOAD | opcode::MOVE_MEDIUM))
+            .collect::<Vec<_>>()
+    };
     let operation = Uuid::new_v4();
     let (status, queued) = http_request(
         addr,
@@ -6159,7 +6179,42 @@ async fn exercise_preloaded_home_return(unload_fails: bool) {
     .await;
     assert_eq!(status, 202, "{queued}");
     let task_path = assert_task(operation);
-    if unload_fails {
+    if matches!(scenario, PreloadedHome::OccupiedAfterPrepare) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let (status, task) = http_request(addr, "GET", &task_path, &headers, None).await;
+                assert_eq!(status, 200, "{task}");
+                if task["execution"]["phase"] == "prepared" {
+                    break;
+                }
+                assert_eq!(task["status"], "queued", "{task}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        library
+            .insert_cartridge(SimCartridge::blank("OTHER1L8", 1 << 30), 0)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let (status, task) = http_request(addr, "GET", &task_path, &headers, None).await;
+                assert_eq!(status, 200, "{task}");
+                assert_eq!(task["execution"]["phase"], "prepared", "{task}");
+                if task["execution"]["error"] == "source_or_home_unavailable" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(library.loaded_barcode(0).as_deref(), Some(barcode));
+        cluster.shutdown();
+        assert!(move_opcodes().is_empty());
+        return;
+    }
+    if matches!(scenario, PreloadedHome::UnknownUnload) {
         let original_unload = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let (_, task) = http_request(addr, "GET", &task_path, &headers, None).await;
@@ -6204,13 +6259,7 @@ async fn exercise_preloaded_home_return(unload_fails: bool) {
         assert_eq!(status, 503, "{ready}");
         assert_eq!(library.loaded_barcode(0).as_deref(), Some(barcode));
         restarted.shutdown();
-        let log = topology.command_log();
-        let executed: Vec<_> = log[before..]
-            .iter()
-            .map(|(_, _, op)| *op)
-            .filter(|op| matches!(*op, opcode::LOAD_UNLOAD | opcode::MOVE_MEDIUM))
-            .collect();
-        assert_eq!(executed, [opcode::LOAD_UNLOAD]);
+        assert_eq!(move_opcodes(), [opcode::LOAD_UNLOAD]);
         return;
     }
     wait_for_admin_task(addr, &task_path, &headers, Duration::from_secs(20)).await;
@@ -6218,13 +6267,7 @@ async fn exercise_preloaded_home_return(unload_fails: bool) {
     assert_eq!(moved["result"]["from"], map.dt_start);
     assert_eq!(moved["result"]["to"], map.storage_start);
     assert_eq!(library.loaded_barcode(0), None);
-    let log = topology.command_log();
-    let executed: Vec<_> = log[before..]
-        .iter()
-        .map(|(_, _, op)| *op)
-        .filter(|op| matches!(*op, opcode::LOAD_UNLOAD | opcode::MOVE_MEDIUM))
-        .collect();
-    assert_eq!(executed, [opcode::LOAD_UNLOAD, opcode::MOVE_MEDIUM]);
+    assert_eq!(move_opcodes(), [opcode::LOAD_UNLOAD, opcode::MOVE_MEDIUM]);
 
     let logical = Uuid::new_v4();
     let logical_path = format!("{admin}/logical-libraries");
