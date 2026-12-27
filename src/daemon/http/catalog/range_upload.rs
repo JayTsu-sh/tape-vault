@@ -426,7 +426,11 @@ pub(super) async fn create(
     let Some(budget) = ctx.upload_budget else {
         return unavailable("未启用 FDB writer");
     };
-    if !drive_upload::supports_direct(&intent) || intent.expected_size > budget.download_bytes {
+    if intent.expected_version.is_some()
+        || intent.parent_path != b"/"
+        || !drive_upload::supports_direct(&intent)
+        || intent.expected_size > budget.download_bytes
+    {
         return invalid("区间会话需要支持直写的新根目录文件");
     }
     if header_value(request.headers(), "content-length") != Some("0")

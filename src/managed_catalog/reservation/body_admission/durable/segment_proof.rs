@@ -60,11 +60,27 @@ fn seal(
 pub(super) struct Proof {
     pub(super) records: Vec<[u8; 32]>,
     pub(super) seal: Option<[u8; 32]>,
+    covered: u64,
 }
 
 pub(super) async fn load_at(
     tr: &Transaction,
     group: &[&BodyAppendAdmission],
+) -> Result<Vec<Proof>> {
+    load_impl_at(tr, group, true).await
+}
+
+pub(super) async fn load_seals_at(
+    tr: &Transaction,
+    group: &[&BodyAppendAdmission],
+) -> Result<Vec<Proof>> {
+    load_impl_at(tr, group, false).await
+}
+
+async fn load_impl_at(
+    tr: &Transaction,
+    group: &[&BodyAppendAdmission],
+    retain_records: bool,
 ) -> Result<Vec<Proof>> {
     let leader = &group.first().ok_or_else(invalid)?.original;
     let prefix = prefix(leader);
@@ -75,40 +91,155 @@ pub(super) async fn load_at(
         for (key, value) in rows.items {
             let member = usize::from(*key.get(prefix.len()).ok_or_else(invalid)?);
             let proof = proofs.get_mut(member).ok_or_else(invalid)?;
-            let offset = proof.records.len() as u64 * RECORD;
-            // Only the final page may be short, even when a client or WRITE
-            // failed partway through a page. Never skip a missing page.
-            if (offset != RANGE_CHUNK_BYTES && !offset.is_multiple_of(PAGE_BYTES))
-                || key != page_key(leader, member, offset)
-                || value.len() < HEADER
-                || value[32] != 1
-            {
-                return Err(invalid());
-            }
-            let len = read_u64(&value[33..HEADER]);
-            if len == 0
-                || len > capacity(offset)
-                || !len.is_multiple_of(RECORD)
-                || offset + len > group[member].original.expected_size
-                || value.len() != HEADER + (len / RECORD) as usize * 32
-            {
-                return Err(invalid());
-            }
-            let next = seal(&group[..=member], proof.seal, &key, &value[32..]);
-            if next != value[..32] {
-                return Err(invalid());
-            }
-            proof.seal = Some(next);
-            proof.records.extend(
-                value[HEADER..]
-                    .chunks_exact(32)
-                    .map(|h| <[u8; 32]>::try_from(h).unwrap()),
-            );
+            consume_page(group, member, &key, &value, proof, retain_records)?;
         }
         after = rows.next;
         if after.is_none() {
             return Ok(proofs);
         }
+    }
+}
+
+fn consume_page(
+    group: &[&BodyAppendAdmission],
+    member: usize,
+    key: &[u8],
+    value: &[u8],
+    proof: &mut Proof,
+    retain_records: bool,
+) -> Result<()> {
+    let leader = &group.first().ok_or_else(invalid)?.original;
+    let offset = proof.covered;
+    // Only the final page may be short, even when a client or WRITE
+    // failed partway through a page. Never skip a missing page.
+    if (offset != RANGE_CHUNK_BYTES && !offset.is_multiple_of(PAGE_BYTES))
+        || key != page_key(leader, member, offset)
+        || value.len() < HEADER
+        || value[32] != 1
+    {
+        return Err(invalid());
+    }
+    let len = read_u64(&value[33..HEADER]);
+    if len == 0
+        || len > capacity(offset)
+        || !len.is_multiple_of(RECORD)
+        || offset + len > group[member].original.expected_size
+        || value.len() != HEADER + (len / RECORD) as usize * 32
+    {
+        return Err(invalid());
+    }
+    let next = seal(&group[..=member], proof.seal, key, &value[32..]);
+    if next != value[..32] {
+        return Err(invalid());
+    }
+    proof.seal = Some(next);
+    proof.covered += len;
+    if retain_records {
+        proof.records.extend(
+            value[HEADER..]
+                .chunks_exact(32)
+                .map(|h| <[u8; 32]>::try_from(h).unwrap()),
+        );
+    }
+    Ok(())
+}
+
+/// The large singleton has an immutable ordered segment chain. Scan in short
+/// transactions before the physical barrier and final registration, and
+/// recheck the original terminal seal in the final registration transaction.
+pub(super) async fn verify_large(
+    catalog: &ManagedCatalog,
+    member: &BodyAppendAdmission,
+    expected: Option<[u8; 32]>,
+) -> Result<()> {
+    let mut proof = Proof::default();
+    let mut after = None;
+    let prefix = prefix(&member.original);
+    loop {
+        let tr = catalog.db.create_trx()?;
+        let rows = read_page(&tr, &prefix, after.as_deref(), 32, false).await?;
+        for (key, value) in rows.items {
+            consume_page(&[member], 0, &key, &value, &mut proof, false)?;
+        }
+        after = rows.next;
+        if after.is_none() {
+            break;
+        }
+    }
+    if let Some(expected) = expected {
+        if proof.seal != Some(expected) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn require_large_terminal_at(
+    tr: &Transaction,
+    member: &BodyAppendAdmission,
+    expected: Option<[u8; 32]>,
+) -> Result<()> {
+    let end = (member.original.expected_size - 1) / PAGE_BYTES * PAGE_BYTES;
+    let start = end - PAGE_BYTES;
+    let key = page_key(&member.original, 0, start);
+    let raw = tr.get(&key, false).await?.ok_or_else(invalid)?;
+    if raw.len() != HEADER + (PAGE_BYTES / RECORD) as usize * 32
+        || raw[32] != 1
+        || read_u64(&raw[33..HEADER]) != PAGE_BYTES
+        || Some(raw[..32].try_into().unwrap()) != expected
+    {
+        return Err(invalid());
+    }
+    if !read_page(tr, &prefix(&member.original), Some(&key), 1, false)
+        .await?
+        .items
+        .is_empty()
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// A read-only takeover walks one persisted segment page at a time alongside
+/// actual tape records. It cannot authorize a WRITE or infer persistence.
+pub(super) struct LargeCursor<'a> {
+    catalog: &'a ManagedCatalog,
+    member: &'a BodyAppendAdmission,
+    proof: Proof,
+    next: usize,
+    ended: bool,
+}
+
+impl<'a> LargeCursor<'a> {
+    pub(super) fn new(catalog: &'a ManagedCatalog, member: &'a BodyAppendAdmission) -> Self {
+        Self {
+            catalog,
+            member,
+            proof: Proof::default(),
+            next: 0,
+            ended: false,
+        }
+    }
+
+    pub(super) fn next_record(&mut self) -> Result<Option<[u8; 32]>> {
+        if self.ended {
+            return Ok(None);
+        }
+        if self.next == self.proof.records.len() {
+            self.proof.records.clear();
+            self.next = 0;
+            let key = page_key(&self.member.original, 0, self.proof.covered);
+            let tr = self.catalog.db.create_trx()?;
+            let raw = futures_executor::block_on(tr.get(&key, false))?;
+            let Some(raw) = raw else {
+                self.ended = true;
+                return Ok(None);
+            };
+            consume_page(&[self.member], 0, &key, &raw, &mut self.proof, true)?;
+        }
+        let hash = self.proof.records[self.next];
+        self.next += 1;
+        Ok(Some(hash))
     }
 }
 
@@ -120,6 +251,42 @@ struct PageWrites {
     inserted: usize,
     value_bytes: usize,
     covered: u64,
+}
+
+async fn require_page_writer(tr: &Transaction, group: &[&BodyAppendAdmission]) -> Result<()> {
+    let member = group.last().ok_or_else(invalid)?;
+    let intent = &member.original;
+    tr.set_option(foundationdb::options::TransactionOption::Timeout(2000))?;
+    let (scan, index) =
+        active_volume::observed_at(tr, &intent.library_serial, intent.volume_id).await?;
+    if scan.id != intent.volume_scan_id
+        || active_volume::recovery_active(tr, intent.volume_id).await?
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
+    member.require_current(tr, intent, index).await?;
+    let admitted = deferred_group_rows(tr, intent).await?;
+    if admitted.len() < group.len() || !admission_group_matches(&admitted[..group.len()], group) {
+        return Err(invalid());
+    }
+    // Read all original reservations and the absence of durable evidence
+    // non-snapshot. Takeover, registration and retirement fence a late commit.
+    require_initial_group_at(tr, &admitted.iter().collect::<Vec<_>>()).await?;
+    Ok(())
+}
+
+async fn stage_range_page(
+    catalog: &ManagedCatalog,
+    group: &[&BodyAppendAdmission],
+    forest: &mut body_layouts::paged_digests::Forest,
+    identity: &body_layouts::paged_digests::Identity,
+    hashes: &[[u8; 32]],
+) -> Result<()> {
+    let tr = catalog.db.create_trx()?;
+    require_page_writer(&tr, group).await?;
+    forest.stage(&tr, identity, hashes).await?;
+    tr.commit().await.map_err(foundationdb::FdbError::from)?;
+    Ok(())
 }
 
 async fn store(
@@ -154,22 +321,7 @@ async fn store(
 
     let tr = catalog.db.create_trx()?;
     writes.transactions += 1;
-    tr.set_option(foundationdb::options::TransactionOption::Timeout(2000))?;
-    let (scan, index) =
-        active_volume::observed_at(&tr, &intent.library_serial, intent.volume_id).await?;
-    if scan.id != intent.volume_scan_id
-        || active_volume::recovery_active(&tr, intent.volume_id).await?
-    {
-        return Err(CatalogError::OwnerFenced);
-    }
-    member.require_current(&tr, intent, index).await?;
-    let admitted = deferred_group_rows(&tr, intent).await?;
-    if admitted.len() < group.len() || !admission_group_matches(&admitted[..group.len()], group) {
-        return Err(invalid());
-    }
-    // Read all original reservations and the absence of durable evidence
-    // non-snapshot. Takeover, registration and retirement fence a late commit.
-    require_initial_group_at(&tr, &admitted.iter().collect::<Vec<_>>()).await?;
+    require_page_writer(&tr, group).await?;
     if let Some(previous) = previous {
         let start = match offset {
             RANGE_CHUNK_BYTES => 0,
@@ -219,12 +371,17 @@ impl BodyAppendAdmission {
     }
 }
 
+enum PageWork {
+    Segment(Vec<[u8; 32]>),
+    Range(Vec<[u8; 32]>),
+}
+
 struct RecordingReader<'a, R> {
     source: &'a mut DeferredUploadDigests<R>,
     size: u64,
     offset: u64,
     pending: Vec<[u8; 32]>,
-    enqueue: &'a mut (dyn FnMut(Vec<[u8; 32]>) -> std::io::Result<()> + Send),
+    enqueue: &'a mut (dyn FnMut(PageWork) -> std::io::Result<()> + Send),
     failed: &'a AtomicBool,
 }
 
@@ -242,8 +399,11 @@ impl<R: Read> Read for RecordingReader<'_, R> {
             if self.offset < self.size
                 && (self.offset == RANGE_CHUNK_BYTES || self.offset.is_multiple_of(PAGE_BYTES))
             {
-                (self.enqueue)(std::mem::take(&mut self.pending))?;
+                (self.enqueue)(PageWork::Segment(std::mem::take(&mut self.pending)))?;
             }
+        }
+        if let Some(hashes) = self.source.take_paged_hashes(false) {
+            (self.enqueue)(PageWork::Range(hashes))?;
         }
         Ok(n)
     }
@@ -316,37 +476,59 @@ impl ManagedCatalog {
         let mut queue_wait = Duration::ZERO;
         let mut join_wait = Duration::ZERO;
         let result = std::thread::scope(|scope| {
-            let (pages, incoming) = sync_channel::<Vec<[u8; 32]>>(1);
+            let (pages, incoming) = sync_channel::<PageWork>(1);
             let group = &group;
             let failed = &failed;
             let writes = &mut writes;
             let persist = move || {
                 let mut previous = None;
-                for page in incoming {
-                    match futures_executor::block_on(Box::pin(store(
-                        self,
-                        group,
-                        previous,
-                        writes.covered,
-                        &page,
-                        writes,
-                    ))) {
-                        Ok(next) => previous = Some(next),
-                        Err(e) => {
-                            failed.store(true, Ordering::Release);
-                            return Err(catalog(e));
+                let large = intent.expected_size > MAX_UPLOAD_DIGEST_BYTES;
+                let mut forest = body_layouts::paged_digests::Forest::default();
+                let identity =
+                    body_layouts::paged_digests::Identity::original(intent).map_err(catalog)?;
+                for work in incoming {
+                    let result = match work {
+                        PageWork::Segment(page) => {
+                            let result = futures_executor::block_on(Box::pin(store(
+                                self,
+                                group,
+                                previous,
+                                writes.covered,
+                                &page,
+                                writes,
+                            )));
+                            if let Ok(next) = result {
+                                previous = Some(next);
+                                writes.covered += page.len() as u64 * RECORD;
+                            }
+                            result.map(|_| ())
                         }
+                        PageWork::Range(page) => futures_executor::block_on(Box::pin(
+                            stage_range_page(self, group, &mut forest, &identity, &page),
+                        )),
+                    };
+                    if let Err(e) = result {
+                        failed.store(true, Ordering::Release);
+                        return Err(catalog(e));
                     }
-                    writes.covered += page.len() as u64 * RECORD;
                 }
-                Ok(previous)
+                // Incomplete uploads retain the segment prefix; only an exact
+                // full set of range pages can be used by the success path.
+                let peaks = if large {
+                    forest.finish(&identity).ok()
+                } else {
+                    None
+                };
+                Ok((previous, peaks))
             };
             // A successful small file needs no worker and no extra transaction.
             let mut start = Some(persist);
             let mut task = None;
-            let mut enqueue = |page: Vec<[u8; 32]>| {
-                planned += 1;
-                planned_bytes += HEADER + page.as_flattened().len();
+            let mut enqueue = |page: PageWork| {
+                if let PageWork::Segment(ref hashes) = page {
+                    planned += 1;
+                    planned_bytes += HEADER + hashes.as_flattened().len();
+                }
                 if let Some(worker) = start.take() {
                     task = Some(
                         std::thread::Builder::new()
@@ -375,16 +557,33 @@ impl ManagedCatalog {
                 intent.expected_size,
                 cap,
                 member.reservation,
-            );
+            )
+            .and_then(|size| {
+                if size != intent.expected_size || source.offset != intent.expected_size {
+                    return Err(TapeError::ReadIntegrity("实际延迟正文长度与原预约不同"));
+                }
+                Ok(size)
+            });
             if result.is_err() {
                 volume.retain_deferred_body_attempt(member.reservation);
             }
             if result.is_err() && !source.pending.is_empty() {
                 // Preserve the original I/O error if even the final evidence
                 // cannot be stored. Its absence never confirms any byte.
-                if let Err(error) = (source.enqueue)(std::mem::take(&mut source.pending)) {
+                if let Err(error) =
+                    (source.enqueue)(PageWork::Segment(std::mem::take(&mut source.pending)))
+                {
                     log::warn!("中断上传的分段证明未能排队: {error}");
                 }
+            }
+            let result = result.and_then(|size| {
+                if let Some(hashes) = source.source.take_paged_hashes(true) {
+                    (source.enqueue)(PageWork::Range(hashes))?;
+                }
+                Ok(size)
+            });
+            if result.is_err() {
+                volume.retain_deferred_body_attempt(member.reservation);
             }
             drop(source);
             drop(pages);
@@ -401,7 +600,9 @@ impl ManagedCatalog {
                         return result;
                     }
                 }
-                reader.segment_seal = saved?;
+                let (segment, peaks) = saved?;
+                reader.segment_seal = segment;
+                reader.paged_peaks = peaks;
             }
             result
         });

@@ -104,7 +104,7 @@ pub(super) fn encode(
         previous.copy_from_slice(&value[..32]);
         pages.push((page_key, value));
     }
-    if total_bytes > super::super::super::MAX_DEFERRED_GROUP_BYTES {
+    if count > 1 && total_bytes > super::super::super::MAX_DEFERRED_GROUP_BYTES {
         return Err(invalid());
     }
     require_group_debt_budget(total_debt)?;

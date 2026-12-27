@@ -2610,6 +2610,7 @@ pub(crate) async fn fixture_http_deferred_singleton(
     library: crate::scsi::onboarding_test_fixture::SimLibrary,
     size: usize,
     conditions: bool,
+    range_mode: bool,
 ) {
     use axum::body::Body;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -2812,16 +2813,144 @@ pub(crate) async fn fixture_http_deferred_singleton(
         .observed_active_volume_index(&serial, owner.volume)
         .await
         .unwrap();
-    let response = native.call(put_native()).await.unwrap();
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+    if range_mode {
+        let range_url = format!("/v1/fdb/range-uploads/{serial}?{query}");
+        let span = size / 3;
+        let mut part_sha = Sha256::new();
+        for _ in 0..span / record.len() {
+            part_sha.update(&record);
+        }
+        let part_sha = format!("{:x}", part_sha.finalize());
+        let plan: Vec<_> = (0..3)
+            .map(|index| {
+                serde_json::json!({
+                    "start": index * span, "end": (index + 1) * span, "sha256":part_sha,
+                })
+            })
+            .collect();
+        let response = native
+            .call(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(&range_url)
+                    .header("x-tapers-fdb-write", metadata)
+                    .header("x-tapers-range-mode", "concurrent-v1")
+                    .header(
+                        "x-tapers-range-plan",
+                        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&plan).unwrap()),
+                    )
+                    .header("content-length", 0)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let raw = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert_eq!(status, 202, "{}", String::from_utf8_lossy(&raw));
+        let session: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let session = session["session"].as_str().unwrap();
+        let part = |index| {
+            let record = record.clone();
+            let frames = span / record.len();
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri(&range_url)
+                .header("x-tapers-fdb-write", metadata)
+                .header("x-tapers-range-mode", "concurrent-v1")
+                .header("x-tapers-range-session", session)
+                .header(
+                    "content-range",
+                    format!("bytes {}-{}/{size}", index * span, (index + 1) * span - 1),
+                )
+                .header("content-length", span)
+                .body(Body::from_stream(futures_util::stream::iter(
+                    (0..frames).map(move |_| Ok::<_, std::io::Error>(record.clone())),
+                )))
+                .unwrap()
+        };
+        let head = || {
+            axum::http::Request::builder()
+                .method("HEAD")
+                .uri(format!("/{bucket}/native-aligned"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let write_count = || {
+            trace
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&op| op == crate::scsi::cdb::opcode::WRITE_6)
+                .count()
+        };
+        let before = write_count();
+        let second = tokio::spawn(native.call(part(1)));
+        let status_request = || {
+            axum::http::Request::builder()
+                .method("GET")
+                .uri(&range_url)
+                .header("x-tapers-fdb-write", metadata)
+                .header("x-tapers-range-mode", "concurrent-v1")
+                .header("x-tapers-range-session", session)
+                .body(Body::empty())
+                .unwrap()
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let response = native.call(status_request()).await.unwrap();
+                let data = axum::body::to_bytes(response.into_body(), 8192)
+                    .await
+                    .unwrap();
+                let status: serde_json::Value = serde_json::from_slice(&data).unwrap();
+                if status["parts"][1]["status"] == "receiving" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
         .await
         .unwrap();
-    assert!(
-        status.is_success(),
-        "{status} {}",
-        String::from_utf8_lossy(&bytes)
-    );
+        assert_eq!(write_count(), before);
+        assert_eq!(s3.call(head()).await.unwrap().status(), 404);
+        let first = tokio::spawn(native.call(part(0)));
+        assert_eq!(first.await.unwrap().unwrap().status(), 202);
+        assert_eq!(second.await.unwrap().unwrap().status(), 202);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while write_count() == before {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // The earliest contiguous prefix has reached the real simulated tape
+        // while the final lane has supplied no bytes and no version is visible.
+        assert_eq!(s3.call(head()).await.unwrap().status(), 404);
+        assert_eq!(native.call(part(2)).await.unwrap().status(), 202);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if s3.call(head()).await.unwrap().status() == 200 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    } else {
+        let response = native.call(put_native()).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert!(
+            status.is_success(),
+            "{status} {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
     assert_eq!(
         catalog
             .observed_active_volume_index(&serial, owner.volume)

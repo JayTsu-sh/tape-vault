@@ -12,9 +12,9 @@ mod body_layouts;
 #[cfg(feature = "fdb")]
 pub(crate) use body_layouts::DeferredUploadDigests;
 pub(crate) use body_layouts::{
-    BodyLayout, CommittedLayoutSource, CopyLayoutBinding, MAX_UPLOAD_DIGEST_BYTES,
-    RANGE_CHUNK_BYTES, RangeChecksumBuilder, RangeChecksums, UploadChunkDigests,
-    VerifiedExistingCopyLayout,
+    BodyLayout, CommittedLayoutSource, CopyLayoutBinding, MAX_DEFERRED_UPLOAD_BYTES,
+    MAX_UPLOAD_DIGEST_BYTES, RANGE_CHUNK_BYTES, RangeChecksumBuilder, RangeChecksums,
+    UploadChunkDigests, VerifiedExistingCopyLayout,
 };
 mod upload_receipts;
 pub use upload_receipts::{ActiveUploadReceipt, UploadReceiptOutcome};

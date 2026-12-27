@@ -434,7 +434,7 @@ fn stream_request(
     aligned: bool,
 ) -> S3Result<Result<DirectUpload, Request>> {
     let mut headers = UploadHeaders::take(&mut req)?;
-    if headers.length > max_bytes.min(crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES)
+    if headers.length > max_bytes.min(crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES)
         || aligned
             && (headers.length == 0
                 || !headers
@@ -1287,6 +1287,19 @@ mod tests {
             .body(Body::from(data.clone()))
             .unwrap();
         assert!(direct_request(req, data.len() as u64).is_err());
+    }
+
+    #[test]
+    fn large_put_keeps_the_bounded_direct_body_path() {
+        let length = (64u64 << 30) + 524_288;
+        let req = Request::builder()
+            .header("content-length", length)
+            .header("x-amz-content-sha256", "a5".repeat(32))
+            .body(Body::empty())
+            .unwrap();
+        // Header admission must select the same streaming producer above the
+        // original inline digest limit; receiving still verifies length/SHA.
+        assert!(stream_request(req, 128u64 << 30, false).unwrap().is_ok());
     }
 
     #[tokio::test]

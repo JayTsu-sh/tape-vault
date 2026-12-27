@@ -144,7 +144,7 @@ impl BodyAppendAdmission {
         intent: &ActiveFileIntent,
     ) -> Result<Self> {
         if !Self::eligible_deferred(intent)
-            || intent.expected_size > crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
+            || intent.expected_size > crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES
             || (intent.expected_size == 0
                 && intent.expected_digest != ContentDigest::Sha256(sha2::Sha256::digest([]).into()))
         {
@@ -435,7 +435,7 @@ pub(super) fn validate_ordered_group(members: &[&BodyAppendAdmission]) -> Result
             || member.paged_group != original.paged_group
             || member.deferred_index != original.deferred_index
             || (members.len() > 1 && !member.is_grouped())
-            || intent.expected_size > crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
+            || intent.expected_size > crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES
             || !original_ids.insert((intent.request_epoch, intent.operation_id))
             || !file_ids.insert(intent.file_id)
             || !paths.insert((intent.parent, intent.name.as_slice()))
@@ -448,7 +448,7 @@ pub(super) fn validate_ordered_group(members: &[&BodyAppendAdmission]) -> Result
             .ok_or_else(invalid)?;
         end = member.end_block;
     }
-    if bytes > MAX_DEFERRED_GROUP_BYTES {
+    if members.len() > 1 && bytes > MAX_DEFERRED_GROUP_BYTES {
         return Err(invalid());
     }
     Ok(())
@@ -1181,10 +1181,12 @@ mod tests {
         }
         let mut oversize = intent;
         oversize.expected_size = crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES + 524_288;
-        assert!(BodyAppendAdmission::new_deferred_group(route, batch, &start, &oversize).is_err());
-        assert!(
-            BodyAppendAdmission::new_deferred_paged_group(route, batch, &start, &oversize).is_err()
-        );
+        let large =
+            BodyAppendAdmission::new_deferred_group(route, batch, &start, &oversize).unwrap();
+        assert!(validate_ordered_group(&[&large]).is_ok());
+        let paged =
+            BodyAppendAdmission::new_deferred_paged_group(route, batch, &start, &oversize).unwrap();
+        assert!(validate_ordered_group(&[&paged]).is_ok());
     }
 
     #[test]

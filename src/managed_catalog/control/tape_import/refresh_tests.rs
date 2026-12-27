@@ -522,18 +522,28 @@ async fn assigned_refresh_multiple_pages_resume_under_original_source_and_reques
 #[test]
 #[ignore = "需要隔离 FDB；验证已排队整对象的布局提示与原归属，不操作设备"]
 fn queued_read_plans_require_current_identity_and_exact_layout() {
+    run_queued_read_fixture(false);
+}
+
+#[test]
+#[ignore = "isolated FDB, synthetic >64GiB media proof; actual pagination, publication and range read"]
+fn large_deferred_object_publishes_only_with_complete_authenticated_pages() {
+    run_queued_read_fixture(true);
+}
+
+fn run_queued_read_fixture(large: bool) {
     // Queue planning and the synthetic publication fixture use the same
     // bounded stack as the device actor which calls the planning path.
     std::thread::Builder::new()
         .name("queued-read-plans".into())
         .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
+        .spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap()
                 .block_on(Box::pin(
-                    run_queued_read_plans_require_current_identity_and_exact_layout(),
+                    run_queued_read_plans_require_current_identity_and_exact_layout(large),
                 ))
         })
         .unwrap()
@@ -541,7 +551,7 @@ fn queued_read_plans_require_current_identity_and_exact_layout() {
         .unwrap();
 }
 
-async fn run_queued_read_plans_require_current_identity_and_exact_layout() {
+async fn run_queued_read_plans_require_current_identity_and_exact_layout(large: bool) {
     use crate::ltfs::index::{XATTR_SHA256, Xattr};
     use crate::managed_catalog::drive_ownership::{
         DriveReadOwner, Phase, Record, owner_key, store,
@@ -1007,7 +1017,7 @@ async fn run_queued_read_plans_require_current_identity_and_exact_layout() {
         route,
         epoch,
         current,
-        8 << 30,
+        if large { 128 << 30 } else { 8 << 30 },
         Mounted(current.location.start_block + 2),
     )
     .await
@@ -1017,10 +1027,16 @@ async fn run_queued_read_plans_require_current_identity_and_exact_layout() {
         path: b"/deferred-body".to_vec(),
         operation_id: Uuid::new_v4(),
         expected_version: None,
-        size: crate::tape::commands::BATCH_RECORD_BYTES as u64,
-        digest: ContentDigest::Sha256(
-            sha2::Sha256::digest(vec![0x42; crate::tape::commands::BATCH_RECORD_BYTES]).into(),
-        ),
+        size: if large {
+            (64u64 << 30) + 524_288
+        } else {
+            crate::tape::commands::BATCH_RECORD_BYTES as u64
+        },
+        digest: ContentDigest::Sha256(if large {
+            [0xa5; 32]
+        } else {
+            sha2::Sha256::digest(vec![0x42; crate::tape::commands::BATCH_RECORD_BYTES]).into()
+        }),
     };
     let intent = c
         .prepare_active_upload(&serial, route, epoch, "QUEUE1L8", &spec)
@@ -1059,6 +1075,66 @@ async fn run_queued_read_plans_require_current_identity_and_exact_layout() {
     c.fixture_check_durable_body_debt_conflicts(&intent)
         .await
         .unwrap();
+    if large {
+        let path = pool_catalog_path(pool.id, &spec.path).unwrap();
+        // Missing or changed final page prevents *any* object visibility.
+        c.fixture_toggle_deferred_digest_page(&intent)
+            .await
+            .unwrap();
+        assert!(c.fixture_publish_deferred_body(&intent).await.is_err());
+        c.fixture_toggle_deferred_digest_page(&intent)
+            .await
+            .unwrap();
+        c.fixture_remove_deferred_digest_page(&intent)
+            .await
+            .unwrap();
+        assert!(c.fixture_publish_deferred_body(&intent).await.is_err());
+        assert!(
+            c.resolve_active_read_source_for_drive(&serial, &path, route, &owner)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Restore the fixture's known synthetic page. No production recovery
+        // is allowed to reconstruct missing evidence.
+        assert!(
+            !c.fixture_register_durable_body_debt(&admission)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            c.fixture_publish_deferred_body(&intent).await.unwrap(),
+            PublishOutcome::Applied(1)
+        );
+        let source = c
+            .resolve_active_read_source_for_drive(&serial, &path, route, &owner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(source.metadata().head.size, spec.size);
+        let binding = source.layout_binding().unwrap();
+        let checksums = c
+            .read_range_checksums(binding, (64u64 << 30) - 1, (64u64 << 30) + 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(checksums.digests, [[31; 32], [32; 32]]);
+        assert_eq!(checksums.first_offset, (64u64 << 30) - RANGE_CHUNK_BYTES);
+        assert_eq!(
+            c.fixture_publish_deferred_body(&intent).await.unwrap(),
+            PublishOutcome::AlreadyApplied(1)
+        );
+        c.fixture_remove_deferred_digest_page(&intent)
+            .await
+            .unwrap();
+        assert!(
+            c.read_range_checksums(binding, spec.size - 1, spec.size)
+                .await
+                .is_err()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+        return;
+    }
     // Take away the original volume-to-reservation reverse index, then
     // restore it before the independent missing-Q test.
     let mut reverse = crate::managed_catalog::reservation::volume_prefix(
@@ -1437,6 +1513,19 @@ fn ordinary_http_and_s3_conditions_and_implicit_parents_publish_deferred() {
     run_body_fixture(BodyCase::WorkerConditions);
 }
 
+#[cfg(not(feature = "hardware-fault-tests"))]
+#[test]
+#[ignore = "isolated FDB; ordinary worker, native out-of-order Range and simulated tape"]
+fn ordinary_native_range_streams_continuous_prefix_and_publishes_complete_object() {
+    run_body_fixture(BodyCase::WorkerRange);
+}
+
+#[test]
+#[ignore = "isolated FDB; declared >64GiB singleton, real simulated segment-prefix takeover"]
+fn large_deferred_interruption_recovers_bounded_prefix_without_rewriting() {
+    run_body_fixture(BodyCase::LargeInterrupted);
+}
+
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟原组半写后换执行者"]
 fn interrupted_group_rechecks_real_prefix_and_keeps_every_member_pending() {
@@ -1797,6 +1886,8 @@ enum BodyCase {
     WorkerQueued,
     WorkerSingleton(usize),
     WorkerConditions,
+    WorkerRange,
+    LargeInterrupted,
     ExactShortProof(usize, Option<u8>),
     CommonHot,
     CommonDpFull,
@@ -1952,6 +2043,8 @@ async fn run_body_execution(case: BodyCase) {
         BodyCase::WorkerQueued
             | BodyCase::WorkerSingleton(_)
             | BodyCase::WorkerConditions
+            | BodyCase::WorkerRange
+            | BodyCase::LargeInterrupted
             | BodyCase::ExactShortProof(_, _)
             | BodyCase::CommonHot
             | BodyCase::CommonDpFull
@@ -2044,7 +2137,10 @@ async fn run_body_execution(case: BodyCase) {
         library.load_into_drive(barcode, 0).unwrap();
         let device = if matches!(
             case,
-            BodyCase::WorkerQueued | BodyCase::WorkerSingleton(_) | BodyCase::WorkerConditions
+            BodyCase::WorkerQueued
+                | BodyCase::WorkerSingleton(_)
+                | BodyCase::WorkerConditions
+                | BodyCase::WorkerRange
         ) {
             library.drive_as(0, 1)
         } else {
@@ -2152,7 +2248,9 @@ async fn run_body_execution(case: BodyCase) {
                 phase: Phase::Reading { volume: volume_id },
                 densities: if matches!(
                     case,
-                    BodyCase::WorkerSingleton(_) | BodyCase::WorkerConditions
+                    BodyCase::WorkerSingleton(_)
+                        | BodyCase::WorkerConditions
+                        | BodyCase::WorkerRange
                 ) {
                     crate::tape::recall_density(0x5e)
                 } else {
@@ -2160,7 +2258,9 @@ async fn run_body_execution(case: BodyCase) {
                 },
                 write_densities: if matches!(
                     case,
-                    BodyCase::WorkerSingleton(_) | BodyCase::WorkerConditions
+                    BodyCase::WorkerSingleton(_)
+                        | BodyCase::WorkerConditions
+                        | BodyCase::WorkerRange
                 ) {
                     crate::tape::recall_density(0x5e)
                 } else {
@@ -2213,6 +2313,129 @@ async fn run_body_execution(case: BodyCase) {
         c.verify_append_tail(&serial, route, epoch, head, eod)
             .await
             .unwrap();
+        if case == BodyCase::LargeInterrupted {
+            use crate::scsi::cdb::opcode;
+            let length = (64u64 << 30) + 524_288;
+            let prefix_bytes = 65u64 << 20;
+            c.record_drive_write_space(&serial, route, epoch, head, 128 << 30, Confirmed(eod))
+                .await
+                .unwrap();
+            let spec = ActiveUploadSpec {
+                pool_id: pool.id,
+                path: b"/large-interrupted".to_vec(),
+                operation_id: Uuid::new_v4(),
+                expected_version: None,
+                size: length,
+                digest: ContentDigest::Sha256([0xa5; 32]),
+            };
+            let intent = c
+                .prepare_active_upload(&serial, route, epoch, barcode, &spec)
+                .await
+                .unwrap();
+            let admission = BodyAppendAdmission::new_deferred_group(
+                route,
+                Uuid::new_v4(),
+                &volume.body_append_start().unwrap(),
+                &intent,
+            )
+            .unwrap();
+            c.reserve_active_deferred_group(std::slice::from_ref(&admission))
+                .await
+                .unwrap();
+            let input = std::io::Read::take(std::io::repeat(0x73), prefix_bytes);
+            let mut reader =
+                crate::managed_catalog::DeferredUploadDigests::new(input, length, spec.digest)
+                    .unwrap();
+            assert!(
+                c.append_group_member(
+                    &mut volume,
+                    std::slice::from_ref(&admission),
+                    &mut reader,
+                    None,
+                    0
+                )
+                .is_err()
+            );
+            assert!(reader.finish().is_err());
+            assert!(
+                c.active_upload_result(&intent.request(), route)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let records = prefix_bytes / u64::from(volume.block_size());
+            drop(volume);
+            // Model an unknown WRITE outcome with a physically retained prefix,
+            // without inventing a successful persistence barrier.
+            library.with_cartridge_mut(barcode, |tape| {
+                let dp = &mut tape.partitions[1];
+                assert_eq!(dp.objects.len() as u64, eod + records);
+                dp.flushed = dp.objects.len();
+            });
+            library.reset_drive(0);
+            owner.claim.round += 1;
+            let tr = c.db.create_trx().unwrap();
+            store(
+                &tr,
+                &owner_key(namespace, &serial, &drive),
+                Record {
+                    claim: owner.claim,
+                    phase: Phase::Reading { volume: volume_id },
+                    densities: 1,
+                    write_densities: 1,
+                    write_after_unix_ms: None,
+                    recall_mount: None,
+                    identity_wait: false,
+                },
+            )
+            .unwrap();
+            tr.commit().await.unwrap();
+            let key = owner.claim.reservation();
+            device.fixture_set_execution_guard(Some((owner.claim.round, 43)));
+            fence(&device, key).unwrap();
+            let next = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
+            let before = device.command_log().len();
+            let recover = || {
+                Box::pin(c.checkpoint_published_deferred_body(&intent, route, next, key, &device))
+            };
+            let error = recover().await.unwrap_err();
+            assert!(
+                matches!(error, crate::error::TapeError::RecoveryRestricted { ref reason } if reason.contains(&format!("分段证明匹配 {prefix_bytes} 字节"))),
+                "{error:?}"
+            );
+            let first_page = admission.fixture_segment_key(0, 0);
+            let tr = c.db.create_trx().unwrap();
+            let saved = tr.get(&first_page, false).await.unwrap().unwrap();
+            tr.clear(&first_page);
+            tr.commit().await.unwrap();
+            assert!(matches!(
+                recover().await,
+                Err(crate::error::TapeError::Catalog(_))
+            ));
+            let tr = c.db.create_trx().unwrap();
+            tr.set(&first_page, &saved);
+            tr.commit().await.unwrap();
+            assert!(recover().await.is_err());
+            assert!(
+                !device.command_log()[before..]
+                    .iter()
+                    .any(|op| matches!(*op, opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6))
+            );
+            assert!(
+                c.active_upload_result(&intent.request(), route)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                c.pending_deferred_body(&serial, route, next, volume_id, key)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        }
         if let BodyCase::ExactShortProof(size, fault) = case {
             use crate::managed_catalog::{
                 BodyAppendAdmission, DeferredManifestFormat, DeferredUploadDigests,
@@ -2398,6 +2621,7 @@ async fn run_body_execution(case: BodyCase) {
         if let Some(size) = match case {
             BodyCase::WorkerSingleton(size) => Some(size),
             BodyCase::WorkerConditions => Some(8 << 20),
+            BodyCase::WorkerRange => Some(24 << 20),
             _ => None,
         } {
             drop(volume);
@@ -2415,6 +2639,7 @@ async fn run_body_execution(case: BodyCase) {
                 library,
                 size,
                 case == BodyCase::WorkerConditions,
+                case == BodyCase::WorkerRange,
             ))
             .await;
             std::fs::remove_dir_all(root).unwrap();

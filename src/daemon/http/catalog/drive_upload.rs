@@ -234,7 +234,7 @@ async fn select_loaded<'a>(
 }
 
 pub(super) fn supports_direct(intent: &ActiveFileRequest) -> bool {
-    intent.expected_size <= crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
+    intent.expected_size <= crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES
 }
 
 async fn write_local(

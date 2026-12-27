@@ -428,6 +428,20 @@ pub(super) async fn require_published_at(
     Ok(())
 }
 
+async fn verify_large_checkpoint_pages(
+    catalog: &ManagedCatalog,
+    members: &[(DurableBodyEvidence, IndexDebt)],
+) -> Result<()> {
+    for (proof, debt) in members {
+        if proof.receipt.size > MAX_UPLOAD_DIGEST_BYTES {
+            let source = DeferredBodySource::from_evidence(proof, debt)?;
+            let (binding, _) = body_layouts::CopyLayoutBinding::from_deferred(&source)?;
+            body_layouts::paged_digests::verify(catalog, &binding).await?;
+        }
+    }
+    Ok(())
+}
+
 impl ManagedCatalog {
     async fn seal_deferred_full_checkpoint(
         &self,
@@ -436,6 +450,17 @@ impl ManagedCatalog {
         writer_epoch: u64,
         prepared: &PreparedDeferredCheckpoint,
     ) -> Result<SealedDeferredCheckpoint> {
+        // The large-object pages are immutable across short verification
+        // transactions. Recheck the original group below in the actual seal
+        // transaction before issuing the first physical checkpoint command.
+        if intent.expected_size > MAX_UPLOAD_DIGEST_BYTES {
+            let tr = self.db.create_trx()?;
+            let (members, _) = checkpoint_common::load_at(&tr, intent)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            drop(tr);
+            verify_large_checkpoint_pages(self, &members).await?;
+        }
         let tr = self.db.create_trx()?;
         let (members, _) = checkpoint_common::load_at(&tr, intent)
             .await?
@@ -882,7 +907,7 @@ impl ManagedCatalog {
                     .map_err(catalog)?;
                 drop(tr);
                 return Err(crate::error::TapeError::RecoveryRestricted {
-                    reason: interrupted::inspect(&pending, reservation, device)?,
+                    reason: interrupted::inspect(self, &pending, reservation, device)?,
                 });
             };
             if let Some(pending) =
@@ -892,7 +917,7 @@ impl ManagedCatalog {
             {
                 drop(tr);
                 return Err(crate::error::TapeError::RecoveryRestricted {
-                    reason: interrupted::inspect(&pending, reservation, device)?,
+                    reason: interrupted::inspect(self, &pending, reservation, device)?,
                 });
             }
             let raw = tr
@@ -935,6 +960,9 @@ impl ManagedCatalog {
             }
             (members, plan, published)
         };
+        verify_large_checkpoint_pages(self, &members)
+            .await
+            .map_err(catalog)?;
         if plan.is_none() && published && !admit() {
             return Ok(None);
         }

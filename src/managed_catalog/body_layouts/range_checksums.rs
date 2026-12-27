@@ -3,10 +3,13 @@ use futures_util::{StreamExt, stream};
 use std::io::Read;
 
 pub(crate) const RANGE_CHUNK_BYTES: u64 = 2 << 20;
-const DIGESTS_PER_PAGE: usize = CHUNK_BYTES / 32;
+pub(super) const DIGESTS_PER_PAGE: usize = CHUNK_BYTES / 32;
 // Keep the atomic metadata publication well below the transaction byte limit.
 const MAX_DIGESTS: usize = (1 << 20) / 32;
 pub(crate) const MAX_UPLOAD_DIGEST_BYTES: u64 = MAX_DIGESTS as u64 * RANGE_CHUNK_BYTES;
+/// Physical admission retains the short-format position proof limit.
+pub(crate) const MAX_DEFERRED_UPLOAD_BYTES: u64 =
+    u32::MAX as u64 * crate::tape::commands::BATCH_RECORD_BYTES as u64;
 const RANGE_CHECKSUM_SUBTYPE: u8 = 9;
 const UPLOAD_DIGEST_TAG: u8 = 1;
 
@@ -77,7 +80,7 @@ impl<R: Read> Read for UploadChunkDigests<R> {
     }
 }
 
-fn deferred_page_fingerprint(page: u32, bytes: &[u8]) -> [u8; 32] {
+pub(super) fn deferred_page_fingerprint(page: u32, bytes: &[u8]) -> [u8; 32] {
     Sha256::new()
         .chain_update(b"tape-rs/deferred-range-page/1")
         .chain_update(page.to_be_bytes())
@@ -88,13 +91,24 @@ fn deferred_page_fingerprint(page: u32, bytes: &[u8]) -> [u8; 32] {
 
 pub(in crate::managed_catalog) fn deferred_digest_page_count(size: u64) -> Option<usize> {
     let count = size.div_ceil(RANGE_CHUNK_BYTES);
-    (count <= MAX_DIGESTS as u64).then_some((count as usize).div_ceil(DIGESTS_PER_PAGE))
+    if size > MAX_DEFERRED_UPLOAD_BYTES {
+        return None;
+    }
+    if size > MAX_UPLOAD_DIGEST_BYTES {
+        let pages = count.div_ceil(DIGESTS_PER_PAGE as u64);
+        return Some(pages.count_ones() as usize);
+    }
+    Some((count as usize).div_ceil(DIGESTS_PER_PAGE))
 }
 
 #[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) fn deferred_digest_page_fingerprints(
+    size: u64,
     hashes: &[[u8; 32]],
 ) -> Vec<[u8; 32]> {
+    if size > MAX_UPLOAD_DIGEST_BYTES {
+        return hashes.to_vec();
+    }
     hashes
         .chunks(DIGESTS_PER_PAGE)
         .enumerate()
@@ -121,6 +135,19 @@ pub(crate) struct VerifiedDeferredDigests {
 
 #[cfg(feature = "fdb")]
 impl VerifiedDeferredDigests {
+    #[cfg(test)]
+    pub(in crate::managed_catalog) fn fixture_paged(
+        size: u64,
+        whole: [u8; 32],
+        peaks: Vec<[u8; 32]>,
+    ) -> Self {
+        Self {
+            size,
+            whole,
+            hashes: peaks,
+            segment_seal: None,
+        }
+    }
     pub(crate) fn size(&self) -> u64 {
         self.size
     }
@@ -140,6 +167,7 @@ pub(crate) struct DeferredUploadDigests<R> {
     whole: Sha256,
     expected: [u8; 32],
     pub(in crate::managed_catalog) segment_seal: Option<[u8; 32]>,
+    pub(in crate::managed_catalog) paged_peaks: Option<Vec<[u8; 32]>>,
 }
 
 #[cfg(feature = "fdb")]
@@ -148,14 +176,19 @@ impl<R: Read> DeferredUploadDigests<R> {
         let ContentDigest::Sha256(expected) = digest else {
             return Err(CatalogError::Invalid("延迟正文要求整文件 SHA-256"));
         };
-        if size.div_ceil(RANGE_CHUNK_BYTES) > MAX_DIGESTS as u64 {
+        if size > MAX_DEFERRED_UPLOAD_BYTES {
             return Err(CatalogError::Invalid("延迟正文分块摘要超出原预算"));
         }
+        let mut chunks = UploadChunkDigests::new(reader, size, digest);
+        if size > MAX_UPLOAD_DIGEST_BYTES {
+            chunks.hash = Some(Sha256::new());
+        }
         Ok(Self {
-            chunks: UploadChunkDigests::new(reader, size, digest),
+            chunks,
             whole: Sha256::new(),
             expected,
             segment_seal: None,
+            paged_peaks: None,
         })
     }
     pub(in crate::managed_catalog) fn starts_at(&self, size: u64, digest: ContentDigest) -> bool {
@@ -182,11 +215,35 @@ impl<R: Read> DeferredUploadDigests<R> {
         }
     }
 
+    /// Transfer one complete logical digest page to the original segment
+    /// worker. The reader retains no consumed pages on the large path.
+    pub(in crate::managed_catalog) fn take_paged_hashes(
+        &mut self,
+        final_page: bool,
+    ) -> Option<Vec<[u8; 32]>> {
+        if self.chunks.length <= MAX_UPLOAD_DIGEST_BYTES || self.chunks.digests.is_empty() {
+            return None;
+        }
+        if final_page || self.chunks.digests.len() == DIGESTS_PER_PAGE {
+            return Some(std::mem::take(&mut self.chunks.digests));
+        }
+        None
+    }
+
     pub(crate) fn finish(self) -> Result<VerifiedDeferredDigests> {
         let size = self.chunks.length;
-        let hashes = self.chunks.finish()?;
+        let mut hashes = self.chunks.finish()?;
+        let expected_count = if size > MAX_UPLOAD_DIGEST_BYTES {
+            if !hashes.is_empty() {
+                return Err(CatalogError::Incomplete);
+            }
+            hashes = self.paged_peaks.ok_or(CatalogError::Incomplete)?;
+            deferred_digest_page_count(size).ok_or(CatalogError::Incomplete)?
+        } else {
+            size.div_ceil(RANGE_CHUNK_BYTES) as usize
+        };
         if <[u8; 32]>::from(self.whole.finalize()) != self.expected
-            || hashes.len() as u64 != size.div_ceil(RANGE_CHUNK_BYTES)
+            || hashes.len() != expected_count
         {
             return Err(CatalogError::Invalid("延迟正文分块摘要与原实际内容不同"));
         }
@@ -283,6 +340,12 @@ pub(in crate::managed_catalog) async fn require_deferred_digests_at(
     if !matches!(binding.provenance, LayoutProvenance::DeferredBody { .. }) {
         return Err(CatalogError::Invalid("延迟正文摘要要求原正文证明布局"));
     }
+    if binding.length > MAX_UPLOAD_DIGEST_BYTES {
+        if super::paged_digests::require_roots_at(tr, binding).await? != digests {
+            return Err(CatalogError::Incomplete);
+        }
+        return Ok(());
+    }
     store_digest_pages_at(tr, binding.length, digests, true, |page| {
         range_key(binding, page)
     })
@@ -296,6 +359,9 @@ pub(in crate::managed_catalog) async fn load_deferred_digests_at(
 ) -> Result<Vec<[u8; 32]>> {
     if !matches!(binding.provenance, LayoutProvenance::DeferredBody { .. }) {
         return Err(CatalogError::Invalid("延迟正文摘要要求原正文证明布局"));
+    }
+    if binding.length > MAX_UPLOAD_DIGEST_BYTES {
+        return super::paged_digests::require_roots_at(tr, binding).await;
     }
     let count = binding.length.div_ceil(RANGE_CHUNK_BYTES) as usize;
     if count > MAX_DIGESTS {
@@ -325,7 +391,7 @@ pub(in crate::managed_catalog) async fn prepare_deferred_digest_registration_at(
     digests: &[[u8; 32]],
     existing: bool,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    if existing {
+    if existing || binding.length > MAX_UPLOAD_DIGEST_BYTES {
         require_deferred_digests_at(tr, binding, digests).await?;
         return Ok(Vec::new());
     }
@@ -635,6 +701,42 @@ impl ManagedCatalog {
             return Err(CatalogError::Invalid("正文范围超出原文件"));
         }
         let count = binding.length.div_ceil(RANGE_CHUNK_BYTES);
+        #[cfg(feature = "fdb")]
+        if binding.length > MAX_UPLOAD_DIGEST_BYTES
+            && matches!(binding.provenance, LayoutProvenance::DeferredBody { .. })
+        {
+            let first = start / RANGE_CHUNK_BYTES;
+            let end = end.div_ceil(RANGE_CHUNK_BYTES);
+            if end - first > MAX_DIGESTS as u64 {
+                return Ok(None);
+            }
+            let tr = self.db.create_trx()?;
+            if !require_current(&tr, binding).await? {
+                return Ok(None);
+            }
+            let mut digests = Vec::with_capacity((end - first) as usize);
+            let pages =
+                (first as usize / DIGESTS_PER_PAGE)..=((end - 1) as usize / DIGESTS_PER_PAGE);
+            let tr = &tr;
+            let mut reads = stream::iter(pages)
+                .map(|page| async move {
+                    let bytes = super::paged_digests::read_at(tr, binding, page as u32).await?;
+                    Ok::<_, CatalogError>((page, bytes))
+                })
+                .buffered(CHUNKS_PER_TRANSACTION);
+            while let Some(result) = reads.next().await {
+                let (page, bytes) = result?;
+                let offset = page as u64 * DIGESTS_PER_PAGE as u64;
+                let from = (first.max(offset) - offset) as usize;
+                let to = (end.min(offset + DIGESTS_PER_PAGE as u64) - offset) as usize;
+                let (hashes, _) = bytes[from * 32..to * 32].as_chunks::<32>();
+                digests.extend_from_slice(hashes);
+            }
+            return Ok(Some(RangeChecksums {
+                first_offset: first * RANGE_CHUNK_BYTES,
+                digests,
+            }));
+        }
         if count > MAX_DIGESTS as u64 {
             return Ok(None);
         }

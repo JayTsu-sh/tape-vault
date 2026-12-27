@@ -54,7 +54,11 @@ pub(super) async fn load_at(
             return Err(CatalogError::Corrupt("未登记原组已有检查点或终态"));
         }
     }
-    let proofs = segment_proof::load_at(tr, &group.iter().collect::<Vec<_>>()).await?;
+    let proofs = if group.len() == 1 && first.original.expected_size > MAX_UPLOAD_DIGEST_BYTES {
+        vec![segment_proof::Proof::default()]
+    } else {
+        segment_proof::load_at(tr, &group.iter().collect::<Vec<_>>()).await?
+    };
     // A second open original group shares the previously published group's
     // physical base. The open-group check above authenticates that prior
     // group, every original Q, the live frontier and its publication.
@@ -133,6 +137,7 @@ pub(super) async fn load_following_at(
 /// whole-file commitments. Never extrapolate beyond the intersection of
 /// evidence and the physically observed prefix.
 pub(super) fn inspect(
+    catalog: &ManagedCatalog,
     pending: &Pending,
     reservation: ReservationKey,
     device: &dyn ScsiTransport,
@@ -171,6 +176,14 @@ pub(super) fn inspect(
     let mut hash = Sha256::new();
     let mut chunk = Sha256::new();
     let mut matched = 0;
+    let large = group
+        .get(*published_members)
+        .filter(|member| member.original.expected_size > MAX_UPLOAD_DIGEST_BYTES);
+    if let Some(member) = large {
+        futures_executor::block_on(Box::pin(segment_proof::verify_large(catalog, member, None)))
+            .map_err(|error| TapeError::Catalog(error.to_string()))?;
+    }
+    let mut large_cursor = large.map(|member| segment_proof::LargeCursor::new(catalog, member));
     let skip_empty = |verified: &mut usize| {
         while group
             .get(*verified)
@@ -191,9 +204,18 @@ pub(super) fn inspect(
             bytes += block.len() as u64;
             hash.update(block);
             let record = bytes.div_ceil(u64::from(member.block_size)) - 1;
-            if let Some(expected) = proofs[verified].records.get(record as usize) {
+            let expected = if verified == *published_members && large_cursor.is_some() {
+                large_cursor
+                    .as_mut()
+                    .unwrap()
+                    .next_record()
+                    .map_err(|error| TapeError::Catalog(error.to_string()))?
+            } else {
+                proofs[verified].records.get(record as usize).copied()
+            };
+            if let Some(expected) = expected {
                 chunk.update(block);
-                if <[u8; 32]>::from(chunk.clone().finalize()) != *expected {
+                if <[u8; 32]>::from(chunk.clone().finalize()) != expected {
                     return Err(TapeError::ReadIntegrity("原组部分正文与分段证明不同"));
                 }
                 matched = bytes;

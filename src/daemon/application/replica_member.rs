@@ -265,7 +265,7 @@ impl<'a> MemberWriter<'a> {
                         .spec
                         .size
                         .is_multiple_of(crate::tape::commands::BATCH_RECORD_BYTES as u64)
-                    && upload.spec.size <= crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES;
+                    && upload.spec.size <= crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES;
             #[cfg(not(feature = "hardware-fault-tests"))]
             let enabled = false;
             if !enabled {

@@ -242,8 +242,14 @@ impl IndexDebt {
         }
         let debt = Self {
             digest_root: digest_root(&evidence.receipt, digests.hashes())?,
-            digest_count: digests.hashes().len() as u32,
-            digest_pages: body_layouts::deferred_digest_page_fingerprints(digests.hashes()),
+            digest_count: evidence
+                .receipt
+                .size
+                .div_ceil(body_layouts::RANGE_CHUNK_BYTES) as u32,
+            digest_pages: body_layouts::deferred_digest_page_fingerprints(
+                evidence.receipt.size,
+                digests.hashes(),
+            ),
             base_view: view_fingerprint(base)?,
             after_view: view_fingerprint(staged)?,
             before_uid: base.highest_file_uid,
@@ -496,9 +502,14 @@ impl IndexDebt {
         evidence: &DurableBodyEvidence,
         digests: &[[u8; 32]],
     ) -> Result<()> {
-        if self.digest_count as usize != digests.len()
+        if self.digest_count as u64
+            != evidence
+                .receipt
+                .size
+                .div_ceil(body_layouts::RANGE_CHUNK_BYTES)
             || digest_root(&evidence.receipt, digests)? != self.digest_root
-            || body_layouts::deferred_digest_page_fingerprints(digests) != self.digest_pages
+            || body_layouts::deferred_digest_page_fingerprints(evidence.receipt.size, digests)
+                != self.digest_pages
         {
             return Err(CatalogError::Corrupt("延迟正文分块摘要与原证明欠账不同"));
         }
@@ -709,14 +720,25 @@ impl IndexDebt {
         hash.update(evidence.encode());
         hash.update(&payload);
         let mut value = hash.finalize().to_vec();
-        value.push(3);
+        value.push(if evidence.receipt.size > MAX_UPLOAD_DIGEST_BYTES {
+            4
+        } else {
+            3
+        });
         value.extend_from_slice(&payload);
         Ok(value)
     }
 
     fn decode(evidence: &DurableBodyEvidence, value: &[u8]) -> Result<Self> {
         let corrupt = || CatalogError::Corrupt("索引欠账记录无效");
-        if !(34..=MAX_VALUE_BYTES).contains(&value.len()) || value[32] != 3 {
+        if !(34..=MAX_VALUE_BYTES).contains(&value.len())
+            || value[32]
+                != if evidence.receipt.size > MAX_UPLOAD_DIGEST_BYTES {
+                    4
+                } else {
+                    3
+                }
+        {
             return Err(corrupt());
         }
         let debt: Self = serde_json::from_slice(&value[33..]).map_err(|_| corrupt())?;
@@ -731,6 +753,18 @@ fn digest_root(receipt: &CommitReceipt, digests: &[[u8; 32]]) -> Result<[u8; 32]
     let ContentDigest::Sha256(whole) = receipt.content_digest else {
         return Err(CatalogError::Invalid("延迟正文要求整文件 SHA-256"));
     };
+    if receipt.size > MAX_UPLOAD_DIGEST_BYTES {
+        if Some(digests.len()) != body_layouts::deferred_digest_page_count(receipt.size) {
+            return Err(CatalogError::Incomplete);
+        }
+        return Ok(Sha256::new()
+            .chain_update(b"tape-rs/deferred-range-proof/2")
+            .chain_update(receipt.size.to_be_bytes())
+            .chain_update(whole)
+            .chain_update(digests.as_flattened())
+            .finalize()
+            .into());
+    }
     if digests.len() as u64 != receipt.size.div_ceil(body_layouts::RANGE_CHUNK_BYTES)
         || (receipt.size == 0 && whole != <[u8; 32]>::from(Sha256::digest([])))
         || (digests.len() == 1 && digests[0] != whole)
@@ -814,7 +848,17 @@ async fn require_segments_at(
     admissions: &[&BodyAppendAdmission],
     members: &[PreparedDeferredMember],
 ) -> Result<()> {
-    let proofs = segment_proof::load_at(tr, admissions).await?;
+    if let [admission] = admissions {
+        if admission.original.expected_size > MAX_UPLOAD_DIGEST_BYTES {
+            return segment_proof::require_large_terminal_at(
+                tr,
+                admission,
+                members[0].digests.segment_seal,
+            )
+            .await;
+        }
+    }
+    let proofs = segment_proof::load_seals_at(tr, admissions).await?;
     if members
         .iter()
         .zip(&proofs)
@@ -1494,6 +1538,24 @@ impl ManagedCatalog {
                 .iter()
                 .map(|(evidence, _)| &evidence.admission)
                 .collect::<Vec<_>>();
+            for member in members {
+                if member.evidence.receipt.size > MAX_UPLOAD_DIGEST_BYTES {
+                    let source = DeferredBodySource::from_evidence(&member.evidence, &member.debt)
+                        .map_err(catalog)?;
+                    let (binding, _) =
+                        body_layouts::CopyLayoutBinding::from_deferred(&source).map_err(catalog)?;
+                    body_layouts::paged_digests::verify(self, &binding)
+                        .await
+                        .map_err(catalog)?;
+                    segment_proof::verify_large(
+                        self,
+                        &member.evidence.admission,
+                        member.digests.segment_seal,
+                    )
+                    .await
+                    .map_err(catalog)?;
+                }
+            }
             let tr = self
                 .db
                 .create_trx()
@@ -1552,6 +1614,24 @@ impl ManagedCatalog {
                 volume.persist_original_body_append(reservation, end)?;
             }
             volume.retain_deferred_body_attempt(reservation);
+            for member in members {
+                if member.evidence.receipt.size > MAX_UPLOAD_DIGEST_BYTES {
+                    let source = DeferredBodySource::from_evidence(&member.evidence, &member.debt)
+                        .map_err(catalog)?;
+                    let (binding, _) =
+                        body_layouts::CopyLayoutBinding::from_deferred(&source).map_err(catalog)?;
+                    body_layouts::paged_digests::verify(self, &binding)
+                        .await
+                        .map_err(catalog)?;
+                    segment_proof::verify_large(
+                        self,
+                        &member.evidence.admission,
+                        member.digests.segment_seal,
+                    )
+                    .await
+                    .map_err(catalog)?;
+                }
+            }
             let tr = self
                 .db
                 .create_trx()
@@ -1642,6 +1722,13 @@ impl ManagedCatalog {
             let value = NodeAttributes::from_file(&debt.file)?;
             self.upload_attributes(leader.namespace, &value).await?;
             attrs.push(value);
+        }
+        for (evidence, debt) in members {
+            if evidence.receipt.size > MAX_UPLOAD_DIGEST_BYTES {
+                let source = DeferredBodySource::from_evidence(evidence, debt)?;
+                let (binding, _) = body_layouts::CopyLayoutBinding::from_deferred(&source)?;
+                body_layouts::paged_digests::verify(self, &binding).await?;
+            }
         }
         let tr = self.db.create_trx()?;
         let mut published = 0;
@@ -1779,15 +1866,43 @@ impl ManagedCatalog {
             admission: admission.clone(),
             receipt,
         };
-        let contents = vec![0x42; intent.expected_size as usize];
-        let mut reader = body_layouts::DeferredUploadDigests::new(
-            &contents[..],
-            intent.expected_size,
-            intent.expected_digest,
-        )?;
-        std::io::copy(&mut reader, &mut std::io::sink())
-            .map_err(|_| CatalogError::Invalid("合成正文摘要失败"))?;
-        let digests = reader.finish()?;
+        let digests = if intent.expected_size > MAX_UPLOAD_DIGEST_BYTES {
+            // Synthetic media evidence: build the real paginated metadata
+            // for the fixture without allocating or pretending to write a
+            // >64 GiB body. Each page has a distinct recognizable digest.
+            let identity = body_layouts::paged_digests::Identity::original(intent)?;
+            let mut forest = body_layouts::paged_digests::Forest::default();
+            let mut remaining = intent
+                .expected_size
+                .div_ceil(body_layouts::RANGE_CHUNK_BYTES);
+            for page in 0..body_layouts::paged_digests::page_count(intent.expected_size) {
+                let count = remaining.min(1024);
+                let tr = self.db.create_trx()?;
+                forest
+                    .stage(&tr, &identity, &vec![[page as u8; 32]; count as usize])
+                    .await?;
+                tr.commit().await.map_err(foundationdb::FdbError::from)?;
+                remaining -= count;
+            }
+            let ContentDigest::Sha256(whole) = intent.expected_digest else {
+                unreachable!()
+            };
+            body_layouts::VerifiedDeferredDigests::fixture_paged(
+                intent.expected_size,
+                whole,
+                forest.finish(&identity)?,
+            )
+        } else {
+            let contents = vec![0x42; intent.expected_size as usize];
+            let mut reader = body_layouts::DeferredUploadDigests::new(
+                &contents[..],
+                intent.expected_size,
+                intent.expected_digest,
+            )?;
+            std::io::copy(&mut reader, &mut std::io::sink())
+                .map_err(|_| CatalogError::Invalid("合成正文摘要失败"))?;
+            reader.finish()?
+        };
         let debt = IndexDebt::capture(&evidence, admission.index, &base, &staged, &digests)?;
         let tr = self.db.create_trx()?;
         let inserted = debt.store_at(&evidence, &tr, digests.hashes()).await?;
@@ -1819,7 +1934,14 @@ impl ManagedCatalog {
             .ok_or(CatalogError::Incomplete)?;
         let source = DeferredBodySource::from_evidence(&proof, &debt)?;
         let (binding, _) = body_layouts::CopyLayoutBinding::from_deferred(&source)?;
-        let key = body_layouts::fixture_range_key(&binding, 0)?;
+        let key = if intent.expected_size > MAX_UPLOAD_DIGEST_BYTES {
+            body_layouts::paged_digests::fixture_page_key(
+                &binding,
+                body_layouts::paged_digests::page_count(intent.expected_size) - 1,
+            )?
+        } else {
+            body_layouts::fixture_range_key(&binding, 0)?
+        };
         let mut bytes = tr
             .get(&key, false)
             .await?
@@ -1944,7 +2066,15 @@ impl ManagedCatalog {
             .ok_or(CatalogError::Incomplete)?;
         let source = DeferredBodySource::from_evidence(&proof, &debt)?;
         let (binding, _) = body_layouts::CopyLayoutBinding::from_deferred(&source)?;
-        tr.clear(&body_layouts::fixture_range_key(&binding, 0)?);
+        let key = if intent.expected_size > MAX_UPLOAD_DIGEST_BYTES {
+            body_layouts::paged_digests::fixture_page_key(
+                &binding,
+                body_layouts::paged_digests::page_count(intent.expected_size) - 1,
+            )?
+        } else {
+            body_layouts::fixture_range_key(&binding, 0)?
+        };
+        tr.clear(&key);
         tr.commit().await.map_err(foundationdb::FdbError::from)?;
         Ok(())
     }

@@ -29,6 +29,8 @@ pub(in crate::managed_catalog) use retained::{
 };
 mod read_plan;
 pub use read_plan::{PhysicalPlanProvenance, PlanExtents, VerifiedPhysicalPlan};
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) mod paged_digests;
 mod range_checksums;
 #[cfg(test)]
 pub(in crate::managed_catalog) use range_checksums::range_key as fixture_range_key;
@@ -36,8 +38,8 @@ pub(super) use range_checksums::store_upload_digests_at;
 #[cfg(feature = "fdb")]
 pub(crate) use range_checksums::{DeferredUploadDigests, VerifiedDeferredDigests};
 pub(crate) use range_checksums::{
-    MAX_UPLOAD_DIGEST_BYTES, RANGE_CHUNK_BYTES, RangeChecksumBuilder, RangeChecksums,
-    UploadChunkDigests,
+    MAX_DEFERRED_UPLOAD_BYTES, MAX_UPLOAD_DIGEST_BYTES, RANGE_CHUNK_BYTES, RangeChecksumBuilder,
+    RangeChecksums, UploadChunkDigests,
 };
 #[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use range_checksums::{
@@ -677,7 +679,13 @@ impl CopyLayoutBinding {
         self.validate()?;
         let mut out = match &self.provenance {
             LayoutProvenance::CommittedReceipt { .. } => b"LB1".to_vec(),
-            LayoutProvenance::DeferredBody { .. } => b"LB3".to_vec(),
+            LayoutProvenance::DeferredBody { .. } => {
+                if self.length > MAX_UPLOAD_DIGEST_BYTES {
+                    b"LB4".to_vec()
+                } else {
+                    b"LB3".to_vec()
+                }
+            }
             LayoutProvenance::VerifiedCopySource {
                 source_identity, ..
             } => {
@@ -747,7 +755,7 @@ impl CopyLayoutBinding {
         let mut reader = BindingReader { bytes, at: 0 };
         let format = reader.take(3)?;
         let lb2 = match format {
-            b"LB1" | b"LB3" => false,
+            b"LB1" | b"LB3" | b"LB4" => false,
             b"LB2" => true,
             _ => return Err(CatalogError::Corrupt("正文布局绑定版本")),
         };
@@ -789,7 +797,10 @@ impl CopyLayoutBinding {
                 source_identity_sha,
                 source_identity,
             }
-        } else if format == b"LB3" {
+        } else if format == b"LB3" || format == b"LB4" {
+            if (format == b"LB4") != (length > MAX_UPLOAD_DIGEST_BYTES) {
+                return Err(CatalogError::Corrupt("延迟正文布局摘要版本"));
+            }
             let proof = reader.fixed()?;
             let request_epoch = reader.u64()?;
             let operation = reader.uuid()?;

@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 #[cfg(feature = "fdb")]
 pub(super) fn deferred_request_selected(volume: uuid::Uuid, request: &ActiveFileRequest) -> bool {
     crate::daemon::media_write::deferred_put_name_selected(volume, &request.name)
-        && request.expected_size <= crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
+        && request.expected_size <= crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES
         && matches!(
             request.expected_digest,
             crate::managed_catalog::ContentDigest::Sha256(_)
@@ -37,6 +37,9 @@ fn deferred_group_budget(
     format_files: usize,
 ) -> (usize, u64) {
     use crate::managed_catalog::{MAX_DEFERRED_GROUP_BYTES, MAX_DEFERRED_GROUP_FILES};
+    if prior.is_none() && first_bytes > MAX_DEFERRED_GROUP_BYTES {
+        return (1, first_bytes);
+    }
     if !two_groups {
         return (format_files, MAX_DEFERRED_GROUP_BYTES);
     }
@@ -1349,7 +1352,8 @@ impl Worker {
                     || !crate::managed_catalog::BodyAppendAdmission::eligible_deferred(
                         &upload.intent,
                     )
-                    || upload.intent.expected_size > crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
+                    || upload.intent.expected_size
+                        > crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES
                 {
                     selected = false;
                     break;
@@ -1922,6 +1926,14 @@ mod write_authority_tests {
         assert_eq!(
             super::deferred_group_budget(false, None, 1, FILES),
             (FILES, BYTES)
+        );
+        assert_eq!(
+            super::deferred_group_budget(false, None, BYTES + 524_288, FILES),
+            (1, BYTES + 524_288)
+        );
+        assert_eq!(
+            super::deferred_group_budget(true, None, BYTES + 524_288, FILES),
+            (1, BYTES + 524_288)
         );
         assert_eq!(
             super::deferred_group_budget(true, None, 1, FILES),

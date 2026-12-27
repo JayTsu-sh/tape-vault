@@ -134,7 +134,7 @@ pub(super) fn require_chain(groups: &[Group]) -> Result<()> {
         }
     }
     if files > super::super::super::MAX_DEFERRED_GROUP_FILES
-        || bytes > super::super::super::MAX_DEFERRED_GROUP_BYTES
+        || (files > 1 && bytes > super::super::super::MAX_DEFERRED_GROUP_BYTES)
         || debt_bytes > MAX_GROUP_DEBT_BYTES
     {
         return Err(invalid());
