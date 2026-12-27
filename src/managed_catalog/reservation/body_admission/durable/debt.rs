@@ -9,7 +9,8 @@ const DOMAIN: &[u8] = b"tape-rs/deferred-index-debt/3";
 const MAX_VALUE_BYTES: usize = 64 * 1024;
 const MAX_GROUP_DEBT_BYTES: usize = 4 << 20;
 
-mod frontier;
+pub(super) mod checkpoint_common;
+pub(super) mod frontier;
 mod paged_manifest;
 
 const LEGACY_GROUP_MANIFEST: u8 = 1;
@@ -148,45 +149,9 @@ pub(super) fn recover_ordered_members(
     members: &[(&DurableBodyEvidence, &IndexDebt)],
     volume: &mut LtfsVolume<'_>,
 ) -> crate::error::Result<DeferredBodyRecovery> {
-    let map_error = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
-    let (first, _) = members
-        .first()
-        .ok_or_else(|| map_error(CatalogError::Incomplete))?;
-    let original = &first.admission;
-    let source_proof = ordered_source_proof(members).map_err(map_error)?;
-    let physical_base =
-        ActiveIndexIdentity::from(volume.verified_deferred_recovery_index_construct()?);
-    if physical_base != original.index {
-        return Err(map_error(CatalogError::Invalid(
-            "原延迟正文组基线或文件数不同",
-        )));
-    }
-    let mut working = volume.index().clone();
-    let mut bodies = Vec::with_capacity(members.len());
-    let mut end_block = original.start_block;
-    let mut after_view = [0; 32];
-    for (evidence, debt) in members {
-        let member = &evidence.admission;
-        working = debt
-            .replay(evidence, physical_base, &working)
-            .map_err(map_error)?;
-        let ContentDigest::Sha256(digest) = evidence.receipt.content_digest else {
-            return Err(crate::error::TapeError::ReadIntegrity(
-                "延迟正文恢复缺少原 SHA-256",
-            ));
-        };
-        after_view = debt.after_view;
-        bodies.push((debt.file.extents[0].clone(), digest));
-        end_block = member.end_block;
-    }
-    Ok(DeferredBodyRecovery {
-        physical_base,
-        working,
-        bodies,
-        end_block,
-        source_proof,
-        after_view,
-    })
+    ordered_source_proof(members)
+        .map_err(|error| crate::error::TapeError::Catalog(error.to_string()))?;
+    checkpoint_common::recover_members(members, volume)
 }
 
 impl DurableBodyEvidence {
@@ -1127,10 +1092,132 @@ pub(super) async fn load_ordered_group_with_frontier(
             return Err(CatalogError::Corrupt("分页正文组封存根或成员页不同"));
         }
     }
+    if group[0].0.admission.frontier_group && version != FRONTIER_GROUP_MANIFEST {
+        return Err(corrupt());
+    }
     if version == FRONTIER_GROUP_MANIFEST {
         frontier::require_at(tr, &refs).await?;
     }
     Ok(Some((group, version == FRONTIER_GROUP_MANIFEST)))
+}
+
+pub(super) async fn frontier_leaders_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+) -> Result<Vec<ActiveFileIntent>> {
+    frontier::leaders_at(tr, leader).await
+}
+
+pub(in crate::managed_catalog::reservation::body_admission) async fn require_frontier_append_at(
+    tr: &Transaction,
+    prior: &[&BodyAppendAdmission],
+    next: &BodyAppendAdmission,
+) -> Result<()> {
+    frontier::require_append_at(tr, prior, next).await
+}
+
+/// Proof of the exact last published group, bound to the original writer.
+pub(crate) struct PublishedDeferredGroup {
+    base: crate::ltfs::volume::CommittedIndexConstruct,
+    end: u64,
+    source: [u8; 32],
+    after: [u8; 32],
+    reservation: crate::scsi::reservation::ReservationKey,
+}
+impl PublishedDeferredGroup {
+    pub(crate) fn base(&self) -> crate::ltfs::volume::CommittedIndexConstruct {
+        self.base
+    }
+    pub(crate) fn body_end(&self) -> u64 {
+        self.end
+    }
+    pub(crate) fn source_proof(&self) -> [u8; 32] {
+        self.source
+    }
+    pub(crate) fn after_view(&self) -> [u8; 32] {
+        self.after
+    }
+    pub(crate) fn reservation(&self) -> crate::scsi::reservation::ReservationKey {
+        self.reservation
+    }
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn published_deferred_group(
+        &self,
+        leader: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) -> Result<PublishedDeferredGroup> {
+        let tr = self.db.create_trx()?;
+        volume_write_binding::require_deferred_checkpoint_writer_at(
+            &tr,
+            &leader.library_serial,
+            route,
+            epoch,
+            leader.volume_id,
+            reservation,
+        )
+        .await?;
+        let (members, has_frontier) = load_ordered_group_with_frontier(&tr, leader)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let first = &members[0].0.admission;
+        if !has_frontier
+            || !first.frontier_group
+            || first.route != route
+            || first.reservation != reservation
+            || leader.owner_epoch != epoch
+            || frontier::leaders_at(&tr, leader).await? != vec![leader.clone()]
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        let refs = members
+            .iter()
+            .map(|(proof, debt)| (proof, debt))
+            .collect::<Vec<_>>();
+        require_checkpoint_groups_at(
+            &tr,
+            &[members.iter().map(|(proof, _)| &proof.admission).collect()],
+        )
+        .await?;
+        let window = requests::window(&tr, leader.namespace).await?;
+        for (proof, debt) in &refs {
+            checkpoint::require_published_at(&tr, proof, debt, leader.namespace, Some(window))
+                .await?;
+        }
+        let index = first.index;
+        first
+            .require_current(
+                &tr,
+                leader,
+                active_volume::observed_at(&tr, &leader.library_serial, leader.volume_id)
+                    .await?
+                    .1,
+            )
+            .await?;
+        if tr
+            .get(&super::record_key_for(leader, 13), false)
+            .await?
+            .is_some()
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        Ok(PublishedDeferredGroup {
+            base: crate::ltfs::volume::CommittedIndexConstruct {
+                volume_uuid: index.volume_uuid,
+                generation: index.generation,
+                location: index.location,
+                sha256: index.sha256,
+                incremental: index.incremental,
+            },
+            end: members.last().unwrap().0.admission.end_block,
+            source: ordered_source_proof(&refs)?,
+            after: members.last().unwrap().1.after_view,
+            reservation,
+        })
+    }
 }
 
 pub(super) fn retire_frontier_at(tr: &Transaction, intent: &ActiveFileIntent) {
@@ -1344,7 +1431,7 @@ impl ManagedCatalog {
             let end = last.evidence.admission.end_block;
             if !first.evidence.admission.is_grouped()
                 || base != volume.committed_index_construct().into()
-                || first.debt.base_view != view_fingerprint(volume.index()).map_err(catalog)?
+                || first.debt.base_view != volume.deferred_group_base_view()?
                 || last.debt.after_view
                     != view_fingerprint(volume.staged_index()).map_err(catalog)?
                 || volume.append_position() != end
@@ -1388,6 +1475,10 @@ impl ManagedCatalog {
                 {
                     return Err(catalog(CatalogError::Invalid("原正文组已有持久证明")));
                 }
+            }
+            if first.evidence.admission.frontier_group && format != DeferredManifestFormat::Frontier
+            {
+                return Err(catalog(CatalogError::Invalid("前沿原组须使用对应清单")));
             }
             if format == DeferredManifestFormat::Frontier {
                 frontier::require_new_at(&tr, &refs)
@@ -1512,10 +1603,16 @@ impl ManagedCatalog {
             // lost-reply query, even if a sibling's original claim vanished.
             let request = leader.request();
             let attempt = active_file_attempt_at(&tr, &request).await?;
-            (
-                confirmed_group_at(&tr, &request, &first.receipt, attempt.as_ref()).await?,
-                false,
-            )
+            let mut confirmed =
+                confirmed_group_at(&tr, &request, &first.receipt, attempt.as_ref()).await?;
+            // A completed common checkpoint proves both original groups.
+            // The original publication response still covers only its own
+            // immutable members, even when the physical history is shared.
+            if attempt.is_none() && first.admission.frontier_group {
+                require_historical_publications_at(&tr, &confirmed).await?;
+                confirmed.retain(|(proof, _)| proof.admission.batch == first.admission.batch);
+            }
+            (confirmed, false)
         } else {
             load_ordered_group_with_frontier(&tr, leader)
                 .await?

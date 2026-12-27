@@ -1,8 +1,5 @@
 //! Experimental immutable Full checkpoint plan for one published original body.
-use super::debt::{
-    IndexDebt, load_ordered_group, ordered_source_proof, recover_ordered_members,
-    require_same_group,
-};
+use super::debt::{IndexDebt, checkpoint_common, require_same_group};
 use super::*;
 use crate::ltfs::volume::{
     CommittedIndexConstruct, DeferredCheckpointDescription, DeferredIncrementalProof,
@@ -104,7 +101,7 @@ fn validate_plan(
     let (first, _) = members.first().ok_or(CatalogError::Incomplete)?;
     let (last, debt) = members.last().ok_or(CatalogError::Incomplete)?;
     let original = &first.admission;
-    let proof = ordered_source_proof(&member_refs(members))?;
+    let proof = checkpoint_common::source_proof(&member_refs(members))?;
     if plan.source_proof != proof
         || plan.after_view != debt.after_view
         || ActiveIndexIdentity::from(plan.base) != original.index
@@ -151,13 +148,21 @@ fn encode(
 ) -> Result<Vec<u8>> {
     validate_plan(members, plan)?;
     let evidence = &members[0].0;
-    let mut payload = vec![if plan.dp.incremental {
+    let version = if plan.dp.incremental {
         3
     } else if plan.updates_ip() {
         2
     } else {
         4
-    }];
+    };
+    let mut payload = vec![
+        version
+            + if checkpoint_common::groups(members).count() == 2 {
+                3
+            } else {
+                0
+            },
+    ];
     payload.extend_from_slice(&plan.source_proof);
     active_volume::encode_index(&mut payload, plan.base.into());
     active_volume::encode_index(&mut payload, plan.dp.into());
@@ -192,7 +197,7 @@ fn committed(identity: ActiveIndexIdentity) -> CommittedIndexConstruct {
 fn valid_plan_encoding(raw: &[u8]) -> bool {
     matches!(
         (raw.len(), raw.get(32)),
-        (267, Some(2)) | (379, Some(3 | 4))
+        (267, Some(2 | 5)) | (379, Some(3 | 4 | 6 | 7))
     )
 }
 
@@ -212,7 +217,7 @@ fn decode(
         base: committed(active_volume::decode_index(volume, &raw[65..115])?),
         dp: committed(active_volume::decode_index(volume, &raw[115..165])?),
         ip_sha256: raw[165..197].try_into().expect("fixed IP digest"),
-        incremental_proof: if matches!(raw[32], 3 | 4) {
+        incremental_proof: if matches!(raw[32], 3 | 4 | 6 | 7) {
             Some(DeferredIncrementalProof {
                 retained_ip: committed(active_volume::decode_index(volume, &raw[267..317])?),
                 materialized_sha256: raw[317..349].try_into().expect("fixed materialized digest"),
@@ -283,22 +288,40 @@ async fn require_at(
     writer_epoch: u64,
     reservation: ReservationKey,
 ) -> Result<()> {
-    ordered_source_proof(&member_refs(members))?;
+    checkpoint_common::source_proof(&member_refs(members))?;
     if members[0].0.admission.is_grouped() {
-        super::super::require_exact_group_at(
-            tr,
-            &members
-                .iter()
-                .map(|(evidence, _)| &evidence.admission)
-                .collect::<Vec<_>>(),
-        )
-        .await?;
+        let groups = checkpoint_common::groups(members)
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|(evidence, _)| &evidence.admission)
+                    .collect()
+            })
+            .collect::<Vec<Vec<_>>>();
+        super::super::require_checkpoint_groups_at(tr, &groups).await?;
     }
     let window = requests::window(tr, members[0].0.receipt.namespace).await?;
     for (evidence, debt) in members {
         require_member_at(tr, evidence, debt, route, writer_epoch, reservation, window).await?;
     }
     Ok(())
+}
+
+async fn group_published_at(
+    tr: &Transaction,
+    members: &[(DurableBodyEvidence, IndexDebt)],
+) -> Result<bool> {
+    let mut count = 0;
+    for (evidence, debt) in members {
+        let source = DeferredBodySource::from_evidence(evidence, debt)?;
+        if tr.get(&source.publication_key(), false).await?.is_some() {
+            count += 1;
+        }
+    }
+    if count != 0 && count != members.len() {
+        return Err(CatalogError::Corrupt("原延迟正文组仅发布部分成员"));
+    }
+    Ok(count == members.len())
 }
 
 async fn require_recovered_group_at(
@@ -308,21 +331,31 @@ async fn require_recovered_group_at(
     epoch: u64,
     reservation: ReservationKey,
 ) -> Result<()> {
-    ordered_source_proof(&member_refs(members))?;
+    checkpoint_common::source_proof(&member_refs(members))?;
     if members[0].0.admission.is_grouped() {
-        super::super::require_exact_group_at(
-            tr,
-            &members
-                .iter()
-                .map(|(evidence, _)| &evidence.admission)
-                .collect::<Vec<_>>(),
-        )
-        .await?;
+        let groups = checkpoint_common::groups(members)
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|(evidence, _)| &evidence.admission)
+                    .collect()
+            })
+            .collect::<Vec<Vec<_>>>();
+        super::super::require_checkpoint_groups_at(tr, &groups).await?;
     }
-    for (evidence, _) in members {
-        evidence
-            .require_recovered_registration_at(tr, route, epoch, reservation)
-            .await?;
+    let window = requests::window(tr, members[0].0.receipt.namespace).await?;
+    for group in checkpoint_common::groups(members) {
+        if group_published_at(tr, group).await? {
+            for (evidence, debt) in group {
+                require_member_at(tr, evidence, debt, route, epoch, reservation, window).await?;
+            }
+        } else {
+            for (evidence, _) in group {
+                evidence
+                    .require_recovered_registration_at(tr, route, epoch, reservation)
+                    .await?;
+            }
+        }
     }
     Ok(())
 }
@@ -404,11 +437,11 @@ impl ManagedCatalog {
         prepared: &PreparedDeferredCheckpoint,
     ) -> Result<SealedDeferredCheckpoint> {
         let tr = self.db.create_trx()?;
-        let members = load_ordered_group(&tr, intent)
+        let (members, _) = checkpoint_common::load_at(&tr, intent)
             .await?
             .ok_or(CatalogError::Incomplete)?;
         require_at(&tr, &members, route, writer_epoch, prepared.reservation()).await?;
-        let key = key_for(intent);
+        let key = key_for(&members[0].0.admission.original);
         let raw = encode(&members, prepared.description())?;
         if let Some(saved) = tr.get(&key, false).await? {
             let original = decode(&members, &saved)?;
@@ -432,11 +465,11 @@ impl ManagedCatalog {
         reservation: ReservationKey,
     ) -> Result<Option<DeferredCheckpointDescription>> {
         let tr = self.db.create_trx()?;
-        let members = load_ordered_group(&tr, intent)
+        let (members, _) = checkpoint_common::load_at(&tr, intent)
             .await?
             .ok_or(CatalogError::Incomplete)?;
         require_at(&tr, &members, route, writer_epoch, reservation).await?;
-        tr.get(&key_for(intent), false)
+        tr.get(&key_for(&members[0].0.admission.original), false)
             .await?
             .map(|raw| decode(&members, &raw))
             .transpose()
@@ -456,8 +489,8 @@ async fn read_history_plan_at(
     );
     let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
     if !valid_plan_encoding(&raw)
-        || history.index.incremental != (raw[32] == 3)
-        || (history.ip_sha != [0; 32]) != (raw[32] == 2)
+        || history.index.incremental != matches!(raw[32], 3 | 6)
+        || (history.ip_sha != [0; 32]) != matches!(raw[32], 2 | 5)
         || <[u8; 32]>::from(Sha256::digest(&raw)) != history.plan_sha
         || raw[33..65] != history.source_proof
         || raw[165..197] != history.ip_sha
@@ -475,6 +508,19 @@ pub(in crate::managed_catalog) async fn require_history_plan_at(
     read_history_plan_at(tr, history).await.map(|_| ())
 }
 
+pub(super) async fn require_history_group_at(
+    tr: &Transaction,
+    history: &active_volume::DeferredCheckpointHistory,
+    members: &[(DurableBodyEvidence, IndexDebt)],
+) -> Result<()> {
+    let raw = read_history_plan_at(tr, history).await?;
+    let description = decode(members, &raw)?;
+    if completion_history(members, &description, &raw, history.file_count)? != *history {
+        return Err(CatalogError::Corrupt("原副本延迟检查点成员证明不同"));
+    }
+    Ok(())
+}
+
 fn completion_history(
     members: &[(DurableBodyEvidence, IndexDebt)],
     description: &DeferredCheckpointDescription,
@@ -487,7 +533,7 @@ fn completion_history(
         namespace: receipt.namespace,
         request_epoch: receipt.request_epoch,
         scan: receipt.volume_scan_id,
-        source_proof: ordered_source_proof(&member_refs(members))?,
+        source_proof: checkpoint_common::source_proof(&member_refs(members))?,
         plan_sha: Sha256::digest(raw_plan).into(),
         ip_sha: description.ip_sha256,
         index: description.dp.into(),
@@ -563,11 +609,11 @@ impl ManagedCatalog {
         reservation: ReservationKey,
     ) -> Result<RecordedDeferredCheckpoint> {
         let tr = self.db.create_trx()?;
-        let members = load_ordered_group(&tr, intent)
+        let (members, _) = checkpoint_common::load_at(&tr, intent)
             .await?
             .ok_or(CatalogError::Incomplete)?;
         let raw = tr
-            .get(&key_for(intent), false)
+            .get(&key_for(&members[0].0.admission.original), false)
             .await?
             .ok_or(CatalogError::Incomplete)?;
         let description = decode(&members, &raw)?;
@@ -599,11 +645,11 @@ impl ManagedCatalog {
         receipt: &VerifiedDeferredCheckpoint,
     ) -> Result<SettledDeferredCheckpoint> {
         let tr = self.db.create_trx()?;
-        let (members, has_frontier) = super::debt::load_ordered_group_with_frontier(&tr, intent)
+        let (members, has_frontier) = checkpoint_common::load_at(&tr, intent)
             .await?
             .ok_or(CatalogError::Incomplete)?;
         let raw = tr
-            .get(&key_for(intent), false)
+            .get(&key_for(&members[0].0.admission.original), false)
             .await?
             .ok_or(CatalogError::Incomplete)?;
         let description = decode(&members, &raw)?;
@@ -637,7 +683,7 @@ impl ManagedCatalog {
             )
             .await?;
             if has_frontier {
-                super::debt::retire_frontier_at(&tr, intent);
+                super::debt::retire_frontier_at(&tr, &members[0].0.admission.original);
             }
             // Retire every exact original reservation in the same transaction
             // as the group physical history, never a successful prefix.
@@ -758,7 +804,10 @@ impl ManagedCatalog {
                 .create_trx()
                 .map_err(CatalogError::from)
                 .map_err(catalog)?;
-            let Some(members) = load_ordered_group(&tr, intent).await.map_err(catalog)? else {
+            let Some((members, _)) = checkpoint_common::load_at(&tr, intent)
+                .await
+                .map_err(catalog)?
+            else {
                 let pending = interrupted::load_at(&tr, intent, route, writer_epoch, reservation)
                     .await
                     .map_err(catalog)?;
@@ -767,8 +816,18 @@ impl ManagedCatalog {
                     reason: interrupted::inspect(&pending, reservation, device)?,
                 });
             };
+            if let Some(pending) =
+                interrupted::load_following_at(&tr, &members, route, writer_epoch, reservation)
+                    .await
+                    .map_err(catalog)?
+            {
+                drop(tr);
+                return Err(crate::error::TapeError::RecoveryRestricted {
+                    reason: interrupted::inspect(&pending, reservation, device)?,
+                });
+            }
             let raw = tr
-                .get(&key_for(intent), false)
+                .get(&key_for(&members[0].0.admission.original), false)
                 .await
                 .map_err(CatalogError::from)
                 .map_err(catalog)?;
@@ -777,23 +836,10 @@ impl ManagedCatalog {
                 .map(|raw| decode(&members, raw))
                 .transpose()
                 .map_err(catalog)?;
-            let mut published_count = 0;
-            for (evidence, debt) in &members {
-                let source = DeferredBodySource::from_evidence(evidence, debt).map_err(catalog)?;
-                if tr
-                    .get(&source.publication_key(), false)
-                    .await
-                    .map_err(CatalogError::from)
-                    .map_err(catalog)?
-                    .is_some()
-                {
-                    published_count += 1;
-                }
+            let mut published = true;
+            for group in checkpoint_common::groups(&members) {
+                published &= group_published_at(&tr, group).await.map_err(catalog)?;
             }
-            if published_count != 0 && published_count != members.len() {
-                return Err(catalog(CatalogError::Corrupt("原延迟正文组仅发布部分成员")));
-            }
-            let published = published_count == members.len();
             if !published && plan.is_some() {
                 return Err(catalog(CatalogError::Corrupt(
                     "未发布延迟正文存在索引封存计划",
@@ -837,7 +883,7 @@ impl ManagedCatalog {
                     .create_trx()
                     .map_err(CatalogError::from)
                     .map_err(catalog)?;
-                let current_members = load_ordered_group(&tr, intent)
+                let (current_members, _) = checkpoint_common::load_at(&tr, intent)
                     .await
                     .map_err(catalog)?
                     .ok_or_else(|| catalog(CatalogError::Incomplete))?;
@@ -857,7 +903,7 @@ impl ManagedCatalog {
                     .map_err(catalog)?;
                 }
                 let stored = tr
-                    .get(&key_for(intent), false)
+                    .get(&key_for(&current_members[0].0.admission.original), false)
                     .await
                     .map_err(CatalogError::from)
                     .map_err(catalog)?
@@ -871,16 +917,27 @@ impl ManagedCatalog {
                     )));
                 }
             }
-            let input = recover_ordered_members(&member_refs(&members), &mut volume)?;
+            let input = checkpoint_common::recover_members(&member_refs(&members), &mut volume)?;
             volume.restore_deferred_body(input)?;
             if !published {
-                self.publish_ordered_group_inner(
-                    intent,
-                    &members,
-                    Some((route, writer_epoch, reservation)),
-                )
-                .await
-                .map_err(catalog)?;
+                for group in checkpoint_common::groups(&members) {
+                    let tr = self
+                        .db
+                        .create_trx()
+                        .map_err(CatalogError::from)
+                        .map_err(catalog)?;
+                    let published = group_published_at(&tr, group).await.map_err(catalog)?;
+                    drop(tr);
+                    if !published {
+                        self.publish_ordered_group_inner(
+                            &group[0].0.admission.original,
+                            group,
+                            Some((route, writer_epoch, reservation)),
+                        )
+                        .await
+                        .map_err(catalog)?;
+                    }
+                }
             }
 
             let prepared = if let Some(plan) = plan {

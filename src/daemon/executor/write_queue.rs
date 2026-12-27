@@ -974,7 +974,7 @@ impl<'a> RollingWriteQueue<'a> {
             sum.checked_add(write.request.expected_size)
         })?;
         if !body.ready_for(request.expected_size)
-            || !compatible(group, request)
+            || (!group.is_empty() && !compatible(group, request))
             || !eligible(request)
             || total
                 > self
@@ -1367,6 +1367,43 @@ mod tests {
         assert_eq!(group.len(), 8);
         assert!(matches!(state.pop_front(), Some(ExecRequest::Stop { .. })));
         assert!(rx.try_recv().is_ok());
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    #[test]
+    fn rolling_queue_can_start_second_ready_original_after_first_closes() {
+        let first = queued(None, 256 << 20);
+        let (tx, rx) = channel();
+        for _ in 0..15 {
+            enqueue(&tx, queued(Some(&first.request), 256 << 20));
+        }
+        tx.send(ExecRequest::Stop {
+            round: Some(DRIVE.0),
+            reason: "control".into(),
+        })
+        .unwrap();
+        let mut state = AdaptiveQueue::default();
+        let mut rolling = RollingWriteQueue::new(&rx, &mut state, BatchPolicy::default(), DRIVE);
+        let mut group = vec![first];
+        while let Some(next) = rolling.take_ready_with_member_limit(&group, 8, |_| true) {
+            group.push(next);
+        }
+        assert_eq!(group.len(), 8);
+        let mut second = vec![
+            rolling
+                .take_ready_with_member_limit(&[], 8, |_| true)
+                .unwrap(),
+        ];
+        while let Some(next) = rolling.take_ready_with_member_limit(&second, 8, |_| true) {
+            second.push(next);
+        }
+        assert_eq!(second.len(), 8);
+        assert!(
+            rolling
+                .take_ready_with_member_limit(&[], 8, |_| true)
+                .is_none()
+        );
+        assert!(matches!(state.pop_front(), Some(ExecRequest::Stop { .. })));
     }
 
     #[cfg(feature = "hardware-fault-tests")]

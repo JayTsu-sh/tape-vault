@@ -7,6 +7,7 @@ use crate::scsi::transport::ScsiTransport;
 pub(super) struct Pending {
     group: Vec<BodyAppendAdmission>,
     proofs: Vec<segment_proof::Proof>,
+    published_members: usize,
 }
 
 pub(super) async fn load_at(
@@ -54,7 +55,78 @@ pub(super) async fn load_at(
         }
     }
     let proofs = segment_proof::load_at(tr, &group.iter().collect::<Vec<_>>()).await?;
-    Ok(Pending { group, proofs })
+    // A second open original group shares the previously published group's
+    // physical base. The open-group check above authenticates that prior
+    // group, every original Q, the live frontier and its publication.
+    let mut prior = if first.frontier_group {
+        let all = deferred_volume_rows(tr, leader).await?;
+        all.into_iter()
+            .take_while(|member| member.batch != first.batch)
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let published_members = prior.len();
+    let mut all_proofs = (0..published_members)
+        .map(|_| segment_proof::Proof::default())
+        .collect::<Vec<_>>();
+    all_proofs.extend(proofs);
+    prior.extend(group);
+    Ok(Pending {
+        group: prior,
+        proofs: all_proofs,
+        published_members,
+    })
+}
+
+/// A common checkpoint may only cover registered original groups. Discover
+/// an open following group before loading any sealed plan or mounting for
+/// checkpoint writes; its original range requires read-only inspection.
+pub(super) async fn load_following_at(
+    tr: &Transaction,
+    members: &[(DurableBodyEvidence, IndexDebt)],
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    reservation: ReservationKey,
+) -> Result<Option<Pending>> {
+    let first = &members.first().ok_or(CatalogError::Incomplete)?.0.admission;
+    if !first.frontier_group
+        || members
+            .iter()
+            .any(|(proof, _)| proof.admission.batch != first.batch)
+    {
+        return Ok(None);
+    }
+    // A settled historical group may be queried while an unrelated original
+    // append occupies the same volume. Only inspect a live first group.
+    if matching_at(tr, &members[0].0.receipt).await?.is_none() {
+        return Ok(None);
+    }
+    let all = deferred_volume_rows(tr, &first.original).await?;
+    if all
+        .first()
+        .is_none_or(|admission| admission.original != first.original)
+    {
+        // Historical receipt or unrelated next physical generation.
+        return Ok(None);
+    }
+    let split = all
+        .iter()
+        .position(|member| member.batch != first.batch)
+        .unwrap_or(all.len());
+    if split == all.len() {
+        return Ok(None);
+    }
+    let expected = members
+        .iter()
+        .map(|(proof, _)| &proof.admission)
+        .collect::<Vec<_>>();
+    if !admission_group_matches(&all[..split], &expected) {
+        return Err(CatalogError::Corrupt("首组已发布预约不同"));
+    }
+    Ok(Some(
+        load_at(tr, &all[split].original, route, epoch, reservation).await?,
+    ))
 }
 
 /// Original v3 rows without supplementary evidence still establish only
@@ -65,13 +137,21 @@ pub(super) fn inspect(
     reservation: ReservationKey,
     device: &dyn ScsiTransport,
 ) -> crate::error::Result<String> {
-    let Pending { group, proofs } = pending;
+    let Pending {
+        group,
+        proofs,
+        published_members,
+    } = pending;
     let invalid = || TapeError::ReadIntegrity("原延迟正文组实际卷尾超出预约");
     let first = group.first().ok_or_else(invalid)?;
     let last = group.last().ok_or_else(invalid)?;
     let volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
     let end = volume.recovery().dp.eod;
-    if end > last.end_block {
+    let unpublished_start = group
+        .get(*published_members)
+        .ok_or_else(invalid)?
+        .start_block;
+    if end > last.end_block || end < unpublished_start {
         return Err(invalid());
     }
     let length = end
@@ -118,6 +198,14 @@ pub(super) fn inspect(
             Ok(())
         },
     )?;
+    if verified < *published_members {
+        return Err(TapeError::ReadIntegrity("首组已发布正文缺失或不完整"));
+    }
+    if *published_members != 0 && end == unpublished_start {
+        return Ok(format!(
+            "首组已发布正文完整成员摘要匹配 {published_members}/{published_members}，次组 EOD={end}，未观察到正文，无法排除迟到命令，保留两组预约"
+        ));
+    }
     if length == 0 {
         return Ok(format!(
             "原组 EOD={end}，未观察到正文，无法排除迟到命令，保留整组预约"
@@ -137,6 +225,13 @@ pub(super) fn inspect(
             hash.finalize()
         )
     };
+    if *published_members != 0 {
+        return Ok(format!(
+            "首组已发布正文完整成员摘要匹配 {published_members}/{published_members}，次组 EOD={end}，完整成员摘要匹配 {}/{}{partial}，持久性未确认，保留两组预约",
+            verified - published_members,
+            group.len() - published_members
+        ));
+    }
     Ok(format!(
         "原组 EOD={end}，完整成员摘要匹配 {verified}/{}{partial}，持久性未确认，保留整组预约",
         group.len()

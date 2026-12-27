@@ -13,8 +13,10 @@ pub(in crate::managed_catalog) use checkpoint::{
     deferred_maintenance_retains_ip_at, require_deferred_ip_catchup_at,
     require_deferred_maintenance_history_at, require_history_plan_at,
 };
-pub(crate) use debt::{DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember};
-pub(super) use debt::{group_manifest_exists, member_evidence_exists};
+pub(crate) use debt::{
+    DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember, PublishedDeferredGroup,
+};
+pub(super) use debt::{group_manifest_exists, member_evidence_exists, require_frontier_append_at};
 const SUBTYPE: u8 = 11;
 const DOMAIN: &[u8] = b"tape-rs/durable-body-proof/1";
 
@@ -442,7 +444,14 @@ pub(in crate::managed_catalog) async fn confirmed_deferred_receipt_at(
         return confirmed_deferred_member_at(tr, request, receipt, Some(&attempt)).await;
     }
     let group = confirmed_group_at(tr, request, receipt, None).await?;
-    for (proof, debt) in &group {
+    require_historical_publications_at(tr, &group).await
+}
+
+async fn require_historical_publications_at(
+    tr: &Transaction,
+    group: &[(DurableBodyEvidence, debt::IndexDebt)],
+) -> Result<()> {
+    for (proof, debt) in group {
         let source = DeferredBodySource::from_evidence(proof, debt)?;
         source.require_publication_at(tr).await?;
         let (binding, _) = body_layouts::CopyLayoutBinding::from_deferred(&source)?;
@@ -526,7 +535,6 @@ async fn confirmed_group_at(
         if history.namespace != receipt.namespace || history.scan != receipt.volume_scan_id {
             return Err(CatalogError::Corrupt("原副本延迟检查点历史身份不同"));
         }
-        checkpoint::require_history_plan_at(tr, &history).await?;
         let leader_key = record_key_for_identity(
             receipt.namespace,
             receipt.volume_id,
@@ -545,16 +553,10 @@ async fn confirmed_group_at(
             history.operation,
             &leader_raw,
         )?;
-        let group = debt::load_ordered_group(tr, &leader.admission.original)
+        let (group, _) = debt::checkpoint_common::load_at(tr, &leader.admission.original)
             .await?
             .ok_or(CatalogError::Incomplete)?;
-        let refs = group
-            .iter()
-            .map(|(proof, debt)| (proof, debt))
-            .collect::<Vec<_>>();
-        if debt::ordered_source_proof(&refs)? != history.source_proof {
-            return Err(CatalogError::Corrupt("原副本延迟检查点成员证明不同"));
-        }
+        checkpoint::require_history_group_at(tr, &history, &group).await?;
         for (proof, _) in &group {
             let member = &proof.admission.original;
             if matching_at(tr, &proof.receipt).await?.is_some()

@@ -485,6 +485,25 @@ impl ScsiTransport for GuardedTransport {
     fn medium_change_token(&self) -> Option<[u8; 32]> {
         self.inner.medium_change_token()
     }
+    fn supports_single_medium_mutation(&self) -> bool {
+        self.inner.supports_single_medium_mutation()
+    }
+    fn verify_single_medium_mutation(
+        &self,
+        opcode: u8,
+        previous: [u8; 32],
+        previous_session: u64,
+        current: [u8; 32],
+        current_session: u64,
+    ) -> bool {
+        self.inner.verify_single_medium_mutation(
+            opcode,
+            previous,
+            previous_session,
+            current,
+            current_session,
+        )
+    }
     fn ie_station_continuity(&self, address: u16) -> Option<[u8; 24]> {
         self.check(&[]).ok()?;
         self.inner.ie_station_continuity(address)
@@ -652,6 +671,48 @@ mod tests {
         fn identity(&self) -> &str {
             "TEST"
         }
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    #[test]
+    fn simulated_mutation_proof_survives_actual_actor_transport_layers() {
+        use crate::daemon::executor::{monitor::Tracked, operation_guard::Guard};
+        use crate::scsi::onboarding_test_fixture::{SimCartridge, SimLibrary};
+        use crate::scsi::{cdb, reservation};
+        let library = SimLibrary::new(1, 1, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("T00001L8", 8 << 30), 0)
+            .unwrap();
+        library.load_into_drive("T00001L8", 0).unwrap();
+        let device = library.drive(0);
+        let key = reservation::ReservationKey(42);
+        reservation::fence(&device, key).unwrap();
+
+        let permit = Arc::new(Permission::default());
+        assert!(permit.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(3)));
+        let guarded = GuardedTransport::new(Box::new(device), permit, 1);
+        let tracked = Tracked::new(&guarded, "mutation-test");
+        let checked = Guard::new_bracketed_read(&tracked, || {
+            reservation::verify_holder_without_ua_retry(&guarded, key)
+        });
+        assert!(checked.supports_single_medium_mutation());
+        let previous = checked.medium_change_token().unwrap();
+        let previous_session = checked.session_epoch().unwrap();
+        checked
+            .execute_no_data(&cdb::write_filemarks(0), 1_000)
+            .unwrap()
+            .require_good()
+            .unwrap();
+        let current = checked.medium_change_token().unwrap();
+        let current_session = checked.session_epoch().unwrap();
+        assert!(checked.verify_single_medium_mutation(
+            cdb::opcode::WRITE_FILEMARKS_6,
+            previous,
+            previous_session,
+            current,
+            current_session,
+        ));
+        checked.verify_proof().unwrap();
     }
 
     #[test]

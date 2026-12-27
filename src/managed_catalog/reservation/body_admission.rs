@@ -14,7 +14,7 @@ mod durable;
 pub(crate) mod shared_records;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(crate) use durable::{
-    DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember,
+    DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember, PublishedDeferredGroup,
     RecordedDeferredCheckpoint, SealedDeferredCheckpoint, SettledDeferredCheckpoint,
 };
 #[cfg(any(test, feature = "hardware-fault-tests"))]
@@ -42,6 +42,7 @@ pub(crate) struct BodyAppendAdmission {
     deferred_index: bool,
     grouped: bool,
     paged_group: bool,
+    frontier_group: bool,
 }
 
 /// A successful guarded append whose exact original range and receipt match.
@@ -116,6 +117,7 @@ impl BodyAppendAdmission {
             deferred_index: false,
             grouped: false,
             paged_group: false,
+            frontier_group: false,
         })
     }
 
@@ -168,6 +170,18 @@ impl BodyAppendAdmission {
     }
 
     #[cfg(any(test, feature = "hardware-fault-tests"))]
+    pub(crate) fn new_deferred_frontier_group(
+        route: ActiveLibraryRoute,
+        batch: Uuid,
+        start: &BodyBatchStart,
+        intent: &ActiveFileIntent,
+    ) -> Result<Self> {
+        let mut admission = Self::new_deferred_group(route, batch, start, intent)?;
+        admission.frontier_group = true;
+        Ok(admission)
+    }
+
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
     pub(super) fn is_grouped(&self) -> bool {
         self.grouped
     }
@@ -201,7 +215,9 @@ impl BodyAppendAdmission {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut value = vec![if self.paged_group {
+        let mut value = vec![if self.frontier_group {
+            5
+        } else if self.paged_group {
             4
         } else if self.grouped {
             3
@@ -240,7 +256,7 @@ impl BodyAppendAdmission {
         let corrupt = || CatalogError::Corrupt("原正文准入记录身份或范围");
         let payload_end = match bytes.first() {
             Some(1) => bytes.len(),
-            Some(2 | 3 | 4) => bytes.len().checked_sub(32).ok_or_else(corrupt)?,
+            Some(2 | 3 | 4 | 5) => bytes.len().checked_sub(32).ok_or_else(corrupt)?,
             _ => return Err(corrupt()),
         };
         if !(HEADER + 33..=HEADER + 8192).contains(&payload_end) {
@@ -281,6 +297,8 @@ impl BodyAppendAdmission {
             3 => Self::new_deferred_group(route, batch, &start, &original),
             #[cfg(any(test, feature = "hardware-fault-tests"))]
             4 => Self::new_deferred_paged_group(route, batch, &start, &original),
+            #[cfg(any(test, feature = "hardware-fault-tests"))]
+            5 => Self::new_deferred_frontier_group(route, batch, &start, &original),
             _ => return Err(corrupt()),
         }
         .map_err(|_| corrupt())?;
@@ -392,6 +410,7 @@ pub(super) fn validate_ordered_group(members: &[&BodyAppendAdmission]) -> Result
             || intent.pool_id != original.original.pool_id
             || intent.owner_epoch != original.original.owner_epoch
             || member.grouped != original.grouped
+            || member.frontier_group != original.frontier_group
             || member.paged_group != original.paged_group
             || member.deferred_index != original.deferred_index
             || (members.len() > 1 && !member.is_grouped())
@@ -528,7 +547,7 @@ impl ManagedCatalog {
             return Ok(None);
         }
         group.sort_by_key(|member| member.start_block);
-        validate_ordered_group(&group.iter().collect::<Vec<_>>())?;
+        validate_volume_groups(&group)?;
         for member in &group {
             let intent = &member.original;
             let (saved, _) = matching_at(&tr, &receipt_stub(intent))
@@ -550,7 +569,7 @@ fn record_key(intent: &ActiveFileIntent) -> Vec<u8> {
 }
 
 #[cfg(any(test, feature = "hardware-fault-tests"))]
-async fn deferred_group_rows(
+async fn deferred_volume_rows(
     tr: &Transaction,
     intent: &ActiveFileIntent,
 ) -> Result<Vec<BodyAppendAdmission>> {
@@ -574,9 +593,70 @@ async fn deferred_group_rows(
     }
     group.sort_by_key(|member| member.start_block);
     if !group.is_empty() {
-        validate_ordered_group(&group.iter().collect::<Vec<_>>())?;
+        validate_volume_groups(&group)?;
     }
     Ok(group)
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+fn validate_volume_groups(group: &[BodyAppendAdmission]) -> Result<()> {
+    let Some(first) = group.first() else {
+        return Ok(());
+    };
+    let split = group
+        .iter()
+        .position(|member| member.batch != first.batch)
+        .unwrap_or(group.len());
+    validate_ordered_group(&group[..split].iter().collect::<Vec<_>>())?;
+    if split < group.len() {
+        let next = &group[split];
+        validate_ordered_group(&group[split..].iter().collect::<Vec<_>>())?;
+        if !first.frontier_group
+            || !next.frontier_group
+            || first.route != next.route
+            || first.index != next.index
+            || first.reservation != next.reservation
+            || first.partition != next.partition
+            || first.block_size != next.block_size
+            || first.original.owner_epoch != next.original.owner_epoch
+            || first.original.volume_scan_id != next.original.volume_scan_id
+            || first.original.library_serial != next.original.library_serial
+            || first.original.pool_id != next.original.pool_id
+            || group[split - 1].end_block != next.start_block
+            || group.len() > MAX_DEFERRED_GROUP_FILES
+            || group
+                .iter()
+                .try_fold(0u64, |sum, member| {
+                    sum.checked_add(member.original.expected_size)
+                })
+                .is_none_or(|sum| sum > MAX_DEFERRED_GROUP_BYTES)
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+async fn deferred_group_rows(
+    tr: &Transaction,
+    intent: &ActiveFileIntent,
+) -> Result<Vec<BodyAppendAdmission>> {
+    let mut all = deferred_volume_rows(tr, intent).await?;
+    if let Some(batch) = all
+        .iter()
+        .find(|member| member.original == *intent)
+        .map(|member| member.batch)
+    {
+        all.retain(|member| member.batch == batch);
+    } else if all
+        .iter()
+        .map(|member| member.batch)
+        .any(|batch| batch != all[0].batch)
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    Ok(all)
 }
 
 #[cfg(any(test, feature = "hardware-fault-tests"))]
@@ -606,14 +686,73 @@ pub(super) async fn require_exact_group_at(
 }
 
 #[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(super) async fn require_frontier_append_tail_at(
+    tr: &Transaction,
+    expected: &[&BodyAppendAdmission],
+) -> Result<()> {
+    if !expected[0].frontier_group {
+        return Ok(());
+    }
+    let rows = deferred_volume_rows(tr, &expected[0].original).await?;
+    let base = rows.first().unwrap_or(expected[0]);
+    ManagedCatalog::verify_reserved_append_tail_at(
+        tr,
+        &base.original.library_serial,
+        base.route,
+        base.original.owner_epoch,
+        base.index,
+        base.start_block,
+    )
+    .await
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(super) async fn require_checkpoint_groups_at(
+    tr: &Transaction,
+    expected: &[Vec<&BodyAppendAdmission>],
+) -> Result<()> {
+    let first = expected
+        .first()
+        .and_then(|group| group.first())
+        .ok_or(CatalogError::Incomplete)?;
+    let actual = deferred_volume_rows(tr, &first.original).await?;
+    let flattened = expected.iter().flatten().copied().collect::<Vec<_>>();
+    if !admission_group_matches(&actual, &flattened)
+        || !group_reservations_match(tr, &first.original).await?
+    {
+        return Err(CatalogError::Corrupt("物理检查点的完整原正文预约不同"));
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(super) async fn require_initial_group_at(
     tr: &Transaction,
     expected: &[&BodyAppendAdmission],
 ) -> Result<()> {
     validate_ordered_group(expected)?;
     let leader = &expected[0].original;
-    require_no_live_frontier_at(tr, leader.namespace, leader.volume_id).await?;
-    let actual = deferred_group_rows(tr, leader).await?;
+    let all = deferred_volume_rows(tr, leader).await?;
+    let actual: Vec<_> = all
+        .iter()
+        .filter(|member| member.batch == expected[0].batch)
+        .cloned()
+        .collect();
+    let prior: Vec<_> = all
+        .iter()
+        .filter(|member| member.batch != expected[0].batch)
+        .collect();
+    if prior.is_empty() {
+        require_no_live_frontier_at(tr, leader.namespace, leader.volume_id).await?;
+    } else {
+        if !expected[0].frontier_group || !prior[0].frontier_group {
+            return Err(CatalogError::PoolBusy);
+        }
+        let mut proposed: Vec<_> = prior.iter().map(|member| (*member).clone()).collect();
+        proposed.extend(expected.iter().map(|member| (*member).clone()));
+        validate_volume_groups(&proposed)?;
+        durable::require_frontier_append_at(tr, &prior, expected[0]).await?;
+    }
     if (actual.is_empty() && durable::group_manifest_exists(tr, &expected[0].original).await?)
         || (!actual.is_empty() && !admission_group_matches(&actual, expected))
         || !group_reservations_match(tr, &expected[0].original).await?
@@ -648,7 +787,7 @@ pub(super) async fn group_reservations_match(
     tr: &Transaction,
     intent: &ActiveFileIntent,
 ) -> Result<bool> {
-    let group = deferred_group_rows(tr, intent).await?;
+    let group = deferred_volume_rows(tr, intent).await?;
     let rows = read_page(
         tr,
         &super::volume_prefix(intent.volume_id, intent.volume_generation),
@@ -708,6 +847,10 @@ pub(super) async fn require_available(
                 .then_some(())
                 .ok_or(CatalogError::PoolBusy);
         }
+        if candidate.frontier_group {
+            return Err(CatalogError::PoolBusy);
+        }
+        require_no_live_frontier_at(tr, intent.namespace, intent.volume_id).await?;
         let mut ordered = group.iter().collect::<Vec<_>>();
         ordered.push(candidate);
         validate_ordered_group(&ordered)?;
@@ -1021,6 +1164,56 @@ mod tests {
         assert!(
             BodyAppendAdmission::new_deferred_paged_group(route, batch, &start, &oversize).is_err()
         );
+    }
+
+    #[test]
+    fn frontier_admissions_bound_distinct_original_batches() {
+        let (mut intent, route, mut start) = original();
+        intent.expected_size = u64::from(start.block_size);
+        let first = BodyAppendAdmission::new_deferred_frontier_group(
+            route,
+            Uuid::new_v4(),
+            &start,
+            &intent,
+        )
+        .unwrap();
+        assert_eq!(first.encode()[0], 5);
+        let decoded = BodyAppendAdmission::decode(
+            &first.encode(),
+            intent.namespace,
+            intent.request_epoch,
+            intent.operation_id,
+        )
+        .unwrap();
+        assert_eq!(decoded.encode(), first.encode());
+
+        start.block = first.end_block;
+        intent.operation_id = Uuid::new_v4();
+        intent.file_id = Uuid::new_v4();
+        intent.name = b"second".to_vec();
+        let second = BodyAppendAdmission::new_deferred_frontier_group(
+            route,
+            Uuid::new_v4(),
+            &start,
+            &intent,
+        )
+        .unwrap();
+        assert!(validate_volume_groups(&[first.clone(), second.clone()]).is_ok());
+        let mut shifted = second.clone();
+        shifted.start_block += 1;
+        assert!(validate_volume_groups(&[first.clone(), shifted]).is_err());
+        let mut old = second.clone();
+        old.frontier_group = false;
+        assert!(validate_volume_groups(&[first.clone(), old]).is_err());
+        start.block = second.end_block;
+        let third = BodyAppendAdmission::new_deferred_frontier_group(
+            route,
+            Uuid::new_v4(),
+            &start,
+            &intent,
+        )
+        .unwrap();
+        assert!(validate_volume_groups(&[first, second, third]).is_err());
     }
 
     #[tokio::test]

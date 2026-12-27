@@ -138,7 +138,7 @@ pub(crate) use reservation::shared_records;
 pub(crate) use reservation::{ActiveUploadProgress, BodyAppendAdmission};
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(crate) use reservation::{
-    DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember,
+    DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember, PublishedDeferredGroup,
     RecordedDeferredCheckpoint, SealedDeferredCheckpoint, SettledDeferredCheckpoint,
 };
 #[cfg(any(test, feature = "hardware-fault-tests"))]

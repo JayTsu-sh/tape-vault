@@ -154,7 +154,7 @@ async fn original_body_at(
         .await?
         .ok_or(CatalogError::Incomplete)?;
     let raw = read_history_plan_at(tr, &history).await?;
-    if !matches!(raw[32], 3 | 4) || history.ip_sha != [0; 32] {
+    if !matches!(raw[32], 3 | 4 | 6 | 7) || history.ip_sha != [0; 32] {
         return Err(CatalogError::Corrupt("周期 IP 欠账缺少原增量检查点证明"));
     }
     let proof = DeferredIncrementalProof {

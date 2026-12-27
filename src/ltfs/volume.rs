@@ -219,6 +219,8 @@ struct DeferredRecoveryState {
     medium_token: Option<[u8; 32]>,
     physical_done: bool,
     continuous: bool,
+    group_count: u8,
+    next_group: Option<u64>,
     execution_guard: Option<(u64, usize)>,
 }
 
@@ -253,6 +255,15 @@ impl SharedBodyEnd {
             return Err(TapeError::ReadIntegrity("共享记录 S4 连续性证据改变"));
         }
         Ok(())
+    }
+
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    fn after_non_medium_command(
+        &mut self,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+    ) -> Result<()> {
+        self.session = device.session_epoch();
+        self.check(device)
     }
 
     // A successful strictly checked mutation advances the opaque medium and
@@ -392,10 +403,34 @@ pub(crate) struct VolumeSession {
 pub(crate) struct DeferredVolumeSession {
     session: VolumeSession,
     state: DeferredRecoveryState,
+    first_group_usage: Option<(usize, u64)>,
 }
 
 #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
 impl DeferredVolumeSession {
+    pub(crate) fn staged_file_count(&self) -> u64 {
+        let mut count = 0;
+        self.session.working.walk_files(|_, _| count += 1);
+        count
+    }
+
+    pub(crate) fn record_first_group_usage(&mut self, files: usize, bytes: u64) {
+        if self.first_group_pending() {
+            self.first_group_usage = Some((files, bytes));
+        }
+    }
+
+    pub(crate) fn first_group_usage(&self) -> Option<(usize, u64)> {
+        self.first_group_usage
+    }
+
+    pub(crate) fn first_group_pending(&self) -> bool {
+        self.state.group_count == 1
+            && self.state.next_group.is_none()
+            && self.state.continuous
+            && self.state.medium_token.is_some()
+            && self.state.execution_guard.is_some()
+    }
     pub(crate) fn matches_device(
         &self,
         device: &dyn crate::scsi::transport::ScsiTransport,
@@ -988,6 +1023,112 @@ impl<'a> LtfsVolume<'a> {
         })
     }
 
+    /// The preceding original group must still be durably published. The
+    /// permit comes from the catalog's exact live-frontier transaction.
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    pub(crate) fn next_deferred_body_start(
+        &self,
+        prior: &crate::managed_catalog::PublishedDeferredGroup,
+    ) -> Result<BodyBatchStart> {
+        self.require_deferred_pending()?;
+        let state = self
+            .deferred_recovery
+            .as_ref()
+            .expect("checked pending state");
+        if state.group_count != 1
+            || !state.continuous
+            || state.medium_token.is_none()
+            || state.device_epoch.is_none()
+            || state.execution_guard.is_none()
+            || !self.device.supports_single_medium_mutation()
+            || state.source_proof != prior.source_proof()
+            || state.after_view != prior.after_view()
+            || state.reservation != prior.reservation()
+            || self.p1_write_head != prior.body_end()
+            || self.committed_construct != prior.base()
+        {
+            return Err(TapeError::ReadIntegrity("原已发布正文组与连续会话不同"));
+        }
+        let reservation = state.reservation;
+        Ok(BodyBatchStart {
+            index: self.committed_construct,
+            partition: self.label.data_partition,
+            block_size: self.block_size,
+            block: self.p1_write_head,
+            reservation,
+        })
+    }
+
+    /// Open only the specialized deferred append path once the next original
+    /// group reservation has committed. Ordinary LTFS operations remain gated.
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    pub(crate) fn begin_next_deferred_group(
+        &mut self,
+        prior: &crate::managed_catalog::PublishedDeferredGroup,
+    ) -> Result<()> {
+        let start = self.next_deferred_body_start(prior)?;
+        let state = self
+            .deferred_recovery
+            .as_ref()
+            .expect("checked pending state");
+        crate::scsi::reservation::verify_holder_without_ua_retry(self.device, start.reservation)?;
+        self.drive.deferred_locate(1, None)?;
+        let epoch = self.device.session_epoch();
+        self.drive.deferred_position(1, start.block)?;
+        crate::scsi::reservation::verify_holder_without_ua_retry(self.device, start.reservation)?;
+        if state.medium_token != self.device.medium_change_token()
+            || state.execution_guard != self.device.execution_guard()
+            || epoch != self.device.session_epoch()
+        {
+            return Err(TapeError::ReadIntegrity(
+                "下一延迟正文组核验期间设备资格改变",
+            ));
+        }
+        self.deferred_recovery
+            .as_mut()
+            .expect("checked pending state")
+            .device_epoch = epoch;
+        self.require_deferred_pending()?;
+        self.deferred_recovery
+            .as_mut()
+            .expect("checked pending state")
+            .next_group = Some(self.p1_write_head);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    pub(crate) fn deferred_group_base_view(&self) -> Result<[u8; 32]> {
+        if let Some(state) = self.deferred_recovery.as_ref() {
+            if state.next_group.is_some() && state.group_count == 1 {
+                return Ok(state.after_view);
+            }
+            return Err(TapeError::ReadIntegrity("原延迟正文组尚未准入下一组"));
+        }
+        crate::managed_catalog::DeferredBodyRecovery::fingerprint_view(&self.index)
+    }
+
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    fn require_deferred_append_writable(
+        &self,
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) -> Result<()> {
+        if let Some(state) = self.deferred_recovery.as_ref() {
+            if !self.writable
+                || state.next_group.is_none()
+                || state.group_count != 1
+                || state.reservation != reservation
+                || self.reservation_guard != Some(reservation)
+                || state.execution_guard != self.device.execution_guard()
+                || state.device_epoch != self.device.session_epoch()
+                || state.medium_token != self.device.medium_change_token()
+            {
+                return Err(TapeError::ReadIntegrity("下一延迟正文组设备资格已改变"));
+            }
+            return Ok(());
+        }
+        self.ensure_writable()
+    }
+
     #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
     pub(crate) fn into_deferred_session(mut self) -> Option<DeferredVolumeSession> {
         self.require_deferred_pending().ok()?;
@@ -998,6 +1139,7 @@ impl<'a> LtfsVolume<'a> {
         Some(DeferredVolumeSession {
             session: self.into_session_state()?,
             state,
+            first_group_usage: None,
         })
     }
 
@@ -1300,10 +1442,25 @@ impl<'a> LtfsVolume<'a> {
     /// physical receipt candidate; readers must keep using `index()` until S4.
     #[cfg(feature = "fdb")]
     pub(crate) fn pending_file_node(&self, path: &str) -> Option<&super::index::FileNode> {
-        if !self.writable() || !self.dirty {
+        if !self.writable || !self.dirty {
             return None;
         }
         let pending = self.working.find_file(path)?;
+        if self.reject_deferred_ordinary().is_err() {
+            #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+            {
+                let start = self.deferred_recovery.as_ref()?.next_group?;
+                if pending.extents.is_empty()
+                    || pending.extents.iter().any(|extent| {
+                        extent.partition != self.label.data_partition || extent.start_block < start
+                    })
+                {
+                    return None;
+                }
+            }
+            #[cfg(not(all(feature = "fdb", any(test, feature = "hardware-fault-tests"))))]
+            return None;
+        }
         if self
             .index
             .find_file(path)
@@ -1513,6 +1670,9 @@ impl<'a> LtfsVolume<'a> {
         source_proof: [u8; 32],
         after_view: [u8; 32],
     ) -> Result<()> {
+        let prior = self.deferred_recovery.as_ref();
+        let continuing =
+            prior.is_some_and(|state| state.next_group.is_some() && state.group_count == 1);
         if self.deferred_mount
             != Some((
                 reservation,
@@ -1523,7 +1683,13 @@ impl<'a> LtfsVolume<'a> {
             || self.committed_construct != base
             || self.p1_write_head != end
             || !self.dirty
-            || self.deferred_recovery.is_some()
+            || (prior.is_some() && !continuing)
+            || (continuing
+                && prior.is_some_and(|state| {
+                    state.medium_token != self.device.medium_change_token()
+                        || state.device_epoch != self.device.session_epoch()
+                        || state.execution_guard != self.device.execution_guard()
+                }))
             || crate::managed_catalog::DeferredBodyRecovery::fingerprint_view(&self.working)?
                 != after_view
         {
@@ -1542,6 +1708,15 @@ impl<'a> LtfsVolume<'a> {
         {
             return Err(TapeError::ReadIntegrity("原延迟正文连续状态在核验期间改变"));
         }
+        let source_proof = if continuing {
+            let mut hash = Sha256::new();
+            hash.update(b"tape-rs/deferred-common-checkpoint/1");
+            hash.update(prior.expect("checked original group").source_proof);
+            hash.update(source_proof);
+            hash.finalize().into()
+        } else {
+            source_proof
+        };
         self.deferred_recovery = Some(DeferredRecoveryState {
             source_proof,
             after_view,
@@ -1550,6 +1725,8 @@ impl<'a> LtfsVolume<'a> {
             medium_token: self.device.medium_change_token(),
             physical_done: false,
             continuous: true,
+            group_count: if continuing { 2 } else { 1 },
+            next_group: None,
             execution_guard: self.device.execution_guard(),
         });
         self.writable = true;
@@ -1565,12 +1742,23 @@ impl<'a> LtfsVolume<'a> {
         reservation: crate::scsi::reservation::ReservationKey,
         end_block: u64,
     ) -> Result<()> {
-        self.ensure_writable()?;
+        self.require_deferred_append_writable(reservation)?;
         if !self.dirty {
             return Err(TapeError::Refused {
                 reason: "正文屏障必须覆盖当前待提交正文".into(),
             });
         }
+        let mut witness = self
+            .deferred_recovery
+            .as_ref()
+            .filter(|state| state.next_group.is_some())
+            .map(|state| SharedBodyEnd {
+                reservation,
+                end_block,
+                session: state.device_epoch,
+                medium: state.medium_token,
+                execution: state.execution_guard,
+            });
         let exact_position = || {
             if self.reservation_guard != Some(reservation) || self.p1_write_head != end_block {
                 return Err(TapeError::ReadIntegrity("原延迟正文实际末块或预留不同"));
@@ -1580,6 +1768,11 @@ impl<'a> LtfsVolume<'a> {
         };
         let result = (|| {
             exact_position().map_err(|error| ("body_position", error))?;
+            if let Some(witness) = witness.as_ref() {
+                witness
+                    .check(self.device)
+                    .map_err(|error| ("body_position", error))?;
+            }
             let response = self
                 .device
                 .execute_no_data(&crate::scsi::cdb::write_filemarks(0), 60_000)
@@ -1606,10 +1799,30 @@ impl<'a> LtfsVolume<'a> {
             response
                 .require_good()
                 .map_err(|error| ("body_barrier", error))?;
+            if let Some(witness) = witness.as_mut() {
+                witness
+                    .advance(self.device, crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)
+                    .map_err(|error| ("body_barrier", error))?;
+            }
             exact_position().map_err(|error| ("body_position_after", error))?;
+            if let Some(witness) = witness.as_ref() {
+                witness
+                    .check(self.device)
+                    .map_err(|error| ("body_position_after", error))?;
+            }
             Ok(())
         })();
-        self.finish_commit(result)
+        self.finish_commit(result)?;
+        if let Some(witness) = witness {
+            witness.check(self.device)?;
+            let state = self
+                .deferred_recovery
+                .as_mut()
+                .expect("checked continuation");
+            state.medium_token = witness.medium;
+            state.device_epoch = witness.session;
+        }
+        Ok(())
     }
 
     /// S4 index identity from the last successful sync or a verified mount.
@@ -2218,6 +2431,8 @@ impl<'a> LtfsVolume<'a> {
             medium_token,
             physical_done: false,
             continuous: false,
+            group_count: 1,
+            next_group: None,
             execution_guard,
         });
         Ok(())
@@ -2280,6 +2495,8 @@ impl<'a> LtfsVolume<'a> {
             medium_token,
             physical_done: false,
             continuous: true,
+            group_count: 1,
+            next_group: None,
             execution_guard: self.device.execution_guard(),
         });
         self.prepare_deferred_checkpoint(update_time, false, checkpoint_ip)
@@ -2490,6 +2707,7 @@ impl<'a> LtfsVolume<'a> {
         if !self.writable
             || !self.dirty
             || state.physical_done
+            || state.next_group.is_some()
             || self.reservation_guard != Some(state.reservation)
             || self.device.session_epoch() != state.device_epoch
             || self.device.execution_guard() != state.execution_guard
@@ -3068,6 +3286,8 @@ impl<'a> LtfsVolume<'a> {
             medium_token: medium,
             physical_done: true,
             continuous: false,
+            group_count: 1,
+            next_group: None,
             execution_guard: self.device.execution_guard(),
         });
         observed.writable = false;
@@ -3173,6 +3393,8 @@ impl<'a> LtfsVolume<'a> {
             medium_token: medium,
             physical_done: true,
             continuous: false,
+            group_count: 1,
+            next_group: None,
             execution_guard: self.device.execution_guard(),
         });
         observed.writable = false;
@@ -4024,7 +4246,10 @@ impl<'a> LtfsVolume<'a> {
                 reason: "延迟正文原设备预留不同".into(),
             });
         }
-        let result = self.append_managed_file(path, reader, metadata, size, batch_cap_mib);
+        self.require_deferred_append_writable(reservation)?;
+        let fixed = managed_write_batch_bytes(self.block_size, size, batch_cap_mib)
+            .map(|bytes| (size, bytes));
+        let result = self.append_file_inner_admitted(path, reader, &[], metadata, fixed);
         if result.is_err() {
             self.retain_deferred_body_attempt(reservation);
         }
@@ -4039,13 +4264,25 @@ impl<'a> LtfsVolume<'a> {
         preserved: Option<&FileMetadata>,
         fixed: Option<(u64, usize)>,
     ) -> Result<u64> {
+        self.ensure_writable()?;
+        self.append_file_inner_admitted(path, r, xattrs, preserved, fixed)
+    }
+
+    fn append_file_inner_admitted<R: Read>(
+        &mut self,
+        path: &str,
+        r: &mut R,
+        xattrs: &[(&str, &str)],
+        preserved: Option<&FileMetadata>,
+        fixed: Option<(u64, usize)>,
+    ) -> Result<u64> {
         let mut source = StreamBlocks {
             reader: r,
             buffer: self.write_buffer.take().unwrap_or_else(|| {
                 crate::scsi::buffer::TransferBuffer::new(self.block_size as usize)
             }),
         };
-        let result = self.append_blocks(path, &mut source, xattrs, preserved, fixed);
+        let result = self.append_blocks_admitted(path, &mut source, xattrs, preserved, fixed);
         self.write_buffer = Some(source.buffer);
         result
     }
@@ -4066,6 +4303,17 @@ impl<'a> LtfsVolume<'a> {
         fixed: Option<(u64, usize)>,
     ) -> Result<u64> {
         self.ensure_writable()?;
+        self.append_blocks_admitted(path, source, xattrs, preserved, fixed)
+    }
+
+    fn append_blocks_admitted(
+        &mut self,
+        path: &str,
+        source: &mut impl BlockSource,
+        xattrs: &[(&str, &str)],
+        preserved: Option<&FileMetadata>,
+        fixed: Option<(u64, usize)>,
+    ) -> Result<u64> {
         if path.is_empty() || path.ends_with('/') {
             return Err(TapeError::Ltfs(format!("非法文件路径: {}", path)));
         }
@@ -4076,10 +4324,30 @@ impl<'a> LtfsVolume<'a> {
         // 写第一个字节之前先确认自己仍是预留持有者：陈旧轮次的实例在这里就停下，什么也不落带。
         self.check_reservation_guard()?;
 
+        #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+        let mut continuation = self
+            .deferred_recovery
+            .as_ref()
+            .filter(|state| state.next_group.is_some())
+            .map(|state| SharedBodyEnd {
+                reservation: state.reservation,
+                end_block: self.p1_write_head,
+                session: state.device_epoch,
+                medium: state.medium_token,
+                execution: state.execution_guard,
+            });
         // 1. 实时核验 P1 write head，仅在位置不同或不精确时定位。
         #[cfg(feature = "fdb")]
         let locating = fixed.map(|_| std::time::Instant::now());
-        self.drive.locate_if_needed(1, self.p1_write_head)?;
+        #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+        let is_continuation = continuation.is_some();
+        #[cfg(not(all(feature = "fdb", any(test, feature = "hardware-fault-tests"))))]
+        let is_continuation = false;
+        if is_continuation {
+            self.drive.deferred_position(1, self.p1_write_head)?;
+        } else {
+            self.drive.locate_if_needed(1, self.p1_write_head)?;
+        }
         #[cfg(feature = "fdb")]
         let located = std::time::Instant::now();
         #[cfg(feature = "fdb")]
@@ -4156,6 +4424,14 @@ impl<'a> LtfsVolume<'a> {
                                 source.fill_fixed_batch(&mut buffer, used, record_bytes)?;
                                 let writing = std::time::Instant::now();
                                 input_time += writing - reading;
+                                #[cfg(any(test, feature = "hardware-fault-tests"))]
+                                if let Some(witness) = continuation.as_mut() {
+                                    if writes == 0 {
+                                        witness.after_non_medium_command(self.device)?;
+                                    } else {
+                                        witness.check(self.device)?;
+                                    }
+                                }
                                 if let Err(error) = self.drive.write_fixed_batch(&buffer.as_slice()[..used]) {
                                     log::warn!(
                                         "正文固定批次未确认 volume={} batch={} preceding_bytes={} block={} bytes={} guarded_us={} error={}",
@@ -4163,6 +4439,10 @@ impl<'a> LtfsVolume<'a> {
                                         used, writing.elapsed().as_micros(), error,
                                     );
                                     return Err(error);
+                                }
+                                #[cfg(any(test, feature = "hardware-fault-tests"))]
+                                if let Some(witness) = continuation.as_mut() {
+                                    witness.advance(self.device, crate::scsi::cdb::opcode::WRITE_6)?;
                                 }
                                 last_write = std::time::Instant::now();
                                 if writes == 0 {
@@ -4197,6 +4477,10 @@ impl<'a> LtfsVolume<'a> {
             // Verify the physical write head before switching back to ordinary
             // records. A mismatch is an unknown tail, never a seek-and-retry.
             let result = result.and_then(|written| {
+                #[cfg(any(test, feature = "hardware-fault-tests"))]
+                if let Some(witness) = continuation.as_mut() {
+                    witness.after_non_medium_command(self.device)?;
+                }
                 if written.is_some() {
                     self.drive.require_exact_position(1, cur_block)?;
                 }
@@ -4225,7 +4509,18 @@ impl<'a> LtfsVolume<'a> {
                 input_time += now - reading;
                 now
             });
-            let written = match self.drive.write_block(block) {
+            #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+            let transfer = if let Some(witness) = continuation.as_mut() {
+                witness.check(self.device)?;
+                self.drive.deferred_write_record(block)?;
+                witness.advance(self.device, crate::scsi::cdb::opcode::WRITE_6)?;
+                Ok(block.len())
+            } else {
+                self.drive.write_block(block)
+            };
+            #[cfg(not(all(feature = "fdb", any(test, feature = "hardware-fault-tests"))))]
+            let transfer = self.drive.write_block(block);
+            let written = match transfer {
                 Ok(n) => n,
                 Err(e) => {
                     self.freeze_after_commit_failure("data_records", &e);
@@ -4285,10 +4580,16 @@ impl<'a> LtfsVolume<'a> {
             debug!("append 空文件: {}", path);
         }
 
+        #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+        if let Some(witness) = continuation.as_ref() {
+            self.drive.deferred_position(1, cur_block)?;
+            witness.check(self.device)?;
+        }
+
         // 3. 更新 p1_write_head（尚未写 FM；FM 只在 commit 时写一次）
         self.p1_write_head = cur_block;
 
-        self.register_appended_file(
+        let result = self.register_appended_file(
             path,
             start_block,
             byte_count,
@@ -4296,7 +4597,18 @@ impl<'a> LtfsVolume<'a> {
             preserved,
             md5,
             sha256,
-        )
+        )?;
+        #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+        if let Some(witness) = continuation {
+            witness.check(self.device)?;
+            let state = self
+                .deferred_recovery
+                .as_mut()
+                .expect("checked continuation");
+            state.medium_token = witness.medium;
+            state.device_epoch = witness.session;
+        }
+        Ok(result)
     }
 
     /// Check the experimental transport capability before spending the FDB

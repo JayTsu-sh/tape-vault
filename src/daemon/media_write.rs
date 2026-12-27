@@ -1634,6 +1634,20 @@ pub(in crate::daemon) fn deferred_dp_only_full_enabled(volume: Uuid) -> bool {
             })
 }
 
+/// The two-original-group experiment requires explicit volume selection in
+/// addition to the deferred PUT and live frontier experiments.
+#[cfg(feature = "hardware-fault-tests")]
+pub(in crate::daemon) fn deferred_two_group_enabled(volume: Uuid) -> bool {
+    deferred_manifest_format(volume) == crate::managed_catalog::DeferredManifestFormat::Frontier
+        && std::env::var("TAPE_RS_DEFERRED_TWO_GROUP_VOLUME")
+            .ok()
+            .is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|id| Uuid::parse_str(id).ok() == Some(volume))
+            })
+}
+
 /// The v2 authority requires a separate explicit volume selection. Existing
 /// v1 companion experiments retain their original format and semantics.
 #[cfg(feature = "hardware-fault-tests")]
@@ -1817,6 +1831,8 @@ pub(in crate::daemon) async fn prepare_rolling_upload(
         .ok_or_else(|| TapeError::Catalog("滚动正文组为空".into()))?;
     let admission = if leader.is_paged_group() {
         BodyAppendAdmission::new_deferred_paged_group(route, batch, start, intent)
+    } else if deferred_two_group_enabled(intent.volume_id) {
+        BodyAppendAdmission::new_deferred_frontier_group(route, batch, start, intent)
     } else {
         BodyAppendAdmission::new_deferred_group(route, batch, start, intent)
     }
@@ -1842,6 +1858,7 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     uploads: &[ActiveMediaUpload],
     max_attributes_bytes: usize,
     mut rolling: Option<&mut RollingDeferredInput<'_>>,
+    prior: Option<&crate::managed_catalog::PublishedDeferredGroup>,
     armed: impl FnOnce(),
 ) -> Result<(
     ActiveIndexIdentity,
@@ -1862,7 +1879,11 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         });
     }
     let format = deferred_manifest_format(intent.volume_id);
-    let previous = ActiveIndexIdentity::from(volume.verified_committed_index_construct()?);
+    let previous = ActiveIndexIdentity::from(if let Some(prior) = prior {
+        volume.next_deferred_body_start(prior)?.index
+    } else {
+        volume.verified_committed_index_construct()?
+    });
     let batch = Uuid::new_v4();
     let paths = paths_for_batch(intent.volume_id, previous.generation, batch, uploads)?;
     if catalog
@@ -1905,12 +1926,12 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         .await
         .map_err(|e| catalog_error("延迟正文文件数", e))?;
     if count != index_file_count(volume.index())
-        || count
+        || index_file_count(volume.staged_index())
             .checked_add(uploads.len() as u64)
             .is_none_or(|total| total > policy.file_limit)
         || paths
             .iter()
-            .any(|path| volume.index().find_file(path).is_some())
+            .any(|path| volume.staged_index().find_file(path).is_some())
     {
         return Err(TapeError::Refused {
             reason: "延迟正文现有目录或文件数不满足准入".into(),
@@ -1932,18 +1953,26 @@ pub(in crate::daemon) async fn append_deferred_active_group(
             upload.intent.expected_size,
         )?;
     }
-    let mut start = volume.body_append_start()?;
+    let mut start = if let Some(prior) = prior {
+        volume.next_deferred_body_start(prior)?
+    } else {
+        volume.body_append_start()?
+    };
+    let group_start = start.block;
     let reservation = start.reservation;
     let mut admissions = Vec::with_capacity(uploads.len());
     let mut inputs = Vec::with_capacity(uploads.len());
     for ((upload, path), attributes) in uploads.iter().zip(paths).zip(metadata) {
-        let admission =
-            if format == crate::managed_catalog::DeferredManifestFormat::AuthoritativePages {
-                BodyAppendAdmission::new_deferred_paged_group(route, batch, &start, &upload.intent)
-            } else {
-                BodyAppendAdmission::new_deferred_group(route, batch, &start, &upload.intent)
-            }
-            .map_err(|e| catalog_error("延迟正文原范围", e))?;
+        let admission = if format
+            == crate::managed_catalog::DeferredManifestFormat::AuthoritativePages
+        {
+            BodyAppendAdmission::new_deferred_paged_group(route, batch, &start, &upload.intent)
+        } else if deferred_two_group_enabled(intent.volume_id) {
+            BodyAppendAdmission::new_deferred_frontier_group(route, batch, &start, &upload.intent)
+        } else {
+            BodyAppendAdmission::new_deferred_group(route, batch, &start, &upload.intent)
+        }
+        .map_err(|e| catalog_error("延迟正文原范围", e))?;
         start.block = admission.end_block();
         admissions.push(admission.clone());
         inputs.push(PreparedRollingUpload::new(
@@ -1967,7 +1996,10 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     armed();
     let cap = write_batch_cap_mib();
     let result = async {
-        let mut previous_view = volume.index().clone();
+        if let Some(prior) = prior {
+            volume.begin_next_deferred_group(prior)?;
+        }
+        let mut previous_view = volume.staged_index().clone();
         let mut members = Vec::with_capacity(uploads.len());
         for prepared in inputs {
             members.push(prepared.append(
@@ -2026,11 +2058,16 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     }
     .await;
     let versions = result.inspect_err(|_| volume.retain_deferred_body_attempt(reservation))?;
-    Ok((
-        previous,
-        volume.into_deferred_session().map(Box::new),
-        versions,
-    ))
+    let total_bytes = start
+        .block
+        .checked_sub(group_start)
+        .and_then(|blocks| blocks.checked_mul(u64::from(volume.block_size())))
+        .ok_or_else(|| TapeError::Catalog("延迟正文组字节数溢出".into()))?;
+    let session = volume.into_deferred_session().map(|mut session| {
+        session.record_first_group_usage(admissions.len(), total_bytes);
+        Box::new(session)
+    });
+    Ok((previous, session, versions))
 }
 
 /// Shared-record S4 execution for a budgeted in-memory group. The caller has
@@ -2260,6 +2297,7 @@ pub(crate) async fn fixture_rolling_direct(
         &uploads,
         8 << 20,
         Some(&mut next),
+        None,
         || {
             futures_executor::block_on(async {
                 assert_eq!(
@@ -2459,6 +2497,7 @@ pub(crate) async fn fixture_mixed_range_group(
         &uploads,
         8 << 20,
         Some(&mut next),
+        None,
         || {},
     ))
     .await

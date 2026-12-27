@@ -6,7 +6,7 @@ const MAX_GROUPS: usize = 2;
 const DOMAIN: &[u8] = b"tape-rs/published-deferred-frontier/1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Group {
+pub(super) struct Group {
     scope: [u8; 32],
     batch: Uuid,
     epoch: u64,
@@ -24,7 +24,7 @@ struct Group {
 }
 
 impl Group {
-    fn capture(members: &[(&DurableBodyEvidence, &IndexDebt)]) -> Result<Self> {
+    pub(super) fn capture(members: &[(&DurableBodyEvidence, &IndexDebt)]) -> Result<Self> {
         let proof = ordered_source_proof(members)?;
         let (first, before) = members[0];
         let (last, after) = members[members.len() - 1];
@@ -98,7 +98,7 @@ impl Group {
     }
 }
 
-fn require_chain(groups: &[Group]) -> Result<()> {
+pub(super) fn require_chain(groups: &[Group]) -> Result<()> {
     let invalid = || CatalogError::Invalid("正文前沿组数、卷尾、目录或容量预算不符");
     if groups.is_empty() || groups.len() > MAX_GROUPS {
         return Err(invalid());
@@ -160,17 +160,198 @@ fn encode(group: &Group, key: &[u8], published: bool) -> Result<Vec<u8>> {
     Ok(value)
 }
 
-async fn store(
+const GROUP_BYTES: usize = 224;
+
+fn decode_group(raw: &[u8]) -> Result<Group> {
+    let corrupt = || CatalogError::Corrupt("正文前沿记录无效");
+    if raw.len() != GROUP_BYTES {
+        return Err(corrupt());
+    }
+    Ok(Group {
+        scope: raw[0..32].try_into().unwrap(),
+        batch: uuid_from(&raw[32..48])?,
+        epoch: read_u64(&raw[48..56]),
+        operation: uuid_from(&raw[56..72])?,
+        proof: raw[72..104].try_into().unwrap(),
+        start: read_u64(&raw[104..112]),
+        end: read_u64(&raw[112..120]),
+        before: raw[120..152].try_into().unwrap(),
+        after: raw[152..184].try_into().unwrap(),
+        before_uid: read_u64(&raw[184..192]),
+        after_uid: read_u64(&raw[192..200]),
+        files: usize::try_from(read_u64(&raw[200..208])).map_err(|_| corrupt())?,
+        bytes: read_u64(&raw[208..216]),
+        debt_bytes: usize::try_from(read_u64(&raw[216..224])).map_err(|_| corrupt())?,
+    })
+}
+
+fn encode_live(groups: &[(Group, bool)], key: &[u8]) -> Result<Vec<u8>> {
+    require_chain(
+        &groups
+            .iter()
+            .map(|(group, _)| group.clone())
+            .collect::<Vec<_>>(),
+    )?;
+    if groups.len() == 1 {
+        return encode(&groups[0].0, key, groups[0].1);
+    }
+    if !groups[0].1 {
+        return Err(CatalogError::Incomplete);
+    }
+    let mut payload = vec![2, 2];
+    for (group, published) in groups {
+        payload.push(u8::from(*published));
+        group.encode(&mut payload);
+    }
+    let mut value = Sha256::new()
+        .chain_update(DOMAIN)
+        .chain_update(key)
+        .chain_update(&payload)
+        .finalize()
+        .to_vec();
+    value.extend_from_slice(&payload);
+    Ok(value)
+}
+
+fn decode_live(raw: &[u8], key: &[u8]) -> Result<Vec<(Group, bool)>> {
+    let corrupt = || CatalogError::Corrupt("正文卷前沿编码无效");
+    let payload = raw.get(32..).ok_or_else(corrupt)?;
+    let mut groups = Vec::new();
+    match payload {
+        [1, status @ 0..=1, 1, rest @ ..] => {
+            groups.push((decode_group(rest)?, *status == 1));
+        }
+        [2, 2, rest @ ..] if rest.len() == 2 * (GROUP_BYTES + 1) => {
+            for chunk in rest.chunks_exact(GROUP_BYTES + 1) {
+                if chunk[0] > 1 {
+                    return Err(corrupt());
+                }
+                groups.push((decode_group(&chunk[1..])?, chunk[0] == 1));
+            }
+        }
+        _ => return Err(corrupt()),
+    }
+    if encode_live(&groups, key)? != raw {
+        return Err(corrupt());
+    }
+    Ok(groups)
+}
+
+async fn live_at(tr: &Transaction, intent: &ActiveFileIntent) -> Result<Vec<(Group, bool)>> {
+    let key = live_frontier_key(intent.namespace, intent.volume_id);
+    tr.get(&key, false)
+        .await?
+        .map_or(Ok(Vec::new()), |raw| decode_live(&raw, &key))
+}
+
+fn pair_key_for(intent: &ActiveFileIntent) -> Vec<u8> {
+    let mut key = group_key(intent);
+    key.push(b'p');
+    key
+}
+
+async fn leader_for(
     tr: &Transaction,
-    group: &Group,
     intent: &ActiveFileIntent,
-    published: bool,
+    group: &Group,
+) -> Result<ActiveFileIntent> {
+    let key = super::super::record_key_for_identity(
+        intent.namespace,
+        intent.volume_id,
+        group.epoch,
+        group.operation,
+        super::super::SUBTYPE,
+    );
+    let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
+    let evidence = DurableBodyEvidence::decode_for_key(
+        intent.namespace,
+        intent.volume_id,
+        group.epoch,
+        group.operation,
+        &raw,
+    )?;
+    if evidence.admission.batch != group.batch {
+        return Err(CatalogError::Corrupt("正文前沿原组不同"));
+    }
+    Ok(evidence.admission.original)
+}
+
+pub(super) async fn leaders_at(
+    tr: &Transaction,
+    intent: &ActiveFileIntent,
+) -> Result<Vec<ActiveFileIntent>> {
+    let group_key = group_key(intent);
+    let pair_key = pair_key_for(intent);
+    let mut chain = live_at(tr, intent).await?;
+    if !chain.iter().any(|(group, _)| {
+        (group.epoch, group.operation) == (intent.request_epoch, intent.operation_id)
+    }) {
+        chain = match tr.get(&pair_key, false).await? {
+            Some(value) => decode_live(&value, &pair_key)?,
+            None => return Ok(vec![intent.clone()]),
+        };
+    }
+    let mut leaders = Vec::with_capacity(chain.len());
+    for (group, published) in &chain {
+        let leader = leader_for(tr, intent, group).await?;
+        let key = self::group_key(&leader);
+        if tr.get(&key, false).await?.as_deref()
+            != Some(encode(group, &key, *published)?.as_slice())
+        {
+            return Err(CatalogError::Corrupt("原正文前沿历史不同"));
+        }
+        if chain.len() == 2 && chain[1].1 {
+            let pair = pair_key_for(&leader);
+            if tr.get(&pair, false).await?.as_deref()
+                != Some(encode_live(&chain, &pair)?.as_slice())
+            {
+                return Err(CatalogError::Corrupt("原正文共同前沿历史缺失或不同"));
+            }
+        }
+        leaders.push(leader);
+    }
+    if !leaders.iter().any(|leader| leader == intent) || tr.get(&group_key, false).await?.is_none()
+    {
+        return Err(CatalogError::Corrupt("原正文前沿组不在链中"));
+    }
+    Ok(leaders)
+}
+
+pub(super) async fn require_append_at(
+    tr: &Transaction,
+    prior: &[&BodyAppendAdmission],
+    next: &BodyAppendAdmission,
 ) -> Result<()> {
-    for key in [
-        group_key(intent),
-        live_frontier_key(intent.namespace, intent.volume_id),
-    ] {
-        tr.set(&key, &encode(group, &key, published)?);
+    let leader = &prior[0].original;
+    let chain = live_at(tr, leader).await?;
+    if chain.len() != 1 || !chain[0].1 {
+        return Err(CatalogError::PoolBusy);
+    }
+    let members = load_ordered_group(tr, leader)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let refs = members
+        .iter()
+        .map(|(proof, debt)| (proof, debt))
+        .collect::<Vec<_>>();
+    let group = Group::capture(&refs)?;
+    if group != chain[0].0
+        || members.len() != prior.len()
+        || members
+            .iter()
+            .zip(prior)
+            .any(|((proof, _), original)| proof.admission.encode() != original.encode())
+        || group.end != next.start_block
+        || tr
+            .get(&super::super::record_key_for(leader, 13), false)
+            .await?
+            .is_some()
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    let window = requests::window(tr, leader.namespace).await?;
+    for (proof, debt) in refs {
+        checkpoint::require_published_at(tr, proof, debt, leader.namespace, Some(window)).await?;
     }
     Ok(())
 }
@@ -180,22 +361,29 @@ pub(super) async fn require_new_at(
     members: &[(&DurableBodyEvidence, &IndexDebt)],
 ) -> Result<()> {
     let group = Group::capture(members)?;
-    require_chain(std::slice::from_ref(&group))?;
     let original = &members[0].0.admission.original;
-    if tr.get(&group_key(original), false).await?.is_some()
-        || tr
-            .get(
-                &live_frontier_key(original.namespace, original.volume_id),
-                false,
-            )
-            .await?
-            .is_some()
-    {
-        // Current one-group reservation and LTFS session cannot yet reopen
-        // an occupied frontier. Preserve all outstanding original claims.
+    if tr.get(&group_key(original), false).await?.is_some() {
         return Err(CatalogError::PoolBusy);
     }
-    Ok(())
+    let mut chain = live_at(tr, original).await?;
+    if !chain.is_empty()
+        && (!members[0].0.admission.frontier_group || chain.len() != 1 || !chain[0].1)
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    if !chain.is_empty() {
+        let rows = deferred_volume_rows(tr, original).await?;
+        let prior = rows
+            .iter()
+            .filter(|admission| admission.batch != group.batch)
+            .collect::<Vec<_>>();
+        if prior.is_empty() {
+            return Err(CatalogError::Incomplete);
+        }
+        require_append_at(tr, &prior, &members[0].0.admission).await?;
+    }
+    chain.push((group, false));
+    require_chain(&chain.into_iter().map(|(g, _)| g).collect::<Vec<_>>())
 }
 
 pub(super) async fn register_at(
@@ -205,7 +393,13 @@ pub(super) async fn register_at(
     require_new_at(tr, members).await?;
     let original = &members[0].0.admission.original;
     let group = Group::capture(members)?;
-    store(tr, &group, original, false).await
+    let history = group_key(original);
+    tr.set(&history, &encode(&group, &history, false)?);
+    let mut chain = live_at(tr, original).await?;
+    chain.push((group, false));
+    let key = live_frontier_key(original.namespace, original.volume_id);
+    tr.set(&key, &encode_live(&chain, &key)?);
+    Ok(())
 }
 
 pub(super) async fn require_at(
@@ -219,24 +413,28 @@ pub(super) async fn require_at(
         .get(&history_key, false)
         .await?
         .ok_or(CatalogError::Incomplete)?;
-    let published = tr
-        .get(
-            &DeferredBodySource::from_evidence(members[0].0, members[0].1)?.publication_key(),
-            false,
-        )
-        .await?
-        .is_some();
+    let source = DeferredBodySource::from_evidence(members[0].0, members[0].1)?;
+    let published = match tr.get(&source.publication_key(), false).await? {
+        Some(value) => {
+            if value.as_ref() != source.publication_value()? {
+                return Err(CatalogError::Corrupt("原正文前沿发布记录不同"));
+            }
+            true
+        }
+        None => false,
+    };
     if saved.as_ref() != encode(&group, &history_key, published)? {
         return Err(CatalogError::Corrupt("原正文前沿发布证明不同"));
     }
-    let key = live_frontier_key(original.namespace, original.volume_id);
-    let actual = tr.get(&key, false).await?;
-    let expected = encode(&group, &key, published)?;
+    let chain = live_at(tr, original).await?;
+    let contains = chain
+        .iter()
+        .any(|(candidate, status)| *candidate == group && *status == published);
     if matching_at(tr, &members[0].0.receipt).await?.is_some() {
-        if actual.as_deref() != Some(expected.as_slice()) {
+        if !contains {
             return Err(CatalogError::Corrupt("未结清原正文卷前沿缺失或改变"));
         }
-    } else if !published || actual.as_deref() == Some(expected.as_slice()) {
+    } else if !published || contains {
         return Err(CatalogError::Corrupt("原正文前沿与结清状态不同"));
     }
     Ok(())
@@ -248,12 +446,30 @@ pub(super) async fn publish_at(
 ) -> Result<()> {
     let original = &members[0].0.admission.original;
     let group = Group::capture(members)?;
-    store(tr, &group, original, true).await
+    let mut chain = live_at(tr, original).await?;
+    let latest = chain.last_mut().ok_or(CatalogError::Incomplete)?;
+    if latest.0 != group || latest.1 {
+        return Err(CatalogError::Corrupt("发布正文前沿不同"));
+    }
+    latest.1 = true;
+    let history = group_key(original);
+    tr.set(&history, &encode(&group, &history, true)?);
+    let key = live_frontier_key(original.namespace, original.volume_id);
+    tr.set(&key, &encode_live(&chain, &key)?);
+    if chain.len() == 2 {
+        for (group, _) in &chain {
+            let leader = leader_for(tr, original, group).await?;
+            let key = pair_key_for(&leader);
+            if tr.get(&key, false).await?.is_some() {
+                return Err(CatalogError::Corrupt("原正文前沿组合历史已存在"));
+            }
+            tr.set(&key, &encode_live(&chain, &key)?);
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn retire_at(tr: &Transaction, original: &ActiveFileIntent) {
-    // The caller has loaded and validated the required original manifest and
-    // live frontier in this same transaction, before recording physical history.
     tr.clear(&live_frontier_key(original.namespace, original.volume_id));
 }
 
@@ -292,6 +508,20 @@ mod tests {
             ..first.clone()
         };
         require_chain(&[first.clone(), second.clone()]).unwrap();
+        for groups in [
+            vec![(first.clone(), false)],
+            vec![(first.clone(), true), (second.clone(), false)],
+            vec![(first.clone(), true), (second.clone(), true)],
+        ] {
+            let key = b"test-frontier";
+            let encoded = encode_live(&groups, key).unwrap();
+            assert_eq!(decode_live(&encoded, key).unwrap(), groups);
+            assert!(decode_live(&encoded, b"wrong-key").is_err());
+            let mut damaged = encoded;
+            let end = damaged.len() - 1;
+            damaged[end] ^= 1;
+            assert!(decode_live(&damaged, key).is_err());
+        }
         assert!(require_chain(&[second.clone(), first.clone()]).is_err());
         for invalid in [
             Group {

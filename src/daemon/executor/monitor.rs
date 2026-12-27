@@ -386,6 +386,25 @@ impl ScsiTransport for Tracked<'_> {
     fn medium_change_token(&self) -> Option<[u8; 32]> {
         self.device.medium_change_token()
     }
+    fn supports_single_medium_mutation(&self) -> bool {
+        self.device.supports_single_medium_mutation()
+    }
+    fn verify_single_medium_mutation(
+        &self,
+        opcode: u8,
+        previous: [u8; 32],
+        previous_session: u64,
+        current: [u8; 32],
+        current_session: u64,
+    ) -> bool {
+        self.device.verify_single_medium_mutation(
+            opcode,
+            previous,
+            previous_session,
+            current,
+            current_session,
+        )
+    }
     fn execution_guard(&self) -> Option<(u64, usize)> {
         self.device.execution_guard()
     }

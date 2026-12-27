@@ -14,7 +14,7 @@ use body_admission::VerifiedBodyAppend;
 pub(crate) use body_admission::shared_records;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(crate) use body_admission::{
-    DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember,
+    DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember, PublishedDeferredGroup,
     RecordedDeferredCheckpoint, SealedDeferredCheckpoint, SettledDeferredCheckpoint,
 };
 #[cfg(any(test, feature = "hardware-fault-tests"))]
@@ -824,6 +824,7 @@ impl ManagedCatalog {
         body_admission::validate_ordered_group(&expected)?;
         let tr = self.db.create_trx()?;
         body_admission::require_initial_group_at(&tr, &expected).await?;
+        body_admission::require_frontier_append_tail_at(&tr, &expected).await?;
         members[0].require_no_segments_at(&tr).await?;
         for member in members {
             let intent = member.original();

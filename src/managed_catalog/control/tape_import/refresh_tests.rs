@@ -1621,6 +1621,36 @@ fn published_frontier_is_required_until_original_checkpoint() {
     run_body_fixture(BodyCase::Frontier);
 }
 
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，两个原组的共同物理检查点"]
+fn common_checkpoint_hot_two_original_groups() {
+    run_body_fixture(BodyCase::CommonHot);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，两组共用 DP Full 和保留原 IP"]
+fn common_checkpoint_dp_full_two_original_groups() {
+    run_body_fixture(BodyCase::CommonDpFull);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，两个原组的冷恢复检查点"]
+fn common_checkpoint_cold_two_original_groups() {
+    run_body_fixture(BodyCase::CommonCold);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，共同检查点回执恢复"]
+fn common_checkpoint_lost_vci_reply_two_original_groups() {
+    run_body_fixture(BodyCase::CommonLostReply);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，第二原组中断的只读接管检查"]
+fn common_interrupted_second_preserves_both_original_groups() {
+    run_body_fixture(BodyCase::CommonInterrupted);
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum BodyCase {
     Shared,
@@ -1662,6 +1692,11 @@ enum BodyCase {
     ExpandedPagedManifest,
     LegacyCompanion,
     Frontier,
+    CommonHot,
+    CommonDpFull,
+    CommonCold,
+    CommonLostReply,
+    CommonInterrupted,
     Segments,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -1708,11 +1743,12 @@ impl std::io::Read for ProbeUpload<'_> {
 
 fn run_body_fixture(case: BodyCase) {
     let _ = env_logger::try_init();
-    // Run the combined media paths with the same bounded stack as a drive
-    // actor. The large debug futures include real FDB operations and LTFS state.
+    // The full matrix keeps multiple debug-build FDB and LTFS futures in one
+    // fixture. Give the test harness room for those branches; the drive actor
+    // uses its own production stack budget.
     std::thread::Builder::new()
         .name("body-integration".into())
-        .stack_size(8 * 1024 * 1024)
+        .stack_size(32 * 1024 * 1024)
         .spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1805,6 +1841,14 @@ async fn run_body_execution(case: BodyCase) {
         CatalogUnavailable,
     }
     use RegistrationFault::{CatalogUnavailable, LostAuthority, None as NoFault};
+    let common = matches!(
+        case,
+        BodyCase::CommonHot
+            | BodyCase::CommonDpFull
+            | BodyCase::CommonCold
+            | BodyCase::CommonLostReply
+            | BodyCase::CommonInterrupted
+    );
     for (registration_fault, lost_publication, hot, aged_ip, hot_fault, partial_abort, group) in [
         (LostAuthority, false, false, false, false, false, false),
         (CatalogUnavailable, false, false, false, false, false, false),
@@ -1817,6 +1861,9 @@ async fn run_body_execution(case: BodyCase) {
         (NoFault, false, true, false, false, false, true),
         (NoFault, true, false, false, false, false, true),
     ] {
+        if common && !(group && hot) {
+            continue;
+        }
         if matches!(
             case,
             BodyCase::Interrupted(_) | BodyCase::MissingPage | BodyCase::ChangedPage
@@ -1898,7 +1945,7 @@ async fn run_body_execution(case: BodyCase) {
             _ => options,
         };
         let volume_id = mkltfs(&device, &options).unwrap();
-        if aged_ip {
+        if aged_ip || case == BodyCase::CommonDpFull {
             reset_ltfs_at(
                 &device,
                 &MkltfsOptions {
@@ -3592,11 +3639,15 @@ async fn run_body_execution(case: BodyCase) {
             let mut admissions = Vec::new();
             let new_group = if case == BodyCase::ExpandedPagedManifest {
                 crate::managed_catalog::BodyAppendAdmission::new_deferred_paged_group
+            } else if common {
+                crate::managed_catalog::BodyAppendAdmission::new_deferred_frontier_group
             } else {
                 crate::managed_catalog::BodyAppendAdmission::new_deferred_group
             };
             let member_count = if case == BodyCase::ExpandedPagedManifest {
                 17
+            } else if common {
+                3
             } else if hot {
                 crate::managed_catalog::MAX_DEFERRED_GROUP_FILES
             } else {
@@ -4189,7 +4240,12 @@ async fn run_body_execution(case: BodyCase) {
                 BodyCase::PagedManifest => DeferredManifestFormat::RequiredPages,
                 BodyCase::ExpandedPagedManifest => DeferredManifestFormat::AuthoritativePages,
                 BodyCase::LegacyCompanion => DeferredManifestFormat::Companion,
-                BodyCase::Frontier => DeferredManifestFormat::Frontier,
+                BodyCase::Frontier
+                | BodyCase::CommonHot
+                | BodyCase::CommonDpFull
+                | BodyCase::CommonCold
+                | BodyCase::CommonLostReply
+                | BodyCase::CommonInterrupted => DeferredManifestFormat::Frontier,
                 _ => DeferredManifestFormat::Legacy,
             };
             if case == BodyCase::ExpandedPagedManifest {
@@ -4283,7 +4339,7 @@ async fn run_body_execution(case: BodyCase) {
                 .unwrap();
             assert_eq!(
                 c.fixture_group_manifest_version(&intents[0]).await.unwrap(),
-                if case == BodyCase::Frontier {
+                if case == BodyCase::Frontier || common {
                     4
                 } else if case == BodyCase::ExpandedPagedManifest {
                     3
@@ -4457,6 +4513,443 @@ async fn run_body_execution(case: BodyCase) {
                         .unwrap(),
                     member_count
                 );
+            }
+            if common {
+                Box::pin(async {
+                assert_eq!(
+                    c.publish_deferred_group(&intents[0]).await.unwrap(),
+                    vec![PublishOutcome::Applied(1); member_count]
+                );
+                if case == BodyCase::CommonHot {
+                    c.fixture_toggle_deferred_digest_page(&intents[0])
+                        .await
+                        .unwrap();
+                    assert!(
+                        c.published_deferred_group(&intents[0], route, epoch, reservation)
+                            .await
+                            .is_err()
+                    );
+                    c.fixture_toggle_deferred_digest_page(&intents[0])
+                        .await
+                        .unwrap();
+                }
+                let prior = c
+                    .published_deferred_group(&intents[0], route, epoch, reservation)
+                    .await
+                    .unwrap();
+                let session = volume.into_deferred_session().unwrap();
+                let mut volume = session.resume(&device, reservation).unwrap();
+                let next_start = volume.next_deferred_body_start(&prior).unwrap();
+                let block = crate::tape::commands::BATCH_RECORD_BYTES;
+                let payload = vec![0x99; if case == BodyCase::CommonInterrupted { 4 * block } else { block }];
+                let spec = ActiveUploadSpec {
+                    pool_id: pool.id,
+                    path: b"/next-original-group".to_vec(),
+                    operation_id: Uuid::new_v4(),
+                    expected_version: None,
+                    size: payload.len() as u64,
+                    digest: ContentDigest::Sha256(Sha256::digest(&payload).into()),
+                };
+                let next = c
+                    .prepare_active_upload(&serial, route, epoch, barcode, &spec)
+                    .await
+                    .unwrap();
+                let second = new_group(route, Uuid::new_v4(), &next_start, &next).unwrap();
+                if case == BodyCase::CommonHot {
+                    c.fixture_toggle_deferred_digest_page(&intents[0])
+                        .await
+                        .unwrap();
+                    assert!(
+                        c.reserve_active_deferred_group(std::slice::from_ref(&second))
+                            .await
+                            .is_err()
+                    );
+                    assert!(
+                        c.active_file_attempt(&next.request(), route)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    c.fixture_toggle_deferred_digest_page(&intents[0])
+                        .await
+                        .unwrap();
+                }
+                c.reserve_active_deferred_group(std::slice::from_ref(&second))
+                    .await
+                    .unwrap();
+                let commands = device.command_log();
+                assert!(
+                    Box::pin(c.checkpoint_continuous_deferred_body(
+                        &intents[0],
+                        route,
+                        epoch,
+                        reservation,
+                        &mut volume,
+                    ))
+                    .await
+                    .is_err()
+                );
+                assert_eq!(device.command_log(), commands);
+                volume.begin_next_deferred_group(&prior).unwrap();
+                let second_commands = device.command_log().len();
+                let previous = volume.staged_index().clone();
+                let mut reader = crate::managed_catalog::DeferredUploadDigests::new(
+                    &payload[..],
+                    spec.size,
+                    spec.digest,
+                )
+                .unwrap();
+                if case == BodyCase::CommonInterrupted {
+                    use crate::scsi::cdb::opcode;
+                    use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+                    device.inject(Fault {
+                        opcode: opcode::WRITE_6,
+                        action: FaultAction::HostError(0x03),
+                        after: 2,
+                        remaining: 1,
+                    });
+                    assert!(c.append_group_member(
+                        &mut volume, std::slice::from_ref(&second), &mut reader, None, 0,
+                    ).is_err());
+                    drop(volume);
+                    let expected_end = next_start.block + 2;
+                    // Model a crash with both observed records surviving,
+                    // while the second original group has no body barrier.
+                    library.with_cartridge_mut(barcode, |tape| {
+                        let dp = &mut tape.partitions[1];
+                        assert_eq!(dp.objects.len() as u64, expected_end);
+                        dp.flushed = dp.objects.len();
+                    });
+                    library.reset_drive(0);
+                    owner.claim.round += 1;
+                    let tr = c.db.create_trx().unwrap();
+                    store(&tr, &owner_key(namespace, &serial, &drive), Record {
+                        claim: owner.claim,
+                        phase: Phase::Reading { volume: volume_id },
+                        densities: 1,
+                        write_densities: 1,
+                        write_after_unix_ms: None,
+                        recall_mount: None,
+                        identity_wait: false,
+                    }).unwrap();
+                    tr.commit().await.unwrap();
+                    let key = owner.claim.reservation();
+                    device.fixture_set_execution_guard(Some((owner.claim.round, 43)));
+                    fence(&device, key).unwrap();
+                    let takeover = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
+                    assert_eq!(c.pending_deferred_body(&serial, route, takeover, volume_id, key).await.unwrap(), Some(intents[0].clone()));
+                    let before = device.command_log().len();
+                    assert!(Box::pin(c.checkpoint_published_deferred_body(
+                        &intents[0], route, epoch, reservation, &device,
+                    )).await.is_err());
+                    assert_eq!(device.command_log().len(), before);
+                    let before = device.command_log().len();
+                    let original = library.cartridge(barcode).unwrap().partitions[1].objects.clone();
+                    for leader in [&intents[0], &next] {
+                        let error = Box::pin(c.checkpoint_published_deferred_body(
+                            leader, route, takeover, key, &device,
+                        )).await.unwrap_err();
+                        let crate::error::TapeError::RecoveryRestricted { reason } = error else { panic!("{error:?}"); };
+                        assert!(reason.contains(&format!("首组已发布正文完整成员摘要匹配 {member_count}/{member_count}")), "{reason}");
+                        assert!(reason.contains(&format!("次组 EOD={expected_end}")), "{reason}");
+                        assert!(reason.contains(&format!("分段证明匹配 {} 字节", 2 * block)), "{reason}");
+                    }
+                    assert!(device.command_log()[before..].contains(&opcode::READ_6));
+                    assert_eq!(library.cartridge(barcode).unwrap().partitions[1].objects, original);
+                    // A valid second-group prefix cannot hide corruption in
+                    // the already published original physical range.
+                    for corrupt_block in [eod, next_start.block] {
+                        library.with_cartridge_mut(barcode, |tape| {
+                            let LogicalObject::Record(bytes) = &mut tape.partitions[1].objects[corrupt_block as usize] else { panic!("missing body record"); };
+                            bytes[1] ^= 1;
+                        });
+                        let error = Box::pin(c.checkpoint_published_deferred_body(
+                            &intents[0], route, takeover, key, &device,
+                        )).await.unwrap_err();
+                        assert!(matches!(error, crate::error::TapeError::ReadIntegrity(_)), "{error:?}");
+                        library.with_cartridge_mut(barcode, |tape| {
+                            let LogicalObject::Record(bytes) = &mut tape.partitions[1].objects[corrupt_block as usize] else { panic!("missing body record"); };
+                            bytes[1] ^= 1;
+                        });
+                    }
+                    for intent in intents.iter().chain(std::iter::once(&next)) {
+                        assert!(c.active_file_attempt(&intent.request(), route).await.unwrap().is_some());
+                    }
+                    for intent in &intents {
+                        assert_eq!(c.active_upload_result(&intent.request(), route).await.unwrap(), Some(PublishOutcome::AlreadyApplied(1)));
+                    }
+                    assert_eq!(c.active_upload_result(&next.request(), route).await.unwrap(), None);
+                    assert_eq!(c.observed_active_volume_index(&serial, volume_id).await.unwrap(), base.into());
+                    let commands = device.command_log();
+                    assert!(!commands[before..].contains(&opcode::WRITE_6));
+                    assert!(!commands[before..].contains(&opcode::WRITE_FILEMARKS_6));
+                    assert_eq!(library.cartridge(barcode).unwrap().partitions[1].objects, original);
+                    std::fs::remove_dir_all(root).unwrap();
+                    return;
+                }
+                c.append_group_member(
+                    &mut volume,
+                    std::slice::from_ref(&second),
+                    &mut reader,
+                    None,
+                    8,
+                )
+                .unwrap();
+                let digests = reader.finish().unwrap();
+                let path = next.ltfs_path().unwrap();
+                let prepared =
+                    crate::managed_catalog::prepare_active_file(&volume, &path, &next).unwrap();
+                let written = second
+                    .require_written(&volume, &path, &prepared.receipt)
+                    .unwrap();
+                let member = crate::managed_catalog::PreparedDeferredMember::capture(
+                    written, &volume, &previous, digests,
+                )
+                .unwrap();
+                c.register_deferred_group_with_manifest(
+                    &mut volume,
+                    &[member],
+                    DeferredManifestFormat::Frontier,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    device.command_log()[second_commands..].iter()
+                        .filter(|&&opcode| opcode == crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)
+                        .count(),
+                    1
+                );
+                if case != BodyCase::CommonCold {
+                    assert_eq!(
+                        c.publish_deferred_group(&next).await.unwrap(),
+                        vec![PublishOutcome::Applied(1)]
+                    );
+                }
+                assert_eq!(
+                    c.observed_active_volume_index(&serial, volume_id)
+                        .await
+                        .unwrap(),
+                    base.into()
+                );
+                if case == BodyCase::CommonHot {
+                    // Neither a third original group nor an altered prior proof
+                    // can be hidden by a valid final group's working view.
+                    let third = ActiveUploadSpec {
+                        path: b"/third-original-group".to_vec(),
+                        operation_id: Uuid::new_v4(),
+                        ..spec.clone()
+                    };
+                    let third_intent = c
+                        .prepare_active_upload(&serial, route, epoch, barcode, &third)
+                        .await
+                        .unwrap();
+                    let third_start = crate::ltfs::volume::BodyBatchStart {
+                        block: second.end_block(),
+                        ..next_start
+                    };
+                    let third_admission =
+                        new_group(route, Uuid::new_v4(), &third_start, &third_intent).unwrap();
+                    assert!(
+                        c.reserve_active_deferred_group(&[third_admission])
+                            .await
+                            .is_err()
+                    );
+                    c.fixture_toggle_deferred_digest_page(&intents[0])
+                        .await
+                        .unwrap();
+                    let commands = device.command_log();
+                    assert!(
+                        Box::pin(c.checkpoint_continuous_deferred_body(
+                            &next,
+                            route,
+                            epoch,
+                            reservation,
+                            &mut volume,
+                        ))
+                        .await
+                        .is_err()
+                    );
+                    assert_eq!(device.command_log(), commands);
+                    c.fixture_toggle_deferred_digest_page(&intents[0])
+                        .await
+                        .unwrap();
+                }
+                let settled = if matches!(case, BodyCase::CommonHot | BodyCase::CommonDpFull) {
+                    let before = device.command_log().len();
+                    let old_ip = library.cartridge(barcode).unwrap().partitions[0].objects.clone();
+                    let result = Box::pin(c.checkpoint_continuous_deferred_body_policy(
+                        &next,
+                        route,
+                        epoch,
+                        reservation,
+                        &mut volume,
+                        true,
+                    ))
+                    .await
+                    .unwrap()
+                    .0;
+                    assert!(
+                        !device.command_log()[before..].contains(&crate::scsi::cdb::opcode::READ_6)
+                    );
+                    assert_eq!(result.incremental, case == BodyCase::CommonHot);
+                    assert_eq!(library.cartridge(barcode).unwrap().partitions[0].objects, old_ip);
+                    drop(volume);
+                    result
+                } else {
+                    drop(volume);
+                    library.power_cut();
+                    fence(&device, reservation).unwrap();
+                    if case == BodyCase::CommonLostReply {
+                        device.inject(crate::scsi::onboarding_test_fixture::Fault {
+                            opcode: crate::scsi::cdb::opcode::WRITE_ATTRIBUTE,
+                            action:
+                                crate::scsi::onboarding_test_fixture::FaultAction::CheckCondition {
+                                    sense_key: 6,
+                                    asc: 0x29,
+                                    ascq: 0,
+                                },
+                            after: 0,
+                            remaining: 1,
+                        });
+                        assert!(
+                            Box::pin(c.checkpoint_published_deferred_body(
+                                &next,
+                                route,
+                                epoch,
+                                reservation,
+                                &device,
+                            ))
+                            .await
+                            .is_err()
+                        );
+                        assert_eq!(
+                            c.observed_active_volume_index(&serial, volume_id)
+                                .await
+                                .unwrap(),
+                            base.into()
+                        );
+                        for intent in intents.iter().chain(std::iter::once(&next)) {
+                            assert!(
+                                c.active_file_attempt(&intent.request(), route)
+                                    .await
+                                    .unwrap()
+                                    .is_some()
+                            );
+                        }
+                    }
+                    let original = library.cartridge(barcode).unwrap();
+                    let result = Box::pin(c.checkpoint_published_deferred_body(
+                        &intents[0],
+                        route,
+                        epoch,
+                        reservation,
+                        &device,
+                    ))
+                    .await
+                    .unwrap();
+                    let actual = library.cartridge(barcode).unwrap();
+                    assert_eq!(
+                        actual.partitions[1].objects[..original.partitions[1].objects.len()],
+                        original.partitions[1].objects
+                    );
+                    if case == BodyCase::CommonLostReply {
+                        assert_eq!(actual.partitions[1].objects, original.partitions[1].objects);
+                    }
+                    result
+                };
+                assert_eq!(settled.generation, base.generation + 1);
+                assert_eq!(
+                    c.observed_active_volume_index(&serial, volume_id)
+                        .await
+                        .unwrap(),
+                    settled
+                );
+                assert_eq!(
+                    c.active_volume_file_count(&serial, route, epoch, volume_id)
+                        .await
+                        .unwrap(),
+                    member_count as u64 + 1
+                );
+                let dp = library.cartridge(barcode).unwrap().partitions[1]
+                    .objects
+                    .clone();
+                for intent in intents.iter().chain(std::iter::once(&next)) {
+                    assert!(
+                        c.active_file_attempt(&intent.request(), route)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert_eq!(
+                        c.active_upload_result(&intent.request(), route)
+                            .await
+                            .unwrap(),
+                        Some(PublishOutcome::AlreadyApplied(1))
+                    );
+                    assert!(
+                        matches!(c.active_upload_receipt(&intent.request(), route, 1 << 20).await.unwrap(),
+                        crate::managed_catalog::UploadReceiptOutcome::Committed(original) if original.version == 1)
+                    );
+                }
+                for (leader, count) in [(&intents[0], member_count), (&next, 1)] {
+                    assert_eq!(
+                        c.publish_deferred_group(leader).await.unwrap(),
+                        vec![PublishOutcome::AlreadyApplied(1); count],
+                    );
+                    assert_eq!(
+                        Box::pin(c.checkpoint_published_deferred_body(
+                            leader,
+                            route,
+                            epoch,
+                            reservation,
+                            &device,
+                        ))
+                        .await
+                        .unwrap(),
+                        settled
+                    );
+                    assert_eq!(
+                        library.cartridge(barcode).unwrap().partitions[1].objects,
+                        dp
+                    );
+                }
+                assert!(
+                    c.pending_deferred_body(&serial, route, epoch, volume_id, reservation)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                if case == BodyCase::CommonDpFull {
+                    let tr = c.db.create_trx().unwrap();
+                    assert_eq!(active_volume::deferred_ip_debt_at(&tr, volume_id).await.unwrap(), Some(settled));
+                    assert!(volume_write_binding::require_settled_eviction(&tr, &serial, volume_id, settled).await.is_err());
+                    drop(tr);
+                    let caught_up = Box::pin(c.checkpoint_deferred_ip_maintenance(&serial, route, epoch, volume_id, reservation, &device)).await.unwrap().unwrap();
+                    assert_eq!(caught_up, settled);
+                    assert_eq!(library.cartridge(barcode).unwrap().partitions[1].objects, dp);
+                    let tr = c.db.create_trx().unwrap();
+                    assert!(active_volume::deferred_ip_debt_at(&tr, volume_id).await.unwrap().is_none());
+                    volume_write_binding::require_settled_eviction(&tr, &serial, volume_id, settled).await.unwrap();
+                    drop(tr);
+                    for intent in intents.iter().chain(std::iter::once(&next)) {
+                        assert_eq!(c.active_upload_result(&intent.request(), route).await.unwrap(), Some(PublishOutcome::AlreadyApplied(1)));
+                    }
+                }
+                let mounted = LtfsVolume::mount(&device).unwrap();
+                for (intent, source) in intents
+                    .iter()
+                    .zip(&sources)
+                    .chain(std::iter::once((&next, &payload)))
+                {
+                    let mut actual = Vec::new();
+                    mounted
+                        .read_file_to_writer(&intent.ltfs_path().unwrap(), &mut actual)
+                        .unwrap();
+                    assert_eq!(&actual, source);
+                }
+                std::fs::remove_dir_all(root).unwrap();
+                }).await;
+                continue;
             }
             let settled = if hot {
                 let conflict = child_key(namespace, intents[1].parent, &intents[1].name);
