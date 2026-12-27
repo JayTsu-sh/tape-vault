@@ -1305,6 +1305,8 @@ mod tests {
                 let result = reader.read(&mut tail);
                 if let Ok(n) = result {
                     bytes.extend_from_slice(&tail[..n]);
+                    // Keep receiving until the producer sends verified EOF.
+                    assert_eq!(reader.read(&mut tail).unwrap(), 0);
                 }
                 (result, bytes)
             });
