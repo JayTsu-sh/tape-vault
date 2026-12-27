@@ -1661,6 +1661,10 @@ async fn require_inflight_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result
 
 pub(super) async fn require_read_role(tr: &Transaction, ns: Uuid, drive: &str) -> Result<()> {
     let policy = control::management::extensions::settings(tr, ns, drive).await?;
+    require_read_role_policy(&policy)
+}
+
+pub(super) fn require_read_role_policy(policy: &serde_json::Value) -> Result<()> {
     if policy["enabled"] != true
         || !policy["role"]
             .as_str()
@@ -1679,10 +1683,23 @@ pub(super) async fn require_volume(
 ) -> Result<()> {
     let (role, placement) = tokio::join!(
         require_read_role(tr, ns, &owner.drive),
-        control::verified_placement(tr, owner.volume),
+        require_volume_placement(tr, ns, serial, owner),
     );
     role?;
-    let placement = placement?.ok_or(CatalogError::Incomplete)?;
+    placement
+}
+
+// The caller still checks the drive's read policy, but can reuse a policy
+// it has already fetched in this same transaction for another role check.
+pub(super) async fn require_volume_placement(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    owner: &DriveReadOwner,
+) -> Result<()> {
+    let placement = control::verified_placement(tr, owner.volume)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
     if placement.namespace != ns || placement.library_serial != serial {
         return Err(CatalogError::Invalid("驱动器装载卷不属于当前带库"));
     }

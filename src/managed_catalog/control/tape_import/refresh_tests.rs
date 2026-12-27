@@ -3760,9 +3760,57 @@ async fn run_body_execution(case: BodyCase) {
                 .await
                 .unwrap();
             let group = std::slice::from_ref(&intent);
-            c.check_active_write_group(&serial, route, epoch, group)
-                .await
-                .unwrap();
+            assert_eq!(
+                c.check_active_write_group(&serial, route, epoch, group)
+                    .await
+                    .unwrap(),
+                vec![false],
+            );
+            if case == BodyCase::Direct {
+                // The drive must remain enabled for both reading its loaded
+                // volume and writing data at every new authority observation.
+                let mut policy_key = management::prefix(route.route.namespace, b'd');
+                append_component(&mut policy_key, owner.drive.as_bytes());
+                let original =
+                    c.db.create_trx()
+                        .unwrap()
+                        .get(&policy_key, false)
+                        .await
+                        .unwrap();
+                for value in [
+                    &br#"{"enabled":true,"revision":1,"role":"r"}"#[..],
+                    &br#"{"enabled":true,"revision":1,"role":"m"}"#[..],
+                    &br#"{"enabled":false,"revision":1,"role":"mr"}"#[..],
+                ] {
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&policy_key, value);
+                    tr.commit().await.unwrap();
+                    assert!(matches!(
+                        c.check_active_write_group(&serial, route, epoch, group)
+                            .await,
+                        Err(CatalogError::OwnerFenced)
+                    ));
+                }
+                let tr = c.db.create_trx().unwrap();
+                match original {
+                    Some(raw) => tr.set(&policy_key, &raw),
+                    None => tr.clear(&policy_key),
+                }
+                tr.commit().await.unwrap();
+                let started = std::time::Instant::now();
+                for _ in 0..100 {
+                    assert_eq!(
+                        c.check_active_write_group(&serial, route, epoch, group)
+                            .await
+                            .unwrap(),
+                        vec![false],
+                    );
+                }
+                eprintln!(
+                    "drive_write_group_checks rounds=100 elapsed_seconds={:.6}",
+                    started.elapsed().as_secs_f64()
+                );
+            }
             // A valid loaded writer and matching namespace are insufficient
             // when the caller has an obsolete route or certificate.
             let mut stale = route;

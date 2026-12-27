@@ -1,6 +1,7 @@
 //! FDB authority for append and recovery on one loaded data drive.
 use super::drive_ownership::{
-    Phase, Record, current, drive_namespace, owner_key, read_namespace, require_volume,
+    Phase, Record, current, drive_namespace, owner_key, read_namespace, require_read_role_policy,
+    require_volume_placement,
 };
 use super::*;
 
@@ -487,7 +488,7 @@ async fn check_loaded(
     let owner_key = owner_key(ns, serial, &owner.drive);
     let (record, volume, settings) = tokio::join!(
         current(tr, &owner_key),
-        require_volume(tr, ns, serial, owner),
+        require_volume_placement(tr, ns, serial, owner),
         control::management::extensions::settings(tr, ns, &owner.drive),
     );
     if !record?.is_some_and(|record| {
@@ -500,8 +501,10 @@ async fn check_loaded(
     }) {
         return Err(CatalogError::OwnerFenced);
     }
-    volume?;
+    // Both required roles use the exact same fresh policy row.
     let settings = settings?;
+    require_read_role_policy(&settings)?;
+    volume?;
     if settings["enabled"] != true
         || !settings["role"]
             .as_str()
@@ -594,7 +597,18 @@ async fn check_volume_owner(
             claim: writer.claim,
             volume,
         };
-        let (route, handoff, readable, loaded) = tokio::join!(
+        let isolation = async {
+            if execution {
+                let (volume, drive) = tokio::join!(
+                    write_isolation::require_volume_at(tr, volume),
+                    write_isolation::require_drive_at(tr, &loaded_owner),
+                );
+                volume?;
+                drive?;
+            }
+            Ok::<_, CatalogError>(())
+        };
+        let (route, handoff, readable, loaded, isolation) = tokio::join!(
             async {
                 // The exact-route branch below already checks the same active
                 // pointer, certificate and namespace at this read version.
@@ -606,16 +620,14 @@ async fn check_volume_owner(
             control::management::handoff::drive::allow_inflight(tr, ns, serial),
             control::management::moves::require_drive_readable_at(tr, ns, serial),
             check_loaded(tr, ns, serial, &loaded_owner),
+            isolation,
         );
         if route? != ns || !handoff? {
             return Ok(false);
         }
         readable?;
         loaded?;
-        if execution {
-            write_isolation::require_volume_at(tr, volume).await?;
-            write_isolation::require_drive_at(tr, &loaded_owner).await?;
-        }
+        isolation?;
         Ok(true)
     };
     let Some(route) = expected else {

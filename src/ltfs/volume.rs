@@ -4883,26 +4883,16 @@ impl<'a> LtfsVolume<'a> {
                 std::thread::scope(|scope| {
                     let (written, completed) = sync_channel::<(TransferBuffer, usize)>(1);
                     let (recycle, available) = sync_channel(2);
-                    let md5 = &mut md5;
-                    let sha256 = &mut sha256;
-                    // The digest worker owns the exact successfully written
-                    // buffer. It returns it only after hashing in tape order.
-                    let worker = std::thread::Builder::new()
-                        .name("ltfsd-write-digest".into())
-                        .spawn_scoped(scope, move || {
-                            while let Ok((buffer, used)) = completed.recv() {
-                                let data = &buffer.as_slice()[..used];
-                                if let Some(hash) = md5.as_mut() {
-                                    hash.update(data);
-                                }
-                                if let Some(hash) = sha256.as_mut() {
-                                    hash.update(data);
-                                }
-                                if recycle.send(buffer).is_err() {
-                                    break;
-                                }
-                            }
-                        })?;
+                    let worker = fixed_digest::spawn(
+                        scope,
+                        completed,
+                        recycle,
+                        md5.as_mut()
+                            .map(|hash| move |data: &[u8]| hash.update(data)),
+                        sha256
+                            .as_mut()
+                            .map(|hash| move |data: &[u8]| hash.update(data)),
+                    )?;
                     let stopped = || TapeError::Io(std::io::Error::other("写带摘要线程异常退出"));
                     let transfer = (|| {
                         while complete_bytes != 0 {
@@ -4970,7 +4960,10 @@ impl<'a> LtfsVolume<'a> {
                     // There are only two buffers and two recycle slots.
                     // Joining drains every successful WRITE even on error.
                     drop(written);
-                    let hashed = worker.join().map_err(|_| stopped());
+                    let hashed = worker
+                        .join()
+                        .map_err(|_| stopped())
+                        .and_then(|result| result);
                     transfer.and(hashed)
                 })
             };
@@ -6552,6 +6545,9 @@ fn write_bytes_in_blocks(drive: &TapeDrive<'_>, data: &[u8], block_size: usize) 
     }
     Ok(blocks)
 }
+
+#[cfg(feature = "fdb")]
+mod fixed_digest;
 
 #[cfg(all(test, feature = "fdb"))]
 mod commit_tests;
