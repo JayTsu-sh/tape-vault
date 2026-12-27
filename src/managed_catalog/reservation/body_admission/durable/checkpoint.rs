@@ -754,6 +754,36 @@ impl ManagedCatalog {
         ActiveIndexIdentity,
         Option<crate::ltfs::volume::CleanDeferredWitness>,
     )> {
+        self.checkpoint_continuous_deferred_body_with_admission(
+            intent,
+            route,
+            writer_epoch,
+            reservation,
+            volume,
+            dp_only,
+            || true,
+        )
+        .await?
+        .ok_or(crate::error::TapeError::ReadIntegrity(
+            "原延迟索引维护准入不符",
+        ))
+    }
+
+    pub(crate) async fn checkpoint_continuous_deferred_body_with_admission(
+        &self,
+        intent: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        reservation: ReservationKey,
+        volume: &mut LtfsVolume<'_>,
+        dp_only: bool,
+        mut admit: impl FnMut() -> bool,
+    ) -> crate::error::Result<
+        Option<(
+            ActiveIndexIdentity,
+            Option<crate::ltfs::volume::CleanDeferredWitness>,
+        )>,
+    > {
         #[cfg(not(test))]
         if volume.guarded_execution().is_none() {
             return Err(crate::error::TapeError::Refused {
@@ -765,6 +795,9 @@ impl ManagedCatalog {
             .load_deferred_full_checkpoint(intent, route, writer_epoch, reservation)
             .await
             .map_err(catalog)?;
+        if stored.is_none() && !admit() {
+            return Ok(None);
+        }
         let prepared = if let Some(plan) = stored {
             let updates_ip = plan.updates_ip();
             volume.prepare_deferred_checkpoint(plan.update_time, plan.dp.incremental, updates_ip)?
@@ -784,7 +817,7 @@ impl ManagedCatalog {
             .await
             .map_err(catalog)?;
         let witness = volume.finish_deferred_checkpoint(&settled)?;
-        Ok((settled.description().dp.into(), witness))
+        Ok(Some((settled.description().dp.into(), witness)))
     }
 
     /// Recover a single published original attempt via a fresh, specialized
@@ -797,6 +830,34 @@ impl ManagedCatalog {
         reservation: ReservationKey,
         device: &dyn crate::scsi::transport::ScsiTransport,
     ) -> crate::error::Result<ActiveIndexIdentity> {
+        self.checkpoint_published_deferred_body_with_admission(
+            intent,
+            route,
+            writer_epoch,
+            reservation,
+            device,
+            false,
+            || true,
+        )
+        .await?
+        .ok_or(crate::error::TapeError::ReadIntegrity(
+            "原延迟索引维护准入不符",
+        ))
+    }
+
+    /// Ordinary idle reconstruction retains the physical IP baseline. An
+    /// existing sealed plan and unpublished original recovery keep their
+    /// original contract regardless of the current policy.
+    pub(crate) async fn checkpoint_published_deferred_body_with_admission(
+        &self,
+        intent: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        reservation: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        dp_only: bool,
+        mut admit: impl FnMut() -> bool,
+    ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
         #[cfg(not(test))]
         if device.execution_guard().is_none() {
             return Err(crate::error::TapeError::Refused {
@@ -874,6 +935,9 @@ impl ManagedCatalog {
             }
             (members, plan, published)
         };
+        if plan.is_none() && published && !admit() {
+            return Ok(None);
+        }
         let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
         let current = volume.verified_deferred_recovery_index_construct()?;
         let receipt = if plan.as_ref().is_some_and(|plan| plan.dp == current) {
@@ -955,6 +1019,11 @@ impl ManagedCatalog {
                     plan.dp.incremental,
                     updates_ip,
                 )?
+            } else if dp_only && published {
+                volume.prepare_periodic_deferred_checkpoint(
+                    crate::ltfs::label::ltfs_time_now(),
+                    true,
+                )?
             } else {
                 volume.prepare_deferred_full_checkpoint(crate::ltfs::label::ltfs_time_now())?
             };
@@ -969,7 +1038,7 @@ impl ManagedCatalog {
             .await
             .map_err(catalog)?;
         volume.finish_deferred_checkpoint(&settled)?;
-        Ok(settled.description().dp.into())
+        Ok(Some(settled.description().dp.into()))
     }
 }
 

@@ -243,6 +243,8 @@ struct ActiveDrive {
     session: Option<VolumeSession>,
     #[cfg(feature = "fdb")]
     deferred_session: Option<Box<crate::ltfs::volume::DeferredVolumeSession>>,
+    #[cfg(feature = "fdb")]
+    pending_deferred_volume: Option<uuid::Uuid>,
     read_session: Option<super::media_read::ReadSession>,
     recalled_label: Option<super::media_read::MountedReadLabel>,
     yielded: Option<(u64, uuid::Uuid)>,
@@ -469,6 +471,12 @@ impl Worker {
         {
             drive.session = None;
         }
+        // A catalog read can move the tape. Keep the original FDB debt but
+        // invalidate its position-dependent continuous write session.
+        #[cfg(feature = "fdb")]
+        if !cfg!(feature = "hardware-fault-tests") {
+            drive.deferred_session = None;
+        }
         Ok(drive)
     }
 
@@ -554,6 +562,8 @@ impl Worker {
             session: None,
             #[cfg(feature = "fdb")]
             deferred_session: None,
+            #[cfg(feature = "fdb")]
+            pending_deferred_volume: None,
             read_session: None,
             recalled_label: None,
             yielded: None,
@@ -2638,6 +2648,7 @@ pub(crate) async fn fixture_http_deferred_singleton(
     let catalog = control.catalog.clone();
     let serial = control.serial.clone();
     let route = control.route;
+    let observed_library = library.clone();
     let worker_owner = owner.clone();
     let worker_files = files.clone();
     let worker = std::thread::Builder::new()
@@ -2645,7 +2656,7 @@ pub(crate) async fn fixture_http_deferred_singleton(
         .stack_size(32 * 1024 * 1024)
         .spawn(move || {
             let permit = Arc::new(Permission::default());
-            let deadline = Instant::now() + Duration::from_secs(180);
+            let deadline = Instant::now() + Duration::from_secs(600);
             for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
                 assert!(permit.renew(worker_owner.claim.round, phase, deadline));
             }
@@ -2752,6 +2763,10 @@ pub(crate) async fn fixture_http_deferred_singleton(
             .body(body())
             .unwrap()
     };
+    let initial_index = catalog
+        .observed_active_volume_index(&serial, owner.volume)
+        .await
+        .unwrap();
     let response = native.call(put_native()).await.unwrap();
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 8192)
@@ -2761,6 +2776,75 @@ pub(crate) async fn fixture_http_deferred_singleton(
         status.is_success(),
         "{status} {}",
         String::from_utf8_lossy(&bytes)
+    );
+    // A second original may not trigger ordinary index/MAM merely to free
+    // the bounded live reservation for its own admission.
+    let second = bytes::Bytes::from(vec![0x71; crate::tape::commands::BATCH_RECORD_BYTES]);
+    let request = axum::http::Request::builder()
+        .method("PUT")
+        .uri(format!("/{bucket}/waiting-for-index"))
+        .header("content-length", second.len())
+        .header(
+            "x-amz-content-sha256",
+            format!("{:x}", Sha256::digest(&second)),
+        )
+        .body(Body::from(second))
+        .unwrap();
+    assert_eq!(s3.call(request).await.unwrap().status(), 503);
+    // Continuously requested catalog reads must not start ordinary index or MAM work.
+    let until = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < until {
+        let request = axum::http::Request::builder()
+            .method("GET")
+            .uri(format!("/{bucket}/native-aligned"))
+            .header("range", "bytes=0-1023")
+            .body(Body::empty())
+            .unwrap();
+        let response = s3.call(request).await.unwrap();
+        assert_eq!(response.status(), 206);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap()
+                .len(),
+            1024
+        );
+        assert_eq!(
+            catalog
+                .observed_active_volume_index(&serial, owner.volume)
+                .await
+                .unwrap(),
+            initial_index
+        );
+        assert!(
+            !trace
+                .lock()
+                .unwrap()
+                .contains(&crate::scsi::cdb::opcode::WRITE_ATTRIBUTE)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let settled = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let index = catalog
+                .observed_active_volume_index(&serial, owner.volume)
+                .await
+                .unwrap();
+            if index != initial_index {
+                break index;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(settled.generation, initial_index.generation + 1);
+    assert!(settled.incremental);
+    assert!(
+        trace
+            .lock()
+            .unwrap()
+            .contains(&crate::scsi::cdb::opcode::WRITE_ATTRIBUTE)
     );
     let put_s3 = |sha: Option<&str>| {
         let mut req = axum::http::Request::builder()
@@ -2832,14 +2916,57 @@ pub(crate) async fn fixture_http_deferred_singleton(
     let list = axum::body::to_bytes(list.into_body(), 65536).await.unwrap();
     let list = String::from_utf8_lossy(&list);
     assert!(list.contains("<Key>native-aligned</Key>") && list.contains("<Key>s3-aligned</Key>"));
+    assert!(!list.contains("<Key>waiting-for-index</Key>"));
     let replay = native.call(put_native()).await.unwrap();
     assert!(replay.status().is_success());
     assert_eq!(std::fs::read_dir(files.spool_dir()).unwrap().count(), 0);
+    let final_index = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let index = catalog
+                .observed_active_volume_index(&serial, owner.volume)
+                .await
+                .unwrap();
+            if index != settled {
+                break index;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(final_index.generation, settled.generation + 1);
     let (done, stopped) = mpsc::channel();
     send.send(ExecRequest::Shutdown { done: Some(done) })
         .unwrap();
     stopped.recv_timeout(Duration::from_secs(120)).unwrap();
     worker.join().unwrap();
+    let device = observed_library.drive_as(0, u32::from(owner.claim.node));
+    let mounted = crate::ltfs::volume::LtfsVolume::mount(&device).unwrap();
+    assert_eq!(
+        crate::managed_catalog::ActiveIndexIdentity::from(mounted.committed_index_construct()),
+        final_index
+    );
+    let old_ip = mounted.recovery().ip.last_index.as_ref().unwrap();
+    assert_eq!(old_ip.index.generation, initial_index.generation);
+    use crate::ltfs::mam::{Mam, vcr_matches};
+    let vcr = Mam::with_partition(&device, 0)
+        .read_vcr_deferred()
+        .unwrap()
+        .unwrap();
+    for (partition, generation, block) in [
+        (0, old_ip.index.generation, old_ip.start_block),
+        (1, final_index.generation, final_index.location.start_block),
+    ] {
+        let vci = Mam::with_partition(&device, partition)
+            .read_vci_deferred()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (vci.generation, vci.block, vci.volume_uuid),
+            (generation, block, owner.volume)
+        );
+        assert!(vcr_matches(&vci.vcr, &vcr));
+    }
     // A 256 MiB body at the default 8 MiB maximum requires exactly
     // 32 contiguous fixed WRITE commands. Index writes are separated by
     // the original body barrier. Any interleaved device command breaks

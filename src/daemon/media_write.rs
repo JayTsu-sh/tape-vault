@@ -1628,16 +1628,18 @@ pub(in crate::daemon) fn deferred_put_enabled(volume: Uuid) -> bool {
     !cfg!(feature = "hardware-fault-tests") || deferred_experiment_enabled(volume)
 }
 
-/// Explicit compatible-version experiment, limited to the selected volume.
+/// Normal idle checkpoints preserve IP until a required release. Fault builds
+/// retain the explicitly selected comparison policy.
 pub(in crate::daemon) fn deferred_dp_only_full_enabled(volume: Uuid) -> bool {
-    deferred_experiment_enabled(volume)
-        && std::env::var("TAPE_RS_DEFERRED_DP_ONLY_VOLUME")
-            .ok()
-            .is_some_and(|value| {
-                value
-                    .split(',')
-                    .any(|id| Uuid::parse_str(id).ok() == Some(volume))
-            })
+    !cfg!(feature = "hardware-fault-tests")
+        || deferred_experiment_enabled(volume)
+            && std::env::var("TAPE_RS_DEFERRED_DP_ONLY_VOLUME")
+                .ok()
+                .is_some_and(|value| {
+                    value
+                        .split(',')
+                        .any(|id| Uuid::parse_str(id).ok() == Some(volume))
+                })
 }
 
 /// The two-original-group experiment requires explicit volume selection in
