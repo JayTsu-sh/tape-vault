@@ -124,6 +124,25 @@ pub(super) fn encode(
     Ok(rows)
 }
 
+/// A staged prefix has no exact manifest key. Existing readers reject it,
+/// including v4 readers from before staging was introduced. The first row
+/// commits the entire intended page chain and prevents changing the group
+/// while writing later pages. Accept only the exact contiguous prefix.
+pub(super) async fn require_staged_prefix_at(
+    tr: &Transaction,
+    key: &[u8],
+    expected: &Rows,
+) -> Result<usize> {
+    let rows = read_page(tr, key, None, MAX_PAGES + 2, false).await?;
+    if rows.next.is_some()
+        || rows.items.len() > expected.len()
+        || rows.items != expected[..rows.items.len()]
+    {
+        return Err(CatalogError::Corrupt("原分页正文组暂存根或成员页不同"));
+    }
+    Ok(rows.items.len())
+}
+
 /// Read the manifest and pages in one bounded conflict-protected range. The
 /// exact manifest key sorts before every page. Missing only the manifest key
 /// is corruption, whereas an empty range is the old singleton protocol.

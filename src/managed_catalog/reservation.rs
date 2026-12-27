@@ -10,7 +10,6 @@ use sha2::{Digest, Sha256};
 mod body_admission;
 pub(crate) use body_admission::BodyAppendAdmission;
 use body_admission::VerifiedBodyAppend;
-pub(in crate::managed_catalog) use body_admission::require_no_deferred_at;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(crate) use body_admission::shared_records;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
@@ -29,6 +28,9 @@ pub(crate) use body_admission::{MAX_DEFERRED_GROUP_BYTES, MAX_DEFERRED_GROUP_FIL
 pub(in crate::managed_catalog) use body_admission::{
     deferred_maintenance_retains_ip_at, require_deferred_ip_catchup_at,
     require_deferred_maintenance_history_at, require_history_plan_at,
+};
+pub(in crate::managed_catalog) use body_admission::{
+    require_no_deferred_at, require_no_live_frontier_at,
 };
 
 /// A point-in-time disposition, never a substitute for atomic write admission.

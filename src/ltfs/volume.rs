@@ -4299,6 +4299,20 @@ impl<'a> LtfsVolume<'a> {
         )
     }
 
+    /// Check the experimental transport capability before spending the FDB
+    /// reservation or consuming its one-shot physical issue claim.
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    pub(crate) fn require_shared_execution_capability(&self) -> Result<()> {
+        if self.device.execution_guard().is_none()
+            || !self.device.supports_single_medium_mutation()
+            || self.device.medium_change_token().is_none()
+            || self.device.session_epoch().is_none()
+        {
+            return Err(TapeError::ReadIntegrity("共享记录缺少可验证设备执行能力"));
+        }
+        Ok(())
+    }
+
     /// Write only the final shared physical records. The catalog must already
     /// have consumed the group's one-shot execution claim. No file can be
     /// published from this method alone.
@@ -4311,10 +4325,8 @@ impl<'a> LtfsVolume<'a> {
         let plan = packed.plan();
         let result = (|| {
             self.ensure_writable()?;
-            if self.device.execution_guard().is_none()
-                || !self.device.supports_single_medium_mutation()
-                || self.device.session_epoch().is_none()
-                || self.dirty
+            self.require_shared_execution_capability()?;
+            if self.dirty
                 || self.reservation_guard != Some(plan.reservation())
                 || crate::managed_catalog::ActiveIndexIdentity::from(self.committed_construct)
                     != plan.index()
@@ -4421,6 +4433,92 @@ impl<'a> LtfsVolume<'a> {
             self.freeze_after_commit_failure("shared_records", error);
         }
         result
+    }
+
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    pub(crate) fn shared_recovery_reservation(
+        &self,
+    ) -> Result<crate::scsi::reservation::ReservationKey> {
+        self.reservation_guard
+            .ok_or(TapeError::ReadIntegrity("共享记录恢复缺少设备预留"))
+    }
+
+    /// Verify the entire original shared body, including its physical padding,
+    /// against a previously confirmed S4. No mutating command is permitted.
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    pub(crate) fn verify_shared_s4_readback(
+        &mut self,
+        pending: &crate::managed_catalog::shared_records::PendingSharedRecords,
+        current: crate::managed_catalog::ActiveIndexIdentity,
+        eod: u64,
+    ) -> Result<()> {
+        let reservation = self.shared_recovery_reservation()?;
+        let medium = self.device.medium_change_token();
+        let execution = self.device.execution_guard();
+        if medium.is_none() || execution.is_none() || self.device.session_epoch().is_none() {
+            return Err(TapeError::ReadIntegrity("共享 S4 恢复缺少介质连续性"));
+        }
+        let plan = pending.plan();
+        if crate::managed_catalog::ActiveIndexIdentity::from(
+            self.verified_committed_index_construct()?,
+        ) != current
+            || current.volume_uuid != plan.index().volume_uuid
+            || current.location.start_block != plan.end_block() + 1
+            || eod <= current.location.start_block
+            || self.p1_write_head != eod
+            || self.block_size as usize != crate::tape::commands::BATCH_RECORD_BYTES
+        {
+            return Err(TapeError::ReadIntegrity("共享 S4 恢复索引或卷尾不同"));
+        }
+        let label = read_label_only(self.device)?;
+        if label.volume_uuid != self.label.volume_uuid
+            || label.blocksize != self.label.blocksize
+            || label.data_partition != self.label.data_partition
+        {
+            return Err(TapeError::ReadIntegrity("共享 S4 恢复实际介质标签不同"));
+        }
+        self.verified_committed_raw_dp_index()?;
+        for member in plan.members() {
+            let path = member
+                .intent()
+                .ltfs_path()
+                .map_err(|e| TapeError::Catalog(e.to_string()))?;
+            if self.index.find_file(&path).map(|f| f.extents.as_slice()) != Some(member.extents()) {
+                return Err(TapeError::ReadIntegrity("共享 S4 恢复文件范围不同"));
+            }
+        }
+        crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+        self.drive.deferred_locate(1, None)?;
+        let mut witness = SharedBodyEnd {
+            reservation,
+            end_block: eod,
+            session: self.device.session_epoch(),
+            medium,
+            execution,
+        };
+        witness.check(self.device)?;
+        self.drive.deferred_position(1, eod)?;
+        witness.check(self.device)?;
+        self.drive.deferred_locate(1, Some(plan.start_block()))?;
+        witness.session = self.device.session_epoch();
+        self.drive.deferred_position(1, plan.start_block())?;
+        witness.check(self.device)?;
+        let mut buffer = crate::scsi::buffer::TransferBuffer::new(self.block_size as usize);
+        for (offset, (length, digest)) in pending.proof().records().iter().enumerate() {
+            let bytes = &mut buffer.as_mut_slice()[..*length];
+            self.drive.deferred_read_record(bytes)?;
+            self.drive
+                .deferred_position(1, plan.start_block() + offset as u64 + 1)?;
+            if <[u8; 32]>::from(Sha256::digest(bytes)) != *digest {
+                return Err(TapeError::ReadIntegrity("共享 S4 恢复记录摘要不同"));
+            }
+            witness.check(self.device)?;
+        }
+        self.drive.deferred_locate(1, None)?;
+        witness.session = self.device.session_epoch();
+        crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+        self.drive.deferred_position(1, eod)?;
+        witness.check(self.device)
     }
 
     /// Retain the same exclusive physical append session across the FDB

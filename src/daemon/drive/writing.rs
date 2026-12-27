@@ -70,17 +70,25 @@ impl Worker {
                 .map_err(catalog)?;
             let _activity = permission.begin_device_activity(active.claim.round)?;
             #[cfg(feature = "hardware-fault-tests")]
-            let deferred = control
-                .catalog
-                .pending_deferred_body(
+            let (deferred, shared) =
+                match crate::daemon::media_write::discover_writer_body_recovery(
+                    &control.catalog,
                     &control.serial,
                     control.route,
                     epoch,
                     owner.volume,
                     active.claim.reservation(),
                 )
-                .await
-                .map_err(catalog)?;
+                .await?
+                {
+                    crate::daemon::media_write::WriterBodyRecovery::Ordinary => (None, None),
+                    crate::daemon::media_write::WriterBodyRecovery::Deferred(intent) => {
+                        (Some(intent), None)
+                    }
+                    crate::daemon::media_write::WriterBodyRecovery::Shared(index) => {
+                        (None, Some(index))
+                    }
+                };
             #[cfg(feature = "hardware-fault-tests")]
             if deferred.is_some() && !crate::daemon::media_write::deferred_put_enabled(owner.volume)
             {
@@ -88,6 +96,7 @@ impl Worker {
             }
             #[cfg(feature = "hardware-fault-tests")]
             let ip_maintenance = deferred.is_none()
+                && shared.is_none()
                 && control
                     .catalog
                     .deferred_ip_maintenance_due(
@@ -105,7 +114,7 @@ impl Worker {
                 return Err(unavailable("原周期 IP 欠账卷未启用当前实验执行"));
             }
             #[cfg(feature = "hardware-fault-tests")]
-            let strict = deferred.is_some() || ip_maintenance;
+            let strict = deferred.is_some() || ip_maintenance || shared.is_some();
             #[cfg(not(feature = "hardware-fault-tests"))]
             let strict = false;
             if strict {
@@ -175,6 +184,21 @@ impl Worker {
                     LtfsVolume::mount(&checked)?
                 };
                 volume.set_reservation_guard(Some(active.claim.reservation()));
+                #[cfg(feature = "hardware-fault-tests")]
+                if let Some(expected) = shared {
+                    let recovered =
+                        Box::pin(crate::daemon::media_write::recover_confirmed_shared_writer(
+                            &control.catalog,
+                            volume,
+                            &control.serial,
+                            control.route,
+                            epoch,
+                            expected,
+                        ))
+                        .await?;
+                    checked.verify_proof()?;
+                    return Ok(recovered.into_volume().into_session());
+                }
                 let rename = control
                     .catalog
                     .pending_node_rename_task(

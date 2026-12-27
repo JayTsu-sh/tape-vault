@@ -1545,6 +1545,24 @@ fn shared_record_unobserved_s4_blocks_ordinary_observation() {
 
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER"]
+fn shared_record_unobserved_s4_recovers_exact_group_without_rewriting() {
+    run_body_fixture(BodyCase::SharedRecover);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER"]
+fn shared_record_observed_s4_replays_publication_after_lost_observation_reply() {
+    run_body_fixture(BodyCase::SharedRecoverObserved);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER"]
+fn shared_record_unobserved_s4_rejects_corrupt_body_with_same_index() {
+    run_body_fixture(BodyCase::SharedRecoverCorrupt);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER"]
 fn shared_record_media_change_before_write_freezes_group() {
     run_body_fixture(BodyCase::SharedMediumChanged);
 }
@@ -1597,6 +1615,12 @@ fn legacy_paged_companion_can_fall_back_to_original_manifest() {
     run_body_fixture(BodyCase::LegacyCompanion);
 }
 
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，原组发布的持久卷尾及欠账前沿"]
+fn published_frontier_is_required_until_original_checkpoint() {
+    run_body_fixture(BodyCase::Frontier);
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum BodyCase {
     Shared,
@@ -1607,6 +1631,9 @@ enum BodyCase {
     SharedIsolated,
     SharedShortS4,
     SharedUnobserved,
+    SharedRecover,
+    SharedRecoverObserved,
+    SharedRecoverCorrupt,
     SharedMediumChanged,
     SharedPostBodyIsolated,
     SharedHot,
@@ -1634,6 +1661,7 @@ enum BodyCase {
     PagedManifest,
     ExpandedPagedManifest,
     LegacyCompanion,
+    Frontier,
     Segments,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -1809,6 +1837,9 @@ async fn run_body_execution(case: BodyCase) {
                 | BodyCase::SharedIsolated
                 | BodyCase::SharedShortS4
                 | BodyCase::SharedUnobserved
+                | BodyCase::SharedRecover
+                | BodyCase::SharedRecoverObserved
+                | BodyCase::SharedRecoverCorrupt
                 | BodyCase::SharedMediumChanged
                 | BodyCase::SharedPostBodyIsolated
                 | BodyCase::SharedHot
@@ -1823,7 +1854,10 @@ async fn run_body_execution(case: BodyCase) {
         }
         if matches!(
             case,
-            BodyCase::PagedManifest | BodyCase::ExpandedPagedManifest | BodyCase::LegacyCompanion
+            BodyCase::PagedManifest
+                | BodyCase::ExpandedPagedManifest
+                | BodyCase::LegacyCompanion
+                | BodyCase::Frontier
         ) && !(group && hot)
         {
             continue;
@@ -1996,6 +2030,9 @@ async fn run_body_execution(case: BodyCase) {
                 | BodyCase::SharedIsolated
                 | BodyCase::SharedShortS4
                 | BodyCase::SharedUnobserved
+                | BodyCase::SharedRecover
+                | BodyCase::SharedRecoverObserved
+                | BodyCase::SharedRecoverCorrupt
                 | BodyCase::SharedMediumChanged
                 | BodyCase::SharedPostBodyIsolated
                 | BodyCase::SharedHot
@@ -2057,6 +2094,35 @@ async fn run_body_execution(case: BodyCase) {
                     writer["space"]["remaining"].as_u64().unwrap()
                 };
                 let before = remaining().await;
+                if case == BodyCase::SharedRecover {
+                    // Unsupported/unguarded transports must avoid creating an
+                    // issued reservation and leave the ordinary session usable.
+                    let commands = device.command_log();
+                    device.fixture_set_execution_guard(None);
+                    assert!(c.append_shared_group(&mut volume, &packed).await.is_err());
+                    assert_eq!(device.command_log(), commands);
+                    assert_eq!(remaining().await, before);
+                    assert!(
+                        c.pending_shared_records(&serial, route, epoch, volume_id, reservation)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert!(volume.writable());
+                    device.fixture_set_execution_guard(Some((101, 42)));
+                    let mut frontier = key(BODY_LAYOUT_KIND);
+                    frontier.extend_from_slice(namespace.as_bytes());
+                    frontier.push(17);
+                    frontier.extend_from_slice(volume_id.as_bytes());
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&frontier, b"orphan frontier");
+                    tr.commit().await.unwrap();
+                    assert!(c.reserve_active_shared_records(&packed).await.is_err());
+                    assert_eq!(remaining().await, before);
+                    let tr = c.db.create_trx().unwrap();
+                    tr.clear(&frontier);
+                    tr.commit().await.unwrap();
+                }
                 c.reserve_active_shared_records(&packed).await.unwrap();
                 let physical_bytes = packed
                     .records()
@@ -2390,7 +2456,13 @@ async fn run_body_execution(case: BodyCase) {
                             .unwrap()
                             .is_some()
                     );
-                } else if case == BodyCase::SharedUnobserved {
+                } else if matches!(
+                    case,
+                    BodyCase::SharedUnobserved
+                        | BodyCase::SharedRecover
+                        | BodyCase::SharedRecoverObserved
+                        | BodyCase::SharedRecoverCorrupt
+                ) {
                     c.fixture_append_shared_without_observation(&mut volume, &packed)
                         .await
                         .unwrap();
@@ -2415,6 +2487,178 @@ async fn run_body_execution(case: BodyCase) {
                             .await
                             .is_err()
                         );
+                    }
+                    if matches!(
+                        case,
+                        BodyCase::SharedRecover
+                            | BodyCase::SharedRecoverObserved
+                            | BodyCase::SharedRecoverCorrupt
+                    ) {
+                        drop(volume);
+                        if case == BodyCase::SharedRecoverCorrupt {
+                            assert!(library.with_cartridge_mut(barcode, |tape| {
+                                let LogicalObject::Record(bytes) = &mut tape.partitions[1].objects
+                                    [packed.plan().start_block() as usize]
+                                else {
+                                    panic!("expected shared record")
+                                };
+                                bytes[0] ^= 1;
+                            }));
+                        }
+                        library.reset_drive(0);
+                        owner.claim.round += 1;
+                        let tr = c.db.create_trx().unwrap();
+                        store(
+                            &tr,
+                            &owner_key(namespace, &serial, &drive),
+                            Record {
+                                claim: owner.claim,
+                                phase: Phase::Reading { volume: volume_id },
+                                densities: 1,
+                                write_densities: 1,
+                                write_after_unix_ms: None,
+                                recall_mount: None,
+                                identity_wait: false,
+                            },
+                        )
+                        .unwrap();
+                        tr.commit().await.unwrap();
+                        let key = owner.claim.reservation();
+                        device.fixture_set_execution_guard(Some((owner.claim.round, 43)));
+                        fence(&device, key).unwrap();
+                        let next = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
+                        assert_ne!(epoch, next);
+                        assert!(
+                            c.pending_deferred_body(&serial, route, next, volume_id, key)
+                                .await
+                                .is_err()
+                        );
+                        if case == BodyCase::SharedRecover {
+                            let mut frontier = crate::managed_catalog::key(BODY_LAYOUT_KIND);
+                            frontier.extend_from_slice(namespace.as_bytes());
+                            frontier.push(17);
+                            frontier.extend_from_slice(volume_id.as_bytes());
+                            let tr = c.db.create_trx().unwrap();
+                            tr.set(&frontier, b"orphan frontier");
+                            tr.commit().await.unwrap();
+                            let commands = device.command_log();
+                            assert!(
+                                crate::daemon::media_write::discover_writer_body_recovery(
+                                    &c, &serial, route, next, volume_id, key,
+                                )
+                                .await
+                                .is_err()
+                            );
+                            assert_eq!(device.command_log(), commands);
+                            assert_eq!(
+                                c.observed_active_volume_index(&serial, volume_id)
+                                    .await
+                                    .unwrap(),
+                                head
+                            );
+                            let tr = c.db.create_trx().unwrap();
+                            tr.clear(&frontier);
+                            tr.commit().await.unwrap();
+                        }
+                        let recovery = crate::daemon::media_write::discover_writer_body_recovery(
+                            &c, &serial, route, next, volume_id, key,
+                        )
+                        .await
+                        .unwrap();
+                        let crate::daemon::media_write::WriterBodyRecovery::Shared(expected) =
+                            recovery
+                        else {
+                            panic!("expected confirmed shared writer recovery")
+                        };
+                        assert_eq!(expected, current);
+                        let mut mounted = LtfsVolume::mount(&device).unwrap();
+                        mounted.set_reservation_guard(Some(key));
+                        let commands = device.command_log().len();
+                        let recovered = if case == BodyCase::SharedRecoverObserved {
+                            // Stop after the exact observation commits, as if its
+                            // response had been lost before publication.
+                            let committed = Box::pin(
+                                crate::daemon::media_write::recover_sealed_active_media_batch(
+                                    &c, mounted, &serial, next,
+                                ),
+                            )
+                            .await
+                            .unwrap();
+                            drop(committed);
+                            assert!(matches!(
+                                crate::daemon::media_write::discover_writer_body_recovery(
+                                    &c, &serial, route, next, volume_id, key,
+                                )
+                                .await
+                                .unwrap(),
+                                crate::daemon::media_write::WriterBodyRecovery::Ordinary
+                            ));
+                            let mut remounted = LtfsVolume::mount(&device).unwrap();
+                            remounted.set_reservation_guard(Some(key));
+                            crate::daemon::media_write::reconcile_active_media_on_takeover(
+                                &c, remounted, &serial, next,
+                            )
+                            .await
+                        } else {
+                            Box::pin(crate::daemon::media_write::recover_confirmed_shared_writer(
+                                &c, mounted, &serial, route, next, expected,
+                            ))
+                            .await
+                        };
+                        if case == BodyCase::SharedRecoverCorrupt {
+                            assert!(recovered.is_err());
+                            assert_eq!(
+                                c.observed_active_volume_index(&serial, volume_id)
+                                    .await
+                                    .unwrap(),
+                                head
+                            );
+                            assert!(
+                                c.pending_shared_records(&serial, route, next, volume_id, key)
+                                    .await
+                                    .unwrap()
+                                    .is_some()
+                            );
+                            let trace = device.command_log();
+                            assert!(
+                                !trace[commands..].contains(&crate::scsi::cdb::opcode::WRITE_6)
+                            );
+                            assert!(
+                                !trace[commands..]
+                                    .contains(&crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)
+                            );
+                            std::fs::remove_dir_all(root).unwrap();
+                            return;
+                        }
+                        let _published = recovered.unwrap();
+                        let trace = device.command_log();
+                        assert!(!trace[commands..].contains(&crate::scsi::cdb::opcode::WRITE_6));
+                        assert!(
+                            !trace[commands..]
+                                .contains(&crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)
+                        );
+                        assert_eq!(
+                            c.observed_active_volume_index(&serial, volume_id)
+                                .await
+                                .unwrap(),
+                            current
+                        );
+                        assert!(
+                            c.pending_shared_records(&serial, route, next, volume_id, key)
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                        for intent in &intents {
+                            assert!(matches!(
+                                c.active_upload_progress(&intent.request(), route)
+                                    .await
+                                    .unwrap(),
+                                crate::managed_catalog::ActiveUploadProgress::Terminal(_)
+                            ));
+                        }
+                        std::fs::remove_dir_all(root).unwrap();
+                        return;
                     }
                     // Change a real LTFS byte offset without changing the
                     // generation, UID, logical size or digest attributes.
@@ -2490,6 +2734,19 @@ async fn run_body_execution(case: BodyCase) {
                         expected_writes
                     );
                     assert!(c.append_shared_group(&mut volume, &packed).await.is_err());
+                    assert_eq!(device.command_log(), after);
+                    assert!(
+                        crate::daemon::media_write::discover_writer_body_recovery(
+                            &c,
+                            &serial,
+                            route,
+                            epoch,
+                            volume_id,
+                            reservation,
+                        )
+                        .await
+                        .is_err()
+                    );
                     assert_eq!(device.command_log(), after);
                     assert!(
                         c.pending_shared_records(&serial, route, epoch, volume_id, reservation)
@@ -3268,6 +3525,65 @@ async fn run_body_execution(case: BodyCase) {
             reservation = new_key;
             owner = successor;
         }
+        if case == BodyCase::Frontier {
+            let mut key = key(BODY_LAYOUT_KIND);
+            key.extend_from_slice(namespace.as_bytes());
+            key.push(17);
+            key.extend_from_slice(volume_id.as_bytes());
+            let tr = c.db.create_trx().unwrap();
+            crate::managed_catalog::reservation::require_no_deferred_at(&tr, namespace, volume_id)
+                .await
+                .unwrap();
+            volume_write_binding::require_settled_eviction(&tr, &serial, volume_id, head)
+                .await
+                .unwrap();
+            native_device::require_volume_quiescent_at(&tr, namespace, volume_id)
+                .await
+                .unwrap();
+            management::handoff::require_loaded_deferred_ip_drained_at(
+                &tr,
+                namespace,
+                &serial,
+                std::slice::from_ref(&drive),
+            )
+            .await
+            .unwrap();
+            tr.set(&key, b"orphan frontier");
+            tr.commit().await.unwrap();
+            let tr = c.db.create_trx().unwrap();
+            assert!(
+                crate::managed_catalog::reservation::require_no_deferred_at(
+                    &tr, namespace, volume_id
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                c.pending_deferred_body(&serial, route, epoch, volume_id, reservation)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                volume_write_binding::require_settled_eviction(&tr, &serial, volume_id, head)
+                    .await
+                    .is_err()
+            );
+            let native_blocked =
+                native_device::require_volume_quiescent_at(&tr, namespace, volume_id)
+                    .await
+                    .is_err();
+            let handoff_blocked = management::handoff::require_loaded_deferred_ip_drained_at(
+                &tr,
+                namespace,
+                &serial,
+                std::slice::from_ref(&drive),
+            )
+            .await
+            .is_err();
+            assert_eq!((native_blocked, handoff_blocked), (true, true));
+            tr.clear(&key);
+            tr.commit().await.unwrap();
+        }
         if group {
             let batch = Uuid::new_v4();
             let mut start = volume.body_append_start().unwrap();
@@ -3873,14 +4189,103 @@ async fn run_body_execution(case: BodyCase) {
                 BodyCase::PagedManifest => DeferredManifestFormat::RequiredPages,
                 BodyCase::ExpandedPagedManifest => DeferredManifestFormat::AuthoritativePages,
                 BodyCase::LegacyCompanion => DeferredManifestFormat::Companion,
+                BodyCase::Frontier => DeferredManifestFormat::Frontier,
                 _ => DeferredManifestFormat::Legacy,
             };
+            if case == BodyCase::ExpandedPagedManifest {
+                // The first committed stage response is deliberately discarded.
+                // Restarting the stage must preserve its bytes and finish the
+                // remaining pages while every file is still invisible.
+                let staged = c
+                    .fixture_stage_deferred_manifest(&members, 2)
+                    .await
+                    .unwrap();
+                assert_eq!(staged.len(), 2);
+                assert_eq!(
+                    c.fixture_stage_deferred_manifest(&members, 2)
+                        .await
+                        .unwrap(),
+                    staged
+                );
+                assert!(c.publish_deferred_group(&intents[0]).await.is_err());
+                assert!(c.reserve_active_deferred_group(&admissions).await.is_err());
+                for intent in &intents {
+                    assert!(
+                        c.active_upload_result(&intent.request(), route)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert_eq!(
+                        c.active_upload_progress(&intent.request(), route)
+                            .await
+                            .unwrap(),
+                        ActiveUploadProgress::Pending
+                    );
+                    assert!(matches!(
+                        c.active_upload_receipt(&intent.request(), route, 1 << 20)
+                            .await
+                            .unwrap(),
+                        crate::managed_catalog::UploadReceiptOutcome::Unconfirmed
+                    ));
+                    let path =
+                        pool_catalog_path(pool.id, intent.ltfs_path().unwrap().as_bytes()).unwrap();
+                    assert!(
+                        c.resolve_active_metadata_for_route(&serial, &path, route)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert!(
+                        c.resolve_active_read_source_for_drive(&serial, &path, route, &owner)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+                let root_path = pool_catalog_path(pool.id, b"/").unwrap();
+                let visible = c
+                    .list_active_children_for_route(&serial, &root_path, None, 100, route)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    visible
+                        .items
+                        .iter()
+                        .all(|child| !intents.iter().any(|intent| child.name == intent.name))
+                );
+                assert!(
+                    !device.command_log()[before..]
+                        .contains(&crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)
+                );
+                let (key, value) = &staged[1];
+                let mut wrong = value.clone();
+                wrong[0] ^= 1;
+                let tr = c.db.create_trx().unwrap();
+                tr.set(key, &wrong);
+                tr.commit().await.unwrap();
+                assert!(
+                    c.fixture_stage_deferred_manifest(&members, 3)
+                        .await
+                        .is_err()
+                );
+                let tr = c.db.create_trx().unwrap();
+                assert_eq!(
+                    tr.get(key, false).await.unwrap().unwrap().as_ref(),
+                    wrong.as_slice()
+                );
+                tr.set(key, value);
+                tr.commit().await.unwrap();
+            }
             c.register_deferred_group_with_manifest(&mut volume, &members, manifest_format)
                 .await
                 .unwrap();
             assert_eq!(
                 c.fixture_group_manifest_version(&intents[0]).await.unwrap(),
-                if case == BodyCase::ExpandedPagedManifest {
+                if case == BodyCase::Frontier {
+                    4
+                } else if case == BodyCase::ExpandedPagedManifest {
                     3
                 } else if case == BodyCase::PagedManifest {
                     2
@@ -4073,6 +4478,69 @@ async fn run_body_execution(case: BodyCase) {
                     c.publish_deferred_group(&intents[0]).await.unwrap(),
                     vec![PublishOutcome::Applied(1); member_count]
                 );
+                if case == BodyCase::Frontier {
+                    let mut next = intents[0].clone();
+                    next.file_id = Uuid::new_v4();
+                    next.operation_id = Uuid::new_v4();
+                    next.name = b"next-original-group".to_vec();
+                    let next_start = crate::ltfs::volume::BodyBatchStart {
+                        block: volume.append_position(),
+                        ..start.clone()
+                    };
+                    let next_admission =
+                        new_group(route, Uuid::new_v4(), &next_start, &next).unwrap();
+                    assert!(
+                        c.reserve_active_deferred_group(&[next_admission])
+                            .await
+                            .is_err()
+                    );
+                    assert!(
+                        c.active_file_attempt(&next.request(), route)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    let (key, value) = c.fixture_live_frontier(&intents[0]).await.unwrap().unwrap();
+                    let tr = c.db.create_trx().unwrap();
+                    tr.clear(&key);
+                    tr.commit().await.unwrap();
+                    assert!(
+                        c.active_upload_result(&intents[0].request(), route)
+                            .await
+                            .is_err()
+                    );
+                    assert!(c.publish_deferred_group(&intents[0]).await.is_err());
+                    assert!(
+                        Box::pin(c.checkpoint_continuous_deferred_body(
+                            &intents[0],
+                            route,
+                            epoch,
+                            reservation,
+                            &mut volume
+                        ))
+                        .await
+                        .is_err()
+                    );
+                    assert!(
+                        Box::pin(c.checkpoint_published_deferred_body(
+                            &intents[0],
+                            route,
+                            epoch,
+                            reservation,
+                            &device
+                        ))
+                        .await
+                        .is_err()
+                    );
+                    assert_eq!(device.command_log(), before_publication);
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&key, &value);
+                    tr.commit().await.unwrap();
+                    assert_eq!(
+                        c.publish_deferred_group(&intents[0]).await.unwrap(),
+                        vec![PublishOutcome::AlreadyApplied(1); member_count]
+                    );
+                }
                 if matches!(
                     case,
                     BodyCase::PagedManifest | BodyCase::ExpandedPagedManifest
@@ -4241,6 +4709,14 @@ async fn run_body_execution(case: BodyCase) {
                 );
                 settled
             };
+            if case == BodyCase::Frontier {
+                assert!(
+                    c.fixture_live_frontier(&intents[0])
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
             assert_eq!(settled.generation, base.generation + 1);
             assert_eq!(
                 c.observed_active_volume_index(&serial, volume_id)
@@ -4307,6 +4783,132 @@ async fn run_body_execution(case: BodyCase) {
                     .read_file_to_writer(&intent.ltfs_path().unwrap(), &mut actual)
                     .unwrap();
                 assert_eq!(actual, *source);
+            }
+            if case == BodyCase::Frontier {
+                drop(mounted);
+                Box::pin(async {
+                    let mut second = LtfsVolume::mount(&device).unwrap();
+                    assert_eq!(
+                        ActiveIndexIdentity::from(second.committed_index_construct()),
+                        settled
+                    );
+                    second.set_reservation_guard(Some(reservation));
+                    c.record_drive_write_space(
+                        &serial,
+                        route,
+                        epoch,
+                        settled,
+                        8 << 30,
+                        Mounted(second.append_position()),
+                    )
+                    .await
+                    .unwrap();
+                    let payload = vec![0x99; crate::tape::commands::BATCH_RECORD_BYTES];
+                    let spec = ActiveUploadSpec {
+                        pool_id: pool.id,
+                        path: b"/second-frontier-group".to_vec(),
+                        operation_id: Uuid::new_v4(),
+                        expected_version: None,
+                        size: payload.len() as u64,
+                        digest: ContentDigest::Sha256(Sha256::digest(&payload).into()),
+                    };
+                    let next = c
+                        .prepare_active_upload(&serial, route, epoch, barcode, &spec)
+                        .await
+                        .unwrap();
+                    let admission = new_group(
+                        route,
+                        Uuid::new_v4(),
+                        &second.body_append_start().unwrap(),
+                        &next,
+                    )
+                    .unwrap();
+                    c.reserve_active_deferred_group(std::slice::from_ref(&admission))
+                        .await
+                        .unwrap();
+                    let previous = second.index().clone();
+                    let mut reader = crate::managed_catalog::DeferredUploadDigests::new(
+                        &payload[..],
+                        spec.size,
+                        spec.digest,
+                    )
+                    .unwrap();
+                    c.append_group_member(
+                        &mut second,
+                        std::slice::from_ref(&admission),
+                        &mut reader,
+                        None,
+                        8,
+                    )
+                    .unwrap();
+                    let digests = reader.finish().unwrap();
+                    let path = next.ltfs_path().unwrap();
+                    let prepared =
+                        crate::managed_catalog::prepare_active_file(&second, &path, &next).unwrap();
+                    let written = admission
+                        .require_written(&second, &path, &prepared.receipt)
+                        .unwrap();
+                    let member = crate::managed_catalog::PreparedDeferredMember::capture(
+                        written, &second, &previous, digests,
+                    )
+                    .unwrap();
+                    c.register_deferred_group_with_manifest(
+                        &mut second,
+                        &[member],
+                        DeferredManifestFormat::Frontier,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(
+                        c.publish_deferred_group(&next).await.unwrap(),
+                        vec![PublishOutcome::Applied(1)]
+                    );
+                    let first_frontier = c
+                        .fixture_group_frontier(&intents[0])
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let second_frontier = c.fixture_group_frontier(&next).await.unwrap().unwrap();
+                    assert_ne!(first_frontier, second_frontier);
+                    for intent in &intents {
+                        assert_eq!(
+                            c.active_upload_result(&intent.request(), route)
+                                .await
+                                .unwrap(),
+                            Some(PublishOutcome::AlreadyApplied(1))
+                        );
+                    }
+                    let next_settled = Box::pin(c.checkpoint_continuous_deferred_body(
+                        &next,
+                        route,
+                        epoch,
+                        reservation,
+                        &mut second,
+                    ))
+                    .await
+                    .unwrap()
+                    .0;
+                    assert_eq!(next_settled.generation, settled.generation + 1);
+                    assert_eq!(
+                        c.fixture_group_frontier(&intents[0]).await.unwrap(),
+                        Some(first_frontier)
+                    );
+                    assert_eq!(
+                        c.fixture_group_frontier(&next).await.unwrap(),
+                        Some(second_frontier)
+                    );
+                    assert!(c.fixture_live_frontier(&next).await.unwrap().is_none());
+                    assert_eq!(
+                        c.active_upload_result(&next.request(), route)
+                            .await
+                            .unwrap(),
+                        Some(PublishOutcome::AlreadyApplied(1))
+                    );
+                    let mut actual = Vec::new();
+                    second.read_file_to_writer(&path, &mut actual).unwrap();
+                    assert_eq!(actual, payload);
+                })
+                .await;
             }
             std::fs::remove_dir_all(root).unwrap();
             continue;
@@ -5258,6 +5860,54 @@ async fn run_body_execution(case: BodyCase) {
                     .await
                     .unwrap()
                 );
+                if dp_only_full {
+                    let mut key = key(BODY_LAYOUT_KIND);
+                    key.extend_from_slice(namespace.as_bytes());
+                    key.push(17);
+                    key.extend_from_slice(volume_id.as_bytes());
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&key, b"orphan live frontier during IP debt");
+                    tr.commit().await.unwrap();
+                    let commands = device.command_log();
+                    for force_ip in [false, true] {
+                        assert!(
+                            Box::pin(c.checkpoint_deferred_maintenance_with_policy(
+                                &serial,
+                                route,
+                                epoch,
+                                volume_id,
+                                reservation,
+                                &device,
+                                force_ip,
+                                || true
+                            ))
+                            .await
+                            .is_err()
+                        );
+                    }
+                    assert!(
+                        Box::pin(c.checkpoint_deferred_ip_maintenance(
+                            &serial,
+                            route,
+                            epoch,
+                            volume_id,
+                            reservation,
+                            &device
+                        ))
+                        .await
+                        .is_err()
+                    );
+                    assert_eq!(device.command_log(), commands);
+                    let tr = c.db.create_trx().unwrap();
+                    assert_eq!(
+                        active_volume::deferred_ip_debt_at(&tr, volume_id)
+                            .await
+                            .unwrap(),
+                        Some(settled)
+                    );
+                    tr.clear(&key);
+                    tr.commit().await.unwrap();
+                }
                 // A foreground request observed just before sealing must leave
                 // the prior index and IP debt unchanged, without physical WRITE.
                 let before = device.command_log().len();

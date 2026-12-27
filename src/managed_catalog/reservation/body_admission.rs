@@ -7,6 +7,7 @@ use crate::ltfs::index::Extent;
 use crate::ltfs::volume::{BodyBatchStart, LtfsVolume};
 
 const SUBTYPE: u8 = 10;
+const FRONTIER_SUBTYPE: u8 = 17;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 mod durable;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
@@ -425,6 +426,29 @@ fn volume_prefix_for(namespace: Uuid, volume: Uuid) -> Vec<u8> {
     out
 }
 
+fn live_frontier_key(namespace: Uuid, volume: Uuid) -> Vec<u8> {
+    let mut key = key(BODY_LAYOUT_KIND);
+    key.extend_from_slice(namespace.as_bytes());
+    key.push(FRONTIER_SUBTYPE);
+    key.extend_from_slice(volume.as_bytes());
+    key
+}
+
+pub(in crate::managed_catalog) async fn require_no_live_frontier_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    volume: Uuid,
+) -> Result<()> {
+    if tr
+        .get(&live_frontier_key(namespace, volume), false)
+        .await?
+        .is_some()
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    Ok(())
+}
+
 /// Ordinary recovery must stop before issuing any physical repair command if
 /// the original volume reservation uses the deferred protocol. This check is
 /// also compiled by normal builds, which cannot decode or operate on v2.
@@ -442,7 +466,7 @@ pub(in crate::managed_catalog) async fn require_no_deferred_at(
     let prefix = volume_prefix_for(namespace, volume);
     let rows = read_page(tr, &prefix, None, 2, false).await?;
     match rows.items.as_slice() {
-        [] => Ok(()),
+        [] => require_no_live_frontier_at(tr, namespace, volume).await,
         [(key, value)] if key.len() == prefix.len() + 24 && value.first() == Some(&1) => {
             let epoch = read_u64(&key[prefix.len()..]);
             let operation = uuid_from(&key[prefix.len() + 8..])?;
@@ -450,7 +474,7 @@ pub(in crate::managed_catalog) async fn require_no_deferred_at(
             if admission.original.volume_id != volume {
                 return Err(CatalogError::Corrupt("正文准入卷身份不同"));
             }
-            Ok(())
+            require_no_live_frontier_at(tr, namespace, volume).await
         }
         _ => Err(CatalogError::PoolBusy),
     }
@@ -484,6 +508,7 @@ impl ManagedCatalog {
             return Err(CatalogError::Corrupt("原延迟正文组超过范围预算"));
         }
         if rows.items.is_empty() {
+            require_no_live_frontier_at(&tr, namespace, volume).await?;
             return Ok(None);
         }
         let mut group = Vec::with_capacity(rows.items.len());
@@ -586,7 +611,9 @@ pub(super) async fn require_initial_group_at(
     expected: &[&BodyAppendAdmission],
 ) -> Result<()> {
     validate_ordered_group(expected)?;
-    let actual = deferred_group_rows(tr, &expected[0].original).await?;
+    let leader = &expected[0].original;
+    require_no_live_frontier_at(tr, leader.namespace, leader.volume_id).await?;
+    let actual = deferred_group_rows(tr, leader).await?;
     if (actual.is_empty() && durable::group_manifest_exists(tr, &expected[0].original).await?)
         || (!actual.is_empty() && !admission_group_matches(&actual, expected))
         || !group_reservations_match(tr, &expected[0].original).await?
@@ -702,11 +729,13 @@ pub(super) async fn require_available(
     }
     let rows = read_page(tr, &volume_prefix(intent), None, 2, false).await?;
     match (rows.items.as_slice(), admission, replay) {
-        ([], None, _) | ([], Some(_), false) => Ok(()),
+        ([], None, _) | ([], Some(_), false) => {
+            require_no_live_frontier_at(tr, intent.namespace, intent.volume_id).await
+        }
         ([(found_key, value)], Some(original), true)
             if *found_key == record_key(intent) && *value == original.encode() =>
         {
-            Ok(())
+            require_no_live_frontier_at(tr, intent.namespace, intent.volume_id).await
         }
         _ => Err(CatalogError::PoolBusy),
     }

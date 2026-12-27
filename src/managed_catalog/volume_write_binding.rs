@@ -408,7 +408,8 @@ pub(super) async fn require_eviction_preflight(
     index: ActiveIndexIdentity,
 ) -> Result<()> {
     control::node_attempts::require_drive_eviction_at(tr, volume).await?;
-    let (_, current) = active_volume::observed_at(tr, serial, volume).await?;
+    let (namespace, current) =
+        active_volume::observed_index_with_namespace_at(tr, serial, volume).await?;
     let next = current
         .generation
         .checked_add(1)
@@ -432,7 +433,7 @@ pub(super) async fn require_eviction_preflight(
             return Err(CatalogError::Incomplete);
         }
     }
-    Ok(())
+    reservation::require_no_live_frontier_at(tr, namespace, volume).await
 }
 
 pub(super) fn retire_evicted_writer(tr: &Transaction, ns: Uuid, volume: Uuid) {

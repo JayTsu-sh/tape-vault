@@ -494,6 +494,10 @@ impl SharedRecordProof {
         })
     }
 
+    pub(crate) fn records(&self) -> &[(usize, [u8; 32])] {
+        &self.records
+    }
+
     /// Verify only a contiguous physically observed record prefix from the
     /// original group start. An empty prefix or an observed match is never
     /// permission to retransmit, cancel or publish a shared reservation.
@@ -644,8 +648,21 @@ pub(in crate::managed_catalog) async fn require_shared_observation_at(
     current: ActiveIndexIdentity,
     eod: Option<u64>,
     batch: Uuid,
+    owner_epoch: u64,
+    reservation: crate::scsi::reservation::ReservationKey,
 ) -> Result<()> {
     let pending = PendingSharedRecords::decode(value)?;
+    let first = pending.plan.members[0].intent();
+    require_no_live_frontier_at(tr, first.namespace, first.volume_id).await?;
+    volume_write_binding::require_deferred_checkpoint_writer_at(
+        tr,
+        &first.library_serial,
+        pending.plan.route,
+        owner_epoch,
+        first.volume_id,
+        reservation,
+    )
+    .await?;
     let eod = eod.ok_or(CatalogError::Incomplete)?;
     let mut expected = b"SRS1".to_vec();
     active_volume::encode_index(&mut expected, current);
@@ -709,6 +726,7 @@ impl ManagedCatalog {
         )
         .await?;
         volume_write_binding::require_body_reservation_at(&tr, first, plan.reservation).await?;
+        require_no_live_frontier_at(&tr, first.namespace, first.volume_id).await?;
         if active_volume::request_current_index(&tr, &receipt_stub(first)).await?
             != Some(plan.index)
             || active_volume::recovery_active(&tr, first.volume_id).await?
@@ -834,6 +852,7 @@ impl ManagedCatalog {
         .await?;
         volume_write_binding::require_body_reservation_at(&tr, first, pending.plan.reservation)
             .await?;
+        require_no_live_frontier_at(&tr, first.namespace, first.volume_id).await?;
         Self::verify_reserved_append_tail_at(
             &tr,
             &first.library_serial,
@@ -894,6 +913,7 @@ impl ManagedCatalog {
         after_body: impl std::future::Future<Output = TapeResult<()>>,
     ) -> TapeResult<Vec<PreparedActiveFile>> {
         let catalog = |e: CatalogError| TapeError::Catalog(e.to_string());
+        volume.require_shared_execution_capability()?;
         let result = async {
             self.reserve_active_shared_records(packed)
                 .await
@@ -942,6 +962,9 @@ impl ManagedCatalog {
             .await
             .map_err(catalog)?;
             volume_write_binding::require_body_reservation_at(&tr, first, pending.plan.reservation)
+                .await
+                .map_err(catalog)?;
+            require_no_live_frontier_at(&tr, first.namespace, first.volume_id)
                 .await
                 .map_err(catalog)?;
             if tr
@@ -1027,6 +1050,9 @@ impl ManagedCatalog {
             volume_write_binding::require_body_reservation_at(&tr, first, pending.plan.reservation)
                 .await
                 .map_err(catalog)?;
+            require_no_live_frontier_at(&tr, first.namespace, first.volume_id)
+                .await
+                .map_err(catalog)?;
             if current.generation != first.volume_generation
                 || tr
                     .get(&pending.key(), false)
@@ -1106,6 +1132,7 @@ impl ManagedCatalog {
                     &original,
                     &history_key,
                     &history_value,
+                    pending.plan.reservation,
                 )
                 .await
                 .map_err(catalog)?;
@@ -1122,6 +1149,174 @@ impl ManagedCatalog {
             volume.freeze_original_body_confirmation(error);
         }
         result
+    }
+
+    /// Recover an observed-on-device SRS1 whose final catalog observation was
+    /// not committed. Only the original exact sealed history may be consumed.
+    /// An issued SRR1, even with a complete physical tail, cannot use this path.
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    pub(crate) async fn recover_shared_s4_observation(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        serial: &str,
+        writer_epoch: u64,
+        batch: Uuid,
+        previous: ActiveIndexIdentity,
+        current: ActiveIndexIdentity,
+    ) -> TapeResult<Option<ActiveIndexOutcome>> {
+        let catalog = |e: CatalogError| TapeError::Catalog(e.to_string());
+        let route = self
+            .active_library_route(serial)
+            .await
+            .map_err(catalog)?
+            .ok_or_else(|| catalog(CatalogError::Incomplete))?;
+        let mut key = volume_prefix_for(route.route.namespace, current.volume_uuid);
+        key.extend_from_slice(batch.as_bytes());
+        let tr = self
+            .db
+            .create_trx()
+            .map_err(CatalogError::from)
+            .map_err(catalog)?;
+        let Some(raw) = tr
+            .get(&key, false)
+            .await
+            .map_err(CatalogError::from)
+            .map_err(catalog)?
+        else {
+            return Ok(None);
+        };
+        if !raw.starts_with(b"SRR1") {
+            return Ok(None);
+        }
+        let reservation = volume.shared_recovery_reservation()?;
+        let pending = self
+            .pending_shared_records(
+                serial,
+                route,
+                writer_epoch,
+                current.volume_uuid,
+                reservation,
+            )
+            .await
+            .map_err(catalog)?
+            .ok_or_else(|| catalog(CatalogError::Incomplete))?;
+        let history_key = pending.execution_key();
+        let original = pending.encode();
+        let history = tr
+            .get(&history_key, false)
+            .await
+            .map_err(CatalogError::from)
+            .map_err(catalog)?
+            .ok_or_else(|| catalog(CatalogError::Incomplete))?;
+        let mut expected = b"SRS1".to_vec();
+        active_volume::encode_index(&mut expected, current);
+        if pending.key() != key
+            || pending.plan.index != previous
+            || history.get(..expected.len()) != Some(expected.as_slice())
+            || history.get(62..) != Some(original.as_slice())
+        {
+            return Err(TapeError::ReadIntegrity("共享 S4 恢复缺少原索引确认"));
+        }
+        let eod = u64::from_be_bytes(history[54..62].try_into().expect("validated SRS1"));
+        drop(tr);
+        volume.verify_shared_s4_readback(&pending, current, eod)?;
+        let mut count = 0;
+        volume.index().walk_files(|_, _| count += 1);
+        self.record_shared_active_volume_index(
+            serial,
+            writer_epoch,
+            current.volume_uuid,
+            batch,
+            previous,
+            current,
+            count,
+            eod,
+            &key,
+            &original,
+            &history_key,
+            &history,
+            reservation,
+        )
+        .await
+        .map(Some)
+        .map_err(catalog)
+    }
+
+    /// Writer takeover recognizes shared rows before attempting deferred-body
+    /// decoding. Only an exact sealed SRS1 can proceed to read-only recovery.
+    pub(crate) async fn pending_confirmed_shared_recovery(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        volume: Uuid,
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) -> Result<Option<ActiveIndexIdentity>> {
+        let tr = self.db.create_trx()?;
+        let namespace = volume_write_binding::require_deferred_checkpoint_writer_at(
+            &tr,
+            serial,
+            route,
+            writer_epoch,
+            volume,
+            reservation,
+        )
+        .await?;
+        let prefix = volume_prefix_for(namespace, volume);
+        let rows = read_page(&tr, &prefix, None, 2, false).await?;
+        if !rows
+            .items
+            .iter()
+            .any(|(key, bytes)| key.len() == prefix.len() + 16 || bytes.starts_with(b"SRR1"))
+        {
+            return Ok(None);
+        }
+        let [(key, bytes)] = rows.items.as_slice() else {
+            return Err(CatalogError::PoolBusy);
+        };
+        if rows.next.is_some()
+            || active_volume::deferred_ip_debt_at(&tr, volume)
+                .await?
+                .is_some()
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        let pending = PendingSharedRecords::decode(bytes)?;
+        let first = pending.plan.members[0].intent();
+        if pending.key() != *key
+            || first.namespace != namespace
+            || first.volume_id != volume
+            || first.library_serial != serial
+            || pending.plan.route != route
+        {
+            return Err(CatalogError::Corrupt("共享记录接管卷身份不同"));
+        }
+        volume_write_binding::require_execution_at(&tr, namespace, volume, writer_epoch).await?;
+        let history_key = pending.execution_key();
+        let history = tr
+            .get(&history_key, false)
+            .await?
+            .ok_or(CatalogError::PoolBusy)?;
+        if !history.starts_with(b"SRS1") || history.get(62..) != Some(bytes.as_slice()) {
+            return Err(CatalogError::PoolBusy);
+        }
+        let current = active_volume::decode_index(volume, &history[4..54])?;
+        let eod = u64::from_be_bytes(history[54..62].try_into().expect("validated SRS1"));
+        require_shared_observation_at(
+            &tr,
+            key,
+            bytes,
+            &history_key,
+            &history,
+            pending.plan.index,
+            current,
+            Some(eod),
+            pending.plan.group,
+            writer_epoch,
+            reservation,
+        )
+        .await?;
+        Ok(Some(current))
     }
 
     /// Discover the frozen group after an uncertain result. The new owner

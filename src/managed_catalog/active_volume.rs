@@ -377,7 +377,7 @@ async fn active_baseline(
     tr: &Transaction,
     serial: &str,
     volume: Uuid,
-) -> Result<(VolumeScan, ActiveIndexIdentity)> {
+) -> Result<(Uuid, VolumeScan, ActiveIndexIdentity)> {
     let placement = control::verified_placement(tr, volume)
         .await?
         .ok_or(CatalogError::Incomplete)?;
@@ -394,6 +394,7 @@ async fn active_baseline(
         return Err(CatalogError::Corrupt("活动卷就绪扫描带库序列号不一致"));
     }
     Ok((
+        placement.namespace,
         scan,
         index_evidence::require_identity(tr, volume, scan)
             .await?
@@ -411,16 +412,27 @@ pub(super) async fn observed_at(
     Ok((head.scan, head.index))
 }
 
+pub(super) async fn observed_index_with_namespace_at(
+    tr: &Transaction,
+    serial: &str,
+    volume: Uuid,
+) -> Result<(Uuid, ActiveIndexIdentity)> {
+    let head = observed_head_at(tr, serial, volume).await?;
+    Ok((head.namespace, head.index))
+}
+
 struct ObservedHead {
+    namespace: Uuid,
     scan: VolumeScan,
     index: ActiveIndexIdentity,
     kind: Option<IndexKind>,
 }
 
 async fn observed_head_at(tr: &Transaction, serial: &str, volume: Uuid) -> Result<ObservedHead> {
-    let (scan, baseline) = active_baseline(tr, serial, volume).await?;
+    let (namespace, scan, baseline) = active_baseline(tr, serial, volume).await?;
     let Some(value) = tr.get(&observed_key(volume), false).await? else {
         return Ok(ObservedHead {
+            namespace,
             scan,
             index: baseline,
             kind: None,
@@ -428,6 +440,7 @@ async fn observed_head_at(tr: &Transaction, serial: &str, volume: Uuid) -> Resul
     };
     let (kind, index) = validate_observed_head_at(tr, serial, baseline, &value).await?;
     Ok(ObservedHead {
+        namespace,
         scan,
         index,
         kind: Some(kind),
@@ -886,7 +899,7 @@ pub(super) async fn observed_completed_batch_at(
     if generation != scan.generation {
         return observed_batch_at(tr, serial, volume, generation).await;
     }
-    let (_, baseline) = active_baseline(tr, serial, volume).await?;
+    let (_, _, baseline) = active_baseline(tr, serial, volume).await?;
     let (kind, index) = history_at(tr, serial, volume, generation).await?;
     if index != baseline {
         return Err(CatalogError::Corrupt("已完成批次与导入基线索引身份不一致"));
@@ -1321,7 +1334,7 @@ impl ManagedCatalog {
         if current != head {
             return Err(CatalogError::Incomplete);
         }
-        let (scan, baseline) = active_baseline(&tr, serial, head.volume_uuid).await?;
+        let (_, scan, baseline) = active_baseline(&tr, serial, head.volume_uuid).await?;
         let source = index_evidence::require_identity(&tr, head.volume_uuid, scan).await?;
         let mut successor = head;
         for (offset, predecessor) in predecessors.iter().enumerate() {
@@ -1397,7 +1410,7 @@ impl ManagedCatalog {
         if placement.namespace != namespace {
             return Err(CatalogError::Invalid("活动卷与活动命名空间不一致"));
         }
-        let (_, baseline) = active_baseline(&tr, serial, volume).await?;
+        let (_, _, baseline) = active_baseline(&tr, serial, volume).await?;
         if generation < baseline.generation {
             return Ok(None);
         }
@@ -1501,6 +1514,7 @@ impl ManagedCatalog {
         pending_value: &[u8],
         history_key: &[u8],
         history_value: &[u8],
+        reservation: crate::scsi::reservation::ReservationKey,
     ) -> Result<ActiveIndexOutcome> {
         self.record_active_volume_index_inner(
             serial,
@@ -1511,7 +1525,13 @@ impl ManagedCatalog {
             current,
             file_count,
             Some(eod),
-            Some((pending_key, pending_value, history_key, history_value)),
+            Some((
+                pending_key,
+                pending_value,
+                history_key,
+                history_value,
+                reservation,
+            )),
         )
         .await
     }
@@ -1527,7 +1547,13 @@ impl ManagedCatalog {
         current: ActiveIndexIdentity,
         file_count: u64,
         actual_eod: Option<u64>,
-        shared: Option<(&[u8], &[u8], &[u8], &[u8])>,
+        shared: Option<(
+            &[u8],
+            &[u8],
+            &[u8],
+            &[u8],
+            crate::scsi::reservation::ReservationKey,
+        )>,
     ) -> Result<ActiveIndexOutcome> {
         control::validate_physical_serial(serial)?;
         if batch_id.is_nil()
@@ -1563,7 +1589,9 @@ impl ManagedCatalog {
                             {
                                 return Ok(ActiveIndexOutcome::StaleOwner);
                             }
-                            if let Some((key, value, history_key, history_value)) = shared {
+                            if let Some((key, value, history_key, history_value, reservation)) =
+                                shared
+                            {
                                 volume_write_binding::require_execution_at(
                                     &tr,
                                     placement.namespace,
@@ -1582,6 +1610,8 @@ impl ManagedCatalog {
                                     current,
                                     actual_eod,
                                     batch_id,
+                                    owner_epoch,
+                                    reservation,
                                 )
                                 .await?;
                                 #[cfg(not(any(test, feature = "hardware-fault-tests")))]
@@ -1595,7 +1625,7 @@ impl ManagedCatalog {
                                 .await?;
                             }
                             control::node_attempts::require_no_pending_at(&tr, volume).await?;
-                            let (scan, baseline) = active_baseline(&tr, serial, volume).await?;
+                            let (_, scan, baseline) = active_baseline(&tr, serial, volume).await?;
                             let saved = tr.get(&observed, false).await?;
                             let observed_index = if let Some(bytes) = saved {
                                 let (saved_previous, saved_current) =
@@ -1704,7 +1734,7 @@ impl ManagedCatalog {
                                 &generation,
                                 &encode_history(IndexKind::FileBatch(batch_id), current),
                             );
-                            if let Some((key, _, _, _)) = shared {
+                            if let Some((key, _, _, _, _)) = shared {
                                 tr.clear(key);
                             }
                             Ok(ActiveIndexOutcome::Recorded)
@@ -1915,7 +1945,7 @@ pub(in crate::managed_catalog) async fn fixture_check_observed_history_reuse(
     volume: Uuid,
 ) {
     let tr = catalog.db.create_trx().unwrap();
-    let (_, baseline) = active_baseline(&tr, serial, volume).await.unwrap();
+    let (_, _, baseline) = active_baseline(&tr, serial, volume).await.unwrap();
     assert!(
         tr.get(&observed_key(volume), false)
             .await

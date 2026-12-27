@@ -430,7 +430,7 @@ async fn require_quiet(tr: &Transaction, context: &Context) -> Result<()> {
     {
         return Err(CatalogError::PoolBusy);
     }
-    Ok(())
+    super::super::super::require_no_live_frontier_at(tr, context.namespace, volume).await
 }
 
 // Walk only the bounded, immutable deferred predecessor chain. For a

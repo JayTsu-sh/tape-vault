@@ -9,11 +9,13 @@ const DOMAIN: &[u8] = b"tape-rs/deferred-index-debt/3";
 const MAX_VALUE_BYTES: usize = 64 * 1024;
 const MAX_GROUP_DEBT_BYTES: usize = 4 << 20;
 
+mod frontier;
 mod paged_manifest;
 
 const LEGACY_GROUP_MANIFEST: u8 = 1;
 const REQUIRED_PAGES_GROUP_MANIFEST: u8 = 2;
 const AUTHORITATIVE_GROUP_MANIFEST: u8 = 3;
+const FRONTIER_GROUP_MANIFEST: u8 = 4;
 
 /// Required pages deliberately use a new exact manifest version. A v1
 /// executor cannot interpret this authority as an optional companion.
@@ -23,6 +25,7 @@ pub(crate) enum DeferredManifestFormat {
     Companion,
     RequiredPages,
     AuthoritativePages,
+    Frontier,
 }
 
 impl DeferredManifestFormat {
@@ -31,6 +34,7 @@ impl DeferredManifestFormat {
             Self::Legacy | Self::Companion => LEGACY_GROUP_MANIFEST,
             Self::RequiredPages => REQUIRED_PAGES_GROUP_MANIFEST,
             Self::AuthoritativePages => AUTHORITATIVE_GROUP_MANIFEST,
+            Self::Frontier => FRONTIER_GROUP_MANIFEST,
         }
     }
 
@@ -43,7 +47,10 @@ impl DeferredManifestFormat {
     }
 
     fn with_pages(self) -> bool {
-        self != Self::Legacy
+        matches!(
+            self,
+            Self::Companion | Self::RequiredPages | Self::AuthoritativePages
+        )
     }
 }
 
@@ -944,6 +951,42 @@ fn encode_group_manifest(
     Ok(raw)
 }
 
+fn build_group_manifest(
+    members: &[(&DurableBodyEvidence, &IndexDebt)],
+    format: DeferredManifestFormat,
+) -> Result<(Vec<u8>, paged_manifest::Rows)> {
+    let descriptors = members
+        .iter()
+        .map(|(evidence, debt)| Ok((&evidence.admission, debt.encode(evidence)?.len())))
+        .collect::<Result<Vec<_>>>()?;
+    let debt_bytes = descriptors.iter().try_fold(0usize, |total, (_, len)| {
+        total
+            .checked_add(*len)
+            .ok_or(CatalogError::Invalid("正文组欠账预算溢出"))
+    })?;
+    require_group_debt_budget(debt_bytes)?;
+    let key = group_key(
+        &members
+            .first()
+            .ok_or(CatalogError::Incomplete)?
+            .0
+            .admission
+            .original,
+    );
+    let manifest = encode_group_manifest(members, format.version())?;
+    let pages = if format.with_pages() {
+        paged_manifest::encode(&key, &manifest, &descriptors)?
+    } else {
+        Vec::new()
+    };
+    let manifest = if format == DeferredManifestFormat::AuthoritativePages {
+        paged_manifest::compact(&manifest, &pages)?
+    } else {
+        manifest
+    };
+    Ok((manifest, pages))
+}
+
 async fn store_group_manifest(
     tr: &Transaction,
     key: &[u8],
@@ -966,6 +1009,16 @@ pub(super) async fn load_ordered_group(
     tr: &Transaction,
     leader: &ActiveFileIntent,
 ) -> Result<Option<Vec<(DurableBodyEvidence, IndexDebt)>>> {
+    Ok(load_ordered_group_with_frontier(tr, leader)
+        .await?
+        .map(|(members, _)| members))
+}
+
+/// Load both group membership and verified frontier authority at one read version.
+pub(super) async fn load_ordered_group_with_frontier(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+) -> Result<Option<(Vec<(DurableBodyEvidence, IndexDebt)>, bool)>> {
     let key = group_key(leader);
     let Some((mut manifest, pages)) = paged_manifest::read_group_at(tr, &key).await? else {
         let member = IndexDebt::load_at(tr, leader).await?;
@@ -975,7 +1028,7 @@ pub(super) async fn load_ordered_group(
         {
             return Err(CatalogError::Corrupt("原延迟正文组缺少不可变成员清单"));
         }
-        return Ok(member.map(|member| vec![member]));
+        return Ok(member.map(|member| (vec![member], false)));
     };
     let corrupt = || CatalogError::Corrupt("原延迟正文组清单无效");
     if manifest.len() < 67 {
@@ -984,6 +1037,7 @@ pub(super) async fn load_ordered_group(
     let version = manifest[32];
     match version {
         LEGACY_GROUP_MANIFEST => {}
+        FRONTIER_GROUP_MANIFEST if pages.is_empty() => {}
         REQUIRED_PAGES_GROUP_MANIFEST if !pages.is_empty() => {}
         AUTHORITATIVE_GROUP_MANIFEST => {
             manifest = paged_manifest::expand(&key, &manifest, &pages)?;
@@ -1073,7 +1127,14 @@ pub(super) async fn load_ordered_group(
             return Err(CatalogError::Corrupt("分页正文组封存根或成员页不同"));
         }
     }
-    Ok(Some(group))
+    if version == FRONTIER_GROUP_MANIFEST {
+        frontier::require_at(tr, &refs).await?;
+    }
+    Ok(Some((group, version == FRONTIER_GROUP_MANIFEST)))
+}
+
+pub(super) fn retire_frontier_at(tr: &Transaction, intent: &ActiveFileIntent) {
+    frontier::retire_at(tr, intent);
 }
 
 pub(super) fn require_same_group(
@@ -1180,6 +1241,74 @@ impl ManagedCatalog {
             .await
     }
 
+    /// Stage immutable membership rows before issuing the body barrier. Each
+    /// retryable transaction writes at most eight rows and checks the original
+    /// group reservations and writer. There is no physical side effect in
+    /// the retry closure. The sealed exact manifest is still absent.
+    async fn stage_manifest_pages(
+        &self,
+        members: &[PreparedDeferredMember],
+        rows: &paged_manifest::Rows,
+        count: usize,
+    ) -> Result<()> {
+        let first = &members.first().ok_or(CatalogError::Incomplete)?.evidence;
+        if !first.admission.paged_group || count > rows.len() {
+            return Err(CatalogError::Invalid("原正文组暂存版本或页数不同"));
+        }
+        let key = group_key(&first.admission.original);
+        let admissions = members
+            .iter()
+            .map(|member| &member.evidence.admission)
+            .collect::<Vec<_>>();
+        const STAGED_ROWS_PER_TRANSACTION: usize = 8;
+        for start in (0..count).step_by(STAGED_ROWS_PER_TRANSACTION) {
+            let end = (start + STAGED_ROWS_PER_TRANSACTION).min(count);
+            let key = &key;
+            let admissions = &admissions;
+            self.db
+                .run(|tr, _| async move {
+                    use foundationdb::options::TransactionOption;
+                    tr.set_option(TransactionOption::Timeout(2000))?;
+                    tr.set_option(TransactionOption::RetryLimit(3))?;
+                    let result = async {
+                        super::super::require_exact_group_at(&tr, admissions).await?;
+                        first.require_registration_at(&tr).await?;
+                        let staged =
+                            paged_manifest::require_staged_prefix_at(&tr, key, rows).await?;
+                        if staged < start {
+                            return Err(CatalogError::Corrupt("原分页正文组暂存页缺失"));
+                        }
+                        for (key, value) in rows.iter().take(end).skip(staged) {
+                            tr.set(key, value);
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    requests::retry_result(result)
+                })
+                .await??;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::managed_catalog) async fn fixture_stage_deferred_manifest(
+        &self,
+        members: &[PreparedDeferredMember],
+        count: usize,
+    ) -> Result<paged_manifest::Rows> {
+        let refs = members
+            .iter()
+            .map(|member| (&member.evidence, &member.debt))
+            .collect::<Vec<_>>();
+        let (_, rows) = build_group_manifest(&refs, DeferredManifestFormat::AuthoritativePages)?;
+        self.stage_manifest_pages(members, &rows, count).await?;
+        let tr = self.db.create_trx()?;
+        let key = group_key(&members[0].evidence.admission.original);
+        let stored = paged_manifest::require_staged_prefix_at(&tr, &key, &rows).await?;
+        Ok(rows[..stored].to_vec())
+    }
+
     pub(crate) async fn register_deferred_group_with_manifest(
         &self,
         volume: &mut LtfsVolume<'_>,
@@ -1228,8 +1357,6 @@ impl ManagedCatalog {
                 .iter()
                 .map(|(evidence, _)| &evidence.admission)
                 .collect::<Vec<_>>();
-            let mut debt_bytes = 0usize;
-            let mut descriptors = Vec::new();
             let tr = self
                 .db
                 .create_trx()
@@ -1241,9 +1368,10 @@ impl ManagedCatalog {
             require_segments_at(&tr, &admissions, members)
                 .await
                 .map_err(catalog)?;
-            if group_manifest_exists(&tr, &first.evidence.admission.original)
-                .await
-                .map_err(catalog)?
+            if format != DeferredManifestFormat::AuthoritativePages
+                && group_manifest_exists(&tr, &first.evidence.admission.original)
+                    .await
+                    .map_err(catalog)?
             {
                 return Err(catalog(CatalogError::Corrupt("原延迟正文组已有封存记录")));
             }
@@ -1260,28 +1388,20 @@ impl ManagedCatalog {
                 {
                     return Err(catalog(CatalogError::Invalid("原正文组已有持久证明")));
                 }
-                let len = member.debt.encode(&member.evidence).map_err(catalog)?.len();
-                if format.with_pages() {
-                    descriptors.push((&member.evidence.admission, len));
-                }
-                debt_bytes = debt_bytes
-                    .checked_add(len)
-                    .ok_or_else(|| catalog(CatalogError::Invalid("正文组欠账预算溢出")))?;
             }
-            require_group_debt_budget(debt_bytes).map_err(catalog)?;
+            if format == DeferredManifestFormat::Frontier {
+                frontier::require_new_at(&tr, &refs)
+                    .await
+                    .map_err(catalog)?;
+            }
             let key = group_key(&first.evidence.admission.original);
-            let manifest = encode_group_manifest(&refs, format.version()).map_err(catalog)?;
-            let pages = if format.with_pages() {
-                paged_manifest::encode(&key, &manifest, &descriptors).map_err(catalog)?
-            } else {
-                Vec::new()
-            };
-            let manifest = if format == DeferredManifestFormat::AuthoritativePages {
-                paged_manifest::compact(&manifest, &pages).map_err(catalog)?
-            } else {
-                manifest
-            };
+            let (manifest, pages) = build_group_manifest(&refs, format).map_err(catalog)?;
             drop(tr);
+            if format == DeferredManifestFormat::AuthoritativePages {
+                self.stage_manifest_pages(members, &pages, pages.len())
+                    .await
+                    .map_err(catalog)?;
+            }
             volume.persist_original_body_append(reservation, end)?;
             volume.retain_deferred_body_attempt(reservation);
             let tr = self
@@ -1302,9 +1422,23 @@ impl ManagedCatalog {
                     .await
                     .map_err(catalog)?;
             }
-            store_group_manifest(&tr, &key, &manifest, &pages)
-                .await
-                .map_err(catalog)?;
+            if format == DeferredManifestFormat::AuthoritativePages {
+                if paged_manifest::require_staged_prefix_at(&tr, &key, &pages)
+                    .await
+                    .map_err(catalog)?
+                    != pages.len()
+                {
+                    return Err(catalog(CatalogError::Incomplete));
+                }
+                tr.set(&key, &manifest);
+            } else {
+                store_group_manifest(&tr, &key, &manifest, &pages)
+                    .await
+                    .map_err(catalog)?;
+            }
+            if format == DeferredManifestFormat::Frontier {
+                frontier::register_at(&tr, &refs).await.map_err(catalog)?;
+            }
             segment_proof::clear_at(&tr, &first.evidence.admission.original);
             tr.commit()
                 .await
@@ -1373,14 +1507,17 @@ impl ManagedCatalog {
             return Err(CatalogError::Corrupt("原延迟正文组仅发布部分成员"));
         }
         let first = &members.first().ok_or(CatalogError::Incomplete)?.0;
-        let current = if published != 0 && first.admission.is_grouped() {
+        let (current, has_frontier) = if published != 0 && first.admission.is_grouped() {
             // Check the same live reservations (or settlement history) as a
             // lost-reply query, even if a sibling's original claim vanished.
             let request = leader.request();
             let attempt = active_file_attempt_at(&tr, &request).await?;
-            confirmed_group_at(&tr, &request, &first.receipt, attempt.as_ref()).await?
+            (
+                confirmed_group_at(&tr, &request, &first.receipt, attempt.as_ref()).await?,
+                false,
+            )
         } else {
-            load_ordered_group(&tr, leader)
+            load_ordered_group_with_frontier(&tr, leader)
                 .await?
                 .ok_or(CatalogError::Incomplete)?
         };
@@ -1407,6 +1544,13 @@ impl ManagedCatalog {
                 return Err(CatalogError::Incomplete);
             }
             outcomes.push(outcome);
+        }
+        if published == 0 && has_frontier {
+            let refs = members
+                .iter()
+                .map(|(evidence, debt)| (evidence, debt))
+                .collect::<Vec<_>>();
+            frontier::publish_at(&tr, &refs).await?;
         }
         // All member publications share one FDB transaction; a failure cannot
         // expose a prefix of the group.
@@ -1542,6 +1686,26 @@ impl ManagedCatalog {
             .await?
             .ok_or(CatalogError::Incomplete)?
             .1)
+    }
+
+    pub(in crate::managed_catalog) async fn fixture_group_frontier(
+        &self,
+        intent: &ActiveFileIntent,
+    ) -> Result<Option<Vec<u8>>> {
+        let tr = self.db.create_trx()?;
+        Ok(tr
+            .get(&frontier::group_key(intent), false)
+            .await?
+            .map(|raw| raw.to_vec()))
+    }
+
+    pub(in crate::managed_catalog) async fn fixture_live_frontier(
+        &self,
+        intent: &ActiveFileIntent,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let tr = self.db.create_trx()?;
+        let key = live_frontier_key(intent.namespace, intent.volume_id);
+        Ok(tr.get(&key, false).await?.map(|raw| (key, raw.to_vec())))
     }
 
     pub(in crate::managed_catalog) async fn fixture_group_manifest_version(

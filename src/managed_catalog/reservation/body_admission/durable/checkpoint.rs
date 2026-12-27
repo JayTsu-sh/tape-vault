@@ -599,7 +599,7 @@ impl ManagedCatalog {
         receipt: &VerifiedDeferredCheckpoint,
     ) -> Result<SettledDeferredCheckpoint> {
         let tr = self.db.create_trx()?;
-        let members = load_ordered_group(&tr, intent)
+        let (members, has_frontier) = super::debt::load_ordered_group_with_frontier(&tr, intent)
             .await?
             .ok_or(CatalogError::Incomplete)?;
         let raw = tr
@@ -636,6 +636,9 @@ impl ManagedCatalog {
                 members.len() as u64,
             )
             .await?;
+            if has_frontier {
+                super::debt::retire_frontier_at(&tr, intent);
+            }
             // Retire every exact original reservation in the same transaction
             // as the group physical history, never a successful prefix.
             for (evidence, _) in &members {

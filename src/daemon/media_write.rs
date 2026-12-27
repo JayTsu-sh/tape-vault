@@ -403,6 +403,67 @@ fn recover_sealed_phase<'a: 'b, 'b>(
     })
 }
 
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) enum WriterBodyRecovery {
+    Ordinary,
+    Deferred(ActiveFileIntent),
+    Shared(ActiveIndexIdentity),
+}
+
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) async fn discover_writer_body_recovery(
+    catalog: &ManagedCatalog,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    volume: Uuid,
+    key: ReservationKey,
+) -> Result<WriterBodyRecovery> {
+    if let Some(index) = catalog
+        .pending_confirmed_shared_recovery(serial, route, epoch, volume, key)
+        .await
+        .map_err(|error| catalog_error("接任读取原共享预约", error))?
+    {
+        return Ok(WriterBodyRecovery::Shared(index));
+    }
+    Ok(
+        match catalog
+            .pending_deferred_body(serial, route, epoch, volume, key)
+            .await
+            .map_err(|error| catalog_error("接任读取原正文预约", error))?
+        {
+            Some(intent) => WriterBodyRecovery::Deferred(intent),
+            None => WriterBodyRecovery::Ordinary,
+        },
+    )
+}
+
+/// Shared takeover has a single read-only destination. Never let an unknown
+/// SRR1 or inconsistent mount fall through to tail repair or node mutation.
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) async fn recover_confirmed_shared_writer<'a>(
+    catalog: &ManagedCatalog,
+    mut volume: LtfsVolume<'a>,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    expected: ActiveIndexIdentity,
+) -> Result<ActiveMediaRecovered<'a>> {
+    if ActiveIndexIdentity::from(volume.verified_committed_index_construct()?) != expected
+        || volume.recovery().dp.tail != TailKind::Complete
+    {
+        return Err(TapeError::ReadIntegrity("共享接管介质未确认原 S4"));
+    }
+    if !catalog
+        .verify_acquired_drive_volume(serial, route, epoch, expected, true)
+        .await
+        .map_err(|error| catalog_error("接任核对重新加载共享卷", error))?
+    {
+        return Err(TapeError::ReadIntegrity("共享接管重新加载卷尚未核验"));
+    }
+    recover_sealed_phase(catalog, volume, serial, epoch).await
+}
+
 /// The takeover decision for one PR-fenced mounted volume. Select the
 /// recovery path from the physical DP generation and FDB observation, never
 /// from an in-memory task status. Every branch consumes the volume; failure
@@ -734,8 +795,22 @@ pub async fn recover_sealed_active_media_batch<'a>(
     if ActiveIndexIdentity::from(volume.verified_committed_index_construct()?) != current {
         return Err(TapeError::Catalog("登记前介质索引或设备预留已改变".into()));
     }
-    expect_outcome(
-        "接任登记已提交索引",
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    let shared = catalog
+        .recover_shared_s4_observation(
+            &mut volume,
+            serial,
+            owner_epoch,
+            batch.batch_id,
+            previous,
+            current,
+        )
+        .await?;
+    #[cfg(not(any(test, feature = "hardware-fault-tests")))]
+    let shared = None;
+    let outcome = if let Some(outcome) = shared {
+        outcome
+    } else {
         catalog
             .record_active_volume_index(
                 serial,
@@ -747,7 +822,11 @@ pub async fn recover_sealed_active_media_batch<'a>(
                 index_file_count(volume.index()),
             )
             .await
-            .map_err(|error| catalog_error("接任登记已提交索引", error))?,
+            .map_err(|error| catalog_error("接任登记已提交索引", error))?
+    };
+    expect_outcome(
+        "接任登记已提交索引",
+        outcome,
         &[
             ActiveIndexOutcome::Recorded,
             ActiveIndexOutcome::AlreadyRecorded,
@@ -1569,6 +1648,8 @@ fn deferred_manifest_format(volume: Uuid) -> crate::managed_catalog::DeferredMan
     };
     if !deferred_put_enabled(volume) {
         DeferredManifestFormat::Legacy
+    } else if selected("TAPE_RS_DEFERRED_FRONTIER_VOLUME") {
+        DeferredManifestFormat::Frontier
     } else if selected("TAPE_RS_DEFERRED_PAGED_V4_VOLUME") {
         DeferredManifestFormat::AuthoritativePages
     } else if selected("TAPE_RS_DEFERRED_REQUIRED_PAGES_V2_VOLUME") {
