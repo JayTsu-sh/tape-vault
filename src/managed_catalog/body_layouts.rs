@@ -287,6 +287,29 @@ impl<'layout> BodyLayout<'layout> {
     }
 }
 
+#[cfg(test)]
+pub(in crate::managed_catalog) fn shared_deferred_layout_digest(
+    volume: Uuid,
+    node: &crate::ltfs::index::FileNode,
+    partition: char,
+) -> Result<[u8; 32]> {
+    let index = match partition {
+        'a' => 'b',
+        'b' => 'a',
+        _ => return Err(CatalogError::Invalid("共享布局分区不符")),
+    };
+    Ok(BodyLayout::borrowed(
+        volume,
+        node.meta.file_uid,
+        node.length,
+        crate::tape::commands::BATCH_RECORD_BYTES as u32,
+        [index, partition],
+        &node.extents,
+    )?
+    .manifest()?
+    .digest)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LayoutManifest {
     digest: [u8; 32],

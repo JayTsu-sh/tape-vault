@@ -460,6 +460,36 @@ pub(super) async fn plan_space_debit_bytes(
     }))
 }
 
+/// Only the isolated deferred-shared fixture's exact never-issued group
+/// cancellation may restore its single original physical debit.
+#[cfg(test)]
+pub(super) async fn refund_unissued_shared_space_at(
+    tr: &Transaction,
+    intent: &ActiveFileIntent,
+    bytes: u64,
+) -> Result<()> {
+    let mut writer = writer_at(tr, intent.namespace, intent.volume_id)
+        .await?
+        .filter(|writer| writer.epoch == intent.owner_epoch && !writer.recovering)
+        .ok_or(CatalogError::OwnerFenced)?;
+    let space = writer
+        .space
+        .as_mut()
+        .filter(|space| space.generation == intent.volume_generation)
+        .ok_or(CatalogError::Incomplete)?;
+    if known_remaining_at(tr, intent.volume_id).await? != Some(space.remaining) {
+        return Err(CatalogError::PoolBusy);
+    }
+    space.remaining = space
+        .remaining
+        .checked_add(bytes)
+        .ok_or(CatalogError::Invalid("共享取消容量溢出"))?;
+    let remaining = space.remaining;
+    store_writer(tr, intent.namespace, intent.volume_id, &writer)?;
+    tr.set(&capacity_key(intent.volume_id), &remaining.to_be_bytes());
+    Ok(())
+}
+
 pub(super) fn is_drive_epoch(epoch: u64) -> bool {
     epoch & DRIVE_EPOCH != 0
 }

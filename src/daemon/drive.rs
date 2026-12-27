@@ -2956,6 +2956,7 @@ pub(crate) async fn fixture_http_deferred_singleton(
     range_mode: bool,
     rename_mode: bool,
     recreate: bool,
+    shared_lifecycle: bool,
 ) {
     use axum::body::Body;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -3068,6 +3069,121 @@ pub(crate) async fn fixture_http_deferred_singleton(
         Default::default(),
     ));
     let bucket = super::http::s3::bucket_name(&serial, &pool.to_string());
+    if shared_lifecycle {
+        let request = |method, key: &str| {
+            axum::http::Request::builder()
+                .method(method)
+                .uri(format!("/{bucket}/{key}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let expect_file = |key: &str, size: usize, byte: u8| {
+            let s3 = s3.clone();
+            let head = request("HEAD", key);
+            let get = request("GET", key);
+            async move {
+                let response = s3.call(head).await.unwrap();
+                assert_eq!(response.status(), 200);
+                assert_eq!(response.headers()["content-length"], size.to_string());
+                let response = s3.call(get).await.unwrap();
+                assert_eq!(response.status(), 200);
+                assert_eq!(
+                    axum::body::to_bytes(response.into_body(), size)
+                        .await
+                        .unwrap(),
+                    vec![byte; size]
+                );
+            }
+        };
+        let expect_siblings = || async {
+            expect_file("shared-1", 150 << 10, 0x22).await;
+            expect_file("shared-2", 99, 0x33).await;
+            expect_file("shared-3", 0, 0).await;
+            let range = axum::http::Request::builder()
+                .uri(format!("/{bucket}/shared-1"))
+                .header("range", "bytes=102399-102400")
+                .body(Body::empty())
+                .unwrap();
+            let response = s3.call(range).await.unwrap();
+            assert_eq!(response.status(), 206);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 2).await.unwrap(),
+                &[0x22, 0x22][..]
+            );
+        };
+        expect_file("shared-0", (512 - 100) << 10, 0x11).await;
+        expect_siblings().await;
+        let replacement = vec![0x44; 4096];
+        let response = s3
+            .call(
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(format!("/{bucket}/shared-0"))
+                    .header("content-length", replacement.len())
+                    .header(
+                        "x-amz-content-sha256",
+                        format!("{:x}", Sha256::digest(&replacement)),
+                    )
+                    .body(Body::from(replacement))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        expect_file("shared-0", 4096, 0x44).await;
+        expect_siblings().await;
+        let response = s3.call(request("DELETE", "shared-1")).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            s3.call(request("HEAD", "shared-1")).await.unwrap().status(),
+            404
+        );
+        expect_file("shared-0", 4096, 0x44).await;
+        expect_file("shared-2", 99, 0x33).await;
+        expect_file("shared-3", 0, 0).await;
+        let response = s3
+            .call(
+                axum::http::Request::builder()
+                    .uri(format!("/{bucket}?list-type=2"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let list = String::from_utf8_lossy(&body);
+        assert!(list.contains("<Key>shared-0</Key>") && list.contains("<Key>shared-2</Key>"));
+        assert!(!list.contains("<Key>shared-1</Key>"));
+        let (done, stopped) = mpsc::channel();
+        send.send(ExecRequest::Shutdown { done: Some(done) })
+            .unwrap();
+        stopped.recv_timeout(Duration::from_secs(120)).unwrap();
+        worker.join().unwrap();
+        let device = observed_library.drive_as(0, u32::from(owner.claim.node));
+        let mounted = crate::ltfs::volume::LtfsVolume::mount(&device).unwrap();
+        for (key, expected) in [
+            ("shared-0", vec![0x44; 4096]),
+            ("shared-2", vec![0x33; 99]),
+            ("shared-3", vec![]),
+        ] {
+            let mut actual = Vec::new();
+            mounted.read_file_to_writer(key, &mut actual).unwrap();
+            assert_eq!(actual, expected);
+        }
+        assert!(mounted.index().find_file("shared-1").is_none());
+        return;
+    }
     let path = "/native-aligned";
     let query = format!("pool={pool}&path={}", URL_SAFE_NO_PAD.encode(path));
     let native_url = format!("/v1/fdb/files/{serial}?{query}");
