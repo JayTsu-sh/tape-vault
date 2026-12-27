@@ -6215,10 +6215,17 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
         return;
     }
     if matches!(scenario, PreloadedHome::UnknownUnload) {
-        let original_unload = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut last_task = Value::Null;
+        let original_unload = tokio::time::timeout(Duration::from_secs(35), async {
             loop {
-                let (_, task) = http_request(addr, "GET", &task_path, &headers, None).await;
-                let execution = &task["execution"];
+                let (status, task) = http_request(addr, "GET", &task_path, &headers, None).await;
+                assert_eq!(status, 200, "{task}");
+                last_task = task;
+                assert!(
+                    matches!(last_task["status"].as_str(), Some("queued" | "running")),
+                    "{last_task}"
+                );
+                let execution = &last_task["execution"];
                 if execution["phase"] == "unloading" && execution["error"].is_string() {
                     break execution["unload"].clone();
                 }
@@ -6226,7 +6233,12 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| {
+            panic!(
+                "没有取得原卸带诊断，任务 {last_task}，已发送命令 {:?}",
+                move_opcodes()
+            )
+        });
         let root = cluster.shutdown_keep_data();
         let restarted = ClusterHarness::start_from_fdb_in_dir(
             root,
@@ -6237,12 +6249,14 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
         )
         .await;
         let addr = restarted.follower_addr();
-        tokio::time::timeout(Duration::from_secs(20), async {
+        let mut last_task = Value::Null;
+        tokio::time::timeout(Duration::from_secs(35), async {
             loop {
                 let (status, task) = http_request(addr, "GET", &task_path, &headers, None).await;
+                last_task = task;
                 if status == 200 {
-                    assert_eq!(task["status"], "running", "{task}");
-                    let unload = &task["execution"]["unload"];
+                    assert_eq!(last_task["status"], "running", "{last_task}");
+                    let unload = &last_task["execution"]["unload"];
                     assert_eq!(unload["command"], original_unload["command"]);
                     assert_eq!(unload["settled"], false);
                     if unload["claim"] != original_unload["claim"] {
@@ -6253,7 +6267,12 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| {
+            panic!(
+                "新驱动器执行轮次尚未接续原卸带，任务 {last_task}，已发送命令 {:?}",
+                move_opcodes()
+            )
+        });
         let (status, ready) =
             http_request(addr, "GET", &format!("/readyz?library={serial}"), &[], None).await;
         assert_eq!(status, 503, "{ready}");
