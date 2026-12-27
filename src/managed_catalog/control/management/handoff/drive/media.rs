@@ -371,9 +371,14 @@ impl ManagedCatalog {
                             None => {
                                 let mut slots = BTreeMap::new();
                                 for (drive, barcode) in inventory {
-                                    let volume = current_drive(&tr, ns, serial, drive)
-                                        .await?
-                                        .and_then(|(_, volume)| volume);
+                                    // Inventory may seal during a drive takeover.
+                                    // Only the proof step needs a verified current owner.
+                                    let volume = drive_ownership::current(
+                                        &tr,
+                                        &drive_ownership::owner_key(ns, serial, drive),
+                                    )
+                                    .await?
+                                    .and_then(|record| record.loaded_volume());
                                     let loaded = match (barcode, volume) {
                                         (None, None) => None,
                                         (Some(barcode), Some(volume)) => Some(Loaded {
