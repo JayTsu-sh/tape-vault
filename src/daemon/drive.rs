@@ -2526,6 +2526,7 @@ pub(crate) async fn fixture_http_deferred_singleton(
     size: usize,
     conditions: bool,
     range_mode: bool,
+    rename_mode: bool,
     recreate: bool,
 ) {
     use axum::body::Body;
@@ -3553,8 +3554,301 @@ pub(crate) async fn fixture_http_deferred_singleton(
             after.metadata().head
         );
     }
+    if rename_mode {
+        let source_path =
+            crate::managed_catalog::pool_catalog_path(pool, b"/native-aligned").unwrap();
+        let target_path = crate::managed_catalog::pool_catalog_path(pool, b"/renamed").unwrap();
+        let original = catalog
+            .resolve_active_read_source_for_drive(&serial, &source_path, route, &owner)
+            .await
+            .unwrap()
+            .unwrap();
+        // Distinguish actual body records from DP/IP XML writes. Metadata
+        // operations may append indexes but never duplicate the original data.
+        let body_records = || {
+            use crate::scsi::onboarding_test_fixture::LogicalObject;
+            observed_library
+                .cartridge(&original.placement().barcode)
+                .unwrap()
+                .partitions
+                .iter()
+                .flat_map(|part| &part.objects)
+                .filter(|object| {
+                    matches!(object, LogicalObject::Record(bytes)
+                    if bytes.len() == size && bytes.iter().all(|&byte| byte == 0x6b))
+                })
+                .count()
+        };
+        let body_records_before = body_records();
+        assert_eq!(body_records_before, 2);
+        let receipt_url = format!("/v1/fdb/upload-receipts/{serial}?{query}");
+        let original_receipt = || {
+            let request = axum::http::Request::builder()
+                .uri(&receipt_url)
+                .header("x-tapers-fdb-write", metadata)
+                .body(Body::empty())
+                .unwrap();
+            let response = native.call(request);
+            async move {
+                let response = response.await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                    .await
+                    .unwrap();
+                assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+                bytes
+            }
+        };
+        let receipt_before = original_receipt().await;
+        let token = uuid::Uuid::new_v4().to_string();
+        let rename = |token: &str, condition: Option<&str>| {
+            let mut request = axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/{bucket}/renamed?renameObject"))
+                .header("x-amz-rename-source", format!("{bucket}/native-aligned"))
+                .header("x-amz-client-token", token)
+                .header("content-length", 0);
+            if let Some(condition) = condition {
+                request = request.header("x-amz-rename-source-if-match", condition);
+            }
+            request.body(Body::empty()).unwrap()
+        };
+        let rejected = s3
+            .call(rename(
+                &uuid::Uuid::new_v4().to_string(),
+                Some("\"invalid\""),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), 412);
+        assert_eq!(
+            catalog
+                .resolve_active_read_source_for_drive(&serial, &source_path, route, &owner)
+                .await
+                .unwrap()
+                .unwrap()
+                .metadata()
+                .head,
+            original.metadata().head
+        );
+        assert!(
+            catalog
+                .resolve_active_read_source_for_drive(&serial, &target_path, route, &owner)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let response = s3.call(rename(&token, None)).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+        assert_eq!(s3.call(rename(&token, None)).await.unwrap().status(), 200);
+        assert_eq!(
+            s3.call(
+                axum::http::Request::builder()
+                    .method("HEAD")
+                    .uri(format!("/{bucket}/native-aligned"))
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+            404
+        );
+        let target = catalog
+            .resolve_active_read_source_for_drive(&serial, &target_path, route, &owner)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut expected = original.copy().clone();
+        expected.version += 1;
+        assert_eq!(target.copy(), &expected);
+        assert_eq!(target.metadata().id, original.metadata().id);
+        assert_ne!(
+            target.metadata().head.copy_id,
+            original.metadata().head.copy_id
+        );
+        assert_eq!(target.source, original.source);
+        let response = s3
+            .call(
+                axum::http::Request::builder()
+                    .method("HEAD")
+                    .uri(format!("/{bucket}/renamed"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-length"], size.to_string());
+        for (range, start, end) in [(None, 0, size), (Some("bytes=1-15"), 1, 16)] {
+            let mut request = axum::http::Request::builder().uri(format!("/{bucket}/renamed"));
+            if let Some(range) = range {
+                request = request.header("range", range);
+            }
+            let response = s3.call(request.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), if range.is_some() { 206 } else { 200 });
+            let bytes = axum::body::to_bytes(response.into_body(), size)
+                .await
+                .unwrap();
+            assert_eq!(bytes.as_ref(), vec![0x6b; end - start]);
+        }
+        let response = s3
+            .call(
+                axum::http::Request::builder()
+                    .uri(format!("/{bucket}?list-type=2"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let list = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let list = String::from_utf8_lossy(&list);
+        assert!(list.contains("<Key>renamed</Key>") && !list.contains("<Key>native-aligned</Key>"));
+        let replay = native.call(put_native()).await.unwrap();
+        let status = replay.status();
+        let bytes = axum::body::to_bytes(replay.into_body(), 8192)
+            .await
+            .unwrap();
+        assert!(
+            status.is_success(),
+            "{status} {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["version"],
+            1
+        );
+
+        // A second metadata publication through the native API inherits the
+        // very same original body. Lose the first admission reply and resend
+        // the exact canonical native request.
+        let root = crate::managed_catalog::pool_catalog_path(pool, b"/").unwrap();
+        let crate::managed_catalog::ResolvedPath::Directory { id, version, .. } = catalog
+            .resolve_active_path_for_route(&serial, &root, route)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("pool root must be a directory")
+        };
+        let revision = |inode, version| {
+            serde_json::json!({
+                "namespace":route.route.namespace, "inode":inode, "version":version
+            })
+        };
+        let operation = uuid::Uuid::new_v4();
+        let input = serde_json::json!({
+            "version":1, "pool":pool, "operation":operation,
+            "from":"/renamed", "to":"/native-renamed",
+            "source":revision(target.metadata().id, target.metadata().head.version),
+            "source_parent":revision(id, version), "destination_parent":revision(id, version),
+            "target":null, "no_replace":true,
+            "time":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        });
+        let namespace = route.route.namespace.to_string();
+        let rename_base = format!("/v1/fdb/renames/{serial}");
+        let response = native
+            .call(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("{rename_base}/prepare"))
+                    .header("x-tapers-catalog-namespace", &namespace)
+                    .body(Body::from(input.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+        let prepared: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let request = prepared["request"].to_string();
+        let epoch = prepared["request"]["request_epoch"].as_u64().unwrap();
+        let admit = || {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("{rename_base}/requests"))
+                .header("x-tapers-catalog-namespace", &namespace)
+                .body(Body::from(request.clone()))
+                .unwrap()
+        };
+        drop(native.call(admit()).await.unwrap());
+        let response = native.call(admit()).await.unwrap();
+        assert!(matches!(response.status().as_u16(), 200 | 202));
+        let completed = tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                let response = native
+                    .call(
+                        axum::http::Request::builder()
+                            .uri(format!("{rename_base}/requests/{epoch}/{operation}"))
+                            .header("x-tapers-catalog-namespace", &namespace)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200);
+                let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                    .await
+                    .unwrap();
+                let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                match value["status"].as_str().unwrap() {
+                    "completed" => break value,
+                    "queued" | "prepared" | "writing" => {}
+                    state => panic!("rename ended in {state}: {value}"),
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(completed["result"]["source"]["version"], 3);
+        let path = crate::managed_catalog::pool_catalog_path(pool, b"/native-renamed").unwrap();
+        let renamed = catalog
+            .resolve_active_read_source_for_drive(&serial, &path, route, &owner)
+            .await
+            .unwrap()
+            .unwrap();
+        expected.version += 1;
+        assert_eq!(renamed.copy(), &expected);
+        let response = s3
+            .call(
+                axum::http::Request::builder()
+                    .uri(format!("/{bucket}/native-renamed"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), size)
+                .await
+                .unwrap()
+                .as_ref(),
+            vec![0x6b; size]
+        );
+        assert_eq!(body_records(), body_records_before);
+        assert_eq!(original_receipt().await, receipt_before);
+    }
     assert_eq!(std::fs::read_dir(files.spool_dir()).unwrap().count(), 0);
-    let mut final_index = await_idle(settled.generation + if conditions { 4 } else { 1 }).await;
+    let mut final_index = if rename_mode {
+        catalog
+            .observed_active_volume_index(&serial, owner.volume)
+            .await
+            .unwrap()
+    } else {
+        await_idle(settled.generation + if conditions { 4 } else { 1 }).await
+    };
     if recreate {
         let receipt_url = format!("/v1/fdb/upload-receipts/{serial}?{query}");
         let original_receipt = || {
@@ -3841,7 +4135,7 @@ pub(crate) async fn fixture_http_deferred_singleton(
         final_index
     );
     let old_ip = mounted.recovery().ip.last_index.as_ref().unwrap();
-    if recreate {
+    if rename_mode || recreate {
         assert!(old_ip.index.generation > initial_index.generation);
         assert!(old_ip.index.generation < final_index.generation);
     } else {

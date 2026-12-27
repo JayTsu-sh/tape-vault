@@ -1,6 +1,7 @@
 //! Read a logical path, current copy and physical placement at one FDB version.
 
 use super::*;
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
@@ -545,9 +546,8 @@ async fn require_serving_copy_with_scan_at(
     Ok(placement)
 }
 
-// Experimental ordinary read source. Management paths still require the
-// current physical-index copy contract until the deferred checkpoint and
-// compatibility gates are implemented.
+// Original deferred body source, including a metadata publication that
+// independently binds a new logical copy to the same immutable body.
 #[cfg(feature = "fdb")]
 pub(super) async fn deferred_serving_source_at(
     tr: &Transaction,
@@ -630,11 +630,17 @@ async fn deferred_serving_source_with_scan_at(
         .await?
         .ok_or(CatalogError::Incomplete)?;
     let mut expected_reverse = copy.version.to_be_bytes().to_vec();
-    expected_reverse.extend_from_slice(&receipt_fingerprint(&deferred.receipt));
+    if deferred.inherited_copy.is_some() {
+        expected_reverse.extend_from_slice(&Sha256::digest(encode_physical_copy(copy)?));
+    } else {
+        expected_reverse.extend_from_slice(&receipt_fingerprint(&deferred.receipt));
+    }
     if node.kind != NodeKind::File
-        || node.parent != deferred.receipt.parent
-        || node.name != deferred.receipt.name
-        || node.attributes.as_ref().map(NodeAttributes::digest) != deferred.receipt.metadata_digest
+        || (deferred.inherited_copy.is_none()
+            && (node.parent != deferred.receipt.parent
+                || node.name != deferred.receipt.name
+                || node.attributes.as_ref().map(NodeAttributes::digest)
+                    != deferred.receipt.metadata_digest))
         || raw_reverse.as_ref() != expected_reverse
     {
         return Err(CatalogError::Corrupt("延迟正文原发布 inode 或卷倒排不同"));

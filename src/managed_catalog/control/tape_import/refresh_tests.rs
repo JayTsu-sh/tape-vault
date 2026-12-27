@@ -1620,6 +1620,12 @@ fn ordinary_http_and_s3_conditions_and_implicit_parents_publish_deferred() {
 }
 
 #[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn ordinary_s3_rename_retains_deferred_body_and_original_native_receipt() {
+    run_body_fixture(BodyCase::WorkerRename);
+}
+
+#[test]
 #[ignore = "isolated FDB and simulated tape; native unlink and S3 delete/recreate"]
 fn ordinary_http_and_s3_delete_recreate_preserve_original_receipts() {
     run_body_fixture(BodyCase::WorkerDeleteRecreate);
@@ -1992,6 +1998,7 @@ enum BodyCase {
     CapacitySelection,
     CapacitySwap(Option<u8>),
     WorkerConditions,
+    WorkerRename,
     WorkerDeleteRecreate,
     WorkerRange,
     LargeInterrupted,
@@ -2151,6 +2158,7 @@ async fn run_body_execution(case: BodyCase) {
             | BodyCase::CapacitySelection
             | BodyCase::CapacitySwap(_)
             | BodyCase::WorkerConditions
+            | BodyCase::WorkerRename
             | BodyCase::WorkerDeleteRecreate
             | BodyCase::WorkerRange
             | BodyCase::LargeInterrupted
@@ -2307,6 +2315,7 @@ async fn run_body_execution(case: BodyCase) {
             case,
             BodyCase::WorkerSingleton(_)
                 | BodyCase::WorkerConditions
+                | BodyCase::WorkerRename
                 | BodyCase::WorkerDeleteRecreate
                 | BodyCase::CapacitySwap(_)
                 | BodyCase::WorkerRange
@@ -2439,6 +2448,7 @@ async fn run_body_execution(case: BodyCase) {
                     case,
                     BodyCase::WorkerSingleton(_)
                         | BodyCase::WorkerConditions
+                        | BodyCase::WorkerRename
                         | BodyCase::WorkerDeleteRecreate
                         | BodyCase::CapacitySwap(_)
                         | BodyCase::WorkerRange
@@ -2451,6 +2461,7 @@ async fn run_body_execution(case: BodyCase) {
                     case,
                     BodyCase::WorkerSingleton(_)
                         | BodyCase::WorkerConditions
+                        | BodyCase::WorkerRename
                         | BodyCase::WorkerDeleteRecreate
                         | BodyCase::CapacitySwap(_)
                         | BodyCase::WorkerRange
@@ -3179,6 +3190,7 @@ async fn run_body_execution(case: BodyCase) {
         if let Some(size) = match case {
             BodyCase::WorkerSingleton(size) => Some(size),
             BodyCase::WorkerConditions => Some(8 << 20),
+            BodyCase::WorkerRename => Some(150 << 10),
             BodyCase::WorkerDeleteRecreate => Some(150 << 10),
             BodyCase::WorkerRange => Some(24 << 20),
             _ => None,
@@ -3199,6 +3211,7 @@ async fn run_body_execution(case: BodyCase) {
                 size,
                 case == BodyCase::WorkerConditions,
                 case == BodyCase::WorkerRange,
+                case == BodyCase::WorkerRename,
                 case == BodyCase::WorkerDeleteRecreate,
             ))
             .await;

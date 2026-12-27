@@ -221,6 +221,11 @@ impl RenameWork<'_> {
         let catalog = &control.catalog;
         let round = active.claim.round;
         let epoch = worker.claim_writer(active, permit, round, id).await?;
+        if attempt.is_none() {
+            Box::pin(worker.checkpoint_ip_maintenance_if_due(active, permit, true, || true))
+                .await
+                .map_err(io_error)?;
+        }
         let key = active.claim.reservation();
         let _activity = permit.begin_device_activity(round).map_err(io_error)?;
         active.session = None;

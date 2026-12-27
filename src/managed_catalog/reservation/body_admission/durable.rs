@@ -275,6 +275,8 @@ fn record_key_for_identity(
 #[derive(Clone, Debug)]
 pub(in crate::managed_catalog) struct DeferredBodySource {
     pub(in crate::managed_catalog) receipt: CommitReceipt,
+    /// The original receipt stays immutable when a node publication inherits its body.
+    pub(in crate::managed_catalog) inherited_copy: Option<(Uuid, u64)>,
     pub(in crate::managed_catalog) baseline: ActiveIndexIdentity,
     pub(in crate::managed_catalog) path: String,
     pub(in crate::managed_catalog) block_size: u32,
@@ -289,6 +291,7 @@ impl DeferredBodySource {
         let admission = &evidence.admission;
         Ok(Self {
             receipt: evidence.receipt.clone(),
+            inherited_copy: None,
             baseline: admission.index,
             path: admission.original.ltfs_path()?,
             block_size: admission.block_size,
@@ -601,15 +604,27 @@ pub(in crate::managed_catalog) async fn deferred_body_source_at(
         .await?
         .ok_or(CatalogError::Incomplete)?;
     saved_debt.validate(&evidence)?;
-    let source = DeferredBodySource::from_evidence(&evidence, &saved_debt)?;
+    let mut source = DeferredBodySource::from_evidence(&evidence, &saved_debt)?;
+    let original = source.copy()?;
+    let mut expected = original.clone();
+    expected.version = copy.version;
     if source.proof != proof
         || source.receipt.file_id != file
-        || source.receipt.copy_id != copy_id
-        || source.copy()? != *copy
+        || expected != *copy
+        || copy.version < original.version
     {
         return Err(CatalogError::Corrupt("延迟正文副本与原持久化证明不同"));
     }
     source.require_publication_at(tr).await?;
+    if copy_id != source.receipt.copy_id {
+        if copy.version <= original.version {
+            return Err(CatalogError::Corrupt("延迟正文继承版本必须推进"));
+        }
+        body_layouts::require_deferred_inheritance_at(tr, &source, copy_id, copy.version).await?;
+        source.inherited_copy = Some((copy_id, copy.version));
+    } else if copy.version != original.version {
+        return Err(CatalogError::Corrupt("延迟正文原副本版本不可变"));
+    }
     Ok(source)
 }
 

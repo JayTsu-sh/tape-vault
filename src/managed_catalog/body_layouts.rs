@@ -60,6 +60,7 @@ const OBJECT_REFS_SUBTYPE: u8 = 6;
 // Reserved by the authority design: 7 = policy; 8 = migration/coverage.
 // Neither policy activation nor object GC is enabled by this producer slice.
 const READ_QUARANTINE_SUBTYPE: u8 = 9;
+const DEFERRED_INHERITANCE_SUBTYPE: u8 = 20;
 // ReadStorageBudget::index_bytes is a disk budget, not a heap admission. Keep
 // this compatibility decoder bounded. Managed reads use the paged fd plan.
 pub(super) const MAX_READ_LAYOUT_BYTES: u64 = 8 << 20;
@@ -560,11 +561,14 @@ impl CopyLayoutBinding {
             [index_partition, partition],
             source.extents.clone(),
         )?;
+        let (copy, version) = source
+            .inherited_copy
+            .unwrap_or((receipt.copy_id, source.copy()?.version));
         let binding = Self {
             namespace: receipt.namespace,
             file: receipt.file_id,
-            copy: receipt.copy_id,
-            version: source.copy()?.version,
+            copy,
+            version,
             scan: receipt.volume_scan_id,
             body_uid: receipt.ltfs_file_uid,
             length: receipt.size,
@@ -1389,6 +1393,54 @@ pub(in crate::managed_catalog) async fn deferred_layout_at(
     Ok(binding)
 }
 
+/// A separate immutable publication marker binds each inherited copy to the
+/// exact original body proof and the target identity. It survives later node
+/// changes just as the initial publication does.
+#[cfg(feature = "fdb")]
+fn deferred_inheritance_key(namespace: Uuid, file: Uuid, copy: Uuid) -> Vec<u8> {
+    let mut key = namespace_prefix(namespace);
+    key.push(DEFERRED_INHERITANCE_SUBTYPE);
+    key.extend_from_slice(file.as_bytes());
+    key.extend_from_slice(copy.as_bytes());
+    key
+}
+
+#[cfg(feature = "fdb")]
+fn deferred_inheritance_value(
+    source: &reservation::DeferredBodySource,
+    copy: Uuid,
+    version: u64,
+) -> Result<[u8; 32]> {
+    let mut original = source.clone();
+    original.inherited_copy = None;
+    let (mut binding, _) = CopyLayoutBinding::from_deferred(&original)?;
+    let original_fingerprint = binding.fingerprint()?;
+    binding.copy = copy;
+    binding.version = version;
+    Ok(Sha256::new()
+        .chain_update(b"tape-rs/deferred-layout-inheritance/1")
+        .chain_update(original_fingerprint)
+        .chain_update(binding.fingerprint()?)
+        .finalize()
+        .into())
+}
+
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) async fn require_deferred_inheritance_at(
+    tr: &Transaction,
+    source: &reservation::DeferredBodySource,
+    copy: Uuid,
+    version: u64,
+) -> Result<()> {
+    let key = deferred_inheritance_key(source.receipt.namespace, source.receipt.file_id, copy);
+    if tr.get(&key, false).await?.as_deref()
+        != Some(deferred_inheritance_value(source, copy, version)?.as_slice())
+    {
+        return Err(CatalogError::Corrupt("延迟正文继承缺少原发布证明"));
+    }
+    Ok(())
+}
+
 /// Metadata publication advances the catalog version while keeping the original tape body.
 pub(in crate::managed_catalog) async fn inherit_body_layout_at(
     tr: &Transaction,
@@ -1399,14 +1451,20 @@ pub(in crate::managed_catalog) async fn inherit_body_layout_at(
 ) -> Result<()> {
     let (source_id, source_copy) = source;
     let (target_id, target_copy) = target;
-    if matches!(source_copy.origin, CopyOrigin::DeferredBody { .. }) {
-        return Err(CatalogError::PoolBusy);
-    }
+    let deferred = matches!(source_copy.origin, CopyOrigin::DeferredBody { .. });
     let Some(mut binding) = binding_at(tr, namespace, file, *source_id).await? else {
-        return Ok(());
+        return if deferred {
+            Err(CatalogError::Incomplete)
+        } else {
+            Ok(())
+        };
     };
     if !has_required_copy_at(tr, namespace, file, *source_id).await? {
-        return Ok(());
+        return if deferred {
+            Err(CatalogError::Incomplete)
+        } else {
+            Ok(())
+        };
     }
     let mut expected = source_copy.clone();
     expected.version = target_copy.version;
@@ -1419,6 +1477,41 @@ pub(in crate::managed_catalog) async fn inherit_body_layout_at(
         || !binding.matches_raw_copy(original.as_deref())
     {
         return Err(CatalogError::Corrupt("元数据发布的正文布局与原副本不同"));
+    }
+    #[cfg(feature = "fdb")]
+    if deferred {
+        let proof =
+            reservation::deferred_body_source_at(tr, namespace, file, *source_id, source_copy)
+                .await?;
+        if !binding.matches_deferred(&proof)?
+            || target_copy.version
+                != source_copy
+                    .version
+                    .checked_add(1)
+                    .ok_or(CatalogError::Incomplete)?
+        {
+            return Err(CatalogError::Corrupt("延迟正文继承与原布局或版本不同"));
+        }
+        let digests = load_deferred_digests_at(tr, &binding).await?;
+        let key = deferred_inheritance_key(namespace, file, *target_id);
+        let value = deferred_inheritance_value(&proof, *target_id, target_copy.version)?;
+        if tr.get(&key, false).await?.is_some() {
+            return Err(CatalogError::Corrupt("延迟正文目标继承记录已存在"));
+        }
+        let mut target_binding = binding.clone();
+        target_binding.copy = *target_id;
+        target_binding.version = target_copy.version;
+        for (key, bytes) in range_checksums::prepare_deferred_digest_registration_at(
+            tr,
+            &target_binding,
+            &digests,
+            false,
+        )
+        .await?
+        {
+            tr.set(&key, &bytes);
+        }
+        tr.set(&key, &value);
     }
     binding.copy = *target_id;
     binding.version = target_copy.version;

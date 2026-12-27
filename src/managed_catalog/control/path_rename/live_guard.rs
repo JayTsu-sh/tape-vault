@@ -558,13 +558,20 @@ pub(super) async fn current_at(
         }
         (head, copy)
     };
+    let placement = if matches!(copy.origin, CopyOrigin::DeferredBody { .. }) {
+        lookup::deferred_serving_source_at(tr, namespace, row.file_id, head.copy_id, &copy)
+            .await?
+            .0
+    } else {
+        lookup::require_serving_copy_at(tr, namespace, &copy).await?
+    };
     if (head.copy_id == row.copy_id && head.version != row.version)
         || copy.version != head.version
         || copy.size != head.size
         || copy.volume_id != binding.source.volume_uuid
         || copy.volume_scan_id != binding.scan.id
         || copy.volume_generation > binding.source.generation
-        || lookup::require_serving_copy_at(tr, namespace, &copy).await? != binding.placement
+        || placement != binding.placement
     {
         return Err(corrupt());
     }
