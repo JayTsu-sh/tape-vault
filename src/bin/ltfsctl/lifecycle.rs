@@ -2,6 +2,7 @@
 use clap::Args;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tape_rs::client::{
@@ -1284,21 +1285,16 @@ pub fn rescan(client: &FdbClient, control: &mut Client, library: Option<&str>) -
     if libraries.is_empty() {
         return Err("没有配置可扫描的带库".into());
     }
-    let report_progress = libraries.len() > 1;
+    let mut report_progress = libraries.len() > 1;
+    let mut progress_output = io::stderr();
     let mut results = Vec::with_capacity(libraries.len());
     let mut failed = false;
     for library in libraries {
         let result = match client.rescan_library(&library) {
             Ok(LibraryRescanSubmission::Accepted(id)) => {
-                if report_progress {
-                    eprintln!("带库 {library}：已受理扫描，任务号 {id}");
-                }
                 json!({"library":library,"task_id":id.to_string()})
             }
             Ok(LibraryRescanSubmission::InProgress(id)) => {
-                if report_progress {
-                    eprintln!("带库 {library}：已有排队或运行中的扫描，任务号 {id}");
-                }
                 failed = true;
                 json!({"library":library,"task_id":id.to_string(),"error":"rescan_in_progress"})
             }
@@ -1307,6 +1303,15 @@ pub fn rescan(client: &FdbClient, control: &mut Client, library: Option<&str>) -
                 json!({"library":library,"error":error.to_string()})
             }
         };
+        if report_progress && let Some(id) = result["task_id"].as_str() {
+            let status = if result["error"].is_null() {
+                "已受理扫描"
+            } else {
+                "已有排队或运行中的扫描"
+            };
+            report_progress =
+                writeln!(progress_output, "带库 {library}：{status}，任务号 {id}").is_ok();
+        }
         results.push(result);
     }
     println!(

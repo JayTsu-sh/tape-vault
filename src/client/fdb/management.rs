@@ -847,6 +847,11 @@ impl FdbClient {
         )?
         .sync_all()?;
         let (method, route, statuses) = match &p.input {
+            ManagementIntent::Native { change } if change["kind"] == "library-rescan" => (
+                "POST",
+                format!("{}/library/rescan", base(&p.library)?),
+                vec![200, 202],
+            ),
             ManagementIntent::Native { .. } => (
                 "POST",
                 format!("{}/requests", base(&p.library)?),

@@ -27,12 +27,18 @@ pub(super) fn header_scope(request: &Request, route: ActiveLibraryRoute) -> Resu
     }
     Ok(())
 }
+pub(super) const MAX_REQUEST_BODY: usize = 4096;
+
 pub(super) async fn body(request: Request) -> Result<ManagementRequest, Response> {
-    let bytes = axum::body::to_bytes(request.into_body(), 4096)
+    let bytes = axum::body::to_bytes(request.into_body(), MAX_REQUEST_BODY)
         .await
         .map_err(|_| invalid("管理请求体无效或超过 4 KiB"))?;
-    let value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid("管理请求不是 JSON"))?;
-    if value.to_string().as_bytes() != bytes.as_ref() {
+    decode_body(&bytes)
+}
+
+pub(super) fn decode_body(bytes: &[u8]) -> Result<ManagementRequest, Response> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| invalid("管理请求不是 JSON"))?;
+    if value.to_string().as_bytes() != bytes {
         return Err(invalid("管理请求须为规范 JSON，禁止重复字段"));
     }
     ManagementRequest::parse(value).map_err(catalog_error)

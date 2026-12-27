@@ -275,9 +275,11 @@ pub(super) async fn body_with_limit<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&bytes).map_err(|_| bad("管理JSON字段无效、重复或超出类型范围"))
 }
 
+pub(super) const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 async fn read_body(request: Request, limit: usize) -> Result<axum::body::Bytes, Box<Response>> {
     tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+        BODY_READ_TIMEOUT,
         axum::body::to_bytes(request.into_body(), limit),
     )
     .await

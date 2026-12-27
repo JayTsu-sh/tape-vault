@@ -164,6 +164,8 @@ async fn all_library_rescan_continues_after_a_conflict_without_request_files() {
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let state = std::env::temp_dir().join(format!("rescan-cli-{}", uuid::Uuid::new_v4()));
     let state_dir = state.clone();
+    #[cfg(target_os = "linux")]
+    let listener_endpoint = endpoint.clone();
     let (progress, first_line) = oneshot::channel();
     let child = tokio::task::spawn_blocking(move || {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
@@ -185,7 +187,6 @@ async fn all_library_rescan_continues_after_a_conflict_without_request_files() {
     let before_second = tokio::time::timeout(Duration::from_secs(5), first_line).await;
     release_second.notify_one();
     let (out, remaining_stderr) = child.await.unwrap();
-    server.abort();
     let first_line = before_second
         .expect("第二库响应前应输出第一库任务号")
         .unwrap();
@@ -206,4 +207,31 @@ async fn all_library_rescan_continues_after_a_conflict_without_request_files() {
         ])
     );
     assert!(!state.exists());
+    #[cfg(target_os = "linux")]
+    {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        release_second.notify_one();
+        let out = tokio::task::spawn_blocking(move || {
+            Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+                .env("XDG_STATE_HOME", state)
+                .args(["-e", &listener_endpoint, "library", "rescan"])
+                .stderr(full)
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let actual: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|error| {
+            panic!(
+                "进度写入失败后应输出带库汇总，进程状态 {}：{error}",
+                out.status
+            )
+        });
+        assert_eq!(actual, result);
+        assert_eq!(out.status.code(), Some(1));
+    }
+    server.abort();
 }

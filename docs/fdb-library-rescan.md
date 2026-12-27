@@ -16,7 +16,7 @@ HTTP 客户端可直接发送空正文的 `POST /libraries/SERIAL/admin/library/
 
 提交响应丢失或成功回执无法核验时，可用 `task list -l SERIAL` 核对受理结果。再次发送空正文是一次新提交，仍受同库在途检查约束。
 
-兼容客户端可以继续提交包含 `version`、`library`、`namespace`、`epoch`、`operation` 和 `change: {"kind":"library-rescan"}` 的完整 JSON，并携带 `x-tapers-catalog-namespace`。同一原请求返回原任务及原回执，新的完整请求也受同库在途检查约束。
+兼容客户端可以继续提交包含 `version`、`library`、`namespace`、`epoch`、`operation` 和 `change: {"kind":"library-rescan"}` 的完整 JSON，并携带 `x-tapers-catalog-namespace`。同一原请求返回原任务及原回执，新的完整请求也受同库在途检查约束。 SDK 提交旧版保存的扫描请求时也使用该入口，并沿用原 namespace、epoch 和 operation。旧客户端向 `/admin/requests` 提交原请求时，元数据只读端点可在查询路由前明确拒绝派发。
 
 所有扫描受理节点升级后，同库单任务限制才对集群所有入口生效。升级前已登记的扫描任务沿原队列执行。元数据只读入口允许查询任务，提交由 owner 服务受理。 元数据只读端点返回 HTTP 503、`error: "writer_route_unavailable"`、`dispatched: false` 和 `reason: "metadata_only"`。SDK 在本次提交中跳过已确认只读的端点，继续尝试其他端点。所有端点都明确只读时立即返回拒绝。 扫描提交在查询带库路由或读取管理窗口时若遇到临时 FDB 故障，服务端同样返回 `dispatched: false`，SDK 可以尝试其他端点。开始入队后，结果不确定的请求须先核对任务记录。
 

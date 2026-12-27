@@ -1393,7 +1393,8 @@ fn main() {
         Ok(())
     })();
     if let Err(e) = r {
-        eprintln!("错误: {}", e);
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "错误: {e}");
         std::process::exit(1);
     }
 }

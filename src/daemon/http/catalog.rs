@@ -142,19 +142,20 @@ fn path_library_serial(path: &str) -> Option<&str> {
 
 async fn refresh_metadata_only_routes_middleware(
     State((ctx, scope)): State<(Arc<Context>, Option<String>)>,
-    request: Request,
+    mut request: Request,
     next: axum::middleware::Next,
 ) -> Response {
     let path = request.uri().path();
+    let library_post = (request.method() == axum::http::Method::POST)
+        .then(|| path.strip_prefix("/libraries/")?.split_once('/'))
+        .flatten()
+        .filter(|(serial, _)| !serial.is_empty())
+        .map(|(_, tail)| tail);
     // The rescan handler can reject this write without resolving a route.
-    if request.method() == axum::http::Method::POST
-        && path
-            .strip_prefix("/libraries/")
-            .and_then(|path| path.split_once('/'))
-            .is_some_and(|(serial, tail)| !serial.is_empty() && tail == "admin/library/rescan")
-    {
+    if library_post == Some("admin/library/rescan") {
         return next.run(request).await;
     }
+    let legacy_management = library_post == Some("admin/requests");
     let notify = path.starts_with("/admin/notify/");
     let scoped_query = notify || matches!(path, "/readyz" | "/admin/libraries");
     let selected = if scoped_query {
@@ -180,6 +181,30 @@ async fn refresh_metadata_only_routes_middleware(
         Ok(permit) => permit,
         Err(error) => return *error,
     };
+    if legacy_management {
+        let (parts, body) = request.into_parts();
+        let bytes = tokio::time::timeout(
+            pools::BODY_READ_TIMEOUT,
+            axum::body::to_bytes(body, management::MAX_REQUEST_BODY),
+        )
+        .await
+        .unwrap_or_else(|error| Err(axum::Error::new(error)));
+        let body = match bytes {
+            Ok(bytes) => {
+                if management::decode_body(&bytes)
+                    .is_ok_and(|intent| intent.value()["change"]["kind"] == "library-rescan")
+                {
+                    return pools::rescan_metadata_only();
+                }
+                Body::from(bytes)
+            }
+            // Preserve the unreadable body for the normal route and handler.
+            Err(error) => Body::from_stream(futures_util::stream::once(async move {
+                Err::<bytes::Bytes, _>(error)
+            })),
+        };
+        request = Request::from_parts(parts, body);
+    }
     let refresh = if let Some(serial) = target {
         ctx.refresh_metadata_route(serial).await
     } else {

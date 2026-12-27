@@ -295,11 +295,85 @@ async fn changer_rescan_rolls_back_inventory_when_receipt_transaction_fails() {
             .unwrap(),
         Some(changed)
     );
-    let outcome = submit(&[4, 0, 3, 1]).await.unwrap();
+    let legacy_path = std::env::temp_dir().join(format!("rescan-legacy-{}.json", Uuid::new_v4()));
+    let healthy = addresses[1].clone();
+    let library = serial.clone();
+    let path = legacy_path.clone();
+    let legacy = tokio::task::spawn_blocking(move || {
+        let request = FdbClient::new([healthy])
+            .unwrap()
+            .prepare_control(&library, ns, json!({"kind":"library-rescan"}))
+            .unwrap();
+        request.save_new(&path).unwrap();
+        request.value().clone()
+    })
+    .await
+    .unwrap();
+
+    // A client still using the generic endpoint must get an explicit refusal
+    // from the metadata-only listener even though its first route read would fail.
+    use http_body_util::BodyExt;
+    let stream = tokio::net::TcpStream::connect(&addresses[0]).await.unwrap();
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+            .await
+            .unwrap();
+    let connection = tokio::spawn(connection);
+    let mut drive_policy = legacy.clone();
+    drive_policy["change"] =
+        json!({"kind":"drive","serial":"DRV-A","revision":0,"patch":{"enabled":false}});
+    for (request, is_rescan) in [(&legacy, true), (&drive_policy, false)] {
+        let response = sender
+            .send_request(
+                hyper::Request::post(format!("/libraries/{serial}/admin/requests"))
+                    .header("host", &addresses[0])
+                    .header("content-type", "application/json")
+                    .header("x-tapers-catalog-namespace", ns.to_string())
+                    .body(http_body_util::Full::new(bytes::Bytes::from(
+                        request.to_string(),
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), hyper::StatusCode::SERVICE_UNAVAILABLE);
+        let response: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        if is_rescan {
+            assert_eq!(response["dispatched"], false);
+            assert_eq!(response["reason"], "metadata_only");
+        } else {
+            assert!(response.get("dispatched").is_none());
+            assert!(response["error"].as_str().unwrap().contains("FDB"));
+        }
+    }
+    drop(sender);
+    connection.abort();
+
+    let endpoints = [
+        addresses[4].clone(),
+        addresses[0].clone(),
+        addresses[1].clone(),
+    ];
+    let (admitted, replay) = tokio::task::spawn_blocking(move || {
+        let client = FdbClient::new(endpoints)
+            .unwrap()
+            .with_timeouts(Duration::from_secs(5), Duration::from_secs(2));
+        let original = std::fs::read(&legacy_path).unwrap();
+        let admitted = client.submit_management_saved(&legacy_path);
+        let replay = client.submit_management_saved(&legacy_path);
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), original);
+        std::fs::remove_file(&legacy_path).unwrap();
+        (admitted, replay)
+    })
+    .await
+    .unwrap();
     std::fs::remove_file(&unavailable_cluster).unwrap();
-    let LibraryRescanSubmission::Accepted(fallback) = outcome.unwrap() else {
-        panic!("前序任务终结后，健康节点应受理故障切换来的新任务");
-    };
+    let admitted = admitted.unwrap();
+    assert_eq!(admitted["request"], legacy);
+    assert_eq!(admitted["status"], "queued");
+    assert_eq!(replay.unwrap(), admitted);
     let tasks = catalog
         .list_management_tasks(&serial, route, None, 10)
         .await
@@ -312,7 +386,7 @@ async fn changer_rescan_rolls_back_inventory_when_receipt_transaction_fails() {
             .filter(|task| task["status"] == "queued")
             .map(|task| &task["operation"])
             .collect::<Vec<_>>(),
-        vec![&json!(fallback.operation)]
+        vec![&legacy["operation"]]
     );
     for server in servers {
         server.abort();
