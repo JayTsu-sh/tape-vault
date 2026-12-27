@@ -640,7 +640,7 @@ impl ManagedCatalog {
         volume_id: Uuid,
         reservation: ReservationKey,
         device: &dyn crate::scsi::transport::ScsiTransport,
-        admit: impl FnOnce() -> bool,
+        admit: impl FnMut() -> bool,
     ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
         let result = self
             .checkpoint_deferred_maintenance_with_policy(
@@ -685,7 +685,7 @@ impl ManagedCatalog {
         reservation: ReservationKey,
         device: &dyn crate::scsi::transport::ScsiTransport,
         force_ip: bool,
-        admit: impl FnOnce() -> bool,
+        admit: impl FnMut() -> bool,
     ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
         self.checkpoint_deferred_maintenance_at(
             serial,
@@ -710,7 +710,7 @@ impl ManagedCatalog {
         reservation: ReservationKey,
         device: &dyn crate::scsi::transport::ScsiTransport,
         force_ip: bool,
-        admit: impl FnOnce() -> bool,
+        mut admit: impl FnMut() -> bool,
         now: chrono::DateTime<chrono::Utc>,
     ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
         #[cfg(not(test))]
@@ -735,6 +735,11 @@ impl ManagedCatalog {
             require_quiet(&tr, &context).await.map_err(catalog)?;
             context
         };
+        // FDB preparation may have taken long enough for foreground work to
+        // arrive. Only an unsealed operation may yield before physical I/O.
+        if context.stored.is_none() && !admit() {
+            return Ok(None);
+        }
         let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
         let current = volume.verified_deferred_recovery_index_construct()?;
         if context.stored.is_none() && !force_ip {

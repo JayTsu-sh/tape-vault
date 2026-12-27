@@ -809,10 +809,10 @@ impl Worker {
         if active.writer != Some(epoch) || active.owner.as_ref() != Some(&owner) {
             return Err(unavailable("周期 IP 检查点原会话已改变"));
         }
+        if !force && !admit() {
+            return Ok(());
+        }
         let _activity = permit.begin_device_activity(active.claim.round)?;
-        active.session = None;
-        active.read_session = None;
-        active.recalled_label = None;
         let tracked = crate::daemon::executor::monitor::Tracked::new(
             &active.device,
             "deferred-ip-maintenance",
@@ -831,6 +831,8 @@ impl Worker {
             reservation::verify_holder_without_ua_retry(&active.device, key)
         });
         let started = std::time::Instant::now();
+        let mut checked_pre_mount = false;
+        let mut deferred_before_mount = false;
         let outcome = if !force {
             Box::pin(control.catalog.checkpoint_deferred_maintenance_with_policy(
                 &control.serial,
@@ -840,7 +842,16 @@ impl Worker {
                 key,
                 &checked,
                 !crate::daemon::media_write::deferred_dp_only_full_enabled(owner.volume),
-                admit,
+                || {
+                    let admitted = admit();
+                    if !checked_pre_mount {
+                        // The first admission in an unsealed plan precedes
+                        // the mount, so rejecting it preserves device proof.
+                        deferred_before_mount = !admitted;
+                        checked_pre_mount = true;
+                    }
+                    admitted
+                },
             ))
             .await
         } else {
@@ -859,6 +870,14 @@ impl Worker {
             )
             .await
         };
+        if !deferred_before_mount {
+            // Mount/preparation may have moved the tape or changed its mode.
+            active.session = None;
+            active.read_session = None;
+            active.recalled_label = None;
+        } else {
+            log::debug!("卷 {} 周期检查点在挂载前让位于前台请求", owner.volume);
+        }
         if let Some(error) = self.persist_write_fault(&owner, epoch, &tracked).await {
             return Err(error);
         }

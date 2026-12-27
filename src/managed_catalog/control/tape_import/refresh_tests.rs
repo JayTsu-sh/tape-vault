@@ -6646,7 +6646,24 @@ async fn run_body_execution(case: BodyCase) {
                         .unwrap(),
                         None,
                     );
-                    // At the due boundary a foreground arrival wins prior to sealing.
+                    // A foreground request that arrived during FDB preparation
+                    // must win before the first physical command of optional maintenance.
+                    let (sender, queued) = std::sync::mpsc::channel();
+                    let (reply, _response) = std::sync::mpsc::channel();
+                    sender
+                        .send(crate::daemon::executor::ExecRequest::ReadLoadedDrive {
+                            round: reservation.round(),
+                            volume: volume_id,
+                            target: crate::daemon::executor::LoadedRead::File {
+                                path: "pending-get".into(),
+                                pool: uuid::Uuid::nil(),
+                                object: None,
+                            },
+                            reply,
+                        })
+                        .unwrap();
+                    let mut deferred = None;
+                    let queued_command_start = device.command_log().len();
                     assert_eq!(
                         Box::pin(c.checkpoint_deferred_maintenance_at(
                             &serial,
@@ -6656,13 +6673,20 @@ async fn run_body_execution(case: BodyCase) {
                             reservation,
                             &device,
                             false,
-                            || false,
+                            || {
+                                deferred = queued.try_recv().ok();
+                                deferred.is_none()
+                            },
                             future,
                         ))
                         .await
                         .unwrap(),
                         None,
                     );
+                    assert!(
+                        matches!(deferred, Some(crate::daemon::executor::ExecRequest::ReadLoadedDrive { volume, .. }) if volume == volume_id)
+                    );
+                    assert_eq!(device.command_log().len(), queued_command_start);
                     assert!(
                         !device.command_log()[command_start..]
                             .contains(&crate::scsi::cdb::opcode::WRITE_6)

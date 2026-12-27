@@ -1368,6 +1368,8 @@ impl Worker {
         let mut last_spool_sweep = Instant::now();
         #[cfg(feature = "hardware-fault-tests")]
         let mut last_ip_maintenance = Instant::now();
+        #[cfg(feature = "hardware-fault-tests")]
+        let mut quiet_since = None;
         let mut node_cursor = None;
         let mut last_release_check = Instant::now();
         let mut poll_after_read = false;
@@ -1473,9 +1475,17 @@ impl Worker {
                 .map(Ok)
                 .unwrap_or_else(|| requests.recv_timeout(Duration::from_millis(250)));
             let request = match incoming {
-                Ok(request) => request,
+                Ok(request) => {
+                    #[cfg(feature = "hardware-fault-tests")]
+                    {
+                        quiet_since = None;
+                    }
+                    request
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    #[cfg(feature = "hardware-fault-tests")]
+                    let quiet = quiet_since.get_or_insert_with(Instant::now).elapsed();
                     if let (Some(drive), Some(permit)) = (active.as_mut(), permission.as_deref())
                         && !drive.reclaim_borrowed()
                         && permit.allows(drive.claim.round, Phase::Serving)
@@ -1517,7 +1527,13 @@ impl Worker {
                         log::debug!("驱动器 {} 冷读检查未完成：{error}", self.drive);
                     }
                     #[cfg(feature = "hardware-fault-tests")]
-                    if self.writable && last_ip_maintenance.elapsed() >= Duration::from_secs(5) {
+                    // Sequential GET clients may submit the next request only
+                    // after receiving the prior response. Wait for continuous
+                    // inactivity before starting a slow optional tape scan.
+                    if self.writable
+                        && quiet >= Duration::from_secs(5)
+                        && last_ip_maintenance.elapsed() >= Duration::from_secs(5)
+                    {
                         last_ip_maintenance = Instant::now();
                         if let Some((drive, permit)) = active.as_mut().zip(permission.as_deref())
                             && !drive.reclaim_borrowed()
