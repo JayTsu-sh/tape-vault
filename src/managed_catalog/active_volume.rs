@@ -189,6 +189,7 @@ fn observed_key(volume: Uuid) -> Vec<u8> {
 /// history remains available, and a future import establishes its own baseline.
 pub(super) fn clear_unassigned_cursor_at(tr: &Transaction, volume: Uuid) {
     tr.clear(&observed_key(volume));
+    volume_write_binding::clear_capacity_observation_at(tr, volume);
 }
 
 pub(super) fn generation_key(volume: Uuid, generation: u64) -> Vec<u8> {

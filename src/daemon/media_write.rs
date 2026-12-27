@@ -2043,7 +2043,7 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     catalog
         .reserve_active_deferred_group(&admissions)
         .await
-        .map_err(|e| catalog_error("延迟正文组原预约", e))?;
+        .map_err(|e| pool_gate_error("延迟正文组原预约", pool, e))?;
     armed();
     let cap = write_batch_cap_mib();
     let result = async {

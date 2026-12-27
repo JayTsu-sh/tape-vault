@@ -659,6 +659,8 @@ impl ManagedCatalog {
                             .await?;
                         } else {
                             node_attempts::require_no_pending_at(&tr, volume).await?;
+                            volume_write_binding::require_deferred_release_at(&tr, ns, volume)
+                                .await?;
                         }
                         record.drive_unload = Some(DriveUnload {
                             command,

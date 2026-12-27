@@ -58,44 +58,79 @@ impl<'a> DriveRouting<'a, '_> {
         avoid_node: Option<u8>,
         required_barcode: Option<&str>,
         operation: Option<Uuid>,
+        required_bytes: u64,
         timeout: Duration,
     ) -> Result<Option<(&'a DriveHandle, DriveReadOwner, String)>, DriveAccessError> {
-        let mut density_mask = 0;
+        let mut idle_densities = 0;
+        let mut rotation_densities = 0;
         for drive in self
             .drives
             .iter()
             .filter(|drive| drive.library == self.serial)
         {
-            if let Some(idle) = self
+            if let Some(candidate) = self
                 .catalog
-                .write_recall_drive(self.serial, self.route, &drive.drive, pool.id, false)
+                .write_capacity_recall_drive(
+                    self.serial,
+                    self.route,
+                    &drive.drive,
+                    pool.id,
+                    required_bytes,
+                )
                 .await
                 .map_err(DriveAccessError::Catalog)?
-                && Some(idle.claim.node) != avoid_node
+                && Some(candidate.claim.node) != avoid_node
             {
-                density_mask |= idle.densities;
+                if candidate.loaded_volume.is_none() {
+                    idle_densities |= candidate.densities;
+                } else {
+                    rotation_densities |= candidate.densities;
+                }
             }
         }
-        if density_mask == 0 {
+        if idle_densities == 0 && rotation_densities == 0 {
             return Ok(None);
         }
         let mut after = None;
-        let (volume, barcode) = loop {
+        let mut rotation = None;
+        let (volume, barcode) = 'selection: loop {
             let page = self
                 .catalog
-                .appendable_pool_volumes(self.serial, self.route, pool, after.as_deref(), None)
+                .appendable_pool_volumes(
+                    self.serial,
+                    self.route,
+                    pool,
+                    after.as_deref(),
+                    None,
+                    required_bytes,
+                )
                 .await
                 .map_err(DriveAccessError::Catalog)?;
-            if let Some(found) = page.items.into_iter().find(|(_, barcode)| {
-                required_barcode.is_none_or(|required| required == barcode)
-                    && crate::daemon::scheduling::barcode_density(barcode)
-                        .is_some_and(|density| density_mask & super::recall_density(density) != 0)
-            }) {
-                break found;
+            for (volume, barcode) in page.items {
+                if required_barcode.is_some_and(|required| required != barcode) {
+                    continue;
+                }
+                let Some(density) =
+                    crate::daemon::scheduling::barcode_density(&barcode).map(super::recall_density)
+                else {
+                    continue;
+                };
+                if idle_densities & density != 0 {
+                    break 'selection (volume, barcode);
+                }
+                if rotation_densities & density != 0 && rotation.is_none() {
+                    if idle_densities == 0 {
+                        break 'selection (volume, barcode);
+                    }
+                    rotation = Some((volume, barcode));
+                }
             }
             after = page.next;
             if after.is_none() {
-                return Ok(None);
+                match rotation {
+                    Some(found) => break found,
+                    None => return Ok(None),
+                }
             }
         };
         let (drive, owner) = self
@@ -108,7 +143,8 @@ impl<'a> DriveRouting<'a, '_> {
                     member: None,
                     upload: operation,
                     node_epoch: None,
-                    rotate_writer: false,
+                    rotate_writer: true,
+                    capacity_required: Some(required_bytes),
                 }),
                 timeout,
                 true,

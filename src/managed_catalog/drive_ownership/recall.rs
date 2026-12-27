@@ -312,6 +312,10 @@ pub(crate) struct WriteRecall {
     pub(crate) node_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) rotate_writer: bool,
+    /// Ordinary write rotation is limited to a volume with known insufficient
+    /// body or closing capacity for this original request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) capacity_required: Option<u64>,
 }
 
 enum RecallAdmission {
@@ -670,7 +674,15 @@ pub(in crate::managed_catalog) async fn pending(
             write.upload.is_some_and(|id| {
                 id.is_nil() || write.member.is_some() || write.node_epoch.is_some()
             }) || write.member.is_some_and(|member| member.is_nil())
-                || write.rotate_writer && write.member.is_none() && write.node_epoch.is_none()
+                || write.rotate_writer
+                    && write.member.is_none()
+                    && write.node_epoch.is_none()
+                    && write.capacity_required.is_none()
+                || write.capacity_required.is_some()
+                    && (!write.rotate_writer
+                        || write.member.is_some()
+                        || write.node_epoch.is_some()
+                        || write.resume.is_some())
                 || write
                     .node_epoch
                     .is_some_and(|epoch| epoch == 0 || write.member.is_some())
@@ -899,6 +911,7 @@ async fn require_target(
             return Ok(());
         }
         if write.rotate_writer
+            && write.capacity_required.is_none()
             && !control::replicated_pools::archive::authorize_recall(
                 tr,
                 ns,
@@ -910,6 +923,15 @@ async fn require_target(
             .await?
         {
             return Err(CatalogError::OwnerFenced);
+        }
+        if recall.unstarted()
+            && let Some(requested) = write.capacity_required
+            && !volume_write_binding::capacity_fits(
+                volume_write_binding::known_remaining_at(tr, recall.volume).await?,
+                requested,
+            )
+        {
+            return Err(CatalogError::PoolBusy);
         }
         volume_write_binding::require_appendable_at(
             tr,
@@ -1200,6 +1222,23 @@ async fn require_plan(
             || (old.writer_epoch.is_some()
                 && matches!(recall.phase, RecallPhase::Waiting)
                 && !recall.may_rotate_writer())
+        {
+            return Err(CatalogError::OwnerFenced);
+        }
+        if matches!(recall.phase, RecallPhase::Waiting)
+            && let Some(requested) = recall
+                .write
+                .as_ref()
+                .and_then(|write| write.capacity_required)
+            && !volume_write_binding::capacity_rotation_required_at(
+                tr,
+                ns,
+                serial,
+                recall.pool,
+                old.volume,
+                requested,
+            )
+            .await?
         {
             return Err(CatalogError::OwnerFenced);
         }
@@ -2443,7 +2482,12 @@ impl ManagedCatalog {
                                 if is_original_plan && on_drive =>
                             {
                                 let old = eviction.ok_or(CatalogError::OwnerFenced)?;
-                                if old.writer_epoch.is_some() {
+                                if old.writer_epoch.is_none() {
+                                    volume_write_binding::require_deferred_release_at(
+                                        &tr, ns, old.volume,
+                                    )
+                                    .await?;
+                                } else {
                                     let RecallAdmission::Unload(Some(index)) = admission else {
                                         return Err(CatalogError::Incomplete);
                                     };
@@ -2512,6 +2556,16 @@ impl ManagedCatalog {
                         if matches!(next, RecallPhase::Offered { .. })
                             && let Some(old) = eviction
                         {
+                            if original
+                                .write
+                                .as_ref()
+                                .is_some_and(|write| write.capacity_required.is_some())
+                            {
+                                volume_write_binding::preserve_capacity_observation_at(
+                                    &tr, ns, old.volume,
+                                )
+                                .await?;
+                            }
                             record.recall_mount = Some(RecallMount {
                                 address: expected.destination,
                                 identity: old.media_identity,
@@ -3005,6 +3059,7 @@ mod tests {
                 node_epoch: None,
                 avoid_node: None,
                 rotate_writer: false,
+                capacity_required: None,
             }),
         };
         let deferred = request.resolved_write(&tr, ns).await.unwrap().unwrap();
@@ -3033,6 +3088,7 @@ mod tests {
             node_epoch: None,
             resume: None,
             rotate_writer: true,
+            capacity_required: None,
             avoid_node: None,
         };
         let member = key(Uuid::new_v4(), Some(&write));

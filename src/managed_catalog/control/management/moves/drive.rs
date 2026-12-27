@@ -650,7 +650,10 @@ impl ManagedCatalog {
                             return Ok(Pending);
                         };
                         let writer_epoch = writer_epoch(&tr, ns, drive, claim, volume).await?;
-                        if let Some(volume) = volume.filter(|_| writer_epoch.is_some()) {
+                        if let Some(volume) = volume.filter(|_| writer_epoch.is_none()) {
+                            volume_write_binding::require_deferred_release_at(&tr, ns, volume)
+                                .await?;
+                        } else if let Some(volume) = volume {
                             volume_write_binding::require_settled_eviction(
                                 &tr,
                                 serial,

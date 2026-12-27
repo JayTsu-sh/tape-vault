@@ -307,6 +307,7 @@ impl Worker {
                                 upload: None,
                                 node_epoch: Some(task.request_epoch),
                                 rotate_writer: true,
+                                capacity_required: None,
                             }),
                         },
                         &drives,

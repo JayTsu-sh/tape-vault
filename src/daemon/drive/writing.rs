@@ -289,10 +289,18 @@ impl Worker {
 
     pub(super) async fn verify_writer_boundary(
         &self,
-        active: &ActiveDrive,
+        active: &mut ActiveDrive,
+        permit: &Permission,
         epoch: u64,
         id: uuid::Uuid,
     ) -> Result<ActiveIndexIdentity> {
+        #[cfg(feature = "fdb")]
+        Box::pin(self.checkpoint_ip_maintenance_if_due(active, permit, true, || true)).await?;
+        #[cfg(not(feature = "fdb"))]
+        let _ = permit;
+        active.session = None;
+        active.read_session = None;
+        active.recalled_label = None;
         let control = &self.control;
         let key = active.claim.reservation();
         let tracked = crate::daemon::executor::monitor::Tracked::new(
@@ -305,40 +313,6 @@ impl Worker {
             volume: id,
         };
         let result = async {
-            #[cfg(feature = "fdb")]
-            if control
-                .catalog
-                .deferred_ip_maintenance_due(&control.serial, control.route, epoch, id, key, true)
-                .await
-                .map_err(catalog)?
-            {
-                let checked = Guard::new_bracketed_read(&tracked, || {
-                    if tracked.write_fault().is_some() {
-                        return Err(unavailable("原边界写带命令失败，等待故障隔离与核验"));
-                    }
-                    futures_executor::block_on(control.catalog.require_volume_writer(
-                        &control.serial,
-                        control.route,
-                        epoch,
-                        id,
-                    ))
-                    .map_err(catalog)?;
-                    reservation::verify_holder_without_ua_retry(&active.device, key)
-                });
-                if let Some(index) = Box::pin(control.catalog.checkpoint_deferred_ip_maintenance(
-                    &control.serial,
-                    control.route,
-                    epoch,
-                    id,
-                    key,
-                    &checked,
-                ))
-                .await?
-                {
-                    checked.verify_proof()?;
-                    return Ok(index);
-                }
-            }
             let checked = Guard::new(&tracked, || {
                 if tracked.write_fault().is_some() {
                     return Err(unavailable("原边界写带命令失败，等待故障隔离与核验"));
@@ -352,12 +326,15 @@ impl Worker {
                 .map_err(catalog)?;
                 reservation::verify_holder(&active.device, key)
             });
-            // S4 made the DP construct durable. Mount verifies the complete tail
-            // and exact construct again. IP may lag; a new checkpoint here would
-            // be another media write without an upload or recovery intent.
+            // The forced checkpoint above settled deferred obligations.
+            // Verify the actual final tail and exact construct before the
+            // original unload transaction can record its admission.
             let mut volume = LtfsVolume::mount(&checked)?;
             volume.set_reservation_guard(Some(key));
-            let index = volume.verified_committed_index_construct()?.into();
+            let index = ActiveIndexIdentity::from(volume.verified_committed_index_construct()?);
+            if index.volume_uuid != id {
+                return Err(unavailable("退带前实际 LTFS 卷身份不匹配"));
+            }
             checked.verify_proof()?;
             Ok::<_, TapeError>(index)
         }
@@ -469,6 +446,7 @@ impl Worker {
                             upload: None,
                             node_epoch: None,
                             rotate_writer: false,
+                            capacity_required: None,
                         }),
                     },
                     &[&self.drive],
@@ -791,7 +769,7 @@ impl Worker {
         let (Some(epoch), Some(owner)) = (active.writer, active.owner.clone()) else {
             return Ok(());
         };
-        if !cfg!(feature = "hardware-fault-tests")
+        if (force || !cfg!(feature = "hardware-fault-tests"))
             && self
                 .checkpoint_pending_deferred_body(active, permit, &mut admit)
                 .await?
@@ -1569,16 +1547,8 @@ impl Worker {
                 staged_count.saturating_add(uploads.len() as u64),
             )
             .ok_or_else(|| ReadError::Busy("目标写卷容量不可用".into()))?;
-            if tape.write_protected().map_err(lost)?
-                || (!continuation && !volume.writable())
-                || uploads
-                    .iter()
-                    .try_fold(0u64, |sum, upload| {
-                        sum.checked_add(upload.intent.expected_size)
-                    })
-                    .is_none_or(|bytes| bytes > remaining)
-            {
-                return Err(ReadError::Busy("目标卷只读或剩余容量不足".into()));
+            if tape.write_protected().map_err(lost)? || (!continuation && !volume.writable()) {
+                return Err(ReadError::Busy("目标卷只读".into()));
             }
             if !continuation {
                 control
@@ -1596,6 +1566,16 @@ impl Worker {
                     )
                     .await
                     .map_err(catalog_guard)?;
+            }
+            if remaining == 0
+                || uploads
+                    .iter()
+                    .try_fold(0u64, |sum, upload| {
+                        sum.checked_add(upload.intent.expected_size)
+                    })
+                    .is_none_or(|bytes| bytes > remaining)
+            {
+                return Err(ReadError::Busy("目标卷剩余容量不足".into()));
             }
             before_admission = false;
             #[cfg(feature = "fdb")]
@@ -1792,7 +1772,15 @@ impl Worker {
                         || seen.borrow_mut().fill(true),
                     ))
                     .await
-                    .map_err(lost)?;
+                    .map_err(|error| {
+                        if matches!(error, TapeError::PoolBusy { .. })
+                            && !seen.borrow().iter().any(|admitted| *admitted)
+                        {
+                            ReadError::Busy(error.to_string())
+                        } else {
+                            lost(error)
+                        }
+                    })?;
                 if let Some(last_write) = tracked.last_write()
                     && let Some(queue) = rolling.as_deref_mut()
                 {

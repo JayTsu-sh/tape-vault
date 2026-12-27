@@ -140,6 +140,7 @@ impl<'a> MemberWriter<'a> {
                     &pool,
                     after.as_deref(),
                     Some(upload.spec.operation_id),
+                    upload.spec.size,
                 )
                 .await
                 .map_err(MemberError::Catalog)?;
@@ -173,6 +174,7 @@ impl<'a> MemberWriter<'a> {
                     upload: None,
                     node_epoch: None,
                     rotate_writer: rotate,
+                    capacity_required: None,
                 }),
                 self.timeout,
                 false,
@@ -442,6 +444,9 @@ impl<'a> MemberWriter<'a> {
                 continue;
             };
             if !upload.matches_volume(candidate.owner.volume, &candidate.barcode)
+                || candidate
+                    .remaining
+                    .is_some_and(|remaining| remaining < upload.spec.size)
                 || drive.ready_node(&candidate.owner).is_err()
                 || !crate::daemon::scheduling::barcode_density(&candidate.barcode).is_some_and(
                     |density| {

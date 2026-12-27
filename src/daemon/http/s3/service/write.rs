@@ -323,6 +323,13 @@ pub(super) fn preflight(req: &mut Request, max_bytes: u64) -> S3Result<()> {
     Ok(())
 }
 
+pub(super) fn upload_length(req: &Request) -> S3Result<u64> {
+    match req.extensions().get::<UploadHeaders>() {
+        Some(headers) => Ok(headers.length),
+        None => Ok(UploadHeaders::parse(req.headers())?.length),
+    }
+}
+
 impl UploadHeaders {
     fn take(req: &mut Request) -> S3Result<Self> {
         match req.extensions_mut().remove::<Self>() {

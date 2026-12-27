@@ -26,6 +26,63 @@ struct WriteSpace {
     remaining: u64,
 }
 
+fn capacity_key(volume: Uuid) -> Vec<u8> {
+    [PREFIX, b"drive-write-capacity/1/", volume.as_bytes()].concat()
+}
+
+pub(super) fn clear_capacity_observation_at(tr: &Transaction, volume: Uuid) {
+    tr.clear(&capacity_key(volume));
+}
+
+pub(super) async fn known_remaining_at(tr: &Transaction, volume: Uuid) -> Result<Option<u64>> {
+    match tr.get(&capacity_key(volume), false).await? {
+        Some(raw) if raw.len() == 8 => Ok(Some(read_u64(&raw))),
+        Some(_) => Err(CatalogError::Corrupt("写卷容量记录损坏")),
+        None => Ok(None),
+    }
+}
+
+pub(super) fn capacity_fits(remaining: Option<u64>, requested: u64) -> bool {
+    remaining.is_none_or(|remaining| remaining != 0 && remaining >= requested)
+}
+
+pub(super) async fn capacity_rotation_required_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    pool: Uuid,
+    volume: Uuid,
+    requested: u64,
+) -> Result<bool> {
+    let Some(placement) = control::verified_placement(tr, volume).await? else {
+        return Ok(false);
+    };
+    if placement.namespace != ns || placement.library_serial != serial || placement.pool_id != pool
+    {
+        return Ok(false);
+    }
+    let raw = tr
+        .get(&control::pool_key(ns, pool), false)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let policy = control::decode_pool(pool, &raw)?;
+    let remaining = match writer_at(tr, ns, volume)
+        .await?
+        .and_then(|writer| writer.space)
+    {
+        Some(space) => Some(space.remaining),
+        None => known_remaining_at(tr, volume).await?,
+    };
+    if !capacity_fits(remaining, requested) {
+        return Ok(true);
+    }
+    match active_volume::file_count_at(tr, serial, volume).await {
+        Ok(count) => Ok(count >= policy.file_limit),
+        Err(CatalogError::Incomplete) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn key(ns: Uuid, volume: Uuid) -> Vec<u8> {
     [
         PREFIX,
@@ -282,11 +339,16 @@ fn store_writer(
 pub(super) struct SpaceDebit {
     key: Vec<u8>,
     writer: Vec<u8>,
+    capacity: (Uuid, u64),
 }
 
 impl SpaceDebit {
     pub(super) fn apply(self, tr: &Transaction) {
         tr.set(&self.key, &self.writer);
+        tr.set(
+            &capacity_key(self.capacity.0),
+            &self.capacity.1.to_be_bytes(),
+        );
     }
 }
 
@@ -296,13 +358,14 @@ pub(super) async fn plan_space_debit(
     tr: &Transaction,
     intent: &ActiveFileIntent,
 ) -> Result<Option<SpaceDebit>> {
-    plan_space_debit_bytes(tr, intent, intent.expected_size).await
+    plan_space_debit_bytes(tr, intent, intent.expected_size, true).await
 }
 
 pub(super) async fn plan_space_debit_bytes(
     tr: &Transaction,
     intent: &ActiveFileIntent,
     bytes: u64,
+    new_reservation: bool,
 ) -> Result<Option<SpaceDebit>> {
     if !is_drive_epoch(intent.owner_epoch) {
         return Ok(None);
@@ -324,20 +387,33 @@ pub(super) async fn plan_space_debit_bytes(
         }
         return Err(CatalogError::OwnerFenced);
     };
+    // The original reservation and the changer's offer conflict at the
+    // same read version. Previously admitted attempts retain their debit.
+    if new_reservation
+        && recall_reserves_drive(tr, intent.namespace, &intent.library_serial, &writer.drive)
+            .await?
+    {
+        return Err(CatalogError::PoolBusy);
+    }
     let space = writer
         .space
         .as_mut()
         .filter(|space| space.generation == intent.volume_generation)
         .ok_or(CatalogError::Incomplete)?;
+    if new_reservation && space.remaining == 0 {
+        return Err(CatalogError::PoolBusy);
+    }
     space.remaining = space
         .remaining
         .checked_sub(bytes)
         .ok_or(CatalogError::Invalid("目标写卷的剩余容量不足"))?;
+    let remaining = space.remaining;
     let writer =
         serde_json::to_vec(&writer).map_err(|_| CatalogError::Invalid("写驱容量无法编码"))?;
     Ok(Some(SpaceDebit {
         key: key(intent.namespace, intent.volume_id),
         writer,
+        capacity: (intent.volume_id, remaining),
     }))
 }
 
@@ -424,6 +500,21 @@ pub(super) async fn eviction_epoch_at(
     }
 }
 
+pub(super) async fn require_deferred_release_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    volume: Uuid,
+) -> Result<()> {
+    if tr
+        .get(&active_volume::deferred_maintenance_key(volume), false)
+        .await?
+        .is_some()
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    reservation::require_no_deferred_at(tr, namespace, volume).await
+}
+
 pub(super) async fn require_settled_eviction(
     tr: &Transaction,
     serial: &str,
@@ -472,6 +563,23 @@ pub(super) async fn require_eviction_preflight(
         }
     }
     reservation::require_no_live_frontier_at(tr, namespace, volume).await
+}
+
+/// A writer recovered from an older record can still have a verified budget
+/// before the separate per-volume observation exists. Preserve it with the
+/// original capacity recall offer so retirement cannot reopen that full volume.
+pub(super) async fn preserve_capacity_observation_at(
+    tr: &Transaction,
+    ns: Uuid,
+    volume: Uuid,
+) -> Result<()> {
+    if let Some(space) = writer_at(tr, ns, volume)
+        .await?
+        .and_then(|writer| writer.space)
+    {
+        tr.set(&capacity_key(volume), &space.remaining.to_be_bytes());
+    }
+    Ok(())
 }
 
 pub(super) fn retire_evicted_writer(tr: &Transaction, ns: Uuid, volume: Uuid) {
@@ -745,6 +853,7 @@ pub(crate) struct LoadedWriteCandidate {
     pub(crate) bound: bool,
     pub(crate) writer_epoch: Option<u64>,
     pub(crate) densities: u16,
+    pub(crate) remaining: Option<u64>,
 }
 
 async fn appendable_at(
@@ -875,6 +984,7 @@ pub(in crate::managed_catalog) async fn require_appendable_at(
 pub(crate) struct WriteRecallDrive {
     pub(crate) claim: DeviceClaim,
     pub(crate) densities: u16,
+    pub(crate) loaded_volume: Option<Uuid>,
 }
 
 async fn recall_reserves_drive(
@@ -919,6 +1029,30 @@ impl ManagedCatalog {
         Self::write_recall_drive_at(&tr, ns, serial, drive, pool, include_loaded).await
     }
 
+    pub(crate) async fn write_capacity_recall_drive(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        drive: &str,
+        pool: Uuid,
+        requested: u64,
+    ) -> Result<Option<WriteRecallDrive>> {
+        let tr = self.db.create_trx()?;
+        let ns = read_namespace(&tr, serial, route).await?;
+        let Some(candidate) =
+            Self::write_recall_drive_at(&tr, ns, serial, drive, pool, true).await?
+        else {
+            return Ok(None);
+        };
+        if let Some(volume) = candidate.loaded_volume
+            && (!write_isolation::volume_eligible_at(&tr, volume).await?
+                || !capacity_rotation_required_at(&tr, ns, serial, pool, volume, requested).await?)
+        {
+            return Ok(None);
+        }
+        Ok(Some(candidate))
+    }
+
     pub(super) async fn write_recall_drive_at(
         tr: &Transaction,
         ns: Uuid,
@@ -955,6 +1089,7 @@ impl ManagedCatalog {
         Ok(Some(WriteRecallDrive {
             claim: record.claim,
             densities: record.write_densities,
+            loaded_volume: record.loaded_volume(),
         }))
     }
 
@@ -965,6 +1100,7 @@ impl ManagedCatalog {
         pool: &PoolRecord,
         after: Option<&[u8]>,
         member: Option<Uuid>,
+        required_bytes: u64,
     ) -> Result<Page<(Uuid, String)>> {
         let tr = self.db.create_trx()?;
         let ns = read_namespace(&tr, serial, route).await?;
@@ -991,6 +1127,7 @@ impl ManagedCatalog {
                 continue;
             };
             if !excluded.contains(&volume)
+                && capacity_fits(known_remaining_at(&tr, volume).await?, required_bytes)
                 && writer_at(&tr, ns, volume).await?.is_none()
                 && appendable_at(&tr, ns, serial, volume, pool)
                     .await?
@@ -1058,6 +1195,13 @@ impl ManagedCatalog {
         }) {
             return Ok(None);
         }
+        let remaining = match writer.as_ref().and_then(|writer| writer.space.as_ref()) {
+            Some(space) => Some(space.remaining),
+            None => known_remaining_at(&tr, volume).await?,
+        };
+        if !capacity_fits(remaining, 0) {
+            return Ok(None);
+        }
         Ok(Some(LoadedWriteCandidate {
             owner,
             barcode,
@@ -1065,6 +1209,7 @@ impl ManagedCatalog {
             bound: writer.is_some(),
             writer_epoch: writer.map(|writer| writer.epoch),
             densities: write_densities,
+            remaining,
         }))
     }
 
@@ -1287,7 +1432,9 @@ impl ManagedCatalog {
                             generation,
                             remaining,
                         });
-                        store_writer(&tr, ns, volume, &writer)
+                        store_writer(&tr, ns, volume, &writer)?;
+                        tr.set(&capacity_key(volume), &remaining.to_be_bytes());
+                        Ok(())
                     }
                     .await,
                 )

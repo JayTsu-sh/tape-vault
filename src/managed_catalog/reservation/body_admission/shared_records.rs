@@ -813,7 +813,7 @@ impl ManagedCatalog {
         }
         let padding = (plan.physical_bytes - plan.valid_bytes) as u64;
         if padding != 0 {
-            volume_write_binding::plan_space_debit_bytes(&tr, first, padding)
+            volume_write_binding::plan_space_debit_bytes(&tr, first, padding, false)
                 .await?
                 .ok_or(CatalogError::OwnerFenced)?
                 .apply(&tr);

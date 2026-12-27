@@ -1427,6 +1427,24 @@ fn deferred_body_execution_publishes_before_full_and_settles_original() {
     run_body_fixture(BodyCase::Deferred);
 }
 
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn capacity_swap_forces_published_body_and_ip_before_unload_receipt() {
+    run_body_fixture(BodyCase::CapacitySwap(false));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn capacity_swap_retains_original_when_forced_index_write_fails() {
+    run_body_fixture(BodyCase::CapacitySwap(true));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn capacity_exhausted_writer_is_removed_from_new_upload_selection() {
+    run_body_fixture(BodyCase::CapacitySelection);
+}
+
 #[cfg(not(feature = "hardware-fault-tests"))]
 #[test]
 #[ignore = "isolated FDB and simulated tape; normal fdb build, no experiment selection"]
@@ -1885,6 +1903,8 @@ enum BodyCase {
     FrontierUnpublished,
     WorkerQueued,
     WorkerSingleton(usize),
+    CapacitySelection,
+    CapacitySwap(bool),
     WorkerConditions,
     WorkerRange,
     LargeInterrupted,
@@ -2042,6 +2062,8 @@ async fn run_body_execution(case: BodyCase) {
         case,
         BodyCase::WorkerQueued
             | BodyCase::WorkerSingleton(_)
+            | BodyCase::CapacitySelection
+            | BodyCase::CapacitySwap(_)
             | BodyCase::WorkerConditions
             | BodyCase::WorkerRange
             | BodyCase::LargeInterrupted
@@ -2129,17 +2151,77 @@ async fn run_body_execution(case: BodyCase) {
         let (serial, route, pool) = fixture(&c).await;
         let namespace = route.route.namespace;
         let drive = format!("DRV-{namespace}");
-        let library = SimLibrary::new(1, 2, 1);
+        let library = if matches!(case, BodyCase::CapacitySwap(_)) {
+            SimLibrary::with_serials(&serial, vec![drive.clone()], 2, 1)
+        } else {
+            SimLibrary::new(1, 2, 1)
+        };
         let barcode = "D00005L8";
+        let alternate_barcode = "D00006L8";
+        let alternate = if matches!(case, BodyCase::CapacitySwap(_)) {
+            library
+                .insert_cartridge(SimCartridge::blank(alternate_barcode, 8 << 30), 1)
+                .unwrap();
+            let robot_transport = library.changer();
+            let mut robot = crate::changer::commands::MediumChanger::new(&robot_transport);
+            let map = robot.load_address_map().unwrap().clone();
+            robot
+                .move_medium(map.storage_start + 1, map.dt_start)
+                .unwrap();
+            let other = library.drive_as(0, 1);
+            let tape = crate::tape::commands::TapeDrive::new(&other);
+            tape.load().unwrap();
+            let uuid = mkltfs(&other, &MkltfsOptions::default()).unwrap();
+            let other_key = DeviceClaim {
+                node: 1,
+                round: 101,
+            }
+            .reservation();
+            fence(&other, other_key).unwrap();
+            let mut other_volume = LtfsVolume::mount(&other).unwrap();
+            other_volume.set_reservation_guard(Some(other_key));
+            let index = other_volume.verified_committed_index_construct().unwrap();
+            let last = other_volume.recovery().dp.last_index.as_ref().unwrap();
+            let cart = library.cartridge(alternate_barcode).unwrap();
+            let mut xml = Vec::new();
+            for object in
+                &cart.partitions[1].objects[last.start_block as usize..last.end_block as usize]
+            {
+                let LogicalObject::Record(bytes) = object else {
+                    panic!("unexpected filemark")
+                };
+                xml.extend_from_slice(bytes);
+            }
+            drop(other_volume);
+            tape.unload().unwrap();
+            robot
+                .move_medium(map.dt_start, map.storage_start + 1)
+                .unwrap();
+            Some((uuid, index, xml))
+        } else {
+            None
+        };
+
         library
             .insert_cartridge(SimCartridge::blank(barcode, 8 << 30), 0)
             .unwrap();
-        library.load_into_drive(barcode, 0).unwrap();
+        if matches!(case, BodyCase::CapacitySwap(_)) {
+            let robot_transport = library.changer();
+            let mut robot = crate::changer::commands::MediumChanger::new(&robot_transport);
+            let map = robot.load_address_map().unwrap().clone();
+            robot.move_medium(map.storage_start, map.dt_start).unwrap();
+            crate::tape::commands::TapeDrive::new(&library.drive_as(0, 1))
+                .load()
+                .unwrap();
+        } else {
+            library.load_into_drive(barcode, 0).unwrap();
+        }
         let device = if matches!(
             case,
             BodyCase::WorkerQueued
                 | BodyCase::WorkerSingleton(_)
                 | BodyCase::WorkerConditions
+                | BodyCase::CapacitySwap(_)
                 | BodyCase::WorkerRange
         ) {
             library.drive_as(0, 1)
@@ -2230,6 +2312,34 @@ async fn run_body_execution(case: BodyCase) {
         let import = start_target(&c, &serial, route, pool.id, 100, barcode, ("/", true)).await;
         project(&c, &import, 100, &spool, &proof).await;
         c.finish_tape_import(&import, 100, &proof).await.unwrap();
+        if let Some((uuid, index, xml)) = &alternate {
+            let expected = ExpectedIndex {
+                volume_uuid: *uuid,
+                generation: index.generation,
+                location: index.location,
+                sha256: index.sha256,
+            };
+            let path = root.join("alternate.sqlite");
+            ImportSpool::build(&xml[..], &path, expected).unwrap();
+            let spool = ImportSpool::open(&path, expected).unwrap();
+            let proof = TapeImportSource {
+                identity: spool.identity().clone(),
+                files: 0,
+                paths: spool.candidate_stats().entries,
+            };
+            let import = start_target(
+                &c,
+                &serial,
+                route,
+                pool.id,
+                100,
+                alternate_barcode,
+                ("/", true),
+            )
+            .await;
+            project(&c, &import, 100, &spool, &proof).await;
+            c.finish_tape_import(&import, 100, &proof).await.unwrap();
+        }
         let tr = c.db.create_trx().unwrap();
         let mut devices = vec![serial.clone(), drive.clone()];
         devices.sort();
@@ -2250,6 +2360,7 @@ async fn run_body_execution(case: BodyCase) {
                     case,
                     BodyCase::WorkerSingleton(_)
                         | BodyCase::WorkerConditions
+                        | BodyCase::CapacitySwap(_)
                         | BodyCase::WorkerRange
                 ) {
                     crate::tape::recall_density(0x5e)
@@ -2260,6 +2371,7 @@ async fn run_body_execution(case: BodyCase) {
                     case,
                     BodyCase::WorkerSingleton(_)
                         | BodyCase::WorkerConditions
+                        | BodyCase::CapacitySwap(_)
                         | BodyCase::WorkerRange
                 ) {
                     crate::tape::recall_density(0x5e)
@@ -2436,7 +2548,30 @@ async fn run_body_execution(case: BodyCase) {
             std::fs::remove_dir_all(root).unwrap();
             return;
         }
-        if let BodyCase::ExactShortProof(size, fault) = case {
+        if case == BodyCase::CapacitySelection {
+            assert!(
+                c.loaded_write_candidate(&serial, route, &drive, &pool)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            c.record_drive_write_space(&serial, route, epoch, head, 0, Confirmed(eod))
+                .await
+                .unwrap();
+            assert!(
+                c.loaded_write_candidate(&serial, route, &drive, &pool)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        }
+        if let Some((size, fault)) = match case {
+            BodyCase::ExactShortProof(size, fault) => Some((size, fault)),
+            BodyCase::CapacitySwap(_) => Some((512 << 10, None)),
+            _ => None,
+        } {
             use crate::managed_catalog::{
                 BodyAppendAdmission, DeferredManifestFormat, DeferredUploadDigests,
                 PreparedDeferredMember, prepare_active_file,
@@ -2445,6 +2580,18 @@ async fn run_body_execution(case: BodyCase) {
                 cdb::opcode,
                 onboarding_test_fixture::{Fault, FaultAction},
             };
+            if matches!(case, BodyCase::CapacitySwap(_)) {
+                c.record_drive_write_space(
+                    &serial,
+                    route,
+                    epoch,
+                    head,
+                    size as u64,
+                    Confirmed(eod),
+                )
+                .await
+                .unwrap();
+            }
             let data = vec![0x67; size];
             let spec = ActiveUploadSpec {
                 pool_id: pool.id,
@@ -2558,6 +2705,266 @@ async fn run_body_execution(case: BodyCase) {
                         vec![PublishOutcome::AlreadyApplied(1)]
                     );
                     drop(volume);
+                    if let BodyCase::CapacitySwap(fail) = case {
+                        drop(_lane);
+                        use crate::managed_catalog::{
+                            RecallCandidate, RecallCandidateKind, RecallPhase, RecallRequest,
+                            WriteRecall,
+                        };
+                        use crate::scsi::transport::ScsiTransport;
+                        use std::time::Duration;
+                        let target = alternate.as_ref().unwrap().0;
+                        let changer = DeviceClaim {
+                            node: 2,
+                            round: 102,
+                        };
+                        c.fence_test_changer(&serial, route, changer).await.unwrap();
+                        // Older persisted writer records retain the verified
+                        // debit without the separate per-volume observation.
+                        let tr = c.db.create_trx().unwrap();
+                        volume_write_binding::clear_capacity_observation_at(&tr, volume_id);
+                        tr.commit().await.unwrap();
+                        let request = RecallRequest {
+                            id: Uuid::new_v4(),
+                            pool: pool.id,
+                            volume: target,
+                            timeout: Duration::from_secs(30),
+                            yield_after: None,
+                            write: Some(WriteRecall {
+                                avoid_node: None,
+                                resume: None,
+                                member: None,
+                                upload: Some(Uuid::new_v4()),
+                                node_epoch: None,
+                                rotate_writer: true,
+                                capacity_required: Some(size as u64),
+                            }),
+                        };
+                        assert!(
+                            c.loaded_write_candidate(&serial, route, &drive, &pool)
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                        let recall = c
+                            .request_drive_recall(&serial, route, &request, &[&drive])
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        let robot_device = library.changer();
+                        let mut robot = crate::changer::commands::MediumChanger::new(&robot_device);
+                        let map = robot.load_address_map().unwrap().clone();
+                        let mounted = [barcode];
+                        let names = [drive.clone()];
+                        let (plan, _) = c
+                            .select_recall_plan(
+                                &serial,
+                                route,
+                                &recall,
+                                RecallCandidate {
+                                    map: &map,
+                                    drive: &drive,
+                                    density: crate::tape::recall_density(0x5e),
+                                    source: map.storage_start + 1,
+                                    destination: map.dt_start,
+                                    loaded: Some((
+                                        barcode,
+                                        map.storage_start,
+                                        device.element_media_identity(map.dt_start),
+                                    )),
+                                    mounted: &mounted,
+                                    other_drives: &names,
+                                    allow_writer: true,
+                                    kind: RecallCandidateKind::Load,
+                                },
+                            )
+                            .await
+                            .unwrap()
+                            .expect("capacity exhausted writer should be eligible");
+                        assert!(
+                            c.advance_drive_recall(
+                                &serial,
+                                route,
+                                changer,
+                                &recall,
+                                &RecallPhase::Offered { plan: plan.clone() }
+                            )
+                            .await
+                            .unwrap()
+                        );
+                        let offered = c
+                            .pending_drive_recall(&serial, route)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert!(
+                            c.start_recall_unthreading(
+                                &serial,
+                                route,
+                                owner.claim,
+                                &offered,
+                                &RecallPhase::Unthreading { plan: plan.clone() },
+                                Some(head)
+                            )
+                            .await
+                            .is_err()
+                        );
+                        let trace = device.fixture_command_log_handle();
+                        let before = trace.lock().unwrap().len();
+                        if fail {
+                            device.inject(Fault {
+                                opcode: opcode::WRITE_6,
+                                action: FaultAction::HostError(7),
+                                after: 0,
+                                remaining: 1,
+                            });
+                        }
+                        let c = std::sync::Arc::new(c);
+                        let result =
+                            Box::pin(crate::daemon::drive::fixture_capacity_recall_worker(
+                                crate::daemon::executor::DeviceCatalog {
+                                    catalog: c.clone(),
+                                    serial: serial.clone(),
+                                    route,
+                                    storage: Default::default(),
+                                },
+                                owner.clone(),
+                                epoch,
+                                crate::daemon::file_service::FileService::new(root.join("spool"))
+                                    .unwrap(),
+                                device,
+                            ))
+                            .await;
+                        let commands = trace.lock().unwrap().clone();
+                        let observed = c
+                            .pending_drive_recall(&serial, route)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(
+                            c.active_upload_result(&intent.request(), route)
+                                .await
+                                .unwrap(),
+                            Some(PublishOutcome::AlreadyApplied(1))
+                        );
+                        if fail {
+                            assert!(result.is_err());
+                            assert_eq!(observed, offered);
+                            assert!(!commands[before..].contains(&opcode::LOAD_UNLOAD));
+                            assert_eq!(
+                                c.observed_active_volume_index(&serial, volume_id)
+                                    .await
+                                    .unwrap(),
+                                head
+                            );
+                            let tr = c.db.create_trx().unwrap();
+                            assert!(
+                                volume_write_binding::require_settled_eviction(
+                                    &tr, &serial, volume_id, head
+                                )
+                                .await
+                                .is_err()
+                            );
+                        } else {
+                            result.unwrap();
+                            assert!(matches!(observed.phase, RecallPhase::Unthreaded { .. }));
+                            let final_index = c
+                                .observed_active_volume_index(&serial, volume_id)
+                                .await
+                                .unwrap();
+                            assert!(final_index.generation > head.generation);
+                            let unload = commands[before..]
+                                .iter()
+                                .position(|op| *op == opcode::LOAD_UNLOAD)
+                                .unwrap()
+                                + before;
+                            assert!(!commands[unload + 1..].contains(&opcode::WRITE_6));
+                            assert!(commands[before..unload].contains(&opcode::WRITE_6));
+                            assert!(commands[before..unload].contains(&opcode::WRITE_ATTRIBUTE));
+                            assert!(!final_index.incremental);
+                            let cart = library.cartridge(barcode).unwrap();
+                            assert_eq!(
+                                &cart.partitions[1].objects
+                                    [start.block as usize..start.block as usize + exact.len()],
+                                exact.as_slice(),
+                            );
+                            for partition in [0, 1] {
+                                let (_, bytes) = cart.mam.get(&(partition, 0x080c)).unwrap();
+                                let vci =
+                                    crate::ltfs::mam::VolumeCoherencyInfo::decode(bytes).unwrap();
+                                assert_eq!(
+                                    (vci.volume_uuid, vci.generation),
+                                    (volume_id, final_index.generation)
+                                );
+                                assert!(crate::ltfs::mam::vcr_matches(
+                                    &vci.vcr,
+                                    &cart.vcr.to_be_bytes()
+                                ));
+                            }
+
+                            let tr = c.db.create_trx().unwrap();
+                            assert!(
+                                active_volume::deferred_ip_debt_at(&tr, volume_id)
+                                    .await
+                                    .unwrap()
+                                    .is_none()
+                            );
+                            volume_write_binding::require_settled_eviction(
+                                &tr,
+                                &serial,
+                                volume_id,
+                                final_index,
+                            )
+                            .await
+                            .unwrap();
+                            let returning = RecallPhase::Returning {
+                                plan: plan.clone(),
+                                changer,
+                            };
+                            assert!(
+                                c.advance_drive_recall(
+                                    &serial, route, changer, &observed, &returning
+                                )
+                                .await
+                                .unwrap()
+                            );
+                            robot.move_medium(map.dt_start, map.storage_start).unwrap();
+                            let returned = c
+                                .pending_drive_recall(&serial, route)
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            assert!(
+                                c.advance_drive_recall(
+                                    &serial,
+                                    route,
+                                    changer,
+                                    &returned,
+                                    &RecallPhase::Accepted { plan: plan.clone() }
+                                )
+                                .await
+                                .unwrap()
+                            );
+                            assert!(
+                                c.appendable_pool_volumes(
+                                    &serial,
+                                    route,
+                                    &pool,
+                                    None,
+                                    None,
+                                    size as u64
+                                )
+                                .await
+                                .unwrap()
+                                .items
+                                .iter()
+                                .all(|(volume, _)| *volume != volume_id)
+                            );
+                            assert_eq!(library.loaded_barcode(0), None);
+                        }
+                        std::fs::remove_dir_all(root).unwrap();
+                        return;
+                    }
                     let recovered = c
                         .checkpoint_published_deferred_body(
                             &intent,

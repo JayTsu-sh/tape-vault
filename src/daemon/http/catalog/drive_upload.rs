@@ -101,6 +101,7 @@ async fn write_inner(
                 None,
                 intent.barcode.as_deref(),
                 Some(intent.operation_id),
+                intent.expected_size,
                 Duration::from_secs(600),
             )
             .await
@@ -204,10 +205,13 @@ async fn select_loaded<'a>(
         {
             continue;
         }
-        if intent
-            .barcode
-            .as_ref()
-            .is_some_and(|barcode| barcode != &candidate.barcode)
+        if candidate
+            .remaining
+            .is_some_and(|bytes| bytes < intent.expected_size)
+            || intent
+                .barcode
+                .as_ref()
+                .is_some_and(|barcode| barcode != &candidate.barcode)
             || !crate::daemon::scheduling::barcode_density(&candidate.barcode).is_some_and(
                 |density| candidate.densities & crate::daemon::drive::recall_density(density) != 0,
             )

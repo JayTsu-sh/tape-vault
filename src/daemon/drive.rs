@@ -1131,7 +1131,13 @@ impl Worker {
                     volume: eviction.volume,
                 });
                 let index = match self
-                    .verify_unload_source(active, eviction.volume, eviction.writer_epoch, mount)
+                    .verify_unload_source(
+                        active,
+                        permit,
+                        eviction.volume,
+                        eviction.writer_epoch,
+                        mount,
+                    )
                     .await
                 {
                     Ok(index) => index,
@@ -2596,6 +2602,38 @@ pub(crate) fn fixture_queued_deferred_writes(
     }
     let commands = trace.lock().unwrap().clone();
     commands
+}
+
+/// Drive one original recall through its normal worker turn on simulated media.
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) async fn fixture_capacity_recall_worker(
+    control: DeviceCatalog,
+    owner: DriveReadOwner,
+    epoch: u64,
+    files: Arc<FileService>,
+    raw: crate::scsi::onboarding_test_fixture::SimTransport,
+) -> Result<()> {
+    let permit = Arc::new(Permission::default());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
+        assert!(permit.renew(owner.claim.round, phase, deadline));
+    }
+    let device = GuardedTransport::new(Box::new(raw), permit.clone(), owner.claim.round);
+    let mut active = Worker::fenced_drive(owner.claim, None, device);
+    active.writer = Some(epoch);
+    active.owner = Some(owner.clone());
+    active.onboarding_confirmed = true;
+    Worker {
+        control,
+        drive: owner.drive,
+        node: owner.claim.node,
+        files,
+        events: mpsc::channel().0,
+        writable: true,
+        shared_ie: None,
+    }
+    .recall(&mut active, &permit)
+    .await
 }
 
 /// Exercise the actual native and S3 routers against a fenced simulated

@@ -13,6 +13,7 @@ pub(super) async fn dispatch_loaded_put(
     const DRIVE: &str = "x-tapers-write-drive";
     const ROUND: &str = "x-tapers-write-drive-round";
     const VOLUME: &str = "x-tapers-write-volume";
+    let required_bytes = super::write::upload_length(&req)?;
     let forwarded = req.headers().contains_key("x-tapers-forwarded");
     let policy = s
         .catalog
@@ -38,9 +39,13 @@ pub(super) async fn dispatch_loaded_put(
         else {
             continue;
         };
-        if !crate::daemon::scheduling::barcode_density(&candidate.barcode).is_some_and(|density| {
-            candidate.densities & crate::daemon::drive::recall_density(density) != 0
-        }) {
+        if candidate
+            .remaining
+            .is_some_and(|bytes| bytes < required_bytes)
+            || !crate::daemon::scheduling::barcode_density(&candidate.barcode).is_some_and(
+                |density| candidate.densities & crate::daemon::drive::recall_density(density) != 0,
+            )
+        {
             continue;
         }
         let status = drive
@@ -90,6 +95,7 @@ pub(super) async fn dispatch_loaded_put(
                 avoid_node,
                 None,
                 None,
+                required_bytes,
                 s.gateway.wait_timeout,
             ),
         )
@@ -120,9 +126,13 @@ pub(super) async fn dispatch_loaded_put(
             (drive, owner, barcode, local)
         }
         None => {
-            let (drive, candidate, local) = second
-                .or(primary)
-                .ok_or_else(|| unavailable("池内暂无可用写驱和追加卷"))?;
+            let (drive, candidate, local) = second.or(primary).ok_or_else(|| {
+                if forwarded {
+                    unavailable("池内暂无可用写驱和追加卷")
+                } else {
+                    S3Error::new(503, "SlowDown", "池内暂无可用写驱和追加卷")
+                }
+            })?;
             (
                 *drive,
                 candidate.owner.clone(),
