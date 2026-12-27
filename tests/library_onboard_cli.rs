@@ -102,6 +102,10 @@ fn cli_discover_displays_pr_status_alongside_onboarding_status() {
                 "holder_type": 3
             }]
         }],
+        "visible_changers": [
+            {"changer_serial": "IBM-02", "managed": true},
+            {"changer_serial": "IBM-03", "managed": false}
+        ],
         "node_errors": []
     });
     let (address, _, task) = serve_sequence(vec![(200, report.to_string())]);
@@ -115,6 +119,9 @@ fn cli_discover_displays_pr_status_alongside_onboarding_status() {
             row.contains("reserved(IBM-01,type=0x03)") && row.contains("纳管受阻")
         })
     );
+    let row = |serial: &str| table.lines().find(|line| line.starts_with(serial)).unwrap();
+    assert_eq!(row("IBM-02").matches("已纳管").count(), 2, "{table}");
+    assert!(row("IBM-03").contains("unknown"), "{table}");
 }
 
 #[test]

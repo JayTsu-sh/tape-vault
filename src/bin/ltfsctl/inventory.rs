@@ -301,8 +301,9 @@ fn discovery_row(
             }
         }
     }
+    let managed = visible.and_then(|visible| visible["managed"].as_bool());
     let status = match (
-        visible.and_then(|visible| visible["managed"].as_bool()),
+        managed,
         candidate.and_then(|candidate| candidate["eligible"].as_bool()),
     ) {
         (Some(true), _) => "已纳管",
@@ -333,10 +334,10 @@ fn discovery_row(
         } else {
             ports.into_iter().collect::<Vec<_>>().join(",")
         },
-        if candidate.is_none() && visible.is_some() {
-            "unknown".into()
-        } else {
-            field(format_pr_summary)
+        match (managed, candidate) {
+            (Some(true), _) => "已纳管".into(),
+            (_, None) if visible.is_some() => "unknown".into(),
+            _ => field(format_pr_summary),
         },
         status.into(),
         if visible.is_some_and(|visible| visible["serial_conflict"].as_bool() == Some(true)) {
