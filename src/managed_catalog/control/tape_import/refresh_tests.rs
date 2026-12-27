@@ -7512,6 +7512,89 @@ async fn run_body_execution(case: BodyCase) {
                 );
                 assert_eq!(visible.unwrap().1, [member_count; 4]);
                 assert_eq!(old_snapshot.unwrap().1, [0; 4]);
+                // A missing or changed claim of another member must
+                // invalidate the whole original group, not just that member.
+                for key in c.fixture_directory_original_claim_keys(&intents[2]) {
+                    let tr = c.db.create_trx().unwrap();
+                    let saved = tr.get(&key, false).await.unwrap().unwrap().to_vec();
+                    drop(tr);
+                    for value in [None, Some(b"changed original claim".as_slice())] {
+                        let tr = c.db.create_trx().unwrap();
+                        if let Some(value) = value {
+                            tr.set(&key, value);
+                        } else {
+                            tr.clear(&key);
+                        }
+                        tr.commit().await.unwrap();
+                        assert!(
+                            c.fixture_directory_overlay_snapshot(
+                                leader,
+                                &intents[..1],
+                                &paths[..1],
+                                &root_path,
+                                route,
+                                &owner,
+                                None,
+                            )
+                            .await
+                            .is_err()
+                        );
+                        let tr = c.db.create_trx().unwrap();
+                        tr.set(&key, &saved);
+                        tr.commit().await.unwrap();
+                    }
+                }
+                // The shared proof remains group-wide even when the caller
+                // asks for only an unaffected sibling's result.
+                c.fixture_toggle_deferred_digest_page(&intents[2])
+                    .await
+                    .unwrap();
+                assert!(
+                    c.fixture_directory_overlay_snapshot(
+                        leader,
+                        &intents[..1],
+                        &paths[..1],
+                        &root_path,
+                        route,
+                        &owner,
+                        None,
+                    )
+                    .await
+                    .is_err()
+                );
+                c.fixture_toggle_deferred_digest_page(&intents[2])
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    c.fixture_directory_overlay_snapshot(
+                        leader,
+                        &intents[..1],
+                        &paths[..1],
+                        &root_path,
+                        route,
+                        &owner,
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                    .1,
+                    [1; 4]
+                );
+                let mut unrelated = intents[0].clone();
+                unrelated.operation_id = Uuid::new_v4();
+                assert!(
+                    c.fixture_directory_overlay_snapshot(
+                        leader,
+                        &[unrelated],
+                        &paths[..1],
+                        &root_path,
+                        route,
+                        &owner,
+                        None,
+                    )
+                    .await
+                    .is_err()
+                );
                 let first = c.fixture_directory_overlay_page_key(leader, 2);
                 let second = c.fixture_directory_overlay_page_key(leader, 3);
                 let tr = c.db.create_trx().unwrap();
@@ -7539,7 +7622,13 @@ async fn run_body_execution(case: BodyCase) {
                     tr.commit().await.unwrap();
                     assert!(
                         c.fixture_directory_overlay_snapshot(
-                            leader, &intents, &paths, &root_path, route, &owner, None,
+                            leader,
+                            &intents[..1],
+                            &paths[..1],
+                            &root_path,
+                            route,
+                            &owner,
+                            None,
                         )
                         .await
                         .is_err()
@@ -7749,12 +7838,11 @@ async fn run_body_execution(case: BodyCase) {
                         .await
                         .unwrap();
                     assert_eq!(visible, [member_count; 4]);
-                    let tr = c.db.create_trx().unwrap();
-                    let before_switch = tr.get_read_version().await.unwrap();
-                    drop(tr);
+                    let mut pinned = None;
                     assert!(
-                        matches!(materializer.fixture_finish_directory_materialization(leader, route, takeover, takeover_key, true).await, Err(CatalogError::Client(error)) if error.code() == 1021)
+                        matches!(materializer.fixture_finish_directory_materialization_pinned(leader, route, takeover, takeover_key, true, &mut pinned).await, Err(CatalogError::Client(error)) if error.code() == 1021)
                     );
+                    let (before_switch, pinned_since) = pinned.unwrap();
                     let completed = c
                         .fixture_directory_materialization_state(leader)
                         .await
@@ -7767,17 +7855,13 @@ async fn run_body_execution(case: BodyCase) {
                     let recovered =
                         ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap()))
                             .unwrap();
-                    // The same original receipt and read source resolve from
-                    // either the pinned staged version or completed shadow.
-                    // All members were checked immediately before the
-                    // switch. Sample the pinned older view after completion:
-                    // even a single receipt authenticates the entire original
-                    // group. Stay within the FDB read-version lifetime.
+                    // The entire original group must remain visible at the
+                    // precise pre-switch read version after completion.
                     let pinned_view = c
                         .fixture_directory_overlay_snapshot(
                             leader,
-                            &intents[..1],
-                            &paths[..1],
+                            &intents,
+                            &paths,
                             &root_path,
                             route,
                             &owner,
@@ -7785,7 +7869,11 @@ async fn run_body_execution(case: BodyCase) {
                         )
                         .await
                         .unwrap();
-                    assert_eq!(pinned_view.1, [1; 4]);
+                    assert_eq!(pinned_view.0, before_switch);
+                    assert_eq!(pinned_view.1, [member_count; 4]);
+                    let read_age = pinned_since.elapsed();
+                    eprintln!("paged pinned old snapshot age_ms={}", read_age.as_millis());
+                    assert!(read_age < std::time::Duration::from_secs(5));
                     let new_view = recovered
                         .fixture_directory_overlay_snapshot(
                             leader, &intents, &paths, &root_path, route, &owner, None,
@@ -7819,7 +7907,13 @@ async fn run_body_execution(case: BodyCase) {
                     assert!(
                         recovered
                             .fixture_directory_overlay_snapshot(
-                                leader, &intents, &paths, &root_path, route, &owner, None
+                                leader,
+                                &intents[1..2],
+                                &paths[1..2],
+                                &root_path,
+                                route,
+                                &owner,
+                                None
                             )
                             .await
                             .is_err()

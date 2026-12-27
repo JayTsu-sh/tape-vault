@@ -372,6 +372,8 @@ pub(super) async fn require_published_at(
     ns: Uuid,
     live_window: Option<RequestWindow>,
 ) -> Result<()> {
+    #[cfg(test)]
+    super::debt::directory_overlay::count_member_validation();
     let source = DeferredBodySource::from_evidence(evidence, debt)?;
     let copy = source.copy()?;
     if tr

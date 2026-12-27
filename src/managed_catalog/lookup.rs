@@ -2545,6 +2545,33 @@ mod tests {
 
 #[cfg(all(test, feature = "fdb"))]
 impl ManagedCatalog {
+    pub(super) async fn fixture_projected_metadata_at(
+        tr: &Transaction,
+        namespace: Uuid,
+        serial: &str,
+        path: &[u8],
+    ) -> Result<Option<ResolvedPath>> {
+        Self::active_metadata_at(tr, namespace, serial, path_components(path)?).await
+    }
+
+    pub(super) async fn fixture_projected_source_at(
+        tr: &Transaction,
+        namespace: Uuid,
+        serial: &str,
+        path: &[u8],
+        fence: ReadCatalogFence<'_>,
+    ) -> Result<Option<ActiveReadSource>> {
+        Self::active_read_source_at(
+            tr,
+            namespace,
+            serial,
+            path,
+            path_components(path)?,
+            Some(fence),
+        )
+        .await
+    }
+
     pub(in crate::managed_catalog) async fn fixture_directory_overlay_snapshot(
         &self,
         leader: &physical::ActiveFileIntent,
@@ -2555,7 +2582,49 @@ impl ManagedCatalog {
         owner: &DriveReadOwner,
         read_version: Option<i64>,
     ) -> Result<(i64, [usize; 4])> {
-        let tr = self.db.create_trx()?;
+        let started = std::time::Instant::now();
+        let (result, validations) = reservation::directory_overlay::measure_snapshot(
+            self.fixture_directory_overlay_snapshot_inner(
+                leader,
+                intents,
+                paths,
+                root,
+                route,
+                owner,
+                read_version,
+            ),
+        )
+        .await;
+        let result = result?;
+        if result.1[3] != 0 && intents.len() == 17 {
+            assert_eq!(
+                validations,
+                [1, 17],
+                "single group validation for all 17 results"
+            );
+            eprintln!(
+                "paged snapshot: version={} pinned={} elapsed_ms={} group_loads={} member_validations={}",
+                result.0,
+                read_version.is_some(),
+                started.elapsed().as_millis(),
+                validations[0],
+                validations[1]
+            );
+        }
+        Ok(result)
+    }
+
+    async fn fixture_directory_overlay_snapshot_inner(
+        &self,
+        leader: &physical::ActiveFileIntent,
+        intents: &[physical::ActiveFileIntent],
+        paths: &[Vec<u8>],
+        root: &[u8],
+        route: ActiveLibraryRoute,
+        owner: &DriveReadOwner,
+        read_version: Option<i64>,
+    ) -> Result<(i64, [usize; 4])> {
+        let mut tr = self.db.create_trx()?;
         if let Some(version) = read_version {
             tr.set_read_version(version);
         }
@@ -2566,24 +2635,20 @@ impl ManagedCatalog {
         if namespace != leader.namespace || intents.len() != paths.len() {
             return Err(CatalogError::Invalid("实验分页目录读范围不同"));
         }
-        reservation::directory_overlay::project_at(&tr, leader).await?;
+        let projection = reservation::directory_overlay::project_at(&mut tr, leader).await?;
         let mut counts = [0; 4];
         {
             use futures_util::{StreamExt, stream};
-            let tr = &tr;
-            // Result replay authenticates the full original group for every
-            // request. Keep all lookups at this one pinned read version, but
-            // bound concurrent independent read futures to avoid holding the
-            // read version across a serial chain of group revalidations.
+            let projection = &projection;
+            // Every result rechecks its exact request and receipt using the
+            // full group proof already authenticated in this transaction.
             let mut pending = stream::iter(intents.iter().zip(paths))
                 .map(|(intent, path)| async move {
                     let request = intent.request();
                     let (metadata, source, (result, _)) = tokio::try_join!(
-                        Self::active_metadata_at(tr, namespace, serial, path_components(path)?),
-                        Self::active_read_source_at(
-                            tr, namespace, serial, path, path_components(path)?, Some(fence),
-                        ),
-                        Self::original_result_at(tr, &request, route),
+                        projection.metadata(namespace, serial, path),
+                        projection.source(namespace, serial, path, fence),
+                        projection.result(&request, route),
                     )?;
                     if let Some(ref metadata) = metadata {
                         if !matches!(metadata, ResolvedPath::File { id, head, copy, .. } if *id == intent.file_id && head.version == 1 && head.size == intent.expected_size && copy.content_digest == intent.expected_digest) {
@@ -2613,18 +2678,14 @@ impl ManagedCatalog {
                 counts[3] += terminal;
             }
         }
-        let Some(ResolvedPath::Directory { id, .. }) =
-            resolve_active_path_at_mode(&tr, namespace, path_components(root)?, false).await?
-        else {
-            return Err(CatalogError::Incomplete);
-        };
-        let visible = list_active_children_at(&tr, namespace, id, None, 100).await?;
+        let visible = projection.children(namespace, root).await?;
         counts[2] = visible
             .items
             .iter()
             .filter(|child| intents.iter().any(|intent| child.name == intent.name))
             .count();
         // Deliberately drop the RYW projection transaction, never commit it.
+        drop(projection);
         drop(tr);
         Ok((version, counts))
     }

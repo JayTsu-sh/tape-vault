@@ -191,6 +191,43 @@ pub(super) async fn require_no_orphan_at(
     Ok(())
 }
 
+async fn prepare_finish_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    reservation: crate::scsi::reservation::ReservationKey,
+) -> Result<()> {
+    let plan = prepare_at(tr, leader, route, epoch, reservation).await?;
+    require_marker_at(tr, leader, &plan).await?;
+    let staged = Plan::staged_at(tr, leader)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    if let Some(done) = completed_at(tr, leader, &staged).await? {
+        if done.root != plan.root || done.pages != plan.pages {
+            return Err(CatalogError::Corrupt("实验分页目录物化原终态不同"));
+        }
+        return Ok(());
+    }
+    if staged.root != plan.root
+        || staged.pages != plan.pages
+        || progress_at(tr, leader, &plan).await? != plan.pages.len()
+    {
+        return Err(CatalogError::Incomplete);
+    }
+    let materialized = materialized_plan_at(tr, leader, &plan.root).await?;
+    if materialized.pages != plan.pages {
+        return Err(CatalogError::Corrupt("实验分页目录原物化内容不同"));
+    }
+    // Only the experimental staged page values are retired.
+    // Original root, publication marker, progress, and immutable
+    // shadow canonical rows remain the durable authority.
+    tr.set(&complete_key(leader), &complete_value(leader, &plan.root));
+    let prefix = page_prefix(leader);
+    tr.clear_range(&prefix, &prefix_end(&prefix));
+    Ok(())
+}
+
 impl ManagedCatalog {
     pub(in crate::managed_catalog) async fn fixture_directory_materialization_state(
         &self,
@@ -326,40 +363,39 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 tr.set_option(foundationdb::options::TransactionOption::Timeout(4000))?;
                 tr.set_option(foundationdb::options::TransactionOption::RetryLimit(3))?;
-                let result = async {
-                    let plan = prepare_at(&tr, leader, route, epoch, reservation).await?;
-                    require_marker_at(&tr, leader, &plan).await?;
-                    let staged = Plan::staged_at(&tr, leader)
-                        .await?
-                        .ok_or(CatalogError::Incomplete)?;
-                    if let Some(done) = completed_at(&tr, leader, &staged).await? {
-                        if done.root != plan.root || done.pages != plan.pages {
-                            return Err(CatalogError::Corrupt("实验分页目录物化原终态不同"));
-                        }
-                        return Ok(());
-                    }
-                    if staged.root != plan.root
-                        || staged.pages != plan.pages
-                        || progress_at(&tr, leader, &plan).await? != plan.pages.len()
-                    {
-                        return Err(CatalogError::Incomplete);
-                    }
-                    let materialized = materialized_plan_at(&tr, leader, &plan.root).await?;
-                    if materialized.pages != plan.pages {
-                        return Err(CatalogError::Corrupt("实验分页目录原物化内容不同"));
-                    }
-                    // Only the experimental staged page values are retired.
-                    // Original root, publication marker, progress, and immutable
-                    // shadow canonical rows remain the durable authority.
-                    tr.set(&complete_key(leader), &complete_value(leader, &plan.root));
-                    let prefix = page_prefix(leader);
-                    tr.clear_range(&prefix, &prefix_end(&prefix));
-                    Ok(())
-                }
-                .await;
+                let result = prepare_finish_at(&tr, leader, route, epoch, reservation).await;
                 requests::retry_result(result)
             })
             .await??;
+        if lose_reply {
+            return Err(CatalogError::Client(foundationdb::FdbError::from_code(
+                1021,
+            )));
+        }
+        Ok(())
+    }
+
+    /// Single-attempt test seam: acquire the pre-switch read version only
+    /// after the expensive final validation, immediately before committing.
+    pub(in crate::managed_catalog) async fn fixture_finish_directory_materialization_pinned(
+        &self,
+        leader: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: crate::scsi::reservation::ReservationKey,
+        lose_reply: bool,
+        pinned: &mut Option<(i64, std::time::Instant)>,
+    ) -> Result<()> {
+        let tr = self.db.create_trx()?;
+        tr.set_option(foundationdb::options::TransactionOption::Timeout(4000))?;
+        tr.set_option(foundationdb::options::TransactionOption::RetryLimit(3))?;
+        prepare_finish_at(&tr, leader, route, epoch, reservation).await?;
+        let old = self.db.create_trx()?;
+        let started = std::time::Instant::now();
+        let version = old.get_read_version().await?;
+        drop(old);
+        *pinned = Some((version, started));
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
         if lose_reply {
             return Err(CatalogError::Client(foundationdb::FdbError::from_code(
                 1021,

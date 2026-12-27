@@ -1275,6 +1275,8 @@ pub(super) async fn load_ordered_group_with_frontier(
     tr: &Transaction,
     leader: &ActiveFileIntent,
 ) -> Result<Option<(Vec<(DurableBodyEvidence, IndexDebt)>, bool)>> {
+    #[cfg(test)]
+    directory_overlay::count_group_load();
     let key = group_key(leader);
     let Some((mut manifest, pages)) = paged_manifest::read_group_at(tr, &key).await? else {
         let member = IndexDebt::load_at(tr, leader).await?;

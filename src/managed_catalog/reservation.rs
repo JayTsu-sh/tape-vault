@@ -735,15 +735,28 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
     ) -> Result<Option<PublishOutcome>> {
         let tr = self.db.create_trx()?;
-        Ok(Self::original_result_at(&tr, intent, route).await?.0)
+        Ok(Self::original_result_at(
+            &tr,
+            intent,
+            route,
+            #[cfg(test)]
+            None,
+        )
+        .await?
+        .0)
     }
 
     pub(super) async fn original_result_at(
         tr: &Transaction,
         intent: &ActiveFileRequest,
         route: ActiveLibraryRoute,
+        #[cfg(test)] projection: Option<&directory_overlay::VerifiedReadGroup<'_>>,
     ) -> Result<(Option<PublishOutcome>, bool)> {
         intent.validate()?;
+        #[cfg(test)]
+        if let Some(group) = projection {
+            group.require_request(tr, route, intent)?;
+        }
         let namespace =
             routing::require_expected_active_namespace(tr, &intent.library_serial, Some(route))
                 .await?;
@@ -771,7 +784,15 @@ impl ManagedCatalog {
         if let (Some(bytes), Some(PublishOutcome::AlreadyApplied(version))) =
             (terminal.as_deref(), result)
         {
-            Box::pin(upload_receipts::retained_at(tr, intent, bytes, version)).await?;
+            Box::pin(upload_receipts::retained_at(
+                tr,
+                intent,
+                bytes,
+                version,
+                #[cfg(test)]
+                projection.map(|group| (route, group)),
+            ))
+            .await?;
         }
         Ok((result, intent.request_epoch == window.accepting))
     }
@@ -785,7 +806,14 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
     ) -> Result<ActiveUploadProgress> {
         let tr = self.db.create_trx()?;
-        let (result, accepting) = Self::original_result_at(&tr, request, route).await?;
+        let (result, accepting) = Self::original_result_at(
+            &tr,
+            request,
+            route,
+            #[cfg(test)]
+            None,
+        )
+        .await?;
         if let Some(outcome) = result {
             return Ok(ActiveUploadProgress::Terminal(outcome));
         }

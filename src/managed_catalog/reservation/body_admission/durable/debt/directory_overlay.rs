@@ -5,6 +5,40 @@
 use super::*;
 mod materialization;
 type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
+// Measure the actual proof entry points only in the scoped test snapshot.
+// Independent test tasks cannot contribute to another snapshot's counts.
+tokio::task_local! {
+    static VALIDATION_COUNTS: std::cell::Cell<[usize; 2]>;
+}
+
+fn count_snapshot_validation(index: usize) {
+    let _ = VALIDATION_COUNTS.try_with(|counts| {
+        let mut value = counts.get();
+        value[index] += 1;
+        counts.set(value);
+    });
+}
+
+pub(super) fn count_group_load() {
+    count_snapshot_validation(0);
+}
+
+pub(in crate::managed_catalog) fn count_member_validation() {
+    count_snapshot_validation(1);
+}
+
+pub(in crate::managed_catalog) async fn measure_snapshot<T>(
+    future: impl std::future::Future<Output = T>,
+) -> (T, [usize; 2]) {
+    VALIDATION_COUNTS
+        .scope(std::cell::Cell::new([0; 2]), async {
+            let result = future.await;
+            (result, VALIDATION_COUNTS.with(std::cell::Cell::get))
+        })
+        .await
+}
+
 const SUBTYPE: u8 = 24;
 const MAX_PAGE_BYTES: usize = 64 * 1024;
 const MAX_MEMBER_ROWS: usize = 16;
@@ -211,6 +245,19 @@ async fn prepare_at(
 }
 
 impl ManagedCatalog {
+    pub(in crate::managed_catalog) fn fixture_directory_original_claim_keys(
+        &self,
+        original: &ActiveFileIntent,
+    ) -> [Vec<u8>; 5] {
+        [
+            reservation_key(original),
+            path_key(original),
+            file_key(original),
+            volume_key(original),
+            super::super::super::record_key(original),
+        ]
+    }
+
     pub(in crate::managed_catalog) fn fixture_directory_overlay_page_key(
         &self,
         leader: &ActiveFileIntent,
@@ -345,16 +392,189 @@ impl ManagedCatalog {
     }
 }
 
+/// Authenticated only after all original projected rows have been installed.
+/// It refers to one exact RYW transaction, never another transaction at the
+/// same numeric read version. Only the read-only fixture receives this token.
+pub(in crate::managed_catalog) struct VerifiedReadGroup<'tx> {
+    transaction: &'tx Transaction,
+    route: ActiveLibraryRoute,
+    members: Vec<(DurableBodyEvidence, IndexDebt)>,
+    positions: std::collections::BTreeMap<(u64, Uuid), usize>,
+}
+
+impl<'tx> VerifiedReadGroup<'tx> {
+    async fn verify(
+        transaction: &'tx Transaction,
+        members: Vec<(DurableBodyEvidence, IndexDebt)>,
+    ) -> Result<Self> {
+        let first = &members.first().ok_or(CatalogError::Incomplete)?.0.admission;
+        let route = first.route;
+        let namespace = first.original.namespace;
+        let admissions = members
+            .iter()
+            .map(|(proof, _)| &proof.admission)
+            .collect::<Vec<_>>();
+        // This checks *all* original Q/path/file/volume claims as well as the
+        // membership and exact physical ranges. It is stronger than the
+        // generic per-member live-admission membership check.
+        super::super::super::require_exact_group_at(transaction, &admissions).await?;
+        let window = requests::window(transaction, namespace).await?;
+        {
+            use futures_util::{StreamExt, TryStreamExt, stream};
+            stream::iter(members.iter())
+                .map(|(proof, debt)| {
+                    super::super::checkpoint::require_published_at(
+                        transaction,
+                        proof,
+                        debt,
+                        namespace,
+                        Some(window),
+                    )
+                })
+                .buffered(8)
+                .try_for_each(|()| async { Ok(()) })
+                .await?;
+        }
+        let positions: std::collections::BTreeMap<_, _> = members
+            .iter()
+            .enumerate()
+            .map(|(ordinal, (proof, _))| {
+                let original = &proof.admission.original;
+                ((original.request_epoch, original.operation_id), ordinal)
+            })
+            .collect();
+        if positions.len() != members.len() {
+            return Err(CatalogError::Corrupt("实验分页目录原组成员身份重复"));
+        }
+        Ok(Self {
+            transaction,
+            route,
+            members,
+            positions,
+        })
+    }
+
+    fn member(
+        &self,
+        transaction: &Transaction,
+        route: ActiveLibraryRoute,
+        request: &ActiveFileRequest,
+    ) -> Result<&DurableBodyEvidence> {
+        if !std::ptr::eq(self.transaction, transaction) || self.route != route {
+            return Err(CatalogError::Corrupt("实验分页目录复用原组读版本不同"));
+        }
+        let ordinal = self
+            .positions
+            .get(&(request.request_epoch, request.operation_id))
+            .ok_or(CatalogError::Corrupt("实验分页目录结果不属于原组"))?;
+        let proof = &self.members[*ordinal].0;
+        if proof.admission.original.request() != *request {
+            return Err(CatalogError::Corrupt("实验分页目录请求与原组成员不同"));
+        }
+        Ok(proof)
+    }
+
+    pub(in crate::managed_catalog) fn require_request(
+        &self,
+        transaction: &Transaction,
+        route: ActiveLibraryRoute,
+        request: &ActiveFileRequest,
+    ) -> Result<()> {
+        self.member(transaction, route, request).map(|_| ())
+    }
+
+    pub(in crate::managed_catalog) fn require_member(
+        &self,
+        transaction: &Transaction,
+        route: ActiveLibraryRoute,
+        request: &ActiveFileRequest,
+        receipt: &CommitReceipt,
+    ) -> Result<()> {
+        if self.member(transaction, route, request)?.receipt != *receipt {
+            return Err(CatalogError::Corrupt("实验分页目录结果与原组成员不同"));
+        }
+        Ok(())
+    }
+}
+
+/// Keep an exclusive borrow of the original transaction for the entire
+/// read phase. Only read methods are exposed; no raw transaction or group
+/// proof escapes, and the caller cannot mutate/reset it until this is dropped.
+pub(in crate::managed_catalog) struct ProjectedRead<'tx> {
+    transaction: &'tx Transaction,
+    group: Option<VerifiedReadGroup<'tx>>,
+}
+
+impl ProjectedRead<'_> {
+    pub(in crate::managed_catalog) async fn metadata(
+        &self,
+        namespace: Uuid,
+        serial: &str,
+        path: &[u8],
+    ) -> Result<Option<ResolvedPath>> {
+        ManagedCatalog::fixture_projected_metadata_at(self.transaction, namespace, serial, path)
+            .await
+    }
+
+    pub(in crate::managed_catalog) async fn source(
+        &self,
+        namespace: Uuid,
+        serial: &str,
+        path: &[u8],
+        fence: ReadCatalogFence<'_>,
+    ) -> Result<Option<ActiveReadSource>> {
+        ManagedCatalog::fixture_projected_source_at(
+            self.transaction,
+            namespace,
+            serial,
+            path,
+            fence,
+        )
+        .await
+    }
+
+    pub(in crate::managed_catalog) async fn result(
+        &self,
+        request: &ActiveFileRequest,
+        route: ActiveLibraryRoute,
+    ) -> Result<(Option<PublishOutcome>, bool)> {
+        ManagedCatalog::original_result_at(self.transaction, request, route, self.group.as_ref())
+            .await
+    }
+
+    pub(in crate::managed_catalog) async fn children(
+        &self,
+        namespace: Uuid,
+        root: &[u8],
+    ) -> Result<Page<Child>> {
+        let Some(ResolvedPath::Directory { id, .. }) = lookup::resolve_active_path_at_mode(
+            self.transaction,
+            namespace,
+            lookup::path_components(root)?,
+            false,
+        )
+        .await?
+        else {
+            return Err(CatalogError::Incomplete);
+        };
+        lookup::list_active_children_at(self.transaction, namespace, id, None, 100).await
+    }
+}
+
 /// Only the isolated snapshot resolver calls this. Its transaction is never
 /// committed. Both the marker and its entire immutable bounded page chain
 /// are selected at that transaction's read version.
-pub(in crate::managed_catalog) async fn project_at(
-    tr: &Transaction,
+pub(in crate::managed_catalog) async fn project_at<'tx>(
+    tr: &'tx mut Transaction,
     leader: &ActiveFileIntent,
-) -> Result<()> {
+) -> Result<ProjectedRead<'tx>> {
+    let tr = &*tr;
     let Some(marker) = tr.get(&marker_key(leader), false).await? else {
         materialization::require_no_orphan_at(tr, leader).await?;
-        return Ok(());
+        return Ok(ProjectedRead {
+            transaction: tr,
+            group: None,
+        });
     };
     let staged = Plan::staged_at(tr, leader)
         .await?
@@ -397,5 +617,9 @@ pub(in crate::managed_catalog) async fn project_at(
     for (key, value) in &rows {
         tr.set(key, value);
     }
-    Ok(())
+    let group = VerifiedReadGroup::verify(tr, members).await?;
+    Ok(ProjectedRead {
+        transaction: tr,
+        group: Some(group),
+    })
 }

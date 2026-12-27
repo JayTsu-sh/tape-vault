@@ -225,6 +225,10 @@ pub(super) async fn retained_at(
     intent: &ActiveFileRequest,
     terminal: &[u8],
     version: u64,
+    #[cfg(test)] projection: Option<(
+        ActiveLibraryRoute,
+        &reservation::directory_overlay::VerifiedReadGroup<'_>,
+    )>,
 ) -> Result<(Record, CommitReceipt)> {
     let namespace = intent.namespace;
     let raw = tr
@@ -240,6 +244,14 @@ pub(super) async fn retained_at(
         || receipt.expected_version.unwrap_or(0).checked_add(1) != Some(version)
     {
         return Err(CatalogError::Corrupt("原上传回执与终态不一致"));
+    }
+    #[cfg(test)]
+    if let Some((route, group)) = projection {
+        if terminal.first() != Some(&2) {
+            return Err(CatalogError::Corrupt("实验分页目录原终态类型不同"));
+        }
+        group.require_member(tr, route, intent, &receipt)?;
+        return Ok((record, receipt));
     }
     #[cfg(feature = "fdb")]
     if terminal.first() == Some(&2) {
@@ -296,7 +308,15 @@ impl ManagedCatalog {
             result => return Ok(UploadReceiptOutcome::Rejected(result)),
         };
         let key = record_key(namespace, intent.request_epoch, intent.operation_id);
-        let (record, receipt) = retained_at(&tr, intent, &terminal, version).await?;
+        let (record, receipt) = retained_at(
+            &tr,
+            intent,
+            &terminal,
+            version,
+            #[cfg(test)]
+            None,
+        )
+        .await?;
         if record.attributes_len as usize > max_attributes_bytes {
             return Err(CatalogError::Invalid("原上传属性超过读取预算"));
         }
