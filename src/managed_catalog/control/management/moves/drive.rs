@@ -1,9 +1,13 @@
 //! Independently fenced source drive for an explicit move.
-use super::{plan::DriveUnload, *};
+use super::{
+    plan::{DriveUnload, UnloadCheck},
+    *,
+};
 use crate::managed_catalog::drive_ownership::{
     DriveReadOwner, Phase, Record, current, owner_key, store,
 };
 use crate::scsi::transport::DriveMountGeneration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
 pub(crate) enum UnloadAdmission {
@@ -13,6 +17,23 @@ pub(crate) enum UnloadAdmission {
     Dispatch,
     RecheckUnassigned,
     AcknowledgePreflightExit,
+}
+
+pub(crate) enum UnloadAdmissionOutcome {
+    Pending,
+    Accepted,
+    UnassignedFreshFor(Duration),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct UnloadInventorySample {
+    started: Instant,
+    version: i64,
+}
+
+pub(crate) enum UnloadObservation {
+    SharedIe(MovePhase, Uuid),
+    UnassignedHome(Uuid, UnloadInventorySample),
 }
 
 impl MoveExecution {
@@ -375,7 +396,8 @@ impl ManagedCatalog {
             _ => return Err(CatalogError::OwnerFenced),
         };
         let drive_return = shared_ie::drive_return_binding_at(&tr, serial, &request).await?;
-        let requires_preflight = drive_return.is_some() || record.phase == Phase::UnassignedLoaded;
+        let unassigned = drive_return.is_none() && record.phase == Phase::UnassignedLoaded;
+        let requires_preflight = drive_return.is_some() || unassigned;
         // While the same worker still owns the unsent command, poll only the
         // persisted prerequisites. A successor must still reconcile the intent.
         let waiting_for_home = execution.waiting_for_home()
@@ -396,7 +418,7 @@ impl ManagedCatalog {
             requires_preflight,
             verified: execution
                 .unload_check
-                .and_then(|check| check.current_owner(version))
+                .and_then(|check| check.fresh_owner(version, unassigned))
                 .is_some(),
             stop_preflight: execution.stopping_preflight(),
             waiting_for_home,
@@ -419,7 +441,8 @@ impl ManagedCatalog {
         identity: (Uuid, Uuid),
         admission: UnloadAdmission,
         generation: Option<DriveMountGeneration>,
-    ) -> Result<bool> {
+    ) -> Result<UnloadAdmissionOutcome> {
+        use UnloadAdmissionOutcome::*;
         let (drive, claim) = owner;
         let (operation, command) = identity;
         self.db
@@ -432,12 +455,12 @@ impl ManagedCatalog {
                                 .await?
                                 .filter(|(request, _, _)| request.operation() == operation)
                         else {
-                            return Ok(false);
+                            return Ok(Pending);
                         };
                         if execution.unload_rejection.is_some()
                             || execution.plan.is_direct_drive_export()
                         {
-                            return Ok(false);
+                            return Ok(Pending);
                         }
                         let version = tr.get_read_version().await?;
                         if matches!(admission, UnloadAdmission::AcknowledgePreflightExit) {
@@ -451,14 +474,14 @@ impl ManagedCatalog {
                                 execution.unload_check = None;
                                 save(&tr, &request, &mut task, &execution).await?;
                             }
-                            return Ok(false);
+                            return Ok(Pending);
                         }
                         let binding =
                             shared_ie::drive_return_binding_at(&tr, serial, &request).await?;
                         if let Some(binding) = &binding {
                             binding.require_drive(claim)?;
                             if generation != Some(binding.generation()) {
-                                return Ok(false);
+                                return Ok(Pending);
                             }
                         }
                         let policy =
@@ -478,7 +501,7 @@ impl ManagedCatalog {
                                 execution.block_unload(reason, detail);
                                 save(&tr, &request, &mut task, &execution).await?;
                             }
-                            return Ok(false);
+                            return Ok(Pending);
                         }
                         policy.require_command(ns, &request)?;
                         require_move_scope(&tr, ns, serial, &request, &execution.plan).await?;
@@ -487,7 +510,7 @@ impl ManagedCatalog {
                         {
                             // A commit with an unknown result may already have restored
                             // the original nomination before FoundationDB retries.
-                            return Ok(binding.is_none()
+                            if binding.is_none()
                                 && execution.unload_check_command() == Some(command)
                                 && current(&tr, &owner_key(ns, serial, drive))
                                     .await?
@@ -495,14 +518,18 @@ impl ManagedCatalog {
                                         record.claim == claim
                                             && record.phase == Phase::UnassignedLoaded
                                             && matches_loaded(record, None, &execution.plan)
-                                    }));
+                                    })
+                            {
+                                return Ok(Accepted);
+                            }
+                            return Ok(Pending);
                         }
                         // Retrying nomination after an unknown commit must never consume
                         // a confirmation without the separate label and writer checks.
                         if matches!(admission, UnloadAdmission::Nominate)
                             && execution.phase != MovePhase::Prepared
                         {
-                            return Ok(false);
+                            return Ok(Pending);
                         }
                         if execution.phase == MovePhase::Unloading {
                             let owner = if let Some(step) = execution.unload.filter(|step| {
@@ -514,14 +541,12 @@ impl ManagedCatalog {
                             } else {
                                 None
                             };
-                            let allowed = owner.is_some();
+                            let Some(owner) = owner else {
+                                return Ok(Pending);
+                            };
                             if matches!(admission, UnloadAdmission::RecheckUnassigned) {
-                                if binding.is_some()
-                                    || !owner.is_some_and(|record| {
-                                        record.phase == Phase::UnassignedLoaded
-                                    })
-                                {
-                                    return Ok(false);
+                                if binding.is_some() || owner.phase != Phase::UnassignedLoaded {
+                                    return Ok(Pending);
                                 }
                                 // Only the original drive executor can attest it never
                                 // submitted this command. Require a fresh changer sample.
@@ -530,15 +555,21 @@ impl ManagedCatalog {
                                 execution.unload_check = Some(plan::UnloadCheck::pending(command));
                                 execution.error = Some("unload_not_issued".into());
                                 save(&tr, &request, &mut task, &execution).await?;
-                                return Ok(true);
+                                return Ok(Accepted);
                             }
-                            if !allowed || binding.is_none() {
-                                return Ok(
-                                    allowed && matches!(admission, UnloadAdmission::Checked(_))
-                                );
+                            if binding.is_none() {
+                                return Ok(match (admission, owner.phase) {
+                                    // The original commit may have succeeded without a reply.
+                                    // Only a freshly consumed grant can authorize this command.
+                                    (UnloadAdmission::Checked(_), Phase::UnassignedLoaded) => {
+                                        UnassignedFreshFor(Duration::ZERO)
+                                    }
+                                    (UnloadAdmission::Checked(_), _) => Accepted,
+                                    _ => Pending,
+                                });
                             }
                             if execution.unload_refused() {
-                                return Ok(false);
+                                return Ok(Pending);
                             }
                             match admission {
                                 UnloadAdmission::RequestDispatch => {
@@ -551,14 +582,14 @@ impl ManagedCatalog {
                                             Some(plan::UnloadCheck::pending(command));
                                         save(&tr, &request, &mut task, &execution).await?;
                                     }
-                                    return Ok(false);
+                                    return Ok(Pending);
                                 }
                                 UnloadAdmission::Dispatch => {
                                     let Some(changer) = execution
                                         .unload_check
                                         .and_then(|check| check.current_owner(version))
                                     else {
-                                        return Ok(false);
+                                        return Ok(Pending);
                                     };
                                     rescan::require_changer_inflight_at(&tr, ns, serial, changer)
                                         .await?;
@@ -566,16 +597,16 @@ impl ManagedCatalog {
                                     execution.unload.as_mut().unwrap().unissued = false;
                                     execution.error = None;
                                     save(&tr, &request, &mut task, &execution).await?;
-                                    return Ok(true);
+                                    return Ok(Accepted);
                                 }
                                 // A retry of the intent can only observe that it committed.
-                                UnloadAdmission::Checked(_) => return Ok(true),
-                                _ => return Ok(false),
+                                UnloadAdmission::Checked(_) => return Ok(Accepted),
+                                _ => return Ok(Pending),
                             }
                         }
                         if execution.phase != MovePhase::Prepared || execution.stopping_preflight()
                         {
-                            return Ok(false);
+                            return Ok(Pending);
                         }
                         let volume = volume_for(&request);
                         let key = owner_key(ns, serial, drive);
@@ -590,8 +621,9 @@ impl ManagedCatalog {
                             .as_ref()
                             .is_some_and(|binding| binding.queue_expired())
                         {
-                            return Ok(false);
+                            return Ok(Pending);
                         }
+                        let mut outcome = Accepted;
                         if binding.is_some() || record.phase == Phase::UnassignedLoaded {
                             if matches!(admission, UnloadAdmission::Nominate) {
                                 if execution.unload_check_command() != Some(command) {
@@ -599,20 +631,23 @@ impl ManagedCatalog {
                                         Some(plan::UnloadCheck::pending(command));
                                     save(&tr, &request, &mut task, &execution).await?;
                                 }
-                                return Ok(false);
+                                return Ok(Pending);
                             }
-                            let Some(changer) = execution
+                            let Some((changer, remaining)) = execution
                                 .unload_check
                                 .filter(|check| check.command == command)
-                                .and_then(|check| check.current_owner(version))
+                                .and_then(|check| check.fresh_owner(version, binding.is_none()))
                             else {
-                                return Ok(false);
+                                return Ok(Pending);
                             };
                             rescan::require_changer_inflight_at(&tr, ns, serial, changer).await?;
                             execution.unload_check = None;
+                            if binding.is_none() {
+                                outcome = UnassignedFreshFor(remaining);
+                            }
                         }
                         let UnloadAdmission::Checked(index) = admission else {
-                            return Ok(false);
+                            return Ok(Pending);
                         };
                         let writer_epoch = writer_epoch(&tr, ns, drive, claim, volume).await?;
                         if let Some(volume) = volume.filter(|_| writer_epoch.is_some()) {
@@ -648,7 +683,7 @@ impl ManagedCatalog {
                         )?;
                         logical_libraries::note_mechanical_observation_stale(&tr, ns, serial);
                         save(&tr, &request, &mut task, &execution).await?;
-                        Ok(true)
+                        Ok(outcome)
                     }
                     .await
                     .map_err(notifications::atomic_error),
@@ -952,6 +987,12 @@ impl ManagedCatalog {
             .map(|binding| binding.address()))
     }
 
+    pub(crate) async fn begin_unassigned_unload_check(&self) -> Result<UnloadInventorySample> {
+        let started = Instant::now();
+        let version = self.db.create_trx()?.get_read_version().await?;
+        Ok(UnloadInventorySample { started, version })
+    }
+
     // Serialize missing changer evidence against the drive's UNLOAD
     // intent. Never change a checkpoint that has already advanced.
     pub(crate) async fn record_unload_check(
@@ -960,10 +1001,17 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         claim: DeviceClaim,
         request: &ManagementRequest,
-        observed_command: Option<(MovePhase, Uuid)>,
+        observed: Option<UnloadObservation>,
         reason: Option<&'static str>,
     ) -> Result<bool> {
-        let sampled_at = std::time::Instant::now();
+        let (observed_command, sample) = match observed {
+            Some(UnloadObservation::UnassignedHome(command, sample)) => {
+                (Some((MovePhase::Prepared, command)), Some(sample))
+            }
+            Some(UnloadObservation::SharedIe(phase, command)) => (Some((phase, command)), None),
+            None => (None, None),
+        };
+        let recorded_at = Instant::now();
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
@@ -978,10 +1026,10 @@ impl ManagedCatalog {
                         let mut execution =
                             MoveExecution::parse(task["execution"].clone(), request)?;
                         let before = execution.unload_check;
-                        if shared_ie::drive_return_binding_at(&tr, serial, request)
+                        let unassigned = shared_ie::drive_return_binding_at(&tr, serial, request)
                             .await?
-                            .is_none()
-                        {
+                            .is_none();
+                        if unassigned {
                             if execution.phase != MovePhase::Prepared || before.is_none() {
                                 return Ok(false);
                             }
@@ -1023,15 +1071,34 @@ impl ManagedCatalog {
                             return Ok(true);
                         }
                         if let Some(check) = &mut execution.unload_check {
-                            check.verified_by = (reason.is_none()
+                            check.verified_version = if reason.is_none()
                                 && Some((execution.phase, check.command)) == observed_command
-                                && sampled_at.elapsed() < std::time::Duration::from_secs(1))
-                            .then_some(claim);
-                            check.verified_version = if check.verified_by.is_some() {
-                                Some(tr.get_read_version().await?)
+                            {
+                                match (&sample, unassigned) {
+                                    (Some(sample), true) => {
+                                        // The read version predates the hardware capture. A
+                                        // retry can only increase age, never renew the grant.
+                                        let version = tr.get_read_version().await?;
+                                        if sample.started.elapsed() < UnloadCheck::FRESH_FOR
+                                            && UnloadCheck::remaining(sample.version, version)
+                                                .is_some()
+                                        {
+                                            UnloadCheck::encode_sample_version(sample.version)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    (None, false)
+                                        if recorded_at.elapsed() < UnloadCheck::FRESH_FOR =>
+                                    {
+                                        Some(tr.get_read_version().await?)
+                                    }
+                                    _ => None,
+                                }
                             } else {
                                 None
                             };
+                            check.verified_by = check.verified_version.map(|_| claim);
                         }
                         if before != execution.unload_check || execution.error.as_deref() != reason
                         {

@@ -1,7 +1,7 @@
 //! Explicit slot moves use the changer's claim and the original mechanical gate.
 use super::*;
 use crate::daemon::executor::management::changer_snapshot::ElementPlacementSample;
-use crate::managed_catalog::{ChangerMove, MoveLocationKind, MovePhase};
+use crate::managed_catalog::{ChangerMove, MoveLocationKind, MovePhase, UnloadObservation};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -199,6 +199,10 @@ impl Worker {
             {
                 return Ok(true);
             }
+            let sample = catalog
+                .begin_unassigned_unload_check()
+                .await
+                .map_err(super::catalog)?;
             let revision = active.device.changer_inventory_revision();
             let snapshot = self.capture_inventory(active, permit)?;
             let ready = snapshot
@@ -214,7 +218,7 @@ impl Worker {
                         route,
                         claim,
                         request,
-                        Some((MovePhase::Prepared, command)),
+                        Some(UnloadObservation::UnassignedHome(command, sample)),
                         (!ready).then_some("source_or_home_unavailable"),
                     )
                     .await
@@ -381,7 +385,7 @@ impl Worker {
                             request,
                             execution
                                 .unload_check_command()
-                                .map(|id| (execution.phase, id)),
+                                .map(|id| UnloadObservation::SharedIe(execution.phase, id)),
                             wait,
                         )
                         .await
@@ -855,7 +859,7 @@ impl Worker {
                 control.route,
                 active.claim,
                 request,
-                Some((MovePhase::Unloading, command)),
+                Some(UnloadObservation::SharedIe(MovePhase::Unloading, command)),
                 Some("authorization_revoked"),
             )
             .await

@@ -3,7 +3,10 @@ use super::*;
 use crate::managed_catalog::DeviceClaim;
 use crate::managed_catalog::drive_ownership::recall::{pending, ready_changer_at};
 mod drive;
-pub(crate) use drive::{DriveMoveRecovery, RejectedUnload, UnloadAdmission, UnloadHold};
+pub(crate) use drive::{
+    DriveMoveRecovery, RejectedUnload, UnloadAdmission, UnloadAdmissionOutcome, UnloadHold,
+    UnloadObservation,
+};
 mod legacy_reconciliation;
 pub(crate) use legacy_reconciliation::LegacyMoveReconciliation;
 mod plan;

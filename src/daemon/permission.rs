@@ -394,6 +394,44 @@ impl GuardedTransport {
         }
         Ok(())
     }
+
+    /// A stopped path can take time to revalidate. Enforce the caller's
+    /// submission deadline after that wait and the command registration.
+    #[cfg(feature = "fdb")]
+    pub(super) fn execute_no_data_before(
+        &self,
+        cdb: &[u8],
+        timeout_ms: u32,
+        submit_before: Instant,
+    ) -> Result<Option<ScsiResult>> {
+        if Instant::now() >= submit_before {
+            return Ok(None);
+        }
+        self.check_before_dispatch(cdb)?;
+        let command = self.begin_command(cdb, timeout_ms, None)?;
+        if Instant::now() >= submit_before {
+            return Ok(None);
+        }
+        self.submit_no_data(cdb, timeout_ms, command).map(Some)
+    }
+
+    fn submit_no_data(
+        &self,
+        cdb: &[u8],
+        timeout_ms: u32,
+        command: Option<InFlightCommand<'_>>,
+    ) -> Result<ScsiResult> {
+        let result = self.inner.execute_no_data(cdb, timeout_ms);
+        #[cfg(feature = "fdb")]
+        if let Some(movement) = command.as_ref().filter(|c| c.moving) {
+            self.complete_interrupted_move(movement.deadline, cdb, &result);
+        }
+        drop(command);
+        self.check_completion(cdb, 0, &result);
+        let result = result?;
+        self.check(cdb)?;
+        Ok(result)
+    }
 }
 
 impl ScsiTransport for GuardedTransport {
@@ -431,16 +469,7 @@ impl ScsiTransport for GuardedTransport {
     fn execute_no_data(&self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult> {
         self.check_before_dispatch(cdb)?;
         let command = self.begin_command(cdb, timeout_ms, None)?;
-        let result = self.inner.execute_no_data(cdb, timeout_ms);
-        #[cfg(feature = "fdb")]
-        if let Some(movement) = command.as_ref().filter(|c| c.moving) {
-            self.complete_interrupted_move(movement.deadline, cdb, &result);
-        }
-        drop(command);
-        self.check_completion(cdb, 0, &result);
-        let result = result?;
-        self.check(cdb)?;
-        Ok(result)
+        self.submit_no_data(cdb, timeout_ms, command)
     }
 
     fn execute_read(&self, cdb: &[u8], buf: &mut [u8], timeout_ms: u32) -> Result<ScsiResult> {

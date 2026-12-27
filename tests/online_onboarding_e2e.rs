@@ -6083,19 +6083,118 @@ async fn onboarding_preloaded_tape_rechecks_home_before_unload() {
     exercise_preloaded_home_return(PreloadedHome::OccupiedAfterPrepare).await;
 }
 
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn onboarding_preloaded_tape_rejects_expired_home_sample_after_pr() {
+    exercise_preloaded_home_return(PreloadedHome::OccupiedWhileCheckingPr).await;
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn onboarding_preloaded_tape_spends_only_remaining_home_sample_time() {
+    exercise_preloaded_home_return(PreloadedHome::OccupiedBeforeDispatch).await;
+}
+
 #[derive(Clone, Copy)]
 enum PreloadedHome {
     Free,
     UnknownUnload,
     OccupiedAfterPrepare,
+    OccupiedWhileCheckingPr,
+    OccupiedBeforeDispatch,
 }
 
 async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
     use tape_rs::changer::commands::MediumChanger;
+    use tape_rs::error::Result;
     use tape_rs::scsi::{
         cdb::opcode,
-        onboarding_test_fixture::{Fault, FaultAction, SimCartridge},
+        device::ScsiResult,
+        onboarding_test_fixture::{Fault, FaultAction, SimCartridge, SimTransport},
+        transport::ScsiTransport,
     };
+
+    struct SlowUnloadPreflight {
+        transport: SimTransport,
+        library: SimLibrary,
+        delay: Arc<AtomicBool>,
+        inventory_sampled: AtomicBool,
+        drive_delay: Arc<AtomicBool>,
+        drive_preflight: AtomicBool,
+        expire_at_dispatch: bool,
+    }
+
+    impl SlowUnloadPreflight {
+        fn occupy_home(&self) {
+            self.library
+                .insert_cartridge(SimCartridge::blank("OTHER1L8", 1 << 30), 0)
+                .unwrap();
+        }
+    }
+
+    impl ScsiTransport for SlowUnloadPreflight {
+        fn pr_initiator_port(&self) -> Option<u64> {
+            self.transport.pr_initiator_port()
+        }
+
+        fn pr_target_port(&self) -> Option<tape_rs::scsi::transport::FcTargetPort> {
+            self.transport.pr_target_port()
+        }
+
+        fn identity(&self) -> &str {
+            self.transport.identity()
+        }
+
+        fn medium_change_token(&self) -> Option<[u8; 32]> {
+            self.transport.medium_change_token()
+        }
+
+        fn session_epoch(&self) -> Option<u64> {
+            self.transport.session_epoch()
+        }
+
+        fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
+            if cdb[0] == opcode::TEST_UNIT_READY {
+                self.drive_preflight
+                    .store(self.drive_delay.load(Ordering::Acquire), Ordering::Release);
+            }
+            self.transport.execute_no_data(cdb, timeout)
+        }
+
+        fn execute_write(&self, cdb: &[u8], buf: &[u8], timeout: u32) -> Result<ScsiResult> {
+            self.transport.execute_write(cdb, buf, timeout)
+        }
+
+        fn execute_read(&self, cdb: &[u8], buf: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+            let reply = self.transport.execute_read(cdb, buf, timeout)?;
+            if cdb[0] == opcode::READ_ELEMENT_STATUS {
+                self.inventory_sampled
+                    .store(self.delay.load(Ordering::Acquire), Ordering::Release);
+            }
+            if cdb[0] == opcode::PERSISTENT_RESERVE_IN {
+                if self.inventory_sampled.swap(false, Ordering::AcqRel)
+                    && self.delay.swap(false, Ordering::AcqRel)
+                {
+                    if self.expire_at_dispatch {
+                        // The two PR delays individually fit the one-second
+                        // window and exhaust it when charged to one sample.
+                        thread::sleep(Duration::from_millis(650));
+                        self.drive_delay.store(true, Ordering::Release);
+                    } else {
+                        thread::sleep(Duration::from_millis(1300));
+                        self.occupy_home();
+                    }
+                }
+                if self.drive_preflight.swap(false, Ordering::AcqRel)
+                    && self.drive_delay.swap(false, Ordering::AcqRel)
+                {
+                    thread::sleep(Duration::from_millis(650));
+                    self.occupy_home();
+                }
+            }
+            Ok(reply)
+        }
+    }
 
     let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
     boot_fdb();
@@ -6116,11 +6215,42 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
         .unwrap();
     library.enable_changer_pr();
     let topology = SimTopology::new();
+    let expire_at_dispatch = matches!(scenario, PreloadedHome::OccupiedBeforeDispatch);
+    let delay_pr = expire_at_dispatch || matches!(scenario, PreloadedHome::OccupiedWhileCheckingPr);
+    let delay = Arc::new(AtomicBool::new(false));
+    let drive_delay = Arc::new(AtomicBool::new(false));
     for node in 1..=3 {
-        topology.attach_changer(node, "/dev/sg10", &library, node as u32, None);
+        let wrap = {
+            let library = library.clone();
+            let delay = delay.clone();
+            let drive_delay = drive_delay.clone();
+            move |transport| -> Box<dyn ScsiTransport + Send> {
+                Box::new(SlowUnloadPreflight {
+                    transport,
+                    library: library.clone(),
+                    delay: delay.clone(),
+                    inventory_sampled: AtomicBool::new(false),
+                    drive_delay: drive_delay.clone(),
+                    drive_preflight: AtomicBool::new(false),
+                    expire_at_dispatch,
+                })
+            }
+        };
+        if delay_pr {
+            let library = library.clone();
+            let wrap = wrap.clone();
+            topology.attach_custom(node, "/dev/sg10", Some(serial.clone()), None, move || {
+                Ok(wrap(library.changer_as(node as u32)))
+            });
+        } else {
+            topology.attach_changer(node, "/dev/sg10", &library, node as u32, None);
+        }
         let fixture = library.clone();
         topology.attach_custom(node, "/dev/sg11", Some(drive.clone()), None, move || {
             let transport = fixture.drive_as(0, node as u32);
+            if expire_at_dispatch {
+                return Ok(wrap(transport));
+            }
             if matches!(scenario, PreloadedHome::UnknownUnload) {
                 transport.inject(Fault {
                     opcode: opcode::LOAD_UNLOAD,
@@ -6179,29 +6309,49 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
     .await;
     assert_eq!(status, 202, "{queued}");
     let task_path = assert_task(operation);
-    if matches!(scenario, PreloadedHome::OccupiedAfterPrepare) {
-        tokio::time::timeout(Duration::from_secs(20), async {
+    if delay_pr || matches!(scenario, PreloadedHome::OccupiedAfterPrepare) {
+        let nominated = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let (status, task) = http_request(addr, "GET", &task_path, &headers, None).await;
                 assert_eq!(status, 200, "{task}");
-                if task["execution"]["phase"] == "prepared" {
-                    break;
+                if task["execution"]["phase"] == "prepared"
+                    && (!delay_pr || task["execution"]["unload_check"]["command"].is_string())
+                {
+                    break task["execution"]["unload_check"]["command"].clone();
                 }
-                assert_eq!(task["status"], "queued", "{task}");
+                assert!(
+                    matches!(task["status"].as_str(), Some("queued" | "running")),
+                    "{task}"
+                );
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
         .unwrap();
-        library
-            .insert_cartridge(SimCartridge::blank("OTHER1L8", 1 << 30), 0)
-            .unwrap();
+        if delay_pr {
+            delay.store(true, Ordering::Release);
+        } else {
+            library
+                .insert_cartridge(SimCartridge::blank("OTHER1L8", 1 << 30), 0)
+                .unwrap();
+        }
+        let mut saw_unloading = false;
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let (status, task) = http_request(addr, "GET", &task_path, &headers, None).await;
                 assert_eq!(status, 200, "{task}");
+                if expire_at_dispatch && task["execution"]["phase"] == "unloading" {
+                    saw_unloading = true;
+                    assert_eq!(task["execution"]["unload"]["command"], nominated);
+                    assert_eq!(task["execution"]["unload"]["settled"], false, "{task}");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    continue;
+                }
                 assert_eq!(task["execution"]["phase"], "prepared", "{task}");
                 if task["execution"]["error"] == "source_or_home_unavailable" {
+                    if delay_pr {
+                        assert_eq!(task["execution"]["unload_check"]["command"], nominated);
+                    }
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -6209,6 +6359,7 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
         })
         .await
         .unwrap();
+        assert!(!expire_at_dispatch || saw_unloading, "未观察到原卸带意图");
         assert_eq!(library.loaded_barcode(0).as_deref(), Some(barcode));
         cluster.shutdown();
         assert!(move_opcodes().is_empty());
