@@ -13,7 +13,8 @@ use crate::scsi::reservation::ReservationKey;
 mod interrupted;
 mod ip_maintenance;
 pub(in crate::managed_catalog) use ip_maintenance::{
-    require_deferred_ip_catchup_at, require_deferred_maintenance_history_at,
+    deferred_maintenance_retains_ip_at, require_deferred_ip_catchup_at,
+    require_deferred_maintenance_history_at,
 };
 
 const SUBTYPE: u8 = 13;

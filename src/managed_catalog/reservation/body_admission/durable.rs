@@ -10,8 +10,8 @@ pub(crate) use checkpoint::{
     RecordedDeferredCheckpoint, SealedDeferredCheckpoint, SettledDeferredCheckpoint,
 };
 pub(in crate::managed_catalog) use checkpoint::{
-    require_deferred_ip_catchup_at, require_deferred_maintenance_history_at,
-    require_history_plan_at,
+    deferred_maintenance_retains_ip_at, require_deferred_ip_catchup_at,
+    require_deferred_maintenance_history_at, require_history_plan_at,
 };
 pub(crate) use debt::{DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember};
 pub(super) use debt::{group_manifest_exists, member_evidence_exists};

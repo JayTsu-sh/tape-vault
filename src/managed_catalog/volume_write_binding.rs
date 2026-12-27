@@ -258,6 +258,14 @@ pub(super) async fn plan_space_debit(
     tr: &Transaction,
     intent: &ActiveFileIntent,
 ) -> Result<Option<SpaceDebit>> {
+    plan_space_debit_bytes(tr, intent, intent.expected_size).await
+}
+
+pub(super) async fn plan_space_debit_bytes(
+    tr: &Transaction,
+    intent: &ActiveFileIntent,
+    bytes: u64,
+) -> Result<Option<SpaceDebit>> {
     if !is_drive_epoch(intent.owner_epoch) {
         return Ok(None);
     }
@@ -285,7 +293,7 @@ pub(super) async fn plan_space_debit(
         .ok_or(CatalogError::Incomplete)?;
     space.remaining = space
         .remaining
-        .checked_sub(intent.expected_size)
+        .checked_sub(bytes)
         .ok_or(CatalogError::Invalid("目标写卷的剩余容量不足"))?;
     let writer =
         serde_json::to_vec(&writer).map_err(|_| CatalogError::Invalid("写驱容量无法编码"))?;
@@ -1001,13 +1009,30 @@ impl ManagedCatalog {
         head: ActiveIndexIdentity,
         eod: u64,
     ) -> Result<()> {
-        let volume = head.volume_uuid;
-        let ns = require_for_route(tr, serial, route, epoch, volume).await?;
-        let expected = append_tail(epoch, head, eod)?;
+        Self::verify_reserved_append_tail_at(tr, serial, route, epoch, head, eod).await?;
         let generation = head
             .generation
             .checked_add(1)
             .ok_or(CatalogError::Invalid("卷代次溢出"))?;
+        if !reservation::volume_reservations_empty(tr, head.volume_uuid, generation).await? {
+            return Err(CatalogError::Incomplete);
+        }
+        Ok(())
+    }
+
+    /// Identity and physical boundary check for a caller that independently
+    /// verifies the complete original set of occupied claims in this transaction.
+    pub(super) async fn verify_reserved_append_tail_at(
+        tr: &Transaction,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        head: ActiveIndexIdentity,
+        eod: u64,
+    ) -> Result<()> {
+        let volume = head.volume_uuid;
+        let ns = require_for_route(tr, serial, route, epoch, volume).await?;
+        let expected = append_tail(epoch, head, eod)?;
         if !writer_at(tr, ns, volume)
             .await?
             .is_some_and(|w| w.epoch == epoch && !w.recovering)
@@ -1018,7 +1043,6 @@ impl ManagedCatalog {
                 .as_deref()
                 != Some(expected.as_slice())
             || active_volume::recovery_active(tr, volume).await?
-            || !reservation::volume_reservations_empty(tr, volume, generation).await?
         {
             return Err(CatalogError::Incomplete);
         }

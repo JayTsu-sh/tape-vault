@@ -133,6 +133,8 @@ pub use library_registry::{
 };
 mod requests;
 mod reservation;
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) use reservation::shared_records;
 pub(crate) use reservation::{ActiveUploadProgress, BodyAppendAdmission};
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(crate) use reservation::{

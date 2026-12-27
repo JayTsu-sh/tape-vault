@@ -12,7 +12,7 @@ pub(crate) use body_admission::BodyAppendAdmission;
 use body_admission::VerifiedBodyAppend;
 pub(in crate::managed_catalog) use body_admission::require_no_deferred_at;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
-pub(in crate::managed_catalog) use body_admission::shared_records;
+pub(crate) use body_admission::shared_records;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(crate) use body_admission::{
     DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember,
@@ -27,8 +27,8 @@ pub(in crate::managed_catalog) use body_admission::{
 pub(crate) use body_admission::{MAX_DEFERRED_GROUP_BYTES, MAX_DEFERRED_GROUP_FILES};
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(in crate::managed_catalog) use body_admission::{
-    require_deferred_ip_catchup_at, require_deferred_maintenance_history_at,
-    require_history_plan_at,
+    deferred_maintenance_retains_ip_at, require_deferred_ip_catchup_at,
+    require_deferred_maintenance_history_at, require_history_plan_at,
 };
 
 /// A point-in-time disposition, never a substitute for atomic write admission.

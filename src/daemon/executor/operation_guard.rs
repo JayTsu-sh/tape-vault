@@ -285,6 +285,28 @@ impl<F: Fn() -> Result<()>> ScsiTransport for Guard<'_, F> {
     fn medium_change_token(&self) -> Option<[u8; 32]> {
         self.inner.medium_change_token()
     }
+
+    fn supports_single_medium_mutation(&self) -> bool {
+        self.inner.supports_single_medium_mutation()
+    }
+
+    fn verify_single_medium_mutation(
+        &self,
+        opcode: u8,
+        previous: [u8; 32],
+        previous_session: u64,
+        current: [u8; 32],
+        current_session: u64,
+    ) -> bool {
+        self.inner.verify_single_medium_mutation(
+            opcode,
+            previous,
+            previous_session,
+            current,
+            current_session,
+        )
+    }
+
     fn ie_station_continuity(&self, address: u16) -> Option<[u8; 24]> {
         self.check().ok()?;
         self.inner.ie_station_continuity(address)

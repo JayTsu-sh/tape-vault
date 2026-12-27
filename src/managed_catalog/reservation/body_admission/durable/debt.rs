@@ -13,6 +13,7 @@ mod paged_manifest;
 
 const LEGACY_GROUP_MANIFEST: u8 = 1;
 const REQUIRED_PAGES_GROUP_MANIFEST: u8 = 2;
+const AUTHORITATIVE_GROUP_MANIFEST: u8 = 3;
 
 /// Required pages deliberately use a new exact manifest version. A v1
 /// executor cannot interpret this authority as an optional companion.
@@ -21,6 +22,7 @@ pub(crate) enum DeferredManifestFormat {
     Legacy,
     Companion,
     RequiredPages,
+    AuthoritativePages,
 }
 
 impl DeferredManifestFormat {
@@ -28,6 +30,15 @@ impl DeferredManifestFormat {
         match self {
             Self::Legacy | Self::Companion => LEGACY_GROUP_MANIFEST,
             Self::RequiredPages => REQUIRED_PAGES_GROUP_MANIFEST,
+            Self::AuthoritativePages => AUTHORITATIVE_GROUP_MANIFEST,
+        }
+    }
+
+    pub(crate) fn group_file_limit(self) -> usize {
+        if self == Self::AuthoritativePages {
+            super::super::MAX_PAGED_GROUP_FILES
+        } else {
+            super::super::MAX_DEFERRED_GROUP_FILES
         }
     }
 
@@ -956,7 +967,7 @@ pub(super) async fn load_ordered_group(
     leader: &ActiveFileIntent,
 ) -> Result<Option<Vec<(DurableBodyEvidence, IndexDebt)>>> {
     let key = group_key(leader);
-    let Some((manifest, pages)) = paged_manifest::read_group_at(tr, &key).await? else {
+    let Some((mut manifest, pages)) = paged_manifest::read_group_at(tr, &key).await? else {
         let member = IndexDebt::load_at(tr, leader).await?;
         if member
             .as_ref()
@@ -974,12 +985,20 @@ pub(super) async fn load_ordered_group(
     match version {
         LEGACY_GROUP_MANIFEST => {}
         REQUIRED_PAGES_GROUP_MANIFEST if !pages.is_empty() => {}
+        AUTHORITATIVE_GROUP_MANIFEST => {
+            manifest = paged_manifest::expand(&key, &manifest, &pages)?;
+        }
         _ => return Err(corrupt()),
     }
     let count =
         u16::from_be_bytes(manifest[33..35].try_into().expect("fixed group header")) as usize;
     if count == 0
-        || count > super::super::MAX_DEFERRED_GROUP_FILES
+        || count
+            > if version == AUTHORITATIVE_GROUP_MANIFEST {
+                super::super::MAX_PAGED_GROUP_FILES
+            } else {
+                super::super::MAX_DEFERRED_GROUP_FILES
+            }
         || manifest.len() != 67 + 56 * count
     {
         return Err(corrupt());
@@ -1038,6 +1057,7 @@ pub(super) async fn load_ordered_group(
         .map(|(evidence, debt)| (evidence, debt))
         .collect::<Vec<_>>();
     if !group[0].0.admission.is_grouped()
+        || group[0].0.admission.paged_group != (version == AUTHORITATIVE_GROUP_MANIFEST)
         || group[0].0.admission.original != *leader
         || encode_group_manifest(&refs, version)?.as_slice() != manifest.as_slice()
     {
@@ -1172,6 +1192,13 @@ impl ManagedCatalog {
             .ok_or_else(|| catalog(CatalogError::Incomplete))?;
         let reservation = first.evidence.admission.reservation;
         let result = async {
+            if first.evidence.admission.paged_group
+                != (format == DeferredManifestFormat::AuthoritativePages)
+            {
+                return Err(catalog(CatalogError::Invalid(
+                    "正文组准入版本与封存格式不同",
+                )));
+            }
             #[cfg(not(test))]
             if !volume.supports_deferred_execution() {
                 return Err(crate::error::TapeError::Refused {
@@ -1248,6 +1275,11 @@ impl ManagedCatalog {
                 paged_manifest::encode(&key, &manifest, &descriptors).map_err(catalog)?
             } else {
                 Vec::new()
+            };
+            let manifest = if format == DeferredManifestFormat::AuthoritativePages {
+                paged_manifest::compact(&manifest, &pages).map_err(catalog)?
+            } else {
+                manifest
             };
             drop(tr);
             volume.persist_original_body_append(reservation, end)?;

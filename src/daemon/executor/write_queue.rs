@@ -30,6 +30,7 @@ struct WindowState {
     #[cfg_attr(not(feature = "hardware-fault-tests"), allow(dead_code))]
     lanes: usize,
     cancelled: Arc<AtomicBool>,
+    cancel_signal: tokio::sync::watch::Sender<bool>,
     stopped: Arc<tokio::sync::Notify>,
 }
 
@@ -58,13 +59,27 @@ impl UploadWindow {
                 _credit: permit,
                 lanes,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                cancel_signal: tokio::sync::watch::channel(false).0,
                 stopped: Arc::new(tokio::sync::Notify::new()),
             }),
         })
     }
 
-    pub(in crate::daemon) fn cancel(&self) {
+    pub(in crate::daemon) fn is_cancelled(&self) -> bool {
+        self.state.cancelled.load(Ordering::Acquire)
+    }
+
+    fn signal_cancelled(&self) {
         self.state.cancelled.store(true, Ordering::Release);
+        self.state.cancel_signal.send_replace(true);
+    }
+
+    pub(in crate::daemon) fn cancellation(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.state.cancel_signal.subscribe()
+    }
+
+    pub(in crate::daemon) fn cancel(&self) {
+        self.signal_cancelled();
         self.state.stopped.notify_one();
     }
 }
@@ -361,7 +376,11 @@ impl DirectSender {
 impl Drop for DirectSender {
     fn drop(&mut self) {
         if !self.verified {
-            self.cancelled.store(true, Ordering::Release);
+            if let Some(window) = &self._window {
+                window.signal_cancelled();
+            } else {
+                self.cancelled.store(true, Ordering::Release);
+            }
         }
     }
 }
@@ -395,8 +414,12 @@ impl DirectBody {
     // A failed WRITE can finish before the next HTTP frame arrives. Wake
     // the sole reader even when the sender is still waiting on the network.
     pub(in crate::daemon) fn stop_reading(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.stopped.notify_one();
+        if let Some(window) = &self._window {
+            window.cancel();
+        } else {
+            self.cancelled.store(true, Ordering::Release);
+            self.stopped.notify_one();
+        }
     }
 
     pub(in crate::daemon) fn require_live(&self) -> std::io::Result<()> {
@@ -914,15 +937,25 @@ impl<'a> RollingWriteQueue<'a> {
         group: &[QueuedWrite],
         eligible: impl Fn(&ActiveFileRequest) -> bool,
     ) -> Option<QueuedWrite> {
+        self.take_ready_with_member_limit(
+            group,
+            crate::managed_catalog::MAX_DEFERRED_GROUP_FILES,
+            eligible,
+        )
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(in crate::daemon) fn take_ready_with_member_limit(
+        &mut self,
+        group: &[QueuedWrite],
+        member_limit: usize,
+        eligible: impl Fn(&ActiveFileRequest) -> bool,
+    ) -> Option<QueuedWrite> {
         if !self.state.yielded.is_empty()
             || group
                 .iter()
                 .any(|write| !independent(&write.request, write.queue))
-            || group.len()
-                >= self
-                    .policy
-                    .max_files
-                    .clamp(1, crate::managed_catalog::MAX_DEFERRED_GROUP_FILES)
+            || group.len() >= self.policy.max_files.clamp(1, member_limit)
         {
             log::debug!("写入封组 原顺序保护或成员上限 files={}", group.len());
             return None;

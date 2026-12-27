@@ -23,13 +23,40 @@ struct Part {
 
 struct Session {
     parts: Vec<Part>,
-    senders: Mutex<Vec<Option<PartSender>>>,
+    lanes: Arc<Mutex<Vec<Lane>>>,
     stop: watch::Sender<bool>,
     window: Option<UploadWindow>,
 }
 
+enum Lane {
+    Ready(PartSender),
+    Receiving,
+    Received,
+}
+
+fn is_stopped(stopped: bool, window: Option<&UploadWindow>) -> bool {
+    stopped || window.is_some_and(UploadWindow::is_cancelled)
+}
+
+async fn window_cancelled(signal: &mut Option<watch::Receiver<bool>>) {
+    if let Some(signal) = signal {
+        let _ = signal.wait_for(|cancelled| *cancelled).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+impl Lane {
+    fn retry_allowed(&self, stopped: bool) -> bool {
+        !stopped && matches!(self, Self::Ready(sender) if !sender.is_closed())
+    }
+}
+
 struct Claim {
     sender: PartSender,
+    lanes: Arc<Mutex<Vec<Lane>>>,
+    index: usize,
+    retryable: bool,
     stop: watch::Sender<bool>,
     complete: bool,
     window: Option<UploadWindow>,
@@ -37,6 +64,21 @@ struct Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
+        if let Ok(mut lanes) = self.lanes.lock() {
+            if self.complete {
+                lanes[self.index] = Lane::Received;
+                return;
+            }
+            // No bytes from this lane entered the shared stream. The same
+            // sender and its original credit can safely be handed back.
+            if self.retryable
+                && !is_stopped(*self.stop.borrow(), self.window.as_ref())
+                && !self.sender.is_closed()
+            {
+                lanes[self.index] = Lane::Ready(self.sender.clone());
+                return;
+            }
+        }
         if !self.complete {
             if let Some(window) = &self.window {
                 window.cancel();
@@ -85,23 +127,37 @@ impl Session {
         // frame cannot be polled while a lane already holds its credit.
         let (senders, receivers): (Vec<_>, VecDeque<_>) = (0..parts.len())
             .map(|_| mpsc::channel(1))
-            .map(|(tx, rx)| (Some(tx), rx))
+            .map(|(tx, rx)| (Lane::Ready(tx), rx))
             .unzip();
+        let window_signal = window.as_ref().map(UploadWindow::cancellation);
         let body = Body::from_stream(futures_util::stream::try_unfold(
-            (receivers, stopped, stop.clone(), window.clone()),
-            |(mut receivers, mut stopped, stop, window)| async move {
+            (
+                receivers,
+                stopped,
+                stop.clone(),
+                window.clone(),
+                window_signal,
+            ),
+            |(mut receivers, mut stopped, stop, window, mut window_signal)| async move {
                 while let Some(front) = receivers.front_mut() {
-                    if *stopped.borrow() {
+                    if is_stopped(*stopped.borrow(), window.as_ref()) {
                         return Err(invalid_input("区间上传已终止"));
                     }
                     let message = tokio::select! {
                         biased;
                         _ = stopped.changed() => return Err(invalid_input("区间上传已终止")),
+                        _ = window_cancelled(&mut window_signal) => return Err(invalid_input("区间上传已终止")),
                         message = front.recv() => message,
                     };
+                    if is_stopped(*stopped.borrow(), window.as_ref()) {
+                        return Err(invalid_input("区间上传已终止"));
+                    }
                     match message {
                         Some(Some(bytes)) => {
-                            return Ok(Some((bytes, (receivers, stopped, stop, window))));
+                            return Ok(Some((
+                                bytes,
+                                (receivers, stopped, stop, window, window_signal),
+                            )));
                         }
                         Some(None) => {
                             receivers.pop_front();
@@ -115,7 +171,7 @@ impl Session {
         Ok((
             Self {
                 parts,
-                senders: Mutex::new(senders),
+                lanes: Arc::new(Mutex::new(senders)),
                 stop,
                 window,
             },
@@ -130,19 +186,53 @@ impl Session {
         self.stop.send_replace(true);
     }
 
+    fn status(&self) -> io::Result<Value> {
+        let lanes = self
+            .lanes
+            .lock()
+            .map_err(|_| invalid_input("区间会话异常"))?;
+        let stopped = is_stopped(*self.stop.borrow(), self.window.as_ref());
+        let parts: Vec<_> = self.parts.iter().zip(lanes.iter()).map(|(part, lane)| {
+            let status = match lane {
+                Lane::Ready(_) => "awaiting",
+                Lane::Receiving => "receiving",
+                Lane::Received => "received",
+            };
+            json!({"start":part.start,"end":part.end,"status":status,"retry_allowed":lane.retry_allowed(stopped)})
+        }).collect();
+        Ok(json!({"status":if stopped {"cancelling"} else {"active"},"parts":parts}))
+    }
+
+    fn retry_allowed(&self, index: usize) -> bool {
+        self.lanes.lock().is_ok_and(|lanes| {
+            lanes.get(index).is_some_and(|lane| {
+                lane.retry_allowed(is_stopped(*self.stop.borrow(), self.window.as_ref()))
+            })
+        })
+    }
+
     fn claim(&self, index: usize) -> io::Result<Claim> {
-        if *self.stop.borrow() {
+        if is_stopped(*self.stop.borrow(), self.window.as_ref()) {
             return Err(invalid_input("区间上传已终止"));
         }
-        let sender = self
-            .senders
+        let mut lanes = self
+            .lanes
             .lock()
-            .map_err(|_| invalid_input("区间会话异常"))?
+            .map_err(|_| invalid_input("区间会话异常"))?;
+        let lane = lanes
             .get_mut(index)
-            .and_then(Option::take)
-            .ok_or_else(|| invalid_input("区间不存在或已经提交"))?;
+            .ok_or_else(|| invalid_input("区间不存在"))?;
+        if !lane.retry_allowed(is_stopped(*self.stop.borrow(), self.window.as_ref())) {
+            return Err(invalid_input("区间已提交、正在接收或接收流水线已停止"));
+        }
+        let Lane::Ready(sender) = std::mem::replace(lane, Lane::Receiving) else {
+            unreachable!()
+        };
         Ok(Claim {
             sender,
+            lanes: self.lanes.clone(),
+            index,
+            retryable: true,
             stop: self.stop.clone(),
             complete: false,
             window: self.window.clone(),
@@ -154,21 +244,31 @@ async fn receive(mut claim: Claim, mut body: Body, part: Part) -> io::Result<()>
     let mut remaining = part.end - part.start;
     let mut hash = Sha256::new();
     let mut stopped = claim.stop.subscribe();
+    let mut window_signal = claim.window.as_ref().map(UploadWindow::cancellation);
     loop {
-        if *stopped.borrow() {
+        if is_stopped(*stopped.borrow(), claim.window.as_ref()) {
             return Err(invalid_input("区间上传已终止"));
         }
         let permit = tokio::select! {
             biased;
             _ = stopped.changed() => return Err(invalid_input("区间上传已终止")),
+            _ = window_cancelled(&mut window_signal) => return Err(invalid_input("区间上传已终止")),
             permit = claim.sender.reserve() => permit.map_err(|_| invalid_input("区间消费者已停止"))?,
         };
+        if is_stopped(*stopped.borrow(), claim.window.as_ref()) {
+            return Err(invalid_input("区间上传已终止"));
+        }
         let frame = tokio::select! {
             biased;
             _ = stopped.changed() => return Err(invalid_input("区间上传已终止")),
+            _ = window_cancelled(&mut window_signal) => return Err(invalid_input("区间上传已终止")),
             frame = body.frame() => frame,
         };
+        if is_stopped(*stopped.borrow(), claim.window.as_ref()) {
+            return Err(invalid_input("区间上传已终止"));
+        }
         let Some(frame) = frame else {
+            claim.retryable = false;
             if remaining != 0 || <[u8; 32]>::from(hash.finalize()) != part.digest {
                 return Err(invalid_input("区间长度或摘要不符"));
             }
@@ -176,8 +276,11 @@ async fn receive(mut claim: Claim, mut body: Body, part: Part) -> io::Result<()>
             claim.complete = true;
             return Ok(());
         };
+        let frame =
+            frame.map_err(|_| io::Error::new(io::ErrorKind::ConnectionReset, "区间正文中断"))?;
+        let retryable = claim.retryable;
+        claim.retryable = false;
         let data = frame
-            .map_err(|_| invalid_input("区间正文中断"))?
             .into_data()
             .map_err(|_| invalid_input("区间正文包含无效帧"))?;
         if data.len() > MAX_FRAME {
@@ -189,6 +292,8 @@ async fn receive(mut claim: Claim, mut body: Body, part: Part) -> io::Result<()>
         hash.update(&data);
         if !data.is_empty() {
             permit.send(Some(data));
+        } else {
+            claim.retryable = retryable;
         }
     }
 }
@@ -296,10 +401,10 @@ pub(super) async fn capabilities(
 ) -> Response {
     if request.headers().contains_key(SESSION) {
         return match existing(&ctx, &serial, &mut request).await {
-            Ok(upload) => reply(
-                StatusCode::ACCEPTED,
-                json!({"status":if *upload.transfer.stop.borrow() { "cancelling" } else { "active" }}),
-            ),
+            Ok(upload) => match upload.transfer.status() {
+                Ok(status) => reply(StatusCode::ACCEPTED, status),
+                Err(error) => unavailable(&error.to_string()),
+            },
             Err(response) => response,
         };
     }
@@ -494,6 +599,18 @@ pub(super) async fn put(
             StatusCode::ACCEPTED,
             json!({"status":"received","start":part.start,"end":part.end}),
         ),
+        Err(e)
+            if e.kind() == io::ErrorKind::ConnectionReset
+                && !is_stopped(
+                    *upload.transfer.stop.borrow(),
+                    upload.transfer.window.as_ref(),
+                ) =>
+        {
+            reply(
+                StatusCode::CONFLICT,
+                json!({"error":"range_body_interrupted","retry_allowed":upload.transfer.retry_allowed(index),"start":part.start,"end":part.end}),
+            )
+        }
         Err(e) => invalid(&e.to_string()),
     }
 }
@@ -667,6 +784,334 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn window_cancellation_wakes_pending_receive_and_synthetic_body() {
+        use futures_util::{StreamExt, poll};
+        let pool = Arc::new(tokio::sync::Semaphore::new(64));
+        let window = UploadWindow::acquire_from(&pool, 1).unwrap();
+        let (session, _body) =
+            Session::with_window(vec![part(0, 2, 0)], 2, Some(window.clone())).unwrap();
+        let network = Body::from_stream(futures_util::stream::pending::<io::Result<Bytes>>());
+        let mut receiving = Box::pin(receive(
+            session.claim(0).unwrap(),
+            network,
+            session.parts[0].clone(),
+        ));
+        assert!(poll!(receiving.as_mut()).is_pending());
+        window.cancel();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), receiving)
+                .await
+                .unwrap()
+                .is_err()
+        );
+
+        let window = UploadWindow::acquire_from(&pool, 1).unwrap();
+        let (_session, body) =
+            Session::with_window(vec![part(0, 2, 0)], 2, Some(window.clone())).unwrap();
+        let mut stream = body.into_data_stream();
+        let mut next = Box::pin(stream.next());
+        assert!(poll!(next.as_mut()).is_pending());
+        window.cancel();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), next)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_window_with_open_consumer_never_reopens_lane() {
+        let pool = Arc::new(tokio::sync::Semaphore::new(64));
+        let window = UploadWindow::acquire_from(&pool, 2).unwrap();
+        let (session, _body) =
+            Session::with_window(vec![part(0, 2, 0), part(2, 4, 1)], 4, Some(window.clone()))
+                .unwrap();
+        let claim = session.claim(0).unwrap();
+        window.cancel();
+        assert_eq!(
+            session.status().unwrap()["parts"][1]["retry_allowed"],
+            false
+        );
+        assert!(session.claim(1).is_err());
+        assert!(
+            receive(claim, Body::from(vec![0; 2]), session.parts[0].clone())
+                .await
+                .is_err()
+        );
+        assert!(session.claim(0).is_err());
+        assert!(*session.stop.borrow());
+    }
+
+    #[tokio::test]
+    async fn closed_consumer_never_advertises_or_accepts_retry() {
+        let (session, body) = Session::new(vec![part(0, 2, 0)], 2).unwrap();
+        drop(body);
+        assert_eq!(
+            session.status().unwrap()["parts"][0]["retry_allowed"],
+            false
+        );
+        assert!(session.claim(0).is_err());
+    }
+
+    #[tokio::test]
+    async fn disconnect_without_handoff_can_retry_original_lane() {
+        use futures_util::StreamExt;
+        let (session, body) = Session::new(vec![part(0, 2, 0), part(2, 4, 1)], 4).unwrap();
+        let mut stream = body.into_data_stream();
+        let first = tokio::spawn(receive(
+            session.claim(0).unwrap(),
+            Body::from(vec![0; 2]),
+            session.parts[0].clone(),
+        ));
+        assert_eq!(stream.next().await.unwrap().unwrap(), &[0, 0][..]);
+        first.await.unwrap().unwrap();
+        let broken = Body::from_stream(futures_util::stream::iter([Err::<Bytes, _>(
+            io::Error::from(io::ErrorKind::ConnectionReset),
+        )]));
+        receive(session.claim(1).unwrap(), broken, session.parts[1].clone())
+            .await
+            .unwrap_err();
+        let second = tokio::spawn(receive(
+            session.claim(1).unwrap(),
+            Body::from(vec![1; 2]),
+            session.parts[1].clone(),
+        ));
+        assert_eq!(stream.next().await.unwrap().unwrap(), &[1, 1][..]);
+        assert!(stream.next().await.is_none());
+        second.await.unwrap().unwrap();
+        assert!(session.claim(1).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；原生区间接口身份和接收流水线，不访问设备"]
+    async fn native_range_retry_preserves_identity_and_plan() {
+        use crate::managed_catalog::{PoolPolicy, PoolRecord};
+        use futures_util::StreamExt;
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+        let namespace = Uuid::new_v4();
+        let serial = format!("RANGE-{namespace}");
+        let route = catalog
+            .init_test_whole_library_route(&serial, namespace)
+            .await
+            .unwrap();
+        catalog
+            .claim_active_owner_epoch(&serial, 100)
+            .await
+            .unwrap();
+        let pool = PoolRecord {
+            id: Uuid::new_v4(),
+            library_serial: serial.clone(),
+            name: "range".into(),
+            file_limit: 200_000,
+            created_at_millis: 1_793_405_000_123,
+            policy: PoolPolicy::default(),
+            revision: 1,
+        };
+        catalog
+            .create_active_pool(&serial, route, 100, &pool)
+            .await
+            .unwrap();
+        let ctx = owner_context(
+            catalog,
+            BTreeMap::from([(serial.clone(), route)]),
+            HashMap::new(),
+            Some(Default::default()),
+        );
+        let session_id = Uuid::new_v4();
+        let first_bytes = vec![0; MAX_FRAME];
+        let second_bytes = vec![1; MAX_FRAME];
+        let mut digest = Sha256::new();
+        digest.update(&first_bytes);
+        digest.update(&second_bytes);
+        let total = 2 * MAX_FRAME;
+        let first_range = format!("bytes 0-{}/{total}", MAX_FRAME - 1);
+        let second_range = format!("bytes {}-{}/{total}", MAX_FRAME, total - 1);
+        let overlap = format!("bytes 1-{MAX_FRAME}/{total}");
+        let raw = json!({"version":2,"namespace":namespace,"operation":Uuid::new_v4(),"epoch":100,"parent":Uuid::new_v4(),"file":Uuid::new_v4(),"previous":null,"barcode":null,"size":total,"sha256":http::upload::hex(&digest.finalize())});
+        let uri = format!(
+            "/v1/fdb/range-uploads/{serial}?pool={}&path={}",
+            pool.id,
+            URL_SAFE_NO_PAD.encode(b"/original")
+        );
+        let request = |identity: &Value, body: Body, range: Option<&str>| {
+            let mut request = axum::http::Request::builder()
+                .method(if range.is_some() { "PUT" } else { "GET" })
+                .uri(&uri)
+                .header(MODE, PROTOCOL)
+                .header(SESSION, session_id.to_string())
+                .header(
+                    "x-tapers-fdb-write",
+                    URL_SAFE_NO_PAD.encode(identity.to_string()),
+                );
+            if let Some(range) = range {
+                request = request
+                    .header("content-range", range)
+                    .header("content-length", MAX_FRAME.to_string());
+            }
+            request.body(body).unwrap()
+        };
+        let (transfer, body) = Session::new(
+            vec![
+                part(0, MAX_FRAME as u64, 0),
+                part(MAX_FRAME as u64, total as u64, 1),
+            ],
+            total as u64,
+        )
+        .unwrap();
+        let intent = upload::parse(&request(&raw, Body::empty(), None), &serial, route).unwrap();
+        assert!(drive_upload::supports_direct(&intent));
+        // Exercise the actual scoped HTTP handlers against an original, already
+        // negotiated receive pipeline independently of device availability.
+        ctx.range_uploads.0.lock().unwrap().insert(
+            session_id,
+            Arc::new(Upload {
+                intent,
+                route,
+                transfer,
+            }),
+        );
+        let path = || Path(serial.clone());
+        let state = State(ctx.clone());
+        let (closed, closed_body) =
+            Session::new(vec![part(0, total as u64, 0)], total as u64).unwrap();
+        drop(closed_body);
+        let original = ctx
+            .range_uploads
+            .0
+            .lock()
+            .unwrap()
+            .get(&session_id)
+            .unwrap()
+            .clone();
+        ctx.range_uploads.0.lock().unwrap().insert(
+            session_id,
+            Arc::new(Upload {
+                intent: original.intent.clone(),
+                route,
+                transfer: closed,
+            }),
+        );
+        let response =
+            capabilities(state.clone(), path(), request(&raw, Body::empty(), None)).await;
+        let status: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(status["parts"][0]["retry_allowed"], false);
+        let mut closed_put = request(
+            &raw,
+            Body::empty(),
+            Some(&format!("bytes 0-{}/{total}", total - 1)),
+        );
+        closed_put
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, total.to_string().parse().unwrap());
+        let response = put(state.clone(), path(), closed_put).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let result: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_ne!(result["retry_allowed"], true);
+        ctx.range_uploads
+            .0
+            .lock()
+            .unwrap()
+            .insert(session_id, original);
+
+        let mut stream = body.into_data_stream();
+        let first = tokio::spawn(put(
+            state.clone(),
+            path(),
+            request(&raw, Body::from(first_bytes.clone()), Some(&first_range)),
+        ));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            first_bytes.as_slice()
+        );
+        assert_eq!(first.await.unwrap().status(), StatusCode::ACCEPTED);
+        let broken = Body::from_stream(futures_util::stream::iter([Err::<Bytes, _>(
+            io::Error::from(io::ErrorKind::ConnectionReset),
+        )]));
+        let response = put(
+            state.clone(),
+            path(),
+            request(&raw, broken, Some(&second_range)),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let value: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(value["retry_allowed"], true);
+        let response =
+            capabilities(state.clone(), path(), request(&raw, Body::empty(), None)).await;
+        let status: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(status["parts"][0]["status"], "received");
+        assert_eq!(status["parts"][0]["retry_allowed"], false);
+        assert_eq!(status["parts"][1]["retry_allowed"], true);
+        let mut wrong = raw.clone();
+        wrong["file"] = json!(Uuid::new_v4());
+        assert_eq!(
+            put(
+                state.clone(),
+                path(),
+                request(
+                    &wrong,
+                    Body::from(second_bytes.clone()),
+                    Some(&second_range)
+                )
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            put(
+                state.clone(),
+                path(),
+                request(&raw, Body::from(second_bytes.clone()), Some(&overlap))
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let second = tokio::spawn(put(
+            state.clone(),
+            path(),
+            request(&raw, Body::from(second_bytes.clone()), Some(&second_range)),
+        ));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            second_bytes.as_slice()
+        );
+        assert!(stream.next().await.is_none());
+        assert_eq!(second.await.unwrap().status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            put(
+                state,
+                path(),
+                request(&raw, Body::from(second_bytes.clone()), Some(&second_range))
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT
+        );
+    }
+
+    #[tokio::test]
     async fn disconnect_after_prefix_cancels_a_waiting_lane() {
         use futures_util::StreamExt;
         let (session, body) = Session::new(vec![part(0, 2, 0), part(2, 4, 1)], 4).unwrap();
@@ -780,6 +1225,7 @@ fn fixture_range_body_with_abort(
         let claim = session.claim(index).unwrap();
         let part = session.parts[index].clone();
         let mut bytes = data.slice(part.start as usize..part.end as usize);
+        let data_byte = bytes[0];
         let frames = std::iter::from_fn(move || {
             (!bytes.is_empty()).then(|| Ok::<_, io::Error>(bytes.split_to(65539.min(bytes.len()))))
         });
@@ -795,8 +1241,13 @@ fn fixture_range_body_with_abort(
                     );
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
-                // Dropping the original sender reproduces a network disconnect.
-                drop(claim);
+                // Fail after the lane handed off a prefix, when replaying it
+                // would duplicate bytes in the existing whole-object stream.
+                let interrupted = Body::from_stream(futures_util::stream::iter([
+                    Ok(Bytes::copy_from_slice(&[data_byte])),
+                    Err(io::Error::from(io::ErrorKind::ConnectionReset)),
+                ]));
+                let _ = receive(claim, interrupted, part).await;
                 return;
             }
             if index == 0 {

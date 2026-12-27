@@ -259,8 +259,13 @@ impl LibState {
 pub enum FaultAction {
     /// Shared medium evidence changes while the original read succeeds.
     InvalidateMediumEvidence,
+    GoodShort(usize),
     /// 返回 CHECK CONDITION 与指定 sense。
-    CheckCondition { sense_key: u8, asc: u8, ascq: u8 },
+    CheckCondition {
+        sense_key: u8,
+        asc: u8,
+        ascq: u8,
+    },
     /// 返回 `TapeError::ScsiHost`。
     HostError(u16),
     /// 返回 `TapeError::Busy`。
@@ -466,6 +471,7 @@ impl SimLibrary {
             faults: Mutex::new(Vec::new()),
             log: Mutex::new(Vec::new()),
             session_epoch: std::sync::atomic::AtomicU64::new(0),
+            completed_mutation: Mutex::new(None),
             execution_guard: Mutex::new(None),
             identity: "sim:changer".to_string(),
         }
@@ -485,6 +491,7 @@ impl SimLibrary {
             faults: Mutex::new(Vec::new()),
             log: Mutex::new(Vec::new()),
             session_epoch: std::sync::atomic::AtomicU64::new(0),
+            completed_mutation: Mutex::new(None),
             execution_guard: Mutex::new(None),
             identity: format!("sim:drive{}@i{}", idx, initiator),
         }
@@ -602,6 +609,15 @@ fn changes_content(cdb: &[u8], data_in: Option<&[u8]>) -> bool {
         )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CompletedMediumMutation {
+    opcode: u8,
+    previous: [u8; 32],
+    previous_session: u64,
+    current: [u8; 32],
+    current_session: u64,
+}
+
 /// 一个模拟设备节点。
 pub struct SimTransport {
     lib: Arc<Mutex<LibState>>,
@@ -610,11 +626,27 @@ pub struct SimTransport {
     faults: Mutex<Vec<Fault>>,
     log: Mutex<Vec<u8>>,
     session_epoch: std::sync::atomic::AtomicU64,
+    completed_mutation: Mutex<Option<CompletedMediumMutation>>,
     execution_guard: Mutex<Option<(u64, usize)>>,
     identity: String,
 }
 
 impl SimTransport {
+    fn medium_token_at(&self, st: &LibState) -> Option<[u8; 32]> {
+        let Target::Drive(drive) = self.target else {
+            return None;
+        };
+        let loaded = st.drives.get(drive)?;
+        if !loaded.loaded || loaded.cartridge.is_none() {
+            return None;
+        }
+        let mut token = [0; 32];
+        token[..16].copy_from_slice(&st.change_scope);
+        token[16..24].copy_from_slice(&st.change_revision?.to_be_bytes());
+        token[24..].copy_from_slice(&(u64::try_from(drive).ok()?).to_be_bytes());
+        Some(token)
+    }
+
     pub fn fixture_set_execution_guard(&self, guard: Option<(u64, usize)>) {
         *self
             .execution_guard
@@ -676,6 +708,12 @@ impl SimTransport {
         data_in: Option<&[u8]>,
         data_out: Option<&mut [u8]>,
     ) -> Result<ScsiResult> {
+        if crate::scsi::transport::changes_session(cdb) {
+            *self
+                .completed_mutation
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = None;
+        }
         let result = self.dispatch_inner(cdb, data_in, data_out);
         if result.as_ref().is_err()
             || result.as_ref().is_ok_and(|r| r.status != 0)
@@ -728,6 +766,13 @@ impl SimTransport {
                         0,
                         &self.identity,
                     ),
+                    FaultAction::GoodShort(transferred) => finish_command(
+                        0,
+                        SenseInfo::from_bytes(&[]),
+                        transferred,
+                        0,
+                        &self.identity,
+                    ),
                     FaultAction::InvalidateMediumEvidence => {
                         unreachable!("handled before fault return")
                     }
@@ -739,6 +784,8 @@ impl SimTransport {
             }
         }
         let mut st = lock(&self.lib);
+        let previous = self.medium_token_at(&st);
+        let previous_session = self.session_epoch();
         let outcome = match self.target {
             Target::Changer => changer_with_pr(&mut st, self.initiator, cdb, data_in, data_out),
             Target::Drive(i) => drive_command(&mut st, i, self.initiator, cdb, data_in, data_out),
@@ -753,6 +800,30 @@ impl SimTransport {
                 .is_ok_and(|completion| completion.sense.sense_key == 6)
         {
             st.invalidate_change_evidence();
+        }
+        // This is positive evidence from the actual modeled device command.
+        // Fault-injected early returns never reach this point, even if they
+        // report GOOD with an exact-size (including zero) transfer.
+        if matches!(
+            op,
+            opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
+        ) && outcome
+            .as_ref()
+            .is_ok_and(|completion| completion.status == 0)
+            && let (Some(previous), Some(current), Some(previous_session)) =
+                (previous, self.medium_token_at(&st), previous_session)
+            && let Some(current_session) = previous_session.checked_add(1)
+        {
+            *self
+                .completed_mutation
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(CompletedMediumMutation {
+                opcode: op,
+                previous,
+                previous_session,
+                current,
+                current_session,
+            });
         }
         match outcome {
             Ok(Completion {
@@ -786,19 +857,49 @@ impl ScsiTransport for SimTransport {
     }
 
     fn medium_change_token(&self) -> Option<[u8; 32]> {
-        let st = lock(&self.lib);
-        let Target::Drive(drive) = self.target else {
-            return None;
-        };
-        let loaded = st.drives.get(drive)?;
-        if !loaded.loaded || loaded.cartridge.is_none() {
-            return None;
+        self.medium_token_at(&lock(&self.lib))
+    }
+
+    fn supports_single_medium_mutation(&self) -> bool {
+        matches!(self.target, Target::Drive(_))
+    }
+
+    fn verify_single_medium_mutation(
+        &self,
+        opcode: u8,
+        previous: [u8; 32],
+        previous_session: u64,
+        current: [u8; 32],
+        current_session: u64,
+    ) -> bool {
+        // The exact handle must have executed the real drive command.
+        // Merely observing a logged opcode and changed counters cannot prove
+        // that a zero-count FILEMARKS actually flushed the medium.
+        let completed = *self
+            .completed_mutation
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if completed
+            != Some(CompletedMediumMutation {
+                opcode,
+                previous,
+                previous_session,
+                current,
+                current_session,
+            })
+        {
+            return false;
         }
-        let mut token = [0; 32];
-        token[..16].copy_from_slice(&st.change_scope);
-        token[16..24].copy_from_slice(&st.change_revision?.to_be_bytes());
-        token[24..].copy_from_slice(&(u64::try_from(drive).ok()?).to_be_bytes());
-        Some(token)
+        previous[..16] == current[..16]
+            && previous[24..] == current[24..]
+            && u64::from_be_bytes(previous[16..24].try_into().expect("fixed revision"))
+                .checked_add(1)
+                == Some(u64::from_be_bytes(
+                    current[16..24].try_into().expect("fixed revision"),
+                ))
+            && previous_session.checked_add(1) == Some(current_session)
+            && self.medium_change_token() == Some(current)
+            && self.session_epoch() == Some(current_session)
     }
 
     fn session_epoch(&self) -> Option<u64> {

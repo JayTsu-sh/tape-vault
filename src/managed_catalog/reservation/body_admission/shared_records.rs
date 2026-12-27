@@ -1,10 +1,9 @@
-//! Shared-record planning and packing, deliberately separate from live body admission.
+//! Experimental shared-record packing, one-shot physical admission and S4 handoff.
 //!
-//! The plan describes one physical group and its independent member byte ranges.
-//! Experimental admission persists the plan and its proof atomically with
-//! logical member reservations; this grants no permission to issue a WRITE.
-//! Enabling a physical producer requires a versioned group admission, durable
-//! record proof and recovery/compatibility protocol, including index publication.
+//! One group retains its independent logical member identities and exact record
+//! digests. Experimental admission alone grants no WRITE authority. A distinct
+//! issued record consumes that authority once; the original pending record
+//! blocks ordinary recovery until the same group's S4 index is confirmed.
 #![allow(dead_code)]
 use super::*;
 use crate::error::{Result as TapeResult, TapeError};
@@ -172,6 +171,18 @@ impl SharedRecordPlan {
 
     pub(crate) fn end_block(&self) -> u64 {
         self.end_block
+    }
+
+    pub(crate) fn group(&self) -> Uuid {
+        self.group
+    }
+
+    pub(crate) fn reservation(&self) -> crate::scsi::reservation::ReservationKey {
+        self.reservation
+    }
+
+    pub(crate) fn index(&self) -> ActiveIndexIdentity {
+        self.index
     }
 
     pub(crate) fn members(&self) -> &[SharedRecordMember] {
@@ -380,6 +391,14 @@ impl PackedSharedRecords {
         &self.plan
     }
 
+    pub(crate) fn member_bytes(&self, member: &SharedRecordMember) -> &[u8] {
+        &self
+            .buffer
+            .as_ref()
+            .map(TransferBuffer::as_slice)
+            .unwrap_or(&[])[member.buffer_start..member.buffer_end]
+    }
+
     pub(crate) fn records(&self) -> impl Iterator<Item = &[u8]> {
         self.buffer
             .as_ref()
@@ -399,6 +418,16 @@ impl PackedSharedRecords {
                 .map(|bytes| (bytes.len(), Sha256::digest(bytes).into()))
                 .collect(),
         }
+    }
+}
+
+/// One consumed execution claim. Its constructor is private to the FDB
+/// transaction which persisted the original physical command authority.
+pub(crate) struct IssuedSharedRecords<'a>(&'a PackedSharedRecords);
+
+impl<'a> IssuedSharedRecords<'a> {
+    pub(crate) fn packed(self) -> &'a PackedSharedRecords {
+        self.0
     }
 }
 
@@ -544,6 +573,18 @@ impl PendingSharedRecords {
         key
     }
 
+    fn execution_key(&self) -> Vec<u8> {
+        let mut key = [
+            PREFIX,
+            b"shared-record-issued/1/",
+            self.plan.members[0].intent().namespace.as_bytes(),
+        ]
+        .concat();
+        key.extend_from_slice(self.plan.members[0].intent().volume_id.as_bytes());
+        key.extend_from_slice(self.plan.group.as_bytes());
+        key
+    }
+
     /// Every logical member claim must still match the single physical
     /// reservation. An extra member or missing claim prevents recovery.
     async fn require_original_claims(&self, tr: &Transaction) -> Result<()> {
@@ -590,6 +631,53 @@ impl PendingSharedRecords {
     }
 }
 
+/// Verify the saved original physical plan, S4 identity and complete sealed
+/// handoff at the observation transaction's own read version.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::managed_catalog) async fn require_shared_observation_at(
+    tr: &Transaction,
+    key: &[u8],
+    value: &[u8],
+    history_key: &[u8],
+    history_value: &[u8],
+    previous: ActiveIndexIdentity,
+    current: ActiveIndexIdentity,
+    eod: Option<u64>,
+    batch: Uuid,
+) -> Result<()> {
+    let pending = PendingSharedRecords::decode(value)?;
+    let eod = eod.ok_or(CatalogError::Incomplete)?;
+    let mut expected = b"SRS1".to_vec();
+    active_volume::encode_index(&mut expected, current);
+    expected.extend_from_slice(&eod.to_be_bytes());
+    expected.extend_from_slice(value);
+    if pending.key() != key
+        || pending.execution_key() != history_key
+        || pending.plan.index != previous
+        || pending.plan.group != batch
+        || current.volume_uuid != previous.volume_uuid
+        || current.generation != pending.plan.members[0].intent().volume_generation
+        || current.location.start_block != pending.plan.end_block + 1
+        || eod <= current.location.start_block
+        || expected != history_value
+        || tr.get(key, false).await?.as_deref() != Some(value)
+        || tr.get(history_key, false).await?.as_deref() != Some(history_value)
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    active_batch::require_shared_handoff_at(
+        tr,
+        batch,
+        &pending
+            .plan
+            .members
+            .iter()
+            .map(SharedRecordMember::intent)
+            .collect::<Vec<_>>(),
+    )
+    .await
+}
+
 impl ManagedCatalog {
     /// Experimental admission only. Reserve the exact original member set,
     /// physical range and proof in one transaction. No physical execution
@@ -613,17 +701,19 @@ impl ManagedCatalog {
             first.volume_id,
         )
         .await?;
+        volume_write_binding::require_execution_at(
+            &tr,
+            first.namespace,
+            first.volume_id,
+            first.owner_epoch,
+        )
+        .await?;
         volume_write_binding::require_body_reservation_at(&tr, first, plan.reservation).await?;
         if active_volume::request_current_index(&tr, &receipt_stub(first)).await?
             != Some(plan.index)
             || active_volume::recovery_active(&tr, first.volume_id).await?
         {
             return Err(CatalogError::PoolBusy);
-        }
-        // Initially the physical debit equals the sum of member bytes. The
-        // padded tail still needs its own capacity debit before admission.
-        if plan.tail != SharedTail::Short {
-            return Err(CatalogError::Invalid("共享记录填充尾部容量尚未准入"));
         }
         let key = pending.key();
         let value = pending.encode();
@@ -702,10 +792,336 @@ impl ManagedCatalog {
                 return Err(CatalogError::PoolBusy);
             }
         }
+        let padding = (plan.physical_bytes - plan.valid_bytes) as u64;
+        if padding != 0 {
+            volume_write_binding::plan_space_debit_bytes(&tr, first, padding)
+                .await?
+                .ok_or(CatalogError::OwnerFenced)?
+                .apply(&tr);
+        }
         tr.set(&key, &value);
         pending.require_original_claims(&tr).await?;
         tr.commit().await.map_err(foundationdb::FdbError::from)?;
         Ok(())
+    }
+
+    /// Consume execution exactly once. A lost transaction reply is itself
+    /// indeterminate and never permits a subsequent caller to reissue WRITE.
+    pub(in crate::managed_catalog) async fn begin_shared_execution<'a>(
+        &self,
+        packed: &'a PackedSharedRecords,
+    ) -> Result<IssuedSharedRecords<'a>> {
+        let pending = PendingSharedRecords {
+            plan: packed.plan.clone(),
+            proof: packed.record_proof(),
+        };
+        let first = pending.plan.members[0].intent();
+        let tr = self.db.create_trx()?;
+        volume_write_binding::require_for_route(
+            &tr,
+            &first.library_serial,
+            pending.plan.route,
+            first.owner_epoch,
+            first.volume_id,
+        )
+        .await?;
+        volume_write_binding::require_execution_at(
+            &tr,
+            first.namespace,
+            first.volume_id,
+            first.owner_epoch,
+        )
+        .await?;
+        volume_write_binding::require_body_reservation_at(&tr, first, pending.plan.reservation)
+            .await?;
+        Self::verify_reserved_append_tail_at(
+            &tr,
+            &first.library_serial,
+            pending.plan.route,
+            first.owner_epoch,
+            pending.plan.index,
+            pending.plan.start_block,
+        )
+        .await?;
+        if tr.get(&pending.key(), false).await?.as_deref() != Some(pending.encode().as_slice())
+            || tr.get(&pending.execution_key(), false).await?.is_some()
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        pending.require_original_claims(&tr).await?;
+        tr.set(&pending.execution_key(), &pending.encode());
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(IssuedSharedRecords(packed))
+    }
+
+    /// Experimental guarded physical producer, with the ordinary S4 batch as
+    /// its publication boundary. The exact shared proof remains durable.
+    pub(crate) async fn append_shared_group(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        packed: &PackedSharedRecords,
+    ) -> TapeResult<Vec<PreparedActiveFile>> {
+        self.append_shared_group_inner(volume, packed, true, std::future::ready(Ok(())))
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fixture_append_shared_without_observation(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        packed: &PackedSharedRecords,
+    ) -> TapeResult<Vec<PreparedActiveFile>> {
+        self.append_shared_group_inner(volume, packed, false, std::future::ready(Ok(())))
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fixture_append_shared_after_body(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        packed: &PackedSharedRecords,
+        after_body: impl std::future::Future<Output = TapeResult<()>>,
+    ) -> TapeResult<Vec<PreparedActiveFile>> {
+        self.append_shared_group_inner(volume, packed, true, after_body)
+            .await
+    }
+
+    async fn append_shared_group_inner(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        packed: &PackedSharedRecords,
+        observe: bool,
+        after_body: impl std::future::Future<Output = TapeResult<()>>,
+    ) -> TapeResult<Vec<PreparedActiveFile>> {
+        let catalog = |e: CatalogError| TapeError::Catalog(e.to_string());
+        let result = async {
+            self.reserve_active_shared_records(packed)
+                .await
+                .map_err(catalog)?;
+            let issued = self.begin_shared_execution(packed).await.map_err(catalog)?;
+            let end = volume.append_shared_records(issued)?;
+            after_body.await?;
+            let pending = PendingSharedRecords {
+                plan: packed.plan.clone(),
+                proof: packed.record_proof(),
+            };
+            let mut files = Vec::with_capacity(pending.plan.members.len());
+            for member in pending.plan.members() {
+                let path = member.intent().ltfs_path().map_err(catalog)?;
+                let file = prepare_active_file(volume, &path, member.intent()).map_err(catalog)?;
+                if volume
+                    .pending_file_node(&path)
+                    .map(|node| node.extents.as_slice())
+                    != Some(member.extents())
+                {
+                    return Err(TapeError::ReadIntegrity("共享记录原文件区间改变"));
+                }
+                files.push(file);
+            }
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            let first = pending.plan.members[0].intent();
+            volume_write_binding::require_for_route(
+                &tr,
+                &first.library_serial,
+                pending.plan.route,
+                first.owner_epoch,
+                first.volume_id,
+            )
+            .await
+            .map_err(catalog)?;
+            volume_write_binding::require_execution_at(
+                &tr,
+                first.namespace,
+                first.volume_id,
+                first.owner_epoch,
+            )
+            .await
+            .map_err(catalog)?;
+            volume_write_binding::require_body_reservation_at(&tr, first, pending.plan.reservation)
+                .await
+                .map_err(catalog)?;
+            if tr
+                .get(&pending.key(), false)
+                .await
+                .map_err(CatalogError::from)
+                .map_err(catalog)?
+                .as_deref()
+                != Some(pending.encode().as_slice())
+                || tr
+                    .get(&pending.execution_key(), false)
+                    .await
+                    .map_err(CatalogError::from)
+                    .map_err(catalog)?
+                    .as_deref()
+                    != Some(pending.encode().as_slice())
+            {
+                return Err(catalog(CatalogError::PoolBusy));
+            }
+            pending
+                .require_original_claims(&tr)
+                .await
+                .map_err(catalog)?;
+            for (file, member) in files.iter().zip(pending.plan.members()) {
+                let (intent, permit) = matching_at(&tr, &file.receipt)
+                    .await
+                    .map_err(catalog)?
+                    .ok_or_else(|| catalog(CatalogError::Incomplete))?;
+                if &intent != member.intent()
+                    || !parent_matches_at(&tr, &intent).await.map_err(catalog)?
+                {
+                    return Err(catalog(CatalogError::PoolBusy));
+                }
+                let receipt = &file.receipt;
+                if receipt.size != 0 {
+                    let digest: [u8; 32] = Sha256::digest(packed.member_bytes(member)).into();
+                    body_layouts::store_upload_digests_at(&tr, receipt, &[digest])
+                        .await
+                        .map_err(catalog)?;
+                }
+                // The sealed batch consumes original reservations in the same transaction.
+                tr.set(
+                    &requests::intent_key(receipt),
+                    &requests::encode_intent(receipt, permit),
+                );
+                tr.set(
+                    &super::super::upgraded_key(&intent),
+                    &super::super::encode_version(&intent, permit, 2),
+                );
+            }
+            active_batch::stage_shared_batch_at(&tr, pending.plan.group, &files)
+                .await
+                .map_err(catalog)?;
+            tr.commit()
+                .await
+                .map_err(foundationdb::FdbError::from)
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            let (current, eod) = volume.commit_shared_records(end)?;
+            let current = ActiveIndexIdentity::from(current);
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            volume_write_binding::require_for_route(
+                &tr,
+                &first.library_serial,
+                pending.plan.route,
+                first.owner_epoch,
+                first.volume_id,
+            )
+            .await
+            .map_err(catalog)?;
+            volume_write_binding::require_execution_at(
+                &tr,
+                first.namespace,
+                first.volume_id,
+                first.owner_epoch,
+            )
+            .await
+            .map_err(catalog)?;
+            volume_write_binding::require_body_reservation_at(&tr, first, pending.plan.reservation)
+                .await
+                .map_err(catalog)?;
+            if current.generation != first.volume_generation
+                || tr
+                    .get(&pending.key(), false)
+                    .await
+                    .map_err(CatalogError::from)
+                    .map_err(catalog)?
+                    .as_deref()
+                    != Some(pending.encode().as_slice())
+                || tr
+                    .get(&pending.execution_key(), false)
+                    .await
+                    .map_err(CatalogError::from)
+                    .map_err(catalog)?
+                    .as_deref()
+                    != Some(pending.encode().as_slice())
+            {
+                return Err(catalog(CatalogError::PoolBusy));
+            }
+            active_batch::require_shared_batch_at(
+                &tr,
+                pending.plan.group,
+                files.iter().map(|file| file.receipt.clone()).collect(),
+            )
+            .await
+            .map_err(catalog)?;
+            for (member, file) in pending.plan.members().iter().zip(&files) {
+                let path = member.intent().ltfs_path().map_err(catalog)?;
+                let observed = prepare_committed_active_file(volume, &path, member.intent())
+                    .map_err(catalog)?;
+                if observed.receipt != file.receipt
+                    || volume
+                        .index()
+                        .find_file(&path)
+                        .map(|node| node.extents.as_slice())
+                        != Some(member.extents())
+                {
+                    return Err(TapeError::ReadIntegrity("共享记录 S4 原成员区间或收据改变"));
+                }
+            }
+            // Record the verified S4 identity while keeping SRR1 frozen.
+            // Only atomic observation of this exact identity releases it.
+            let mut confirmed = b"SRS1".to_vec();
+            active_volume::encode_index(&mut confirmed, current);
+            confirmed.extend_from_slice(&eod.to_be_bytes());
+            confirmed.extend_from_slice(&pending.encode());
+            tr.set(&pending.execution_key(), &confirmed);
+
+            tr.commit()
+                .await
+                .map_err(foundationdb::FdbError::from)
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            if !observe {
+                return Ok(files);
+            }
+            // Observation consumes the frozen SRR1 in the very same transaction
+            // as the exact S4 index identity and EOD.
+            let (key, original, history_key, history_value) = (
+                pending.key(),
+                pending.encode(),
+                pending.execution_key(),
+                confirmed,
+            );
+            let mut count = 0u64;
+            volume.index().walk_files(|_, _| count += 1);
+            let outcome = self
+                .record_shared_active_volume_index(
+                    &first.library_serial,
+                    first.owner_epoch,
+                    first.volume_id,
+                    pending.plan.group,
+                    pending.plan.index,
+                    current,
+                    count,
+                    eod,
+                    &key,
+                    &original,
+                    &history_key,
+                    &history_value,
+                )
+                .await
+                .map_err(catalog)?;
+            if !matches!(
+                outcome,
+                ActiveIndexOutcome::Recorded | ActiveIndexOutcome::AlreadyRecorded
+            ) {
+                return Err(catalog(CatalogError::PoolBusy));
+            }
+            Ok(files)
+        }
+        .await;
+        if let Err(error) = &result {
+            volume.freeze_original_body_confirmation(error);
+        }
+        result
     }
 
     /// Discover the frozen group after an uncertain result. The new owner
@@ -749,7 +1165,40 @@ impl ManagedCatalog {
         {
             return Err(CatalogError::Corrupt("共享记录原组与恢复卷身份不同"));
         }
-        pending.require_original_claims(&tr).await?;
+        if tr
+            .get(
+                &active_batch::batch_key(first.volume_id, first.volume_generation),
+                false,
+            )
+            .await?
+            .is_some()
+        {
+            let issued = tr
+                .get(&pending.execution_key(), false)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            let original = pending.encode();
+            // SRS1 is an observed-on-device proof; SRR1 still freezes
+            // ordinary observation until the exact index transaction.
+            if issued.as_ref() != original.as_slice()
+                && !(issued.starts_with(b"SRS1") && issued.get(62..) == Some(original.as_slice()))
+            {
+                return Err(CatalogError::Corrupt("共享记录交接缺少原发令证明"));
+            }
+            active_batch::require_shared_handoff_at(
+                &tr,
+                pending.plan.group,
+                &pending
+                    .plan
+                    .members
+                    .iter()
+                    .map(SharedRecordMember::intent)
+                    .collect::<Vec<_>>(),
+            )
+            .await?;
+        } else {
+            pending.require_original_claims(&tr).await?;
+        }
         Ok(Some(pending))
     }
 }

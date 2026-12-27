@@ -10,7 +10,7 @@ const SUBTYPE: u8 = 10;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 mod durable;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
-pub(in crate::managed_catalog) mod shared_records;
+pub(crate) mod shared_records;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(crate) use durable::{
     DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember,
@@ -23,8 +23,8 @@ pub(in crate::managed_catalog) use durable::{
 };
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(in crate::managed_catalog) use durable::{
-    require_deferred_ip_catchup_at, require_deferred_maintenance_history_at,
-    require_history_plan_at,
+    deferred_maintenance_retains_ip_at, require_deferred_ip_catchup_at,
+    require_deferred_maintenance_history_at, require_history_plan_at,
 };
 
 #[derive(Clone, Debug)]
@@ -40,6 +40,7 @@ pub(crate) struct BodyAppendAdmission {
     original: ActiveFileIntent,
     deferred_index: bool,
     grouped: bool,
+    paged_group: bool,
 }
 
 /// A successful guarded append whose exact original range and receipt match.
@@ -113,6 +114,7 @@ impl BodyAppendAdmission {
             original: intent.clone(),
             deferred_index: false,
             grouped: false,
+            paged_group: false,
         })
     }
 
@@ -151,9 +153,36 @@ impl BodyAppendAdmission {
         Ok(admission)
     }
 
+    /// Explicit opt-in for the expanded, authoritative paged protocol.
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    pub(crate) fn new_deferred_paged_group(
+        route: ActiveLibraryRoute,
+        batch: Uuid,
+        start: &BodyBatchStart,
+        intent: &ActiveFileIntent,
+    ) -> Result<Self> {
+        let mut admission = Self::new_deferred_group(route, batch, start, intent)?;
+        admission.paged_group = true;
+        Ok(admission)
+    }
+
     #[cfg(any(test, feature = "hardware-fault-tests"))]
     pub(super) fn is_grouped(&self) -> bool {
         self.grouped
+    }
+
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    pub(crate) fn is_paged_group(&self) -> bool {
+        self.paged_group
+    }
+
+    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    pub(crate) fn group_file_limit(&self) -> usize {
+        if self.paged_group {
+            MAX_PAGED_GROUP_FILES
+        } else {
+            MAX_DEFERRED_GROUP_FILES
+        }
     }
 
     pub(super) fn is_deferred(&self) -> bool {
@@ -171,7 +200,9 @@ impl BodyAppendAdmission {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut value = vec![if self.grouped {
+        let mut value = vec![if self.paged_group {
+            4
+        } else if self.grouped {
             3
         } else if self.deferred_index {
             2
@@ -208,7 +239,7 @@ impl BodyAppendAdmission {
         let corrupt = || CatalogError::Corrupt("原正文准入记录身份或范围");
         let payload_end = match bytes.first() {
             Some(1) => bytes.len(),
-            Some(2 | 3) => bytes.len().checked_sub(32).ok_or_else(corrupt)?,
+            Some(2 | 3 | 4) => bytes.len().checked_sub(32).ok_or_else(corrupt)?,
             _ => return Err(corrupt()),
         };
         if !(HEADER + 33..=HEADER + 8192).contains(&payload_end) {
@@ -247,6 +278,8 @@ impl BodyAppendAdmission {
             2 => Self::new_deferred(route, batch, &start, &original),
             #[cfg(any(test, feature = "hardware-fault-tests"))]
             3 => Self::new_deferred_group(route, batch, &start, &original),
+            #[cfg(any(test, feature = "hardware-fault-tests"))]
+            4 => Self::new_deferred_paged_group(route, batch, &start, &original),
             _ => return Err(corrupt()),
         }
         .map_err(|_| corrupt())?;
@@ -325,6 +358,8 @@ impl BodyAppendAdmission {
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(crate) const MAX_DEFERRED_GROUP_FILES: usize = 16;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
+const MAX_PAGED_GROUP_FILES: usize = 17;
+#[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(crate) const MAX_DEFERRED_GROUP_BYTES: u64 = 64 << 30;
 
 /// Validate the common physical group and exact consecutive member ranges.
@@ -332,7 +367,7 @@ pub(crate) const MAX_DEFERRED_GROUP_BYTES: u64 = 64 << 30;
 pub(super) fn validate_ordered_group(members: &[&BodyAppendAdmission]) -> Result<()> {
     let invalid = || CatalogError::Invalid("原延迟正文组成员、范围或执行身份不同");
     let original = members.first().ok_or_else(invalid)?;
-    if members.len() > MAX_DEFERRED_GROUP_FILES {
+    if members.len() > original.group_file_limit() {
         return Err(invalid());
     }
     let mut end = original.start_block;
@@ -356,6 +391,7 @@ pub(super) fn validate_ordered_group(members: &[&BodyAppendAdmission]) -> Result
             || intent.pool_id != original.original.pool_id
             || intent.owner_epoch != original.original.owner_epoch
             || member.grouped != original.grouped
+            || member.paged_group != original.paged_group
             || member.deferred_index != original.deferred_index
             || (members.len() > 1 && !member.is_grouped())
             || intent.expected_size > crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
@@ -443,7 +479,7 @@ impl ManagedCatalog {
         )
         .await?;
         let prefix = volume_prefix_for(namespace, volume);
-        let rows = read_page(&tr, &prefix, None, MAX_DEFERRED_GROUP_FILES, false).await?;
+        let rows = read_page(&tr, &prefix, None, MAX_PAGED_GROUP_FILES, false).await?;
         if rows.next.is_some() {
             return Err(CatalogError::Corrupt("原延迟正文组超过范围预算"));
         }
@@ -494,7 +530,7 @@ async fn deferred_group_rows(
     intent: &ActiveFileIntent,
 ) -> Result<Vec<BodyAppendAdmission>> {
     let prefix = volume_prefix(intent);
-    let rows = read_page(tr, &prefix, None, MAX_DEFERRED_GROUP_FILES, false).await?;
+    let rows = read_page(tr, &prefix, None, MAX_PAGED_GROUP_FILES, false).await?;
     if rows.next.is_some() {
         return Err(CatalogError::PoolBusy);
     }
@@ -590,7 +626,7 @@ pub(super) async fn group_reservations_match(
         tr,
         &super::volume_prefix(intent.volume_id, intent.volume_generation),
         None,
-        MAX_DEFERRED_GROUP_FILES,
+        MAX_PAGED_GROUP_FILES,
         false,
     )
     .await?;
@@ -891,10 +927,10 @@ mod tests {
     }
 
     #[test]
-    fn v3_group_limits_separate_member_count_group_bytes_and_single_file_size() {
+    fn versioned_group_limits_separate_member_count_group_bytes_and_single_file_size() {
         let (intent, route, start) = original();
         let batch = Uuid::new_v4();
-        let make_group = |sizes: &[u64]| {
+        let make_group = |sizes: &[u64], paged: bool| {
             let mut start = start.clone();
             sizes
                 .iter()
@@ -905,27 +941,57 @@ mod tests {
                     member.file_id = Uuid::new_v4();
                     member.name = format!("member-{i}").into_bytes();
                     member.expected_size = *size;
-                    let admission =
+                    let admission = if paged {
+                        BodyAppendAdmission::new_deferred_paged_group(route, batch, &start, &member)
+                    } else {
                         BodyAppendAdmission::new_deferred_group(route, batch, &start, &member)
-                            .unwrap();
+                    }
+                    .unwrap();
                     start.block = admission.end_block;
                     admission
                 })
                 .collect::<Vec<_>>()
         };
-        let valid = make_group(&[4 << 30; 16]);
+        let valid = make_group(&[4 << 30; 16], false);
         assert!(validate_ordered_group(&valid.iter().collect::<Vec<_>>()).is_ok());
-        let too_many = make_group(&[524_288; 17]);
+        let too_many = make_group(&[524_288; 17], false);
         assert!(validate_ordered_group(&too_many.iter().collect::<Vec<_>>()).is_err());
-        let below = make_group(&[32 << 30, (32 << 30) - 524_288]);
+        let below = make_group(&[32 << 30, (32 << 30) - 524_288], false);
         assert!(validate_ordered_group(&below.iter().collect::<Vec<_>>()).is_ok());
-        let too_large = make_group(&[32 << 30, (32 << 30) + 524_288]);
+        let too_large = make_group(&[32 << 30, (32 << 30) + 524_288], false);
         assert!(validate_ordered_group(&too_large.iter().collect::<Vec<_>>()).is_err());
-        let single = make_group(&[crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES]);
+        let single = make_group(&[crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES], false);
         assert!(validate_ordered_group(&single.iter().collect::<Vec<_>>()).is_ok());
+        let mut at_limit = [4 << 30; 17];
+        at_limit[15] = 2 << 30;
+        at_limit[16] = 2 << 30;
+        let exact = make_group(&at_limit, true);
+        assert!(validate_ordered_group(&exact.iter().collect::<Vec<_>>()).is_ok());
+        at_limit[16] += 524_288;
+        let over = make_group(&at_limit, true);
+        assert!(validate_ordered_group(&over.iter().collect::<Vec<_>>()).is_err());
+        let mut below_limit = at_limit;
+        below_limit[16] -= 2 * 524_288;
+        let below = make_group(&below_limit, true);
+        assert!(validate_ordered_group(&below.iter().collect::<Vec<_>>()).is_ok());
+        for sizes in [
+            &[524_288; 16][..],
+            &[524_288; 17][..],
+            &[32 << 30, 32 << 30][..],
+        ] {
+            let group = make_group(sizes, true);
+            assert!(validate_ordered_group(&group.iter().collect::<Vec<_>>()).is_ok());
+        }
+        for sizes in [&[524_288; 18][..], &[32 << 30, (32 << 30) + 524_288][..]] {
+            let group = make_group(sizes, true);
+            assert!(validate_ordered_group(&group.iter().collect::<Vec<_>>()).is_err());
+        }
         let mut oversize = intent;
         oversize.expected_size = crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES + 524_288;
         assert!(BodyAppendAdmission::new_deferred_group(route, batch, &start, &oversize).is_err());
+        assert!(
+            BodyAppendAdmission::new_deferred_paged_group(route, batch, &start, &oversize).is_err()
+        );
     }
 
     #[tokio::test]

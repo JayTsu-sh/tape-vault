@@ -179,6 +179,28 @@ pub trait ScsiTransport {
         None
     }
 
+    /// Certify the expected transition of one successfully completed, strictly
+    /// checked medium-mutating CDB, with no extra mutation or session change.
+    /// An implementation must account for the exact command's own mutation;
+    /// opaque token arithmetic outside the transport cannot establish this.
+    /// Unsupported transports return false, including real SG_IO today.
+    fn verify_single_medium_mutation(
+        &self,
+        _opcode: u8,
+        _previous: [u8; 32],
+        _previous_session: u64,
+        _current: [u8; 32],
+        _current_session: u64,
+    ) -> bool {
+        false
+    }
+
+    /// Whether the transport can certify the above transition before issuing
+    /// a shared-record WRITE. Unsupported transports must fail before I/O.
+    fn supports_single_medium_mutation(&self) -> bool {
+        false
+    }
+
     /// Opaque evidence for the station containing this I/E element. Equal
     /// proofs exclude operator access and interruptions of station observation
     /// between samples, including across initiators. Ordinary robot movement

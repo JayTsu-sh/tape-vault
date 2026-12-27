@@ -534,7 +534,9 @@ impl Worker {
                 let volume = active.owner.as_ref().expect("selected volume").volume;
                 if deferred_request_selected(volume, &group[0].request) {
                     let mut bytes = group[0].request.expected_size;
-                    while group.len() < crate::managed_catalog::MAX_DEFERRED_GROUP_FILES {
+                    while group.len()
+                        < crate::daemon::media_write::deferred_group_file_limit(volume)
+                    {
                         let Some(next) = pending.front() else {
                             break;
                         };
@@ -681,20 +683,34 @@ impl Worker {
             reservation::verify_holder_without_ua_retry(&active.device, key)
         });
         let started = std::time::Instant::now();
-        let outcome = Box::pin(
-            control
-                .catalog
-                .checkpoint_deferred_ip_maintenance_with_admission(
-                    &control.serial,
-                    control.route,
-                    epoch,
-                    owner.volume,
-                    key,
-                    &checked,
-                    admit,
-                ),
-        )
-        .await;
+        let outcome = if !force {
+            Box::pin(control.catalog.checkpoint_deferred_maintenance_with_policy(
+                &control.serial,
+                control.route,
+                epoch,
+                owner.volume,
+                key,
+                &checked,
+                !crate::daemon::media_write::deferred_dp_only_full_enabled(owner.volume),
+                admit,
+            ))
+            .await
+        } else {
+            Box::pin(
+                control
+                    .catalog
+                    .checkpoint_deferred_ip_maintenance_with_admission(
+                        &control.serial,
+                        control.route,
+                        epoch,
+                        owner.volume,
+                        key,
+                        &checked,
+                        admit,
+                    ),
+            )
+            .await
+        };
         if let Some(error) = self.persist_write_fault(&owner, epoch, &tracked).await {
             return Err(error);
         }
@@ -1293,16 +1309,21 @@ impl Worker {
                     ) else {
                         return Ok(None);
                     };
-                    let Some(write) = queue.take_ready(writes, |request| {
-                        request.parent_path.as_slice() == b"/"
-                            && deferred_request_selected(head.volume_id, request)
-                            && bytes
-                                .checked_add(request.expected_size)
-                                .is_some_and(|total| {
-                                    total <= remaining.min(closing_remaining)
-                                        && total <= crate::managed_catalog::MAX_DEFERRED_GROUP_BYTES
-                                })
-                    }) else {
+                    let Some(write) = queue.take_ready_with_member_limit(
+                        writes,
+                        admissions[0].group_file_limit(),
+                        |request| {
+                            request.parent_path.as_slice() == b"/"
+                                && deferred_request_selected(head.volume_id, request)
+                                && bytes
+                                    .checked_add(request.expected_size)
+                                    .is_some_and(|total| {
+                                        total <= remaining.min(closing_remaining)
+                                            && total
+                                                <= crate::managed_catalog::MAX_DEFERRED_GROUP_BYTES
+                                    })
+                        },
+                    ) else {
                         return Ok(None);
                     };
                     // Admission may discover a dependency not represented
@@ -1377,6 +1398,7 @@ impl Worker {
                             control.route,
                             batch,
                             start,
+                            admissions,
                             &upload,
                             remaining_attributes,
                         ),

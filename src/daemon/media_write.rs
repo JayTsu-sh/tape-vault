@@ -1569,6 +1569,8 @@ fn deferred_manifest_format(volume: Uuid) -> crate::managed_catalog::DeferredMan
     };
     if !deferred_put_enabled(volume) {
         DeferredManifestFormat::Legacy
+    } else if selected("TAPE_RS_DEFERRED_PAGED_V4_VOLUME") {
+        DeferredManifestFormat::AuthoritativePages
     } else if selected("TAPE_RS_DEFERRED_REQUIRED_PAGES_V2_VOLUME") {
         DeferredManifestFormat::RequiredPages
     } else if selected("TAPE_RS_DEFERRED_PAGED_MANIFEST_VOLUME") {
@@ -1576,6 +1578,11 @@ fn deferred_manifest_format(volume: Uuid) -> crate::managed_catalog::DeferredMan
     } else {
         DeferredManifestFormat::Legacy
     }
+}
+
+#[cfg(feature = "hardware-fault-tests")]
+pub(in crate::daemon) fn deferred_group_file_limit(volume: Uuid) -> usize {
+    deferred_manifest_format(volume).group_file_limit()
 }
 
 /// Optional field-only key prefix allows a paired ordinary upload of the same
@@ -1688,6 +1695,7 @@ pub(in crate::daemon) async fn prepare_rolling_upload(
     route: ActiveLibraryRoute,
     batch: Uuid,
     start: &crate::ltfs::volume::BodyBatchStart,
+    previous: &[BodyAppendAdmission],
     upload: &ActiveMediaUpload,
     max_attributes_bytes: usize,
 ) -> Result<PreparedRollingUpload> {
@@ -1723,8 +1731,15 @@ pub(in crate::daemon) async fn prepare_rolling_upload(
         metadata.as_ref(),
         intent.expected_size,
     )?;
-    let admission = BodyAppendAdmission::new_deferred_group(route, batch, start, intent)
-        .map_err(|e| catalog_error("滚动正文原范围", e))?;
+    let leader = previous
+        .first()
+        .ok_or_else(|| TapeError::Catalog("滚动正文组为空".into()))?;
+    let admission = if leader.is_paged_group() {
+        BodyAppendAdmission::new_deferred_paged_group(route, batch, start, intent)
+    } else {
+        BodyAppendAdmission::new_deferred_group(route, batch, start, intent)
+    }
+    .map_err(|e| catalog_error("滚动正文原范围", e))?;
     PreparedRollingUpload::new(upload, admission, path, metadata)
 }
 
@@ -1765,6 +1780,7 @@ pub(in crate::daemon) async fn append_deferred_active_group(
             reason: "延迟正文未取得实验卷及当前执行许可".into(),
         });
     }
+    let format = deferred_manifest_format(intent.volume_id);
     let previous = ActiveIndexIdentity::from(volume.verified_committed_index_construct()?);
     let batch = Uuid::new_v4();
     let paths = paths_for_batch(intent.volume_id, previous.generation, batch, uploads)?;
@@ -1841,8 +1857,12 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     let mut inputs = Vec::with_capacity(uploads.len());
     for ((upload, path), attributes) in uploads.iter().zip(paths).zip(metadata) {
         let admission =
-            BodyAppendAdmission::new_deferred_group(route, batch, &start, &upload.intent)
-                .map_err(|e| catalog_error("延迟正文原范围", e))?;
+            if format == crate::managed_catalog::DeferredManifestFormat::AuthoritativePages {
+                BodyAppendAdmission::new_deferred_paged_group(route, batch, &start, &upload.intent)
+            } else {
+                BodyAppendAdmission::new_deferred_group(route, batch, &start, &upload.intent)
+            }
+            .map_err(|e| catalog_error("延迟正文原范围", e))?;
         start.block = admission.end_block();
         admissions.push(admission.clone());
         inputs.push(PreparedRollingUpload::new(
@@ -1878,7 +1898,9 @@ pub(in crate::daemon) async fn append_deferred_active_group(
             )?);
             previous_view = volume.staged_index().clone();
         }
-        while let Some(next) = rolling.as_deref_mut() {
+        while admissions.len() < format.group_file_limit()
+            && let Some(next) = rolling.as_deref_mut()
+        {
             let Some(prepared) = next(&volume, batch, &start, &admissions, remaining_attributes)?
             else {
                 break;
@@ -1898,11 +1920,7 @@ pub(in crate::daemon) async fn append_deferred_active_group(
             previous_view = volume.staged_index().clone();
         }
         catalog
-            .register_deferred_group_with_manifest(
-                &mut volume,
-                &members,
-                deferred_manifest_format(intent.volume_id),
-            )
+            .register_deferred_group_with_manifest(&mut volume, &members, format)
             .await?;
         let outcomes = catalog
             .publish_deferred_group(intent)
@@ -1932,6 +1950,77 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         volume.into_deferred_session().map(Box::new),
         versions,
     ))
+}
+
+/// Shared-record S4 execution for a budgeted in-memory group. The caller has
+/// exclusive device authority and must obtain a bounded final-buffer grant
+/// before packing. The experimental selector remains disabled pending
+/// takeover and independent LTFS compatibility acceptance.
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[allow(dead_code)]
+pub(crate) async fn commit_shared_media_group<'a>(
+    catalog: &ManagedCatalog,
+    mut volume: LtfsVolume<'a>,
+    packed: &crate::managed_catalog::shared_records::PackedSharedRecords,
+) -> Result<ActiveMediaCommit<'a>> {
+    let plan = packed.plan();
+    let first = plan
+        .members()
+        .first()
+        .ok_or(TapeError::ReadIntegrity("共享记录组为空"))?
+        .intent();
+    let serial = &first.library_serial;
+    let previous = ActiveIndexIdentity::from(volume.verified_committed_index_construct()?);
+    let route = catalog
+        .active_library_route(serial)
+        .await
+        .map_err(|e| catalog_error("共享记录路由", e))?
+        .ok_or_else(|| TapeError::NotReady("共享记录带库不存在".into()))?;
+    require_media_io(catalog, serial, route, first.owner_epoch, first.volume_id).await?;
+    let pool = catalog
+        .active_pool_for_route(
+            serial,
+            route,
+            first
+                .pool_id
+                .ok_or(TapeError::ReadIntegrity("共享记录缺少池"))?,
+        )
+        .await
+        .map_err(|e| catalog_error("共享记录池", e))?
+        .ok_or_else(|| TapeError::NotReady("共享记录池不存在".into()))?;
+    let count = catalog
+        .active_volume_file_count(serial, route, first.owner_epoch, first.volume_id)
+        .await
+        .map_err(|e| catalog_error("共享记录卷文件数", e))?;
+    if count != index_file_count(volume.index())
+        || count
+            .checked_add(plan.members().len() as u64)
+            .is_none_or(|count| count > pool.file_limit)
+    {
+        return Err(TapeError::NotReady("共享组超出原卷文件数限制".into()));
+    }
+    let mut physical_paths = HashMap::new();
+    for member in plan.members() {
+        let intent = member.intent();
+        catalog
+            .check_active_upload_intent_gate(route, intent)
+            .await
+            .map_err(|e| catalog_error("共享成员准入", e))?;
+        let path = intent
+            .ltfs_path()
+            .map_err(|e| catalog_error("共享成员原路径", e))?;
+        physical_paths.insert(intent.file_id, path);
+    }
+    let files = catalog.append_shared_group(&mut volume, packed).await?;
+    let current = ActiveIndexIdentity::from(volume.verified_committed_index_construct()?);
+    Ok(ActiveMediaCommit {
+        volume,
+        batch_id: plan.group(),
+        previous,
+        current,
+        files,
+        physical_paths,
+    })
 }
 
 /// Ordinary drive owners use the durable body range for eligible single-file
@@ -2033,7 +2122,9 @@ pub(crate) async fn fixture_rolling_direct(
                     start: &crate::ltfs::volume::BodyBatchStart,
                     admissions: &[BodyAppendAdmission],
                     attributes| {
-        let Some(write) = queue.take_ready(&group, |_| true) else {
+        let Some(write) =
+            queue.take_ready_with_member_limit(&group, admissions[0].group_file_limit(), |_| true)
+        else {
             return Ok(None);
         };
         assert_eq!(write.request, second.request());
@@ -2059,9 +2150,10 @@ pub(crate) async fn fixture_rolling_direct(
                 intent: second.clone(),
                 source: write.body.media_source(),
             };
-            let prepared =
-                prepare_rolling_upload(catalog, volume, route, batch, start, &upload, attributes)
-                    .await?;
+            let prepared = prepare_rolling_upload(
+                catalog, volume, route, batch, start, admissions, &upload, attributes,
+            )
+            .await?;
             assert_eq!(
                 catalog
                     .extend_active_deferred_group(admissions, &prepared.admission)
@@ -2224,7 +2316,9 @@ pub(crate) async fn fixture_mixed_range_group(
                     start: &crate::ltfs::volume::BodyBatchStart,
                     admissions: &[BodyAppendAdmission],
                     attributes| {
-        let Some(write) = queue.take_ready(&group, |_| true) else {
+        let Some(write) =
+            queue.take_ready_with_member_limit(&group, admissions[0].group_file_limit(), |_| true)
+        else {
             return Ok(None);
         };
         let intent = &inputs[admissions.len()].0;
@@ -2255,9 +2349,10 @@ pub(crate) async fn fixture_mixed_range_group(
                 intent: intent.clone(),
                 source: write.body.media_source(),
             };
-            let prepared =
-                prepare_rolling_upload(catalog, volume, route, batch, start, &upload, attributes)
-                    .await?;
+            let prepared = prepare_rolling_upload(
+                catalog, volume, route, batch, start, admissions, &upload, attributes,
+            )
+            .await?;
             assert_eq!(
                 catalog
                     .extend_active_deferred_group(admissions, &prepared.admission)

@@ -3,7 +3,7 @@
 use super::*;
 
 const MEMBERS_PER_PAGE: usize = 4;
-const MAX_PAGES: usize = super::super::super::MAX_DEFERRED_GROUP_FILES.div_ceil(MEMBERS_PER_PAGE);
+const MAX_PAGES: usize = super::super::super::MAX_PAGED_GROUP_FILES.div_ceil(MEMBERS_PER_PAGE);
 const PAGE_DOMAIN: &[u8] = b"tape-rs/deferred-group-page/1";
 const ROOT_DOMAIN: &[u8] = b"tape-rs/deferred-group-root/1";
 const MANIFEST_HEADER: usize = 67;
@@ -53,11 +53,16 @@ pub(super) fn encode(
     let (first, _) = members.first().ok_or_else(invalid)?;
     let (last, _) = members.last().ok_or_else(invalid)?;
     let count = members.len();
-    if count > super::super::super::MAX_DEFERRED_GROUP_FILES
+    if count
+        > if manifest.get(32) == Some(&AUTHORITATIVE_GROUP_MANIFEST) {
+            super::super::super::MAX_PAGED_GROUP_FILES
+        } else {
+            super::super::super::MAX_DEFERRED_GROUP_FILES
+        }
         || manifest.len() != MANIFEST_HEADER + count * MANIFEST_MEMBER
         || !matches!(
             manifest[32],
-            LEGACY_GROUP_MANIFEST | REQUIRED_PAGES_GROUP_MANIFEST
+            LEGACY_GROUP_MANIFEST | REQUIRED_PAGES_GROUP_MANIFEST | AUTHORITATIVE_GROUP_MANIFEST
         )
         || u16::from_be_bytes(manifest[33..35].try_into().expect("fixed count")) as usize != count
     {
@@ -135,4 +140,67 @@ pub(super) async fn read_group_at(tr: &Transaction, key: &[u8]) -> Result<Option
         return Err(CatalogError::Corrupt("分页正文组缺少原成员清单"));
     }
     Ok(Some((manifest, rows.collect())))
+}
+
+/// The exact manifest key holds only the original digest, count, aggregate
+/// and root seal. Membership is recovered exclusively from immutable pages.
+pub(super) fn compact(manifest: &[u8], pages: &Rows) -> Result<Vec<u8>> {
+    let mut value = manifest
+        .get(..MANIFEST_HEADER)
+        .ok_or(CatalogError::Incomplete)?
+        .to_vec();
+    let root = &pages.first().ok_or(CatalogError::Incomplete)?.1;
+    value.extend_from_slice(root.get(..32).ok_or(CatalogError::Incomplete)?);
+    Ok(value)
+}
+
+pub(super) fn expand(key: &[u8], compact_manifest: &[u8], pages: &Rows) -> Result<Vec<u8>> {
+    let invalid = || CatalogError::Corrupt("分页正文组封存根或成员页不同");
+    const PAGE_HEADER: usize = 32 + 39;
+    const PAGE_MEMBER: usize = MANIFEST_MEMBER + 28;
+    if compact_manifest.len() != MANIFEST_HEADER + 32 {
+        return Err(invalid());
+    }
+    let count =
+        u16::from_be_bytes(compact_manifest[33..35].try_into().expect("checked header")) as usize;
+    let page_count = count.div_ceil(MEMBERS_PER_PAGE);
+    if !(1..=super::super::super::MAX_PAGED_GROUP_FILES).contains(&count)
+        || pages.len() != page_count + 1
+    {
+        return Err(invalid());
+    }
+    let (root_key_bytes, root) = &pages[0];
+    if *root_key_bytes != root_key(key)
+        || root.len() != 32 + 101
+        || root[..32] != compact_manifest[MANIFEST_HEADER..]
+        || *root != sealed_value(ROOT_DOMAIN, root_key_bytes, &root[32..])
+    {
+        return Err(invalid());
+    }
+    let mut manifest = compact_manifest[..MANIFEST_HEADER].to_vec();
+    let mut previous = [0; 32];
+    for (ordinal, (key_bytes, value)) in pages[1..].iter().enumerate() {
+        let first = ordinal * MEMBERS_PER_PAGE;
+        let members = (count - first).min(MEMBERS_PER_PAGE);
+        if *key_bytes != page_key(key, ordinal as u16)
+            || value.len() != PAGE_HEADER + members * PAGE_MEMBER
+            || value[32] != 1
+            || value[33..35] != (ordinal as u16).to_be_bytes()
+            || value[35..37] != (first as u16).to_be_bytes()
+            || value[37..39] != (members as u16).to_be_bytes()
+            || value[39..71] != previous
+            || *value != sealed_value(PAGE_DOMAIN, key_bytes, &value[32..])
+        {
+            return Err(invalid());
+        }
+        for member in value[PAGE_HEADER..].chunks_exact(PAGE_MEMBER) {
+            manifest.extend_from_slice(&member[..MANIFEST_MEMBER]);
+        }
+        previous.copy_from_slice(&value[..32]);
+    }
+    let digest: [u8; 32] = Sha256::digest(&manifest).into();
+    if root[101..133] != previous || root[69..101] != digest {
+        return Err(invalid());
+    }
+    Ok(manifest)
 }
