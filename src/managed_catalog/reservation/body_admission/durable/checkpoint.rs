@@ -932,10 +932,26 @@ impl ManagedCatalog {
                 .create_trx()
                 .map_err(CatalogError::from)
                 .map_err(catalog)?;
-            let Some((members, _)) = checkpoint_common::load_at(&tr, intent)
-                .await
-                .map_err(catalog)?
-            else {
+            let loaded = match checkpoint_common::load_at(&tr, intent).await {
+                Ok(loaded) => loaded,
+                Err(error @ CatalogError::Corrupt(_)) => {
+                    // A v4 manifest prefix can survive the original writer,
+                    // but is not itself evidence of a successful barrier.
+                    if let Some(pending) =
+                        interrupted::load_staged_at(&tr, intent, route, writer_epoch, reservation)
+                            .await
+                            .map_err(catalog)?
+                    {
+                        drop(tr);
+                        return Err(crate::error::TapeError::RecoveryRestricted {
+                            reason: interrupted::inspect(self, &pending, reservation, device)?,
+                        });
+                    }
+                    return Err(catalog(error));
+                }
+                Err(error) => return Err(catalog(error)),
+            };
+            let Some((members, _)) = loaded else {
                 let pending = interrupted::load_at(&tr, intent, route, writer_epoch, reservation)
                     .await
                     .map_err(catalog)?;

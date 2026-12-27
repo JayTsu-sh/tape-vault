@@ -995,6 +995,17 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn group_manif
         .is_empty())
 }
 
+pub(super) async fn require_unsealed_paged_group_at(
+    tr: &Transaction,
+    group: &[BodyAppendAdmission],
+) -> Result<bool> {
+    let first = group.first().ok_or(CatalogError::Incomplete)?;
+    if !first.paged_group {
+        return Ok(false);
+    }
+    paged_manifest::require_unsealed_prefix_at(tr, &group_key(&first.original), group).await
+}
+
 pub(super) fn encode_group_manifest(
     members: &[(&DurableBodyEvidence, &IndexDebt)],
     version: u8,
@@ -1610,7 +1621,7 @@ impl ManagedCatalog {
     }
 
     /// Stage immutable membership rows before issuing the body barrier. Each
-    /// retryable transaction writes at most eight rows and checks the original
+    /// retryable transaction writes at most two rows and checks the original
     /// group reservations and writer. There is no physical side effect in
     /// the retry closure. The sealed exact manifest is still absent.
     async fn stage_manifest_pages(
@@ -1628,7 +1639,7 @@ impl ManagedCatalog {
             .iter()
             .map(|member| &member.evidence.admission)
             .collect::<Vec<_>>();
-        const STAGED_ROWS_PER_TRANSACTION: usize = 8;
+        const STAGED_ROWS_PER_TRANSACTION: usize = 2;
         for start in (0..count).step_by(STAGED_ROWS_PER_TRANSACTION) {
             let end = (start + STAGED_ROWS_PER_TRANSACTION).min(count);
             let key = &key;
