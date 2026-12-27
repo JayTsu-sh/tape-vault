@@ -227,6 +227,61 @@ fn fragmented_input_goes_straight_to_write_including_the_short_tail() {
 }
 
 #[test]
+fn cancelled_detached_short_record_cannot_be_returned_to_writer() {
+    use crate::daemon::executor::write_queue::WriteBody;
+    use bytes::Bytes;
+    let data = Bytes::from(vec![0x38; 3073]);
+    let length = data.len() as u64;
+    let digest = Sha256::digest(&data).into();
+    let (body, sender) = WriteBody::stream();
+    let frames = futures_util::stream::iter(
+        (0..data.len())
+            .step_by(19)
+            .map(move |i| Ok::<_, io::Error>(data.slice(i..(i + 19).min(data.len())))),
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(crate::daemon::http::receive_stream(
+            axum::body::Body::from_stream(frames),
+            sender,
+            length,
+            digest,
+            std::time::Duration::from_secs(5),
+        ))
+        .unwrap();
+    let stream = body.media_source();
+    let direct = stream.direct().unwrap();
+    let (mut reader, first) = direct
+        .open_deferred_transfer(length, RECORD, false)
+        .unwrap();
+    assert_eq!(
+        &first.as_ref().unwrap().as_slice()[..length as usize],
+        vec![0x38; length as usize]
+    );
+    direct.stop_reading();
+    let failed = append_deferred(
+        &mut reader,
+        length,
+        direct,
+        RECORD,
+        None,
+        first,
+        |prefetched| {
+            // A completed receive buffer does not grant authority to expose bytes
+            // after cancellation, even before the producer reads another frame.
+            assert!(prefetched.next_block().is_err());
+            Err(TapeError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "cancelled",
+            )))
+        },
+    );
+    assert!(failed.is_err());
+}
+
+#[test]
 fn first_write_error_stops_prefetch_even_while_the_http_sender_is_idle() {
     use crate::daemon::executor::write_queue::WriteBody;
     use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
