@@ -697,7 +697,8 @@ impl VolumeSession {
 #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
 struct DeferredMountProbe<'a> {
     inner: &'a dyn crate::scsi::transport::ScsiTransport,
-    latched: std::cell::Cell<bool>,
+    expected_handle: Option<uuid::Uuid>,
+    failure: std::cell::RefCell<Option<String>>,
 }
 
 #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
@@ -706,22 +707,39 @@ impl DeferredMountProbe<'_> {
         &self,
         call: impl FnOnce() -> Result<crate::scsi::device::ScsiResult>,
     ) -> Result<crate::scsi::device::ScsiResult> {
-        if self.latched.get() {
-            return Err(TapeError::NotReady("延迟正文恢复挂载已失去设备资格".into()));
+        if let Some(detail) = self.failure.borrow().as_ref() {
+            return Err(TapeError::NotReady(detail.clone()));
+        }
+        let handle_changed = || {
+            self.expected_handle
+                .is_some_and(|expected| self.inner.guarded_handle_id() != Some(expected))
+        };
+        if handle_changed() {
+            return Err(self.latch("原设备执行通道已改变".into()));
         }
         let result = call();
         let lost = match &result {
-            Ok(result) => result.sense.sense_key == 6 || result.status == 0x18,
-            Err(TapeError::ScsiCommand { sense_key: 6, .. }) => true,
-            Err(error) => crate::scsi::reservation::ownership_lost(error),
+            Ok(result) if result.sense.sense_key == 6 || result.status == 0x18 => Some(format!(
+                "SCSI status=0x{:02x}, sense=0x{:02x}, ASC/ASCQ=0x{:02x}/0x{:02x}",
+                result.status, result.sense.sense_key, result.sense.asc, result.sense.ascq,
+            )),
+            Err(error @ TapeError::ScsiCommand { sense_key: 6, .. }) => Some(error.to_string()),
+            Err(error) if crate::scsi::reservation::ownership_lost(error) || handle_changed() => {
+                Some(error.to_string())
+            }
+            Ok(_) if handle_changed() => Some("原设备执行通道已改变".into()),
+            _ => None,
         };
-        if lost {
-            self.latched.set(true);
-            return Err(TapeError::NotReady(
-                "延迟正文恢复挂载出现 Unit Attention 或丢失预留".into(),
-            ));
+        if let Some(detail) = lost {
+            return Err(self.latch(detail));
         }
         result
+    }
+
+    fn latch(&self, detail: String) -> TapeError {
+        let message = format!("延迟正文恢复挂载失去设备资格：{detail}");
+        *self.failure.borrow_mut() = Some(message.clone());
+        TapeError::NotReady(message)
     }
 }
 
@@ -1306,9 +1324,10 @@ impl<'a> LtfsVolume<'a> {
         let medium_before = device.medium_change_token();
         let probe = DeferredMountProbe {
             inner: device,
-            latched: std::cell::Cell::new(false),
+            expected_handle: guarded_handle,
+            failure: std::cell::RefCell::new(None),
         };
-        let mut volume = Self::mount_inner_observed(
+        let mounted = Self::mount_inner_observed(
             device,
             &probe,
             None,
@@ -1316,10 +1335,16 @@ impl<'a> LtfsVolume<'a> {
             &RecoveryBudget::default(),
             false,
             false,
-        )?;
+        );
+        if let Some(detail) = probe.failure.borrow().as_ref() {
+            return Err(TapeError::Refused {
+                reason: detail.clone(),
+            });
+        }
+        let mut volume = mounted?;
         let mounted_epoch = device.session_epoch();
         let mounted_medium = device.medium_change_token();
-        if probe.latched.get() || medium_before != mounted_medium || mounted_epoch.is_none() {
+        if medium_before != mounted_medium || mounted_epoch.is_none() {
             return Err(TapeError::Refused {
                 reason: "延迟正文恢复挂载期间介质或执行资格改变".into(),
             });

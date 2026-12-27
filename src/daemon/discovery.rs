@@ -6,7 +6,7 @@
 //! 遇到本机其他进程持有设备锁时，仅查询设备身份及 PR。
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
@@ -40,6 +40,30 @@ const ACTIVE_DISCOVERY_WORKERS: usize = 4;
 const ACTIVE_DISCOVERY_QUEUE_LIMIT: usize = 1024;
 const ACTIVE_DISCOVERY_REPORT_TIME: Duration = Duration::from_millis(250);
 static SG_SCOPE_REVISION: AtomicU64 = AtomicU64::new(1);
+static SG_SCOPE_DISRUPTION: AtomicU64 = AtomicU64::new(1);
+
+mod uevent;
+
+// All publishers hold the serial-hints mutex. Publish the cache revision
+// first so a concurrent dispatcher must enter the locked snapshot path;
+// the disruption value is settled before a refreshed snapshot can return.
+fn invalidate_sg_scope() {
+    SG_SCOPE_REVISION.fetch_add(1, Ordering::Release);
+    SG_SCOPE_DISRUPTION.fetch_add(1, Ordering::Release);
+}
+
+fn sg_events() -> &'static Mutex<Option<uevent::KernelEvents>> {
+    static EVENTS: OnceLock<Mutex<Option<uevent::KernelEvents>>> = OnceLock::new();
+    EVENTS.get_or_init(|| {
+        Mutex::new(match uevent::KernelEvents::open() {
+            Ok(events) => Some(events),
+            Err(error) => {
+                log::warn!("无法订阅内核设备事件，保留原路径复核策略：{error}");
+                None
+            }
+        })
+    })
+}
 
 /// 单个设备的只读持久预留（PR）检测摘要。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1118,6 +1142,7 @@ impl SgSerialHints {
                 let observation = SgPathObservation {
                     path: path.clone(),
                     identity,
+                    node_identity: SgNodeIdentity::capture(path),
                     serial,
                 };
                 if let Some(serial) = &observation.serial {
@@ -1186,10 +1211,34 @@ fn sg_topology_changed() -> TapeError {
     TapeError::NotReady("确认设备路径唯一性期间 sg 拓扑发生变化".into())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SgNodeIdentity {
+    dev: u64,
+    inode: u64,
+    rdev: u64,
+    ctime: (i64, i64),
+}
+
+impl SgNodeIdentity {
+    fn capture(path: &Path) -> Option<Self> {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        if !metadata.file_type().is_char_device() {
+            return None;
+        }
+        Some(Self {
+            dev: metadata.dev(),
+            inode: metadata.ino(),
+            rdev: metadata.rdev(),
+            ctime: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct SgPathObservation {
     path: PathBuf,
     identity: std::result::Result<SgPathIdentity, String>,
+    node_identity: Option<SgNodeIdentity>,
     serial: Option<String>,
 }
 
@@ -1273,7 +1322,7 @@ fn remember_sg_serial(path: PathBuf, identity: SgPathIdentity, serial: Option<St
     if SgPathIdentity::capture(&path).is_ok_and(|current| current == identity) {
         let mut hints = sg_serial_hints().lock().unwrap_or_else(|e| e.into_inner());
         if hints.get(&path, &identity).as_ref() != Some(&serial) {
-            SG_SCOPE_REVISION.fetch_add(1, Ordering::Release);
+            invalidate_sg_scope();
         }
         hints.remember(path, identity, serial);
     }
@@ -1285,8 +1334,33 @@ fn same_sg_snapshot(next: &Arc<SgPathSnapshot>, old: &Arc<SgPathSnapshot>) -> bo
             && next.by_serial == old.by_serial
             && next.unresolved == old.unresolved)
 }
+fn irrelevant_nvme_refresh(
+    previous: &SgPathSnapshot,
+    current: &SgPathSnapshot,
+    unrelated_events: impl FnOnce(u64, u64) -> bool,
+) -> bool {
+    let (Some(previous_stamp), Some(current_stamp)) = (&previous.stamp, &current.stamp) else {
+        return false;
+    };
+    let complete_events = unrelated_events(
+        previous_stamp.uevent_sequence,
+        current_stamp.uevent_sequence,
+    );
+    complete_events
+        && previous_stamp.dev_identity == current_stamp.dev_identity
+        && previous.by_serial == current.by_serial
+        && previous.unresolved == current.unresolved
+        && current
+            .by_serial
+            .values()
+            .flatten()
+            .chain(&current.unresolved)
+            .all(|observation| observation.node_identity.is_some() && observation.identity.is_ok())
+}
+
 fn current_sg_snapshot() -> Result<(Arc<SgPathSnapshot>, u64)> {
     let mut hints = sg_serial_hints().lock().unwrap_or_else(|e| e.into_inner());
+    let mut events = sg_events().lock().unwrap_or_else(|e| e.into_inner());
     let previous = hints.snapshot.clone();
     let changed = std::cell::Cell::new(false);
     let snapshot = hints.scoped_snapshot(
@@ -1300,10 +1374,19 @@ fn current_sg_snapshot() -> Result<(Arc<SgPathSnapshot>, u64)> {
         enumerate_sg_nodes,
         SgPathIdentity::capture,
     );
-    if !changed.get()
-        && !matches!((&snapshot, previous), (Ok(next), Some(old)) if same_sg_snapshot(next,&old))
+    if changed.get() {
+        let irrelevant = matches!((&snapshot, previous.as_ref()), (Ok(next), Some(old))
+        if irrelevant_nvme_refresh(old, next, |from, to| {
+            events.as_mut().is_some_and(|events| events.unrelated_between(from, to))
+        }));
+        if irrelevant {
+            log::debug!("连续 NVMe block 事件及实际 SG 节点身份核验通过，保留原执行通道");
+        } else {
+            SG_SCOPE_DISRUPTION.fetch_add(1, Ordering::Release);
+        }
+    } else if !matches!((&snapshot, previous), (Ok(next), Some(old)) if same_sg_snapshot(next,&old))
     {
-        SG_SCOPE_REVISION.fetch_add(1, Ordering::Release);
+        invalidate_sg_scope();
     }
     Ok((snapshot?, SG_SCOPE_REVISION.load(Ordering::Acquire)))
 }
@@ -1358,7 +1441,7 @@ fn run_sg_resolution(
                 .get(&path)
                 .is_none_or(|(next, _)| *next == identity)
         {
-            SG_SCOPE_REVISION.fetch_add(1, Ordering::Release);
+            invalidate_sg_scope();
             state.remember(path.clone(), identity.clone(), Some(serial));
         }
         state.finish_resolution(path, identity, Instant::now());
@@ -1622,6 +1705,7 @@ impl DynamicSgProvider {
                     spec: self.spec.clone(),
                     proof: proof.clone(),
                     revision: AtomicU64::new(0),
+                    disruption: AtomicU64::new(0),
                 }),
                 ..device
             })
@@ -1730,6 +1814,46 @@ struct ScopedSgTransport {
     spec: DynamicDeviceSpec,
     proof: Arc<[SgPathObservation]>,
     revision: AtomicU64,
+    disruption: AtomicU64,
+}
+
+impl ScopedSgTransport {
+    fn wait_for_scoped_path(
+        &self,
+        permit_deadline: Instant,
+        current: impl Fn() -> Result<(Arc<SgPathSnapshot>, u64)>,
+        resolve: impl Fn(Vec<(PathBuf, SgPathIdentity)>),
+        revisions: impl Fn() -> (u64, u64),
+    ) -> Result<bool> {
+        if self.revision.load(Ordering::Acquire) == revisions().0 {
+            return Ok(false);
+        }
+        let budget = permit_deadline.min(Instant::now() + SG_IDENTITY_WAIT);
+        let mut deadline = Some(budget);
+        let lost = |detail| TapeError::OwnershipLost {
+            device: self.identity().into(),
+            detail,
+        };
+        loop {
+            let (snapshot, observed_revision) =
+                resolve_scoped_snapshot(&self.spec, &mut deadline, &current, &resolve)
+                    .map_err(|error| lost(error.to_string()))?;
+            if !self.proof.iter().eq(snapshot.known_scope(&self.spec)) {
+                return Err(lost("当前设备路径或绑定范围已变更".into()));
+            }
+            if Instant::now() >= budget {
+                return Err(lost("设备路径未在有效期内完成核验".into()));
+            }
+            let (current_revision, disruption) = revisions();
+            if observed_revision == current_revision {
+                let previous = self.disruption.swap(disruption, Ordering::AcqRel);
+                self.revision.store(observed_revision, Ordering::Release);
+                // A complete unrelated event interval changed only snapshot
+                // freshness. All other revisions retain the original guard.
+                return Ok(previous != disruption);
+            }
+        }
+    }
 }
 
 impl ScsiTransport for ScopedSgTransport {
@@ -1753,34 +1877,15 @@ impl ScsiTransport for ScopedSgTransport {
     }
 
     fn wait_for_device_path(&self, permit_deadline: Instant) -> Result<bool> {
-        if self.revision.load(Ordering::Acquire) == SG_SCOPE_REVISION.load(Ordering::Acquire) {
-            return Ok(false);
-        }
-        let budget = permit_deadline.min(Instant::now() + SG_IDENTITY_WAIT);
-        let mut deadline = Some(budget);
-        let lost = |detail| TapeError::OwnershipLost {
-            device: self.identity().into(),
-            detail,
-        };
-        loop {
-            let (snapshot, revision) = resolve_scoped_snapshot(
-                &self.spec,
-                &mut deadline,
-                current_sg_snapshot,
-                resolve_uncached_sg_paths,
-            )
-            .map_err(|error| lost(error.to_string()))?;
-            if !self.proof.iter().eq(snapshot.known_scope(&self.spec)) {
-                return Err(lost("当前设备路径或绑定范围已变更".into()));
-            }
-            if Instant::now() >= budget {
-                return Err(lost("设备路径未在有效期内完成核验".into()));
-            }
-            if revision == SG_SCOPE_REVISION.load(Ordering::Acquire) {
-                self.revision.store(revision, Ordering::Release);
-                return Ok(true);
-            }
-        }
+        self.wait_for_scoped_path(
+            permit_deadline,
+            current_sg_snapshot,
+            resolve_uncached_sg_paths,
+            || {
+                let disruption = SG_SCOPE_DISRUPTION.load(Ordering::Acquire);
+                (SG_SCOPE_REVISION.load(Ordering::Acquire), disruption)
+            },
+        )
     }
 
     fn identity(&self) -> &str {
@@ -4743,6 +4848,226 @@ mod tests {
     }
 
     #[test]
+    fn nvme_refresh_requires_complete_events_and_unchanged_device_nodes() {
+        let path = PathBuf::from("/dev/sg1");
+        let original = SgPathObservation {
+            path: path.clone(),
+            identity: Ok(test_tape_identity(&path)),
+            node_identity: Some(SgNodeIdentity {
+                dev: 1,
+                inode: 2,
+                rdev: 3,
+                ctime: (4, 5),
+            }),
+            serial: Some("DRIVE-A".into()),
+        };
+        let snapshot = |sequence, observation| SgPathSnapshot {
+            stamp: Some(SgTopologyStamp {
+                uevent_sequence: sequence,
+                dev_identity: (1, 1),
+                dev_mtime: (sequence as i64, 0),
+                dev_ctime: (sequence as i64, 0),
+            }),
+            captured: Instant::now(),
+            by_serial: BTreeMap::from([("DRIVE-A".into(), vec![observation])]),
+            unresolved: Vec::new(),
+        };
+        let old = snapshot(100, original.clone());
+        let refreshed = snapshot(101, original.clone());
+        assert!(irrelevant_nvme_refresh(&old, &refreshed, |from, to| (
+            from, to
+        ) == (
+            100, 101
+        )));
+        assert!(!irrelevant_nvme_refresh(&old, &refreshed, |_, _| false));
+        let mut replaced = original.clone();
+        replaced.node_identity.as_mut().unwrap().inode += 1;
+        assert!(!irrelevant_nvme_refresh(
+            &old,
+            &snapshot(101, replaced),
+            |_, _| true
+        ));
+        let mut missing = original;
+        missing.node_identity = None;
+        assert!(!irrelevant_nvme_refresh(
+            &old,
+            &snapshot(101, missing),
+            |_, _| true
+        ));
+    }
+
+    #[test]
+    fn unrelated_nvme_event_does_not_require_requalifying_the_same_scope() {
+        let lib = SimLibrary::with_serials("CHANGER", vec!["DRIVE-A".into()], 1, 1);
+        let spec = DynamicDeviceSpec::drive("DRIVE-A");
+        let path = PathBuf::from("/dev/sg1");
+        let observation = SgPathObservation {
+            path: path.clone(),
+            identity: Ok(test_tape_identity(&path)),
+            node_identity: None,
+            serial: Some("DRIVE-A".into()),
+        };
+        let snapshot = Arc::new(SgPathSnapshot {
+            stamp: None,
+            captured: Instant::now(),
+            by_serial: BTreeMap::from([("DRIVE-A".into(), vec![observation.clone()])]),
+            unresolved: Vec::new(),
+        });
+        let transport = ScopedSgTransport {
+            inner: Box::new(lib.drive(0)),
+            spec,
+            proof: Arc::from([observation]),
+            revision: AtomicU64::new(1),
+            disruption: AtomicU64::new(1),
+        };
+        // The global discovery revision advanced during the LOCATE/WFM, while
+        // the drive's exact scope remained valid. A requalification signal
+        // makes the GuardedTransport reject the following READ/WRITE.
+        let requires_requalification = transport
+            .wait_for_scoped_path(
+                Instant::now() + Duration::from_secs(1),
+                || Ok((snapshot.clone(), 2)),
+                |_| panic!("known scope requires no identity probe"),
+                || (2, 1),
+            )
+            .unwrap();
+        assert!(!requires_requalification);
+        // A gap or a real SG/FC event still invalidates the existing guard,
+        // even when the current snapshot happens to look identical.
+        assert!(
+            transport
+                .wait_for_scoped_path(
+                    Instant::now() + Duration::from_secs(1),
+                    || Ok((snapshot.clone(), 3)),
+                    |_| panic!("known scope requires no identity probe"),
+                    || (3, 2),
+                )
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn unrelated_refresh_preserves_guarded_read_and_checkpoint_dispatch() {
+        use crate::daemon::permission::{GuardedTransport, Permission, Phase};
+        use crate::scsi::{cdb, onboarding_test_fixture::SimCartridge};
+
+        struct Fixture {
+            scope: ScopedSgTransport,
+            snapshot: Arc<SgPathSnapshot>,
+            revision: Arc<AtomicU64>,
+            disruption: Arc<AtomicU64>,
+        }
+        impl ScsiTransport for Fixture {
+            fn identity(&self) -> &str {
+                self.scope.identity()
+            }
+            fn wait_for_device_path(&self, deadline: Instant) -> Result<bool> {
+                self.scope.wait_for_scoped_path(
+                    deadline,
+                    || Ok((self.snapshot.clone(), self.revision.load(Ordering::Acquire))),
+                    |_| panic!("known device scope requires no inquiry"),
+                    || {
+                        (
+                            self.revision.load(Ordering::Acquire),
+                            self.disruption.load(Ordering::Acquire),
+                        )
+                    },
+                )
+            }
+            fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
+                self.scope.execute_no_data(cdb, timeout)
+            }
+            fn execute_read(
+                &self,
+                cdb: &[u8],
+                data: &mut [u8],
+                timeout: u32,
+            ) -> Result<ScsiResult> {
+                self.scope.execute_read(cdb, data, timeout)
+            }
+            fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
+                self.scope.execute_write(cdb, data, timeout)
+            }
+        }
+        let library = SimLibrary::with_serials("CHANGER", vec!["DRIVE-A".into()], 1, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("L00001L8", 8 << 30), 0)
+            .unwrap();
+        library.load_into_drive("L00001L8", 0).unwrap();
+        let device = library.drive(0);
+        let data = [0x51; 512];
+        device
+            .execute_write(&cdb::write_6(false, data.len() as u32), &data, 1000)
+            .unwrap()
+            .into_good()
+            .unwrap();
+        let path = PathBuf::from("/dev/sg1");
+        let entry = SgPathObservation {
+            path: path.clone(),
+            identity: Ok(test_tape_identity(&path)),
+            node_identity: None,
+            serial: Some("DRIVE-A".into()),
+        };
+        let snapshot = Arc::new(SgPathSnapshot {
+            stamp: None,
+            captured: Instant::now(),
+            by_serial: BTreeMap::from([("DRIVE-A".into(), vec![entry.clone()])]),
+            unresolved: Vec::new(),
+        });
+        let revision = Arc::new(AtomicU64::new(1));
+        let disruption = Arc::new(AtomicU64::new(1));
+        let permission = Arc::new(Permission::default());
+        assert!(permission.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(10)));
+        let guard = GuardedTransport::new(
+            Box::new(Fixture {
+                scope: ScopedSgTransport {
+                    inner: Box::new(device),
+                    spec: DynamicDeviceSpec::drive("DRIVE-A"),
+                    proof: Arc::from([entry]),
+                    revision: AtomicU64::new(1),
+                    disruption: AtomicU64::new(1),
+                },
+                snapshot,
+                revision: revision.clone(),
+                disruption: disruption.clone(),
+            }),
+            permission,
+            1,
+        );
+        guard
+            .execute_no_data(&cdb::locate_16(0, 0, true, false), 1000)
+            .unwrap()
+            .into_good()
+            .unwrap();
+        let proof = guard.guarded_handle_id().unwrap();
+        revision.store(2, Ordering::Release);
+        let mut read = [0u8; 512];
+        guard
+            .execute_read(&cdb::read_6(false, read.len() as u32), &mut read, 1000)
+            .unwrap()
+            .into_good()
+            .unwrap();
+        assert_eq!(read, data);
+        assert_eq!(guard.guarded_handle_id(), Some(proof));
+        let _pinned = guard.pin_guarded_lane(Some(proof)).unwrap();
+        revision.store(3, Ordering::Release);
+        guard
+            .execute_no_data(&cdb::write_filemarks(0), 1000)
+            .unwrap()
+            .into_good()
+            .unwrap();
+        assert_eq!(guard.guarded_handle_id(), Some(proof));
+        disruption.store(2, Ordering::Release);
+        revision.store(4, Ordering::Release);
+        assert!(
+            guard
+                .execute_no_data(&cdb::write_filemarks(0), 1000)
+                .is_err()
+        );
+        assert!(guard.guarded_handle_id().is_none());
+    }
+
+    #[test]
     fn bounded_sg_open_keeps_inquiry_failure_only_if_scope_is_still_unique() {
         let port = "0x5000000000000001";
         let serial = "CH-A";
@@ -4764,6 +5089,7 @@ mod tests {
                             SgPathObservation {
                                 path,
                                 identity: Ok(identity),
+                                node_identity: None,
                                 serial: Some(serial.to_owned()),
                             }
                         })
@@ -4818,6 +5144,7 @@ mod tests {
             unresolved: vec![SgPathObservation {
                 identity: Ok(test_tape_identity(&path)),
                 path,
+                node_identity: None,
                 serial: None,
             }],
         });
