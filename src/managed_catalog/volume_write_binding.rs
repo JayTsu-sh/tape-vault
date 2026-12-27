@@ -522,7 +522,7 @@ pub(super) async fn require_volume_owner(
     epoch: u64,
     volume: Uuid,
 ) -> Result<bool> {
-    check_volume_owner(tr, ns, serial, epoch, volume, None).await
+    check_volume_owner(tr, ns, serial, epoch, volume, None, false).await
 }
 
 pub(super) async fn require_for_route(
@@ -533,7 +533,27 @@ pub(super) async fn require_for_route(
     volume: Uuid,
 ) -> Result<Uuid> {
     let ns = route.route.namespace;
-    if !check_volume_owner(tr, ns, serial, epoch, volume, Some(route)).await? {
+    if !check_volume_owner(tr, ns, serial, epoch, volume, Some(route), false).await? {
+        return Err(CatalogError::OwnerFenced);
+    }
+    Ok(ns)
+}
+
+/// One fresh transaction verifies the route and the associated execution
+/// restrictions. Reuse the writer decoded by the owner check at this same
+/// read version; the next command must query it again.
+pub(super) async fn require_write_execution_for_route(
+    tr: &Transaction,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    volume: Uuid,
+) -> Result<Uuid> {
+    if !is_drive_epoch(epoch) {
+        return Err(CatalogError::OwnerFenced);
+    }
+    let ns = route.route.namespace;
+    if !check_volume_owner(tr, ns, serial, epoch, volume, Some(route), true).await? {
         return Err(CatalogError::OwnerFenced);
     }
     Ok(ns)
@@ -548,6 +568,7 @@ async fn check_volume_owner(
     epoch: u64,
     volume: Uuid,
     expected: Option<ActiveLibraryRoute>,
+    execution: bool,
 ) -> Result<bool> {
     let binding = async {
         let writer = writer_at(tr, ns, volume).await?;
@@ -559,12 +580,16 @@ async fn check_volume_owner(
             };
         }
         let Some(writer) = writer.filter(|writer| writer.epoch == epoch) else {
-            return control::reclaim::drive_pair::is_reclaim_destination_at(
+            let allowed = control::reclaim::drive_pair::is_reclaim_destination_at(
                 tr, ns, serial, epoch, volume,
             )
-            .await;
+            .await?;
+            if allowed && execution {
+                write_isolation::require_volume_at(tr, volume).await?;
+            }
+            return Ok(allowed);
         };
-        let loaded = DriveReadOwner {
+        let loaded_owner = DriveReadOwner {
             drive: writer.drive,
             claim: writer.claim,
             volume,
@@ -580,13 +605,17 @@ async fn check_volume_owner(
             },
             control::management::handoff::drive::allow_inflight(tr, ns, serial),
             control::management::moves::require_drive_readable_at(tr, ns, serial),
-            check_loaded(tr, ns, serial, &loaded),
+            check_loaded(tr, ns, serial, &loaded_owner),
         );
         if route? != ns || !handoff? {
             return Ok(false);
         }
         readable?;
         loaded?;
+        if execution {
+            write_isolation::require_volume_at(tr, volume).await?;
+            write_isolation::require_drive_at(tr, &loaded_owner).await?;
+        }
         Ok(true)
     };
     let Some(route) = expected else {

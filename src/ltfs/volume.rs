@@ -4501,6 +4501,32 @@ impl<'a> LtfsVolume<'a> {
         result
     }
 
+    /// The producer supplies a page-aligned batch by unique ownership.
+    #[cfg(feature = "hardware-fault-tests")]
+    pub(crate) fn append_deferred_managed_blocks(
+        &mut self,
+        path: &str,
+        source: &mut impl BlockSource,
+        metadata: Option<&FileMetadata>,
+        size: u64,
+        batch_cap_mib: usize,
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) -> Result<u64> {
+        if self.reservation_guard != Some(reservation) {
+            return Err(TapeError::Refused {
+                reason: "延迟正文原设备预留不同".into(),
+            });
+        }
+        self.require_deferred_append_writable(reservation)?;
+        let fixed = managed_write_batch_bytes(self.block_size, size, batch_cap_mib)
+            .map(|bytes| (size, bytes));
+        let result = self.append_blocks_admitted(path, source, &[], metadata, fixed);
+        if result.is_err() {
+            self.retain_deferred_body_attempt(reservation);
+        }
+        result
+    }
+
     fn append_file_inner<R: Read>(
         &mut self,
         path: &str,

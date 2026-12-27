@@ -224,7 +224,7 @@ struct RecordingReader<'a, R> {
     size: u64,
     offset: u64,
     pending: Vec<[u8; 32]>,
-    enqueue: &'a mut dyn FnMut(Vec<[u8; 32]>) -> std::io::Result<()>,
+    enqueue: &'a mut (dyn FnMut(Vec<[u8; 32]>) -> std::io::Result<()> + Send),
     failed: &'a AtomicBool,
 }
 
@@ -253,13 +253,49 @@ impl ManagedCatalog {
     /// Queue digests only. The first page never waits for FDB, and there is
     /// at most one in-flight page, one queued and one being filled. Join the
     /// writer before rolling admission, the barrier, or returning any error.
-    pub(crate) fn append_group_member<R: Read>(
+    pub(crate) fn append_group_member<R: Read + Send>(
         &self,
         volume: &mut LtfsVolume<'_>,
         prefix: &[BodyAppendAdmission],
         reader: &mut DeferredUploadDigests<R>,
         metadata: Option<&crate::ltfs::volume::FileMetadata>,
         cap: usize,
+    ) -> crate::error::Result<u64> {
+        self.append_group_member_with(
+            volume,
+            prefix,
+            reader,
+            metadata,
+            cap,
+            |volume, path, mut source, metadata, size, cap, reservation| {
+                volume.append_deferred_managed_file(
+                    path,
+                    &mut source,
+                    metadata,
+                    size,
+                    cap,
+                    reservation,
+                )
+            },
+        )
+    }
+
+    pub(crate) fn append_group_member_with<R: Read + Send>(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        prefix: &[BodyAppendAdmission],
+        reader: &mut DeferredUploadDigests<R>,
+        metadata: Option<&crate::ltfs::volume::FileMetadata>,
+        cap: usize,
+        write: impl FnOnce(
+            &mut LtfsVolume<'_>,
+            &str,
+            &mut (dyn Read + Send),
+            Option<&crate::ltfs::volume::FileMetadata>,
+            u64,
+            usize,
+            crate::scsi::reservation::ReservationKey,
+        ) -> crate::error::Result<u64>,
     ) -> crate::error::Result<u64> {
         let catalog = |e: CatalogError| TapeError::Catalog(e.to_string());
         let group = prefix.iter().collect::<Vec<_>>();
@@ -331,7 +367,8 @@ impl ManagedCatalog {
                 enqueue: &mut enqueue,
                 failed,
             };
-            let result = volume.append_deferred_managed_file(
+            let result = write(
+                volume,
                 &path,
                 &mut source,
                 metadata,
@@ -339,6 +376,9 @@ impl ManagedCatalog {
                 cap,
                 member.reservation,
             );
+            if result.is_err() {
+                volume.retain_deferred_body_attempt(member.reservation);
+            }
             if result.is_err() && !source.pending.is_empty() {
                 // Preserve the original I/O error if even the final evidence
                 // cannot be stored. Its absence never confirms any byte.

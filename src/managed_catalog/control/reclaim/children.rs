@@ -453,8 +453,9 @@ pub(in crate::managed_catalog::control) async fn require_write_group_lane_at(
         {
             return Err(CatalogError::PoolBusy);
         }
-        require_metadata_copy_idle_at(tr, ns, request.pool_id.ok_or(CatalogError::PoolBusy)?)
-            .await?;
+        // The write-group caller checks metadata-copy idle once for each
+        // distinct pool in this same transaction.
+        request.pool_id.ok_or(CatalogError::PoolBusy)?;
     }
     Ok(())
 }
@@ -585,9 +586,35 @@ pub(in crate::managed_catalog) async fn require_request_in(
     owner: u64,
     context: ReclaimProtocolContext<'_>,
 ) -> Result<()> {
+    require_request_in_with_pool_check(tr, request, owner, context, true).await
+}
+
+/// Called only by the grouped write guard, which checks metadata-copy idle
+/// for the distinct pool in the same read-only transaction.
+pub(in crate::managed_catalog::control) async fn require_write_group_member_at(
+    tr: &Transaction,
+    request: &ActiveFileRequest,
+    owner: u64,
+) -> Result<()> {
+    require_request_in_with_pool_check(tr, request, owner, ReclaimProtocolContext::Single, false)
+        .await
+}
+
+async fn require_request_in_with_pool_check(
+    tr: &Transaction,
+    request: &ActiveFileRequest,
+    owner: u64,
+    context: ReclaimProtocolContext<'_>,
+    check_pool: bool,
+) -> Result<()> {
     if let Some(pool) = request.pool_id {
         let (idle, child) = tokio::join!(
-            require_metadata_copy_idle_at(tr, request.namespace, pool),
+            async {
+                if check_pool {
+                    require_metadata_copy_idle_at(tr, request.namespace, pool).await?;
+                }
+                Ok::<_, CatalogError>(())
+            },
             child_at(
                 tr,
                 request.namespace,

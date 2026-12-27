@@ -3462,6 +3462,14 @@ async fn run_body_execution(case: BodyCase) {
             .await;
             let elapsed = begin.elapsed().as_nanos() as u64;
             let counters = crate::daemon::write_perf_fixture::finish();
+            if workload == "single256" && part_mib == 8 {
+                // The complete deferred body crosses from its producer to
+                // the WRITE actor by owned aligned batch, with one receive gather.
+                assert_eq!(counters["prefetch_swap"]["bytes"], part as u64);
+                assert_eq!(counters["prefetch_swap"]["calls"], 4);
+                assert_eq!(counters["direct_reader_copy"]["bytes"], part as u64);
+                assert_eq!(counters["receive_overflow_copy"]["bytes"], 0);
+            }
             let commands = device.finish_timing();
             let expected_bytes = inputs
                 .iter()
@@ -3473,6 +3481,10 @@ async fn run_body_execution(case: BodyCase) {
                 .iter()
                 .filter(|command| command.cdb[0] == crate::scsi::cdb::opcode::WRITE_6)
                 .collect::<Vec<_>>();
+            if workload == "single256" && part_mib == 8 {
+                assert_eq!(writes.len(), 4);
+                assert!(writes.iter().all(|write| write.requested_bytes == 2 << 20));
+            }
             for write in &writes {
                 assert_eq!(write.status, Some(0));
                 assert_eq!(write.transferred_bytes, Some(write.requested_bytes));

@@ -117,6 +117,8 @@ impl BlockSource for PrefetchedReader<'_> {
             return Err(TapeError::ReadIntegrity("预读批次与写驱长度不符"));
         }
         let spare = std::mem::replace(out, filled);
+        #[cfg(all(test, feature = "hardware-fault-tests"))]
+        crate::daemon::write_perf_fixture::prefetch_swap(used);
         if let Some(body) = self.direct {
             // Ignore startup. Grow by one only on two consecutive waits
             // with more input queued. Immediate delivery indicates backlog:
@@ -147,9 +149,42 @@ fn produce<R: Read>(
     available: Receiver<Credit>,
     batch: usize,
     record: usize,
-    mut allocate: impl FnMut(usize) -> Option<TransferBuffer>,
+    allocate: impl FnMut(usize) -> Option<TransferBuffer>,
 ) -> Result<Vec<[u8; 32]>> {
-    let mut remaining = source.length();
+    let size = source.length();
+    produce_batches(
+        &mut source,
+        size,
+        &sender,
+        available,
+        batch,
+        record,
+        allocate,
+        |source, data| source.observe(data),
+    )?;
+    // EOF is an explicit success message, issued only once the exact source
+    // length and chunk digests are verified. Disconnect is a read error.
+    let digests = source
+        .finish()
+        .map_err(|error| catalog_error("确认上传分块摘要", error))?;
+    sender
+        .send(None)
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "上传写带已停止"))?;
+    Ok(digests)
+}
+
+/// Fill each credited buffer directly from the source. The caller owns
+/// the digest contract and sends EOF only after its source reports EOF.
+fn produce_batches<R: Read + ?Sized>(
+    source: &mut R,
+    mut remaining: u64,
+    sender: &SyncSender<Option<Batch>>,
+    available: Receiver<Credit>,
+    batch: usize,
+    record: usize,
+    mut allocate: impl FnMut(usize) -> Option<TransferBuffer>,
+    mut observe_primed: impl FnMut(&mut R, &[u8]) -> io::Result<()>,
+) -> Result<()> {
     // The target counts requested credits. Only the producer knows how
     // many allocations actually succeeded. Never retire its last buffer.
     let mut allocated = 0;
@@ -165,7 +200,7 @@ fn produce<R: Read>(
                 }
                 allocated += 1;
                 filled = record;
-                source.observe(&buffer.as_slice()[..filled])?;
+                observe_primed(source, &buffer.as_slice()[..filled])?;
                 buffer
             }
             Credit::Retire(_) if allocated > 1 => {
@@ -202,15 +237,7 @@ fn produce<R: Read>(
             Err(error) => return Err(error.into()),
         }
     }
-    // EOF is an explicit success message, issued only once the exact source
-    // length and chunk digests are verified. Disconnect is a read error.
-    let digests = source
-        .finish()
-        .map_err(|error| catalog_error("确认上传分块摘要", error))?;
-    sender
-        .send(None)
-        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "上传写带已停止"))?;
-    Ok(digests)
+    Ok(())
 }
 
 pub(super) fn append<R: Read + Send>(
@@ -241,17 +268,78 @@ fn append_with_allocator<R: Read + Send>(
     allocate: impl FnMut(usize) -> Option<TransferBuffer> + Send,
     write: impl FnOnce(&mut PrefetchedReader) -> Result<u64>,
 ) -> Result<Vec<[u8; 32]>> {
+    let length = source.length();
+    append_producer(
+        length,
+        direct,
+        record,
+        fixed,
+        first,
+        move |sender, available, batch, record| {
+            produce(source, sender, available, batch, record, allocate)
+        },
+        write,
+    )
+}
+
+/// Deferred input already observes whole and chunk digests plus the original
+/// segment proof in RecordingReader. Keep that reader on the producer, so a
+/// completed batch can be moved directly into the fixed WRITE destination.
+#[cfg(feature = "hardware-fault-tests")]
+pub(super) fn append_deferred(
+    source: &mut (dyn Read + Send),
+    length: u64,
+    direct: &DirectBody,
+    record: usize,
+    fixed: usize,
+    write: impl FnOnce(&mut PrefetchedReader) -> Result<u64>,
+) -> Result<()> {
+    append_producer(
+        length,
+        Some(direct),
+        record,
+        Some(fixed),
+        None,
+        move |sender, available, batch, record| {
+            produce_batches(
+                source,
+                length,
+                &sender,
+                available,
+                batch,
+                record,
+                |len| TransferBuffer::try_new(len).ok(),
+                |_, _| Err(io::Error::other("延迟预读未接受首记录缓冲")),
+            )?;
+            sender
+                .send(None)
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "上传写带已停止"))?;
+            Ok(())
+        },
+        write,
+    )
+}
+
+fn append_producer<T: Send>(
+    length: u64,
+    direct: Option<&DirectBody>,
+    record: usize,
+    fixed: Option<usize>,
+    first: Option<TransferBuffer>,
+    produce: impl FnOnce(SyncSender<Option<Batch>>, Receiver<Credit>, usize, usize) -> Result<T> + Send,
+    write: impl FnOnce(&mut PrefetchedReader) -> Result<u64>,
+) -> Result<T> {
     std::thread::scope(|scope| {
         if record == 0 || record > 8 << 20 {
             return Err(TapeError::ReadIntegrity("预读记录大小无效"));
         }
-        let batch = batch_bytes(record, source.length(), fixed);
+        let batch = batch_bytes(record, length, fixed);
         if batch == 0 || batch > 8 << 20 || !batch.is_multiple_of(record) {
             return Err(TapeError::ReadIntegrity("预读批次与记录不对齐"));
         }
         // Spools and variable records retain the previous payload budget.
         // A direct fixed WRITE starts immediately with a single credit.
-        let (target, limit) = if direct.is_some() && source.length() < PREFETCH_MIN_BYTES {
+        let (target, limit) = if direct.is_some() && length < PREFETCH_MIN_BYTES {
             (1, 1)
         } else if direct.is_some() && fixed.is_some() {
             (
@@ -272,9 +360,7 @@ fn append_with_allocator<R: Read + Send>(
         }
         let worker = std::thread::Builder::new()
             .name("ltfsd-upload-prefetch".into())
-            .spawn_scoped(scope, move || {
-                produce(source, sender, available, batch, record, allocate)
-            })?;
+            .spawn_scoped(scope, move || produce(sender, available, batch, record))?;
         let mut reader = PrefetchedReader {
             direct,
             receiver,

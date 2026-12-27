@@ -1758,13 +1758,49 @@ impl PreparedRollingUpload {
             });
         }
         self.source.require_live()?;
-        catalog.append_group_member(
-            volume,
-            group,
-            &mut self.reader,
-            self.metadata.as_ref(),
+        let fixed = crate::ltfs::volume::managed_write_batch_bytes(
+            volume.block_size(),
+            self.intent.expected_size,
             cap,
-        )?;
+        );
+        if let (Some(direct), Some(batch)) = (self.source.direct(), fixed) {
+            catalog.append_group_member_with(
+                volume,
+                group,
+                &mut self.reader,
+                self.metadata.as_ref(),
+                cap,
+                |volume, path, source, metadata, size, cap, reservation| {
+                    let record = volume.block_size() as usize;
+                    upload_prefetch::append_deferred(
+                        source,
+                        size,
+                        direct,
+                        record,
+                        batch,
+                        |reader| {
+                            volume.append_deferred_managed_blocks(
+                                path,
+                                reader,
+                                metadata,
+                                size,
+                                cap,
+                                reservation,
+                            )
+                        },
+                    )?;
+                    Ok(size)
+                },
+            )?;
+        } else {
+            catalog.append_group_member(
+                volume,
+                group,
+                &mut self.reader,
+                self.metadata.as_ref(),
+                cap,
+            )?;
+        }
         let digests = self
             .reader
             .finish()

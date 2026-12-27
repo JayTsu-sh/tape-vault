@@ -2478,11 +2478,12 @@ mod tests {
                 .await
                 .is_err()
         );
-        // Neither a malformed explicit nor an automatic mechanical checkpoint
-        // can disappear behind the new shared read transaction.
+        // Neither a malformed mechanical checkpoint nor a malformed pool
+        // reclaim gate may disappear behind a shared read transaction.
         for gate in [
             native_device::library_gate(route.route.namespace, &serial),
             super::super::automatic_media::gate(route.route.namespace, &serial),
+            reclaim::gate_key(route.route.namespace, pool.id),
         ] {
             let tr = c.db.create_trx().unwrap();
             assert!(tr.get(&gate, false).await.unwrap().is_none());

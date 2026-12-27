@@ -45,10 +45,10 @@ impl ManagedCatalog {
         // FDB read version. No result authorizes a CDB until *all* checks pass.
         let authority = async {
             if volume_write_binding::is_drive_epoch(owner) {
-                let ns = volume_write_binding::require_for_route(&tr, serial, route, owner, volume)
-                    .await?;
-                volume_write_binding::require_execution_at(&tr, ns, volume, owner).await?;
-                Ok::<_, CatalogError>(ns)
+                volume_write_binding::require_write_execution_for_route(
+                    &tr, serial, route, owner, volume,
+                )
+                .await
             } else {
                 let ns = routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
                 let volumes: std::collections::BTreeSet<_> =
@@ -66,13 +66,18 @@ impl ManagedCatalog {
             async move {
                 let pool_check = async {
                     if let Some(pool) = pool {
-                        require_pool_library(tr, ns, pool, serial).await?;
+                        let (library, idle) = tokio::join!(
+                            require_pool_library(tr, ns, pool, serial),
+                            reclaim::require_metadata_copy_idle_at(tr, ns, pool),
+                        );
+                        library?;
+                        idle?;
                     }
                     Ok::<_, CatalogError>(())
                 };
                 let (pool, request_check, current) = tokio::join!(
                     pool_check,
-                    reclaim::require_request_at(tr, request, owner),
+                    reclaim::require_write_group_member_at(tr, request, owner),
                     reservation::active_file_attempt_at(tr, request),
                 );
                 pool?;
