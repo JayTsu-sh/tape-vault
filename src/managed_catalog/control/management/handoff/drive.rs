@@ -343,6 +343,9 @@ impl ManagedCatalog {
                                 &drive_ownership::owner_key(ns, serial, drive),
                             )
                             .await?;
+                            if let Some(volume) = owner.as_ref().and_then(|owner| owner.loaded_volume()) {
+                                volume_write_binding::require_deferred_release_at(&tr, ns, volume).await?;
+                            }
                             match owner.map(|record| record.phase) {
                                 Some(Phase::UnassignedLoaded) => {
                                     return Err(CatalogError::Invalid("未分池的已装载磁带须先归槽，再交还带库"));

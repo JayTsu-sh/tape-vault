@@ -591,9 +591,10 @@ pub(super) async fn create(
             .expect("数字长度"),
     );
     let request = Request::from_parts(request_parts, body);
-    tokio::spawn(async move {
+    let (admitted, ready) = tokio::sync::oneshot::channel();
+    let work = tokio::spawn(async move {
         let work = drive_upload::write_range(
-            &ctx, route, intent, request, &drives, budget, permit, window, resume,
+            &ctx, route, intent, request, &drives, budget, permit, window, resume, admitted,
         );
         tokio::pin!(work);
         let response = tokio::select! {
@@ -611,7 +612,13 @@ pub(super) async fn create(
             "区间会话 {id} 已结束，HTTP {}，最终回执按原操作查询",
             response.status()
         );
+        response
     });
+    match tokio::time::timeout(Duration::from_secs(15), ready).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return work.await.unwrap_or_else(|_| unavailable("区间会话异常")),
+        Err(_) => return unavailable("区间会话正在等待写驱准入，请按原请求重试"),
+    }
     reply(
         StatusCode::ACCEPTED,
         json!({"mode":PROTOCOL,"session":id,"status":"receiving","durable_prefix":durable_prefix}),

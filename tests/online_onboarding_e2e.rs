@@ -1297,6 +1297,109 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
             ("R15BL8".into(), json!("homeslot"))
         ]
     );
+
+    // An accepted Range session counts as queued I/O even before its first part.
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest as _, Sha256};
+    let (holder, _) = reservation::read_status(&lib_a.drive_as(0, 1))
+        .unwrap()
+        .holder
+        .unwrap();
+    let writer_node = u64::from(reservation::ReservationKey(holder).node());
+    let writer = cluster
+        .nodes
+        .iter()
+        .find(|node| node.id == writer_node)
+        .unwrap()
+        .addr;
+    let path = URL_SAFE_NO_PAD.encode("/queued-range");
+    let size = 512 << 10;
+    let checksum = format!("{:x}", Sha256::digest(vec![0; size]));
+    let (status, prepared) = http_request(
+        writer,
+        "POST",
+        &format!("/v1/fdb/uploads/{lib_a_serial}/prepare?pool={pool}&path={path}"),
+        &scoped,
+        Some(&json!({"operation":Uuid::new_v4(),"size":size,"sha256":checksum,"previous":null,"barcode":null})),
+    )
+    .await;
+    assert_eq!(status, 200, "{prepared}");
+    let endpoint = format!("/v1/fdb/range-uploads/{lib_a_serial}?pool={pool}&path={path}");
+    let plan =
+        URL_SAFE_NO_PAD.encode(json!([{"start":0,"end":size,"sha256":checksum}]).to_string());
+    let range_headers = [
+        scoped[0],
+        scoped[1],
+        ("x-tapers-fdb-write", prepared["metadata"].as_str().unwrap()),
+        ("x-tapers-range-mode", "concurrent-v1"),
+    ];
+    let (status, session) = tokio::time::timeout(
+        Duration::from_secs(15),
+        http_request(
+            writer,
+            "POST",
+            &endpoint,
+            &[
+                range_headers[0],
+                range_headers[1],
+                range_headers[2],
+                range_headers[3],
+                ("x-tapers-range-plan", &plan),
+            ],
+            None,
+        ),
+    )
+    .await
+    .expect("协商区间会话无需等待首段");
+    assert_eq!(status, 202, "{session}");
+    let (status, preview) = http_request(
+        addr,
+        "GET",
+        &format!("{admin}/library/release-preview"),
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{preview}");
+    let release = format!("{admin}/library/handoffs/{}", Uuid::new_v4());
+    let request = json!({"action":"release","preview":preview["basis"]});
+    let (status, response) = http_request(addr, "PUT", &release, &headers, Some(&request)).await;
+    assert_eq!(status, 409, "{response}");
+    assert_eq!(response["error"], "busy");
+    let (status, _) = http_request(addr, "GET", &release, &headers, None).await;
+    assert_eq!(status, 404);
+    let (status, cancelled) = http_request(
+        writer,
+        "DELETE",
+        &endpoint,
+        &[
+            range_headers[0],
+            range_headers[1],
+            range_headers[2],
+            range_headers[3],
+            (
+                "x-tapers-range-session",
+                session["session"].as_str().unwrap(),
+            ),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, 202, "{cancelled}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (status, response) =
+                http_request(addr, "PUT", &release, &headers, Some(&request)).await;
+            if matches!(status, 200 | 202) {
+                break;
+            }
+            assert_eq!(status, 409, "{response}");
+            assert_eq!(response["error"], "busy");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("取消区间会话后允许交还");
     partial_task.abort();
     cluster.shutdown();
 }
