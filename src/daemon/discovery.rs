@@ -2588,7 +2588,7 @@ pub(super) fn probe_changer_dvcid(
     let elements = changer.read_all_status_observing(|elements| {
     for elem in elements {
         if elem.element_type == ElementType::DataTransfer {
-            if !elem.full && !elem.confirmed_empty() {
+            if elem.exception || elem.disabled {
                 *unconfirmed_dte = true;
             }
             match elem.drive_serial() {

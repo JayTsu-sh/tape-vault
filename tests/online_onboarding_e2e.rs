@@ -311,6 +311,11 @@ impl ClusterHarness {
                 .unwrap()
             });
             let mut initial_runtimes = startup.runtimes;
+            attached_statuses.lock().unwrap().extend(
+                initial_runtimes
+                    .iter()
+                    .map(|runtime| (runtime.id.clone(), runtime.status.clone())),
+            );
             let startup_locks = startup.locks;
             initial_runtimes.push(gw_runtime);
             let initial_libs_cfg = if startup.attached_configs.is_empty() {
@@ -5868,7 +5873,7 @@ async fn onboard_refreshes_leader_hint_after_forward_connection_failure() {
 
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
-async fn onboarding_rejects_loaded_drive_but_allows_tapes_in_storage_slots() {
+async fn onboarding_preserves_tapes_in_drives_and_storage_slots() {
     use tape_rs::scsi::onboarding_test_fixture::SimCartridge;
     let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
     boot_fdb();
@@ -5887,7 +5892,7 @@ async fn onboarding_rejects_loaded_drive_but_allows_tapes_in_storage_slots() {
         }
         let topology = SimTopology::new();
         attach_sim_library(&topology, &library, 10, &[None]);
-        let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
+        let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology.clone()).await;
 
         let (status, body) = http_request(
             cluster.follower_addr(),
@@ -5897,28 +5902,102 @@ async fn onboarding_rejects_loaded_drive_but_allows_tapes_in_storage_slots() {
             Some(&json!({})),
         )
         .await;
+        assert_eq!(status, 202, "{body}");
+        wait_onboard_online(cluster.follower_addr(), &serial).await;
+        let (_, route) = catalog
+            .get_active_managed_library(&serial)
+            .await
+            .unwrap()
+            .unwrap();
+        let inventory = catalog
+            .active_library_inventory(&serial, route)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected_type = if loaded { 4 } else { 2 };
+        assert!(
+            inventory["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|volume| {
+                    volume["barcode"] == "CART01L8" && volume["element_type"] == expected_type
+                }),
+            "{inventory}"
+        );
+        assert_eq!(
+            inventory["drives"][0]["barcode"].as_str(),
+            loaded.then_some("CART01L8")
+        );
+        assert_eq!(
+            library.loaded_barcode(0).as_deref(),
+            loaded.then_some("CART01L8")
+        );
         if loaded {
-            assert_eq!(status, 412, "{body}");
-            assert!(
-                body["blocking_reasons"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|r| r["code"] == "drive_loaded" && r["device_serial"] == drive),
-                "{body}"
-            );
-            assert!(
-                catalog
-                    .get_library_onboard_by_serial(&serial)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+            let drive_transport = library.drive_as(0, 1);
+            let original_holder = reservation::read_status(&drive_transport)
+                .unwrap()
+                .holder
+                .unwrap();
+            let root = cluster.shutdown_keep_data();
+            let restarted = ClusterHarness::start_from_fdb_in_dir(
+                root,
+                catalog.clone(),
+                topology,
+                Arc::new(|_| Ok(Vec::new())),
+                Some(&suffix),
+            )
+            .await;
+            let drive_scope = format!("@drive/{serial}/{drive}");
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let holder = reservation::read_status(&drive_transport).unwrap().holder;
+                let recovered = restarted.nodes.iter().any(|node| {
+                    node.attached_statuses
+                        .lock()
+                        .unwrap()
+                        .get(&drive_scope)
+                        .is_some_and(|status| {
+                            let status = status.lock().unwrap();
+                            status.executor_ready
+                                && status.executor.as_ref().is_some_and(|owner| {
+                                    owner.fenced
+                                        && holder
+                                            == Some((
+                                                reservation::ReservationKey::new(
+                                                    owner.node as u8,
+                                                    owner.round,
+                                                )
+                                                .0,
+                                                reservation::PR_TYPE_EXCLUSIVE_ACCESS,
+                                            ))
+                                })
+                        })
+                });
+                if recovered && holder != Some(original_holder) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "已装带驱动器恢复超时，当前 PR：{holder:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let (status, body) = http_request(
+                restarted.follower_addr(),
+                "GET",
+                &format!("/readyz?library={serial}"),
+                &[],
+                None,
+            )
+            .await;
+            assert_eq!(status, 503, "{body}");
+            assert_eq!(body["error"], "带库当前没有可服务驱动器");
+            assert_eq!(library.loaded_barcode(0).as_deref(), Some("CART01L8"));
+            restarted.shutdown();
         } else {
-            assert_eq!(status, 202, "{body}");
-            wait_onboard_online(cluster.follower_addr(), &serial).await;
+            cluster.shutdown();
         }
-        cluster.shutdown();
     }
 }
 

@@ -38,14 +38,6 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
-pub(super) fn loaded_drive_blocker(serial: &str) -> BlockingReason {
-    BlockingReason {
-        code: "drive_loaded".into(),
-        message: format!("驱动器 {serial} 已装有磁带，请在纳管前按现场流程将磁带卸回槽位"),
-        device_serial: Some(serial.to_owned()),
-    }
-}
-
 pub(super) fn path_transport_ready(path: &crate::daemon::discovery::DiscoveredDevicePath) -> bool {
     path.fc_target_port_error.is_none()
         && (path.fc_target_port.is_none() || path.fc_nexus.is_some_and(|(i, r)| i != 0 && r != 0))
@@ -115,7 +107,8 @@ pub struct CandidateChangerPath {
     pub fc_target_port_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dvcid_drive_serials: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Internal evidence for FC control-path recovery.
+    #[serde(default, skip_serializing)]
     pub loaded_drive_serials: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dvcid_error: Option<String>,
@@ -267,10 +260,11 @@ impl<'a> ChangerFcEvidence<'a> {
                                         serials.len() == expected.len()
                                             && serials.iter().collect::<BTreeSet<_>>() == expected
                                     })
-                                    && path
-                                        .loaded_drive_serials
-                                        .as_ref()
-                                        .is_some_and(Vec::is_empty)
+                                    && (!switching
+                                        || path
+                                            .loaded_drive_serials
+                                            .as_ref()
+                                            .is_some_and(Vec::is_empty))
                                     && path.pr.as_ref().is_some_and(|pr| {
                                         // Frozen switches verify the full registration
                                         // and FDB receipt before committing a binding.
@@ -1644,30 +1638,8 @@ pub fn aggregate_cluster_discovery(
             blocking_reasons.push(BlockingReason {
                 code: "drive_occupancy_unknown".into(),
                 message: format!(
-                    "机械手 {changer_serial} 的驱动器元素异常、已禁用或装载身份不明，无法确认空载"
+                    "机械手 {changer_serial} 的驱动器元素异常、已禁用或状态不明，无法确认完整库存"
                 ),
-                device_serial: Some(changer_serial.clone()),
-            });
-        }
-        let loaded_drives: BTreeSet<_> = nodes
-            .iter()
-            .flat_map(|node| &node.changer_path_details)
-            .flat_map(|path| path.loaded_drive_serials.iter().flatten())
-            .collect();
-        blocking_reasons.extend(
-            loaded_drives
-                .into_iter()
-                .map(|serial| loaded_drive_blocker(serial)),
-        );
-        if !drive_serials.is_empty()
-            && nodes
-                .iter()
-                .flat_map(|node| &node.changer_path_details)
-                .all(|path| path.loaded_drive_serials.is_none())
-        {
-            blocking_reasons.push(BlockingReason {
-                code: "drive_load_unknown".into(),
-                message: format!("机械手 {changer_serial} 缺少驱动器装载状态，请重新发现"),
                 device_serial: Some(changer_serial.clone()),
             });
         }

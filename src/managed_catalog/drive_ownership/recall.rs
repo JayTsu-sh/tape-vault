@@ -969,7 +969,7 @@ async fn mount_space_at(
                 .is_none_or(|v| v.pool_id == pool),
             Some(Phase::Idle) => false,
             // An unverified drive can occupy at most one of this pool's mounts.
-            Some(Phase::Fencing { .. }) | None => true,
+            Some(Phase::Fencing { .. } | Phase::UnassignedLoaded) | None => true,
         };
         if occupied {
             remaining -= 1;
@@ -1627,6 +1627,66 @@ impl ManagedCatalog {
                             },
                         )?;
                         Ok(())
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    /// A loaded, unfamiliar cartridge remains in place and cannot be scheduled as idle.
+    pub(crate) async fn confirm_unassigned_loaded_drive(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        drive: &str,
+        claim: DeviceClaim,
+        densities: (u16, u16),
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = drive_namespace(&tr, serial, route).await?;
+                        library_registry::require_device_onboard_advance_at(&tr, serial, drive)
+                            .await?;
+                        require_read_role(&tr, ns, drive).await?;
+                        let key = owner_key(ns, serial, drive);
+                        let record = current(&tr, &key).await?.ok_or(CatalogError::OwnerFenced)?;
+                        if record.claim != claim
+                            || record.identity_wait
+                            || record.loaded_volume().is_some()
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        if record.phase == Phase::UnassignedLoaded
+                            && (record.densities, record.write_densities) == densities
+                        {
+                            return Ok(());
+                        }
+                        let Phase::Fencing {
+                            prior_unassigned, ..
+                        } = record.phase
+                        else {
+                            return Err(CatalogError::OwnerFenced);
+                        };
+                        if !prior_unassigned
+                            && !library_registry::pending_onboard_at(&tr, serial)
+                                .await?
+                                .is_some_and(|record| record.namespace == ns)
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        store(
+                            &tr,
+                            &key,
+                            Record {
+                                phase: Phase::UnassignedLoaded,
+                                densities: densities.0,
+                                write_densities: densities.1,
+                                ..record
+                            },
+                        )
                     }
                     .await,
                 )
@@ -2870,6 +2930,7 @@ mod tests {
                 phase: Phase::Fencing {
                     prior: None,
                     prior_volume: None,
+                    prior_unassigned: false,
                 },
                 ..record
             },

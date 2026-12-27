@@ -720,7 +720,8 @@ impl Worker {
             log::info!("驱动器 {} 接续已搬带的原召回 {operation}", self.drive);
             return Ok(DriveRecovery::Pending);
         }
-        let empty = no_medium(&checked)?;
+        let not_ready = drive_not_ready(&checked)?;
+        let empty = not_ready == Some((0x3a, 0));
         checked.verify_proof()?;
         if control
             .catalog
@@ -830,6 +831,29 @@ impl Worker {
                 .await
                 .map_err(catalog)?;
             return Ok(DriveRecovery::Empty);
+        }
+        if fence.may_retain_unassigned
+            && !fence.reclaim
+            && recall_mount.is_none()
+            && prior_volume.is_none()
+            && recovery == DriveMoveRecovery::Normal
+        {
+            if !matches!(not_ready, None | Some((0x04, 0x02))) {
+                return Err(unavailable("无法确认驱动器内的介质状态"));
+            }
+            checked.verify_proof()?;
+            control
+                .catalog
+                .confirm_unassigned_loaded_drive(
+                    &control.serial,
+                    control.route,
+                    &self.drive,
+                    active.claim,
+                    mask?,
+                )
+                .await
+                .map_err(catalog)?;
+            return Ok(DriveRecovery::LoadedWithoutOwner);
         }
         let label = read_label_only(&checked)?;
         verify_recall_mount()?;
@@ -2163,6 +2187,10 @@ fn current_not_ready(result: Result<()>) -> Result<Option<(u8, u8)>> {
 }
 
 fn no_medium(device: &dyn ScsiTransport) -> Result<bool> {
+    Ok(drive_not_ready(device)? == Some((0x3a, 0)))
+}
+
+fn drive_not_ready(device: &dyn ScsiTransport) -> Result<Option<(u8, u8)>> {
     // A reset invalidates this acquisition even when the next TUR succeeds.
     let tape = TapeDrive::new(device);
     let result = crate::scsi::transport::retry_unit_attention_if(
@@ -2175,7 +2203,7 @@ fn no_medium(device: &dyn ScsiTransport) -> Result<bool> {
         },
         || tape.test_unit_ready_once(),
     );
-    Ok(current_not_ready(result)? == Some((0x3a, 0)))
+    current_not_ready(result)
 }
 
 fn observed_media_unthreaded(tape: &TapeDrive<'_>) -> Result<bool> {

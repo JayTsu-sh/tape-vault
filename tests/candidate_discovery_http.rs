@@ -582,6 +582,7 @@ fn visible_changers_are_reported_without_becoming_onboard_candidates() {
 #[test]
 fn discover_hands_quantum_identity_and_port_to_onboard_until_externally_reserved() {
     use tape_rs::daemon::http::onboard::validate_preflight;
+    use tape_rs::scsi::onboarding_test_fixture::SimCartridge;
 
     const SERIAL: &str = "QUANTUMFQR2533001_LLA";
     const PORT: &str = "0x500308c4431f5001";
@@ -600,6 +601,9 @@ fn discover_hands_quantum_identity_and_port_to_onboard_until_externally_reserved
 
     let lib = SimLibrary::with_serials(SERIAL, vec!["C4431F5000".into()], 4, 1);
     lib.enable_changer_pr();
+    lib.insert_cartridge(SimCartridge::blank("CART01L8", 1 << 20), 0)
+        .unwrap();
+    lib.load_into_drive("CART01L8", 0).unwrap();
     let topology = SimTopology::new();
     topology.attach_changer(1, "/dev/sg7", &lib, 1, Some(PORT));
     topology.attach_drive(1, "/dev/sg6", &lib, 0, 1, None);
@@ -615,8 +619,15 @@ fn discover_hands_quantum_identity_and_port_to_onboard_until_externally_reserved
     )
     .unwrap();
 
-    let ready = fetch_discover(&address);
-    assert_eq!(ready.onboard_targets.len(), 1);
+    let mut client = Client::new([address.as_str()]);
+    let json = client.admin_get("/admin/libraries/discover").unwrap();
+    assert!(
+        json["candidates"][0]["nodes"][0]["changer_path_details"][0]
+            .get("loaded_drive_serials")
+            .is_none()
+    );
+    let ready: ClusterDiscoveryResponse = serde_json::from_value(json).unwrap();
+    assert_eq!(ready.onboard_targets.len(), 1, "{:?}", ready.candidates);
     let target = &ready.onboard_targets[0];
     assert_eq!(target.changer_serial, SERIAL);
     assert_eq!(target.changer_target_port.as_deref(), Some(PORT));
@@ -627,6 +638,7 @@ fn discover_hands_quantum_identity_and_port_to_onboard_until_externally_reserved
     )
     .unwrap();
     assert_eq!(preflight.drive_serials, ["C4431F5000"]);
+    assert_eq!(lib.loaded_barcode(0).as_deref(), Some("CART01L8"));
 
     let external_changer = lib.changer_as(99);
     reservation::fence(&external_changer, ReservationKey::new(99, 1)).unwrap();

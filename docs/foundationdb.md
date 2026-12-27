@@ -49,7 +49,7 @@ ltfsctl -e NODE:7401 library onboard SERIAL
 ltfsctl -e NODE:7401 library onboard-status SERIAL
 ```
 
-发现只读取设备、驱动器装载状态和 PR。开始纳管前，须从选定机械手控制路径确认全部驱动器为空，可以保留槽位中的磁带。使用发现返回的机械手序列号，存在多条可核验的 FC 控制路径时，服务按 WWPN 字典顺序选择可唯一绑定且具备完整证据的端口。自动选择时，一台节点的机械手 DVCID 请求或首次 PR 注册键读取因传输故障或设备忙而未返回结果，可以由另一节点在同一 WWPN 上的完整证据补足。发现结果保留故障明细。身份或范围冲突、已知装载或 PR 占用，以及无法核验的部分 PR 结果仍阻塞准入。
+发现通过只读探测核验设备身份、完整库存和 PR。首次纳管允许磁带留在驱动器和槽位内，现有介质位置随库存登记。留在驱动器中的未分池磁带保持原位，该驱动器处于有带、未建立卷读会话的状态。使用发现返回的机械手序列号，存在多条可核验的 FC 控制路径时，服务按 WWPN 字典顺序选择可唯一绑定且具备完整证据的端口。自动选择时，一台节点的机械手 DVCID 请求或首次 PR 注册键读取因传输故障或设备忙而未返回结果，可以由另一节点在同一 WWPN 上的完整证据补足。发现结果保留故障明细。身份或范围冲突、PR 占用以及无法核验的部分 PR 结果仍阻塞准入。
 
 首次提交可通过 `--name NAME` 设置显示名，或通过 `--changer-target-port WWPN` 指定初始控制端口。`--auto-resume` 将当前纳管记录的自动续跑选项设为 true，缺省为 false。结果未知或故障排除后，按同一机械手序列号查询或重新提交。重复提交时省略的选项沿用 FDB 中的原值，显式给出不同选项返回 `409 onboard_conflict`。目录 UUID 由服务端生成，并在后续回执中保持一致。
 
@@ -70,6 +70,8 @@ ltfsctl -e NODE:7401 library onboard-status SERIAL
 发现表格会显示 sysfs 可见的机械手。没有序列号时，同一 FC 目标端口和 LUN 的观测可合并显示，仍需从设备读取真实序列号。设备路径、目标端口和 LUN 都不能作为 `onboard` 的序列号参数。只有主动探测得到的候选库能参加纳管校验。
 
 设备通过本轮纳管预检后，`library discover --json` 的 `onboard_targets` 会给出可提交的参数。将其中的 `changer_serial` 作为 `library onboard` 的位置参数，并在有 `changer_target_port` 时传入 `--changer-target-port`。提交时服务会再次校验硬件状态。已有外部预留等阻塞会保留在 `candidates[].blocking_reasons` 中。
+
+装带驱动器的就绪状态采用新版 FDB 所有权记录。升级时先停止同一 FDB 集群上所有读取或写入驱动器所有权的旧服务，统一更新后再启动。新服务启动后可自动续办未完成的纳管，写入新版所有权记录后无法直接回退到旧二进制。
 
 HTTP 发现入口为 `GET /admin/libraries/discover`。纳管提交和查询使用 `PUT /admin/libraries/{changer_serial}/onboarding` 与 `GET /admin/libraries/{changer_serial}/onboarding`。PUT 的 JSON 选项为 `name`、`changer_target_port` 和 `auto_resume`。PUT 对 `onboarding` 或 `blocked` 返回 202，对 `online` 返回 200。GET 对已登记记录返回 200。Rust SDK 对应 `FdbClient::onboard_library(serial, options)` 与 `FdbClient::onboard_library_status(serial)`。
 

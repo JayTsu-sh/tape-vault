@@ -33,7 +33,7 @@ pub(super) async fn require_task_authority(
                     Phase::Reading { volume: loaded }
                     | Phase::Inspecting { volume: loaded }
                     | Phase::Draining { volume: loaded } => Some(loaded) == volume,
-                    Phase::Fencing { .. } => false,
+                    Phase::Fencing { .. } | Phase::UnassignedLoaded => false,
                 }
         })
     {

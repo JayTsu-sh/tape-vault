@@ -149,14 +149,15 @@ pub fn onboard_router(config: OnboardConfig) -> Router {
         .with_state(state)
 }
 
-fn drive_occupancy_unknown(changer_serial: &str) -> PreflightFailure {
-    let message = format!("机械手 {changer_serial} 的目标控制路径缺少驱动器装载状态，请重新发现");
+fn drive_inventory_unknown(changer_serial: &str) -> PreflightFailure {
+    let message =
+        format!("机械手 {changer_serial} 的目标控制路径缺少完整驱动器库存证据，请重新发现");
     PreflightFailure {
         status: StatusCode::PRECONDITION_FAILED,
         error: "preflight_failed",
         detail: message.clone(),
         blocking_reasons: vec![BlockingReason {
-            code: "drive_load_unknown".into(),
+            code: "drive_inventory_unknown".into(),
             message,
             device_serial: Some(changer_serial.to_owned()),
         }],
@@ -166,6 +167,7 @@ fn drive_occupancy_unknown(changer_serial: &str) -> PreflightFailure {
 fn derive_dvcid_for_paths(
     changer_serial: &str,
     paths: &[(u64, &CandidateChangerPath)],
+    switching: bool,
 ) -> std::result::Result<Vec<String>, PreflightFailure> {
     if paths.is_empty() {
         return Err(PreflightFailure {
@@ -180,29 +182,16 @@ fn derive_dvcid_for_paths(
         });
     }
 
-    let loaded: BTreeSet<_> = paths
-        .iter()
-        .flat_map(|(_, path)| path.loaded_drive_serials.iter().flatten())
-        .collect();
-    if !loaded.is_empty() {
-        return Err(PreflightFailure {
-            status: StatusCode::PRECONDITION_FAILED,
-            error: "preflight_failed",
-            detail: format!("机械手 {changer_serial} 的目标控制路径报告驱动器仍装有磁带"),
-            blocking_reasons: loaded
-                .into_iter()
-                .map(|serial| discover::loaded_drive_blocker(serial))
-                .collect(),
-        });
-    }
-    if paths
-        .iter()
-        .all(|(_, path)| path.loaded_drive_serials.is_none())
-        && paths
+    if switching {
+        if paths
             .iter()
-            .any(|(_, path)| path.dvcid_drive_serials.is_some())
-    {
-        return Err(drive_occupancy_unknown(changer_serial));
+            .all(|(_, path)| path.loaded_drive_serials.is_none())
+            && paths
+                .iter()
+                .any(|(_, path)| path.dvcid_drive_serials.is_some())
+        {
+            return Err(drive_inventory_unknown(changer_serial));
+        }
     }
     let mut sets: Vec<(u64, &str, BTreeSet<String>)> = Vec::new();
     for (node_id, path) in paths {
@@ -377,6 +366,30 @@ pub(super) fn validate_candidate_preflight(
     switching: bool,
 ) -> std::result::Result<ValidatedPreflight, PreflightFailure> {
     let changer_serial = candidate.changer_serial.as_str();
+    if switching {
+        let loaded: BTreeSet<_> = candidate
+            .nodes
+            .iter()
+            .flat_map(|node| &node.changer_path_details)
+            .flat_map(|path| path.loaded_drive_serials.iter().flatten())
+            .collect();
+        if !loaded.is_empty() {
+            return Err(PreflightFailure {
+                status: StatusCode::PRECONDITION_FAILED,
+                error: "preflight_failed",
+                detail: format!("机械手 {changer_serial} 的目标控制路径报告驱动器仍装有磁带"),
+                blocking_reasons: loaded
+                    .into_iter()
+                    .map(|serial| BlockingReason {
+                        code: "drive_loaded".into(),
+                        message: format!("驱动器 {serial} 已装有磁带，当前无法切换 FC 控制路径"),
+                        device_serial: Some(serial.clone()),
+                    })
+                    .collect(),
+            });
+        }
+    }
+
     let has_per_path_dvcid = candidate.nodes.iter().any(|n| {
         n.changer_path_details
             .iter()
@@ -630,9 +643,9 @@ pub(super) fn validate_candidate_preflight(
                             .is_some_and(|evidence| evidence.covers_dvcid_error(*node, path))
                     })
                     .collect();
-                derive_dvcid_for_paths(changer_serial, &selected_paths)?
+                derive_dvcid_for_paths(changer_serial, &selected_paths, switching)?
             } else {
-                return Err(drive_occupancy_unknown(changer_serial));
+                return Err(drive_inventory_unknown(changer_serial));
             };
 
             (Some(port.to_owned()), drives)
@@ -739,9 +752,9 @@ pub(super) fn validate_candidate_preflight(
                     .flat_map(|n| n.changer_path_details.iter().map(move |p| (n.node_id, p)))
                     .filter(|(node, path)| !fc_evidence.covers_dvcid_error(*node, path))
                     .collect();
-                derive_dvcid_for_paths(changer_serial, &all_paths)?
+                derive_dvcid_for_paths(changer_serial, &all_paths, switching)?
             } else {
-                return Err(drive_occupancy_unknown(changer_serial));
+                return Err(drive_inventory_unknown(changer_serial));
             };
 
             (effective, drives)
@@ -2549,6 +2562,19 @@ fn verify_fc_observations(
     original: &str,
 ) -> Result<(), String> {
     use crate::daemon::discovery::PrObservation;
+    if nodes
+        .iter()
+        .flat_map(|node| &node.report.changers)
+        .filter(|changer| changer.serial == serial)
+        .flat_map(|changer| &changer.paths)
+        .any(|path| {
+            path.loaded_drive_serials
+                .as_ref()
+                .is_some_and(|loaded| !loaded.is_empty())
+        })
+    {
+        return Err("存在已装带观测，不能切换首次纳管的 FC 控制路径".into());
+    }
     let mut drives = BTreeMap::new();
     let mut ports = BTreeMap::new();
     for node in nodes {
@@ -5367,11 +5393,13 @@ mod tests {
     }
 
     #[test]
-    fn preflight_requires_occupancy_evidence_on_selected_path() {
+    fn first_onboard_does_not_require_empty_drive_evidence() {
         let mut candidate = base_candidate();
         candidate.nodes[0].changer_path_details[0].loaded_drive_serials = None;
-        let error = validate_preflight(&wrap(candidate), "CH-01", None).unwrap_err();
-        assert_eq!(error.blocking_reasons[0].code, "drive_load_unknown");
+        let discovery = wrap(candidate);
+        assert!(validate_preflight(&discovery, "CH-01", None).is_ok());
+        let error = validate_preflight_scope(&discovery, "CH-01", None, true).unwrap_err();
+        assert_eq!(error.blocking_reasons[0].code, "drive_inventory_unknown");
     }
 
     #[test]

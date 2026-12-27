@@ -1041,13 +1041,18 @@ pub(super) async fn matches_changer_inventory_at(
     }))
 }
 
-/// Return the sorted drive serials and sample time for the current changer claim.
+/// Return drive occupancy keyed by serial, and sample time for the current changer claim.
 pub(in crate::managed_catalog) async fn changer_inventory_scope_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     claim: DeviceClaim,
-) -> Result<Option<(Vec<String>, chrono::DateTime<chrono::FixedOffset>)>> {
+) -> Result<
+    Option<(
+        BTreeMap<String, bool>,
+        chrono::DateTime<chrono::FixedOffset>,
+    )>,
+> {
     let Some(record) = inventory_at(tr, ns, serial).await? else {
         return Ok(None);
     };
@@ -1059,13 +1064,12 @@ pub(in crate::managed_catalog) async fn changer_inventory_scope_at(
     }
     let observed_at = chrono::DateTime::parse_from_rfc3339(&record.observation.observed_at)
         .map_err(|_| CatalogError::Corrupt("机械手库存观测时间无效"))?;
-    let mut drives: Vec<String> = record
+    let drives = record
         .observation
         .drives
         .into_iter()
-        .map(|d| d.serial)
+        .map(|d| (d.serial, d.barcode.is_some()))
         .collect();
-    drives.sort();
     Ok(Some((drives, observed_at)))
 }
 
@@ -2059,7 +2063,9 @@ impl ManagedCatalog {
                                 return Err(CatalogError::Invalid("首次库存机械手厂商或型号与登记不一致"));
                             }
                             for row in rows.iter().filter(|row| row.element_type==crate::changer::element::ElementType::DataTransfer) {
-                                if !row.confirmed_empty() { return Err(CatalogError::Invalid("首次库存无法确认驱动器空载")); }
+                                if row.exception || row.disabled {
+                                    return Err(CatalogError::Invalid("首次库存存在异常或禁用的驱动器元素"));
+                                }
                                 let drive=row.drive_serial().ok_or(CatalogError::Invalid("首次库存缺少驱动器身份"))?;
                                 if let Some((vendor,product))=row.drive_identifier.as_ref().and_then(|id|id.t10_model())
                                     && !library.device_models.get(drive).is_some_and(|(v,p)|v==vendor && p==product)
