@@ -236,6 +236,79 @@ fn alternate_fc_path_confirmed_during_scan_blocks_onboarding_after_pr_timeout() 
     );
 }
 
+#[cfg(feature = "fdb")]
+#[test]
+fn out_of_range_dvcid_does_not_attribute_external_pr_to_the_library() {
+    use tape_rs::daemon::http::onboard::validate_preflight;
+    use tape_rs::scsi::device::ScsiResult;
+    use tape_rs::scsi::onboarding_test_fixture::{DT_START, SimTransport};
+    use tape_rs::scsi::transport::ScsiTransport;
+
+    struct InconsistentAddressMap(SimTransport);
+
+    impl ScsiTransport for InconsistentAddressMap {
+        fn identity(&self) -> &str {
+            self.0.identity()
+        }
+
+        fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout_ms: u32) -> Result<ScsiResult> {
+            let result = self.0.execute_read(cdb, data, timeout_ms)?;
+            if cdb[0] == opcode::MODE_SENSE_10 && cdb[2] & 0x3f == 0x1d {
+                // The raw element report still contains both descriptors. The
+                // declared DTE range now covers only the second one.
+                assert_eq!(&data[22..24], &DT_START.to_be_bytes());
+                data[22..24].copy_from_slice(&(DT_START + 1).to_be_bytes());
+            }
+            Ok(result)
+        }
+
+        fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+            panic!("发现只允许读取")
+        }
+
+        fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+            panic!("发现只允许读取")
+        }
+    }
+
+    let library = SimLibrary::with_serials(
+        "CH-DTE-MAP",
+        vec!["DR-OUT-OF-RANGE".into(), "DR-IN-RANGE".into()],
+        4,
+        1,
+    );
+    library.enable_changer_pr();
+    reservation::fence(&library.drive_as(0, 99), ReservationKey::new(99, 1)).unwrap();
+    let topology = SimTopology::new();
+    topology.attach_drive(1, "/dev/sg1", &library, 0, 1, None);
+    topology.attach_drive(1, "/dev/sg2", &library, 1, 1, None);
+    topology.attach_custom(1, "/dev/sg3", None, None, move || {
+        Ok(Box::new(InconsistentAddressMap(library.changer_as(1))))
+    });
+    let report = topology
+        .discovery_for(1)
+        .discover(&DiscoveryFilter::default())
+        .unwrap();
+    let reserved = report
+        .drives
+        .iter()
+        .find(|d| d.serial == "DR-OUT-OF-RANGE")
+        .unwrap();
+    assert!(reserved.pr.pr_occupied);
+
+    let result = aggregate_cluster_discovery(vec![(1, None, report)], vec![], &BTreeSet::new());
+    let candidate = &result.candidates[0];
+    assert_eq!(candidate.drive_serials, ["DR-IN-RANGE"]);
+    assert!(
+        candidate.nodes[0].changer_path_details[0]
+            .dvcid_error
+            .is_some()
+    );
+    let failure = validate_preflight(&result, "CH-DTE-MAP", None).unwrap_err();
+    assert_eq!(failure.status.as_u16(), 412);
+    assert_eq!(failure.error, "preflight_failed");
+}
+
 #[test]
 fn multi_node_full_discovery_excludes_managed_library_and_stays_readonly() {
     let managed_lib = SimLibrary::with_serials("CH-MGD", vec!["DR-M1".into()], 4, 1);

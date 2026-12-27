@@ -2620,11 +2620,9 @@ pub(super) fn probe_changer_dvcid(
     models: &mut BTreeMap<String, (String, String)>,
 ) -> Result<(Vec<String>, Vec<String>)> {
     let mut changer = MediumChanger::new(dev);
-    let map = changer.load_address_map()?;
+    let map = changer.load_address_map()?.clone();
     *observed_drive_count = Some(map.dt_count);
     *shared_ie_out_of_range = map.shared_ie_addresses().is_err();
-    #[cfg(feature = "fdb")]
-    let map = map.clone();
     #[cfg(feature = "fdb")]
     super::executor::management::require_inventory_resource_limit(&map)?;
     let mut serial_to_addr: BTreeMap<String, u16> = BTreeMap::new();
@@ -2633,7 +2631,9 @@ pub(super) fn probe_changer_dvcid(
     let mut duplicate_dtes: Vec<String> = Vec::new();
     let elements = changer.read_all_status_observing(|elements| {
     for elem in elements {
-        if elem.element_type == ElementType::DataTransfer {
+        if elem.element_type == ElementType::DataTransfer
+            && map.contains(ElementType::DataTransfer, elem.address)
+        {
             if elem.exception || elem.disabled {
                 *unconfirmed_dte = true;
             }
