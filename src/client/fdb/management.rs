@@ -1072,14 +1072,25 @@ impl FdbClient {
 
         let route = format!("{}/library/rescan", base(library)?);
         let response = self.writer_request("POST", &route, None, &[])?;
+        let successful_status = (200..300).contains(&response.status);
         let in_progress =
             response.status == 409 && response.json()["error"] == "rescan_in_progress";
-        let receipt = parsed(response, &[if in_progress { 409 } else { 202 }])?;
-        let id = receipt["task_id"]
-            .as_str()
-            .and_then(|id| id.parse::<ManagementTaskId>().ok())
-            .filter(|id| id.library == library)
-            .ok_or_else(|| ClientError::Verification("扫描回执任务号无效或带库不符".into()))?;
+        let id = parsed(response, &[if in_progress { 409 } else { 202 }])
+            .and_then(|receipt| {
+                receipt["task_id"]
+                    .as_str()
+                    .and_then(|id| id.parse::<ManagementTaskId>().ok())
+                    .filter(|id| id.library == library)
+                    .ok_or_else(|| ClientError::Verification("扫描回执任务号无效或带库不符".into()))
+            })
+            .map_err(|error| match error {
+                ClientError::Verification(reason) if successful_status => {
+                    ClientError::Indeterminate(format!(
+                        "带库 {library} 的扫描可能已受理，回执无法核验：{reason}。请使用 task list -l {library} 核对"
+                    ))
+                }
+                other => other,
+            })?;
         Ok(if in_progress {
             LibraryRescanSubmission::InProgress(id)
         } else {
@@ -1264,6 +1275,42 @@ mod tests {
             } else {
                 assert!(matches!(error, ClientError::Indeterminate(_)));
             }
+            assert!(
+                worker
+                    .join()
+                    .unwrap()
+                    .starts_with(b"POST /libraries/LIB/admin/library/rescan ")
+            );
+            assert_eq!(
+                fallback.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn rescan_treats_unverifiable_success_as_indeterminate_without_resubmitting() {
+        use super::super::tests::{response, server};
+
+        let other = json!({
+            "task_id": format!("{}:OTHER:1:{}", Uuid::new_v4(), Uuid::new_v4())
+        })
+        .to_string();
+        for (status, body, expected_reason) in [
+            (202, "{}", "任务号无效"),
+            (202, "{", "不是JSON对象"),
+            (202, other.as_str(), "带库不符"),
+            (200, "{}", "成功状态200与协议不符"),
+        ] {
+            let (address, worker) = server(response(status, body), Duration::ZERO);
+            let fallback = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            fallback.set_nonblocking(true).unwrap();
+            let client = FdbClient::new([address, fallback.local_addr().unwrap().to_string()])
+                .unwrap()
+                .with_timeouts(Duration::from_secs(2), Duration::from_millis(500));
+            let error = client.rescan_library("LIB").unwrap_err();
+            assert!(matches!(error, ClientError::Indeterminate(reason)
+                if reason.contains(expected_reason) && reason.contains("task list -l LIB")));
             assert!(
                 worker
                     .join()

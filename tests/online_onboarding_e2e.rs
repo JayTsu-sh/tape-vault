@@ -3365,7 +3365,7 @@ async fn partial_owner_scenario(committed: bool) {
         let endpoints = [partial.addr.to_string(), peer.addr.to_string()];
         let library = serial_b.clone();
         let ns = Uuid::parse_str(namespace).unwrap();
-        tokio::task::spawn_blocking(move || {
+        let first_task = tokio::task::spawn_blocking(move || {
             use tape_rs::client::fdb::{FdbClient, management::ManagementIntent};
             let peer = FdbClient::new([endpoints[1].clone()]).unwrap();
             let reader = FdbClient::new(endpoints).unwrap();
@@ -3385,9 +3385,20 @@ async fn partial_owner_scenario(committed: bool) {
             );
             assert!(first["operation"].is_string(), "{first}");
             assert_eq!(first["operation"], replay.unwrap()["operation"]);
+            tape_rs::management_task_id::ManagementTaskId::from_receipt(&first).unwrap()
         })
         .await
         .unwrap();
+        wait_for_admin_task(
+            peer.addr,
+            &format!(
+                "{prefix}/tasks/{}/{}",
+                first_task.epoch, first_task.operation
+            ),
+            &correct,
+            Duration::from_secs(20),
+        )
+        .await;
     }
     // Submit on the mounted peer and read back the same identities on the partial owner.
     let logical_path = format!("{prefix}/logical-libraries");
