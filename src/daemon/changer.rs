@@ -1483,19 +1483,13 @@ impl Worker {
                             .allows(a.claim.round, Phase::Serving)
                             .then_some((a.claim, &a.device as &dyn ScsiTransport))
                     });
-                match runtime.block_on(async {
-                    tokio::time::timeout(
-                        Duration::from_secs(2),
-                        super::device_handoff::poll_release(
-                            &self.control,
-                            &self.control.serial,
-                            held,
-                            open.as_ref(),
-                        ),
-                    )
-                    .await
-                }) {
-                    Ok(Ok(true)) => {
+                match runtime.block_on(super::device_handoff::poll_release(
+                    &self.control,
+                    &self.control.serial,
+                    held,
+                    open.as_ref(),
+                )) {
+                    Ok(true) => {
                         if let Some((a, permit)) = active.take().zip(permission.as_deref()) {
                             permit.close(a.claim.round);
                             runtime.block_on(self.clear_onboard_proof(&a));
@@ -1505,10 +1499,10 @@ impl Worker {
                             });
                         }
                     }
-                    Ok(Err(error)) => {
+                    Err(error) => {
                         log::debug!("带库 {} 机械手交还等待核验：{error}", self.control.serial)
                     }
-                    _ => {}
+                    Ok(false) => {}
                 }
                 last_release_check = Instant::now();
             }
@@ -2189,6 +2183,35 @@ mod onboard_tests {
             .await
             .unwrap();
 
+        use crate::ltfs::{
+            mkltfs::{MkltfsOptions, mkltfs},
+            volume::LtfsVolume,
+        };
+        crate::tape::commands::TapeDrive::new(&data_lun)
+            .load()
+            .unwrap();
+        mkltfs(
+            &data_lun,
+            &MkltfsOptions {
+                volume_id: "T002L8".into(),
+                volume_uuid: Some(volume),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut media = LtfsVolume::mount(&data_lun).unwrap();
+        media.set_reservation_guard(Some(claim.reservation()));
+        media
+            .append_bytes("/before-release", b"committed on DP")
+            .unwrap();
+        media.sync().unwrap();
+        let stale = devices.cartridge("T002L8").unwrap();
+        media.commit().unwrap();
+        let expected = media.verified_committed_index_construct().unwrap();
+        catalog.fixture_release_index(&serial, expected).await;
+        drop(media);
+        let synced = devices.cartridge("T002L8").unwrap();
+
         let observation = catalog
             .begin_changer_inventory_observation(&serial, route, successor.claim)
             .await
@@ -2219,6 +2242,56 @@ mod onboard_tests {
 
         use super::super::device_handoff::poll_release;
         assert!(
+            !poll_release(
+                &worker.control,
+                &serial,
+                Some((successor.claim, &successor.device)),
+                &open(2),
+            )
+            .await
+            .unwrap(),
+            "首次轮询只封存原装载范围"
+        );
+        assert!(
+            !poll_release(
+                &worker.control,
+                &serial,
+                Some((successor.claim, &successor.device)),
+                &open(2),
+            )
+            .await
+            .unwrap(),
+            "驱动器未提交索引证明时不能释放机械手"
+        );
+        let open_drive = || Ok(Box::new(devices.drive_as(0, 1)) as Box<dyn ScsiTransport + Send>);
+        if !register_took_effect && !lost_after_reserve {
+            assert!(devices.with_cartridge_mut("T002L8", |media| *media = stale));
+            assert!(
+                poll_release(
+                    &worker.control,
+                    &drive,
+                    Some((claim, &data_lun)),
+                    &open_drive,
+                )
+                .await
+                .is_err()
+            );
+            reservation::verify_holder(&data_lun, claim.reservation()).unwrap();
+            reservation::verify_holder(&successor.device, successor.claim.reservation()).unwrap();
+            assert!(devices.with_cartridge_mut("T002L8", |media| *media = synced));
+        }
+        assert!(
+            !poll_release(
+                &worker.control,
+                &drive,
+                Some((claim, &data_lun)),
+                &open_drive,
+            )
+            .await
+            .unwrap(),
+            "封存同代 DP/IP Full 后才能释放 PR"
+        );
+        assert!(
             poll_release(
                 &worker.control,
                 &serial,
@@ -2228,7 +2301,6 @@ mod onboard_tests {
             .await
             .unwrap()
         );
-        let open_drive = || Ok(Box::new(devices.drive_as(0, 1)) as Box<dyn ScsiTransport + Send>);
         assert!(
             poll_release(
                 &worker.control,

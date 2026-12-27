@@ -4,6 +4,7 @@ use crate::managed_catalog::control::replicated_pools;
 use crate::managed_catalog::drive_ownership::{self, Phase, recall};
 
 mod acquire;
+mod media;
 pub(crate) use acquire::{DeviceAcquireEvidence, DeviceAcquireWork};
 
 fn release_basis_key(ns: Uuid, serial: &str, operation: Uuid) -> Vec<u8> {
@@ -192,6 +193,8 @@ pub(in crate::managed_catalog) async fn require_device_at(
 }
 
 pub(crate) enum DeviceReleaseWork {
+    InspectInventory(Vec<String>),
+    VerifyMedia(Option<ActiveIndexIdentity>),
     Release(ReservationKey),
     Observe,
 }
@@ -219,17 +222,6 @@ impl ManagedCatalog {
     }
 
     #[cfg(feature = "fdb")]
-    pub(crate) async fn drive_ha_releasing(
-        &self,
-        serial: &str,
-        route: ActiveLibraryRoute,
-    ) -> Result<bool> {
-        let tr = self.db.create_trx()?;
-        let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
-        Ok(read_at(&tr, ns, serial, None)
-            .await?
-            .is_some_and(|row| row.phase == LibraryHandoffPhase::Releasing))
-    }
 
     pub(crate) async fn drive_ha_admitting(
         &self,
@@ -374,6 +366,7 @@ impl ManagedCatalog {
                             .await?
                             .map_or(fallback, DeviceClaim::reservation);
                         let original = LibraryHandoff {
+                            media_proof_required: true,
                             library_serial: serial.to_owned(),
                             namespace: ns,
                             operation,
@@ -424,14 +417,27 @@ impl ManagedCatalog {
                         else {
                             return Ok(None);
                         };
-                        require_drained_at(&tr, ns, serial).await?;
+                        require_idle_at(&tr, ns, serial, Some(row.operation)).await?;
                         let key = drain_key(ns, serial);
                         let mut drain = match load::<Drain>(&tr, &key).await? {
-                            Some(drain) if drain.operation == row.operation => drain,
+                            Some(drain) if drain.operation == row.operation => {
+                                media::require_sealed_at(&tr, ns, serial, &row).await?;
+                                drain
+                            }
                             Some(_) => {
                                 return Err(CatalogError::Corrupt("整库交还与原排空操作不符"));
                             }
                             None => {
+                                if !row.media_proof_required {
+                                    row.media_proof_required = true;
+                                    save(&tr, &row);
+                                }
+                                if let media::Progress::Pending(work) =
+                                    media::progress_at(&tr, ns, serial, &row, device, claim).await?
+                                {
+                                    return Ok(work.map(|work| (row.operation, work)));
+                                }
+                                require_drained_at(&tr, ns, serial).await?;
                                 let mut steps = std::collections::BTreeMap::new();
                                 for id in &row.devices {
                                     let owner = if id == serial {
@@ -516,6 +522,7 @@ impl ManagedCatalog {
                         if row.phase == LibraryHandoffPhase::Released {
                             return Ok(());
                         }
+                        media::require_sealed_at(&tr, ns, serial, &row).await?;
                         let key = drain_key(ns, serial);
                         let mut drain = load::<Drain>(&tr, &key)
                             .await?
@@ -563,7 +570,8 @@ impl ManagedCatalog {
         if row.operation != operation || row.phase != LibraryHandoffPhase::Releasing {
             return Err(CatalogError::OwnerFenced);
         }
-        Ok(())
+        media::require_sealed_at(&tr, ns, serial, &row).await?;
+        require_issued_drain_at(&tr, ns, serial, operation).await
     }
 
     pub(crate) async fn complete_offline_drive_release(
@@ -597,6 +605,8 @@ impl ManagedCatalog {
                             return Err(CatalogError::OwnerFenced);
                         }
                         require_drained_at(&tr, ns, serial).await?;
+                        media::require_sealed_at(&tr, ns, serial, original).await?;
+                        require_issued_drain_at(&tr, ns, serial, original.operation).await?;
                         let drain = Drain {
                             operation: original.operation,
                             steps: observed
@@ -615,4 +625,23 @@ impl ManagedCatalog {
             })
             .await?
     }
+}
+
+async fn require_issued_drain_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    operation: Uuid,
+) -> Result<()> {
+    let stored = load::<Drain>(tr, &drain_key(ns, serial)).await?;
+    if stored.is_none_or(|drain| {
+        drain.operation != operation
+            || drain
+                .steps
+                .values()
+                .any(|step| matches!(step, DeviceRelease::Waiting(Some(_))))
+    }) {
+        return Err(CatalogError::Incomplete);
+    }
+    Ok(())
 }

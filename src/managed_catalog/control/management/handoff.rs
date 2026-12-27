@@ -33,6 +33,8 @@ fn acquiring_keeps_the_loading_status_in_json() {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryHandoff {
+    #[serde(default, skip_serializing_if = "legacy_media_protocol")]
+    pub media_proof_required: bool,
     pub library_serial: String,
     pub namespace: Uuid,
     pub operation: Uuid,
@@ -44,6 +46,10 @@ pub struct LibraryHandoff {
     pub owner_epoch: u64,
     pub devices: Vec<String>,
     pub detail: Option<String>,
+}
+
+fn legacy_media_protocol(required: &bool) -> bool {
+    !*required
 }
 
 fn state_key(ns: Uuid, serial: &str) -> Vec<u8> {

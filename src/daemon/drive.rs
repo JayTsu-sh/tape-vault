@@ -1493,15 +1493,15 @@ impl Worker {
                 last_release_check = Instant::now();
                 #[cfg(feature = "fdb")]
                 if let Some((drive, permit)) = active.as_mut().zip(permission.as_deref())
-                    && drive.owner.is_some()
+                    && let Some(owner) = drive.owner.as_ref()
                     && drive.writer.is_some()
                     && permit.allows(drive.claim.round, Phase::Serving)
                     && runtime
-                        .block_on(
-                            self.control
-                                .catalog
-                                .drive_ha_releasing(&self.control.serial, self.control.route),
-                        )
+                        .block_on(self.control.catalog.release_media_needs_checkpoint(
+                            &self.control.serial,
+                            self.control.route,
+                            owner,
+                        ))
                         .unwrap_or(false)
                     && let Err(error) = runtime.block_on(Box::pin(
                         self.checkpoint_ip_maintenance_if_due(drive, permit, true, || true),
@@ -1530,19 +1530,13 @@ impl Worker {
                             .allows(a.claim.round, Phase::Serving)
                             .then_some((a.claim, &a.device as &dyn ScsiTransport))
                     });
-                match runtime.block_on(async {
-                    tokio::time::timeout(
-                        RELEASE_POLL_TIMEOUT,
-                        super::device_handoff::poll_release(
-                            &self.control,
-                            &self.drive,
-                            held,
-                            open.as_ref(),
-                        ),
-                    )
-                    .await
-                }) {
-                    Ok(Ok(true)) => {
+                match runtime.block_on(super::device_handoff::poll_release(
+                    &self.control,
+                    &self.drive,
+                    held,
+                    open.as_ref(),
+                )) {
+                    Ok(true) => {
                         if let Some((a, permit)) = active.take().zip(permission.as_deref()) {
                             permit.close(a.claim.round);
                             runtime.block_on(self.clear_onboard_proof(&a));
@@ -1552,8 +1546,8 @@ impl Worker {
                             });
                         }
                     }
-                    Ok(Err(error)) => log::debug!("驱动器 {} 交还等待核验：{error}", self.drive),
-                    _ => {}
+                    Err(error) => log::debug!("驱动器 {} 交还等待核验：{error}", self.drive),
+                    Ok(false) => {}
                 }
             }
             let from_read_prefix = !pending_reads.is_empty();
@@ -2404,7 +2398,7 @@ fn current_not_ready(result: Result<()>) -> Result<Option<(u8, u8)>> {
     }
 }
 
-fn no_medium(device: &dyn ScsiTransport) -> Result<bool> {
+pub(super) fn no_medium(device: &dyn ScsiTransport) -> Result<bool> {
     Ok(drive_not_ready(device)? == Some((0x3a, 0)))
 }
 

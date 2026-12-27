@@ -1403,6 +1403,29 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
     })
     .await
     .expect("取消区间会话后允许交还");
+    let release_commands = topology.command_log().len();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let (status, receipt) = http_request(addr, "GET", &release, &headers, None).await;
+            assert_eq!(status, 200, "{receipt}");
+            if receipt["phase"] == "released" {
+                assert_eq!(receipt["media_proof_required"], true);
+                break;
+            }
+            assert_eq!(receipt["phase"], "releasing", "{receipt}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("当前延迟 PUT 的原索引欠账应在保留装载范围内完成并交还");
+    assert_eq!(lib_a.loaded_barcode(0).as_deref(), Some("R15AL8"));
+    use tape_rs::scsi::cdb::opcode;
+    assert!(
+        topology.command_log()[release_commands..]
+            .iter()
+            .all(|(_, _, opcode)| !matches!(*opcode, opcode::LOAD_UNLOAD | opcode::MOVE_MEDIUM))
+    );
+
     partial_task.abort();
     cluster.shutdown();
 }
