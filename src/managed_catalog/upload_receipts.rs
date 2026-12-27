@@ -293,15 +293,11 @@ impl ManagedCatalog {
                 PublishOutcome::RequestEpochClosed,
             ));
         }
-        let Some(terminal) = tr
-            .get(
-                &op_key(namespace, intent.request_epoch, intent.operation_id),
-                false,
-            )
-            .await?
-        else {
+        let terminal_key = op_key(namespace, intent.request_epoch, intent.operation_id);
+        let Some(terminal) = tr.get(&terminal_key, false).await? else {
             return Ok(UploadReceiptOutcome::Unconfirmed);
         };
+        target_reference::require_legacy_result(&terminal_key, &terminal)?;
         let version = match requests::reservation_terminal_result(&terminal, &intent.fingerprint())?
         {
             PublishOutcome::AlreadyApplied(version) => version,

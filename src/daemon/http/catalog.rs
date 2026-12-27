@@ -882,6 +882,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unsupported_or_corrupt_catalog_reference_is_service_unavailable() {
+        for error in [CatalogError::Incomplete, CatalogError::Corrupt("测试损坏")] {
+            assert_eq!(
+                catalog_error(error).status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+    }
+
+    #[test]
     fn content_requires_explicit_pool_and_unambiguous_path_and_range() {
         let pool = uuid::Uuid::new_v4();
         let request = |query: &str| {

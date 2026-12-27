@@ -1900,6 +1900,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unsupported_or_corrupt_catalog_reference_is_service_unavailable() {
+        for error in [CatalogError::Incomplete, CatalogError::Corrupt("测试损坏")] {
+            let error = catalog_error(error);
+            assert_eq!(error.code, "ServiceUnavailable");
+            assert_eq!(
+                error.response(false).status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                error.response(true).status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+    }
+
+    #[test]
     fn s3_object_metadata_is_stable_when_filesystem_attributes_materialize() {
         use crate::managed_catalog::{
             ContentDigest, CopyOrigin, FileHead, NodeAttributes, PhysicalCopy, VolumePlacement,

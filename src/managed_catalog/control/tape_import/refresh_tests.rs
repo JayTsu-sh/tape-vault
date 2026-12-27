@@ -92,6 +92,334 @@ async fn file(
     .await
     .unwrap()
 }
+// Independent persisted wire fixture. No paged producer or visibility marker.
+fn unsupported_paged_reference(
+    request: &ActiveFileRequest,
+    volume: Uuid,
+    copy: Uuid,
+    key: &[u8],
+    purpose: u8,
+) -> Vec<u8> {
+    let mut raw = vec![if purpose == b'o' { 3 } else { 2 }, purpose];
+    raw.extend_from_slice(request.namespace.as_bytes());
+    raw.extend_from_slice(volume.as_bytes());
+    raw.extend_from_slice(&request.request_epoch.to_be_bytes());
+    raw.extend_from_slice(request.operation_id.as_bytes());
+    raw.extend_from_slice(&request.request_epoch.to_be_bytes());
+    raw.extend_from_slice(request.operation_id.as_bytes());
+    raw.extend_from_slice(request.file_id.as_bytes());
+    raw.extend_from_slice(copy.as_bytes());
+    raw.extend_from_slice(request.parent.as_bytes());
+    raw.extend_from_slice(&Sha256::digest(&request.name));
+    raw.extend_from_slice(&0u16.to_be_bytes());
+    raw.extend_from_slice(&[11; 32]);
+    raw.extend_from_slice(&[22; 32]);
+    raw.extend_from_slice(&request.fingerprint());
+    let digest = Sha256::new()
+        .chain_update(b"tape-rs/paged-target-reference/2")
+        .chain_update(key)
+        .chain_update(&raw)
+        .finalize();
+    raw.extend_from_slice(&digest);
+    raw
+}
+
+#[tokio::test]
+#[ignore = "隔离 FDB；公共目录读取拒绝未启用分页定位记录"]
+async fn public_catalog_refuses_unsupported_paged_target_references() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let c = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (serial, route, pool) = fixture(&c).await;
+    let root = std::env::temp_dir().join(format!("paged-read-reference-{}", Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let volume = Uuid::new_v4();
+    let (spool, proof) = source_at(&root, volume, 1, &[("a", 3, 3)]);
+    let import = start_target(&c, &serial, route, pool.id, 100, "REFREADL8", ("/", true)).await;
+    project(&c, &import, 100, &spool, &proof).await;
+    c.finish_tape_import(&import, 100, &proof).await.unwrap();
+
+    let namespace = route.route.namespace;
+    let parent_path = pool_catalog_path(pool.id, b"/docs").unwrap();
+    let path = pool_catalog_path(pool.id, b"/docs/paged").unwrap();
+    let ResolvedPath::Directory { id: parent, .. } = c
+        .resolve_active_path_for_route(&serial, &parent_path, route)
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected existing parent directory");
+    };
+    let spec = ActiveUploadSpec {
+        pool_id: pool.id,
+        path: b"/docs/paged".to_vec(),
+        operation_id: Uuid::new_v4(),
+        expected_version: None,
+        size: 0,
+        digest: ContentDigest::Sha256(Sha256::digest([]).into()),
+    };
+    let intent = c
+        .prepare_active_upload(&serial, route, 100, "REFREADL8", &spec)
+        .await
+        .unwrap();
+    let request = intent.request();
+    assert_eq!(request.parent, parent);
+    assert_eq!(intent.volume_id, volume);
+    let copy = Uuid::new_v4();
+    let reverse = [
+        active_batch::reverse_claim_prefix_for(volume).as_slice(),
+        namespace.as_bytes(),
+        request.file_id.as_bytes(),
+        copy.as_bytes(),
+    ]
+    .concat();
+    let refs = [
+        (
+            active_batch::path_claim_key_for(namespace, parent, &request.name),
+            b'l',
+        ),
+        (
+            active_batch::file_claim_key_for(namespace, request.file_id),
+            b'n',
+        ),
+        (reverse, b'v'),
+        (
+            op_key(namespace, request.request_epoch, request.operation_id),
+            b'o',
+        ),
+    ];
+    assert!(
+        c.resolve_active_metadata_for_route(&serial, &path, route)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        c.active_upload_result(&request, route)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        c.list_children(namespace, parent, None, 100)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+    for malformed in [false, true] {
+        let tr = c.db.create_trx().unwrap();
+        for (key, purpose) in &refs {
+            let mut value = unsupported_paged_reference(&request, volume, copy, key, *purpose);
+            if malformed {
+                *value.last_mut().unwrap() ^= 1;
+            }
+            tr.set(key, &value);
+        }
+        tr.commit().await.unwrap();
+        fn refused<T>(result: Result<T>, malformed: bool) {
+            match result {
+                Err(CatalogError::Corrupt(_)) if malformed => {}
+                Err(CatalogError::Incomplete) if !malformed => {}
+                Err(error) => panic!("unexpected refusal: {error}"),
+                Ok(_) => panic!("unsupported locator returned a successful result"),
+            }
+        }
+        refused(
+            c.resolve_active_metadata_for_route(&serial, &path, route)
+                .await,
+            malformed,
+        );
+        refused(
+            c.resolve_active_read_source_for_owner(&serial, &path, route, 100)
+                .await,
+            malformed,
+        );
+        refused(c.resolve_path(namespace, &path).await, malformed);
+        refused(
+            c.resolve_child(namespace, parent, &request.name).await,
+            malformed,
+        );
+        refused(c.node(namespace, request.file_id).await, malformed);
+        refused(c.file_head(namespace, request.file_id).await, malformed);
+        refused(
+            c.physical_copy(namespace, request.file_id, copy).await,
+            malformed,
+        );
+        refused(
+            c.node_attributes_to(namespace, request.file_id, &mut Vec::new())
+                .await,
+            malformed,
+        );
+        refused(
+            c.list_children(namespace, parent, None, 100).await,
+            malformed,
+        );
+        refused(
+            c.list_active_children_for_route(&serial, &parent_path, None, 100, route)
+                .await,
+            malformed,
+        );
+        refused(c.copies_on_volume(volume, None, 100).await, malformed);
+        refused(
+            c.list_active_objects_for_route(
+                &serial,
+                route,
+                crate::managed_catalog::ObjectListRequest {
+                    pool: pool.id,
+                    prefix: "docs/",
+                    delimiter: "",
+                    max_keys: 100,
+                    start_after: "",
+                },
+            )
+            .await,
+            malformed,
+        );
+        refused(c.active_upload_result(&request, route).await, malformed);
+        refused(c.active_upload_progress(&request, route).await, malformed);
+        refused(
+            c.active_upload_receipt(&request, route, 1 << 20).await,
+            malformed,
+        );
+        // Neither old same-operation mutation nor a new request on the
+        // occupied path may replace the unknown format.
+        assert!(matches!(
+            c.reserve_active_file(&intent).await,
+            Err(CatalogError::Corrupt(_))
+        ));
+        assert!(matches!(
+            c.cancel_active_file_reservation(&intent).await,
+            Err(CatalogError::Corrupt(_))
+        ));
+        let mut another = spec.clone();
+        another.operation_id = Uuid::new_v4();
+        assert!(matches!(
+            c.prepare_active_upload(&serial, route, 100, "REFREADL8", &another)
+                .await,
+            Err(CatalogError::Incomplete)
+        ));
+        let tr = c.db.create_trx().unwrap();
+        for (key, purpose) in &refs {
+            let mut value = unsupported_paged_reference(&request, volume, copy, key, *purpose);
+            if malformed {
+                *value.last_mut().unwrap() ^= 1;
+            }
+            assert_eq!(
+                tr.get(key, false).await.unwrap().as_deref(),
+                Some(value.as_slice())
+            );
+        }
+        // Unrelated ordinary path stays readable despite unsupported locators.
+        assert!(file(&c, &serial, route, pool.id, "/docs/a").await.is_some());
+    }
+    let tr = c.db.create_trx().unwrap();
+    for (key, _) in &refs {
+        tr.clear(key);
+    }
+    tr.commit().await.unwrap();
+    assert!(
+        c.resolve_active_metadata_for_route(&serial, &path, route)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        c.active_upload_result(&request, route)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // The existing bounded cleanup must not delete unsupported operation
+    // references even when the request epoch is no longer retained.
+    let (terminal_key, purpose) = &refs[3];
+    let original = unsupported_paged_reference(&request, volume, copy, terminal_key, *purpose);
+    let legacy_key = op_key(namespace, request.request_epoch, Uuid::from_u128(1));
+    let legacy = requests::terminal_value(&[33; 32], None);
+    let tr = c.db.create_trx().unwrap();
+    tr.set(terminal_key, &original);
+    tr.set(&legacy_key, &legacy);
+    tr.commit().await.unwrap();
+    assert!(matches!(
+        c.rotate_active_request_epoch(namespace, &serial, 100, 1)
+            .await
+            .unwrap(),
+        WindowOutcome::Advanced(_)
+    ));
+    assert!(matches!(
+        c.advance_active_request_floor(namespace, &serial, 100, 1, 2)
+            .await
+            .unwrap(),
+        WindowOutcome::Advanced(_)
+    ));
+    for malformed in [false, true] {
+        let mut value = original.clone();
+        if malformed {
+            *value.last_mut().unwrap() ^= 1;
+        }
+        let tr = c.db.create_trx().unwrap();
+        tr.set(terminal_key, &value);
+        tr.commit().await.unwrap();
+        let refused = c
+            .purge_active_expired_requests(namespace, &serial, 100, 100)
+            .await;
+        if malformed {
+            assert!(matches!(refused, Err(CatalogError::Corrupt(_))));
+        } else {
+            assert!(matches!(refused, Err(CatalogError::Incomplete)));
+        }
+        let tr = c.db.create_trx().unwrap();
+        assert_eq!(
+            tr.get(terminal_key, false).await.unwrap().as_deref(),
+            Some(value.as_slice())
+        );
+        assert_eq!(
+            tr.get(&legacy_key, false).await.unwrap().as_deref(),
+            Some(legacy.as_slice())
+        );
+    }
+    for version in [0, 1, 2, 9] {
+        let mut value = original.clone();
+        value[0] = version;
+        let tr = c.db.create_trx().unwrap();
+        tr.set(terminal_key, &value);
+        tr.commit().await.unwrap();
+        assert!(matches!(
+            c.purge_active_expired_requests(namespace, &serial, 100, 100)
+                .await,
+            Err(CatalogError::Corrupt(_))
+        ));
+        let tr = c.db.create_trx().unwrap();
+        assert_eq!(
+            tr.get(terminal_key, false).await.unwrap().as_deref(),
+            Some(value.as_slice())
+        );
+        assert_eq!(
+            tr.get(&legacy_key, false).await.unwrap().as_deref(),
+            Some(legacy.as_slice())
+        );
+    }
+    let tr = c.db.create_trx().unwrap();
+    tr.clear(terminal_key);
+    tr.commit().await.unwrap();
+    assert!(
+        c.purge_active_expired_requests(namespace, &serial, 100, 100)
+            .await
+            .unwrap()
+            >= 1
+    );
+    assert!(
+        c.db.create_trx()
+            .unwrap()
+            .get(&legacy_key, false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 #[ignore = "需要隔离FDB；外部新索引更新/新增/删除、原请求重放和同卷归属，不触硬件"]
 async fn assigned_refresh_changes_source_without_duplicate_paths_or_rebinding() {

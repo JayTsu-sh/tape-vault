@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 
 mod body_admission;
 pub(crate) use body_admission::BodyAppendAdmission;
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) use body_admission::MAX_PAGED_GROUP_FILES;
 use body_admission::VerifiedBodyAppend;
 #[cfg(all(test, feature = "fdb"))]
 pub(in crate::managed_catalog) use body_admission::directory_overlay;
@@ -770,12 +772,11 @@ impl ManagedCatalog {
         if intent.request_epoch > window.accepting {
             return Ok((Some(PublishOutcome::RequestEpochClosed), false));
         }
-        let terminal = tr
-            .get(
-                &op_key(namespace, intent.request_epoch, intent.operation_id),
-                false,
-            )
-            .await?;
+        let key = op_key(namespace, intent.request_epoch, intent.operation_id);
+        let terminal = tr.get(&key, false).await?;
+        if let Some(raw) = terminal.as_deref() {
+            target_reference::require_legacy_result(&key, raw)?;
+        }
         let result = terminal
             .as_deref()
             .map(|bytes| requests::reservation_terminal_result(bytes, &intent.fingerprint()))

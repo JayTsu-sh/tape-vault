@@ -30,6 +30,7 @@ pub use active_volume::{
     ActiveIndexIdentity, ActiveIndexOutcome, ActiveLoadedVolumeHead, ActiveRecoveryOutcome,
 };
 mod active_batch;
+mod target_reference;
 #[cfg(test)]
 pub(crate) use active_batch::GroupStageRouteConflict;
 pub use active_batch::{

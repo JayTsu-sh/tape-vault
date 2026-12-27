@@ -513,7 +513,7 @@ impl BodyAppendAdmission {
 #[cfg(feature = "fdb")]
 pub(crate) const MAX_DEFERRED_GROUP_FILES: usize = 16;
 #[cfg(feature = "fdb")]
-const MAX_PAGED_GROUP_FILES: usize = 17;
+pub(in crate::managed_catalog) const MAX_PAGED_GROUP_FILES: usize = 17;
 #[cfg(feature = "fdb")]
 pub(crate) const MAX_DEFERRED_GROUP_BYTES: u64 = 64 << 30;
 

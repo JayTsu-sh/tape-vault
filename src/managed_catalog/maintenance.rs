@@ -1508,8 +1508,9 @@ pub(super) mod tests {
         c.rotate_request_epoch(ns, 1).await.unwrap();
         c.advance_request_floor(ns, 1, 2).await.unwrap();
         let tr = c.db.create_trx().unwrap();
+        let terminal = requests::terminal_value(&[1; 32], None);
         for _ in 0..201 {
-            tr.set(&op_key(ns, 1, Uuid::new_v4()), &[0; 41]);
+            tr.set(&op_key(ns, 1, Uuid::new_v4()), &terminal);
         }
         tr.commit().await.unwrap();
         let mut d = c.maintenance(ns).await.unwrap();

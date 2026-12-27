@@ -1598,13 +1598,11 @@ pub(super) async fn published_file_receipt_at(
     namespace: Uuid,
     file_id: Uuid,
 ) -> Result<Option<(active_batch::TargetLocator, CommitReceipt, VolumePlacement)>> {
-    let Some(raw) = tr
-        .get(&active_batch::file_claim_key_for(namespace, file_id), true)
-        .await?
-    else {
+    let key = active_batch::file_claim_key_for(namespace, file_id);
+    let Some(raw) = tr.get(&key, true).await? else {
         return Ok(None);
     };
-    let locator = active_batch::TargetLocator::decode(&raw)?;
+    let locator = target_reference::TargetReference::file(&key, &raw)?.require_s4()?;
     if locator.file_id != file_id {
         return Err(CatalogError::Corrupt("活动 inode 定位记录不一致"));
     }
@@ -1648,16 +1646,11 @@ pub(super) async fn published_child_id_at(
     parent: Uuid,
     name: &[u8],
 ) -> Result<Option<Uuid>> {
-    let Some(raw) = tr
-        .get(
-            &active_batch::path_claim_key_for(namespace, parent, name),
-            true,
-        )
-        .await?
-    else {
+    let key = active_batch::path_claim_key_for(namespace, parent, name);
+    let Some(raw) = tr.get(&key, true).await? else {
         return Ok(None);
     };
-    let locator = active_batch::TargetLocator::decode(&raw)?;
+    let locator = target_reference::TargetReference::path(&key, &raw)?.require_s4()?;
     let Some((receipt, _)) = published_receipt_at(tr, namespace, locator).await? else {
         return Ok(None);
     };
@@ -1674,16 +1667,11 @@ async fn published_target_at(
     name: &[u8],
     load_attributes: bool,
 ) -> Result<Option<ResolvedPath>> {
-    let Some(raw) = tr
-        .get(
-            &active_batch::path_claim_key_for(namespace, parent, name),
-            true,
-        )
-        .await?
-    else {
+    let key = active_batch::path_claim_key_for(namespace, parent, name);
+    let Some(raw) = tr.get(&key, true).await? else {
         return Ok(None);
     };
-    let locator = active_batch::TargetLocator::decode(&raw)?;
+    let locator = target_reference::TargetReference::path(&key, &raw)?.require_s4()?;
     let Some((receipt, placement)) = published_receipt_at(tr, namespace, locator).await? else {
         return Ok(None);
     };
@@ -1763,7 +1751,8 @@ pub(super) async fn list_active_children_at(
             None
         };
         let target = if target_suffix == Some(suffix) {
-            let locator = active_batch::TargetLocator::decode(&targets.items[target_pos].1)?;
+            let (key, raw) = &targets.items[target_pos];
+            let locator = target_reference::TargetReference::path(key, raw)?.require_s4()?;
             target_pos += 1;
             Some(locator)
         } else {
@@ -1786,14 +1775,12 @@ pub(super) async fn list_active_children_at(
                 if receipt.parent != parent || receipt.name != decode_name(suffix)? {
                     return Err(CatalogError::Corrupt("已发布目录项与请求准入意图不一致"));
                 }
+                let key = active_batch::file_claim_key_for(namespace, locator.file_id);
                 let inode = tr
-                    .get(
-                        &active_batch::file_claim_key_for(namespace, locator.file_id),
-                        true,
-                    )
+                    .get(&key, true)
                     .await?
                     .ok_or(CatalogError::Corrupt("已发布目录项缺少 inode 定位记录"))?;
-                if active_batch::TargetLocator::decode(&inode)? != locator {
+                if target_reference::TargetReference::file(&key, &inode)?.require_s4()? != locator {
                     return Err(CatalogError::Corrupt("已发布目录项定位记录不一致"));
                 }
                 id = Some(locator.file_id);
@@ -1882,11 +1869,9 @@ pub(super) async fn list_active_volume_copies_at(
             base_pos += 1;
         }
         if target_suffix == Some(suffix) {
-            let locator = active_batch::TargetLocator::decode_reverse(
-                &targets.items[target_pos].1,
-                volume,
-                file_id,
-            )?;
+            let (key, raw) = &targets.items[target_pos];
+            let locator = target_reference::TargetReference::reverse(key, raw, volume, file_id)?
+                .require_s4()?;
             if let Some((receipt, _)) = published_receipt_at(tr, namespace, locator).await? {
                 if receipt.copy_id != copy_id || receipt.namespace != namespace {
                     return Err(CatalogError::Corrupt("已发布卷反向索引与请求不一致"));

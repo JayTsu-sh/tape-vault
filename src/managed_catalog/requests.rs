@@ -868,6 +868,13 @@ pub(super) async fn purge_expired_page(
         ..RangeOption::default()
     };
     let rows = tr.get_range(&range, 1, false).await?;
+    // A future-format reference is not an ordinary terminal receipt. Validate
+    // the whole selected batch before staging any clears, even if expired.
+    for row in rows.iter() {
+        let raw = row.value();
+        target_reference::require_legacy_result(row.key(), raw)?;
+        terminal_result(raw, raw.get(1..33).unwrap_or_default())?;
+    }
     #[cfg(feature = "fdb")]
     let range_keys = reservation::expired_range_record_keys_at(
         tr,
