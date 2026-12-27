@@ -137,7 +137,7 @@ fn format_pr_summary(row: &Value) -> String {
         })
         .collect();
     if !occupied.is_empty() {
-        return occupied.join(" ");
+        return format!("外部占用 {}", occupied.join(" "));
     }
     if items.iter().any(|item| item["error"].is_string()) {
         return "error".into();
@@ -554,7 +554,7 @@ mod tests {
         });
         assert_eq!(
             format_pr_summary(&row),
-            "reserved(QUANTUMFQR2533001_LLA,type=0x03) registered(C4431F5000)"
+            "外部占用 reserved(QUANTUMFQR2533001_LLA,type=0x03) registered(C4431F5000)"
         );
     }
 
@@ -598,7 +598,7 @@ mod tests {
                 {"serial": "DR-1", "visible": true, "pr_occupied": true, "pr_unsupported": false}
             ]
         });
-        assert_eq!(format_pr_summary(&occupied), "occupied(DR-1)");
+        assert_eq!(format_pr_summary(&occupied), "外部占用 occupied(DR-1)");
 
         let empty = json!({"pr_status": []});
         assert_eq!(format_pr_summary(&empty), "unknown");
