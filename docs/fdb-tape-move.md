@@ -19,7 +19,7 @@ CLI 默认等待终态，所有任务成功才返回 0。`--async` 在持久受�
 
 出库从存储槽发起，已分池磁带须先离线。磁带仍在驱动器时，先单独执行 `homeslot` 并确认成功，再提交 `ieslot`。已受理的旧式驱动器直出沿用原任务核对结果。设备报告的 I/E 方向位用于选槽和发令前复核。共享 I/E 槽的交接互锁及显式入库见[共享搬带设计](shared-ie-media-move.md)。
 
-升级时在维护窗口停止旧版执行器并结清在途设备命令，再统一更新所有执行节点。新版结清旧 `Prepared` 请求时会在失败回执中保留原计划，供 home 记录引用。旧版无法解析这种回执。仍有该类回执或 home 引用时不得回退旧版。
+升级时在维护窗口停止旧版执行器并结清在途设备命令，再统一更新所有执行节点。启用纳管空槽预约前先完成整组升级，回退前先结清新版写入的预约。新版结清旧 `Prepared` 请求时会在失败回执中保留原计划，供 home 记录引用。旧版无法解析这种回执。仍有该类回执或 home 引用时不得回退旧版。
 
 HTTP：POST `/libraries/SERIAL/admin/tapes/BARCODE/move`，使用 `x-tapers-catalog-namespace`，正文如下。`namespace` 和 `epoch` 从 GET `/libraries/SERIAL/admin/context` 获取。外部调用者在首次 POST 前持久保存完整原正文。
 
