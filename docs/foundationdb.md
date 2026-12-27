@@ -41,6 +41,8 @@ owner 模式要求 FDB 集群文件、Raft 成员配置及客户端 HTTP 地址�
 
 以显式 FDB owner 模式启动各节点，提供 `--id`、`--listen`、`--peer`、`--data-dir`、`--client-listen` 和 `--fdb-cluster-file`。节点从 FDB 加载受管带库及设备范围。受管清单为空时，控制面可直接启动。
 
+部署 `ltfsd` 时无需配置 systemd `DeviceAllow` 或维护逐设备清单。服务使用宿主机的设备访问权限，按 sysfs 和设备序列号发现机械手与驱动器。发现阶段只发出只读探测命令。纳管与设备操作依据 FDB 中的受管范围、设备身份和 PR 状态执行现行校验。
+
 ```sh
 ltfsctl -e NODE:7401 library discover
 ltfsctl -e NODE:7401 library onboard SERIAL
