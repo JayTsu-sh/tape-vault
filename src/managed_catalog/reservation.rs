@@ -9,22 +9,26 @@ use sha2::{Digest, Sha256};
 
 mod body_admission;
 pub(crate) use body_admission::BodyAppendAdmission;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
-pub(crate) use body_admission::MAX_DEFERRED_GROUP_FILES;
 use body_admission::VerifiedBodyAppend;
 pub(in crate::managed_catalog) use body_admission::require_no_deferred_at;
 #[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(in crate::managed_catalog) use body_admission::shared_records;
+#[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(crate) use body_admission::{
-    DeferredBodyRecovery, PreparedDeferredMember, RecordedDeferredCheckpoint,
-    SealedDeferredCheckpoint, SettledDeferredCheckpoint,
+    DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember,
+    RecordedDeferredCheckpoint, SealedDeferredCheckpoint, SettledDeferredCheckpoint,
 };
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(in crate::managed_catalog) use body_admission::{
-    DeferredBodySource, confirmed_deferred_member_at, deferred_body_source_at,
+    DeferredBodySource, confirmed_deferred_member_at, confirmed_deferred_receipt_at,
+    deferred_body_source_at,
 };
 #[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) use body_admission::{MAX_DEFERRED_GROUP_BYTES, MAX_DEFERRED_GROUP_FILES};
+#[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(in crate::managed_catalog) use body_admission::{
-    require_deferred_maintenance_history_at, require_history_plan_at,
+    require_deferred_ip_catchup_at, require_deferred_maintenance_history_at,
+    require_history_plan_at,
 };
 
 /// A point-in-time disposition, never a substitute for atomic write admission.
@@ -740,14 +744,22 @@ impl ManagedCatalog {
         if intent.request_epoch > window.accepting {
             return Ok((Some(PublishOutcome::RequestEpochClosed), false));
         }
-        let result = tr
+        let terminal = tr
             .get(
                 &op_key(namespace, intent.request_epoch, intent.operation_id),
                 false,
             )
-            .await?
-            .map(|bytes| requests::reservation_terminal_result(&bytes, &intent.fingerprint()))
+            .await?;
+        let result = terminal
+            .as_deref()
+            .map(|bytes| requests::reservation_terminal_result(bytes, &intent.fingerprint()))
             .transpose()?;
+        #[cfg(any(test, feature = "hardware-fault-tests"))]
+        if let (Some(bytes), Some(PublishOutcome::AlreadyApplied(version))) =
+            (terminal.as_deref(), result)
+        {
+            Box::pin(upload_receipts::retained_at(tr, intent, bytes, version)).await?;
+        }
         Ok((result, intent.request_epoch == window.accepting))
     }
 
@@ -810,6 +822,7 @@ impl ManagedCatalog {
         body_admission::validate_ordered_group(&expected)?;
         let tr = self.db.create_trx()?;
         body_admission::require_initial_group_at(&tr, &expected).await?;
+        members[0].require_no_segments_at(&tr).await?;
         for member in members {
             let intent = member.original();
             validate_active_file_intent(intent)?;
@@ -1121,6 +1134,13 @@ impl ManagedCatalog {
             }
             return Ok(PublishOutcome::Registered);
         }
+        volume_write_binding::require_execution_at(
+            tr,
+            intent.namespace,
+            intent.volume_id,
+            intent.owner_epoch,
+        )
+        .await?;
         // Reclaim children settle an already admitted operation. New
         // client reservations must be fenced in this transaction.
         if sealed_reclaim.is_none() {

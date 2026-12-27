@@ -140,6 +140,7 @@ pub(super) async fn prepare_upload_at(
     }
     tape_monitor::require_data_writable(tr, namespace, serial, barcode).await?;
     let volume = assignment.volume_id.ok_or(CatalogError::Incomplete)?;
+    volume_write_binding::require_execution_at(tr, namespace, volume, owner_epoch).await?;
     let (scan, index) = active_volume::observed_at(tr, serial, volume).await?;
     let pool_raw = tr
         .get(&control::pool_key(namespace, spec.pool_id), false)

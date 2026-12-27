@@ -452,6 +452,10 @@ pub fn tape_inventory_state<'a>(
         "offline"
     } else if monitor["media_fault"].is_string() {
         monitor["state"].as_str().unwrap_or("unknown")
+    } else if data["write_restriction"].is_object()
+        && data["write_restriction"]["resolution"].is_null()
+    {
+        "require_validate"
     } else if assignment.is_null() {
         "unassigned"
     } else if !data["task_id"].is_null() {

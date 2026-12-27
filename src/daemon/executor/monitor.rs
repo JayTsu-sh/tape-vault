@@ -2,7 +2,9 @@
 //! Never LOAD, position, MOVE, write, or mount a cartridge just for monitoring.
 use super::*;
 use crate::ltfs::mam::{ATTR_MAXIMUM_CAPACITY, ATTR_REMAINING_CAPACITY, Mam};
-use crate::managed_catalog::{TapeCapacity, TapeMonitorError, TapeMonitorSample};
+use crate::managed_catalog::{
+    TapeCapacity, TapeMonitorError, TapeMonitorSample, WriteFault, WriteTransferEvidence,
+};
 use crate::scsi::cdb::opcode;
 use std::cell::Cell;
 use std::sync::Mutex;
@@ -38,13 +40,23 @@ impl BodyReadTiming {
     }
 }
 
+#[derive(Clone)]
+pub(in crate::daemon) struct WriteFaultObservation {
+    pub(in crate::daemon) fault: WriteFault,
+    pub(in crate::daemon) error: TapeMonitorError,
+    pub(in crate::daemon) transfer: Option<WriteTransferEvidence>,
+}
+
 /// Captures the actual failing opcode, rather than guessing from an outer
 /// upload/read label (mount and commit also issue MAM and positioning CDBs).
 pub(in crate::daemon) struct Tracked<'a> {
     device: &'a dyn ScsiTransport,
     operation: &'a str,
     error: Mutex<Option<TapeMonitorError>>,
+    write_fault: Mutex<Option<WriteFaultObservation>>,
     body: Cell<Option<BodyReadTiming>>,
+    #[cfg(feature = "hardware-fault-tests")]
+    last_write: Cell<Option<Instant>>,
 }
 impl<'a> Tracked<'a> {
     pub fn new(device: &'a dyn ScsiTransport, operation: &'a str) -> Self {
@@ -52,7 +64,10 @@ impl<'a> Tracked<'a> {
             device,
             operation,
             error: Mutex::new(None),
+            write_fault: Mutex::new(None),
             body: Cell::new(None),
+            #[cfg(feature = "hardware-fault-tests")]
+            last_write: Cell::new(None),
         }
     }
     /// Arm just before confirming the target, after any discarded gap records.
@@ -76,48 +91,172 @@ impl<'a> Tracked<'a> {
         }
 
         if let Err(error) = result {
-            // Reservation loss belongs to the execution fence, not the tape.
-            if ownership_lost(error) {
-                return;
-            }
-            if cdb.starts_with(&[0x5e, crate::scsi::reservation::SA_IN_READ_FULL_STATUS])
-                && crate::scsi::reservation::full_status_unsupported(error)
-            {
-                return;
-            }
-            if (cdb == crate::scsi::cdb::mode_sense_10(0x3f, 16)
-                || cdb == crate::scsi::cdb::mode_select_10(true, false, 16))
-                && crate::tape::commands::block_mode_rejected(error)
-            {
-                return;
-            }
-            let (status, sense_key, asc, ascq) = match error {
+            self.note_error(cdb, error, None);
+        }
+    }
+
+    fn note_error(
+        &self,
+        cdb: &[u8],
+        error: &TapeError,
+        response: Option<(&crate::scsi::device::ScsiResult, usize)>,
+    ) {
+        // Reservation loss belongs to the execution fence, not the tape.
+        if ownership_lost(error) {
+            return;
+        }
+        if cdb.starts_with(&[0x5e, crate::scsi::reservation::SA_IN_READ_FULL_STATUS])
+            && crate::scsi::reservation::full_status_unsupported(error)
+        {
+            return;
+        }
+        if (cdb == crate::scsi::cdb::mode_sense_10(0x3f, 16)
+            || cdb == crate::scsi::cdb::mode_select_10(true, false, 16))
+            && crate::tape::commands::block_mode_rejected(error)
+        {
+            return;
+        }
+        let (status, sense_key, asc, ascq, sense) = if let Some((reply, _)) = response {
+            (
+                Some(reply.status),
+                Some(reply.sense.sense_key),
+                Some(reply.sense.asc),
+                Some(reply.sense.ascq),
+                Some(&reply.sense),
+            )
+        } else {
+            match error {
                 TapeError::ScsiCommand {
                     status,
                     sense_key,
                     asc,
                     ascq,
-                    ..
-                } => (Some(*status), Some(*sense_key), Some(*asc), Some(*ascq)),
-                _ => (None, None, None, None),
-            };
-            let sense = match error {
-                TapeError::ScsiCommand { sense, .. } => sense.as_ref(),
-                _ => None,
-            };
-            *self.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(TapeMonitorError {
-                operation: self.operation.into(),
-                cdb: cdb.to_vec(),
-                observed_at: crate::ltfs::label::ltfs_time_now(),
-                status,
-                sense_key,
-                asc,
-                ascq,
-                raw_sense: sense.map(|s| s.raw_bytes().to_vec()).unwrap_or_default(),
-                received_sense_len: sense.map_or(0, |s| s.received_len()),
-                message: error.to_string().chars().take(500).collect(),
+                    sense,
+                } => (
+                    Some(*status),
+                    Some(*sense_key),
+                    Some(*asc),
+                    Some(*ascq),
+                    sense.as_deref(),
+                ),
+                TapeError::ScsiWriteResidual { status, sense, .. } => (
+                    Some(*status),
+                    Some(sense.sense_key),
+                    Some(sense.asc),
+                    Some(sense.ascq),
+                    Some(sense.as_ref()),
+                ),
+                TapeError::ScsiStatus { status, .. } => (Some(*status), None, None, None, None),
+                _ => (None, None, None, None, None),
+            }
+        };
+        let transfer = response.map(|(reply, requested)| WriteTransferEvidence {
+            requested_bytes: requested as u64,
+            transferred_bytes: reply.transferred as u64,
+        });
+        let message = if let Some(transfer) = transfer {
+            format!(
+                "{error}; requested={} transferred={} residual={}",
+                transfer.requested_bytes,
+                transfer.transferred_bytes,
+                i128::from(transfer.requested_bytes) - i128::from(transfer.transferred_bytes)
+            )
+        } else {
+            error.to_string()
+        };
+        let evidence = TapeMonitorError {
+            operation: self.operation.into(),
+            cdb: cdb.to_vec(),
+            observed_at: crate::ltfs::label::ltfs_time_now(),
+            status,
+            sense_key,
+            asc,
+            ascq,
+            raw_sense: sense.map(|s| s.raw_bytes().to_vec()).unwrap_or_default(),
+            received_sense_len: sense.map_or(0, |s| s.received_len()),
+            message: message.chars().take(500).collect(),
+        };
+        // Normal read/SPACE EOD probes during an LTFS mount can return a
+        // complete current BLANK CHECK (EOD). The old mount intentionally
+        // consumes that response without attributing a write fault.
+        let expected_read_eod =
+            matches!(cdb.first().copied(), Some(opcode::READ_6 | opcode::SPACE_6))
+                && evidence.status == Some(2)
+                && sense.and_then(|sense| sense.current_condition()) == Some((8, 0, 5));
+        if self.managed_write() && !expected_read_eod {
+            let path_lost = matches!(error, TapeError::ScsiHost(1 | 0x0e | 0x0f));
+            let fault = WriteFault::classify(&evidence, path_lost).or_else(|| {
+                if matches!(error, TapeError::ScsiWriteResidual { .. }) {
+                    return Some(WriteFault::Unknown);
+                }
+                // A confirmed refusal may be ordinary, but a nonzero partial
+                // transfer during it cannot prove no write occurred.
+                transfer
+                    .filter(|value| {
+                        value.transferred_bytes != 0
+                            && value.transferred_bytes != value.requested_bytes
+                    })
+                    .map(|_| WriteFault::Unknown)
             });
+            if let Some(fault) = fault {
+                let mut saved = self.write_fault.lock().unwrap_or_else(|e| e.into_inner());
+                if saved.is_none() {
+                    *saved = Some(WriteFaultObservation {
+                        fault,
+                        error: evidence.clone(),
+                        transfer,
+                    });
+                }
+            }
         }
+        *self.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(evidence);
+    }
+
+    /// Strict command failures can be represented as an Ok transport reply.
+    /// Validate before the caller loses the reply, and preserve the original
+    /// status, raw sense and transfer counts together even on a short reply.
+    fn finish_strict(
+        &self,
+        cdb: &[u8],
+        result: Result<crate::scsi::device::ScsiResult>,
+        requested: usize,
+        exact: bool,
+    ) -> Result<crate::scsi::device::ScsiResult> {
+        if let Ok(reply) = &result {
+            let expected = if exact {
+                requested
+            } else {
+                reply.transferred.min(requested)
+            };
+            if let Err(error) =
+                crate::tape::commands::require_strict_deferred_response(reply, expected)
+            {
+                self.note_error(cdb, &error, Some((reply, requested)));
+                return Err(error);
+            }
+        }
+        self.returned(cdb, &result);
+        result
+    }
+    fn managed_write(&self) -> bool {
+        matches!(
+            self.operation,
+            "write"
+                | "deferred-index"
+                | "deferred-ip-maintenance"
+                | "recover-writer"
+                | "verify-writer-boundary"
+        )
+    }
+    pub fn write_fault(&self) -> Option<WriteFaultObservation> {
+        self.write_fault
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    #[cfg(feature = "hardware-fault-tests")]
+    pub fn last_write(&self) -> Option<Instant> {
+        self.last_write.get()
     }
     pub fn body_read_timing(&self) -> BodyReadTiming {
         self.body.get().unwrap_or_default()
@@ -134,6 +273,23 @@ impl ScsiTransport for Tracked<'_> {
 
     fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<crate::scsi::device::ScsiResult> {
         let result = self.device.execute_no_data(cdb, timeout);
+        if self.managed_write() {
+            // The ordinary LTFS back_fm contract checks READ POSITION after
+            // reverse SPACE. A complete current NO SENSE + EOM is the normal
+            // BOP response, not successful persistence or a write fault.
+            let at_bop = cdb == crate::scsi::cdb::space(1, -1)
+                && result.as_ref().is_ok_and(|reply| {
+                    reply.status == crate::scsi::sg_io::SCSI_STATUS_CHECK_CONDITION
+                        && reply.transferred == 0
+                        && reply.sense.eom
+                        && !reply.sense.ili
+                        && !reply.sense.filemark
+                        && matches!(reply.sense.current_condition(), Some((0, 0, 0 | 4)))
+                });
+            if !at_bop {
+                return self.finish_strict(cdb, result, 0, true);
+            }
+        }
         self.returned(cdb, &result);
         result
     }
@@ -174,6 +330,17 @@ impl ScsiTransport for Tracked<'_> {
             }
             self.body.set(Some(body));
         }
+        if self.managed_write() {
+            match cdb.first().copied() {
+                Some(opcode::READ_POSITION) => {
+                    return self.finish_strict(cdb, result, out.len(), true);
+                }
+                Some(opcode::READ_ATTRIBUTE | opcode::MODE_SENSE_6 | opcode::MODE_SENSE_10) => {
+                    return self.finish_strict(cdb, result, out.len(), false);
+                }
+                _ => {}
+            }
+        }
         self.returned(cdb, &result);
         result
     }
@@ -184,6 +351,20 @@ impl ScsiTransport for Tracked<'_> {
         timeout: u32,
     ) -> Result<crate::scsi::device::ScsiResult> {
         let result = self.device.execute_write(cdb, data, timeout);
+        let managed = self.managed_write();
+        let result = if managed {
+            self.finish_strict(cdb, result, data.len(), true)
+        } else {
+            result
+        };
+        #[cfg(feature = "hardware-fault-tests")]
+        if cdb.first() == Some(&opcode::WRITE_6)
+            && result
+                .as_ref()
+                .is_ok_and(|reply| reply.status == crate::scsi::sg_io::SCSI_STATUS_GOOD)
+        {
+            self.last_write.set(Some(Instant::now()));
+        }
         // A block-mode change requires GOOD; NO SENSE is acceptable for
         // some READ replies but cannot prove the new mode was selected.
         let result = if cdb == crate::scsi::cdb::mode_select_10(true, false, 16) {
@@ -191,7 +372,9 @@ impl ScsiTransport for Tracked<'_> {
         } else {
             result
         };
-        self.returned(cdb, &result);
+        if !managed {
+            self.returned(cdb, &result);
+        }
         result
     }
     fn identity(&self) -> &str {
@@ -314,3 +497,6 @@ pub(in crate::daemon) fn capture_sample(
 
 #[cfg(test)]
 mod body_timing;
+
+#[cfg(test)]
+mod write_evidence;

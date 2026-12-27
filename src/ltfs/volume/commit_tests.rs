@@ -194,6 +194,7 @@ fn commit_faults_and_reservation_loss_freeze_without_publish_or_retry() {
                 history_checked: false,
                 chain_depth: 0,
                 incremental_depth: 0,
+                last_dp_full_time: None,
                 chain_truncated_by_budget: false,
                 ip_debt: false,
                 append_ok: true,

@@ -1146,21 +1146,34 @@ pub(crate) fn strict_deferred_transfer(
     result: crate::scsi::device::ScsiResult,
     expected: usize,
 ) -> Result<()> {
+    require_strict_deferred_response(&result, expected)
+}
+
+pub(crate) fn require_strict_deferred_response(
+    result: &crate::scsi::device::ScsiResult,
+    expected: usize,
+) -> Result<()> {
     let sense = &result.sense;
     let clean = sense.received_len() == 0 || sense.current_condition() == Some((0, 0, 0));
-    if !clean || sense.ili || sense.filemark || sense.eom {
+    if !clean
+        || sense.ili
+        || sense.filemark
+        || sense.eom
+        || result.status != crate::scsi::sg_io::SCSI_STATUS_GOOD
+    {
         return Err(TapeError::ScsiCommand {
             status: result.status,
             sense_key: sense.sense_key,
             asc: sense.asc,
             ascq: sense.ascq,
-            sense: Some(Box::new(result.sense)),
+            sense: Some(Box::new(sense.clone())),
         });
     }
-    let actual = result.transferred;
-    result.require_good()?;
-    if actual != expected {
-        return Err(TapeError::InvalidResponse { expected, actual });
+    if result.transferred != expected {
+        return Err(TapeError::InvalidResponse {
+            expected,
+            actual: result.transferred,
+        });
     }
     Ok(())
 }

@@ -1312,7 +1312,25 @@ impl Worker {
                 let open = open.clone();
                 let events = self.events.clone();
                 let schedule = schedule.clone();
-                move |stop| schedule.run(&stop, open.as_ref(), &events)
+                let control = self.control.clone();
+                let drive = self.drive.clone();
+                let node = self.node;
+                move |stop| {
+                    let eligible_open = move || {
+                        if !futures_executor::block_on(control.catalog.drive_path_write_eligible(
+                            &control.serial,
+                            control.route,
+                            &drive,
+                            node,
+                        ))
+                        .map_err(catalog)?
+                        {
+                            return Err(unavailable("驱动器或当前节点路径处于写入故障隔离状态"));
+                        }
+                        open()
+                    };
+                    schedule.run(&stop, &eligible_open, &events)
+                }
             });
         let probe = match probe {
             Ok(probe) => probe,
@@ -1326,6 +1344,8 @@ impl Worker {
         let mut active: Option<ActiveDrive> = None;
         let mut shutdown = None;
         let mut deferred = None;
+        #[cfg(feature = "hardware-fault-tests")]
+        let mut adaptive = super::executor::write_queue::AdaptiveQueue::default();
         let mut pending_reads = std::collections::VecDeque::new();
         let mut read_overflow = std::collections::VecDeque::new();
         let mut stopped_writer = None;
@@ -1429,7 +1449,10 @@ impl Worker {
             let from_read_prefix = !pending_reads.is_empty();
             let incoming = pending_reads
                 .pop_front()
-                .or_else(|| read_overflow.pop_front())
+                .or_else(|| read_overflow.pop_front());
+            #[cfg(feature = "hardware-fault-tests")]
+            let incoming = incoming.or_else(|| adaptive.pop_front());
+            let incoming = incoming
                 .or_else(|| deferred.take())
                 .map(Ok)
                 .unwrap_or_else(|| requests.recv_timeout(Duration::from_millis(250)));
@@ -1768,6 +1791,7 @@ impl Worker {
                     epoch,
                     intent,
                     body,
+                    queue,
                     reply,
                 } => {
                     if !self.writable {
@@ -1809,12 +1833,38 @@ impl Worker {
                     use super::executor::write_queue::{
                         QueuedWrite, RollingWriteQueue, collect_for,
                     };
+                    let first = QueuedWrite {
+                        request: *intent,
+                        body,
+                        queue,
+                        reply,
+                    };
+                    #[cfg(feature = "hardware-fault-tests")]
+                    let adaptive_enabled = drive.owner.as_ref().is_some_and(|owner| {
+                        writing::deferred_request_selected(owner.volume, &first.request)
+                    }) && first.queue.independent;
+                    #[cfg(feature = "hardware-fault-tests")]
+                    let writes = if adaptive_enabled {
+                        let volume = drive.owner.as_ref().expect("selected volume").volume;
+                        vec![
+                            adaptive.select_initial(first, &requests, (round, epoch), |request| {
+                                writing::deferred_request_selected(volume, request)
+                            }),
+                        ]
+                    } else if adaptive.is_empty() {
+                        collect_for(
+                            first,
+                            &requests,
+                            &mut deferred,
+                            self.files.policy(),
+                            (round, epoch),
+                        )
+                    } else {
+                        vec![first]
+                    };
+                    #[cfg(not(feature = "hardware-fault-tests"))]
                     let writes = collect_for(
-                        QueuedWrite {
-                            request: *intent,
-                            body,
-                            reply,
-                        },
+                        first,
                         &requests,
                         &mut deferred,
                         self.files.policy(),
@@ -1824,17 +1874,27 @@ impl Worker {
                         .owner
                         .as_ref()
                         .map(|owner| (round, epoch, owner.volume));
-                    let mut rolling = RollingWriteQueue::new(
+                    #[cfg(feature = "hardware-fault-tests")]
+                    let mut rolling = adaptive_enabled.then(|| {
+                        RollingWriteQueue::new(
+                            &requests,
+                            &mut adaptive,
+                            self.files.policy(),
+                            (round, epoch),
+                        )
+                    });
+                    #[cfg(not(feature = "hardware-fault-tests"))]
+                    let mut rolling = Some(RollingWriteQueue::new(
                         &requests,
                         &mut deferred,
                         self.files.policy(),
                         (round, epoch),
-                    );
+                    ));
                     if let Some(reason) = runtime.block_on(Box::pin(self.write_loaded(
                         drive,
                         permit,
                         writes,
-                        Some(&mut rolling),
+                        rolling.as_mut(),
                     ))) {
                         stopped_writer = binding;
                         permit.close(round);

@@ -7,6 +7,41 @@ use crate::ltfs::index::{DirectoryNode, FileNode, LtfsIndex};
 const SUBTYPE: u8 = 12;
 const DOMAIN: &[u8] = b"tape-rs/deferred-index-debt/3";
 const MAX_VALUE_BYTES: usize = 64 * 1024;
+const MAX_GROUP_DEBT_BYTES: usize = 4 << 20;
+
+mod paged_manifest;
+
+const LEGACY_GROUP_MANIFEST: u8 = 1;
+const REQUIRED_PAGES_GROUP_MANIFEST: u8 = 2;
+
+/// Required pages deliberately use a new exact manifest version. A v1
+/// executor cannot interpret this authority as an optional companion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeferredManifestFormat {
+    Legacy,
+    Companion,
+    RequiredPages,
+}
+
+impl DeferredManifestFormat {
+    fn version(self) -> u8 {
+        match self {
+            Self::Legacy | Self::Companion => LEGACY_GROUP_MANIFEST,
+            Self::RequiredPages => REQUIRED_PAGES_GROUP_MANIFEST,
+        }
+    }
+
+    fn with_pages(self) -> bool {
+        self != Self::Legacy
+    }
+}
+
+fn require_group_debt_budget(bytes: usize) -> Result<()> {
+    if bytes > MAX_GROUP_DEBT_BYTES {
+        return Err(CatalogError::Invalid("正文组欠账超出事务预算"));
+    }
+    Ok(())
+}
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -134,6 +169,21 @@ pub(super) fn recover_ordered_members(
         source_proof,
         after_view,
     })
+}
+
+impl DurableBodyEvidence {
+    fn deferred_terminal(&self, version: u64) -> (Vec<u8>, Vec<u8>) {
+        let receipt = &self.receipt;
+        let op = op_key(
+            receipt.namespace,
+            receipt.request_epoch,
+            receipt.operation_id,
+        );
+        let mut terminal = requests::terminal_value(&receipt_fingerprint(receipt), Some(version));
+        terminal[0] = 2;
+        terminal.extend_from_slice(&cancellation_fingerprint(&self.admission.original));
+        (op, terminal)
+    }
 }
 
 impl IndexDebt {
@@ -424,6 +474,33 @@ impl IndexDebt {
         Ok(())
     }
 
+    /// Verify the exact terminal and original receipt without re-entering the
+    /// full group lookup through upload_receipts::retained_at.
+    pub(super) async fn require_receipt_at(
+        &self,
+        tr: &Transaction,
+        evidence: &DurableBodyEvidence,
+        version: u64,
+        barcode: &str,
+    ) -> Result<()> {
+        let (op, terminal) = evidence.deferred_terminal(version);
+        let attributes = NodeAttributes::from_file(&self.file)?;
+        let len = attributes.bytes().ok_or(CatalogError::Incomplete)?.len();
+        let manifest = AttributeManifest {
+            digest: attributes.digest(),
+            len: len as u32,
+            chunks: len.div_ceil(CHUNK_SIZE) as u16,
+        };
+        let (saved, receipt) = tokio::join!(
+            tr.get(&op, false),
+            upload_receipts::require_at(tr, &evidence.receipt, barcode, manifest),
+        );
+        if saved?.as_deref() != Some(terminal.as_slice()) {
+            return Err(CatalogError::Corrupt("延迟正文原请求成功回执不同"));
+        }
+        receipt
+    }
+
     // Experimental single-member logical publication. The original Q and
     // volume-range claim remain held until a future checkpoint settles them;
     // no second append or ordinary S4 recovery is authorized by this method.
@@ -463,11 +540,6 @@ impl IndexDebt {
             receipt.file_id,
             receipt.copy_id,
         );
-        let op = op_key(namespace, receipt.request_epoch, receipt.operation_id);
-        let mut terminal =
-            requests::terminal_value(&receipt_fingerprint(receipt), Some(copy.version));
-        terminal[0] = 2; // Explicit experimental deferred success; ordinary decoders reject.
-        terminal.extend_from_slice(&cancellation_fingerprint(intent));
         let node_bytes = encode_node(&Node {
             kind: NodeKind::File,
             directory_version: None,
@@ -523,39 +595,17 @@ impl IndexDebt {
                     return Err(CatalogError::Corrupt("延迟正文原发布逻辑记录缺失或不同"));
                 }
             }
-            let terminal_saved = tr.get(&op, false).await?.ok_or(CatalogError::Incomplete)?;
-            if terminal_saved.as_ref() != terminal {
-                return Err(CatalogError::Corrupt("延迟正文原请求成功回执不同"));
-            }
-            let binding = body_layouts::binding_at(tr, namespace, receipt.file_id, receipt.copy_id)
-                .await?
-                .ok_or(CatalogError::Incomplete)?;
-            if !binding.matches_deferred(&source)?
-                || !body_layouts::has_required_copy_at(
-                    tr,
-                    namespace,
-                    receipt.file_id,
-                    receipt.copy_id,
-                )
-                .await?
-            {
-                return Err(CatalogError::Corrupt("延迟正文原发布布局缺失或不同"));
-            }
-            body_layouts::require_deferred_digests_at(tr, &binding, &digests).await?;
-            let len = attributes.bytes().ok_or(CatalogError::Incomplete)?.len();
-            upload_receipts::require_at(
+            self.require_receipt_at(tr, evidence, copy.version, &placement.barcode)
+                .await?;
+            body_layouts::deferred_layout_at(
                 tr,
-                receipt,
-                &placement.barcode,
-                AttributeManifest {
-                    digest: attributes.digest(),
-                    len: len as u32,
-                    chunks: len.div_ceil(CHUNK_SIZE) as u16,
-                },
+                &source,
+                body_layouts::DeferredLayoutAction::Require,
             )
             .await?;
             return Ok(PublishOutcome::AlreadyApplied(copy.version));
         }
+        let (op, terminal) = evidence.deferred_terminal(copy.version);
         // For a new publication this check also authorizes the exact original
         // replica member request. A receipt-backed replay above remains valid
         // after its parent archive has reached a terminal state.
@@ -608,8 +658,8 @@ impl IndexDebt {
             upload_receipts::prepare_at(tr, receipt, permit, &placement.barcode, attributes, false)
                 .await?
                 .ok_or(CatalogError::Incomplete)?;
-        let binding = body_layouts::stage_deferred_layout_at(tr, &source).await?;
-        body_layouts::require_deferred_digests_at(tr, &binding, &digests).await?;
+        body_layouts::deferred_layout_at(tr, &source, body_layouts::DeferredLayoutAction::Stage)
+            .await?;
         source.register_publication_at(tr).await?;
         original_receipt.apply(tr);
         for (key, value) in logical_rows {
@@ -726,6 +776,22 @@ pub(crate) struct PreparedDeferredMember {
     digests: body_layouts::VerifiedDeferredDigests,
 }
 
+async fn require_segments_at(
+    tr: &Transaction,
+    admissions: &[&BodyAppendAdmission],
+    members: &[PreparedDeferredMember],
+) -> Result<()> {
+    let proofs = segment_proof::load_at(tr, admissions).await?;
+    if members
+        .iter()
+        .zip(&proofs)
+        .any(|(member, proof)| member.digests.segment_seal != proof.seal)
+    {
+        return Err(CatalogError::Corrupt("延迟正文分段证明与上传时不同"));
+    }
+    Ok(())
+}
+
 impl PreparedDeferredMember {
     /// Bound variable metadata before reserving any original range. JSON
     /// encoding of a byte digest takes at most 129 bytes, and the fixed
@@ -832,10 +898,23 @@ pub(in crate::managed_catalog::reservation::body_admission) fn group_key(
     super::record_key_for(leader, GROUP_SUBTYPE)
 }
 
-fn encode_group_manifest(members: &[(&DurableBodyEvidence, &IndexDebt)]) -> Result<Vec<u8>> {
+pub(in crate::managed_catalog::reservation::body_admission) async fn group_manifest_exists(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+) -> Result<bool> {
+    Ok(!read_page(tr, &group_key(leader), None, 1, false)
+        .await?
+        .items
+        .is_empty())
+}
+
+fn encode_group_manifest(
+    members: &[(&DurableBodyEvidence, &IndexDebt)],
+    version: u8,
+) -> Result<Vec<u8>> {
     let aggregate = ordered_source_proof(members)?;
     let leader = &members[0].0.admission.original;
-    let mut payload = vec![1];
+    let mut payload = vec![version];
     payload.extend_from_slice(&(members.len() as u16).to_be_bytes());
     payload.extend_from_slice(&aggregate);
     for (evidence, debt) in members {
@@ -856,14 +935,19 @@ fn encode_group_manifest(members: &[(&DurableBodyEvidence, &IndexDebt)]) -> Resu
 
 async fn store_group_manifest(
     tr: &Transaction,
-    members: &[(&DurableBodyEvidence, &IndexDebt)],
+    key: &[u8],
+    manifest: &[u8],
+    pages: &paged_manifest::Rows,
 ) -> Result<()> {
-    let key = group_key(&members[0].0.admission.original);
-    let encoded = encode_group_manifest(members)?;
-    if tr.get(&key, false).await?.is_some() {
+    // The original exact key and every companion key share this conflict
+    // range. An orphaned page cannot be silently replaced during sealing.
+    if !read_page(tr, key, None, 1, false).await?.items.is_empty() {
         return Err(CatalogError::Corrupt("原延迟正文组不可重复封存"));
     }
-    tr.set(&key, &encoded);
+    tr.set(key, manifest);
+    for (key, value) in pages {
+        tr.set(key, value);
+    }
     Ok(())
 }
 
@@ -871,7 +955,8 @@ pub(super) async fn load_ordered_group(
     tr: &Transaction,
     leader: &ActiveFileIntent,
 ) -> Result<Option<Vec<(DurableBodyEvidence, IndexDebt)>>> {
-    let Some(manifest) = tr.get(&group_key(leader), false).await? else {
+    let key = group_key(leader);
+    let Some((manifest, pages)) = paged_manifest::read_group_at(tr, &key).await? else {
         let member = IndexDebt::load_at(tr, leader).await?;
         if member
             .as_ref()
@@ -882,8 +967,14 @@ pub(super) async fn load_ordered_group(
         return Ok(member.map(|member| vec![member]));
     };
     let corrupt = || CatalogError::Corrupt("原延迟正文组清单无效");
-    if manifest.len() < 67 || manifest[32] != 1 {
+    if manifest.len() < 67 {
         return Err(corrupt());
+    }
+    let version = manifest[32];
+    match version {
+        LEGACY_GROUP_MANIFEST => {}
+        REQUIRED_PAGES_GROUP_MANIFEST if !pages.is_empty() => {}
+        _ => return Err(corrupt()),
     }
     let count =
         u16::from_be_bytes(manifest[33..35].try_into().expect("fixed group header")) as usize;
@@ -893,7 +984,17 @@ pub(super) async fn load_ordered_group(
     {
         return Err(corrupt());
     }
+    let digest: [u8; 32] = Sha256::new()
+        .chain_update(GROUP_DOMAIN)
+        .chain_update(&key)
+        .chain_update(&manifest[32..])
+        .finalize()
+        .into();
+    if manifest[..32] != digest {
+        return Err(corrupt());
+    }
     let mut group = Vec::with_capacity(count);
+    let mut debt_lengths = Vec::with_capacity(count);
     for member in manifest[67..].chunks_exact(56) {
         let epoch = read_u64(member);
         let operation = uuid_from(&member[8..24])?;
@@ -920,7 +1021,9 @@ pub(super) async fn load_ordered_group(
             operation,
             &proof.ok_or(CatalogError::Incomplete)?,
         )?;
-        let debt = IndexDebt::decode(&proof, &debt.ok_or(CatalogError::Incomplete)?)?;
+        let debt_raw = debt.ok_or(CatalogError::Incomplete)?;
+        let debt = IndexDebt::decode(&proof, &debt_raw)?;
+        debt_lengths.push(debt_raw.len());
         if DeferredBodySource::from_evidence(&proof, &debt)?
             .proof
             .as_slice()
@@ -936,9 +1039,19 @@ pub(super) async fn load_ordered_group(
         .collect::<Vec<_>>();
     if !group[0].0.admission.is_grouped()
         || group[0].0.admission.original != *leader
-        || encode_group_manifest(&refs)?.as_slice() != manifest.as_ref()
+        || encode_group_manifest(&refs, version)?.as_slice() != manifest.as_slice()
     {
         return Err(corrupt());
+    }
+    if !pages.is_empty() {
+        let descriptors = group
+            .iter()
+            .zip(debt_lengths)
+            .map(|((evidence, _), len)| (&evidence.admission, len))
+            .collect::<Vec<_>>();
+        if paged_manifest::encode(&key, &manifest, &descriptors)? != pages {
+            return Err(CatalogError::Corrupt("分页正文组封存根或成员页不同"));
+        }
     }
     Ok(Some(group))
 }
@@ -1043,6 +1156,16 @@ impl ManagedCatalog {
         volume: &mut LtfsVolume<'_>,
         members: &[PreparedDeferredMember],
     ) -> crate::error::Result<()> {
+        self.register_deferred_group_with_manifest(volume, members, DeferredManifestFormat::Legacy)
+            .await
+    }
+
+    pub(crate) async fn register_deferred_group_with_manifest(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        members: &[PreparedDeferredMember],
+        format: DeferredManifestFormat,
+    ) -> crate::error::Result<()> {
         let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
         let first = members
             .first()
@@ -1079,6 +1202,7 @@ impl ManagedCatalog {
                 .map(|(evidence, _)| &evidence.admission)
                 .collect::<Vec<_>>();
             let mut debt_bytes = 0usize;
+            let mut descriptors = Vec::new();
             let tr = self
                 .db
                 .create_trx()
@@ -1087,6 +1211,15 @@ impl ManagedCatalog {
             super::super::require_exact_group_at(&tr, &admissions)
                 .await
                 .map_err(catalog)?;
+            require_segments_at(&tr, &admissions, members)
+                .await
+                .map_err(catalog)?;
+            if group_manifest_exists(&tr, &first.evidence.admission.original)
+                .await
+                .map_err(catalog)?
+            {
+                return Err(catalog(CatalogError::Corrupt("原延迟正文组已有封存记录")));
+            }
             for member in members {
                 member
                     .evidence
@@ -1100,13 +1233,22 @@ impl ManagedCatalog {
                 {
                     return Err(catalog(CatalogError::Invalid("原正文组已有持久证明")));
                 }
+                let len = member.debt.encode(&member.evidence).map_err(catalog)?.len();
+                if format.with_pages() {
+                    descriptors.push((&member.evidence.admission, len));
+                }
                 debt_bytes = debt_bytes
-                    .checked_add(member.debt.encode(&member.evidence).map_err(catalog)?.len())
+                    .checked_add(len)
                     .ok_or_else(|| catalog(CatalogError::Invalid("正文组欠账预算溢出")))?;
             }
-            if debt_bytes > 4 << 20 {
-                return Err(catalog(CatalogError::Invalid("正文组欠账超出事务预算")));
-            }
+            require_group_debt_budget(debt_bytes).map_err(catalog)?;
+            let key = group_key(&first.evidence.admission.original);
+            let manifest = encode_group_manifest(&refs, format.version()).map_err(catalog)?;
+            let pages = if format.with_pages() {
+                paged_manifest::encode(&key, &manifest, &descriptors).map_err(catalog)?
+            } else {
+                Vec::new()
+            };
             drop(tr);
             volume.persist_original_body_append(reservation, end)?;
             volume.retain_deferred_body_attempt(reservation);
@@ -1118,6 +1260,9 @@ impl ManagedCatalog {
             super::super::require_exact_group_at(&tr, &admissions)
                 .await
                 .map_err(catalog)?;
+            require_segments_at(&tr, &admissions, members)
+                .await
+                .map_err(catalog)?;
             for member in members {
                 member
                     .debt
@@ -1125,7 +1270,10 @@ impl ManagedCatalog {
                     .await
                     .map_err(catalog)?;
             }
-            store_group_manifest(&tr, &refs).await.map_err(catalog)?;
+            store_group_manifest(&tr, &key, &manifest, &pages)
+                .await
+                .map_err(catalog)?;
+            segment_proof::clear_at(&tr, &first.evidence.admission.original);
             tr.commit()
                 .await
                 .map_err(foundationdb::FdbError::from)
@@ -1182,10 +1330,6 @@ impl ManagedCatalog {
             attrs.push(value);
         }
         let tr = self.db.create_trx()?;
-        let current = load_ordered_group(&tr, leader)
-            .await?
-            .ok_or(CatalogError::Incomplete)?;
-        require_same_group(members, &current)?;
         let mut published = 0;
         for (evidence, debt) in members {
             let source = DeferredBodySource::from_evidence(evidence, debt)?;
@@ -1196,7 +1340,20 @@ impl ManagedCatalog {
         if published != 0 && published != members.len() {
             return Err(CatalogError::Corrupt("原延迟正文组仅发布部分成员"));
         }
-        if published == 0 && members[0].0.admission.is_grouped() {
+        let first = &members.first().ok_or(CatalogError::Incomplete)?.0;
+        let current = if published != 0 && first.admission.is_grouped() {
+            // Check the same live reservations (or settlement history) as a
+            // lost-reply query, even if a sibling's original claim vanished.
+            let request = leader.request();
+            let attempt = active_file_attempt_at(&tr, &request).await?;
+            confirmed_group_at(&tr, &request, &first.receipt, attempt.as_ref()).await?
+        } else {
+            load_ordered_group(&tr, leader)
+                .await?
+                .ok_or(CatalogError::Incomplete)?
+        };
+        require_same_group(members, &current)?;
+        if published == 0 && first.admission.is_grouped() {
             super::super::require_exact_group_at(
                 &tr,
                 &members
@@ -1344,6 +1501,42 @@ impl ManagedCatalog {
         Ok(())
     }
 
+    pub(in crate::managed_catalog) async fn fixture_paged_group_rows(
+        &self,
+        intent: &ActiveFileIntent,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let tr = self.db.create_trx()?;
+        Ok(paged_manifest::read_group_at(&tr, &group_key(intent))
+            .await?
+            .ok_or(CatalogError::Incomplete)?
+            .1)
+    }
+
+    pub(in crate::managed_catalog) async fn fixture_group_manifest_version(
+        &self,
+        intent: &ActiveFileIntent,
+    ) -> Result<u8> {
+        let tr = self.db.create_trx()?;
+        let raw = tr
+            .get(&group_key(intent), false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        raw.get(32)
+            .copied()
+            .ok_or(CatalogError::Corrupt("原延迟正文组格式缺失"))
+    }
+
+    pub(in crate::managed_catalog) async fn fixture_validate_group_manifest(
+        &self,
+        intent: &ActiveFileIntent,
+    ) -> Result<usize> {
+        let tr = self.db.create_trx()?;
+        Ok(load_ordered_group(&tr, intent)
+            .await?
+            .ok_or(CatalogError::Incomplete)?
+            .len())
+    }
+
     pub(in crate::managed_catalog) async fn fixture_toggle_group_manifest(
         &self,
         intent: &ActiveFileIntent,
@@ -1467,6 +1660,14 @@ impl ManagedCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_debt_budget_has_an_independent_four_mib_limit() {
+        assert!(require_group_debt_budget(4 * 1024 * 1024 - 1).is_ok());
+        assert!(require_group_debt_budget(4 * 1024 * 1024).is_ok());
+        assert!(require_group_debt_budget(4 * 1024 * 1024 + 1).is_err());
+    }
+
     use crate::ltfs::mkltfs::{MkltfsOptions, mkltfs};
     use crate::scsi::onboarding_test_fixture::{SimCartridge, SimLibrary};
     use crate::scsi::reservation::{ReservationKey, fence};

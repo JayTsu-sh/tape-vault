@@ -42,7 +42,7 @@ pub(crate) use range_checksums::{
 #[cfg(any(test, feature = "hardware-fault-tests"))]
 pub(in crate::managed_catalog) use range_checksums::{
     deferred_digest_page_count, deferred_digest_page_fingerprints, load_deferred_digests_at,
-    prepare_deferred_digest_registration_at, require_deferred_digests_at,
+    prepare_deferred_digest_registration_at,
 };
 
 const CHUNK_BYTES: usize = 32_768;
@@ -500,6 +500,11 @@ impl CopyLayoutBinding {
             binding_key(self.namespace, self.file, self.copy),
             progress_key(self.storage(), self.manifest),
         ]
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_chunk_key(&self, chunk: u32) -> Vec<u8> {
+        chunk_key(self.storage(), self.manifest, chunk)
     }
 
     pub(crate) fn encoded_bytes(&self) -> u64 {
@@ -1317,13 +1322,19 @@ async fn install_global_binding_at(
     Ok(())
 }
 
-/// Stage the bounded single-extent deferred layout in the original logical
-/// publication transaction. Validate every immutable row before staging any
-/// mutation so a rejected domain result cannot leave a partial binding.
 #[cfg(any(test, feature = "hardware-fault-tests"))]
-pub(in crate::managed_catalog) async fn stage_deferred_layout_at(
+pub(in crate::managed_catalog) enum DeferredLayoutAction {
+    Stage,
+    Require,
+}
+
+/// Publication and replay share the exact single-extent encoding. Only a
+/// first publication may install missing rows, after all checks have passed.
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(in crate::managed_catalog) async fn deferred_layout_at(
     tr: &Transaction,
     source: &reservation::DeferredBodySource,
+    action: DeferredLayoutAction,
 ) -> Result<CopyLayoutBinding> {
     let (binding, layout) = CopyLayoutBinding::from_deferred(source)?;
     let namespace = binding.namespace;
@@ -1339,28 +1350,32 @@ pub(in crate::managed_catalog) async fn stage_deferred_layout_at(
     let binding_bytes = binding.encode()?;
     let required = required_copy_key(namespace, binding.file, binding.copy);
     let required_bytes = required_copy_value(&binding_bytes);
-    let rows: [(&[u8], &[u8]); 4] = [
-        (&chunk, &chunk_bytes),
-        (&marker, &marker_bytes),
-        (&binding_key, &binding_bytes),
-        (&required, &required_bytes),
-    ];
-    let mut exists = [false; 4];
-    for (index, (key, expected)) in rows.iter().enumerate() {
-        if let Some(saved) = tr.get(key, false).await? {
-            if saved.as_ref() != *expected {
-                return Err(CatalogError::Corrupt("延迟正文原布局或标记不可替换"));
+    // A non-snapshot range also protects against an extra or misnumbered
+    // chunk appearing before settlement. Read all three ranges concurrently.
+    let prefix = object_prefix(namespace, manifest);
+    let (object, saved_binding, saved_required) = tokio::join!(
+        read_page(tr, &prefix, None, 2, false),
+        tr.get(&binding_key, false),
+        tr.get(&required, false),
+    );
+    let object = object?;
+    let expected = [(marker, marker_bytes), (chunk, chunk_bytes)];
+    if object.next.is_some() || (!object.items.is_empty() && object.items != expected) {
+        return Err(CatalogError::Corrupt("延迟正文布局分片或进度与原发布不同"));
+    }
+    match (saved_binding?.as_deref(), saved_required?.as_deref()) {
+        (Some(raw), Some(mark))
+            if !object.items.is_empty() && raw == binding_bytes && mark == required_bytes => {}
+        (None, None) if matches!(action, DeferredLayoutAction::Stage) => {
+            if object.items.is_empty() {
+                for (key, value) in expected {
+                    tr.set(&key, &value);
+                }
             }
-            exists[index] = true;
+            tr.set(&binding_key, &binding_bytes);
+            tr.set(&required, &required_bytes);
         }
-    }
-    if exists[0] != exists[1] || exists[2] != exists[3] || (exists[2] && !exists[0]) {
-        return Err(CatalogError::Corrupt("延迟正文布局与标记缺少一方"));
-    }
-    for (index, (key, expected)) in rows.iter().enumerate() {
-        if !exists[index] {
-            tr.set(key, expected);
-        }
+        _ => return Err(CatalogError::Corrupt("延迟正文布局或必需绑定缺失或不同")),
     }
     Ok(binding)
 }

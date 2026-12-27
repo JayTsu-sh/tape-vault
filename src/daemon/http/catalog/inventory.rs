@@ -136,7 +136,7 @@ fn tape_view(serial: &str, snapshot: &InventorySnapshot, data: Value) -> Value {
         "reclaimable_bytes":data["statistics"]["reclaimable_bytes"],"live_bytes":data["statistics"]["live_bytes"],
         "live_data_objects":data["statistics"]["live_data_objects"],"statistics":data["statistics"],
         "capacity_unit":"bytes","capacity_source":if maximum.is_some(){"mam"}else{"unknown"},
-        "monitor":monitor,"library_monitor":s.management["monitor"],
+        "monitor":monitor,"write_restriction":data["write_restriction"],"library_monitor":s.management["monitor"],
         "location":location.and_then(|l|match l["element_type"].as_u64(){Some(1)=>Some("robot"),Some(2)=>Some("homeslot"),Some(3)=>Some("ieslot"),Some(4)=>Some("drive"),_=>None}),
         "address":location.and_then(|l|l["address"].as_u64()),
         "inventory_observation":observation,"task_id":data["task_id"],

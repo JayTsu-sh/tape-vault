@@ -42,6 +42,11 @@ mod nodes;
 mod objects;
 mod prepare;
 mod queries;
+mod range_upload;
+#[cfg(test)]
+pub(in crate::daemon) use range_upload::fixture_range_body_with_window;
+#[cfg(test)]
+pub(crate) use range_upload::{fixture_range_body, fixture_range_reader_with_abort};
 mod readiness;
 mod renames;
 mod upload;
@@ -56,6 +61,7 @@ pub(super) struct Context {
     notify_requests: Arc<Semaphore>,
     admin_requests: Arc<Semaphore>,
     upload_budget: Option<crate::daemon::media_read::ReadStorageBudget>,
+    range_uploads: range_upload::Registry,
 }
 
 impl Context {
@@ -624,6 +630,7 @@ pub fn metadata_only_scoped_router(
         notify_requests: Arc::new(Semaphore::new(64)),
         admin_requests: Arc::new(Semaphore::new(32)),
         upload_budget: None,
+        range_uploads: Default::default(),
     });
     metadata_router(ctx.clone()).layer(axum::middleware::from_fn_with_state(
         (ctx, scope),
@@ -673,6 +680,7 @@ pub fn loaded_drive_status_router(
         notify_requests: Arc::new(Semaphore::new(64)),
         admin_requests: Arc::new(Semaphore::new(32)),
         upload_budget: None,
+        range_uploads: Default::default(),
     }))
 }
 
@@ -701,6 +709,7 @@ pub(super) fn owner_context_with_registry(
         registry,
         discover_replica_member_routes: false,
         upload_budget,
+        range_uploads: Default::default(),
         notify_requests: Arc::new(Semaphore::new(64)),
         admin_requests: Arc::new(Semaphore::new(32)),
         notify_streams: Arc::new(Semaphore::new(64)),
@@ -731,6 +740,13 @@ fn router_with_owner(ctx: Arc<Context>) -> std::io::Result<Router> {
                 .route(
                     "/v1/fdb/uploads/{serial}/prepare",
                     axum::routing::post(prepare::prepare),
+                )
+                .route(
+                    "/v1/fdb/range-uploads/{serial}",
+                    get(range_upload::capabilities)
+                        .post(range_upload::create)
+                        .put(range_upload::put)
+                        .delete(range_upload::cancel),
                 )
                 .with_state(ctx),
         ))

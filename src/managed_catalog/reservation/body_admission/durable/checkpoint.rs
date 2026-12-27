@@ -10,8 +10,11 @@ use crate::ltfs::volume::{
 };
 use crate::scsi::reservation::ReservationKey;
 
+mod interrupted;
 mod ip_maintenance;
-pub(in crate::managed_catalog) use ip_maintenance::require_deferred_maintenance_history_at;
+pub(in crate::managed_catalog) use ip_maintenance::{
+    require_deferred_ip_catchup_at, require_deferred_maintenance_history_at,
+};
 
 const SUBTYPE: u8 = 13;
 const DOMAIN: &[u8] = b"tape-rs/deferred-full-checkpoint/2";
@@ -105,8 +108,8 @@ fn validate_plan(
         || plan.after_view != debt.after_view
         || ActiveIndexIdentity::from(plan.base) != original.index
         || plan.dp.volume_uuid != original.index.volume_uuid
-        || (plan.dp.incremental == plan.updates_ip())
-        || (plan.dp.incremental != plan.incremental_proof.is_some())
+        || (plan.dp.incremental && plan.updates_ip())
+        || (!plan.updates_ip() != plan.incremental_proof.is_some())
         || plan.dp.sha256 == [0; 32]
         || plan.body_end != last.admission.end_block
         || plan.dp.location.partition != original.partition
@@ -147,7 +150,13 @@ fn encode(
 ) -> Result<Vec<u8>> {
     validate_plan(members, plan)?;
     let evidence = &members[0].0;
-    let mut payload = vec![if plan.dp.incremental { 3 } else { 2 }];
+    let mut payload = vec![if plan.dp.incremental {
+        3
+    } else if plan.updates_ip() {
+        2
+    } else {
+        4
+    }];
     payload.extend_from_slice(&plan.source_proof);
     active_volume::encode_index(&mut payload, plan.base.into());
     active_volume::encode_index(&mut payload, plan.dp.into());
@@ -180,7 +189,10 @@ fn committed(identity: ActiveIndexIdentity) -> CommittedIndexConstruct {
 }
 
 fn valid_plan_encoding(raw: &[u8]) -> bool {
-    matches!((raw.len(), raw.get(32)), (267, Some(2)) | (379, Some(3)))
+    matches!(
+        (raw.len(), raw.get(32)),
+        (267, Some(2)) | (379, Some(3 | 4))
+    )
 }
 
 fn decode(
@@ -199,7 +211,7 @@ fn decode(
         base: committed(active_volume::decode_index(volume, &raw[65..115])?),
         dp: committed(active_volume::decode_index(volume, &raw[115..165])?),
         ip_sha256: raw[165..197].try_into().expect("fixed IP digest"),
-        incremental_proof: if raw[32] == 3 {
+        incremental_proof: if matches!(raw[32], 3 | 4) {
             Some(DeferredIncrementalProof {
                 retained_ip: committed(active_volume::decode_index(volume, &raw[267..317])?),
                 materialized_sha256: raw[317..349].try_into().expect("fixed materialized digest"),
@@ -230,6 +242,7 @@ async fn require_member_at(
     route: ActiveLibraryRoute,
     writer_epoch: u64,
     reservation: ReservationKey,
+    window: RequestWindow,
 ) -> Result<()> {
     let intent = &evidence.admission.original;
     let ns = volume_write_binding::require_deferred_checkpoint_writer_at(
@@ -259,7 +272,7 @@ async fn require_member_at(
         return Err(CatalogError::Corrupt("原延迟索引检查点预约或卷范围缺失"));
     }
     require_available(tr, intent, Some(&evidence.admission), true).await?;
-    require_published_at(tr, evidence, debt, ns).await
+    require_published_at(tr, evidence, debt, ns, Some(window)).await
 }
 
 async fn require_at(
@@ -280,8 +293,9 @@ async fn require_at(
         )
         .await?;
     }
+    let window = requests::window(tr, members[0].0.receipt.namespace).await?;
     for (evidence, debt) in members {
-        require_member_at(tr, evidence, debt, route, writer_epoch, reservation).await?;
+        require_member_at(tr, evidence, debt, route, writer_epoch, reservation, window).await?;
     }
     Ok(())
 }
@@ -317,6 +331,7 @@ pub(super) async fn require_published_at(
     evidence: &DurableBodyEvidence,
     debt: &IndexDebt,
     ns: Uuid,
+    live_window: Option<RequestWindow>,
 ) -> Result<()> {
     let source = DeferredBodySource::from_evidence(evidence, debt)?;
     let copy = source.copy()?;
@@ -354,7 +369,7 @@ pub(super) async fn require_published_at(
     if decode_copy(&raw_copy)? != copy {
         return Err(CatalogError::Corrupt("原延迟索引检查点副本不同"));
     }
-    lookup::deferred_serving_source_at(
+    let (placement, _, _) = lookup::deferred_serving_source_at(
         tr,
         ns,
         source.receipt.file_id,
@@ -362,20 +377,18 @@ pub(super) async fn require_published_at(
         &copy,
     )
     .await?;
-    let binding = body_layouts::binding_at(tr, ns, source.receipt.file_id, source.receipt.copy_id)
-        .await?
-        .ok_or(CatalogError::Incomplete)?;
-    if !binding.matches_deferred(&source)?
-        || !body_layouts::has_required_copy_at(
-            tr,
-            ns,
-            source.receipt.file_id,
-            source.receipt.copy_id,
-        )
-        .await?
-    {
-        return Err(CatalogError::Corrupt("原延迟索引检查点缺少原正文布局"));
+    if let Some(window) = live_window {
+        // A Q reservation prevents advancing the retention floor. Settled
+        // history has no such pin and must survive terminal compaction.
+        if !(window.first_retained..=window.accepting).contains(&source.receipt.request_epoch) {
+            return Err(CatalogError::Corrupt("未结清原预约不在请求保留窗口内"));
+        }
+        debt.require_receipt_at(tr, evidence, copy.version, &placement.barcode)
+            .await?;
     }
+    let binding =
+        body_layouts::deferred_layout_at(tr, &source, body_layouts::DeferredLayoutAction::Require)
+            .await?;
     let digests = body_layouts::load_deferred_digests_at(tr, &binding).await?;
     debt.require_digest_root(evidence, &digests)?;
     Ok(())
@@ -443,6 +456,7 @@ async fn read_history_plan_at(
     let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
     if !valid_plan_encoding(&raw)
         || history.index.incremental != (raw[32] == 3)
+        || (history.ip_sha != [0; 32]) != (raw[32] == 2)
         || <[u8; 32]>::from(Sha256::digest(&raw)) != history.plan_sha
         || raw[33..65] != history.source_proof
         || raw[165..197] != history.ip_sha
@@ -534,7 +548,7 @@ async fn require_completed_at(
         {
             return Err(CatalogError::Corrupt("已结清延迟正文组仍有原成员预约"));
         }
-        require_published_at(tr, evidence, debt, ns).await?;
+        require_published_at(tr, evidence, debt, ns, None).await?;
     }
     Ok(Some(history))
 }
@@ -659,6 +673,29 @@ impl ManagedCatalog {
         ActiveIndexIdentity,
         Option<crate::ltfs::volume::CleanDeferredWitness>,
     )> {
+        self.checkpoint_continuous_deferred_body_policy(
+            intent,
+            route,
+            writer_epoch,
+            reservation,
+            volume,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) async fn checkpoint_continuous_deferred_body_policy(
+        &self,
+        intent: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        reservation: ReservationKey,
+        volume: &mut LtfsVolume<'_>,
+        dp_only: bool,
+    ) -> crate::error::Result<(
+        ActiveIndexIdentity,
+        Option<crate::ltfs::volume::CleanDeferredWitness>,
+    )> {
         #[cfg(not(test))]
         if volume.guarded_execution().is_none() {
             return Err(crate::error::TapeError::Refused {
@@ -674,7 +711,10 @@ impl ManagedCatalog {
             let updates_ip = plan.updates_ip();
             volume.prepare_deferred_checkpoint(plan.update_time, plan.dp.incremental, updates_ip)?
         } else {
-            volume.prepare_periodic_deferred_checkpoint(crate::ltfs::label::ltfs_time_now())?
+            volume.prepare_periodic_deferred_checkpoint(
+                crate::ltfs::label::ltfs_time_now(),
+                dp_only,
+            )?
         };
         let sealed = self
             .seal_deferred_full_checkpoint(intent, route, writer_epoch, &prepared)
@@ -714,10 +754,15 @@ impl ManagedCatalog {
                 .create_trx()
                 .map_err(CatalogError::from)
                 .map_err(catalog)?;
-            let members = load_ordered_group(&tr, intent)
-                .await
-                .map_err(catalog)?
-                .ok_or_else(|| catalog(CatalogError::Incomplete))?;
+            let Some(members) = load_ordered_group(&tr, intent).await.map_err(catalog)? else {
+                let pending = interrupted::load_at(&tr, intent, route, writer_epoch, reservation)
+                    .await
+                    .map_err(catalog)?;
+                drop(tr);
+                return Err(crate::error::TapeError::RecoveryRestricted {
+                    reason: interrupted::inspect(&pending, reservation, device)?,
+                });
+            };
             let raw = tr
                 .get(&key_for(intent), false)
                 .await

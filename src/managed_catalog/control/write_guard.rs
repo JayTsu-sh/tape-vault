@@ -45,9 +45,18 @@ impl ManagedCatalog {
         // FDB read version. No result authorizes a CDB until *all* checks pass.
         let authority = async {
             if volume_write_binding::is_drive_epoch(owner) {
-                volume_write_binding::require_for_route(&tr, serial, route, owner, volume).await
+                let ns = volume_write_binding::require_for_route(&tr, serial, route, owner, volume)
+                    .await?;
+                volume_write_binding::require_execution_at(&tr, ns, volume, owner).await?;
+                Ok::<_, CatalogError>(ns)
             } else {
-                routing::require_runtime_active_owner(&tr, serial, route, owner).await
+                let ns = routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
+                let volumes: std::collections::BTreeSet<_> =
+                    intents.iter().map(|i| i.volume_id).collect();
+                for volume in volumes {
+                    write_isolation::require_volume_at(&tr, volume).await?;
+                }
+                Ok(ns)
             }
         };
         let mut pools = std::collections::BTreeSet::new();

@@ -199,9 +199,10 @@ async fn fanout_records(
     let right = &right;
     input
         .pump_records(move |block| async move {
-            let block = bytes::Bytes::from(block);
-            tokio::try_join!(left.send(block.clone()), right.send(block))
-                .map_err(|_| unavailable("副本提前停止接收正文"))?;
+            for frame in block.into_frames() {
+                tokio::try_join!(left.send(frame.clone()), right.send(frame))
+                    .map_err(|_| unavailable("副本提前停止接收正文"))?;
+            }
             Ok(())
         })
         .await

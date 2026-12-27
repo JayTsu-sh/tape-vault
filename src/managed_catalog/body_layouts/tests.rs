@@ -1127,3 +1127,106 @@ async fn paged_checksums_cover_large_upload_and_conditional_ranges() {
         .unwrap();
     assert_eq!(tail.digests, [[33; 32]]);
 }
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；共享记录独立布局对象，不访问设备"]
+async fn shared_record_members_preserve_independent_layout_identity_and_offsets() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let namespace = Uuid::new_v4();
+    catalog.begin_import(namespace).await.unwrap();
+    let batch = Uuid::new_v4();
+    let volume = Uuid::new_v4();
+    let block_size = 512 << 10;
+    let left = BodyLayout::new(
+        volume,
+        2,
+        412 << 10,
+        block_size,
+        ['a', 'b'],
+        vec![Extent {
+            partition: 'b',
+            start_block: 100,
+            byte_offset: 0,
+            byte_count: 412 << 10,
+            file_offset: 0,
+        }],
+    )
+    .unwrap();
+    let crossing = BodyLayout::new(
+        volume,
+        3,
+        150 << 10,
+        block_size,
+        ['a', 'b'],
+        vec![
+            Extent {
+                partition: 'b',
+                start_block: 100,
+                byte_offset: 412 << 10,
+                byte_count: 100 << 10,
+                file_offset: 0,
+            },
+            Extent {
+                partition: 'b',
+                start_block: 101,
+                byte_offset: 0,
+                byte_count: 50 << 10,
+                file_offset: 100 << 10,
+            },
+        ],
+    )
+    .unwrap();
+    let mut bindings = Vec::new();
+    let mut proofs = Vec::new();
+    for (name, layout) in [("left", left), ("crossing", crossing)] {
+        let mut proof = verified(layout);
+        proof.receipt.namespace = namespace;
+        proof.receipt.file_id = Uuid::new_v4();
+        proof.receipt.name = name.as_bytes().to_vec();
+        proof.receipt.operation_id = Uuid::new_v4();
+        proof.receipt.copy_id = derive_copy_id(&proof.receipt);
+        proof.path = format!("/{name}");
+        let binding = catalog.stage_test_body_layout(batch, &proof).await.unwrap();
+        assert_eq!(
+            catalog
+                .load_body_layout(&binding, u64::MAX)
+                .await
+                .unwrap()
+                .unwrap(),
+            proof.layout
+        );
+        proofs.push(proof);
+        bindings.push(binding);
+    }
+    assert_ne!(bindings[0].file, bindings[1].file);
+    assert_ne!(bindings[0].copy, bindings[1].copy);
+    assert_ne!(bindings[0].manifest, bindings[1].manifest);
+    let tr = catalog.db.create_trx().unwrap();
+    require_binding_at(&tr, batch, &proofs[0].receipt, proofs[0].source)
+        .await
+        .unwrap();
+    require_binding_at(&tr, batch, &proofs[1].receipt, proofs[1].source)
+        .await
+        .unwrap();
+    // A metadata fault in one immutable layout cannot be mistaken for the
+    // adjacent member's layout merely because their physical block overlaps.
+    let manifest = proofs[0].layout.manifest().unwrap();
+    tr.clear(&chunk_key(namespace, manifest, 0));
+    tr.commit().await.unwrap();
+    assert!(
+        catalog
+            .load_body_layout(&bindings[0], u64::MAX)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        catalog
+            .load_body_layout(&bindings[1], u64::MAX)
+            .await
+            .unwrap()
+            .unwrap(),
+        proofs[1].layout
+    );
+}

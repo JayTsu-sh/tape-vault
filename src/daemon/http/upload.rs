@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::daemon::executor::ReadError;
+use crate::daemon::executor::write_queue::{DirectRecord, DirectSender, RecordDestination};
 use crate::managed_catalog::{ActiveFileRequest, ContentDigest};
 
 /// Encode the immutable upload fields. The route, path and pool are supplied
@@ -69,7 +70,7 @@ pub(super) async fn receive(
 /// Replica mode keeps its complete-record admission rule.
 pub(super) async fn receive_direct(
     body: Body,
-    sender: crate::daemon::executor::write_queue::DirectSender,
+    sender: DirectSender,
     size: u64,
     expected: [u8; 32],
     timeout: std::time::Duration,
@@ -78,29 +79,55 @@ pub(super) async fn receive_direct(
     if size == 0 || !size.is_multiple_of(BLOCK as u64) {
         return Err(ReadError::Failed("副本直写必须是完整记录".into()));
     }
-    receive_stream(body, sender, size, expected, timeout).await
+    receive_records(
+        body,
+        sender,
+        size,
+        expected,
+        timeout,
+        RecordDestination::WholeRecords,
+    )
+    .await
 }
 
 /// Keep the final (possibly short) record and EOF private until the declared
 /// digest and exact byte count match. A closed channel is never successful EOF.
-pub(super) async fn receive_stream(
-    mut body: Body,
-    sender: crate::daemon::executor::write_queue::DirectSender,
+pub(in crate::daemon) async fn receive_stream(
+    body: Body,
+    sender: DirectSender,
     size: u64,
     expected: [u8; 32],
     timeout: std::time::Duration,
 ) -> Result<(), ReadError> {
-    const BLOCK: usize = crate::tape::commands::BATCH_RECORD_BYTES;
+    receive_records(
+        body,
+        sender,
+        size,
+        expected,
+        timeout,
+        RecordDestination::Drive(size),
+    )
+    .await
+}
+
+async fn receive_records(
+    mut body: Body,
+    sender: DirectSender,
+    size: u64,
+    expected: [u8; 32],
+    timeout: std::time::Duration,
+    destination: RecordDestination,
+) -> Result<(), ReadError> {
     if size == 0 {
         return Err(ReadError::Failed("流式上传不能为空".into()));
     }
     let deadline = tokio::time::Instant::now() + timeout;
     let mut remaining = size;
     let mut hash = Sha256::new();
-    let mut block = Vec::with_capacity(BLOCK);
+    let mut block = DirectRecord::default();
     let transfer = async {
         while let Some(frame) = body.frame().await {
-            let data = frame
+            let mut data = frame
                 .ok()
                 .and_then(|frame| frame.into_data().ok())
                 .ok_or_else(|| ReadError::Failed("流式上传正文不完整".into()))?;
@@ -108,17 +135,15 @@ pub(super) async fn receive_stream(
                 .checked_sub(data.len() as u64)
                 .ok_or_else(|| ReadError::Failed("流式上传超过声明长度".into()))?;
             hash.update(&data);
-            let mut rest = data.as_ref();
-            while !rest.is_empty() {
-                let (head, tail) = rest.split_at(rest.len().min(BLOCK - block.len()));
-                block.extend_from_slice(head);
-                rest = tail;
-                if block.len() == BLOCK && (remaining != 0 || !rest.is_empty()) {
+            while !data.is_empty() {
+                if let Some(record) = block
+                    .take_ready(&mut data, remaining, destination)
+                    .map_err(|e| ReadError::Busy(e.to_string()))?
+                {
                     sender
-                        .send_record(block)
+                        .send_chunk(record)
                         .await
                         .map_err(|e| ReadError::Busy(e.to_string()))?;
-                    block = Vec::with_capacity(BLOCK);
                 }
             }
         }
@@ -155,6 +180,39 @@ mod tests {
     use super::*;
     use crate::daemon::executor::write_queue::WriteBody;
     use std::io::Read;
+
+    #[tokio::test]
+    async fn tiny_http_fragments_do_not_pin_unbounded_backing_pages() {
+        use bytes::Bytes;
+        let block = crate::tape::commands::BATCH_RECORD_BYTES;
+        let data = vec![0x32; block];
+        // A one-byte slice may be the last owner of an entire receive page.
+        let pages: Vec<_> = (0..512).map(|_| Bytes::from(vec![0x32; 4096])).collect();
+        let frames: Vec<_> = pages
+            .iter()
+            .map(|page| page.slice(..1))
+            .chain([Bytes::from(vec![0x32; block - pages.len()])])
+            .collect();
+        let (body, sender) = WriteBody::stream();
+        receive_stream(
+            Body::from_stream(futures_util::stream::iter(
+                frames.into_iter().map(Ok::<_, std::io::Error>),
+            )),
+            sender,
+            block as u64,
+            Sha256::digest(&data).into(),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(pages.iter().filter(|page| !page.is_unique()).count() <= 128);
+        let WriteBody::Stream(source) = body else {
+            unreachable!()
+        };
+        let mut received = Vec::new();
+        source.open().unwrap().read_to_end(&mut received).unwrap();
+        assert_eq!(received, data);
+    }
 
     #[tokio::test]
     async fn native_stream_withholds_short_tail_until_verified() {

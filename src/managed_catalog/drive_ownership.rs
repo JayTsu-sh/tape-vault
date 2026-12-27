@@ -1724,6 +1724,8 @@ pub(in crate::managed_catalog) async fn require_at(
         return Err(CatalogError::OwnerFenced);
     }
     require_volume(tr, ns, serial, owner).await?;
+    write_isolation::require_drive_at(tr, owner).await?;
+    write_isolation::require_volume_at(tr, owner.volume).await?;
     Ok(ns)
 }
 
@@ -2691,16 +2693,25 @@ impl ManagedCatalog {
         serial: &str,
         drive: &str,
     ) -> Result<Option<DriveReadOwner>> {
-        Ok(current(tr, &owner_key(ns, serial, drive))
-            .await?
-            .and_then(|record| match record.phase {
-                Phase::Reading { volume } if !record.identity_wait => Some(DriveReadOwner {
-                    drive: drive.into(),
-                    claim: record.claim,
-                    volume,
-                }),
-                _ => None,
-            }))
+        let record = current(tr, &owner_key(ns, serial, drive)).await?;
+        if let Some(record) = record {
+            if !write_isolation::drive_eligible_at(tr, drive, record.claim.node).await? {
+                return Ok(None);
+            }
+            if let Some(volume) = record.loaded_volume()
+                && !write_isolation::volume_eligible_at(tr, volume).await?
+            {
+                return Ok(None);
+            }
+        }
+        Ok(record.and_then(|record| match record.phase {
+            Phase::Reading { volume } if !record.identity_wait => Some(DriveReadOwner {
+                drive: drive.into(),
+                claim: record.claim,
+                volume,
+            }),
+            _ => None,
+        }))
     }
 
     // Inspection must remain possible while a mechanical gate prevents new

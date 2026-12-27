@@ -71,12 +71,35 @@ impl From<PathBuf> for UploadSource {
     }
 }
 
+fn write_batch_cap_mib() -> usize {
+    match std::env::var("TAPE_RS_WRITE_BATCH_MIB").as_deref() {
+        Ok("0") => 0,
+        Ok("2") => 2,
+        Ok("4") => 4,
+        _ => 8,
+    }
+}
+
+pub(in crate::daemon) fn direct_transfer_bytes(length: u64) -> usize {
+    use crate::tape::commands::BATCH_RECORD_BYTES;
+    let fixed = crate::ltfs::volume::managed_write_batch_bytes(
+        BATCH_RECORD_BYTES as u32,
+        length,
+        write_batch_cap_mib(),
+    );
+    upload_prefetch::batch_bytes(BATCH_RECORD_BYTES, length, fixed)
+}
+
 impl UploadSource {
-    pub(in crate::daemon) fn is_direct(&self) -> bool {
+    fn direct(&self) -> Option<&crate::daemon::executor::write_queue::DirectBody> {
         match self {
-            Self::Spool(_) => false,
-            Self::Direct(_) => true,
+            Self::Spool(_) => None,
+            Self::Direct(body) => Some(body),
         }
+    }
+
+    pub(in crate::daemon) fn is_direct(&self) -> bool {
+        self.direct().is_some()
     }
 
     // Reclaim only accepts rewindable local input.
@@ -1519,6 +1542,42 @@ pub(in crate::daemon) fn deferred_put_enabled(volume: Uuid) -> bool {
         })
 }
 
+/// Explicit compatible-version experiment, limited to the selected volume.
+#[cfg(feature = "hardware-fault-tests")]
+pub(in crate::daemon) fn deferred_dp_only_full_enabled(volume: Uuid) -> bool {
+    deferred_put_enabled(volume)
+        && std::env::var("TAPE_RS_DEFERRED_DP_ONLY_VOLUME")
+            .ok()
+            .is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|id| Uuid::parse_str(id).ok() == Some(volume))
+            })
+}
+
+/// The v2 authority requires a separate explicit volume selection. Existing
+/// v1 companion experiments retain their original format and semantics.
+#[cfg(feature = "hardware-fault-tests")]
+fn deferred_manifest_format(volume: Uuid) -> crate::managed_catalog::DeferredManifestFormat {
+    use crate::managed_catalog::DeferredManifestFormat;
+    let selected = |name| {
+        std::env::var(name).ok().is_some_and(|value| {
+            value
+                .split(',')
+                .any(|id| Uuid::parse_str(id).ok() == Some(volume))
+        })
+    };
+    if !deferred_put_enabled(volume) {
+        DeferredManifestFormat::Legacy
+    } else if selected("TAPE_RS_DEFERRED_REQUIRED_PAGES_V2_VOLUME") {
+        DeferredManifestFormat::RequiredPages
+    } else if selected("TAPE_RS_DEFERRED_PAGED_MANIFEST_VOLUME") {
+        DeferredManifestFormat::Companion
+    } else {
+        DeferredManifestFormat::Legacy
+    }
+}
+
 /// Optional field-only key prefix allows a paired ordinary upload of the same
 /// size on the same drive and tape without restarting the service.
 #[cfg(feature = "hardware-fault-tests")]
@@ -1587,7 +1646,8 @@ impl PreparedRollingUpload {
         volume: &mut LtfsVolume<'_>,
         previous_view: &crate::ltfs::index::LtfsIndex,
         cap: usize,
-        reservation: crate::scsi::reservation::ReservationKey,
+        catalog: &ManagedCatalog,
+        group: &[BodyAppendAdmission],
     ) -> Result<crate::managed_catalog::PreparedDeferredMember> {
         if self.source.is_direct() {
             volume.set_hash_policy(crate::ltfs::volume::HashPolicy {
@@ -1596,13 +1656,12 @@ impl PreparedRollingUpload {
             });
         }
         self.source.require_live()?;
-        volume.append_deferred_managed_file(
-            &self.path,
+        catalog.append_group_member(
+            volume,
+            group,
             &mut self.reader,
             self.metadata.as_ref(),
-            self.intent.expected_size,
             cap,
-            reservation,
         )?;
         let digests = self
             .reader
@@ -1636,12 +1695,9 @@ pub(in crate::daemon) async fn prepare_rolling_upload(
     let path = intent
         .ltfs_path()
         .map_err(|e| catalog_error("滚动正文路径", e))?;
-    if !deferred_put_selected(intent)
-        || upload.source.is_direct()
-        || volume.staged_index().find_file(&path).is_some()
-    {
+    if !deferred_put_selected(intent) || volume.staged_index().find_file(&path).is_some() {
         return Err(TapeError::Refused {
-            reason: "滚动正文必须是已暂存的新文件".into(),
+            reason: "滚动正文必须是已就绪的新文件".into(),
         });
     }
     catalog
@@ -1694,6 +1750,7 @@ pub(in crate::daemon) async fn append_deferred_active_group(
 ) -> Result<(
     ActiveIndexIdentity,
     Option<Box<crate::ltfs::volume::DeferredVolumeSession>>,
+    Vec<u64>,
 )> {
     let intent = &uploads
         .first()
@@ -1807,17 +1864,18 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         .await
         .map_err(|e| catalog_error("延迟正文组原预约", e))?;
     armed();
-    let cap = match std::env::var("TAPE_RS_WRITE_BATCH_MIB").as_deref() {
-        Ok("0") => 0,
-        Ok("2") => 2,
-        Ok("4") => 4,
-        _ => 8,
-    };
+    let cap = write_batch_cap_mib();
     let result = async {
         let mut previous_view = volume.index().clone();
         let mut members = Vec::with_capacity(uploads.len());
         for prepared in inputs {
-            members.push(prepared.append(&mut volume, &previous_view, cap, reservation)?);
+            members.push(prepared.append(
+                &mut volume,
+                &previous_view,
+                cap,
+                catalog,
+                &admissions[..=members.len()],
+            )?);
             previous_view = volume.staged_index().clone();
         }
         while let Some(next) = rolling.as_deref_mut() {
@@ -1830,11 +1888,21 @@ pub(in crate::daemon) async fn append_deferred_active_group(
                 .ok_or_else(|| TapeError::Catalog("滚动正文组属性预算不足".into()))?;
             start.block = prepared.admission.end_block();
             admissions.push(prepared.admission.clone());
-            members.push(prepared.append(&mut volume, &previous_view, cap, reservation)?);
+            members.push(prepared.append(
+                &mut volume,
+                &previous_view,
+                cap,
+                catalog,
+                &admissions[..=members.len()],
+            )?);
             previous_view = volume.staged_index().clone();
         }
         catalog
-            .register_deferred_group(&mut volume, &members)
+            .register_deferred_group_with_manifest(
+                &mut volume,
+                &members,
+                deferred_manifest_format(intent.volume_id),
+            )
             .await?;
         let outcomes = catalog
             .publish_deferred_group(intent)
@@ -1843,24 +1911,27 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         if outcomes.len() != admissions.len() {
             return Err(TapeError::Catalog("延迟正文组发布成员数不同".into()));
         }
-        for outcome in outcomes {
-            expect_outcome(
-                "延迟正文 FDB 发布",
-                outcome,
-                &[
-                    PublishOutcome::Applied(1),
-                    PublishOutcome::AlreadyApplied(1),
-                ],
-            )?;
-        }
-        Ok(())
+        outcomes
+            .into_iter()
+            .map(|outcome| match outcome {
+                PublishOutcome::Applied(version) | PublishOutcome::AlreadyApplied(version)
+                    if version == 1 =>
+                {
+                    Ok(version)
+                }
+                _ => Err(TapeError::Catalog(format!(
+                    "延迟正文 FDB 发布结果异常：{outcome:?}"
+                ))),
+            })
+            .collect::<Result<Vec<_>>>()
     }
     .await;
-    if let Err(error) = result {
-        volume.retain_deferred_body_attempt(reservation);
-        return Err(error);
-    }
-    Ok((previous, volume.into_deferred_session().map(Box::new)))
+    let versions = result.inspect_err(|_| volume.retain_deferred_body_attempt(reservation))?;
+    Ok((
+        previous,
+        volume.into_deferred_session().map(Box::new),
+        versions,
+    ))
 }
 
 /// Ordinary drive owners use the durable body range for eligible single-file
@@ -1883,23 +1954,402 @@ pub(in crate::daemon) async fn commit_active_drive_media_batch<'a>(
     .await
 }
 
+#[cfg(all(test, feature = "hardware-fault-tests"))]
+pub(crate) async fn fixture_rolling_direct(
+    catalog: &ManagedCatalog,
+    volume: LtfsVolume<'_>,
+    route: ActiveLibraryRoute,
+    first: ActiveFileIntent,
+    second: ActiveFileIntent,
+    root: &std::path::Path,
+) {
+    use crate::daemon::executor::{
+        ExecRequest,
+        write_queue::{AdaptiveQueue, QueuedWrite, RollingWriteQueue, WriteArrival, WriteBody},
+    };
+    use crate::managed_catalog::ActiveUploadProgress;
+    use std::sync::mpsc::channel;
+    use std::time::Instant;
+    let path = root.join("rolling-first");
+    std::fs::write(&path, vec![0x11; first.expected_size as usize]).unwrap();
+    let (body, sender) = WriteBody::stream();
+    let (ready, received) = channel();
+    let producer = std::thread::spawn(move || {
+        futures_executor::block_on(async {
+            for index in 0..4 {
+                sender
+                    .send_record(vec![0x22; crate::tape::commands::BATCH_RECORD_BYTES])
+                    .await
+                    .unwrap();
+                if index == 1 {
+                    ready.send(()).unwrap();
+                }
+            }
+            sender.finish().await.unwrap();
+        });
+    });
+    received
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let drive = (101, first.owner_epoch);
+    let first_source = File::open(path).unwrap().into();
+    let mut group = vec![QueuedWrite {
+        request: first.request(),
+        queue: WriteArrival {
+            independent: true,
+            parent_plan_free: false,
+            at: Instant::now(),
+        },
+        body: first_source,
+        reply: channel().0,
+    }];
+    let uploads = [ActiveMediaUpload {
+        intent: first.clone(),
+        source: group[0].body.media_source(),
+    }];
+    let (tx, rx) = channel();
+    tx.send(ExecRequest::WriteLoadedDrive {
+        round: drive.0,
+        epoch: drive.1,
+        intent: Box::new(second.request()),
+        body,
+        queue: WriteArrival {
+            independent: true,
+            parent_plan_free: false,
+            at: Instant::now(),
+        },
+        reply: channel().0,
+    })
+    .unwrap();
+    let mut state = AdaptiveQueue::default();
+    let mut queue = RollingWriteQueue::new(
+        &rx,
+        &mut state,
+        crate::daemon::file_service::BatchPolicy::default(),
+        drive,
+    );
+    let mut next = |volume: &LtfsVolume<'_>,
+                    batch,
+                    start: &crate::ltfs::volume::BodyBatchStart,
+                    admissions: &[BodyAppendAdmission],
+                    attributes| {
+        let Some(write) = queue.take_ready(&group, |_| true) else {
+            return Ok(None);
+        };
+        assert_eq!(write.request, second.request());
+        assert_eq!(admissions.len(), 1);
+        assert_eq!(volume.append_position(), admissions[0].end_block());
+        write.body.prime_direct().unwrap();
+        futures_executor::block_on(async {
+            assert_eq!(
+                catalog
+                    .active_upload_progress(&first.request(), route)
+                    .await
+                    .unwrap(),
+                ActiveUploadProgress::Pending
+            );
+            assert_eq!(
+                catalog
+                    .active_upload_progress(&second.request(), route)
+                    .await
+                    .unwrap(),
+                ActiveUploadProgress::Ready
+            );
+            let upload = ActiveMediaUpload {
+                intent: second.clone(),
+                source: write.body.media_source(),
+            };
+            let prepared =
+                prepare_rolling_upload(catalog, volume, route, batch, start, &upload, attributes)
+                    .await?;
+            assert_eq!(
+                catalog
+                    .extend_active_deferred_group(admissions, &prepared.admission)
+                    .await
+                    .unwrap(),
+                PublishOutcome::Registered
+            );
+            assert_eq!(
+                catalog
+                    .active_upload_progress(&second.request(), route)
+                    .await
+                    .unwrap(),
+                ActiveUploadProgress::Pending
+            );
+            group.push(write);
+            Ok(Some(prepared))
+        })
+    };
+    let (_, _, published) = Box::pin(append_deferred_active_group(
+        catalog,
+        volume,
+        route,
+        &uploads,
+        8 << 20,
+        Some(&mut next),
+        || {
+            futures_executor::block_on(async {
+                assert_eq!(
+                    catalog
+                        .active_upload_progress(&first.request(), route)
+                        .await
+                        .unwrap(),
+                    ActiveUploadProgress::Pending
+                );
+                assert_eq!(
+                    catalog
+                        .active_upload_progress(&second.request(), route)
+                        .await
+                        .unwrap(),
+                    ActiveUploadProgress::Ready
+                );
+            });
+        },
+    ))
+    .await
+    .unwrap();
+    assert_eq!(published, vec![1, 1]);
+    producer.join().unwrap();
+    assert_eq!(
+        catalog
+            .active_upload_result(&first.request(), route)
+            .await
+            .unwrap(),
+        Some(PublishOutcome::AlreadyApplied(1))
+    );
+    assert_eq!(
+        catalog
+            .active_upload_result(&second.request(), route)
+            .await
+            .unwrap(),
+        Some(PublishOutcome::AlreadyApplied(1))
+    );
+}
+
+#[cfg(all(test, feature = "hardware-fault-tests"))]
+pub(crate) async fn fixture_mixed_range_group(
+    catalog: &ManagedCatalog,
+    volume: LtfsVolume<'_>,
+    route: ActiveLibraryRoute,
+    inputs: &[(ActiveFileIntent, bytes::Bytes, bool)],
+) {
+    use crate::daemon::executor::{
+        ExecRequest,
+        write_queue::{
+            AdaptiveQueue, QueuedWrite, RollingWriteQueue, UploadWindow, WriteArrival, WriteBody,
+        },
+    };
+    use crate::managed_catalog::ActiveUploadProgress;
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+    let drive = (101, inputs[0].0.owner_epoch);
+    let (tx, rx) = channel();
+    let mut producers = Vec::new();
+    let mut first = None;
+    for (index, (intent, data, ranged)) in inputs.iter().enumerate() {
+        let window = UploadWindow::acquire(if *ranged { 8 } else { 0 }).unwrap();
+        let (body, sender) = WriteBody::stream_with_window(window.clone());
+        let data = data.clone();
+        let ranged = *ranged;
+        let ContentDigest::Sha256(digest) = intent.expected_digest else {
+            unreachable!()
+        };
+        producers.push(std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let size = data.len() as u64;
+                    let body = if ranged {
+                        crate::daemon::http::catalog::fixture_range_body_with_window(data, window)
+                    } else {
+                        axum::body::Body::from(data)
+                    };
+                    crate::daemon::http::receive_stream(
+                        body,
+                        sender,
+                        size,
+                        digest,
+                        Duration::from_secs(30),
+                    )
+                    .await
+                    .unwrap();
+                });
+        }));
+        body.prime_direct().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !body.ready_for(intent.expected_size) {
+            assert!(Instant::now() < deadline, "contiguous prefix missing");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let queue = WriteArrival {
+            independent: true,
+            parent_plan_free: false,
+            at: Instant::now(),
+        };
+        if index == 0 {
+            first = Some(QueuedWrite {
+                request: intent.request(),
+                queue,
+                body,
+                reply: channel().0,
+            });
+        } else {
+            tx.send(ExecRequest::WriteLoadedDrive {
+                round: drive.0,
+                epoch: drive.1,
+                intent: Box::new(intent.request()),
+                queue,
+                body,
+                reply: channel().0,
+            })
+            .unwrap();
+        }
+    }
+    let mut group = vec![first.unwrap()];
+    let uploads = [ActiveMediaUpload {
+        intent: inputs[0].0.clone(),
+        source: group[0].body.media_source(),
+    }];
+    let mut state = AdaptiveQueue::default();
+    let mut queue = RollingWriteQueue::new(
+        &rx,
+        &mut state,
+        crate::daemon::file_service::BatchPolicy::default(),
+        drive,
+    );
+    let mut next = |volume: &LtfsVolume<'_>,
+                    batch,
+                    start: &crate::ltfs::volume::BodyBatchStart,
+                    admissions: &[BodyAppendAdmission],
+                    attributes| {
+        let Some(write) = queue.take_ready(&group, |_| true) else {
+            return Ok(None);
+        };
+        let intent = &inputs[admissions.len()].0;
+        assert_eq!(write.request, intent.request());
+        assert_eq!(
+            volume.append_position(),
+            admissions.last().unwrap().end_block()
+        );
+        write.body.prime_direct().unwrap();
+        futures_executor::block_on(async {
+            assert_eq!(
+                catalog
+                    .active_upload_progress(&intent.request(), route)
+                    .await
+                    .unwrap(),
+                ActiveUploadProgress::Ready
+            );
+            for prior in &inputs[..admissions.len()] {
+                assert_eq!(
+                    catalog
+                        .active_upload_progress(&prior.0.request(), route)
+                        .await
+                        .unwrap(),
+                    ActiveUploadProgress::Pending
+                );
+            }
+            let upload = ActiveMediaUpload {
+                intent: intent.clone(),
+                source: write.body.media_source(),
+            };
+            let prepared =
+                prepare_rolling_upload(catalog, volume, route, batch, start, &upload, attributes)
+                    .await?;
+            assert_eq!(
+                catalog
+                    .extend_active_deferred_group(admissions, &prepared.admission)
+                    .await
+                    .unwrap(),
+                PublishOutcome::Registered
+            );
+            assert_eq!(
+                catalog
+                    .active_upload_progress(&intent.request(), route)
+                    .await
+                    .unwrap(),
+                ActiveUploadProgress::Pending
+            );
+            group.push(write);
+            Ok(Some(prepared))
+        })
+    };
+    let (_, _, versions) = Box::pin(append_deferred_active_group(
+        catalog,
+        volume,
+        route,
+        &uploads,
+        8 << 20,
+        Some(&mut next),
+        || {},
+    ))
+    .await
+    .unwrap();
+    assert_eq!(versions, vec![1; inputs.len()]);
+    for producer in producers {
+        producer.join().unwrap();
+    }
+    for (intent, _, _) in inputs {
+        assert_eq!(
+            catalog
+                .active_upload_result(&intent.request(), route)
+                .await
+                .unwrap(),
+            Some(PublishOutcome::AlreadyApplied(1))
+        );
+    }
+}
+
 #[cfg(test)]
 pub(crate) async fn fixture_stream_commit(
     catalog: &ManagedCatalog,
     volume: LtfsVolume<'_>,
     intent: ActiveFileIntent,
-    data: Vec<u8>,
+    data: bytes::Bytes,
     route: crate::managed_catalog::ActiveLibraryRoute,
+    range_mode: bool,
 ) {
     use crate::daemon::executor::write_queue::WriteBody;
     let (body, sender) = WriteBody::stream();
+    let ContentDigest::Sha256(expected) = intent.expected_digest else {
+        unreachable!()
+    };
     let producer = std::thread::spawn(move || {
-        futures_executor::block_on(async {
-            for chunk in data.chunks(crate::tape::commands::BATCH_RECORD_BYTES) {
-                sender.send_chunk(chunk.to_vec()).await.unwrap();
-            }
-            sender.finish().await.unwrap();
-        });
+        // Exercise overflow on the first records and typical frame sizes
+        // afterwards. Both sizes cross physical and digest boundaries.
+        let size = data.len() as u64;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let body = if range_mode {
+                    crate::daemon::http::catalog::fixture_range_body(data)
+                } else {
+                    let mut data = data;
+                    let frames = std::iter::from_fn(move || {
+                        let len = if size - (data.len() as u64) < 2 << 20 {
+                            2039
+                        } else {
+                            65539
+                        };
+                        (!data.is_empty())
+                            .then(|| Ok::<_, std::io::Error>(data.split_to(len.min(data.len()))))
+                    });
+                    axum::body::Body::from_stream(futures_util::stream::iter(frames))
+                };
+                crate::daemon::http::receive_stream(
+                    body,
+                    sender,
+                    size,
+                    expected,
+                    std::time::Duration::from_secs(30),
+                )
+                .await
+                .unwrap();
+            });
     });
     body.prime_direct().unwrap();
     let file_id = intent.file_id;
@@ -2061,17 +2511,16 @@ async fn commit_active_media_batch_in<'a>(
             reserved.map_err(|error| pool_gate_error("写前预约", pool_id, error))?,
             &[PublishOutcome::Registered],
         )?;
+        let (reader, first) = match upload.source.direct() {
+            Some(body) => body.open_transfer()?,
+            None => (upload.source.open_body()?, None),
+        };
         let mut spool = UploadChunkDigests::new(
-            upload.source.open_body()?,
+            reader,
             upload.intent.expected_size,
             upload.intent.expected_digest,
         );
-        let batch_cap_mib = match std::env::var("TAPE_RS_WRITE_BATCH_MIB").as_deref() {
-            Ok("0") => 0,
-            Ok("2") => 2,
-            Ok("4") => 4,
-            _ => 8,
-        };
+        let batch_cap_mib = write_batch_cap_mib();
         // S3 streams do not know MD5 until EOF. Compute it on the exact
         // written bytes even when no Content-MD5 header was supplied.
         let original_hashes = volume.hash_policy();
@@ -2081,7 +2530,8 @@ async fn commit_active_media_batch_in<'a>(
                 sha256: true,
             });
         }
-        let digests = if upload.intent.expected_size >= upload_prefetch::PREFETCH_MIN_BYTES
+        let digests = if (first.is_some()
+            || upload.intent.expected_size >= upload_prefetch::PREFETCH_MIN_BYTES)
             && (volume.block_size() as usize) <= 8 << 20
         {
             let record = volume.block_size();
@@ -2090,15 +2540,22 @@ async fn commit_active_media_batch_in<'a>(
                 upload.intent.expected_size,
                 batch_cap_mib,
             );
-            upload_prefetch::append(spool, record as usize, fixed, |reader| {
-                volume.append_managed_blocks(
-                    path,
-                    reader,
-                    metadata.as_ref(),
-                    upload.intent.expected_size,
-                    batch_cap_mib,
-                )
-            })?
+            upload_prefetch::append(
+                spool,
+                upload.source.direct(),
+                record as usize,
+                fixed,
+                first,
+                |reader| {
+                    volume.append_managed_blocks(
+                        path,
+                        reader,
+                        metadata.as_ref(),
+                        upload.intent.expected_size,
+                        batch_cap_mib,
+                    )
+                },
+            )?
         } else {
             volume.append_managed_file(
                 path,

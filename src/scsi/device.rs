@@ -468,7 +468,18 @@ impl ScsiDevice {
         }
 
         let sense = SenseInfo::from_bytes(&sense_buf[..hdr.sb_len_wr as usize]);
-        let transferred = transferred_bytes(cdb, hdr.status, hdr.dxfer_len, hdr.resid)?;
+        let transferred = match transferred_bytes(cdb, hdr.status, hdr.dxfer_len, hdr.resid) {
+            Ok(transferred) => transferred,
+            Err(_) if invalid_write_residual(cdb, hdr.dxfer_len, hdr.resid) => {
+                return Err(TapeError::ScsiWriteResidual {
+                    status: hdr.status,
+                    requested: hdr.dxfer_len,
+                    residual: hdr.resid,
+                    sense: Box::new(sense),
+                });
+            }
+            Err(error) => return Err(error),
+        };
 
         debug!(
             "SCSI 命令完成: cdb={:02x?}, status={:#04x}, transferred={}, duration={}ms, info={:#x}, sense={}",
@@ -539,10 +550,25 @@ fn wait_for_io_completion(mut pending: impl FnMut() -> nix::Result<bool>, mut wa
     }
 }
 
+fn invalid_write_residual(cdb: &[u8], length: u32, resid: i32) -> bool {
+    use crate::scsi::cdb::opcode::{WRITE_6, WRITE_ATTRIBUTE, WRITE_FILEMARKS_6};
+    matches!(
+        cdb.first().copied(),
+        Some(WRITE_6 | WRITE_ATTRIBUTE | WRITE_FILEMARKS_6)
+    ) && (resid < 0 || resid as u32 > length)
+}
+
 fn transferred_bytes(cdb: &[u8], status: u8, length: u32, resid: i32) -> Result<usize> {
     use crate::scsi::cdb::opcode::{
         INQUIRY, MODE_SENSE_10, PERSISTENT_RESERVE_IN, PERSISTENT_RESERVE_OUT, READ_ELEMENT_STATUS,
     };
+    // Writes must never normalize invalid residuals, regardless of status.
+    // The SG caller retains the original residual and sense in its typed error.
+    if invalid_write_residual(cdb, length, resid) {
+        return Err(TapeError::NotReady(format!(
+            "写入命令残差异常，resid={resid}，分配长度={length}"
+        )));
+    }
     // 预留和机械手盘点证据不能掩盖异常残差。非 GOOD 仍保留原始状态和 sense。
     if status == SCSI_STATUS_GOOD
         && (matches!(
@@ -666,6 +692,19 @@ mod tests {
         let mut prepared = 8 << 20;
         prepare_transfer_buffer(&mut prepared, 524288, |_| panic!("预留不得缩小"));
         assert_eq!(prepared, 8 << 20);
+    }
+
+    #[test]
+    fn write_residual_cannot_be_normalized_into_success() {
+        for command in [
+            crate::scsi::cdb::opcode::WRITE_6,
+            crate::scsi::cdb::opcode::WRITE_ATTRIBUTE,
+        ] {
+            for residual in [-1, 17] {
+                assert!(transferred_bytes(&[command], 0, 16, residual).is_err());
+            }
+            assert_eq!(transferred_bytes(&[command], 0, 16, 3).unwrap(), 13);
+        }
     }
 
     #[test]

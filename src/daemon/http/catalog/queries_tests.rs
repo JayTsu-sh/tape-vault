@@ -126,6 +126,7 @@ async fn run_queries(cluster: &str) {
         discover_replica_member_routes: false,
         owner: None,
         upload_budget: None,
+        range_uploads: Default::default(),
         notify_streams: Arc::new(Semaphore::new(1)),
         notify_requests: Arc::new(Semaphore::new(1)),
         admin_requests: Arc::new(Semaphore::new(32)),
@@ -527,6 +528,7 @@ async fn run_queries(cluster: &str) {
             String::new(),
         ),
         upload_budget: None,
+        range_uploads: Default::default(),
         discover_replica_member_routes: false,
         owner: Some(DeviceRuntime {
             peers: HashMap::from([
@@ -667,6 +669,7 @@ async fn run_queries(cluster: &str) {
         discover_replica_member_routes: false,
         owner: None,
         upload_budget: None,
+        range_uploads: Default::default(),
         notify_streams: Arc::new(Semaphore::new(1)),
         notify_requests: Arc::new(Semaphore::new(1)),
         admin_requests: Arc::new(Semaphore::new(32)),
@@ -717,6 +720,7 @@ fn metadata_route_cache_miss_obeys_admin_budget() {
                 discover_replica_member_routes: true,
                 owner: None,
                 upload_budget: None,
+                range_uploads: Default::default(),
                 notify_streams: Arc::new(Semaphore::new(1)),
                 notify_requests: Arc::new(Semaphore::new(1)),
                 admin_requests: Arc::new(Semaphore::new(1)),

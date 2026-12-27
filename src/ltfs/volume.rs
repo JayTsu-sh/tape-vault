@@ -2153,7 +2153,6 @@ impl<'a> LtfsVolume<'a> {
     ) -> Result<PreparedDeferredCheckpoint> {
         let current = self.verified_deferred_recovery_index_construct()?;
         if current != base
-            || !base.incremental
             || self.dirty
             || !self.writable
             || !self.recovery.append_ok
@@ -2236,25 +2235,34 @@ impl<'a> LtfsVolume<'a> {
     pub(crate) fn prepare_periodic_deferred_checkpoint(
         &mut self,
         update_time: String,
+        dp_only: bool,
     ) -> Result<PreparedDeferredCheckpoint> {
         const FULL_INTERVAL_SECONDS: i64 = 300;
         let now = chrono::DateTime::parse_from_rfc3339(&update_time)
             .map_err(|_| TapeError::Ltfs("延迟检查点时间无效".into()))?;
-        let ip_is_recent = self
-            .recovery
-            .ip
-            .last_index
-            .as_ref()
-            .and_then(|ip| chrono::DateTime::parse_from_rfc3339(&ip.index.update_time).ok())
+        let base_time = if dp_only {
+            self.recovery.last_dp_full_time.as_deref()
+        } else {
+            self.recovery
+                .ip
+                .last_index
+                .as_ref()
+                .map(|ip| ip.index.update_time.as_str())
+        };
+        let full_is_recent = base_time
+            .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
             .is_some_and(|time| {
                 let age = now.signed_duration_since(time).num_seconds();
                 (0..FULL_INTERVAL_SECONDS).contains(&age)
             });
-        let incremental = ip_is_recent
-            && self.retained_deferred_ip().is_some()
-            && self.last_dp_index.is_some()
-            && self.incremental_depth < self.incremental_limit;
-        self.prepare_deferred_checkpoint(update_time, incremental, !incremental)
+        let retain_ip = self.retained_deferred_ip().is_some() && self.last_dp_index.is_some();
+        let incremental =
+            full_is_recent && retain_ip && self.incremental_depth < self.incremental_limit;
+        self.prepare_deferred_checkpoint(
+            update_time,
+            incremental,
+            !incremental && !(dp_only && retain_ip),
+        )
     }
 
     #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
@@ -2281,11 +2289,10 @@ impl<'a> LtfsVolume<'a> {
         incremental: bool,
         checkpoint_ip: bool,
     ) -> Result<PreparedDeferredCheckpoint> {
-        if incremental == checkpoint_ip
-            || (incremental
-                && (self.retained_deferred_ip().is_none()
-                    || self.last_dp_index.is_none()
-                    || self.incremental_depth >= self.incremental_limit))
+        if (incremental && checkpoint_ip)
+            || (!checkpoint_ip
+                && (self.retained_deferred_ip().is_none() || self.last_dp_index.is_none()))
+            || (incremental && self.incremental_depth >= self.incremental_limit)
         {
             return Err(TapeError::Refused {
                 reason: "延迟增量索引超出原链边界".into(),
@@ -2344,8 +2351,8 @@ impl<'a> LtfsVolume<'a> {
         } else {
             [0; 32]
         };
-        let incremental_proof = if incremental {
-            target.materialized = true;
+        let incremental_proof = if !checkpoint_ip {
+            target.materialized = incremental;
             Some(DeferredIncrementalProof {
                 retained_ip: self
                     .retained_deferred_ip()
@@ -2612,12 +2619,70 @@ impl<'a> LtfsVolume<'a> {
         })
     }
 
+    /// Construct the IP copy from the already verified DP Full. The original
+    /// physical DP identity is the target as well as the source.
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    pub(crate) fn describe_deferred_ip_catchup(
+        &self,
+        base: CommittedIndexConstruct,
+        original: &DeferredIncrementalProof,
+        source_proof: [u8; 32],
+    ) -> Result<DeferredCheckpointDescription> {
+        if base.incremental
+            || self.retained_deferred_ip() != Some(original.retained_ip)
+            || crate::managed_catalog::DeferredBodyRecovery::fingerprint_view(&self.index)?
+                != original.materialized_sha256
+        {
+            return Err(TapeError::ReadIntegrity("IP 追平原 DP/IP 或目录不同"));
+        }
+        let description = DeferredCheckpointDescription {
+            base,
+            dp: base,
+            ip_sha256: Sha256::digest(full_ip_xml(
+                &self.index,
+                self.label.index_partition,
+                self.label.data_partition,
+                base.location.start_block,
+            )?)
+            .into(),
+            incremental_proof: None,
+            body_end: base
+                .location
+                .start_block
+                .checked_sub(1)
+                .ok_or(TapeError::ReadIntegrity("IP 追平原 DP 位置无效"))?,
+            update_time: self.index.update_time.clone(),
+            source_proof,
+            after_view: original.materialized_sha256,
+        };
+        self.require_exact_deferred_dp(&description)?;
+        Ok(description)
+    }
+
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    pub(crate) fn recover_deferred_ip_catchup(
+        &mut self,
+        recorded: &crate::managed_catalog::RecordedDeferredCheckpoint,
+        original: &DeferredIncrementalProof,
+    ) -> Result<VerifiedDeferredCheckpoint> {
+        self.recover_completed_deferred_checkpoint_inner(recorded, Some(original))
+    }
+
     /// Lost physical-checkpoint response: verify the recorded original Full
     /// pair at its exact media positions. Never issue a second DP append.
     #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
     pub(crate) fn recover_completed_deferred_checkpoint(
         &mut self,
         recorded: &crate::managed_catalog::RecordedDeferredCheckpoint,
+    ) -> Result<VerifiedDeferredCheckpoint> {
+        self.recover_completed_deferred_checkpoint_inner(recorded, None)
+    }
+
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    fn recover_completed_deferred_checkpoint_inner(
+        &mut self,
+        recorded: &crate::managed_catalog::RecordedDeferredCheckpoint,
+        catchup: Option<&DeferredIncrementalProof>,
     ) -> Result<VerifiedDeferredCheckpoint> {
         let description = recorded.description();
         let reservation = recorded.reservation();
@@ -2656,6 +2721,16 @@ impl<'a> LtfsVolume<'a> {
             return Err(TapeError::ReadIntegrity("原延迟索引恢复 IP 尾部不同"));
         }
         observed.verify_deferred_index_records(0, ip, reservation)?;
+        if let Some(original) = catchup {
+            if description.dp != description.base
+                || crate::managed_catalog::DeferredBodyRecovery::fingerprint_view(&observed.index)?
+                    != original.materialized_sha256
+                || (ip.index.generation < description.dp.generation
+                    && observed.retained_deferred_ip() != Some(original.retained_ip))
+            {
+                return Err(TapeError::ReadIntegrity("IP 追平原封存目录或旧 IP 不同"));
+            }
+        }
         if ip.index.generation < description.dp.generation {
             // Original DP Full already exists. A verified older clean IP is
             // an outstanding copy of the same sealed plan, not a new DP write.
@@ -4573,6 +4648,7 @@ impl<'a> LtfsVolume<'a> {
             self.last_dp_index = Some(self.working.self_location);
             self.last_dp_incremental = None;
             self.incremental_depth = 0;
+            self.recovery.last_dp_full_time = Some(self.working.update_time.clone());
         }
         if checkpoint {
             self.last_ip = Some((self.working.generation, P0_INDEX_BLOCK));
@@ -5200,5 +5276,5 @@ fn write_bytes_in_blocks(drive: &TapeDrive<'_>, data: &[u8], block_size: usize) 
 #[cfg(all(test, feature = "fdb"))]
 mod commit_tests;
 
-#[cfg(all(feature = "fdb", test))]
+#[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
 mod segment_recovery;

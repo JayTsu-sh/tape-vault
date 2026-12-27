@@ -35,6 +35,123 @@ fn key(ns: Uuid, volume: Uuid) -> Vec<u8> {
     .concat()
 }
 
+// A writer binding identifies the admitted physical command lane. Keep
+// recent bindings independent of the mutable current writer and of body
+// reservation lifetime, including index/recovery commands on that lane.
+// Permission, PR and operation admission still gate every command.
+const FAULT_AUTHORITY_LIMIT: usize = 16;
+const FAULT_AUTHORITY_BYTES: usize = 16_384;
+
+#[derive(serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct FaultAuthority {
+    library: String,
+    route: Vec<u8>,
+    drive: String,
+    claim: DeviceClaim,
+    epoch: u64,
+}
+
+fn fault_authority_key(ns: Uuid, volume: Uuid) -> Vec<u8> {
+    [
+        PREFIX,
+        b"drive-write-fault-authority/1/",
+        ns.as_bytes(),
+        volume.as_bytes(),
+    ]
+    .concat()
+}
+
+async fn fault_authorities_at(
+    tr: &Transaction,
+    ns: Uuid,
+    volume: Uuid,
+) -> Result<Vec<FaultAuthority>> {
+    let Some(raw) = tr.get(&fault_authority_key(ns, volume), false).await? else {
+        return Ok(Vec::new());
+    };
+    if raw.len() > FAULT_AUTHORITY_BYTES {
+        return Err(CatalogError::Corrupt("原写驱授权历史过大"));
+    }
+    let history: Vec<FaultAuthority> = serde_json::from_slice(&raw)
+        .map_err(|_| CatalogError::Corrupt("原写驱授权历史无法解码"))?;
+    if history.len() > FAULT_AUTHORITY_LIMIT
+        || history
+            .windows(2)
+            .any(|pair| pair[0].epoch >= pair[1].epoch)
+        || history.iter().any(|entry| {
+            !is_drive_epoch(entry.epoch)
+                || entry.epoch == DRIVE_EPOCH
+                || entry.claim.validate().is_err()
+                || control::validate_physical_serial(&entry.library).is_err()
+                || control::validate_physical_serial(&entry.drive).is_err()
+                || !routing::decode_active(&entry.route)
+                    .is_ok_and(|route| route.route.namespace == ns)
+        })
+    {
+        return Err(CatalogError::Corrupt("原写驱授权历史身份损坏"));
+    }
+    Ok(history)
+}
+
+async fn prepare_fault_authority(
+    tr: &Transaction,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    owner: &DriveReadOwner,
+    epoch: u64,
+) -> Result<Option<Vec<u8>>> {
+    let ns = route.route.namespace;
+    let mut history = fault_authorities_at(tr, ns, owner.volume).await?;
+    let entry = FaultAuthority {
+        library: serial.into(),
+        route: routing::encode_active(route).to_vec(),
+        drive: owner.drive.clone(),
+        claim: owner.claim,
+        epoch,
+    };
+    if let Some(last) = history.last() {
+        if last == &entry {
+            return Ok(None);
+        }
+        if last.epoch >= epoch {
+            return Err(CatalogError::OwnerFenced);
+        }
+    }
+    if history.len() == FAULT_AUTHORITY_LIMIT {
+        history.remove(0);
+    }
+    history.push(entry);
+    let raw = serde_json::to_vec(&history)
+        .map_err(|_| CatalogError::Invalid("原写驱授权历史无法编码"))?;
+    if raw.len() > FAULT_AUTHORITY_BYTES {
+        return Err(CatalogError::Invalid("原写驱授权历史过大"));
+    }
+    Ok(Some(raw))
+}
+
+pub(super) async fn has_fault_authority_at(
+    tr: &Transaction,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    owner: &DriveReadOwner,
+    epoch: u64,
+) -> Result<bool> {
+    let route_bytes = routing::encode_active(route);
+    Ok(
+        fault_authorities_at(tr, route.route.namespace, owner.volume)
+            .await?
+            .iter()
+            .any(|entry| {
+                entry.epoch == epoch
+                    && entry.library == serial
+                    && entry.route == route_bytes
+                    && entry.drive == owner.drive
+                    && entry.claim == owner.claim
+            }),
+    )
+}
+
 // Never extend the strict writer codec:
 // a legacy writer ignores this key and cannot create an eligible local proof.
 pub(super) fn append_tail_key(ns: Uuid, volume: Uuid) -> Vec<u8> {
@@ -109,14 +226,17 @@ async fn writer_at(tr: &Transaction, ns: Uuid, volume: Uuid) -> Result<Option<Vo
         .transpose()
 }
 
+fn encode_writer(writer: &VolumeWriteBinding) -> Result<Vec<u8>> {
+    serde_json::to_vec(writer).map_err(|_| CatalogError::Invalid("写驱绑定无法编码"))
+}
+
 fn store_writer(
     tr: &Transaction,
     ns: Uuid,
     volume: Uuid,
     writer: &VolumeWriteBinding,
 ) -> Result<()> {
-    let bytes =
-        serde_json::to_vec(writer).map_err(|_| CatalogError::Invalid("写驱绑定无法编码"))?;
+    let bytes = encode_writer(writer)?;
     tr.set(&key(ns, volume), &bytes);
     Ok(())
 }
@@ -454,6 +574,32 @@ pub(super) async fn require_for_barcode(
     require_for_route(tr, serial, route, epoch, volume).await
 }
 
+/// Same transaction as an ordinary write reservation or the next CDB.
+pub(super) async fn require_execution_at(
+    tr: &Transaction,
+    ns: Uuid,
+    volume: Uuid,
+    epoch: u64,
+) -> Result<()> {
+    write_isolation::require_volume_at(tr, volume).await?;
+    if is_drive_epoch(epoch)
+        && let Some(writer) = writer_at(tr, ns, volume)
+            .await?
+            .filter(|w| w.epoch == epoch)
+    {
+        write_isolation::require_drive_at(
+            tr,
+            &DriveReadOwner {
+                drive: writer.drive,
+                claim: writer.claim,
+                volume,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn require_for_intent(
     tr: &Transaction,
     route: ActiveLibraryRoute,
@@ -510,6 +656,7 @@ pub(crate) struct LoadedWriteCandidate {
     pub(crate) barcode: String,
     pub(crate) pending: bool,
     pub(crate) bound: bool,
+    pub(crate) writer_epoch: Option<u64>,
     pub(crate) densities: u16,
 }
 
@@ -535,6 +682,9 @@ async fn appendable_at(
         .await?
         .is_some_and(|a| a.allows_io() && a.volume_id == Some(volume))
     {
+        return Ok(None);
+    }
+    if !write_isolation::volume_eligible_at(tr, volume).await? {
         return Ok(None);
     }
     if let Err(error) =
@@ -568,6 +718,7 @@ pub(super) async fn excluded_write_volumes(
             && let Some(volume) = record.loaded_volume()
             && (exclude_loaded
                 || record.identity_wait
+                || !write_isolation::drive_eligible_at(tr, &drive, record.claim.node).await?
                 || matches!(
                     record.phase,
                     Phase::Fencing { .. } | Phase::Inspecting { .. }
@@ -700,6 +851,9 @@ impl ManagedCatalog {
         else {
             return Ok(None);
         };
+        if !write_isolation::drive_eligible_at(tr, drive, record.claim.node).await? {
+            return Ok(None);
+        }
         let policy = control::management::extensions::settings(tr, ns, drive).await?;
         if policy["enabled"] != true
             || !policy["role"]
@@ -784,6 +938,7 @@ impl ManagedCatalog {
             return Ok(None);
         };
         if write_densities == 0
+            || !write_isolation::drive_eligible_at(&tr, drive, claim.node).await?
             || !write_window_open(write_after_unix_ms)
             || recall_reserves_drive(&tr, ns, serial, drive).await?
         {
@@ -821,6 +976,7 @@ impl ManagedCatalog {
             barcode,
             pending,
             bound: writer.is_some(),
+            writer_epoch: writer.map(|writer| writer.epoch),
             densities: write_densities,
         }))
     }
@@ -833,25 +989,36 @@ impl ManagedCatalog {
         head: ActiveIndexIdentity,
         eod: u64,
     ) -> Result<()> {
-        let volume = head.volume_uuid;
         let tr = self.db.create_trx()?;
-        let ns = require_for_route(&tr, serial, route, epoch, volume).await?;
+        Self::verify_append_tail_at(&tr, serial, route, epoch, head, eod).await
+    }
+
+    pub(super) async fn verify_append_tail_at(
+        tr: &Transaction,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        head: ActiveIndexIdentity,
+        eod: u64,
+    ) -> Result<()> {
+        let volume = head.volume_uuid;
+        let ns = require_for_route(tr, serial, route, epoch, volume).await?;
         let expected = append_tail(epoch, head, eod)?;
         let generation = head
             .generation
             .checked_add(1)
             .ok_or(CatalogError::Invalid("卷代次溢出"))?;
-        if !writer_at(&tr, ns, volume)
+        if !writer_at(tr, ns, volume)
             .await?
             .is_some_and(|w| w.epoch == epoch && !w.recovering)
-            || active_volume::observed_at(&tr, serial, volume).await?.1 != head
+            || active_volume::observed_at(tr, serial, volume).await?.1 != head
             || tr
                 .get(&append_tail_key(ns, volume), false)
                 .await?
                 .as_deref()
                 != Some(expected.as_slice())
-            || active_volume::recovery_active(&tr, volume).await?
-            || !reservation::volume_reservations_empty(&tr, volume, generation).await?
+            || active_volume::recovery_active(tr, volume).await?
+            || !reservation::volume_reservations_empty(tr, volume, generation).await?
         {
             return Err(CatalogError::Incomplete);
         }
@@ -904,15 +1071,28 @@ impl ManagedCatalog {
                     async {
                         let ns = drive_namespace(&tr, serial, route).await?;
                         check_loaded(&tr, ns, serial, owner).await?;
+                        write_isolation::require_drive_at(&tr, owner).await?;
                         let previous = writer_at(&tr, ns, owner.volume).await?;
                         if let Some(previous) = &previous {
                             if previous.drive != owner.drive {
                                 return Err(CatalogError::OwnerFenced);
                             }
                             if previous.claim == owner.claim {
+                                if let Some(history) = prepare_fault_authority(
+                                    &tr,
+                                    serial,
+                                    route,
+                                    owner,
+                                    previous.epoch,
+                                )
+                                .await?
+                                {
+                                    tr.set(&fault_authority_key(ns, owner.volume), &history);
+                                }
                                 return Ok(previous.epoch);
                             }
                         }
+                        write_isolation::require_volume_at(&tr, owner.volume).await?;
                         let record = current(&tr, &owner_key(ns, serial, &owner.drive))
                             .await?
                             .ok_or(CatalogError::OwnerFenced)?;
@@ -922,20 +1102,23 @@ impl ManagedCatalog {
                             return Err(CatalogError::PoolBusy);
                         }
                         let (counter, epoch) = next_epoch_at(&tr, ns).await?;
+                        let history =
+                            prepare_fault_authority(&tr, serial, route, owner, epoch).await?;
+                        let writer = encode_writer(&VolumeWriteBinding {
+                            drive: owner.drive.clone(),
+                            claim: owner.claim,
+                            epoch,
+                            recovering: previous.is_some(),
+                            space: None,
+                        })?;
+                        // Domain errors returned by retry_result commit queued
+                        // mutations. Finish all fallible preparation first.
                         tr.set(&counter, &epoch.to_be_bytes());
                         // Keep the previous boundary for recovery. Its epoch cannot authorize I/O.
-                        store_writer(
-                            &tr,
-                            ns,
-                            owner.volume,
-                            &VolumeWriteBinding {
-                                drive: owner.drive.clone(),
-                                claim: owner.claim,
-                                epoch,
-                                recovering: previous.is_some(),
-                                space: None,
-                            },
-                        )?;
+                        tr.set(&key(ns, owner.volume), &writer);
+                        if let Some(history) = history {
+                            tr.set(&fault_authority_key(ns, owner.volume), &history);
+                        }
                         Ok(epoch)
                     }
                     .await,
@@ -1046,8 +1229,7 @@ impl ManagedCatalog {
             return Err(CatalogError::OwnerFenced);
         }
         let tr = self.db.create_trx()?;
-        require_for_route(&tr, serial, route, epoch, volume)
-            .await
-            .map(|_| ())
+        let ns = require_for_route(&tr, serial, route, epoch, volume).await?;
+        require_execution_at(&tr, ns, volume, epoch).await
     }
 }
