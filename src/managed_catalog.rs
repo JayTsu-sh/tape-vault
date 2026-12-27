@@ -9,6 +9,8 @@ use uuid::Uuid;
 
 mod attribute_objects;
 mod body_layouts;
+#[cfg(test)]
+mod format_capability;
 #[cfg(feature = "fdb")]
 pub(crate) use body_layouts::DeferredUploadDigests;
 pub(crate) use body_layouts::{
