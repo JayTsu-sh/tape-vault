@@ -8,6 +8,8 @@ const PAGE_DOMAIN: &[u8] = b"tape-rs/deferred-group-page/1";
 const ROOT_DOMAIN: &[u8] = b"tape-rs/deferred-group-root/1";
 const MANIFEST_HEADER: usize = 67;
 const MANIFEST_MEMBER: usize = 56;
+const PAGE_HEADER: usize = 71;
+const PAGE_MEMBER: usize = MANIFEST_MEMBER + 28;
 
 pub(super) type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 
@@ -161,6 +163,108 @@ pub(super) async fn read_group_at(tr: &Transaction, key: &[u8]) -> Result<Option
     Ok(Some((manifest, rows.collect())))
 }
 
+fn require_page(
+    key: &[u8],
+    ordinal: usize,
+    members: usize,
+    previous: [u8; 32],
+    row: &(Vec<u8>, Vec<u8>),
+) -> Result<()> {
+    let (key_bytes, value) = row;
+    let first = ordinal * MEMBERS_PER_PAGE;
+    if *key_bytes != page_key(key, ordinal as u16)
+        || value.len() != PAGE_HEADER + members * PAGE_MEMBER
+        || value[32] != 1
+        || value[33..35] != (ordinal as u16).to_be_bytes()
+        || value[35..37] != (first as u16).to_be_bytes()
+        || value[37..39] != (members as u16).to_be_bytes()
+        || value[39..71] != previous
+        || *value != sealed_value(PAGE_DOMAIN, key_bytes, &value[32..])
+    {
+        return Err(CatalogError::Corrupt("分页正文组成员页不同"));
+    }
+    Ok(())
+}
+
+/// Authenticate an unsealed prefix for read-only recovery of the original
+/// reservations. The page chain cannot certify persistence of the body, even
+/// when every page is present. Missing or damaged rows are never repaired here.
+pub(super) async fn require_unsealed_prefix_at(
+    tr: &Transaction,
+    key: &[u8],
+    members: &[BodyAppendAdmission],
+) -> Result<bool> {
+    let rows = read_page(tr, key, None, MAX_PAGES + 2, false).await?;
+    if rows.items.is_empty() || rows.items[0].0 == key {
+        return Ok(false);
+    }
+    let invalid = || CatalogError::Corrupt("原分页正文组暂存根、成员页或预约不同");
+    let first = members.first().ok_or_else(invalid)?;
+    let last = members.last().ok_or_else(invalid)?;
+    let count = members.len();
+    let page_count = count.div_ceil(MEMBERS_PER_PAGE);
+    let (root_key_bytes, root) = &rows.items[0];
+    let total_bytes = members.iter().try_fold(0u64, |sum, member| {
+        sum.checked_add(member.original.expected_size)
+            .ok_or_else(invalid)
+    })?;
+    if !first.paged_group
+        || rows.next.is_some()
+        || rows.items.len() > page_count + 1
+        || *root_key_bytes != root_key(key)
+        || root.len() != 133
+        || *root != sealed_value(ROOT_DOMAIN, root_key_bytes, &root[32..])
+        || root[32] != 1
+        || root[33..35] != (count as u16).to_be_bytes()
+        || root[35..37] != (page_count as u16).to_be_bytes()
+        || root[37..45] != first.start_block.to_be_bytes()
+        || root[45..53] != last.end_block.to_be_bytes()
+        || root[53..61] != total_bytes.to_be_bytes()
+    {
+        return Err(invalid());
+    }
+    let root_debt = read_u64(&root[61..69]);
+    if !(count as u64 * 34..=count as u64 * MAX_VALUE_BYTES as u64).contains(&root_debt) {
+        return Err(invalid());
+    }
+    require_group_debt_budget(root_debt as usize)?;
+    let mut previous = [0; 32];
+    let mut observed_debt = 0u64;
+    let mut observed_members = 0;
+    for (ordinal, row) in rows.items[1..].iter().enumerate() {
+        let first = ordinal * MEMBERS_PER_PAGE;
+        let group = &members[first..(first + MEMBERS_PER_PAGE).min(count)];
+        require_page(key, ordinal, group.len(), previous, row)?;
+        let page = &row.1;
+        for (entry, member) in page[PAGE_HEADER..].chunks_exact(PAGE_MEMBER).zip(group) {
+            let original = &member.original;
+            if entry[..8] != original.request_epoch.to_be_bytes()
+                || entry[8..24] != *original.operation_id.as_bytes()
+                || entry[56..64] != member.start_block.to_be_bytes()
+                || entry[64..72] != member.end_block.to_be_bytes()
+                || entry[72..80] != original.expected_size.to_be_bytes()
+            {
+                return Err(invalid());
+            }
+            let bytes = u32::from_be_bytes(entry[80..84].try_into().expect("fixed debt"));
+            if !(34..=MAX_VALUE_BYTES as u32).contains(&bytes) {
+                return Err(invalid());
+            }
+            observed_debt += u64::from(bytes);
+            observed_members += 1;
+        }
+        previous.copy_from_slice(&page[..32]);
+    }
+    let missing = (count - observed_members) as u64;
+    if !(observed_debt + missing * 34..=observed_debt + missing * MAX_VALUE_BYTES as u64)
+        .contains(&root_debt)
+        || (missing == 0 && root[101..133] != previous)
+    {
+        return Err(invalid());
+    }
+    Ok(true)
+}
+
 /// The exact manifest key holds only the original digest, count, aggregate
 /// and root seal. Membership is recovered exclusively from immutable pages.
 pub(super) fn compact(manifest: &[u8], pages: &Rows) -> Result<Vec<u8>> {
@@ -175,8 +279,6 @@ pub(super) fn compact(manifest: &[u8], pages: &Rows) -> Result<Vec<u8>> {
 
 pub(super) fn expand(key: &[u8], compact_manifest: &[u8], pages: &Rows) -> Result<Vec<u8>> {
     let invalid = || CatalogError::Corrupt("分页正文组封存根或成员页不同");
-    const PAGE_HEADER: usize = 32 + 39;
-    const PAGE_MEMBER: usize = MANIFEST_MEMBER + 28;
     if compact_manifest.len() != MANIFEST_HEADER + 32 {
         return Err(invalid());
     }
@@ -198,20 +300,11 @@ pub(super) fn expand(key: &[u8], compact_manifest: &[u8], pages: &Rows) -> Resul
     }
     let mut manifest = compact_manifest[..MANIFEST_HEADER].to_vec();
     let mut previous = [0; 32];
-    for (ordinal, (key_bytes, value)) in pages[1..].iter().enumerate() {
+    for (ordinal, row) in pages[1..].iter().enumerate() {
         let first = ordinal * MEMBERS_PER_PAGE;
         let members = (count - first).min(MEMBERS_PER_PAGE);
-        if *key_bytes != page_key(key, ordinal as u16)
-            || value.len() != PAGE_HEADER + members * PAGE_MEMBER
-            || value[32] != 1
-            || value[33..35] != (ordinal as u16).to_be_bytes()
-            || value[35..37] != (first as u16).to_be_bytes()
-            || value[37..39] != (members as u16).to_be_bytes()
-            || value[39..71] != previous
-            || *value != sealed_value(PAGE_DOMAIN, key_bytes, &value[32..])
-        {
-            return Err(invalid());
-        }
+        require_page(key, ordinal, members, previous, row)?;
+        let value = &row.1;
         for member in value[PAGE_HEADER..].chunks_exact(PAGE_MEMBER) {
             manifest.extend_from_slice(&member[..MANIFEST_MEMBER]);
         }

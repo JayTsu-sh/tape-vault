@@ -17,6 +17,37 @@ pub(super) async fn load_at(
     epoch: u64,
     reservation: ReservationKey,
 ) -> Result<Pending> {
+    let group = deferred_group_rows(tr, leader).await?;
+    load_group_at(tr, leader, route, epoch, reservation, group, false).await
+}
+
+/// A staged v4 prefix has no durable-body certificate. It nevertheless
+/// names an original reserved group that can be inspected after rebind.
+pub(super) async fn load_staged_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    reservation: ReservationKey,
+) -> Result<Option<Pending>> {
+    let group = deferred_group_rows(tr, leader).await?;
+    if group.is_empty() || !debt::require_unsealed_paged_group_at(tr, &group).await? {
+        return Ok(None);
+    }
+    load_group_at(tr, leader, route, epoch, reservation, group, true)
+        .await
+        .map(Some)
+}
+
+async fn load_group_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    reservation: ReservationKey,
+    group: Vec<BodyAppendAdmission>,
+    staged: bool,
+) -> Result<Pending> {
     let ns = volume_write_binding::require_deferred_checkpoint_writer_at(
         tr,
         &leader.library_serial,
@@ -26,7 +57,6 @@ pub(super) async fn load_at(
         reservation,
     )
     .await?;
-    let group = deferred_group_rows(tr, leader).await?;
     let first = group.first().ok_or(CatalogError::Incomplete)?;
     let (scan, index) =
         active_volume::observed_at(tr, &leader.library_serial, leader.volume_id).await?;
@@ -39,7 +69,20 @@ pub(super) async fn load_at(
     {
         return Err(CatalogError::Corrupt("原延迟正文组与当前物理基线不同"));
     }
-    require_open_group_at(tr, &group.iter().collect::<Vec<_>>()).await?;
+    let admissions = group.iter().collect::<Vec<_>>();
+    if staged {
+        require_exact_group_at(tr, &admissions).await?;
+        require_no_live_frontier_at(tr, ns, leader.volume_id).await?;
+        for (index, member) in group.iter().enumerate() {
+            if member_evidence_exists(tr, &member.original).await?
+                || (index != 0 && group_manifest_exists(tr, &member.original).await?)
+            {
+                return Err(CatalogError::Corrupt("原分页暂存组出现正文证明或额外清单"));
+            }
+        }
+    } else {
+        require_open_group_at(tr, &admissions).await?;
+    }
     for member in &group {
         let original = &member.original;
         if tr.get(&key_for(original), false).await?.is_some()

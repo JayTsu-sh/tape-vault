@@ -1836,6 +1836,12 @@ fn authoritative_paged_group_expands_to_seventeen_members() {
 }
 
 #[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，接管只暂存了部分成员页的原组"]
+fn unsealed_authoritative_pages_allow_only_read_only_recovery() {
+    run_body_fixture(BodyCase::StagedPagedTakeover);
+}
+
+#[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；共享记录组原子准入和冻结恢复"]
 fn shared_record_admission_replays_original_and_freezes_all_members() {
     run_body_fixture(BodyCase::Shared);
@@ -2042,6 +2048,7 @@ enum BodyCase {
     IdleDpFull,
     PagedManifest,
     ExpandedPagedManifest,
+    StagedPagedTakeover,
     LegacyCompanion,
     Frontier,
     FrontierUnpublished,
@@ -2293,6 +2300,7 @@ async fn run_body_execution(case: BodyCase) {
             case,
             BodyCase::PagedManifest
                 | BodyCase::ExpandedPagedManifest
+                | BodyCase::StagedPagedTakeover
                 | BodyCase::LegacyCompanion
                 | BodyCase::Frontier
                 | BodyCase::FrontierUnpublished
@@ -5371,19 +5379,23 @@ async fn run_body_execution(case: BodyCase) {
             tr.commit().await.unwrap();
         }
         if group {
+            let paged = matches!(
+                case,
+                BodyCase::ExpandedPagedManifest | BodyCase::StagedPagedTakeover
+            );
             let batch = Uuid::new_v4();
             let mut start = volume.body_append_start().unwrap();
             let mut sources = Vec::new();
             let mut intents = Vec::new();
             let mut admissions = Vec::new();
-            let new_group = if case == BodyCase::ExpandedPagedManifest {
+            let new_group = if paged {
                 crate::managed_catalog::BodyAppendAdmission::new_deferred_paged_group
             } else if common {
                 crate::managed_catalog::BodyAppendAdmission::new_deferred_frontier_group
             } else {
                 crate::managed_catalog::BodyAppendAdmission::new_deferred_group
             };
-            let member_count = if case == BodyCase::ExpandedPagedManifest {
+            let member_count = if paged {
                 17
             } else if common || case == BodyCase::FrontierUnpublished {
                 3
@@ -5490,6 +5502,46 @@ async fn run_body_execution(case: BodyCase) {
             c.reserve_active_deferred_group(&admissions[..initial])
                 .await
                 .unwrap();
+            if paged {
+                // Switching a writer back to the legacy group protocol must
+                // not replace a live v4 original, even while it has <16 files.
+                let mut legacy_start = volume.body_append_start().unwrap();
+                let legacy = intents[..initial]
+                    .iter()
+                    .map(|intent| {
+                        let member =
+                            crate::managed_catalog::BodyAppendAdmission::new_deferred_group(
+                                route,
+                                batch,
+                                &legacy_start,
+                                intent,
+                            )
+                            .unwrap();
+                        legacy_start.block = member.end_block();
+                        member
+                    })
+                    .collect::<Vec<_>>();
+                assert!(c.reserve_active_deferred_group(&legacy).await.is_err());
+                let legacy_next = crate::managed_catalog::BodyAppendAdmission::new_deferred_group(
+                    route,
+                    batch,
+                    &legacy_start,
+                    &intents[initial],
+                )
+                .unwrap();
+                assert_eq!(
+                    c.extend_active_deferred_group(&admissions[..initial], &legacy_next)
+                        .await
+                        .unwrap(),
+                    PublishOutcome::OperationConflict
+                );
+                assert!(
+                    c.active_file_attempt(&intents[initial].request(), route)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
             crate::daemon::check_interrupted_spool(
                 &c,
                 route,
@@ -5947,7 +5999,7 @@ async fn run_body_execution(case: BodyCase) {
                         .is_none()
                 );
             }
-            if case == BodyCase::ExpandedPagedManifest {
+            if paged {
                 let mut rejected = intents[0].clone();
                 rejected.operation_id = Uuid::new_v4();
                 rejected.file_id = Uuid::new_v4();
@@ -5996,7 +6048,9 @@ async fn run_body_execution(case: BodyCase) {
             use crate::managed_catalog::DeferredManifestFormat;
             let manifest_format = match case {
                 BodyCase::PagedManifest => DeferredManifestFormat::RequiredPages,
-                BodyCase::ExpandedPagedManifest => DeferredManifestFormat::AuthoritativePages,
+                BodyCase::ExpandedPagedManifest | BodyCase::StagedPagedTakeover => {
+                    DeferredManifestFormat::AuthoritativePages
+                }
                 BodyCase::LegacyCompanion => DeferredManifestFormat::Companion,
                 BodyCase::Frontier
                 | BodyCase::FrontierUnpublished
@@ -6007,7 +6061,7 @@ async fn run_body_execution(case: BodyCase) {
                 | BodyCase::CommonInterrupted => DeferredManifestFormat::Frontier,
                 _ => DeferredManifestFormat::Legacy,
             };
-            if case == BodyCase::ExpandedPagedManifest {
+            if paged {
                 // The first committed stage response is deliberately discarded.
                 // Restarting the stage must preserve its bytes and finish the
                 // remaining pages while every file is still invisible.
@@ -6092,6 +6146,159 @@ async fn run_body_execution(case: BodyCase) {
                 );
                 tr.set(key, value);
                 tr.commit().await.unwrap();
+                if case == BodyCase::StagedPagedTakeover {
+                    // Simulate process exit with original body records still
+                    // present, but never certify a successful body barrier.
+                    drop(volume);
+                    library.with_cartridge_mut(barcode, |tape| {
+                        let dp = &mut tape.partitions[1];
+                        dp.flushed = dp.objects.len();
+                    });
+                    library.reset_drive(0);
+                    let original = library.cartridge(barcode).unwrap();
+                    owner.claim.round += 1;
+                    let tr = c.db.create_trx().unwrap();
+                    store(
+                        &tr,
+                        &owner_key(namespace, &serial, &drive),
+                        Record {
+                            claim: owner.claim,
+                            phase: Phase::Reading { volume: volume_id },
+                            densities: 1,
+                            write_densities: 1,
+                            write_after_unix_ms: None,
+                            recall_mount: None,
+                            identity_wait: false,
+                        },
+                    )
+                    .unwrap();
+                    tr.commit().await.unwrap();
+                    let takeover_key = owner.claim.reservation();
+                    device.fixture_set_execution_guard(Some((owner.claim.round, 43)));
+                    fence(&device, takeover_key).unwrap();
+                    let takeover = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
+                    assert_eq!(
+                        c.pending_deferred_body(&serial, route, takeover, volume_id, takeover_key)
+                            .await
+                            .unwrap(),
+                        Some(intents[0].clone())
+                    );
+                    let before = device.command_log().len();
+                    assert!(
+                        Box::pin(c.checkpoint_published_deferred_body(
+                            &intents[0],
+                            route,
+                            epoch,
+                            reservation,
+                            &device,
+                        ))
+                        .await
+                        .is_err()
+                    );
+                    assert_eq!(device.command_log().len(), before);
+                    for (damaged_key, damaged) in
+                        [(key, Some(wrong.as_slice())), (&staged[0].0, None)]
+                    {
+                        let tr = c.db.create_trx().unwrap();
+                        if let Some(damaged) = damaged {
+                            tr.set(damaged_key, damaged);
+                        } else {
+                            tr.clear(damaged_key);
+                        }
+                        tr.commit().await.unwrap();
+                        assert!(
+                            Box::pin(c.checkpoint_published_deferred_body(
+                                &intents[0],
+                                route,
+                                takeover,
+                                takeover_key,
+                                &device,
+                            ))
+                            .await
+                            .is_err()
+                        );
+                        assert_eq!(device.command_log().len(), before);
+                        let tr = c.db.create_trx().unwrap();
+                        for (key, value) in &staged {
+                            tr.set(key, value);
+                        }
+                        tr.commit().await.unwrap();
+                    }
+                    let error = Box::pin(c.checkpoint_published_deferred_body(
+                        &intents[0],
+                        route,
+                        takeover,
+                        takeover_key,
+                        &device,
+                    ))
+                    .await
+                    .unwrap_err();
+                    assert!(
+                        matches!(error, crate::error::TapeError::RecoveryRestricted { .. }),
+                        "{error:?}"
+                    );
+                    let commands = device.command_log();
+                    assert!(commands[before..].contains(&crate::scsi::cdb::opcode::READ_6));
+                    assert!(!commands[before..].contains(&crate::scsi::cdb::opcode::WRITE_6));
+                    assert!(
+                        !commands[before..].contains(&crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)
+                    );
+                    assert_eq!(
+                        library.cartridge(barcode).unwrap().partitions[1].objects,
+                        original.partitions[1].objects
+                    );
+                    for intent in &intents {
+                        assert_eq!(
+                            c.active_upload_progress(&intent.request(), route)
+                                .await
+                                .unwrap(),
+                            ActiveUploadProgress::Pending
+                        );
+                        assert!(
+                            c.active_upload_result(&intent.request(), route)
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                        assert!(matches!(
+                            c.active_upload_receipt(&intent.request(), route, 1 << 20)
+                                .await
+                                .unwrap(),
+                            crate::managed_catalog::UploadReceiptOutcome::Unconfirmed
+                        ));
+                        let path =
+                            pool_catalog_path(pool.id, intent.ltfs_path().unwrap().as_bytes())
+                                .unwrap();
+                        assert!(
+                            c.resolve_active_metadata_for_route(&serial, &path, route)
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                        assert!(
+                            c.resolve_active_read_source_for_drive(&serial, &path, route, &owner)
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                    }
+                    let root_path = pool_catalog_path(pool.id, b"/").unwrap();
+                    let visible = c
+                        .list_active_children_for_route(&serial, &root_path, None, 100, route)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(
+                        visible
+                            .items
+                            .iter()
+                            .all(|child| !intents.iter().any(|intent| child.name == intent.name))
+                    );
+                    assert!(c.reserve_active_deferred_group(&admissions).await.is_err());
+                    assert!(c.publish_deferred_group(&intents[0]).await.is_err());
+                    std::fs::remove_dir_all(root).unwrap();
+                    return;
+                }
             }
             c.register_deferred_group_with_manifest(&mut volume, &members, manifest_format)
                 .await
