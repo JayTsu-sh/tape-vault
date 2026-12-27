@@ -17,6 +17,7 @@ mod library_acquire;
 mod library_handoff;
 mod library_onboard;
 mod library_tasks;
+mod lifecycle_checkpoint;
 pub use library_onboard::LibraryOnboardOptions;
 mod listing;
 mod logical_libraries;

@@ -669,30 +669,28 @@ impl<'a> PutOwner<'a> {
             self.epoch = epoch;
             return Ok(self);
         }
-        let context = self.context;
-        let epoch = tokio::task::spawn_blocking({
-            let context = context.clone();
-            let (round, volume) = (owner.claim.round, owner.volume);
-            move || {
-                let (reply, received) = std::sync::mpsc::channel();
-                context
-                    .exec
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .send(ExecRequest::ClaimLoadedWriter {
-                        round,
-                        volume,
-                        reply,
-                    })
-                    .map_err(|_| unavailable("写驱已停止"))?;
-                received
-                    .recv()
-                    .map_err(|_| unavailable("写驱绑定回执已断开"))?
-                    .map_err(|e| unavailable(e.to_string()))
-            }
+        let admission = crate::daemon::executor::DeviceActivityAdmission::begin_on_route(
+            &s.catalog,
+            serial,
+            s.routes[serial],
+            owner,
+        )
+        .await
+        .map_err(catalog_error)?;
+        let context = self.context.clone();
+        let (round, volume) = (owner.claim.round, owner.volume);
+        let epoch = tokio::task::spawn_blocking(move || {
+            admission.run(|| {
+                context.execute(|reply| ExecRequest::ClaimLoadedWriter {
+                    round,
+                    volume,
+                    reply,
+                })
+            })
         })
         .await
-        .map_err(|e| unavailable(e.to_string()))??;
+        .map_err(|e| unavailable(e.to_string()))?
+        .map_err(|e| unavailable(e.to_string()))?;
         self.epoch = epoch;
         Ok(self)
     }
@@ -878,6 +876,14 @@ pub(super) async fn put(
     }
     let owner = owner.activate(s, serial).await?;
     owner.check(s, serial).await?;
+    let admission = crate::daemon::executor::DeviceActivityAdmission::begin_on_route(
+        &s.catalog,
+        serial,
+        s.routes[serial],
+        owner.drive,
+    )
+    .await
+    .map_err(catalog_error)?;
     let spec = ActiveUploadSpec {
         pool_id: pool,
         path: path.as_bytes().to_vec(),
@@ -1001,12 +1007,8 @@ pub(super) async fn put(
     );
     let (round, epoch) = (owner.drive.claim.round, owner.epoch);
     let mut writer = tokio::task::spawn_blocking(move || {
-        let (reply, received) = std::sync::mpsc::channel();
-        library
-            .exec
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .send(ExecRequest::WriteLoadedDrive {
+        admission.run(|| {
+            library.execute(|reply| ExecRequest::WriteLoadedDrive {
                 round,
                 epoch,
                 intent: Box::new(request),
@@ -1014,10 +1016,7 @@ pub(super) async fn put(
                 queue: arrival,
                 reply,
             })
-            .map_err(|_| ReadError::Busy("设备线程已停止".into()))?;
-        received
-            .recv()
-            .map_err(|_| ReadError::Lost("写入回执已断开".into()))?
+        })
     });
     let (input, result) = tokio::select! {
             biased;

@@ -5,6 +5,7 @@ use tape_rs::client::Client;
 
 mod inventory;
 mod library_acquire;
+mod library_release;
 mod lifecycle;
 mod logical_library;
 mod notify;
@@ -318,7 +319,7 @@ enum LibraryCmd {
     /// 刷新指定库的设备库存。新扫描省略 --library 时逐库扫描全部配置库
     Rescan(lifecycle::Rescan),
     /// 将整座带库交给外部应用，保留驱动器内的磁带
-    Release(LibraryHandoffArgs),
+    Release(library_release::Args),
     /// 按机械手序列号首次纳管或接回已交还的带库
     Acquire(library_acquire::Args),
     /// 按原操作 ID 查询带库交还或加载状态
@@ -1037,12 +1038,11 @@ fn main() {
                 )?;
             }
             Cmd::Library {
-                cmd: LibraryCmd::Release(request),
+                cmd: LibraryCmd::Release(cmd),
             } => {
-                let serial = args.library.as_deref().ok_or("带库交还须指定 --library")?;
                 let client = tape_rs::client::fdb::FdbClient::new(args.endpoints.clone())?;
                 let receipt =
-                    client.release_library(serial, request.namespace, request.operation)?;
+                    library_release::run(&client, cmd, args.library.as_deref(), &args.endpoints)?;
                 let failed = receipt["phase"] == "failed";
                 print_json(receipt);
                 if failed {

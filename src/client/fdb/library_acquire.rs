@@ -10,46 +10,15 @@ fn unsupported(response: &Response) -> bool {
     response.status == 404 && response.body.is_empty()
 }
 
-fn parent(path: &Path) -> &Path {
-    path.parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
-
 impl PreparedLibraryAcquire {
     pub fn save_new(&self, path: &Path) -> Result<()> {
         self.validate().map_err(invalid)?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW)
-            .open(path)?;
-        file.write_all(&serde_json::to_vec(self).expect("取得意图可序列化"))?;
-        file.sync_all()?;
-        File::open(parent(path))?.sync_all()?;
-        Ok(())
+        lifecycle_checkpoint::save_new(path, self, 4096)
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(invalid("取得请求须为本地普通文件"));
-        }
-        let mut bytes = Vec::new();
-        (&file).take(4097).read_to_end(&mut bytes)?;
-        if bytes.len() > 4096 {
-            return Err(invalid("取得请求文件过长"));
-        }
-        let value: Self =
-            serde_json::from_slice(&bytes).map_err(|_| invalid("取得请求文件无效"))?;
+        let value: Self = lifecycle_checkpoint::load(path, 4096)?;
         value.validate().map_err(invalid)?;
-        // Reopening after an interrupted preparation must establish durability before submission.
-        file.sync_all()?;
-        File::open(parent(path))?.sync_all()?;
         Ok(value)
     }
 }

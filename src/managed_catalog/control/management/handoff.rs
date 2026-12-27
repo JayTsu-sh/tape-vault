@@ -3,6 +3,7 @@ use crate::scsi::reservation::ReservationKey;
 use serde::{Deserialize, Serialize};
 
 pub(in crate::managed_catalog) mod drive;
+pub(in crate::managed_catalog) mod read_activity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -229,9 +230,6 @@ pub(in crate::managed_catalog) async fn require_drained_at(
     ns: Uuid,
     serial: &str,
 ) -> Result<()> {
-    let mut uploads = key(b'0');
-    uploads.extend_from_slice(ns.as_bytes());
-    let mut blocking = selected_pool::pending_ids_at(tr, ns, serial, 16).await?;
     let release = if routing::drive_mode_at(tr, serial).await? {
         read_at(tr, ns, serial, None)
             .await?
@@ -245,8 +243,7 @@ pub(in crate::managed_catalog) async fn require_drained_at(
     } else {
         None
     };
-    if let Some(release) = release {
-        shared_ie::require_handoff_manifest_at(tr, ns, serial, release).await?;
+    if release.is_some() {
         require_loaded_deferred_ip_drained_at(
             tr,
             ns,
@@ -254,6 +251,21 @@ pub(in crate::managed_catalog) async fn require_drained_at(
             &drive::devices_at(tr, ns, serial).await?,
         )
         .await?;
+    }
+    require_idle_at(tr, ns, serial, release).await
+}
+
+async fn require_idle_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    release: Option<Uuid>,
+) -> Result<()> {
+    let mut uploads = key(b'0');
+    uploads.extend_from_slice(ns.as_bytes());
+    let mut blocking = selected_pool::pending_ids_at(tr, ns, serial, 16).await?;
+    if let Some(release) = release {
+        shared_ie::require_handoff_manifest_at(tr, ns, serial, release).await?;
     } else {
         blocking.extend(shared_ie::blocking_exports_at(tr, serial).await?);
         blocking.extend(shared_ie::blocking_deposits_at(tr, serial).await?);

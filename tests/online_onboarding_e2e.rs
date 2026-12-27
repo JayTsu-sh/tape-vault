@@ -3909,9 +3909,13 @@ async fn partial_owner_scenario(committed: bool) {
     let ns = Uuid::parse_str(namespace).unwrap();
     let endpoints = [partial.addr.to_string(), peer.addr.to_string()];
     let receipt = tokio::task::spawn_blocking(move || {
-        tape_rs::client::fdb::FdbClient::new(endpoints)
-            .unwrap()
-            .release_library(&lib, ns, release)
+        let client = tape_rs::client::fdb::FdbClient::new(endpoints).unwrap();
+        let preview = client.preview_library_release(&lib)?;
+        assert_eq!(preview.basis.namespace, ns);
+        client.submit_library_release(&tape_rs::library_release::PreparedLibraryRelease {
+            operation: release,
+            preview,
+        })
     })
     .await
     .unwrap()
@@ -6138,7 +6142,16 @@ async fn onboarding_preloaded_tape_assigns_distinct_empty_slots() {
     assert_eq!(status, 200, "{context}");
     let epoch = context["window"]["accepting"].as_u64().unwrap();
     let handoff = format!("{admin}/library/handoffs/{}", Uuid::new_v4());
-    let release = json!({"action":"release"});
+    let (status, preview) = http_request(
+        addr,
+        "GET",
+        &format!("{admin}/library/release-preview"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{preview}");
+    let release = json!({"action":"release","preview":preview["basis"]});
     let (status, body) = http_request(addr, "PUT", &handoff, &headers, Some(&release)).await;
     assert_eq!(status, 400, "{body}");
     assert!(body.to_string().contains("须先归槽，再交还带库"), "{body}");
@@ -7989,6 +8002,7 @@ async fn follower_shutdown_during_attachment_does_not_pause_cluster() {
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，使用模拟 FC 设备"]
 async fn fc_acquire_retains_path_for_next_takeover() {
+    use tape_rs::client::fdb::FdbClient;
     use tape_rs::scsi::reservation;
     let file = std::env::var("FDB_TEST_CLUSTER").unwrap();
     boot_fdb();
@@ -8016,7 +8030,7 @@ async fn fc_acquire_retains_path_for_next_takeover() {
     )];
     let release = Uuid::new_v4();
     let release_path = format!("/libraries/{serial}/admin/library/handoffs/{release}");
-    let (st, body) = http_request(
+    let (st, missing) = http_request(
         addr,
         "PUT",
         &release_path,
@@ -8024,7 +8038,46 @@ async fn fc_acquire_retains_path_for_next_takeover() {
         Some(&json!({"action":"release"})),
     )
     .await;
-    assert!(matches!(st, 200 | 202), "{body}");
+    assert_eq!(st, 409, "{missing}");
+    assert_eq!(missing["error"], "release_preview_required");
+    let preview_path = format!("/libraries/{serial}/admin/library/release-preview");
+    let (st, preview) = http_request(addr, "GET", &preview_path, &[], None).await;
+    assert_eq!(st, 200, "{preview}");
+    assert_eq!(preview["basis"]["namespace"], online["namespace"]);
+    let mut stale = preview["basis"].clone();
+    stale["replica_scope"] = json!("00".repeat(32));
+    let (st, rejected) = http_request(
+        addr,
+        "PUT",
+        &release_path,
+        &headers,
+        Some(&json!({"action":"release","preview":stale})),
+    )
+    .await;
+    assert_eq!(st, 409, "{rejected}");
+    assert_eq!(rejected["error"], "release_preview_changed");
+    let (st, _) = http_request(addr, "GET", &release_path, &headers, None).await;
+    assert_eq!(st, 404);
+    let mut prepared = tape_rs::library_release::PreparedLibraryRelease {
+        operation: release,
+        preview: serde_json::from_value(preview).unwrap(),
+    };
+    let (body, replay) = tokio::task::spawn_blocking(move || {
+        let client = FdbClient::new([addr.to_string()]).unwrap();
+        let first = client.submit_library_release(&prepared).unwrap();
+        let replay = client.submit_library_release(&prepared).unwrap();
+        prepared.preview.basis.replica_scope = "00".repeat(32);
+        let mismatch = client.submit_library_release(&prepared).unwrap_err();
+        assert!(
+            mismatch.to_string().contains("release_operation_mismatch"),
+            "{mismatch}"
+        );
+        (first, replay)
+    })
+    .await
+    .unwrap();
+    assert_eq!(body["kind"], "library-release");
+    assert_eq!(body["task_id"], replay["task_id"]);
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let (st, body) = http_request(addr, "GET", &release_path, &headers, None).await;
@@ -8035,6 +8088,21 @@ async fn fc_acquire_retains_path_for_next_takeover() {
         assert!(Instant::now() < deadline, "{body}");
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
+    let (st, libraries) = http_request(
+        addr,
+        "GET",
+        &format!("/admin/libraries?library={serial}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "{libraries}");
+    assert_eq!(libraries["items"].as_array().unwrap().len(), 1);
+    assert_eq!(libraries["items"][0]["lifecycle_state"], "released");
+    let release_task_path = format!("/admin/library-tasks/{}", body["task_id"].as_str().unwrap());
+    let (st, receipt) = http_request(addr, "GET", &release_task_path, &[], None).await;
+    assert_eq!(st, 200, "{receipt}");
+    assert_eq!(receipt["phase"], "released");
     let acquire_path = format!("/admin/libraries/{serial}/acquisition");
     let (st, target) = http_request(addr, "GET", &acquire_path, &[], None).await;
     assert_eq!(st, 200, "{target}");

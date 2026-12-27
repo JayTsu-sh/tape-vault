@@ -53,15 +53,26 @@ impl Worker {
             reservation::verify_holder(&active.device, owner.claim.reservation())
         };
         let checked = Guard::new_bracketed_read(&active.device, authorize);
-        if poll.pending.is_none() {
-            let barcode = self.monitored_barcode(owner).await?;
-            let sample = capture_sample(&checked, &self.drive)
-                .map_err(|error| unavailable(error.to_string()))?;
-            checked.verify_proof()?;
-            poll.pending = Some((owner.clone(), barcode, sample));
-        } else {
-            checked.verify_proof()?;
+        let mut admission = super::super::executor::DeviceActivityAdmission::begin(control, owner)
+            .await
+            .map_err(catalog)?;
+        admission.set_commands_confirmed(false);
+        let sampled: Result<()> = async {
+            if poll.pending.is_none() {
+                let barcode = self.monitored_barcode(owner).await?;
+                let sample = capture_sample(&checked, &self.drive)
+                    .map_err(|error| unavailable(error.to_string()))?;
+                checked.verify_proof()?;
+                poll.pending = Some((owner.clone(), barcode, sample));
+            } else {
+                checked.verify_proof()?;
+            }
+            Ok(())
         }
+        .await;
+        admission.set_commands_confirmed(active.device.commands_confirmed());
+        drop(admission);
+        sampled?;
         let (owner, barcode, sample) = poll.pending.as_ref().expect("captured TapeAlert");
         if let Err(error) = control
             .catalog
@@ -139,6 +150,7 @@ impl Worker {
         &self,
         owner: &DriveReadOwner,
         permit: &Permission,
+        device: &GuardedTransport,
         tracked: &Tracked<'_>,
         index: Option<ActiveIndexIdentity>,
     ) {
@@ -147,13 +159,23 @@ impl Worker {
         } else {
             None
         };
-        if (index.is_none() && error.is_none())
-            || !permit.allows(owner.claim.round, Phase::Serving)
-            || reservation::verify_holder(tracked, owner.claim.reservation()).is_err()
+        if (index.is_none() && error.is_none()) || !permit.allows(owner.claim.round, Phase::Serving)
         {
             return;
         }
         let control = &self.control;
+        let Ok(mut observation) =
+            super::super::executor::DeviceActivityAdmission::begin(control, owner).await
+        else {
+            return;
+        };
+        observation.set_commands_confirmed(false);
+        let result = reservation::verify_holder(tracked, owner.claim.reservation());
+        observation.set_commands_confirmed(device.commands_confirmed());
+        drop(observation);
+        if result.is_err() {
+            return;
+        }
         let outcome = async {
             let barcode = self.monitored_barcode(owner).await?;
             control
@@ -184,6 +206,7 @@ impl Worker {
         &self,
         owner: &DriveReadOwner,
         permit: &Permission,
+        device: &GuardedTransport,
         tracked: &Tracked<'_>,
         completed: bool,
     ) {
@@ -200,7 +223,8 @@ impl Worker {
                 );
                 return;
             }
-            self.note_tape_io(owner, permit, tracked, None).await;
+            self.note_tape_io(owner, permit, device, tracked, None)
+                .await;
             return;
         }
         let control = &self.control;

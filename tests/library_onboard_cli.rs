@@ -570,3 +570,52 @@ fn unified_acquire_prepares_once_and_replays_the_saved_request() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn release_force_still_displays_replica_impact_and_preserves_busy_rejection() {
+    let dir = std::env::temp_dir().join(format!("tape-295-release-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let request_file = dir.join("release.json");
+    let namespace = Uuid::new_v4();
+    let basis = json!({"namespace":namespace,"previous":null,"replica_scope":"00".repeat(32)});
+    let preview = json!({"serial":"IBM-01","basis":basis,"replicated_pools":[{
+        "id":Uuid::new_v4(),"name":"archive-dual","local_members":["primary"],
+        "other_libraries":["IBM-02"]
+    }]});
+    let (address, requests, server) = serve_sequence(vec![
+        (200, preview.to_string()),
+        (
+            409,
+            json!({"error":"busy","operations":[Uuid::new_v4()]}).to_string(),
+        ),
+    ]);
+    let output = cli(
+        &address,
+        &[
+            "release",
+            "IBM-01",
+            "--force",
+            "--request",
+            request_file.to_str().unwrap(),
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("archive-dual") && stderr.contains("IBM-02") && stderr.contains("busy"),
+        "{stderr}"
+    );
+    server.join().unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests[0].path,
+        "/libraries/IBM-01/admin/library/release-preview"
+    );
+    assert_eq!(requests[1].method, "PUT");
+    assert_eq!(
+        serde_json::from_str::<Value>(&requests[1].body).unwrap()["preview"],
+        basis
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

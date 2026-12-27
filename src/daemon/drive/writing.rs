@@ -864,7 +864,7 @@ impl Worker {
         })?;
         if let Some(index) = outcome {
             checked.verify_proof()?;
-            self.note_tape_io(&owner, permit, &tracked, Some(index))
+            self.note_tape_io(&owner, permit, &active.device, &tracked, Some(index))
                 .await;
             log::info!(
                 "周期 Full/IP 检查点结清 volume={} generation={} force={} elapsed_us={}",
@@ -995,7 +995,7 @@ impl Worker {
         };
         active.pending_deferred_volume = None;
         active.recalled_label = None;
-        self.note_tape_io(&owner, permit, &tracked, Some(settled))
+        self.note_tape_io(&owner, permit, &active.device, &tracked, Some(settled))
             .await;
         log::info!(
             "延迟索引后台结清 volume={} generation={} continuous={} elapsed_us={}",
@@ -1745,6 +1745,7 @@ impl Worker {
             self.note_tape_io(
                 owner,
                 permit,
+                &active.device,
                 &tracked,
                 result.as_ref().ok().map(|(index, _)| *index),
             )

@@ -1,8 +1,33 @@
 use super::*;
+use crate::library_release::{ReleaseBasis, ReleasePreview};
+use crate::managed_catalog::control::replicated_pools;
 use crate::managed_catalog::drive_ownership::{self, Phase, recall};
 
 mod acquire;
 pub(crate) use acquire::{DeviceAcquireEvidence, DeviceAcquireWork};
+
+fn release_basis_key(ns: Uuid, serial: &str, operation: Uuid) -> Vec<u8> {
+    let mut key = receipt_key(ns, serial, operation);
+    key.push(b'p');
+    key
+}
+
+async fn release_preview_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<ReleasePreview> {
+    let previous = read_at(tr, ns, serial, None)
+        .await?
+        .map(|row| row.operation);
+    let (replica_scope, replicated_pools) =
+        replicated_pools::release_impact_at(tr, ns, serial).await?;
+    Ok(ReleasePreview {
+        serial: serial.to_owned(),
+        basis: ReleaseBasis {
+            namespace: ns,
+            previous,
+            replica_scope,
+        },
+        replicated_pools,
+    })
+}
 
 fn activation_key(ns: Uuid, serial: &str) -> Vec<u8> {
     library_prefix(ns, serial, b'4')
@@ -216,11 +241,35 @@ impl ManagedCatalog {
         require_admitting(&tr, ns, serial).await
     }
 
+    pub(crate) async fn preview_drive_ha_release(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+    ) -> Result<ReleasePreview> {
+        let tr = self.db.create_trx()?;
+        let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        if !routing::drive_mode_at(&tr, serial).await? {
+            return Err(CatalogError::Invalid("交还需要逐驱动器模式"));
+        }
+        release_preview_at(&tr, ns, serial).await
+    }
+
     pub(crate) async fn begin_drive_ha_release(
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
         operation: Uuid,
+    ) -> Result<LibraryHandoff> {
+        self.begin_drive_ha_release_with_preview(serial, route, operation, None)
+            .await
+    }
+
+    pub(crate) async fn begin_drive_ha_release_with_preview(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        operation: Uuid,
+        expected: Option<&ReleaseBasis>,
     ) -> Result<LibraryHandoff> {
         self.db
             .run(|tr, _| async move {
@@ -234,13 +283,36 @@ impl ManagedCatalog {
                         }
                         if let Some(saved) = read_at(&tr, ns, serial, Some(operation)).await? {
                             return if saved.release.is_none() {
-                                Ok(saved)
+                                if let Some(expected) = expected
+                                    && load::<ReleaseBasis>(&tr, &release_basis_key(ns, serial, operation))
+                                        .await?.as_ref() != Some(expected)
+                                {
+                                    Err(CatalogError::IdempotencyMismatch)
+                                } else {
+                                    Ok(saved)
+                                }
                             } else {
                                 Err(CatalogError::Invalid("操作 ID 已用于加载"))
                             };
                         }
                         if library_registry::pending_onboard_at(&tr, serial).await?.is_some() {
                             return Err(CatalogError::OnboardPaused);
+                        }
+                        if let Some(current) = read_at(&tr, ns, serial, None).await? {
+                            match current.phase {
+                                LibraryHandoffPhase::Releasing | LibraryHandoffPhase::Acquiring => {
+                                    return Err(CatalogError::LibraryHandoffBusy(vec![current.operation]));
+                                }
+                                LibraryHandoffPhase::Released => {
+                                    return Err(CatalogError::Invalid("带库已经交还"));
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(expected) = expected
+                            && release_preview_at(&tr, ns, serial).await?.basis != *expected
+                        {
+                            return Err(CatalogError::ReleasePreviewChanged);
                         }
                         require_admitting(&tr, ns, serial).await?;
                         // Reacquire verifies a loaded drive using its LTFS volume
@@ -254,7 +326,16 @@ impl ManagedCatalog {
                                 .ok_or(CatalogError::Corrupt("共享 I/E 原操作身份无效"))?;
                             return Err(CatalogError::LibraryHandoffBusy(vec![operation]));
                         }
-                        shared_ie::require_handoff_manifest_at(&tr, ns, serial, operation).await?;
+                        // The original intents and this phase change contend in the
+                        // same FDB transaction. A busy release never closes admission.
+                        require_idle_at(&tr, ns, serial, Some(operation)).await?;
+                        let reads = read_activity::blocking_reads_at(&tr, ns, serial).await?;
+                        if !reads.is_empty() {
+                            return Err(CatalogError::LibraryHandoffBusy(reads));
+                        }
+                        if recall::changer_fencing_at(&tr, ns, serial).await?.is_some() {
+                            return Err(CatalogError::PoolBusy);
+                        }
                         let activation = activation_at(&tr, ns, serial).await?;
                         for drive in activation.devices.iter().filter(|device| *device != serial) {
                             let owner = drive_ownership::current(
@@ -262,10 +343,14 @@ impl ManagedCatalog {
                                 &drive_ownership::owner_key(ns, serial, drive),
                             )
                             .await?;
-                            if owner.is_some_and(|record| {
-                                matches!(record.phase, Phase::UnassignedLoaded | Phase::Fencing { prior_unassigned: true, .. })
-                            }) {
-                                return Err(CatalogError::Invalid("未分池的已装载磁带须先归槽，再交还带库"));
+                            match owner.map(|record| record.phase) {
+                                Some(Phase::UnassignedLoaded) => {
+                                    return Err(CatalogError::Invalid("未分池的已装载磁带须先归槽，再交还带库"));
+                                }
+                                Some(Phase::Fencing { .. } | Phase::Draining { .. }) => {
+                                    return Err(CatalogError::PoolBusy);
+                                }
+                                _ => {}
                             }
                         }
                         let fallback = if let Some(release) = activation.release {
@@ -300,6 +385,9 @@ impl ManagedCatalog {
                         };
                         crate::managed_catalog::control::library_observations::invalidate_element_placements(&tr, ns, serial);
                         save(&tr, &original);
+                        if let Some(expected) = expected {
+                            write(&tr, &release_basis_key(ns, serial, operation), expected)?;
+                        }
                         Ok(original)
                     }
                     .await,

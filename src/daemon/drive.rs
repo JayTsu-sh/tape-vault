@@ -66,6 +66,7 @@ pub struct DriveHandle {
     pub(super) library: String,
     pub(super) drive: String,
     pub(super) context: Arc<RuntimeContext>,
+    pub(super) read_control: Option<DeviceCatalog>,
 }
 
 /// `open` 只打开本节点经核验的目标驱动器 LUN。
@@ -136,6 +137,7 @@ pub fn spawn_drive_actor_with_handle(
         library: control.serial.clone(),
         drive: drive.clone(),
         context: context.clone(),
+        read_control: Some(control.clone()),
     };
     let runtime = LibraryRuntime {
         id: scope.clone(),
@@ -2053,6 +2055,7 @@ impl Worker {
                     }
                 }
                 ExecRequest::FdbStreamLoaded {
+                    mut admission,
                     target,
                     owner,
                     request,
@@ -2080,6 +2083,18 @@ impl Worker {
                             .begin_device_activity(round)
                             .map_err(|e| ReadError::Busy(e.to_string()))?;
                         let expected = drive.owner.clone().expect("verified owner");
+                        if admission.is_none() {
+                            admission = Some(
+                                runtime
+                                    .block_on(super::executor::DeviceActivityAdmission::begin(
+                                        &self.control,
+                                        &expected,
+                                    ))
+                                    .map_err(|error| ReadError::Busy(error.to_string()))?,
+                            );
+                        }
+                        let active_admission = admission.as_mut().expect("admitted read");
+                        active_admission.set_commands_confirmed(false);
                         let read_start = drive.device.session_epoch();
                         let mut saved = drive.read_session.take();
                         let label = drive.recalled_label.take();
@@ -2118,6 +2133,7 @@ impl Worker {
                                 self.note_catalog_read(
                                     &expected,
                                     permit,
+                                    &drive.device,
                                     &tracked,
                                     matches!(result, Ok(true)),
                                 )
@@ -2131,6 +2147,8 @@ impl Worker {
                             self.control.route,
                             matches!(&result, Ok(true)),
                         );
+                        active_admission.set_commands_confirmed(drive.device.commands_confirmed());
+                        drop(admission.take());
                         result.map_err(|error| match error {
                             TapeError::Io(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
                                 ReadError::Failed(error.to_string())
@@ -2191,6 +2209,7 @@ impl Worker {
                     }
                 }
                 ExecRequest::ReadLoadedDrive {
+                    mut admission,
                     round,
                     volume,
                     target,
@@ -2211,6 +2230,18 @@ impl Worker {
                         let _activity = permit
                             .begin_device_activity(round)
                             .map_err(|e| ReadError::Busy(e.to_string()))?;
+                        if admission.is_none() {
+                            admission = Some(
+                                runtime
+                                    .block_on(super::executor::DeviceActivityAdmission::begin(
+                                        &self.control,
+                                        &owner,
+                                    ))
+                                    .map_err(|error| ReadError::Busy(error.to_string()))?,
+                            );
+                        }
+                        let active_admission = admission.as_mut().expect("admitted read");
+                        active_admission.set_commands_confirmed(false);
                         let read_start = drive.device.session_epoch();
                         let mut saved = drive.read_session.take();
                         let label = drive.recalled_label.take();
@@ -2239,6 +2270,7 @@ impl Worker {
                             self.note_catalog_read(
                                 &owner,
                                 permit,
+                                &drive.device,
                                 &tracked,
                                 matches!(result, Ok(Some(_))),
                             )
@@ -2251,6 +2283,8 @@ impl Worker {
                             self.control.route,
                             matches!(&result, Ok(Some(_))),
                         );
+                        active_admission.set_commands_confirmed(drive.device.commands_confirmed());
+                        drop(admission.take());
                         result
                             .map_err(|error| match error {
                                 TapeError::LocalCapacity { .. } | TapeError::LocalSpace { .. } => {

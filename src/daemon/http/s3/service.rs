@@ -1534,6 +1534,7 @@ async fn get(
         };
         let streamed = crate::daemon::http::drive_download::stream_loaded_content(
             &drive.context,
+            drive.read_control.as_ref(),
             owner,
             crate::daemon::executor::LoadedRead::File {
                 path: path.into(),
@@ -1554,6 +1555,7 @@ async fn get(
                 ReadDestination::Loaded(drive, owner) => {
                     crate::daemon::http::drive_download::read_loaded_content(
                         drive.context.clone(),
+                        drive.read_control.as_ref(),
                         owner.clone(),
                         crate::daemon::executor::LoadedRead::File {
                             path: path.into(),
@@ -2119,6 +2121,7 @@ mod tests {
                     library: format!("UNRELATED-{}", i / 64),
                     drive: format!("DRIVE-{i}"),
                     context: s.gateway.clone(),
+                    read_control: None,
                 })
                 .collect();
             unattached.registry = http::DynamicLibraryRegistry::from_static(

@@ -677,16 +677,14 @@ impl Worker {
         active.inventory_due = Instant::now() + INVENTORY_RPC_BUDGET;
         let claim = active.claim;
         let control = &self.control;
-        let authorized = tokio::time::timeout_at(
+        let admission = tokio::time::timeout_at(
             self.inventory_deadline(permit, claim.round)?,
-            control
-                .catalog
-                .can_observe_changer_inventory(&control.serial, control.route, claim),
+            super::executor::DeviceActivityAdmission::begin_inventory(control, claim),
         )
         .await
         .map_err(|_| unavailable("机械手库存准入查询超时"))?
         .map_err(catalog)?;
-        if !authorized {
+        let Some(mut admission) = admission else {
             active.pending_inventory = None;
             active.inventory_due = Instant::now()
                 + if active.onboarding_confirmed {
@@ -695,7 +693,7 @@ impl Worker {
                     Duration::from_secs(1)
                 };
             return Ok(());
-        }
+        };
         if let Some(sample) = &active.pending_inventory
             && !sample.observation["observed_at"]
                 .as_str()
@@ -733,7 +731,10 @@ impl Worker {
                         != Some(placements.inventory_revision)
                 })
         {
-            match self.capture_inventory(active, permit) {
+            admission.set_commands_confirmed(false);
+            let sample = self.capture_inventory(active, permit);
+            admission.set_commands_confirmed(active.device.commands_confirmed());
+            match sample {
                 Ok(sample) => active.pending_inventory = Some(sample),
                 Err(error) => {
                     if !is_superseded_round_error(&error) {
@@ -758,8 +759,12 @@ impl Worker {
                 }
             }
         } else {
-            reservation::verify_holder(&active.device, claim.reservation())?;
+            admission.set_commands_confirmed(false);
+            let held = reservation::verify_holder(&active.device, claim.reservation());
+            admission.set_commands_confirmed(active.device.commands_confirmed());
+            held?;
         }
+        drop(admission);
         let sample = active
             .pending_inventory
             .as_ref()
@@ -2130,14 +2135,18 @@ mod onboard_tests {
                 .unwrap()
         );
         let release = Uuid::new_v4();
-        catalog
-            .begin_drive_ha_release(&serial, route, release)
-            .await
-            .unwrap();
         assert!(matches!(
-            catalog.drive_release_work(&serial, route, &serial, Some(claim)).await,
-            Err(CatalogError::LibraryHandoffBusy(ids)) if ids.contains(&moving.id)
+            catalog.begin_drive_ha_release(&serial, route, release).await,
+            Err(error) if matches!(error.domain(), CatalogError::LibraryHandoffBusy(ids) if ids.contains(&moving.id))
         ));
+        assert!(
+            catalog
+                .library_handoff(&serial, route, Some(release))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        catalog.drive_ha_admitting(&serial, route).await.unwrap();
 
         permit.close(1);
         worker.node = 2;
@@ -2152,17 +2161,6 @@ mod onboard_tests {
                 .unwrap()
         );
         assert!(permit.renew(2, Phase::Serving, deadline));
-        assert!(matches!(
-            catalog.drive_ha_admitting(&serial, route).await,
-            Err(CatalogError::OwnerFenced)
-        ));
-
-        assert!(
-            !catalog
-                .can_observe_changer_inventory(&serial, route, successor.claim)
-                .await
-                .unwrap()
-        );
         worker.tick(&mut successor, &permit).await.unwrap();
         assert_eq!(devices.move_commands(), 1);
         let moved = catalog
@@ -2188,6 +2186,34 @@ mod onboard_tests {
                     volume,
                 },
             )
+            .await
+            .unwrap();
+
+        let observation = catalog
+            .begin_changer_inventory_observation(&serial, route, successor.claim)
+            .await
+            .unwrap()
+            .expect("当前机械手允许后台库存读取");
+        let rejected = catalog
+            .begin_drive_ha_release(&serial, route, release)
+            .await;
+        assert!(
+            matches!(&rejected, Err(error) if matches!(error.domain(), CatalogError::LibraryHandoffBusy(_))),
+            "{rejected:?}"
+        );
+        assert!(
+            catalog
+                .library_handoff(&serial, route, Some(release))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        catalog
+            .finish_release_read_activity(&observation)
+            .await
+            .unwrap();
+        catalog
+            .begin_drive_ha_release(&serial, route, release)
             .await
             .unwrap();
 
