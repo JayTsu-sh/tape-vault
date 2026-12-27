@@ -2401,6 +2401,11 @@ impl<'a> LtfsVolume<'a> {
     #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
     fn persist_shared_body_append(&mut self, witness: &mut SharedBodyEnd) -> Result<()> {
         self.require_deferred_append_writable(witness.reservation)?;
+        self.persist_verified_shared_body(witness)
+    }
+
+    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    fn persist_verified_shared_body(&mut self, witness: &mut SharedBodyEnd) -> Result<()> {
         if !self.dirty
             || self.reservation_guard != Some(witness.reservation)
             || self.p1_write_head != witness.end_block
@@ -5562,7 +5567,7 @@ impl<'a> LtfsVolume<'a> {
                 execution,
                 guarded_handle,
             };
-            self.write_verified_shared_body(packed, witness)
+            self.write_verified_shared_body(packed, witness, Self::persist_shared_body_append)
         })();
         if let Err(error) = &result {
             self.freeze_after_commit_failure("shared_records", error);
@@ -5575,6 +5580,7 @@ impl<'a> LtfsVolume<'a> {
         &mut self,
         packed: &crate::managed_catalog::shared_records::PackedSharedRecords,
         mut witness: SharedBodyEnd,
+        persist: fn(&mut Self, &mut SharedBodyEnd) -> Result<()>,
     ) -> Result<SharedBodyEnd> {
         let plan = packed.plan();
         for member in plan.members() {
@@ -5608,7 +5614,7 @@ impl<'a> LtfsVolume<'a> {
         self.p1_write_head = plan.end_block();
         self.drive.deferred_position(1, plan.end_block())?;
         witness.check(self.device)?;
-        self.persist_shared_body_append(&mut witness)?;
+        persist(self, &mut witness)?;
         self.drive.deferred_position(1, plan.end_block())?;
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, plan.reservation())?;
         witness.check(self.device)?;
@@ -5709,12 +5715,67 @@ impl<'a> LtfsVolume<'a> {
                 execution: Some(guard.execution),
                 guarded_handle: Some(guard.handle),
             };
-            self.write_verified_shared_body(packed, witness)
+            self.write_verified_shared_body(packed, witness, Self::persist_shared_body_append)
         })();
         if let Err(error) = &result {
             self.freeze_after_commit_failure("deferred_shared_records", error);
         }
         result
+    }
+
+    /// Append only the terminal mixed shared group after the exact ordinary
+    /// published frontier and the separate durable mixed issue claim.
+    #[cfg(all(feature = "fdb", test))]
+    pub(crate) fn append_mixed_shared_records(
+        &mut self,
+        issued: crate::managed_catalog::shared_records::IssuedMixedSharedRecords<'_>,
+        guard: &DeferredSharedIssueGuard<'_>,
+    ) -> Result<SharedBodyEnd> {
+        let (prior, packed) = issued.parts();
+        let plan = packed.plan();
+        guard.check()?;
+        let start = self.next_deferred_body_start(prior)?;
+        if !std::ptr::eq(self.device, guard.device)
+            || start.reservation != plan.reservation()
+            || crate::managed_catalog::ActiveIndexIdentity::from(start.index) != plan.index()
+            || start.partition != plan.partition()
+            || start.block != plan.start_block()
+            || start.block_size as usize != crate::tape::commands::BATCH_RECORD_BYTES
+        {
+            return Err(TapeError::ReadIntegrity("混合共享原连续带位或执行权不同"));
+        }
+        for member in plan.members() {
+            let path = member
+                .intent()
+                .ltfs_path()
+                .map_err(|e| TapeError::Catalog(e.to_string()))?;
+            let (parent, _) = path
+                .rsplit_once('/')
+                .ok_or(TapeError::ReadIntegrity("混合共享原父目录缺失"))?;
+            if self.index.find_directory(parent).is_none()
+                || self.working.find_file(&path).is_some()
+            {
+                return Err(TapeError::ReadIntegrity("混合共享只允许已有父目录的新文件"));
+            }
+        }
+        crate::scsi::reservation::verify_holder_without_ua_retry(guard, plan.reservation())?;
+        let drive = TapeDrive::new(guard);
+        drive.deferred_locate(1, None)?;
+        drive.deferred_position(1, plan.start_block())?;
+        crate::scsi::reservation::verify_holder_without_ua_retry(guard, plan.reservation())?;
+        guard.check()?;
+        let witness = SharedBodyEnd {
+            reservation: plan.reservation(),
+            end_block: plan.end_block(),
+            session: Some(guard.session.get()),
+            medium: Some(guard.medium),
+            execution: Some(guard.execution),
+            guarded_handle: Some(guard.handle),
+        };
+        // The earlier ordinary state remains immutable and intentionally
+        // becomes stale during these writes. Only this one consumed mixed
+        // issue may invoke the strict witness-based shared barrier.
+        self.write_verified_shared_body(packed, witness, Self::persist_verified_shared_body)
     }
 
     /// Verify every original shared physical record, including padding, once
@@ -6020,6 +6081,16 @@ impl<'a> LtfsVolume<'a> {
         &self,
         mut end: SharedBodyEnd,
     ) -> Result<[u8; 32]> {
+        self.verify_mixed_shared_body_end(&mut end)
+    }
+
+    #[cfg(all(feature = "fdb", test))]
+    pub(crate) fn require_mixed_shared_body_witness(&self, end: &SharedBodyEnd) -> Result<()> {
+        end.check(self.device)
+    }
+
+    #[cfg(all(feature = "fdb", test))]
+    pub(crate) fn verify_mixed_shared_body_end(&self, end: &mut SharedBodyEnd) -> Result<[u8; 32]> {
         end.check(self.device)?;
         let _lane = self.device.pin_guarded_lane(end.guarded_handle)?;
         if self.reservation_guard != Some(end.reservation)

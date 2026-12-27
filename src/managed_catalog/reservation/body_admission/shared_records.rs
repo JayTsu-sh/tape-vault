@@ -16,6 +16,8 @@ pub(in crate::managed_catalog) use deferred_checkpoint::{
     SharedCheckpointTransport, require_shared_history_plan_at, shared_history_description_at,
 };
 #[cfg(test)]
+pub(crate) use mixed::IssuedMixedSharedRecords;
+#[cfg(test)]
 mod deferred_publish;
 use super::*;
 use crate::error::{Result as TapeResult, TapeError};
@@ -182,6 +184,11 @@ impl SharedRecordPlan {
             return Err(invalid());
         }
         Ok(plan)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn partition(&self) -> char {
+        self.partition
     }
 
     pub(crate) fn start_block(&self) -> u64 {

@@ -1,5 +1,6 @@
-//! Isolated admission-only mixed frontier. The old live frontier and admission
-//! decoders independently refuse this format. No mixed WRITE authority exists.
+//! Isolated mixed frontier. The old live frontier and admission decoders
+//! independently refuse this format. A separate one-shot mixed issue is
+//! required before mutating the shared tail.
 use super::*;
 use durable::MixedOrdinary;
 
@@ -214,6 +215,15 @@ impl MixedReservation {
         )
     }
 
+    async fn require_exact_at(&self, tr: &Transaction) -> Result<Vec<u8>> {
+        let claims = self.claims_at(tr, true).await?;
+        let expected = self.envelope(claims);
+        if tr.get(&self.live_key(), false).await?.as_deref() != Some(expected.as_slice()) {
+            return Err(CatalogError::PoolBusy);
+        }
+        Ok(expected)
+    }
+
     fn cancelled_value(leader: &ActiveFileIntent, shared: &DeferredSharedReservation) -> Vec<u8> {
         let proof = Sha256::new()
             .chain_update(b"tape-rs/mixed-frontier-cancelled/1")
@@ -245,7 +255,7 @@ async fn require_independent_member_at(tr: &Transaction, intent: &ActiveFileInte
     Ok(())
 }
 
-async fn require_no_execution_at(
+async fn require_body_only_scope_at(
     tr: &Transaction,
     shared: &DeferredSharedReservation,
 ) -> Result<()> {
@@ -253,9 +263,7 @@ async fn require_no_execution_at(
         return Err(CatalogError::PoolBusy);
     }
     for phase in [
-        b"issued/".as_slice(),
-        b"body/",
-        b"published/",
+        b"published/".as_slice(),
         b"checkpoint/",
         b"checkpoint-issued/",
         b"settled/",
@@ -265,7 +273,6 @@ async fn require_no_execution_at(
             return Err(CatalogError::PoolBusy);
         }
     }
-    deferred_debt::Debt::require_absent_at(tr, shared).await?;
     for member in shared.plan().members() {
         let intent = member.intent();
         let stub = receipt_stub(intent);
@@ -312,8 +319,26 @@ async fn require_no_execution_at(
     Ok(())
 }
 
-async fn require_unissued_at(tr: &Transaction, shared: &DeferredSharedReservation) -> Result<()> {
-    require_no_execution_at(tr, shared).await?;
+async fn require_no_execution_at(
+    tr: &Transaction,
+    shared: &DeferredSharedReservation,
+) -> Result<()> {
+    require_body_only_scope_at(tr, shared).await?;
+    if tr
+        .get(&shared.phase_key(b"issued/"), false)
+        .await?
+        .is_some()
+        || tr.get(&shared.phase_key(b"body/"), false).await?.is_some()
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    deferred_debt::Debt::require_absent_at(tr, shared).await
+}
+
+async fn require_unpublished_at(
+    tr: &Transaction,
+    shared: &DeferredSharedReservation,
+) -> Result<()> {
     for member in shared.plan().members() {
         let intent = member.intent();
         if tr
@@ -328,6 +353,11 @@ async fn require_unissued_at(tr: &Transaction, shared: &DeferredSharedReservatio
         }
     }
     Ok(())
+}
+
+async fn require_unissued_at(tr: &Transaction, shared: &DeferredSharedReservation) -> Result<()> {
+    require_no_execution_at(tr, shared).await?;
+    require_unpublished_at(tr, shared).await
 }
 
 impl ManagedCatalog {
@@ -547,5 +577,258 @@ impl ManagedCatalog {
         tr.set(&cancelled, &value);
         tr.commit().await.map_err(foundationdb::FdbError::from)?;
         Ok(())
+    }
+}
+
+/// The separate mixed issue token can only be minted after the exact SDI2
+/// transaction commits. It carries the original published ordinary prefix.
+pub(crate) struct IssuedMixedSharedRecords<'a> {
+    prior: &'a PublishedDeferredGroup,
+    packed: &'a PackedSharedRecords,
+}
+
+impl<'a> IssuedMixedSharedRecords<'a> {
+    pub(crate) fn parts(self) -> (&'a PublishedDeferredGroup, &'a PackedSharedRecords) {
+        (self.prior, self.packed)
+    }
+}
+
+fn mixed_issue_value(reservation: &MixedReservation, envelope: &[u8], guard: [u8; 32]) -> Vec<u8> {
+    let mut raw = [
+        b"SDI2".as_slice(),
+        &reservation.shared.fingerprint(),
+        Sha256::digest(envelope).as_slice(),
+        &guard,
+    ]
+    .concat();
+    let seal = Sha256::new()
+        .chain_update(b"tape-rs/mixed-shared-issue/2")
+        .chain_update(reservation.shared.phase_key(b"issued/"))
+        .chain_update(&raw)
+        .finalize();
+    raw.extend_from_slice(&seal);
+    raw
+}
+
+async fn require_mixed_issued_at(
+    tr: &Transaction,
+    reservation: &MixedReservation,
+) -> Result<Vec<u8>> {
+    let envelope = reservation.require_exact_at(tr).await?;
+    let shared = &reservation.shared;
+    require_body_only_scope_at(tr, shared).await?;
+    require_unpublished_at(tr, shared).await?;
+    if tr
+        .get(&shared.phase_key(b"cancelled/"), false)
+        .await?
+        .is_some()
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    let issued = tr
+        .get(&shared.phase_key(b"issued/"), false)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    if issued.len() != 132
+        || issued[68..100] == [0; 32]
+        || issued.as_ref()
+            != mixed_issue_value(
+                reservation,
+                &envelope,
+                issued[68..100]
+                    .try_into()
+                    .expect("checked mixed issue length"),
+            )
+    {
+        return Err(CatalogError::Corrupt("混合共享原发令证明不同"));
+    }
+    Ok(issued.to_vec())
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn append_mixed_shared_body(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        prior: &PublishedDeferredGroup,
+        packed: &PackedSharedRecords,
+    ) -> TapeResult<DeferredSharedBodyProof> {
+        self.fixture_append_mixed_with_hooks(volume, prior, packed, async { Ok(()) }, || Ok(()))
+            .await
+    }
+
+    pub(crate) async fn fixture_append_mixed_with_hooks(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        prior: &PublishedDeferredGroup,
+        packed: &PackedSharedRecords,
+        after_issue: impl std::future::Future<Output = TapeResult<()>>,
+        after_registration: impl FnOnce() -> TapeResult<()>,
+    ) -> TapeResult<DeferredSharedBodyProof> {
+        let catalog = |error: CatalogError| TapeError::Catalog(error.to_string());
+        let pending = DeferredSharedReservation::new(packed).map_err(catalog)?;
+        let result = async {
+            let guard = volume.deferred_shared_issue_guard()?;
+            let start = volume.next_deferred_body_start(prior)?;
+            let plan = packed.plan();
+            if ActiveIndexIdentity::from(start.index) != plan.index()
+                || start.block != plan.start_block()
+                || start.partition != plan.partition()
+                || start.reservation != plan.reservation()
+                || start.block_size as usize != BATCH_RECORD_BYTES
+            {
+                return Err(TapeError::ReadIntegrity("混合共享原连续带位不同"));
+            }
+            let base = volume.staged_index().clone();
+            let issue_key = pending.phase_key(b"issued/");
+            let body_key = pending.phase_key(b"body/");
+            let issue = {
+                let tr = self
+                    .db
+                    .create_trx()
+                    .map_err(CatalogError::from)
+                    .map_err(catalog)?;
+                let original = MixedReservation::load_at(
+                    &tr,
+                    prior.leader(),
+                    DeferredSharedReservation::new(packed).map_err(catalog)?,
+                )
+                .await
+                .map_err(catalog)?;
+                if original.ordinary.published != *prior {
+                    return Err(catalog(CatalogError::PoolBusy));
+                }
+                let envelope = original.require_exact_at(&tr).await.map_err(catalog)?;
+                require_unissued_at(&tr, &pending).await.map_err(catalog)?;
+                if tr
+                    .get(&pending.phase_key(b"cancelled/"), false)
+                    .await
+                    .map_err(CatalogError::from)
+                    .map_err(catalog)?
+                    .is_some()
+                {
+                    return Err(catalog(CatalogError::PoolBusy));
+                }
+                let issue = mixed_issue_value(&original, &envelope, guard.fingerprint());
+                guard.check()?;
+                tr.set(&issue_key, &issue);
+                tr.commit()
+                    .await
+                    .map_err(foundationdb::FdbError::from)
+                    .map_err(CatalogError::from)
+                    .map_err(catalog)?;
+                issue
+            };
+            after_issue.await?;
+            // Recheck the exact committed issue and live owner after the
+            // durable claim, before any tape command is issued.
+            {
+                let tr = self
+                    .db
+                    .create_trx()
+                    .map_err(CatalogError::from)
+                    .map_err(catalog)?;
+                let original = MixedReservation::load_at(
+                    &tr,
+                    prior.leader(),
+                    DeferredSharedReservation::new(packed).map_err(catalog)?,
+                )
+                .await
+                .map_err(catalog)?;
+                if original.ordinary.published != *prior
+                    || require_mixed_issued_at(&tr, &original)
+                        .await
+                        .map_err(catalog)?
+                        != issue
+                    || tr
+                        .get(&body_key, false)
+                        .await
+                        .map_err(CatalogError::from)
+                        .map_err(catalog)?
+                        .is_some()
+                {
+                    return Err(catalog(CatalogError::PoolBusy));
+                }
+                deferred_debt::Debt::require_absent_at(&tr, &pending)
+                    .await
+                    .map_err(catalog)?;
+                guard.check()?;
+            }
+            let mut end = volume
+                .append_mixed_shared_records(IssuedMixedSharedRecords { prior, packed }, &guard)?;
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            let original = MixedReservation::load_at(
+                &tr,
+                prior.leader(),
+                DeferredSharedReservation::new(packed).map_err(catalog)?,
+            )
+            .await
+            .map_err(catalog)?;
+            if original.ordinary.published != *prior
+                || require_mixed_issued_at(&tr, &original)
+                    .await
+                    .map_err(catalog)?
+                    != issue
+                || tr
+                    .get(&body_key, false)
+                    .await
+                    .map_err(CatalogError::from)
+                    .map_err(catalog)?
+                    .is_some()
+            {
+                return Err(catalog(CatalogError::PoolBusy));
+            }
+            let mut proof = DeferredSharedBodyProof {
+                original: pending.fingerprint(),
+                issued: Sha256::digest(&issue).into(),
+                device: volume.verify_mixed_shared_body_end(&mut end)?,
+                debt: [0; 32],
+            };
+            let debt = deferred_debt::Debt::capture(&pending, &proof, &base, volume.staged_index())
+                .map_err(catalog)?;
+            proof.debt = debt.fingerprint();
+            debt.store_at(&tr, &pending).await.map_err(catalog)?;
+            tr.set(&body_key, &proof.encode());
+            volume.require_mixed_shared_body_witness(&end)?;
+            tr.commit()
+                .await
+                .map_err(foundationdb::FdbError::from)
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            after_registration()?;
+            volume.require_mixed_shared_body_witness(&end)?;
+            Ok(proof)
+        }
+        .await;
+        // Unknown issue, body response, or registration never opens a third
+        // append or the ordinary-prefix checkpoint path.
+        volume.retain_deferred_body_attempt(pending.plan().reservation());
+        result
+    }
+
+    pub(crate) async fn mixed_shared_body_proof(
+        &self,
+        leader: &ActiveFileIntent,
+        packed: &PackedSharedRecords,
+    ) -> Result<Option<DeferredSharedBodyProof>> {
+        let tr = self.db.create_trx()?;
+        let original =
+            MixedReservation::load_at(&tr, leader, DeferredSharedReservation::new(packed)?).await?;
+        let shared = &original.shared;
+        let issue = require_mixed_issued_at(&tr, &original).await?;
+        let Some(raw) = tr.get(&shared.phase_key(b"body/"), false).await? else {
+            deferred_debt::Debt::require_absent_at(&tr, shared).await?;
+            return Ok(None);
+        };
+        let proof = DeferredSharedBodyProof::decode(shared, &issue, &raw)?;
+        let debt = deferred_debt::Debt::load_at(&tr, shared, &proof).await?;
+        if debt.base_view()? != original.ordinary.published.after_view() {
+            return Err(CatalogError::Corrupt("混合共享目录原前沿不同"));
+        }
+        debt.prepared_members(shared, &proof)?;
+        Ok(Some(proof))
     }
 }
