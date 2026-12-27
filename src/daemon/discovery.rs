@@ -219,6 +219,10 @@ pub struct VisibleChangerPath {
     pub serial: Option<String>,
     #[serde(default)]
     pub serial_conflict: bool,
+    // An invalidated hint with no sysfs serial is repairable only by a fresh
+    // active probe of this exact local identity.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub serial_invalidated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<SgPathIdentity>,
     pub vendor: String,
@@ -232,7 +236,7 @@ pub type ChangerSerialHints = BTreeMap<String, (SgPathIdentity, Option<String>)>
 
 impl VisibleChangerPath {
     pub(crate) fn reconcile_serial(&mut self, hints: &ChangerSerialHints) {
-        if self.serial_conflict {
+        if self.serial_conflict && !self.serial_invalidated {
             return;
         }
         let Some((_, verified)) = hints
@@ -241,6 +245,7 @@ impl VisibleChangerPath {
         else {
             return;
         };
+        self.serial_invalidated = verified.is_none() && self.serial.is_none();
         self.serial_conflict = verified.is_none()
             || self
                 .serial
@@ -2229,6 +2234,7 @@ fn visible_changer_paths(
             .unwrap_or_else(|error| error.into_inner())
             .get(&device_path, &identity);
         let cached_serial = sysfs_device_unit_serial(device);
+        let serial_invalidated = verified_serial == Some(None) && cached_serial.is_none();
         let serial_conflict = verified_serial.as_ref().is_some_and(|verified| {
             verified.is_none()
                 || cached_serial
@@ -2252,6 +2258,7 @@ fn visible_changer_paths(
                 device_path: device_path.display().to_string(),
                 serial,
                 serial_conflict,
+                serial_invalidated,
                 vendor,
                 product,
                 fc_target_port: identity.wwpn.clone().ok().flatten(),
@@ -3383,13 +3390,25 @@ mod tests {
         let conflicted = visible_changer_paths(&root, &hints, None).unwrap();
 
         std::fs::remove_file(vpd).unwrap();
-        hints.get_mut().unwrap().remember(sg, identity, None);
+        hints
+            .get_mut()
+            .unwrap()
+            .remember(sg, identity.clone(), None);
         let invalidated = visible_changer_paths(&root, &hints, None).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(conflicted[0].serial, None);
         assert!(conflicted[0].serial_conflict);
         assert_eq!(invalidated[0].serial, None);
         assert!(invalidated[0].serial_conflict);
+        let fresh = BTreeMap::from([("/dev/sg7".into(), (identity, Some("QTM-A".into())))]);
+        let mut restored = invalidated[0].clone();
+        restored.reconcile_serial(&fresh);
+        assert_eq!(restored.serial.as_deref(), Some("QTM-A"));
+        assert!(!restored.serial_conflict);
+        let mut hard_conflict = conflicted[0].clone();
+        hard_conflict.reconcile_serial(&fresh);
+        assert!(hard_conflict.serial_conflict);
+        assert_eq!(hard_conflict.serial, None);
     }
 
     #[cfg(feature = "fdb")]
