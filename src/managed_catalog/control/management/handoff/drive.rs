@@ -6,6 +6,7 @@ use crate::managed_catalog::drive_ownership::{self, Phase, recall};
 mod acquire;
 mod media;
 pub(crate) use acquire::{DeviceAcquireEvidence, DeviceAcquireWork};
+pub(in crate::managed_catalog) use media::release_checkpoint_scoped_at;
 
 fn release_basis_key(ns: Uuid, serial: &str, operation: Uuid) -> Vec<u8> {
     let mut key = receipt_key(ns, serial, operation);

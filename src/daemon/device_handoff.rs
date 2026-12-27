@@ -1009,6 +1009,7 @@ pub(super) async fn poll_release(
     control: &DeviceCatalog,
     serial: &str,
     active: Option<(DeviceClaim, &dyn ScsiTransport)>,
+    spool_dir: Option<&std::path::Path>,
     open: &(dyn Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync),
 ) -> Result<bool> {
     let Some((operation, work)) = tokio::time::timeout(
@@ -1064,11 +1065,17 @@ pub(super) async fn poll_release(
                     sha256: expected.sha256,
                     incremental: expected.incremental,
                 };
+                let mut budget = crate::ltfs::recovery::RecoveryBudget::default();
+                budget.max_index_bytes = budget
+                    .max_index_bytes
+                    .min(usize::try_from(control.storage.index_bytes).unwrap_or(usize::MAX));
+                budget.index_scratch.directory = spool_dir
+                    .ok_or_else(|| TapeError::NotReady("交还核验缺少驱动器索引工作目录".into()))?
+                    .to_path_buf();
+                budget.index_scratch.max_bytes = control.storage.index_bytes;
+                budget.index_scratch.headroom_bytes = control.storage.headroom_bytes;
                 let proof = crate::ltfs::recovery::verify_dp_ip_head_with_evidence(
-                    &drive,
-                    &label,
-                    construct,
-                    &Default::default(),
+                    &drive, &label, construct, &budget,
                 )?;
                 if proof.full_dp_eod != Some(proof.dp_eod)
                     || proof.ip_generation != Some(expected.generation)
@@ -1178,6 +1185,7 @@ fn inspect_release_inventory(
         return Err(TapeError::NotReady("交还要求完整的机械手库存观测".into()));
     }
     let mut observed = std::collections::BTreeMap::new();
+    let mut barcodes = std::collections::BTreeSet::new();
     for row in snapshot
         .rows
         .iter()
@@ -1196,7 +1204,13 @@ fn inspect_release_inventory(
         } else {
             None
         };
-        if row.exception || row.disabled || observed.insert(id.to_owned(), barcode).is_some() {
+        if row.exception
+            || row.disabled
+            || barcode
+                .as_ref()
+                .is_some_and(|tag| !barcodes.insert(tag.clone()))
+            || observed.insert(id.to_owned(), barcode).is_some()
+        {
             return Err(TapeError::NotReady("交还库存存在异常或重复驱动器".into()));
         }
     }

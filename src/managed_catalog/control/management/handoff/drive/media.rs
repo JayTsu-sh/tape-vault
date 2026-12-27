@@ -213,6 +213,33 @@ async fn active_at(
     Ok((ns, row))
 }
 
+pub(in crate::managed_catalog) async fn release_checkpoint_scoped_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    volume: Uuid,
+) -> Result<bool> {
+    let Some(row) = read_at(tr, ns, serial, None)
+        .await?
+        .filter(|row| row.phase == LibraryHandoffPhase::Releasing)
+    else {
+        return Ok(true);
+    };
+    let Some(scope) = load::<Scope>(tr, &key(ns, serial, row.operation)).await? else {
+        return Ok(false);
+    };
+    if !row.media_proof_required
+        || recall::settled_release_claim(tr, ns, serial).await? != Some(scope.changer)
+    {
+        return Ok(false);
+    }
+    Ok(scope.slots.values().any(|slot| {
+        slot.loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.volume == volume)
+    }))
+}
+
 impl ManagedCatalog {
     pub(crate) async fn release_media_needs_checkpoint(
         &self,

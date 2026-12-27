@@ -1487,6 +1487,7 @@ impl Worker {
                     &self.control,
                     &self.control.serial,
                     held,
+                    None,
                     open.as_ref(),
                 )) {
                     Ok(true) => {
@@ -2246,6 +2247,7 @@ mod onboard_tests {
                 &worker.control,
                 &serial,
                 Some((successor.claim, &successor.device)),
+                None,
                 &open(2),
             )
             .await
@@ -2257,6 +2259,7 @@ mod onboard_tests {
                 &worker.control,
                 &serial,
                 Some((successor.claim, &successor.device)),
+                None,
                 &open(2),
             )
             .await
@@ -2271,6 +2274,7 @@ mod onboard_tests {
                     &worker.control,
                     &drive,
                     Some((claim, &data_lun)),
+                    Some(std::env::temp_dir().as_path()),
                     &open_drive,
                 )
                 .await
@@ -2285,6 +2289,7 @@ mod onboard_tests {
                 &worker.control,
                 &drive,
                 Some((claim, &data_lun)),
+                Some(std::env::temp_dir().as_path()),
                 &open_drive,
             )
             .await
@@ -2296,6 +2301,7 @@ mod onboard_tests {
                 &worker.control,
                 &serial,
                 Some((successor.claim, &successor.device)),
+                None,
                 &open(2),
             )
             .await
@@ -2306,6 +2312,7 @@ mod onboard_tests {
                 &worker.control,
                 &drive,
                 Some((claim, &data_lun)),
+                Some(std::env::temp_dir().as_path()),
                 &open_drive
             )
             .await

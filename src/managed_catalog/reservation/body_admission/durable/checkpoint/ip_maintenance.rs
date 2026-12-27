@@ -354,6 +354,13 @@ async fn context_at(
         return Ok(None);
     };
     control::management::handoff::drive::require_unsealed(tr, namespace, serial).await?;
+    if !control::management::handoff::drive::release_checkpoint_scoped_at(
+        tr, namespace, serial, volume,
+    )
+    .await?
+    {
+        return Ok(None);
+    }
     let (scan, observed) = active_volume::observed_at(tr, serial, volume).await?;
     let (history, original) = original_at(tr, base).await?;
     let stored = pending

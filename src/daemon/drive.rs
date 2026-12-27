@@ -1534,6 +1534,7 @@ impl Worker {
                     &self.control,
                     &self.drive,
                     held,
+                    Some(self.files.spool_dir()),
                     open.as_ref(),
                 )) {
                     Ok(true) => {
