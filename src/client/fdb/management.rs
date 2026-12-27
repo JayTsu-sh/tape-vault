@@ -1289,6 +1289,87 @@ mod tests {
     }
 
     #[test]
+    fn rescan_skips_metadata_only_endpoints_without_waiting_for_retry_budget() {
+        use super::super::tests::{response, server};
+
+        let readonly =
+            r#"{"error":"writer_route_unavailable","dispatched":false,"reason":"metadata_only"}"#;
+        let (first, first_request) = server(response(503, readonly), Duration::ZERO);
+        let (second, second_request) = server(response(503, readonly), Duration::ZERO);
+        let client = FdbClient::new([first, second])
+            .unwrap()
+            .with_timeouts(Duration::from_secs(4), Duration::from_secs(1));
+        let started = std::time::Instant::now();
+        assert!(matches!(client.rescan_library("LIB"),
+            Err(ClientError::Rejected { status: 503, body })
+                if serde_json::from_str::<Value>(&body).unwrap()["reason"] == "metadata_only"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let route = b"POST /libraries/LIB/admin/library/rescan ";
+        assert!(first_request.join().unwrap().starts_with(route));
+        assert!(second_request.join().unwrap().starts_with(route));
+    }
+
+    #[tokio::test]
+    async fn rescan_retries_busy_owner_without_revisiting_metadata_only_endpoint() {
+        use axum::{Router, http::StatusCode, routing::post};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let id = format!("{}:LIB:1:{}", Uuid::new_v4(), Uuid::new_v4());
+        let mut endpoints = Vec::new();
+        let mut counts = Vec::new();
+        let mut servers = Vec::new();
+        for metadata_only in [true, false] {
+            let count = Arc::new(AtomicUsize::new(0));
+            let requests = count.clone();
+            let task_id = id.clone();
+            let app = Router::new().route(
+                "/libraries/LIB/admin/library/rescan",
+                post(move || async move {
+                    let attempt = requests.fetch_add(1, Ordering::Relaxed);
+                    if metadata_only || attempt == 0 {
+                        let mut body =
+                            json!({"error":"writer_route_unavailable","dispatched":false});
+                        if metadata_only {
+                            body["reason"] = json!("metadata_only");
+                        }
+                        (StatusCode::SERVICE_UNAVAILABLE, body.to_string())
+                    } else {
+                        (StatusCode::ACCEPTED, json!({"task_id":task_id}).to_string())
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            endpoints.push(listener.local_addr().unwrap().to_string());
+            counts.push(count);
+            servers.push(tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap()
+            }));
+        }
+        endpoints.insert(1, endpoints[0].clone());
+        let result = tokio::task::spawn_blocking(move || {
+            FdbClient::new(endpoints)
+                .unwrap()
+                .with_timeouts(Duration::from_secs(4), Duration::from_secs(1))
+                .rescan_library("LIB")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            result,
+            LibraryRescanSubmission::Accepted(id.parse().unwrap())
+        );
+        assert_eq!(counts[0].load(Ordering::Relaxed), 1);
+        assert_eq!(counts[1].load(Ordering::Relaxed), 2);
+        for server in servers {
+            server.abort();
+        }
+    }
+
+    #[test]
     fn rescan_treats_unverifiable_success_as_indeterminate_without_resubmitting() {
         use super::super::tests::{response, server};
 

@@ -318,9 +318,13 @@ impl FdbClient {
         let mut transient = None;
         let exhausted = || connection_error("重试预算已耗尽");
         let rescan_submission = is_rescan_submission(method, route);
+        let mut metadata_only_endpoints = std::collections::HashSet::new();
         loop {
             let mut unmatched_endpoints = 0;
             for endpoint in &self.transport.endpoints {
+                if metadata_only_endpoints.contains(endpoint.as_str()) {
+                    continue;
+                }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     return transient.or(unmatched).ok_or_else(exhausted);
@@ -349,6 +353,24 @@ impl FdbClient {
                         unmatched = Some(response);
                         unmatched_endpoints += 1;
                     }
+                    Ok(Ok(response))
+                        if writer_not_dispatched(&response)
+                            && response.json()["reason"] == "metadata_only" =>
+                    {
+                        metadata_only_endpoints.insert(endpoint.as_str());
+                        if self
+                            .transport
+                            .endpoints
+                            .iter()
+                            .all(|endpoint| metadata_only_endpoints.contains(endpoint.as_str()))
+                        {
+                            return Ok(response);
+                        }
+                        // Preserve an explicit refusal even with a zero retry budget.
+                        if transient.is_none() {
+                            transient = Some(response);
+                        }
+                    }
                     Ok(Ok(response)) if retain_transient(&response) => {
                         transient = Some(response);
                     }
@@ -369,7 +391,13 @@ impl FdbClient {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if single_attempt
                 || remaining.is_zero()
-                || unmatched_endpoints == self.transport.endpoints.len()
+                || unmatched_endpoints
+                    == self
+                        .transport
+                        .endpoints
+                        .iter()
+                        .filter(|endpoint| !metadata_only_endpoints.contains(endpoint.as_str()))
+                        .count()
             {
                 return transient.or(unmatched).ok_or_else(exhausted);
             }

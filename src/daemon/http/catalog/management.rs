@@ -148,7 +148,7 @@ pub(super) async fn admit(
         _ => {
             use crate::managed_catalog::RescanAdmission;
             if ctx.owner.is_none() {
-                return nodes::writer_unavailable("扫描提交需要带库 owner 服务");
+                return pools::rescan_metadata_only();
             }
             match ctx
                 .catalog

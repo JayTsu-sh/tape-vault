@@ -119,21 +119,25 @@ async fn changer_rescan_rolls_back_inventory_when_receipt_transaction_fails() {
             axum::serve(listener, router).await.unwrap()
         }));
     }
-    let submit = |index: usize| {
-        let address = addresses[index].clone();
+    let submit = |indices: &[usize]| {
+        let endpoints: Vec<_> = indices
+            .iter()
+            .map(|&index| addresses[index].clone())
+            .collect();
         let library = serial.clone();
         tokio::task::spawn_blocking(move || {
-            FdbClient::new([address])
+            FdbClient::new(endpoints)
                 .unwrap()
-                .with_timeouts(Duration::ZERO, Duration::from_secs(5))
+                .with_timeouts(Duration::from_secs(5), Duration::from_secs(2))
                 .rescan_library(&library)
         })
     };
     assert!(
-        matches!(submit(0).await.unwrap(), Err(ClientError::Rejected { status: 503, body })
-        if serde_json::from_str::<Value>(&body).unwrap()["dispatched"] == false)
+        matches!(submit(&[0]).await.unwrap(), Err(ClientError::Rejected { status: 503, body })
+            if serde_json::from_str::<Value>(&body).is_ok_and(|value|
+                value["dispatched"] == false && value["reason"] == "metadata_only"))
     );
-    let (first, second) = tokio::join!(submit(1), submit(2));
+    let (first, second) = tokio::join!(submit(&[0, 1]), submit(&[2]));
     let id = match (first.unwrap().unwrap(), second.unwrap().unwrap()) {
         (LibraryRescanSubmission::Accepted(id), LibraryRescanSubmission::InProgress(existing))
         | (LibraryRescanSubmission::InProgress(existing), LibraryRescanSubmission::Accepted(id)) => {
@@ -149,7 +153,7 @@ async fn changer_rescan_rolls_back_inventory_when_receipt_transaction_fails() {
         .unwrap();
     assert_eq!(request.operation(), id.operation);
     assert_eq!(
-        submit(2).await.unwrap().unwrap(),
+        submit(&[2]).await.unwrap().unwrap(),
         LibraryRescanSubmission::InProgress(id)
     );
     for server in servers {

@@ -552,7 +552,7 @@ pub(super) async fn rescan(
     use crate::management_task_id::ManagementTaskId;
 
     if ctx.owner.is_none() {
-        return nodes::writer_unavailable("扫描提交需要带库 owner 服务");
+        return rescan_metadata_only();
     }
     let _permit = match budget(&ctx) {
         Ok(p) => p,
@@ -621,6 +621,14 @@ pub(super) async fn rescan(
         Ok(RescanAdmission::InProgress(task)) => rescan_conflict(&task),
         Err(error) => failure(error),
     }
+}
+
+pub(super) fn rescan_metadata_only() -> Response {
+    reply(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"error":"writer_route_unavailable","dispatched":false,
+            "reason":"metadata_only","detail":"扫描提交需要带库 owner 服务"}),
+    )
 }
 
 pub(super) fn rescan_conflict(task: &Value) -> Response {
