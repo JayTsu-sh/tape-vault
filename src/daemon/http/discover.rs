@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::{Router, extract::State, http::HeaderMap, response::Response, routing::get};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
@@ -27,6 +27,8 @@ use super::plain_json;
 
 /// 集群聚合发现默认单节点超时（秒）。
 pub const DEFAULT_NODE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+// 节点的本地处理期限不含连接和响应传输。
+const ACTIVE_PEER_TRANSPORT_GRACE: Duration = Duration::from_millis(250);
 pub(super) const MAX_PEER_DISCOVERY_BODY_BYTES: usize = 4 * 1024 * 1024;
 const LOCAL_DISCOVERY_CONCURRENCY: usize = 8;
 const CLUSTER_DISCOVERY_CONCURRENCY: usize = 8;
@@ -605,11 +607,15 @@ impl DiscoverConfig {
 
     /// 合并本地已纳管序列号与权威（FDB）已纳管序列号；权威查询失败时拒绝盲目探测。
     pub async fn resolve_managed_serials(&self) -> std::result::Result<BTreeSet<String>, String> {
-        Ok(self.resolve_managed_inventory().await?.devices)
+        Ok(self
+            .resolve_managed_inventory(Instant::now() + self.node_timeout)
+            .await?
+            .devices)
     }
 
     async fn resolve_managed_inventory(
         &self,
+        deadline: Instant,
     ) -> std::result::Result<ManagedDiscoveryInventory, String> {
         let local = (self.managed_serials)();
         let Some(loader) = &self.authoritative_managed_inventory else {
@@ -618,7 +624,7 @@ impl DiscoverConfig {
                 devices: local,
             });
         };
-        let mut inventory = tokio::time::timeout(self.node_timeout, (loader)())
+        let mut inventory = tokio::time::timeout_at(deadline.into(), (loader)())
             .await
             .map_err(|_| {
                 format!(
@@ -649,15 +655,17 @@ pub fn discover_router(config: DiscoverConfig) -> Router {
 async fn run_local_discovery(
     discovery: Arc<dyn NodeDeviceDiscovery>,
     filter: DiscoveryFilter,
-    timeout: Duration,
+    deadline: Instant,
     permit: OwnedSemaphorePermit,
     include_serial_hints: bool,
 ) -> std::result::Result<(NodeDiscoveryReport, ChangerSerialHints), (&'static str, String)> {
     // 将 permit 移入阻塞扫描闭包，确保即使外层 timeout 提前返回，
     // 许可也保持占用直到阻塞扫描真正退出，防止慢扫描无限堆积。
-    let deadline = std::time::Instant::now() + timeout;
     let handle = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        if Instant::now() >= deadline {
+            return None;
+        }
         let result = discovery.discover_until(&filter, deadline).map(|report| {
             let hints = if include_serial_hints {
                 discovery.changer_serial_hints()
@@ -666,16 +674,13 @@ async fn run_local_discovery(
             };
             (report, hints)
         });
-        (std::time::Instant::now() < deadline, result)
+        (Instant::now() < deadline).then_some(result)
     });
     match tokio::time::timeout_at(deadline.into(), handle).await {
-        Ok(Ok((true, Ok(report)))) => Ok(report),
-        Ok(Ok((true, Err(err)))) => Err(("scan_failed", err.to_string())),
+        Ok(Ok(Some(Ok(report)))) => Ok(report),
+        Ok(Ok(Some(Err(err)))) => Err(("scan_failed", err.to_string())),
         Ok(Err(join_err)) => Err(("scan_failed", format!("本机发现任务异常中断：{join_err}"))),
-        Ok(Ok((false, _))) | Err(_) => Err((
-            "timeout",
-            format!("本机设备扫描超过 {}ms 未完成", timeout.as_millis()),
-        )),
+        Ok(Ok(None)) | Err(_) => Err(("timeout", "本机设备扫描在截止时间前未完成".into())),
     }
 }
 
@@ -692,8 +697,9 @@ async fn handle_local_discover(
             }),
         );
     };
-    let managed_serials = match state.config.resolve_managed_serials().await {
-        Ok(serials) => serials,
+    let deadline = Instant::now() + state.config.node_timeout;
+    let managed_serials = match state.config.resolve_managed_inventory(deadline).await {
+        Ok(inventory) => inventory.devices,
         Err(detail) => {
             return plain_json(
                 503,
@@ -708,7 +714,7 @@ async fn handle_local_discover(
     match run_local_discovery(
         Arc::clone(&state.config.discovery),
         filter,
-        state.config.node_timeout,
+        deadline,
         permit,
         headers.contains_key(INCLUDE_SERIAL_HINTS_HEADER),
     )
@@ -1044,7 +1050,8 @@ async fn collect_active_discovery(
     let mut errors = Vec::new();
     let node_id = config.local_node_id;
     let endpoint = config.peers.get(&node_id).cloned();
-    let timeout = config.node_timeout;
+    let peer_timeout = config.node_timeout + ACTIVE_PEER_TRANSPORT_GRACE;
+    let local_deadline = Instant::now() + config.node_timeout;
     let mut scans = tokio::task::JoinSet::new();
     for (&peer, address) in &config.peers {
         if peer != node_id {
@@ -1053,7 +1060,7 @@ async fn collect_active_discovery(
                 let report = fetch_peer_discovery(
                     peer,
                     address.clone(),
-                    timeout,
+                    peer_timeout,
                     LOCAL_DISCOVERY_PATH,
                     include_visibility,
                 )
@@ -1065,22 +1072,27 @@ async fn collect_active_discovery(
     let local_permit = local_scans.clone().try_acquire_owned();
     let catalog_skipped = local_permit.is_err() && config.authoritative_managed_inventory.is_some();
     let (managed, managed_changers) = match local_permit {
-        Ok(permit) => match config.resolve_managed_inventory().await {
+        Ok(permit) => match config.resolve_managed_inventory(local_deadline).await {
             Ok(managed) => {
                 let discovery = Arc::clone(&config.discovery);
                 let filter = DiscoveryFilter {
                     managed_serials: managed.devices.clone(),
                 };
                 scans.spawn(async move {
-                    let (report, hints) =
-                        run_local_discovery(discovery, filter, timeout, permit, include_visibility)
-                            .await
-                            .map_err(|(code, message)| NodeDiscoveryError {
-                                node_id,
-                                endpoint: endpoint.clone(),
-                                code: code.to_owned(),
-                                message,
-                            })?;
+                    let (report, hints) = run_local_discovery(
+                        discovery,
+                        filter,
+                        local_deadline,
+                        permit,
+                        include_visibility,
+                    )
+                    .await
+                    .map_err(|(code, message)| NodeDiscoveryError {
+                        node_id,
+                        endpoint: endpoint.clone(),
+                        code: code.to_owned(),
+                        message,
+                    })?;
                     Ok((node_id, endpoint, report, hints))
                 });
                 (managed.devices, Some(managed.changers))
@@ -2769,7 +2781,7 @@ mod tests {
         let err = run_local_discovery(
             discovery,
             DiscoveryFilter::default(),
-            Duration::from_millis(40),
+            Instant::now() + Duration::from_millis(40),
             permit,
             false,
         )

@@ -1115,3 +1115,50 @@ fn locked_library_identity_and_pr_do_not_block_unrelated_onboarding() {
         }
     }
 }
+
+#[test]
+fn cluster_keeps_peer_evidence_when_inventory_consumes_part_of_the_scan_budget() {
+    let library = SimLibrary::with_serials("CH-REMOTE", vec!["DR-REMOTE".into()], 4, 1);
+    library.enable_changer_pr();
+    let topology = SimTopology::new();
+    let (started, release) = attach_blocked_path(&topology, None, None);
+    topology.attach_changer(1, "/dev/sg1", &library, 1, None);
+    topology.attach_drive(1, "/dev/sg2", &library, 0, 1, None);
+
+    let (peer_listener, peer_address) = bind_peer();
+    let (local_listener, local_address) = bind_peer();
+    let peers = HashMap::from([(1, peer_address), (2, local_address.clone())]);
+    let mut peer = DiscoverConfig::new(
+        1,
+        peers.clone(),
+        Arc::new(topology.discovery_for(1)),
+        Arc::new(BTreeSet::new),
+    )
+    .with_authoritative_managed_serials(Arc::new(|| {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            Ok(BTreeSet::new())
+        })
+    }));
+    let mut local = DiscoverConfig::new(
+        2,
+        peers,
+        Arc::new(topology.discovery_for(2)),
+        Arc::new(BTreeSet::new),
+    );
+    peer.node_timeout = Duration::from_secs(1);
+    local.node_timeout = peer.node_timeout;
+    serve_discover(peer_listener, peer).unwrap();
+    serve_discover(local_listener, local).unwrap();
+
+    let report = fetch_discover(&local_address);
+    let opened_slow_path = started.try_recv();
+    let _ = release.send(());
+
+    opened_slow_path.expect("远端应开始探测慢路径");
+    assert!(report.node_errors.is_empty(), "{:?}", report.node_errors);
+    assert_eq!(report.scanned_nodes, [1, 2]);
+    assert_eq!(report.candidates[0].changer_serial, "CH-REMOTE");
+    assert_eq!(report.candidates[0].drive_serials, ["DR-REMOTE"]);
+    assert_eq!(report.unresolved_devices[&1][0].device_path, "/dev/sg0");
+}
