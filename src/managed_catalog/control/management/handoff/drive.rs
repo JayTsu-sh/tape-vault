@@ -345,9 +345,6 @@ impl ManagedCatalog {
                             return Err(CatalogError::ReleasePreviewChanged);
                         }
                         require_admitting(&tr, ns, serial).await?;
-                        // Reacquire verifies a loaded drive using its LTFS volume
-                        // identity. A preloaded unassigned cartridge has none.
-                        moves::onboard_homes::require_library_returned_at(&tr, ns, serial).await?;
                         if let Some(gate) = shared_ie::mechanical_gate_at(&tr, ns, serial).await?
                             && let Some(task) = shared_ie::shared_gate_from(&tr, ns, serial, gate).await?
                         {
@@ -363,6 +360,9 @@ impl ManagedCatalog {
                         if !reads.is_empty() {
                             return Err(CatalogError::LibraryHandoffBusy(reads));
                         }
+                        // Report in-flight work before checking whether an idle
+                        // preloaded, unassigned cartridge still needs a return.
+                        moves::onboard_homes::require_library_returned_at(&tr, ns, serial).await?;
                         if recall::changer_fencing_at(&tr, ns, serial).await?.is_some() {
                             return Err(CatalogError::PoolBusy);
                         }

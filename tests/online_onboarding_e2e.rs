@@ -6790,6 +6790,32 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
                 move_opcodes()
             )
         });
+        let (status, preview) = http_request(
+            addr,
+            "GET",
+            &format!("{admin}/library/release-preview"),
+            &headers,
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "{preview}");
+        let release = Uuid::new_v4();
+        let (status, busy) = http_request(
+            addr,
+            "PUT",
+            &format!("{admin}/library/handoffs/{release}"),
+            &headers,
+            Some(&json!({"action":"release","preview":preview["basis"]})),
+        )
+        .await;
+        assert_eq!(status, 409, "{busy}");
+        assert_eq!(busy["error"], "busy", "{busy}");
+        assert!(
+            busy["operations"]
+                .as_array()
+                .is_some_and(|operations| operations.contains(&json!(operation))),
+            "{busy}"
+        );
         let root = cluster.shutdown_keep_data();
         let restarted = ClusterHarness::start_from_fdb_in_dir(
             root,
