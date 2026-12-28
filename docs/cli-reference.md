@@ -466,7 +466,7 @@ prepare 保存独立正文和原身份，默认只创建；覆盖须在 prepare 
 
 ```sh
 ctl fdb fs attributes /dir -l LIBRARY_SERIAL -p POOL_UUID
-ctl fdb fs prepare /newdir -l LIBRARY_SERIAL -p POOL_UUID --namespace NAMESPACE_UUID \
+ctl fdb --logical-library LOGICAL_LIBRARY_UUID fs prepare /newdir -l LIBRARY_SERIAL -p POOL_UUID --namespace NAMESPACE_UUID \
   --change '{"kind":"create-directory"}' --request /var/lib/tape-client/mkdir-one
 ctl fdb fs run /var/lib/tape-client/mkdir-one
 ctl fdb fs status /var/lib/tape-client/mkdir-one
@@ -477,7 +477,7 @@ ctl fdb rename run /var/lib/tape-client/rename-one
 ctl fdb rename status /var/lib/tape-client/rename-one
 ```
 
-修改/删除节点须提供原逻辑版本；创建要求父目录存在。rename 准备阶段固定两端身份，替换目标须用其原 `--expected-target-version`，与 `--no-replace` 互斥。rename 的 run/status/cancel 从原目录读取作用域，不再附加 `-l/-p`。
+修改/删除节点须提供原逻辑版本；创建要求父目录存在。逻辑库池在 `fs prepare` 时指定 `--logical-library`，新请求目录会保存该作用域，`fs run/status/cancel` 自动沿用。旧请求目录未记录逻辑库时，在 `fdb` 后显式提供原 `--logical-library`。rename 准备阶段固定两端身份，替换目标须用其原 `--expected-target-version`，与 `--no-replace` 互斥。rename 的 run/status/cancel 从原目录读取作用域，不再附加 `-l/-p`。
 
 S3 客户端也访问同一 FDB 目录：List/HEAD/GET、PutObject 创建/覆盖、DeleteObject 和 RenameObject 统一走此权威。S3 PUT 等待原正文持久证明及 FDB 发布，DELETE 等待索引提交及 FDB 发布，不把受理当作成功；具体请求和 SDK 配置见 [S3接口](s3.md)。
 

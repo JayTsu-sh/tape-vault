@@ -19,6 +19,7 @@ const RECEIPT_DOMAIN: &[u8] = b"tape-rs/local-node-receipt/1";
 pub(super) struct OriginalNode {
     pub library: String,
     pub pool: Uuid,
+    pub logical_library: Option<Uuid>,
     pub path: String,
     pub condition: NodeCondition,
     pub operation: Uuid,
@@ -30,6 +31,7 @@ impl OriginalNode {
     fn new(
         library: &str,
         pool: Uuid,
+        logical_library: Option<&str>,
         path: &str,
         condition: NodeCondition,
         change: Value,
@@ -37,6 +39,10 @@ impl OriginalNode {
         let original = Self {
             library: library.into(),
             pool,
+            logical_library: logical_library
+                .map(str::parse::<Uuid>)
+                .transpose()
+                .map_err(|_| invalid("原节点请求逻辑带库 UUID 无效"))?,
             path: path.into(),
             condition,
             operation: Uuid::new_v4(),
@@ -53,6 +59,9 @@ impl OriginalNode {
         if self.pool.is_nil() || self.operation.is_nil() {
             return Err(invalid("原节点请求池或 operation 无效"));
         }
+        if self.logical_library.is_some_and(|id| id.is_nil()) {
+            return Err(invalid("原节点请求逻辑带库 UUID 不能为零"));
+        }
         crate::ltfs::index::MetadataChange {
             modify_time: Some(self.time.clone()),
             ..Default::default()
@@ -65,24 +74,31 @@ impl OriginalNode {
         Ok(())
     }
     fn value(&self) -> Value {
-        serde_json::json!({"version":1,"library":self.library,"pool":self.pool.to_string(),"path":self.path,
-            "condition":self.condition.value(),"operation":self.operation.to_string(),"time":self.time,"mutation":self.change})
+        let mut value = serde_json::json!({"version":1,"library":self.library,"pool":self.pool.to_string(),"path":self.path,
+            "condition":self.condition.value(),"operation":self.operation.to_string(),"time":self.time,"mutation":self.change});
+        if let Some(logical_library) = self.logical_library {
+            value["logical_library"] = Value::String(logical_library.to_string());
+        }
+        value
     }
     fn parse(value: &Value) -> Result<Self> {
-        if !fields(
-            value,
-            &[
-                "version",
-                "library",
-                "pool",
-                "path",
-                "condition",
-                "operation",
-                "time",
-                "mutation",
-            ],
-        ) || value["version"] != 1
-        {
+        let mut names = vec![
+            "version",
+            "library",
+            "pool",
+            "path",
+            "condition",
+            "operation",
+            "time",
+            "mutation",
+        ];
+        let logical_library = if value.get("logical_library").is_some() {
+            names.push("logical_library");
+            Some(uuid(value, "logical_library")?)
+        } else {
+            None
+        };
+        if !fields(value, &names) || value["version"] != 1 {
             return Err(invalid("原节点意图字段或版本无效"));
         }
         let text = |key: &str| {
@@ -93,6 +109,7 @@ impl OriginalNode {
         let original = Self {
             library: text("library")?.into(),
             pool: uuid(value, "pool")?,
+            logical_library,
             path: text("path")?.into(),
             condition: NodeCondition::parse(&value["condition"])?,
             operation: uuid(value, "operation")?,
@@ -250,7 +267,18 @@ impl NodeJournal {
         change: Value,
         directory: &Path,
     ) -> Result<Self> {
-        let original = OriginalNode::new(library, pool, path, condition, change)?;
+        Self::create_scoped((library, pool, None), path, condition, change, directory)
+    }
+
+    pub(super) fn create_scoped(
+        scope: (&str, Uuid, Option<&str>),
+        path: &str,
+        condition: NodeCondition,
+        change: Value,
+        directory: &Path,
+    ) -> Result<Self> {
+        let (library, pool, logical_library) = scope;
+        let original = OriginalNode::new(library, pool, logical_library, path, condition, change)?;
         let (parent, name) = parent(directory)?;
         Self::create_original(original, parent, name)
     }
@@ -324,13 +352,13 @@ impl NodeJournal {
     pub(crate) fn create_in(
         parent: &File,
         name: &OsStr,
-        library: &str,
-        pool: Uuid,
+        scope: (&str, Uuid, Option<&str>),
         path: &str,
         condition: NodeCondition,
         change: Value,
     ) -> Result<Self> {
-        let original = OriginalNode::new(library, pool, path, condition, change)?;
+        let (library, pool, logical_library) = scope;
+        let original = OriginalNode::new(library, pool, logical_library, path, condition, change)?;
         Self::create_original(original, parent.try_clone()?, name)
     }
     pub(crate) fn open_in(parent: &File, name: &OsStr) -> Result<Self> {
@@ -606,6 +634,7 @@ impl NodeJournal {
         let original = OriginalNode {
             library: prepared.library().into(),
             pool: uuid(request, "pool")?,
+            logical_library: None,
             path: request["path"].as_str().unwrap().into(),
             condition,
             operation: uuid(request, "operation")?,
@@ -857,7 +886,19 @@ mod tests {
         let root = root();
         let path = root.join("original");
         let p = super::super::tests::prepared();
-        let mut saved = create(&p, &path);
+        let logical = Uuid::new_v4().to_string();
+        let mut saved = NodeJournal::create_scoped(
+            (
+                p.library(),
+                uuid(p.request(), "pool").unwrap(),
+                Some(&logical),
+            ),
+            "/child",
+            condition(&p),
+            serde_json::json!({"kind":"create-directory"}),
+            &path,
+        )
+        .unwrap();
         let original = saved.original.clone();
         let original_header = fs::read(path.join(HEADER)).unwrap();
         let mut answer = p.value.clone();
@@ -888,7 +929,7 @@ mod tests {
         let original_op = original.operation.to_string();
         let worker = std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(3);
-            for index in 0..4 {
+            for index in 0..5 {
                 let mut stream = loop {
                     match listener.accept() {
                         Ok((stream, _)) => break stream,
@@ -906,18 +947,23 @@ mod tests {
                 let mut first = String::new();
                 input.read_line(&mut first).unwrap();
                 let mut length = 0;
+                let mut logical_header = None;
                 loop {
                     let mut line = String::new();
                     input.read_line(&mut line).unwrap();
                     if line == "\r\n" {
                         break;
                     }
-                    if let Some((key, value)) = line.split_once(':')
-                        && key.eq_ignore_ascii_case("content-length")
-                    {
-                        length = value.trim().parse().unwrap();
+                    if let Some((key, value)) = line.split_once(':') {
+                        if key.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
+                        if key.eq_ignore_ascii_case("x-tapers-logical-library") {
+                            assert!(logical_header.replace(value.trim().to_owned()).is_none());
+                        }
                     }
                 }
+                assert_eq!(logical_header.as_deref(), Some(logical.as_str()));
                 let mut body = vec![0; length];
                 input.read_exact(&mut body).unwrap();
                 handled.fetch_add(1, Ordering::SeqCst);
@@ -937,11 +983,11 @@ mod tests {
                 }
                 let (status, value) = match index {
                     1 => ("200 OK", answer.clone()),
-                    2 => {
+                    2 | 3 => {
                         assert!(first.starts_with("GET /v1/fdb/nodes/NODE-CLIENT/requests/"));
                         ("404 Not Found", serde_json::json!({}))
                     }
-                    3 => {
+                    4 => {
                         assert!(first.starts_with("POST /v1/fdb/nodes/NODE-CLIENT/requests "));
                         assert_eq!(
                             serde_json::from_slice::<Value>(&body).unwrap(),
@@ -975,12 +1021,22 @@ mod tests {
         assert_ne!(foreign_op, saved.operation());
         client.prepare_node_journal(&mut saved).unwrap();
         assert!(NodeJournal::open(&held).is_err());
-        assert_eq!(client.run_node_journal(&mut saved).unwrap(), expected);
-        worker.join().unwrap();
-        assert_eq!(count.load(Ordering::SeqCst), 4);
-        assert_eq!(fs::read(path.join(HEADER)).unwrap(), foreign_header);
         assert_eq!(saved.operation(), original.operation);
         drop(saved);
+        let wrong_scope = client.clone().with_logical_library(Uuid::new_v4()).unwrap();
+        for error in [
+            wrong_scope.node_mutation_status_saved(&held).unwrap_err(),
+            wrong_scope.run_node_mutation_saved(&held).unwrap_err(),
+            wrong_scope.cancel_node_mutation_saved(&held).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("与所选逻辑带库不一致"));
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(client.node_mutation_status_saved(&held).unwrap(), None);
+        assert_eq!(client.run_node_mutation_saved(&held).unwrap(), expected);
+        worker.join().unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 5);
+        assert_eq!(fs::read(path.join(HEADER)).unwrap(), foreign_header);
         let offline = FdbClient::new(["127.0.0.1:0"]).unwrap();
         assert_eq!(offline.run_node_mutation_saved(&held).unwrap(), expected);
         fs::remove_dir_all(root).unwrap();

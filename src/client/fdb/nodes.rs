@@ -1,6 +1,7 @@
 //! Saved logical filesystem requests work without the FoundationDB SDK.
 use super::*;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 mod conditions;
 mod journal;
 pub use conditions::NodeCondition;
@@ -375,11 +376,30 @@ impl FdbClient {
         change: Value,
         directory: &Path,
     ) -> Result<PreparedNodeMutation> {
-        let mut saved = NodeJournal::create(library, pool, path, condition, change, directory)?;
+        let mut saved = NodeJournal::create_scoped(
+            (library, pool, self.file_logical_scope()),
+            path,
+            condition,
+            change,
+            directory,
+        )?;
         self.prepare_node_journal(&mut saved)
     }
 
+    fn node_journal_client(&self, saved: &NodeJournal) -> Result<Cow<'_, Self>> {
+        let Some(logical) = saved.original.logical_library else {
+            // Older journals did not record this scope and still accept an explicit scope.
+            return Ok(Cow::Borrowed(self));
+        };
+        match self.file_logical_scope() {
+            None => Ok(Cow::Owned(self.clone().with_logical_library(logical)?)),
+            Some(current) if current == logical.to_string() => Ok(Cow::Borrowed(self)),
+            Some(_) => Err(invalid("原节点请求与所选逻辑带库不一致")),
+        }
+    }
+
     pub fn prepare_node_journal(&self, saved: &mut NodeJournal) -> Result<PreparedNodeMutation> {
+        let client = self.node_journal_client(saved)?;
         saved.durable()?;
         saved.terminal()?;
         if let Some(prepared) = &saved.prepared {
@@ -387,7 +407,7 @@ impl FdbClient {
         }
         let input = saved.original.input();
         let namespace = saved.namespace().to_string();
-        let answer = self.retry_request(
+        let answer = client.retry_request(
             "POST",
             &format!("/v1/fdb/nodes/{}/prepare", saved.library()),
             Some(input.to_string().as_bytes()),
@@ -409,11 +429,12 @@ impl FdbClient {
     /// Read-only original status. A Draft returns None without an RPC.
     pub fn node_mutation_status_saved(&self, directory: &Path) -> Result<Option<Value>> {
         let saved = NodeJournal::open_shared(directory)?;
+        let client = self.node_journal_client(&saved)?;
         if let Some(terminal) = saved.terminal()? {
             return Ok(Some(terminal));
         }
         match saved.prepared() {
-            Some(prepared) => self.node_mutation_status(prepared),
+            Some(prepared) => client.node_mutation_status(prepared),
             None => Ok(None),
         }
     }
@@ -436,12 +457,13 @@ impl FdbClient {
 
     /// Resolve the original operation under the same journal lease; cache any terminal result.
     pub fn run_node_journal(&self, saved: &mut NodeJournal) -> Result<Value> {
+        let client = self.node_journal_client(saved)?;
         saved.durable()?;
         if let Some(terminal) = saved.terminal()? {
             return Ok(terminal);
         }
-        let prepared = self.prepare_node_journal(saved)?;
-        let terminal = self.run_node_request(&prepared)?;
+        let prepared = client.prepare_node_journal(saved)?;
+        let terminal = client.run_node_request(&prepared)?;
         saved.record_terminal(&terminal)?;
         Ok(terminal)
     }
@@ -504,6 +526,7 @@ impl FdbClient {
     }
 
     pub fn cancel_node_journal(&self, saved: &mut NodeJournal) -> Result<Value> {
+        let client = self.node_journal_client(saved)?;
         saved.durable()?;
         if let Some(terminal) = saved.terminal()? {
             return Ok(terminal);
@@ -511,7 +534,7 @@ impl FdbClient {
         let request = saved
             .prepared()
             .ok_or_else(|| invalid("原节点请求尚未准备或登记，不发送取消"))?;
-        let response = self
+        let response = client
             .writer_request(
                 "DELETE",
                 &request.route(),
@@ -523,7 +546,7 @@ impl FdbClient {
             Ok(response) if response.status == 200 => response,
             Ok(response) => return Err(rejected(response)),
             Err(error) => {
-                if let Some(known) = self.node_mutation_status(&request).map_err(uncertain)?
+                if let Some(known) = client.node_mutation_status(&request).map_err(uncertain)?
                     && matches!(
                         known["status"].as_str(),
                         Some("completed" | "cancelled" | "rejected")

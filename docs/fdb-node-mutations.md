@@ -119,6 +119,8 @@ Writing 恢复加载原请求和原计划。实际已提交 S4 无论是否已�
 
 `run_node_journal` 先查询原身份，再按保存的规范请求登记或重试，返回原 completed/rejected/cancelled 终态。完成并不依赖当前路径、owner 或当前节点属性。经完整验证的终态以 `receipt.json` 持久保存，绑定必需请求头摘要，并以独立 domain 校验全部字段；临时文件 fsync 后 NOREPLACE 发布，已有终态不可覆盖。重复调用和新进程可在无服务端时返回原终态；坏本地回执不回退网络。`run_node_mutation_saved` 只将 completed 当作成功，rejected/cancelled 返回原拒绝。`cancel_node_mutation_saved` 不重新准备 Draft，也不撤销已完成任务；已知终态直接返回首次结果。`node_mutation_status_saved` 只读查询，优先本地终态；没有完整准备结果或尚未登记时返回 None，必需头损坏仍报错。`node_mutation_status(&prepared)` 保留为原身份在线诊断。
 
+用绑定逻辑库的客户端调用 `prepare_node_mutation` 时，日志保存该逻辑库 UUID。保存请求的准备、执行、查询和取消沿用此作用域，调用方显式指定其他逻辑库时在发请求前拒绝。旧日志缺少逻辑库 UUID 时，继续使用绑定原逻辑库的客户端恢复；不改写原 operation 或准备记录。
+
 ## CLI 与属性查询
 
 CLI 沿用文件系统变更组 `fdb fs`，请求位置现在是目录：
