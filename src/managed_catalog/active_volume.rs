@@ -564,7 +564,7 @@ fn deferred_completed_key(index: ActiveIndexIdentity) -> Vec<u8> {
 /// The experimental original-group checkpoint paths require an unoccupied
 /// next generation before enabling physical mutations. Check raw keys because
 /// even a malformed row must fence the original attempt.
-#[cfg(test)]
+#[cfg(feature = "fdb")]
 pub(super) fn checkpoint_target_keys(previous: ActiveIndexIdentity) -> Result<[Vec<u8>; 3]> {
     let mut target = previous;
     target.generation = target
@@ -578,7 +578,7 @@ pub(super) fn checkpoint_target_keys(previous: ActiveIndexIdentity) -> Result<[V
     ])
 }
 
-#[cfg(test)]
+#[cfg(feature = "fdb")]
 pub(super) async fn require_checkpoint_target_unoccupied_at(
     tr: &Transaction,
     previous: ActiveIndexIdentity,

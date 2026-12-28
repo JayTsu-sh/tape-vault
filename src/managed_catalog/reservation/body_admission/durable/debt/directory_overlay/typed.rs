@@ -754,9 +754,55 @@ pub(in crate::managed_catalog) async fn require_binding_at(
     Ok(member)
 }
 
-/// Validate all original published members and their exact staged directory
-/// pages under the current writer before sealing a physical checkpoint.
-#[cfg(test)]
+/// Revalidate all immutable captured rows and exact current checkpoint
+/// authority. This uses the same canonical encoder as the ordinary reader,
+/// and never stages canonical rows before the physical settlement.
+async fn checkpoint_plan_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    reservation: crate::scsi::reservation::ReservationKey,
+) -> Result<(Plan, Vec<Rows>)> {
+    let members = load_ordered_group(tr, leader)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let references = existing_at(tr, leader, &members)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    if references.phase != Phase::Published {
+        return Err(CatalogError::Incomplete);
+    }
+    let reference = member_reference(leader, &references.plan, 0, &members[0].0, &members[0].1)?;
+    let group = read_group_at(tr, reference).await?;
+    if group.member(tr, reference)?.is_none() {
+        return Err(CatalogError::Incomplete);
+    }
+    for (ordinal, (proof, _)) in members.iter().enumerate() {
+        let terminal = op_key(
+            proof.receipt.namespace,
+            proof.receipt.request_epoch,
+            proof.receipt.operation_id,
+        );
+        let expected = references.rows[ordinal]
+            .iter()
+            .find(|(key, _)| *key == terminal)
+            .map(|(_, value)| value.as_slice())
+            .ok_or(CatalogError::Incomplete)?;
+        proof
+            .require_recovered_registration_with_terminal_at(
+                tr,
+                route,
+                epoch,
+                reservation,
+                Some(expected),
+            )
+            .await?;
+    }
+    let typed_rows = expected_rows(leader, &members, &references.plan)?;
+    Ok((references.plan, typed_rows))
+}
+
 pub(in crate::managed_catalog) async fn checkpoint_capture_at(
     tr: &Transaction,
     leader: &ActiveFileIntent,
@@ -764,17 +810,12 @@ pub(in crate::managed_catalog) async fn checkpoint_capture_at(
     epoch: u64,
     reservation: crate::scsi::reservation::ReservationKey,
 ) -> Result<[u8; 32]> {
-    let plan = prepare_at(tr, leader, route, epoch, reservation).await?;
-    let state = tr.get(&state_key(leader), false).await?;
-    if state.as_deref() != Some(state_value(leader, &plan.root, Phase::Published).as_slice()) {
-        return Err(CatalogError::Incomplete);
-    }
+    let (plan, _) = checkpoint_plan_at(tr, leader, route, epoch, reservation).await?;
     Ok(Sha256::digest(&plan.root).into())
 }
 
-/// Called only by the typed physical-settlement transaction. No per-member
-/// canonical directory publication or intermediate visibility version.
-#[cfg(test)]
+/// Materialize the exact authenticated pages only inside the transaction
+/// that also records the original physical history and retires reservations.
 pub(in crate::managed_catalog) async fn checkpoint_migrate_at(
     tr: &Transaction,
     leader: &ActiveFileIntent,
@@ -783,24 +824,10 @@ pub(in crate::managed_catalog) async fn checkpoint_migrate_at(
     reservation: crate::scsi::reservation::ReservationKey,
     root: [u8; 32],
 ) -> Result<()> {
-    let plan = prepare_at(tr, leader, route, epoch, reservation).await?;
+    let (plan, typed_rows) = checkpoint_plan_at(tr, leader, route, epoch, reservation).await?;
     if <[u8; 32]>::from(Sha256::digest(&plan.root)) != root {
         return Err(CatalogError::Corrupt("分页原结清目录根不同"));
     }
-    let members = load_ordered_group(tr, leader)
-        .await?
-        .ok_or(CatalogError::Incomplete)?;
-    let references = existing_at(tr, leader, &members)
-        .await?
-        .ok_or(CatalogError::Incomplete)?;
-    references.require_plan(&plan)?;
-    if references.phase != Phase::Published {
-        return Err(CatalogError::Incomplete);
-    }
-    // The entire set of member rows was authenticated in this transaction.
-    // Clear only the four original typed locator keys; layout rows already
-    // present under their seal have identical captured values.
-    let typed_rows = expected_rows(leader, &members, &plan)?;
     for (ordinal, page) in plan.pages.iter().enumerate() {
         let rows = decode_page(leader, ordinal, page)?;
         for (key, _) in &typed_rows[ordinal] {

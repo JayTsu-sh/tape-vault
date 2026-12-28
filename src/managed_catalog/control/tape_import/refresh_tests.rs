@@ -2241,6 +2241,18 @@ fn paged_typed_checkpoint_settles_original_and_migrates_directory() {
 }
 
 #[test]
+#[ignore = "隔离 FDB；普通守护下的分页 DP Full 和原代 IP 追平"]
+fn paged_normal_checkpoint_without_global_medium_token() {
+    run_body_fixture(BodyCase::PagedDirectoryNormalCheckpoint(false));
+}
+
+#[test]
+#[ignore = "隔离 FDB；强制 Full 恢复已封存 DP-only 后必须追平原代 IP"]
+fn paged_normal_forced_checkpoint_catches_up_exact_dp_only() {
+    run_body_fixture(BodyCase::PagedDirectoryNormalCheckpoint(true));
+}
+
+#[test]
 #[ignore = "隔离 FDB；结清分页原组后由实际机械手和驱动器模拟冷召回"]
 fn paged_typed_checkpoint_cold_recall_uses_original_body_without_index_scan() {
     run_body_fixture(BodyCase::PagedDirectoryColdRecall);
@@ -2791,6 +2803,7 @@ enum BodyCase {
     PagedDirectoryVisibility,
     PagedDirectoryPublicRefs,
     PagedDirectoryCheckpoint,
+    PagedDirectoryNormalCheckpoint(bool),
     PagedDirectoryColdRecall,
     PagedDirectoryMaterialization,
     LegacyCompanion,
@@ -3071,6 +3084,7 @@ async fn run_body_execution(case: BodyCase) {
                 | BodyCase::PagedDirectoryVisibility
                 | BodyCase::PagedDirectoryPublicRefs
                 | BodyCase::PagedDirectoryCheckpoint
+                | BodyCase::PagedDirectoryNormalCheckpoint(..)
                 | BodyCase::PagedDirectoryColdRecall
                 | BodyCase::PagedDirectoryMaterialization
                 | BodyCase::LegacyCompanion
@@ -3190,6 +3204,7 @@ async fn run_body_execution(case: BodyCase) {
             case,
             BodyCase::PagedDirectoryPublicRefs
                 | BodyCase::PagedDirectoryCheckpoint
+                | BodyCase::PagedDirectoryNormalCheckpoint(..)
                 | BodyCase::PagedDirectoryColdRecall
         ) {
             assert!(paged_get_permission.renew(
@@ -7643,6 +7658,7 @@ async fn run_body_execution(case: BodyCase) {
                 case,
                 BodyCase::PagedDirectoryPublicRefs
                     | BodyCase::PagedDirectoryCheckpoint
+                    | BodyCase::PagedDirectoryNormalCheckpoint(..)
                     | BodyCase::PagedDirectoryColdRecall
             ) {
                 assert!(paged_get_permission.renew(
@@ -7783,6 +7799,7 @@ async fn run_body_execution(case: BodyCase) {
                     | BodyCase::PagedDirectoryVisibility
                     | BodyCase::PagedDirectoryPublicRefs
                     | BodyCase::PagedDirectoryCheckpoint
+                    | BodyCase::PagedDirectoryNormalCheckpoint(..)
                     | BodyCase::PagedDirectoryColdRecall
                     | BodyCase::PagedDirectoryMaterialization
             );
@@ -7800,6 +7817,7 @@ async fn run_body_execution(case: BodyCase) {
                     | BodyCase::PagedDirectoryVisibility
                     | BodyCase::PagedDirectoryPublicRefs
                     | BodyCase::PagedDirectoryCheckpoint
+                    | BodyCase::PagedDirectoryNormalCheckpoint(..)
                     | BodyCase::PagedDirectoryColdRecall
                     | BodyCase::PagedDirectoryMaterialization
             );
@@ -7809,6 +7827,7 @@ async fn run_body_execution(case: BodyCase) {
                     | BodyCase::PagedDirectoryMaterialization
                     | BodyCase::PagedDirectoryPublicRefs
                     | BodyCase::PagedDirectoryCheckpoint
+                    | BodyCase::PagedDirectoryNormalCheckpoint(..)
                     | BodyCase::PagedDirectoryColdRecall
             ) {
                 crate::managed_catalog::BodyAppendAdmission::new_deferred_paged_visibility_group
@@ -8494,6 +8513,7 @@ async fn run_body_execution(case: BodyCase) {
                     | BodyCase::PagedDirectoryMaterialization
                     | BodyCase::PagedDirectoryPublicRefs
                     | BodyCase::PagedDirectoryCheckpoint
+                    | BodyCase::PagedDirectoryNormalCheckpoint(..)
                     | BodyCase::PagedDirectoryColdRecall
             ) {
                 c.register_deferred_group_with_manifest(
@@ -8540,6 +8560,7 @@ async fn run_body_execution(case: BodyCase) {
                     case,
                     BodyCase::PagedDirectoryPublicRefs
                         | BodyCase::PagedDirectoryCheckpoint
+                        | BodyCase::PagedDirectoryNormalCheckpoint(..)
                         | BodyCase::PagedDirectoryColdRecall
                 ) {
                     assert!(matches!(
@@ -8591,7 +8612,9 @@ async fn run_body_execution(case: BodyCase) {
 
                     let reader_binary = if matches!(
                         case,
-                        BodyCase::PagedDirectoryPublicRefs | BodyCase::PagedDirectoryCheckpoint
+                        BodyCase::PagedDirectoryPublicRefs
+                            | BodyCase::PagedDirectoryCheckpoint
+                            | BodyCase::PagedDirectoryNormalCheckpoint(..)
                     ) {
                         std::env::var_os("V9_NORMAL_READER_BINARY")
                     } else {
@@ -8733,6 +8756,239 @@ async fn run_body_execution(case: BodyCase) {
                         tr.set(&marker, &saved);
                         tr.commit().await.unwrap();
                         child("published");
+                        std::fs::remove_dir_all(root).unwrap();
+                        return;
+                    }
+                    if let BodyCase::PagedDirectoryNormalCheckpoint(force) = case {
+                        drop(volume);
+                        let device = device.fixture_without_medium_token();
+                        let before = device.command_log().len();
+                        assert!(
+                            Box::pin(c.checkpoint_published_deferred_body_with_admission(
+                                leader,
+                                route,
+                                epoch,
+                                reservation,
+                                &device,
+                                true,
+                                || false,
+                            ))
+                            .await
+                            .unwrap()
+                            .is_none()
+                        );
+                        assert_eq!(device.command_log().len(), before);
+                        // A foreground request arriving only at the final
+                        // plan admission must still prevent index issuance.
+                        let before = device.command_log().len();
+                        device.start_timing(std::time::Instant::now());
+                        let mut admissions = 0;
+                        assert!(
+                            Box::pin(c.checkpoint_published_deferred_body_with_admission(
+                                leader,
+                                route,
+                                epoch,
+                                reservation,
+                                &device,
+                                true,
+                                || {
+                                    admissions += 1;
+                                    admissions < 4
+                                },
+                            ))
+                            .await
+                            .unwrap()
+                            .is_none()
+                        );
+                        assert_eq!(admissions, 4);
+                        let trace = device.finish_timing();
+                        assert!(
+                            trace
+                                .iter()
+                                .filter(|entry| entry.cdb[0]
+                                    == crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)
+                                .all(|entry| entry.cdb == crate::scsi::cdb::write_filemarks(0))
+                        );
+                        let commands = device.command_log();
+                        assert!(!commands[before..].iter().any(|&opcode| matches!(
+                            opcode,
+                            crate::scsi::cdb::opcode::WRITE_6
+                                | crate::scsi::cdb::opcode::WRITE_ATTRIBUTE
+                        )));
+                        let tr = c.db.create_trx().unwrap();
+                        let keys = c.fixture_typed_checkpoint_history_keys(leader);
+                        for key in [&keys[0], &keys[2], &keys[3]] {
+                            assert!(tr.get(key, false).await.unwrap().is_none());
+                        }
+                        drop(tr);
+                        // The ordinary guarded lane may lack a global medium
+                        // mutation token, as SG does. Keep exact original body
+                        // SHA, DP construct, and the retained IP identity.
+                        device.inject(crate::scsi::onboarding_test_fixture::Fault {
+                            opcode: crate::scsi::cdb::opcode::WRITE_ATTRIBUTE,
+                            action:
+                                crate::scsi::onboarding_test_fixture::FaultAction::CheckCondition {
+                                    sense_key: 6,
+                                    asc: 0x29,
+                                    ascq: 0,
+                                },
+                            after: 0,
+                            remaining: 1,
+                        });
+                        assert!(
+                            Box::pin(c.checkpoint_published_deferred_body_with_admission(
+                                leader,
+                                route,
+                                epoch,
+                                reservation,
+                                &device,
+                                true,
+                                || true,
+                            ))
+                            .await
+                            .is_err()
+                        );
+                        device.clear_faults();
+                        assert_eq!(
+                            c.observed_active_volume_index(&serial, volume_id)
+                                .await
+                                .unwrap(),
+                            head
+                        );
+                        child("published");
+                        // A successful external LOCATE after the original
+                        // SHA readback changes only the SG-like session
+                        // epoch. FDB and physical PR remain current; the
+                        // retained read witness must stop every mutation.
+                        let before = device.command_log().len();
+                        let refused = Box::pin(c.fixture_checkpoint_ordinary_typed_with_hooks(
+                            leader,
+                            route,
+                            epoch,
+                            reservation,
+                            &device,
+                            || {
+                                crate::tape::commands::TapeDrive::new(&device)
+                                    .deferred_locate(1, Some(initial_body_start))
+                            },
+                        ))
+                        .await;
+                        assert!(
+                            matches!(
+                                refused,
+                                Err(crate::error::TapeError::ReadIntegrity(
+                                    "分页原正文读回通道改变"
+                                ))
+                            ),
+                            "{refused:?}"
+                        );
+                        let commands = device.command_log();
+                        assert!(commands[before..].contains(&crate::scsi::cdb::opcode::READ_6));
+                        assert!(!commands[before..].iter().any(|opcode| matches!(
+                            *opcode,
+                            crate::scsi::cdb::opcode::WRITE_6
+                                | crate::scsi::cdb::opcode::WRITE_FILEMARKS_6
+                                | crate::scsi::cdb::opcode::WRITE_ATTRIBUTE
+                        )));
+                        assert_eq!(
+                            c.observed_active_volume_index(&serial, volume_id)
+                                .await
+                                .unwrap(),
+                            head
+                        );
+
+                        let before = device.command_log().len();
+                        let original_dp = library.cartridge(barcode).unwrap().partitions[1]
+                            .objects
+                            .clone();
+                        let settled =
+                            Box::pin(c.checkpoint_published_deferred_body_with_admission(
+                                leader,
+                                route,
+                                epoch,
+                                reservation,
+                                &device,
+                                !force,
+                                || true,
+                            ))
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(settled.generation, head.generation + 1);
+                        assert!(!settled.incremental);
+                        let writes = device.command_log()[before..]
+                            .iter()
+                            .filter(|&&opcode| opcode == crate::scsi::cdb::opcode::WRITE_6)
+                            .count();
+                        assert_eq!(
+                            writes,
+                            usize::from(force),
+                            "recover original DP without duplicate writes; forced IP writes once"
+                        );
+                        assert_eq!(
+                            library.cartridge(barcode).unwrap().partitions[1].objects,
+                            original_dp
+                        );
+                        assert_eq!(
+                            c.pending_deferred_body(&serial, route, epoch, volume_id, reservation)
+                                .await
+                                .unwrap(),
+                            None
+                        );
+                        let tr = c.db.create_trx().unwrap();
+                        assert_eq!(
+                            active_volume::deferred_ip_debt_at(&tr, volume_id)
+                                .await
+                                .unwrap(),
+                            (!force).then_some(settled)
+                        );
+                        for intent in &intents {
+                            for key in c.fixture_directory_original_claim_keys(intent) {
+                                assert!(tr.get(&key, false).await.unwrap().is_none());
+                            }
+                        }
+                        drop(tr);
+                        child("settled");
+                        let dp = library.cartridge(barcode).unwrap().partitions[1]
+                            .objects
+                            .clone();
+                        if !force {
+                            assert_eq!(
+                                Box::pin(c.checkpoint_deferred_ip_maintenance(
+                                    &serial,
+                                    route,
+                                    epoch,
+                                    volume_id,
+                                    reservation,
+                                    &device
+                                ))
+                                .await
+                                .unwrap(),
+                                Some(settled)
+                            );
+                        }
+                        assert_eq!(
+                            library.cartridge(barcode).unwrap().partitions[1].objects,
+                            dp
+                        );
+                        let tr = c.db.create_trx().unwrap();
+                        assert!(
+                            active_volume::deferred_ip_debt_at(&tr, volume_id)
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                        drop(tr);
+                        child("settled");
+                        let mounted = LtfsVolume::mount(&device).unwrap();
+                        for intent in &intents {
+                            assert!(
+                                mounted
+                                    .index()
+                                    .find_file(&intent.ltfs_path().unwrap())
+                                    .is_some()
+                            );
+                        }
                         std::fs::remove_dir_all(root).unwrap();
                         return;
                     }
@@ -9056,6 +9312,54 @@ async fn run_body_execution(case: BodyCase) {
                             };
                             bytes[0] ^= 1;
                         });
+                        // Revoke the physical proof only after the original
+                        // SHA was verified. FDB and PR stay valid but the
+                        // strict simulator medium token changed; no recovery
+                        // barrier, index, or VCI mutation may follow.
+                        let before = device.command_log().len();
+                        let mut unset_version = 0;
+                        assert!(
+                            c.fixture_checkpoint_typed_directory_with_hooks(
+                                leader,
+                                route,
+                                epoch,
+                                reservation,
+                                &device,
+                                false,
+                                &mut unset_version,
+                                || {
+                                    assert!(library.with_cartridge_mut(barcode, |tape| {
+                                        let LogicalObject::Record(bytes) = &mut tape.partitions[1]
+                                            .objects
+                                            [original_block as usize]
+                                        else {
+                                            panic!("original body missing");
+                                        };
+                                        bytes[0] ^= 1;
+                                    }));
+                                    Ok(())
+                                },
+                            )
+                            .await
+                            .is_err()
+                        );
+                        assert_eq!(unset_version, 0);
+                        let commands = device.command_log();
+                        assert!(commands[before..].contains(&crate::scsi::cdb::opcode::READ_6));
+                        assert!(!commands[before..].iter().any(|opcode| matches!(
+                            *opcode,
+                            crate::scsi::cdb::opcode::WRITE_6
+                                | crate::scsi::cdb::opcode::WRITE_FILEMARKS_6
+                                | crate::scsi::cdb::opcode::WRITE_ATTRIBUTE
+                        )));
+                        assert!(library.with_cartridge_mut(barcode, |tape| {
+                            let LogicalObject::Record(bytes) =
+                                &mut tape.partitions[1].objects[original_block as usize]
+                            else {
+                                panic!("original body missing");
+                            };
+                            bytes[0] ^= 1;
+                        }));
                         let mut old_version = 0;
                         let before = device.command_log().len();
                         // Fault injection at catalog reply boundary after exact

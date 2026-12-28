@@ -167,15 +167,18 @@ fn encode(
         0
     };
     let version = if evidence.admission.paged_visibility {
-        if version != 2
+        if !matches!(version, 2 | 4)
             || members
                 .iter()
                 .any(|(member, _)| !member.admission.paged_visibility)
         {
-            return Err(CatalogError::Invalid("分页原检查点仅限一个完整 DP/IP 组"));
+            return Err(CatalogError::Invalid("分页原检查点仅限一个完整 DP 组"));
         }
-        // Older ordinary checkpoint decoders must reject this history.
-        typed_checkpoint::VERSION
+        if version == 2 {
+            typed_checkpoint::VERSION
+        } else {
+            typed_checkpoint::DP_ONLY_VERSION
+        }
     } else {
         version
     };
@@ -212,7 +215,10 @@ fn committed(identity: ActiveIndexIdentity) -> CommittedIndexConstruct {
 }
 
 fn valid_plan_encoding(raw: &[u8]) -> bool {
-    if raw.len() == 267 && raw.get(32) == Some(&typed_checkpoint::VERSION) {
+    if matches!(
+        (raw.len(), raw.get(32)),
+        (267, Some(&typed_checkpoint::VERSION)) | (379, Some(&typed_checkpoint::DP_ONLY_VERSION))
+    ) {
         return true;
     }
     matches!(
@@ -237,7 +243,7 @@ fn decode(
         base: committed(active_volume::decode_index(volume, &raw[65..115])?),
         dp: committed(active_volume::decode_index(volume, &raw[115..165])?),
         ip_sha256: raw[165..197].try_into().expect("fixed IP digest"),
-        incremental_proof: if matches!(raw[32], 3 | 4 | 6 | 7) {
+        incremental_proof: if matches!(raw[32], 3 | 4 | 6 | 7 | typed_checkpoint::DP_ONLY_VERSION) {
             Some(DeferredIncrementalProof {
                 retained_ip: committed(active_volume::decode_index(volume, &raw[267..317])?),
                 materialized_sha256: raw[317..349].try_into().expect("fixed materialized digest"),
@@ -1036,6 +1042,63 @@ impl ManagedCatalog {
                     reason: interrupted::inspect(self, &pending, reservation, device)?,
                 });
             };
+            if members
+                .first()
+                .is_some_and(|(proof, _)| proof.admission.paged_visibility)
+            {
+                drop(tr);
+                let settled = Box::pin(self.run_typed_checkpoint(
+                    intent,
+                    route,
+                    writer_epoch,
+                    reservation,
+                    device,
+                    dp_only,
+                    admit,
+                    #[cfg(test)]
+                    false,
+                    #[cfg(test)]
+                    false,
+                    #[cfg(test)]
+                    &mut 0,
+                    #[cfg(test)]
+                    || Ok(()),
+                ))
+                .await?;
+                // A Full request may encounter a previously sealed DP-only
+                // plan. Recover that exact plan first, then settle its
+                // retained IP on the same logical generation.
+                if !dp_only
+                    && let Some(index) = settled
+                    && self
+                        .deferred_ip_maintenance_due(
+                            &intent.library_serial,
+                            route,
+                            writer_epoch,
+                            intent.volume_id,
+                            reservation,
+                            true,
+                        )
+                        .await
+                        .map_err(catalog)?
+                {
+                    let caught_up = Box::pin(self.checkpoint_deferred_ip_maintenance(
+                        &intent.library_serial,
+                        route,
+                        writer_epoch,
+                        intent.volume_id,
+                        reservation,
+                        device,
+                    ))
+                    .await?;
+                    if caught_up != Some(index) {
+                        return Err(catalog(CatalogError::Corrupt(
+                            "分页原检查点 IP 追平代次不同",
+                        )));
+                    }
+                }
+                return Ok(settled);
+            }
             #[cfg(not(test))]
             if members
                 .iter()

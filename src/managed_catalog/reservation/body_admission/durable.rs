@@ -163,7 +163,7 @@ impl DurableBodyEvidence {
     async fn require_pending_registration_at(
         &self,
         tr: &Transaction,
-        #[cfg(test)] expected_terminal: Option<&[u8]>,
+        expected_terminal: Option<&[u8]>,
     ) -> Result<ActiveIndexIdentity> {
         let receipt = &self.receipt;
         let (intent, _) = matching_at(tr, receipt)
@@ -177,8 +177,6 @@ impl DurableBodyEvidence {
         {
             return Err(CatalogError::Corrupt("正文持久化证明原预约卷倒排缺失"));
         }
-        #[cfg(not(test))]
-        let expected_terminal: Option<&[u8]> = None;
         if tr
             .get(
                 &op_key(
@@ -219,13 +217,7 @@ impl DurableBodyEvidence {
     }
 
     async fn require_registration_at(&self, tr: &Transaction) -> Result<()> {
-        let current = self
-            .require_pending_registration_at(
-                tr,
-                #[cfg(test)]
-                None,
-            )
-            .await?;
+        let current = self.require_pending_registration_at(tr, None).await?;
         self.admission
             .require_current(tr, &self.admission.original, current)
             .await
@@ -243,7 +235,6 @@ impl DurableBodyEvidence {
             route,
             writer_epoch,
             reservation,
-            #[cfg(test)]
             None,
         )
         .await
@@ -255,14 +246,10 @@ impl DurableBodyEvidence {
         route: ActiveLibraryRoute,
         writer_epoch: u64,
         reservation: crate::scsi::reservation::ReservationKey,
-        #[cfg(test)] expected_terminal: Option<&[u8]>,
+        expected_terminal: Option<&[u8]>,
     ) -> Result<()> {
-        self.require_pending_registration_at(
-            tr,
-            #[cfg(test)]
-            expected_terminal,
-        )
-        .await?;
+        self.require_pending_registration_at(tr, expected_terminal)
+            .await?;
         let intent = &self.admission.original;
         let ns = volume_write_binding::require_deferred_checkpoint_writer_at(
             tr,

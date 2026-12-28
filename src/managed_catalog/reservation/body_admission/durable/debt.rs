@@ -743,6 +743,8 @@ impl IndexDebt {
             return Err(CatalogError::Invalid("实验延迟正文发布不支持回收成员"));
         }
         if let Some((route, epoch, reservation)) = takeover {
+            #[cfg(not(test))]
+            let expected_terminal = None;
             #[cfg(test)]
             let expected_terminal = expected_references.and_then(|rows| {
                 rows.iter()
@@ -755,7 +757,6 @@ impl IndexDebt {
                     route,
                     epoch,
                     reservation,
-                    #[cfg(test)]
                     expected_terminal,
                 )
                 .await?;

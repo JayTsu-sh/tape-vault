@@ -4,14 +4,12 @@
 use super::super::super::shared_records::SharedCheckpointTransport;
 use super::debt::directory_overlay::typed;
 use super::*;
-#[cfg(test)]
 use crate::error::{Result as TapeResult, TapeError};
-#[cfg(test)]
 use crate::scsi::transport::ScsiTransport;
-#[cfg(test)]
 use crate::tape::commands::TapeDrive;
 
 pub(super) const VERSION: u8 = 8;
+pub(super) const DP_ONLY_VERSION: u8 = 9;
 const ISSUE_SUBTYPE: u8 = 26;
 const SETTLED_SUBTYPE: u8 = 27;
 
@@ -24,7 +22,6 @@ fn settled_key(intent: &ActiveFileIntent) -> Vec<u8> {
 fn bad() -> CatalogError {
     CatalogError::Corrupt("分页原检查点与目录封存不同")
 }
-#[cfg(test)]
 fn catalog(error: CatalogError) -> TapeError {
     TapeError::Catalog(error.to_string())
 }
@@ -78,7 +75,6 @@ fn settled_value(leader: &ActiveFileIntent, issue: &[u8], eod: u64, files: u64) 
     )
 }
 
-#[cfg(test)]
 async fn authority_at(
     tr: &Transaction,
     members: &[(DurableBodyEvidence, IndexDebt)],
@@ -132,7 +128,6 @@ async fn authority_at(
         .ok_or_else(bad)
 }
 
-#[cfg(test)]
 async fn original_at(
     tr: &Transaction,
     leader: &ActiveFileIntent,
@@ -267,7 +262,7 @@ pub(super) async fn require_optional_history_at(
     raw: &[u8],
     history: &active_volume::DeferredCheckpointHistory,
 ) -> Result<()> {
-    if raw.get(32) != Some(&VERSION) {
+    if !matches!(raw.get(32), Some(&VERSION) | Some(&DP_ONLY_VERSION)) {
         return Ok(());
     }
     let key = record_key_for_identity(
@@ -292,7 +287,6 @@ pub(super) async fn require_optional_history_at(
     Ok(())
 }
 
-#[cfg(test)]
 async fn require_completed_typed_at(
     tr: &Transaction,
     members: &[(DurableBodyEvidence, IndexDebt)],
@@ -336,15 +330,48 @@ async fn require_completed_typed_at(
     Ok(())
 }
 
+/// Preserve the exact independently checked body read through the later
+/// FDB reauthorization. A successful read does not authorize remounting on
+/// an altered lane or cartridge before recovering the sealed index.
+struct BodyReadWitness {
+    handle: uuid::Uuid,
+    execution: (u64, usize),
+    session: u64,
+    medium: Option<[u8; 32]>,
+}
+
+impl BodyReadWitness {
+    fn check(&self, device: &dyn ScsiTransport) -> TapeResult<()> {
+        if device.guarded_handle_id() != Some(self.handle)
+            || device.execution_guard() != Some(self.execution)
+            || device.session_epoch() != Some(self.session)
+            || device.medium_change_token() != self.medium
+        {
+            return Err(TapeError::ReadIntegrity("分页原正文读回通道改变"));
+        }
+        Ok(())
+    }
+}
+
 /// Verify original physical body bytes after a sealed DP is already present.
 /// Never infer success from matching DP generation alone.
-#[cfg(test)]
 fn verify_body_after_checkpoint(
     members: &[(DurableBodyEvidence, IndexDebt)],
     volume: &LtfsVolume<'_>,
-    device: &SharedCheckpointTransport<'_>,
+    device: &dyn ScsiTransport,
     reservation: ReservationKey,
-) -> TapeResult<()> {
+) -> TapeResult<BodyReadWitness> {
+    let handle = device
+        .guarded_handle_id()
+        .ok_or(TapeError::ReadIntegrity("分页原设备通道缺失"))?;
+    let execution = device
+        .execution_guard()
+        .ok_or(TapeError::ReadIntegrity("分页原执行许可缺失"))?;
+    let lane = device.pin_guarded_lane(Some(handle))?;
+    let medium = device.medium_change_token();
+    let mut session = device
+        .session_epoch()
+        .ok_or(TapeError::ReadIntegrity("分页原设备代次缺失"))?;
     let drive = TapeDrive::new(device);
     let block_size = volume.block_size() as u64;
     let mut buffer = crate::scsi::buffer::TransferBuffer::new(block_size as usize);
@@ -375,6 +402,12 @@ fn verify_body_after_checkpoint(
         }
         crate::scsi::reservation::verify_holder_without_ua_retry(device, reservation)?;
         drive.deferred_locate(1, Some(extent.start_block))?;
+        session = session
+            .checked_add(1)
+            .ok_or(TapeError::ReadIntegrity("分页原设备代次溢出"))?;
+        if device.session_epoch() != Some(session) {
+            return Err(TapeError::ReadIntegrity("分页原正文定位通道改变"));
+        }
         drive.deferred_position(1, extent.start_block)?;
         let mut remaining = extent.byte_count;
         let mut hash = Sha256::new();
@@ -389,11 +422,20 @@ fn verify_body_after_checkpoint(
             return Err(TapeError::ReadIntegrity("分页原正文回读摘要不同"));
         }
     }
-    device.check()
+    crate::scsi::reservation::verify_holder_without_ua_retry(device, reservation)?;
+    let witness = BodyReadWitness {
+        handle,
+        execution,
+        session,
+        medium,
+    };
+    witness.check(device)?;
+    drop(lane);
+    Ok(witness)
 }
 
-#[cfg(test)]
 impl ManagedCatalog {
+    #[cfg(test)]
     pub(in crate::managed_catalog) fn fixture_typed_checkpoint_history_keys(
         &self,
         leader: &ActiveFileIntent,
@@ -406,6 +448,7 @@ impl ManagedCatalog {
         ]
     }
 
+    #[cfg(test)]
     pub(in crate::managed_catalog) async fn fixture_checkpoint_typed_directory(
         &self,
         leader: &ActiveFileIntent,
@@ -428,6 +471,7 @@ impl ManagedCatalog {
         .await
     }
 
+    #[cfg(test)]
     pub(in crate::managed_catalog) async fn fixture_checkpoint_typed_directory_with_version(
         &self,
         leader: &ActiveFileIntent,
@@ -451,6 +495,7 @@ impl ManagedCatalog {
         .await
     }
 
+    #[cfg(test)]
     pub(in crate::managed_catalog) async fn fixture_checkpoint_typed_directory_with_hooks(
         &self,
         leader: &ActiveFileIntent,
@@ -462,6 +507,63 @@ impl ManagedCatalog {
         old_version: &mut i64,
         after_body_reads: impl FnOnce() -> TapeResult<()>,
     ) -> TapeResult<ActiveIndexIdentity> {
+        self.run_typed_checkpoint(
+            leader,
+            route,
+            epoch,
+            reservation,
+            device,
+            false,
+            || true,
+            true,
+            lose_reply,
+            old_version,
+            after_body_reads,
+        )
+        .await?
+        .ok_or_else(|| catalog(bad()))
+    }
+
+    #[cfg(test)]
+    pub(in crate::managed_catalog) async fn fixture_checkpoint_ordinary_typed_with_hooks(
+        &self,
+        leader: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: ReservationKey,
+        device: &dyn ScsiTransport,
+        after_body_reads: impl FnOnce() -> TapeResult<()>,
+    ) -> TapeResult<Option<ActiveIndexIdentity>> {
+        self.run_typed_checkpoint(
+            leader,
+            route,
+            epoch,
+            reservation,
+            device,
+            true,
+            || true,
+            false,
+            false,
+            &mut 0,
+            after_body_reads,
+        )
+        .await
+    }
+
+    pub(super) async fn run_typed_checkpoint(
+        &self,
+        leader: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: ReservationKey,
+        device: &dyn ScsiTransport,
+        dp_only: bool,
+        mut admit: impl FnMut() -> bool,
+        #[cfg(test)] strict: bool,
+        #[cfg(test)] lose_reply: bool,
+        #[cfg(test)] old_version: &mut i64,
+        #[cfg(test)] after_body_reads: impl FnOnce() -> TapeResult<()>,
+    ) -> TapeResult<Option<ActiveIndexIdentity>> {
         let (members, root, plan, expected_files) = {
             let tr = self
                 .db
@@ -503,7 +605,7 @@ impl ManagedCatalog {
                     )
                     .await
                     .map_err(catalog)?;
-                    return Ok(plan.dp.into());
+                    return Ok(Some(plan.dp.into()));
                 }
             }
             if tr
@@ -535,8 +637,22 @@ impl ManagedCatalog {
             }
             (members, root, plan, expected_files)
         };
-        let transport = SharedCheckpointTransport::new(device)?;
-        let mut volume = LtfsVolume::mount_for_deferred_recovery(&transport, reservation)?;
+        if plan.is_none() && !admit() {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        let strict_transport = strict
+            .then(|| SharedCheckpointTransport::new(device))
+            .transpose()?;
+        #[cfg(test)]
+        let device = strict_transport
+            .as_ref()
+            .map_or(device, |transport| transport as &dyn ScsiTransport);
+        let handle = device
+            .guarded_handle_id()
+            .ok_or(TapeError::ReadIntegrity("分页原设备通道缺失"))?;
+        let _lane = device.pin_guarded_lane(Some(handle))?;
+        let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
         let current = volume.verified_deferred_recovery_index_construct()?;
         let mut physical_files = 0u64;
         volume.index().walk_files(|_, _| physical_files += 1);
@@ -555,7 +671,10 @@ impl ManagedCatalog {
             return Err(catalog(bad()));
         }
         let receipt = if let Some(plan) = plan {
-            verify_body_after_checkpoint(&members, &volume, &transport, reservation)?;
+            let body_witness =
+                verify_body_after_checkpoint(&members, &volume, device, reservation)?;
+            #[cfg(test)]
+            after_body_reads()?;
             // Re-authorize original source after physical reads, before repair.
             {
                 let tr = self
@@ -595,11 +714,15 @@ impl ManagedCatalog {
                 }
                 require_issue(leader, root, &raw, &issue).map_err(catalog)?;
             }
-            transport.permit_mutations()?;
-            volume.recover_completed_deferred_checkpoint(&RecordedDeferredCheckpoint::fixture(
-                plan,
+            #[cfg(test)]
+            if let Some(transport) = &strict_transport {
+                transport.permit_mutations()?;
+            }
+            body_witness.check(device)?;
+            volume.recover_completed_deferred_checkpoint(&RecordedDeferredCheckpoint {
+                description: plan,
                 reservation,
-            ))?
+            })?
         } else {
             let recovery = checkpoint_common::recover_members(&member_refs(&members), &mut volume)?;
             // The existing cold restore admission callback runs after exact
@@ -608,7 +731,14 @@ impl ManagedCatalog {
             // authority recheck, without changing the ordinary PUT path.
             let mut admission = Ok(());
             let restored = volume.restore_deferred_body_with_admission(recovery, || {
-                admission = after_body_reads().and_then(|()| {
+                if !admit() {
+                    return false;
+                }
+                #[cfg(test)]
+                let hook = after_body_reads();
+                #[cfg(not(test))]
+                let hook = Ok(());
+                admission = hook.and_then(|()| {
                     futures_executor::block_on(async {
                         let tr = self
                             .db
@@ -641,20 +771,44 @@ impl ManagedCatalog {
                         {
                             return Err(catalog(bad()));
                         }
-                        transport.permit_recovery_body_barrier()
+                        #[cfg(test)]
+                        if let Some(transport) = &strict_transport {
+                            transport.permit_recovery_body_barrier()?;
+                        }
+                        Ok(())
                     })
                 });
                 admission.is_ok()
             })?;
             admission?;
             if !restored {
-                return Err(catalog(bad()));
+                return Ok(None);
             }
-            let prepared =
-                volume.prepare_deferred_full_checkpoint(crate::ltfs::label::ltfs_time_now())?;
-            let guard = volume.shared_checkpoint_issue_guard(&prepared)?;
+            if !admit() {
+                return Ok(None);
+            }
+            let prepared = if dp_only {
+                volume.prepare_deferred_checkpoint(
+                    crate::ltfs::label::ltfs_time_now(),
+                    false,
+                    false,
+                )?
+            } else {
+                volume.prepare_deferred_full_checkpoint(crate::ltfs::label::ltfs_time_now())?
+            };
+            #[cfg(test)]
+            let strict_guard = strict
+                .then(|| volume.shared_checkpoint_issue_guard(&prepared))
+                .transpose()?;
+            let ordinary_fingerprint =
+                volume.original_checkpoint_issue_fingerprint(&prepared, epoch)?;
+            let fingerprint = ordinary_fingerprint;
+            #[cfg(test)]
+            let fingerprint = strict_guard
+                .as_ref()
+                .map_or(fingerprint, |guard| guard.fingerprint());
             let raw = encode(&members, prepared.description()).map_err(catalog)?;
-            let issue = issue_value(leader, root, &raw, guard.fingerprint());
+            let issue = issue_value(leader, root, &raw, fingerprint);
             let tr = self
                 .db
                 .create_trx()
@@ -688,7 +842,21 @@ impl ManagedCatalog {
             {
                 return Err(catalog(bad()));
             }
-            guard.check()?;
+            #[cfg(test)]
+            if let Some(guard) = &strict_guard {
+                guard.check()?;
+            }
+            if volume.original_checkpoint_issue_fingerprint(&prepared, epoch)?
+                != ordinary_fingerprint
+            {
+                return Err(TapeError::ReadIntegrity("分页原封存发令通道改变"));
+            }
+            // Foreground requests may arrive while preparation or the FDB
+            // checks wait. Do not seal fresh background work after admission
+            // has closed; the original successful body barrier stays valid.
+            if !admit() {
+                return Ok(None);
+            }
             tr.set(&key_for(leader), &raw);
             tr.set(&issue_key(leader), &issue);
             tr.commit()
@@ -733,15 +901,34 @@ impl ManagedCatalog {
                     return Err(catalog(bad()));
                 }
             }
-            guard.check()?;
-            transport.permit_mutations()?;
-            volume
-                .commit_sealed_deferred_checkpoint(&SealedDeferredCheckpoint::fixture(prepared))?
+            #[cfg(test)]
+            if let Some(guard) = &strict_guard {
+                guard.check()?;
+            }
+            if volume.original_checkpoint_issue_fingerprint(&prepared, epoch)?
+                != ordinary_fingerprint
+            {
+                return Err(TapeError::ReadIntegrity("分页原封存发令通道改变"));
+            }
+            #[cfg(test)]
+            if let Some(transport) = &strict_transport {
+                transport.permit_mutations()?;
+            }
+            volume.commit_sealed_deferred_checkpoint(&SealedDeferredCheckpoint { prepared })?
         };
-        transport.check()?;
-        let witness = volume.shared_verified_checkpoint_witness(&receipt)?;
-        volume.verify_shared_checkpoint_vci(receipt.description(), receipt.dp_eod(), &witness)?;
-        transport.check()?;
+        volume.require_original_checkpoint_witness(&receipt)?;
+        #[cfg(test)]
+        let witness = if strict {
+            let witness = volume.shared_verified_checkpoint_witness(&receipt)?;
+            volume.verify_shared_checkpoint_vci(
+                receipt.description(),
+                receipt.dp_eod(),
+                &witness,
+            )?;
+            Some(witness)
+        } else {
+            None
+        };
         let tr = self
             .db
             .create_trx()
@@ -823,30 +1010,39 @@ impl ManagedCatalog {
         );
         // Capture a fresh read version immediately before the final atomic
         // switch (no longer pin a version across mechanical recovery).
-        *old_version = self
-            .db
-            .create_trx()
-            .map_err(CatalogError::from)
-            .map_err(catalog)?
-            .get_read_version()
-            .await
-            .map_err(CatalogError::from)
-            .map_err(catalog)?;
-        transport.check()?;
-        witness.check(&transport)?;
+        #[cfg(test)]
+        {
+            *old_version = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(catalog)?
+                .get_read_version()
+                .await
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+        }
+        volume.require_original_checkpoint_witness(&receipt)?;
+        #[cfg(test)]
+        if let Some(witness) = &witness {
+            witness.check(device)?;
+        }
         tr.commit()
             .await
             .map_err(foundationdb::FdbError::from)
             .map_err(CatalogError::from)
             .map_err(catalog)?;
+        #[cfg(test)]
         if lose_reply {
             return Err(catalog(CatalogError::Client(
                 foundationdb::FdbError::from_code(1021),
             )));
         }
-        let settled =
-            SettledDeferredCheckpoint::fixture(receipt.description().clone(), reservation);
+        let settled = SettledDeferredCheckpoint {
+            description: receipt.description().clone(),
+            reservation,
+        };
         volume.finish_deferred_checkpoint(&settled)?;
-        Ok(settled.description().dp.into())
+        Ok(Some(settled.description().dp.into()))
     }
 }

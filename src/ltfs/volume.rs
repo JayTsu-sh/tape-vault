@@ -6341,6 +6341,86 @@ impl<'a> LtfsVolume<'a> {
         Ok(())
     }
 
+    /// Independent ordinary records use the established guarded drive lane,
+    /// current PR and verified original extent bytes. The SG transport need
+    /// not implement the shared-record opaque medium mutation protocol.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn original_checkpoint_issue_fingerprint(
+        &self,
+        prepared: &PreparedDeferredCheckpoint,
+        writer_epoch: u64,
+    ) -> Result<[u8; 32]> {
+        self.require_deferred_pending()?;
+        let state = self.deferred_recovery.as_ref().expect("checked pending");
+        if state.source_proof != prepared.source_proof
+            || state.after_view != prepared.after_view
+            || state.reservation != prepared.reservation()
+        {
+            return Err(TapeError::ReadIntegrity("原检查点发令来源改变"));
+        }
+        let witness = SharedBodyEnd {
+            reservation: state.reservation,
+            end_block: prepared.body_end,
+            session: state.device_epoch,
+            medium: state.medium_token,
+            execution: state.execution_guard,
+            guarded_handle: state.guarded_handle,
+        };
+        witness.check_original(self.device)?;
+        crate::scsi::reservation::verify_holder_without_ua_retry(self.device, state.reservation)?;
+        witness.check_original(self.device)?;
+        Ok(Sha256::new()
+            .chain_update(b"tape-rs/original-checkpoint-issue/1")
+            .chain_update(prepared.source_proof)
+            .chain_update(prepared.after_view)
+            .chain_update(state.reservation.0.to_be_bytes())
+            .chain_update(writer_epoch.to_be_bytes())
+            .chain_update(
+                state
+                    .execution_guard
+                    .expect("checked execution")
+                    .0
+                    .to_be_bytes(),
+            )
+            .chain_update([u8::from(state.medium_token.is_some())])
+            .chain_update(state.medium_token.unwrap_or([0; 32]))
+            .chain_update(state.device_epoch.expect("checked session").to_be_bytes())
+            .chain_update(state.guarded_handle.expect("checked handle").as_bytes())
+            .finalize()
+            .into())
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) fn require_original_checkpoint_witness(
+        &self,
+        verified: &VerifiedDeferredCheckpoint,
+    ) -> Result<()> {
+        let state = self
+            .deferred_recovery
+            .as_ref()
+            .ok_or(TapeError::ReadIntegrity("原结清缺少物理核验来源"))?;
+        if !state.physical_done
+            || state.reservation != verified.reservation()
+            || state.source_proof != verified.description().source_proof
+            || state.after_view != verified.description().after_view
+            || self.committed_construct != verified.description().dp
+            || self.recovery.dp.eod != verified.dp_eod()
+        {
+            return Err(TapeError::ReadIntegrity("原结清物理核验来源改变"));
+        }
+        let witness = SharedBodyEnd {
+            reservation: state.reservation,
+            end_block: verified.dp_eod(),
+            session: state.device_epoch,
+            medium: state.medium_token,
+            execution: state.execution_guard,
+            guarded_handle: state.guarded_handle,
+        };
+        witness.check_original(self.device)?;
+        crate::scsi::reservation::verify_holder_without_ua_retry(self.device, state.reservation)?;
+        witness.check_original(self.device)
+    }
+
     #[cfg(all(feature = "fdb", test))]
     pub(crate) fn shared_checkpoint_issue_guard(
         &self,
