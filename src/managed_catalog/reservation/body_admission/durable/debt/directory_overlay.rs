@@ -8,6 +8,47 @@ mod materialization;
 pub(in crate::managed_catalog) mod typed;
 type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 
+/// An untyped RYW fixture puts ordinary rows in a transaction that it never
+/// commits. No actual canonical source may use that live-original exception.
+struct ProjectionAuthority {
+    transaction: usize,
+    members: Vec<ActiveFileIntent>,
+}
+tokio::task_local! {
+    static PROJECTION: ProjectionAuthority;
+}
+
+pub(in crate::managed_catalog) fn require_projected_member(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+) -> Result<()> {
+    if PROJECTION
+        .try_with(|authority| {
+            authority.transaction == std::ptr::from_ref(tr) as usize
+                && authority.members.contains(original)
+        })
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    Err(CatalogError::Incomplete)
+}
+
+async fn projected_read<T>(
+    tr: &Transaction,
+    members: &[(DurableBodyEvidence, IndexDebt)],
+    read: impl std::future::Future<Output = T>,
+) -> T {
+    let authority = ProjectionAuthority {
+        transaction: std::ptr::from_ref(tr) as usize,
+        members: members
+            .iter()
+            .map(|(proof, _)| proof.admission.original.clone())
+            .collect(),
+    };
+    PROJECTION.scope(authority, read).await
+}
+
 // Measure the actual proof entry points only in the scoped test snapshot.
 // Independent test tasks cannot contribute to another snapshot's counts.
 tokio::task_local! {
@@ -530,14 +571,27 @@ pub(in crate::managed_catalog) struct ProjectedRead<'tx> {
 }
 
 impl ProjectedRead<'_> {
+    async fn read<T>(&self, future: impl std::future::Future<Output = T>) -> T {
+        if let Some(group) = &self.group {
+            projected_read(self.transaction, &group.members, future).await
+        } else {
+            future.await
+        }
+    }
+
     pub(in crate::managed_catalog) async fn metadata(
         &self,
         namespace: Uuid,
         serial: &str,
         path: &[u8],
     ) -> Result<Option<ResolvedPath>> {
-        ManagedCatalog::fixture_projected_metadata_at(self.transaction, namespace, serial, path)
-            .await
+        self.read(ManagedCatalog::fixture_projected_metadata_at(
+            self.transaction,
+            namespace,
+            serial,
+            path,
+        ))
+        .await
     }
 
     pub(in crate::managed_catalog) async fn source(
@@ -547,13 +601,13 @@ impl ProjectedRead<'_> {
         path: &[u8],
         fence: ReadCatalogFence<'_>,
     ) -> Result<Option<ActiveReadSource>> {
-        ManagedCatalog::fixture_projected_source_at(
+        self.read(ManagedCatalog::fixture_projected_source_at(
             self.transaction,
             namespace,
             serial,
             path,
             fence,
-        )
+        ))
         .await
     }
 
@@ -562,8 +616,13 @@ impl ProjectedRead<'_> {
         request: &ActiveFileRequest,
         route: ActiveLibraryRoute,
     ) -> Result<(Option<PublishOutcome>, bool)> {
-        ManagedCatalog::original_result_at(self.transaction, request, route, self.group.as_ref())
-            .await
+        self.read(ManagedCatalog::original_result_at(
+            self.transaction,
+            request,
+            route,
+            self.group.as_ref(),
+        ))
+        .await
     }
 
     pub(in crate::managed_catalog) async fn children(
@@ -581,7 +640,14 @@ impl ProjectedRead<'_> {
         else {
             return Err(CatalogError::Incomplete);
         };
-        lookup::list_active_children_at(self.transaction, namespace, id, None, 100).await
+        self.read(lookup::list_active_children_at(
+            self.transaction,
+            namespace,
+            id,
+            None,
+            100,
+        ))
+        .await
     }
 }
 
@@ -639,10 +705,20 @@ pub(in crate::managed_catalog) async fn project_at<'tx>(
             return Err(CatalogError::Corrupt("实验分页目录原投影键冲突"));
         }
     }
+    typed::require_no_locators_at(tr, leader, &members, &plan).await?;
     for (key, value) in &rows {
         tr.set(key, value);
     }
-    let group = VerifiedReadGroup::verify(tr, members).await?;
+    let authority = ProjectionAuthority {
+        transaction: std::ptr::from_ref(tr) as usize,
+        members: members
+            .iter()
+            .map(|(proof, _)| proof.admission.original.clone())
+            .collect(),
+    };
+    let group = PROJECTION
+        .scope(authority, VerifiedReadGroup::verify(tr, members))
+        .await?;
     Ok(ProjectedRead {
         transaction: tr,
         group: Some(group),

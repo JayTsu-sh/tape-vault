@@ -18,11 +18,14 @@ pub(in crate::managed_catalog) struct SharedCheckpointTransport<'a> {
     medium: std::cell::Cell<[u8; 32]>,
     session: std::cell::Cell<u64>,
     mutations_allowed: std::cell::Cell<bool>,
+    recovery_barrier_allowed: std::cell::Cell<bool>,
     failed: std::cell::Cell<bool>,
 }
 
 impl<'a> SharedCheckpointTransport<'a> {
-    pub(super) fn new(device: &'a dyn crate::scsi::transport::ScsiTransport) -> TapeResult<Self> {
+    pub(in crate::managed_catalog) fn new(
+        device: &'a dyn crate::scsi::transport::ScsiTransport,
+    ) -> TapeResult<Self> {
         let execution = device.execution_guard().ok_or_else(Self::lost)?;
         let handle = device.guarded_handle_id().ok_or_else(Self::lost)?;
         let medium = device.medium_change_token().ok_or_else(Self::lost)?;
@@ -39,6 +42,7 @@ impl<'a> SharedCheckpointTransport<'a> {
             medium: std::cell::Cell::new(medium),
             session: std::cell::Cell::new(session),
             mutations_allowed: std::cell::Cell::new(false),
+            recovery_barrier_allowed: std::cell::Cell::new(false),
             failed: std::cell::Cell::new(false),
         };
         transport.check()?;
@@ -62,7 +66,18 @@ impl<'a> SharedCheckpointTransport<'a> {
         Ok(())
     }
 
-    pub(super) fn permit_mutations(&self) -> TapeResult<()> {
+    /// Reestablish original successful body durability after exact cold
+    /// verification. No new index command is authorized by this permission.
+    pub(in crate::managed_catalog) fn permit_recovery_body_barrier(&self) -> TapeResult<()> {
+        self.check()?;
+        if self.mutations_allowed.get() || self.recovery_barrier_allowed.replace(true) {
+            self.failed.set(true);
+            return Err(Self::lost());
+        }
+        Ok(())
+    }
+
+    pub(in crate::managed_catalog) fn permit_mutations(&self) -> TapeResult<()> {
         self.check()?;
         self.mutations_allowed.set(true);
         Ok(())
@@ -77,7 +92,11 @@ impl<'a> SharedCheckpointTransport<'a> {
         self.check()?;
         let op = *cdb.first().ok_or_else(Self::lost)?;
         let mutation = matches!(op, WRITE_6 | WRITE_FILEMARKS_6 | WRITE_ATTRIBUTE);
-        if (mutation && !self.mutations_allowed.get())
+        let original_barrier = mutation
+            && !self.mutations_allowed.get()
+            && cdb == crate::scsi::cdb::write_filemarks(0)
+            && self.recovery_barrier_allowed.replace(false);
+        if (mutation && !self.mutations_allowed.get() && !original_barrier)
             || (!mutation
                 && !matches!(
                     op,

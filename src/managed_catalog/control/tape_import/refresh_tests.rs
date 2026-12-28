@@ -2235,6 +2235,12 @@ fn paged_public_metadata_and_results_follow_original_marker() {
 }
 
 #[test]
+#[ignore = "隔离 FDB；分页原组物理结清与目录原子迁移"]
+fn paged_typed_checkpoint_settles_original_and_migrates_directory() {
+    run_body_fixture(BodyCase::PagedDirectoryCheckpoint);
+}
+
+#[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；实验目录逐页物化及接管"]
 fn paged_directory_materialization_preserves_original_marker_and_receipts() {
     run_body_fixture(BodyCase::PagedDirectoryMaterialization);
@@ -2718,6 +2724,7 @@ enum BodyCase {
     PagedUnknownBarrier,
     PagedDirectoryVisibility,
     PagedDirectoryPublicRefs,
+    PagedDirectoryCheckpoint,
     PagedDirectoryMaterialization,
     LegacyCompanion,
     Frontier,
@@ -2989,6 +2996,7 @@ async fn run_body_execution(case: BodyCase) {
                 | BodyCase::PagedUnknownBarrier
                 | BodyCase::PagedDirectoryVisibility
                 | BodyCase::PagedDirectoryPublicRefs
+                | BodyCase::PagedDirectoryCheckpoint
                 | BodyCase::PagedDirectoryMaterialization
                 | BodyCase::LegacyCompanion
                 | BodyCase::Frontier
@@ -3095,7 +3103,10 @@ async fn run_body_execution(case: BodyCase) {
             library.drive(0)
         };
         let paged_get_permission = crate::daemon::permission::Permission::default();
-        if case == BodyCase::PagedDirectoryPublicRefs {
+        if matches!(
+            case,
+            BodyCase::PagedDirectoryPublicRefs | BodyCase::PagedDirectoryCheckpoint
+        ) {
             assert!(paged_get_permission.renew(
                 101,
                 crate::daemon::permission::Phase::Execution,
@@ -7543,7 +7554,10 @@ async fn run_body_execution(case: BodyCase) {
             .unwrap();
             tr.commit().await.unwrap();
             let new_key = successor.claim.reservation();
-            if case == BodyCase::PagedDirectoryPublicRefs {
+            if matches!(
+                case,
+                BodyCase::PagedDirectoryPublicRefs | BodyCase::PagedDirectoryCheckpoint
+            ) {
                 assert!(paged_get_permission.renew(
                     successor.claim.round,
                     crate::daemon::permission::Phase::Execution,
@@ -7681,6 +7695,7 @@ async fn run_body_execution(case: BodyCase) {
                     | BodyCase::PagedUnknownBarrier
                     | BodyCase::PagedDirectoryVisibility
                     | BodyCase::PagedDirectoryPublicRefs
+                    | BodyCase::PagedDirectoryCheckpoint
                     | BodyCase::PagedDirectoryMaterialization
             );
             let batch = Uuid::new_v4();
@@ -7696,6 +7711,7 @@ async fn run_body_execution(case: BodyCase) {
                     | BodyCase::PagedUnknownBarrier
                     | BodyCase::PagedDirectoryVisibility
                     | BodyCase::PagedDirectoryPublicRefs
+                    | BodyCase::PagedDirectoryCheckpoint
                     | BodyCase::PagedDirectoryMaterialization
             );
             let new_group = if matches!(
@@ -7703,6 +7719,7 @@ async fn run_body_execution(case: BodyCase) {
                 BodyCase::PagedDirectoryVisibility
                     | BodyCase::PagedDirectoryMaterialization
                     | BodyCase::PagedDirectoryPublicRefs
+                    | BodyCase::PagedDirectoryCheckpoint
             ) {
                 crate::managed_catalog::BodyAppendAdmission::new_deferred_paged_visibility_group
             } else if registration_paged {
@@ -8386,6 +8403,7 @@ async fn run_body_execution(case: BodyCase) {
                 BodyCase::PagedDirectoryVisibility
                     | BodyCase::PagedDirectoryMaterialization
                     | BodyCase::PagedDirectoryPublicRefs
+                    | BodyCase::PagedDirectoryCheckpoint
             ) {
                 c.register_deferred_group_with_manifest(
                     &mut volume,
@@ -8427,7 +8445,10 @@ async fn run_body_execution(case: BodyCase) {
                 c.fixture_stage_directory_overlay(leader, member_count, false)
                     .await
                     .unwrap();
-                if case == BodyCase::PagedDirectoryPublicRefs {
+                if matches!(
+                    case,
+                    BodyCase::PagedDirectoryPublicRefs | BodyCase::PagedDirectoryCheckpoint
+                ) {
                     assert!(matches!(
                         c.fixture_stage_directory_references(leader, route, epoch, reservation, true).await,
                         Err(CatalogError::Client(error)) if error.code() == 1021
@@ -8545,6 +8566,698 @@ async fn run_body_execution(case: BodyCase) {
                     c.fixture_activate_directory_overlay(leader, route, epoch, reservation, false)
                         .await
                         .unwrap();
+                    if case == BodyCase::PagedDirectoryCheckpoint {
+                        // Forge the exact canonical publication bytes while
+                        // deleting every typed locator and registration. Live
+                        // original Q still forbids an ordinary public source;
+                        // only the scoped discarded RYW fixture may use it.
+                        let saved = c
+                            .fixture_inject_unsettled_canonical_rows(
+                                leader,
+                                route,
+                                epoch,
+                                reservation,
+                            )
+                            .await
+                            .unwrap();
+                        assert!(
+                            c.resolve_active_read_source_for_drive(
+                                &serial, &paths[0], route, &owner
+                            )
+                            .await
+                            .is_err()
+                        );
+                        assert!(
+                            c.active_upload_result(&leader.request(), route)
+                                .await
+                                .is_err()
+                        );
+                        let tr = c.db.create_trx().unwrap();
+                        for (key, value) in saved {
+                            if let Some(value) = value {
+                                tr.set(&key, &value);
+                            } else {
+                                tr.clear(&key);
+                            }
+                        }
+                        tr.commit().await.unwrap();
+                        // A partially materialized group must retain one original
+                        // logical view until the exact physical checkpoint closes Q.
+                        c.fixture_materialize_typed_layouts(
+                            leader,
+                            route,
+                            epoch,
+                            reservation,
+                            1,
+                            false,
+                        )
+                        .await
+                        .unwrap();
+                        let marker = c.fixture_directory_overlay_marker_key(leader);
+                        let peer = active_batch::file_claim_key_for(namespace, sibling.file_id);
+                        let writer = [
+                            PREFIX,
+                            b"drive-write-owner/1/",
+                            namespace.as_bytes(),
+                            volume_id.as_bytes(),
+                        ]
+                        .concat();
+                        let original_block = volume
+                            .staged_index()
+                            .find_file(&leader.ltfs_path().unwrap())
+                            .unwrap()
+                            .extents[0]
+                            .start_block;
+                        let tr = c.db.create_trx().unwrap();
+                        let original_marker =
+                            tr.get(&marker, false).await.unwrap().unwrap().to_vec();
+                        assert!(
+                            tr.get(&head_key(namespace, leader.file_id), false)
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                        drop(tr);
+                        drop(volume);
+                        // Missing original peer or current writer must block
+                        // before the cold mount or any command.
+                        for key in [&peer, &writer] {
+                            let tr = c.db.create_trx().unwrap();
+                            let saved = tr.get(key, false).await.unwrap().unwrap().to_vec();
+                            tr.clear(key);
+                            tr.commit().await.unwrap();
+                            let before = device.command_log();
+                            assert!(
+                                c.fixture_checkpoint_typed_directory(
+                                    leader,
+                                    route,
+                                    epoch,
+                                    reservation,
+                                    &device,
+                                    false
+                                )
+                                .await
+                                .is_err()
+                            );
+                            assert_eq!(device.command_log(), before);
+                            let tr = c.db.create_trx().unwrap();
+                            tr.set(key, &saved);
+                            tr.commit().await.unwrap();
+                        }
+                        let target_conflicts = active_volume::checkpoint_target_keys(head)
+                            .unwrap()
+                            .into_iter()
+                            .chain([
+                                active_batch::batch_key(volume_id, head.generation + 1),
+                                active_batch::prepared_batch_key(volume_id, head.generation + 1),
+                            ])
+                            .collect::<Vec<_>>();
+                        // A contradictory target history or legacy batch may not
+                        // allow even the original cold WFM0 rebarrier.
+                        for key in &target_conflicts {
+                            let tr = c.db.create_trx().unwrap();
+                            assert!(tr.get(key, false).await.unwrap().is_none());
+                            tr.set(key, b"orphan checkpoint target");
+                            tr.commit().await.unwrap();
+                            let before = device.command_log();
+                            assert!(
+                                c.fixture_checkpoint_typed_directory(
+                                    leader,
+                                    route,
+                                    epoch,
+                                    reservation,
+                                    &device,
+                                    false
+                                )
+                                .await
+                                .is_err()
+                            );
+                            assert_eq!(device.command_log(), before);
+                            let tr = c.db.create_trx().unwrap();
+                            tr.clear(key);
+                            tr.commit().await.unwrap();
+                        }
+                        // Revoke only the original FDB writer after the actual
+                        // body readback, leaving the simulator's PR untouched.
+                        // The independent WFM0 admission must still fence it.
+                        let tr = c.db.create_trx().unwrap();
+                        let saved_writer = tr.get(&writer, false).await.unwrap().unwrap().to_vec();
+                        drop(tr);
+                        let before = device.command_log().len();
+                        let mut unset_version = 0;
+                        assert!(
+                            c.fixture_checkpoint_typed_directory_with_hooks(
+                                leader,
+                                route,
+                                epoch,
+                                reservation,
+                                &device,
+                                false,
+                                &mut unset_version,
+                                || {
+                                    futures_executor::block_on(async {
+                                        let tr = c.db.create_trx().unwrap();
+                                        tr.clear(&writer);
+                                        tr.commit().await.unwrap();
+                                    });
+                                    Ok(())
+                                }
+                            )
+                            .await
+                            .is_err()
+                        );
+                        assert_eq!(unset_version, 0);
+                        let commands = device.command_log();
+                        assert!(commands[before..].contains(&crate::scsi::cdb::opcode::READ_6));
+                        assert!(!commands[before..].iter().any(|opcode| matches!(
+                            *opcode,
+                            crate::scsi::cdb::opcode::WRITE_6
+                                | crate::scsi::cdb::opcode::WRITE_FILEMARKS_6
+                                | crate::scsi::cdb::opcode::WRITE_ATTRIBUTE
+                        )));
+                        let tr = c.db.create_trx().unwrap();
+                        assert!(tr.get(&writer, false).await.unwrap().is_none());
+                        tr.set(&writer, &saved_writer);
+                        tr.commit().await.unwrap();
+                        // Actual DP/IP Full, unknown VCI response. Both original
+                        // typed visibility and original Q survive the failed attempt.
+                        device.start_timing(std::time::Instant::now());
+                        device.inject(crate::scsi::onboarding_test_fixture::Fault {
+                            opcode: crate::scsi::cdb::opcode::WRITE_ATTRIBUTE,
+                            action:
+                                crate::scsi::onboarding_test_fixture::FaultAction::CheckCondition {
+                                    sense_key: 6,
+                                    asc: 0x29,
+                                    ascq: 0,
+                                },
+                            after: 0,
+                            remaining: 1,
+                        });
+                        assert!(
+                            c.fixture_checkpoint_typed_directory(
+                                leader,
+                                route,
+                                epoch,
+                                reservation,
+                                &device,
+                                false
+                            )
+                            .await
+                            .is_err()
+                        );
+                        device.clear_faults();
+                        let trace = device.finish_timing();
+                        use crate::scsi::cdb::opcode;
+                        let mutations = trace
+                            .iter()
+                            .filter(|entry| {
+                                matches!(
+                                    entry.cdb[0],
+                                    opcode::WRITE_6
+                                        | opcode::WRITE_FILEMARKS_6
+                                        | opcode::WRITE_ATTRIBUTE
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(mutations[0].cdb, crate::scsi::cdb::write_filemarks(0));
+                        let writes = mutations
+                            .iter()
+                            .filter(|entry| entry.cdb[0] == opcode::WRITE_6)
+                            .collect::<Vec<_>>();
+                        assert_eq!(writes.len(), 2, "only the two physical index writes");
+                        assert!(writes.iter().all(|entry| {
+                            entry.transferred_bytes.is_some_and(|bytes| bytes < 524288)
+                        }));
+                        assert_eq!(
+                            c.observed_active_volume_index(&serial, volume_id)
+                                .await
+                                .unwrap(),
+                            head
+                        );
+                        assert_eq!(
+                            c.active_upload_result(&leader.request(), route)
+                                .await
+                                .unwrap(),
+                            Some(PublishOutcome::AlreadyApplied(1))
+                        );
+                        let tr = c.db.create_trx().unwrap();
+                        for intent in &intents {
+                            assert!(
+                                tr.get(&head_key(namespace, intent.file_id), false)
+                                    .await
+                                    .unwrap()
+                                    .is_none()
+                            );
+                            assert!(
+                                tr.get(&c.fixture_directory_original_claim_keys(intent)[0], false)
+                                    .await
+                                    .unwrap()
+                                    .is_some()
+                            );
+                        }
+                        drop(tr);
+                        // Even exact physical DP already present cannot repair
+                        // or publish through conflicting next-generation rows.
+                        for key in &target_conflicts {
+                            let tr = c.db.create_trx().unwrap();
+                            assert!(tr.get(key, false).await.unwrap().is_none());
+                            tr.set(key, b"orphan checkpoint target");
+                            tr.commit().await.unwrap();
+                            let before = device.command_log();
+                            assert!(
+                                c.fixture_checkpoint_typed_directory(
+                                    leader,
+                                    route,
+                                    epoch,
+                                    reservation,
+                                    &device,
+                                    false
+                                )
+                                .await
+                                .is_err()
+                            );
+                            assert_eq!(device.command_log(), before);
+                            let tr = c.db.create_trx().unwrap();
+                            tr.clear(key);
+                            tr.commit().await.unwrap();
+                        }
+                        // A matching DP index alone is not a body proof after
+                        // unknown reply. Corrupt original body, deny settlement
+                        // without rewriting it, then restore the test medium.
+                        library.with_cartridge_mut(barcode, |tape| {
+                            let LogicalObject::Record(bytes) =
+                                &mut tape.partitions[1].objects[original_block as usize]
+                            else {
+                                panic!("original body missing")
+                            };
+                            bytes[0] ^= 1;
+                        });
+                        let before = device.command_log().len();
+                        assert!(
+                            c.fixture_checkpoint_typed_directory(
+                                leader,
+                                route,
+                                epoch,
+                                reservation,
+                                &device,
+                                false
+                            )
+                            .await
+                            .is_err()
+                        );
+                        assert!(
+                            !device.command_log()[before..]
+                                .contains(&crate::scsi::cdb::opcode::WRITE_6)
+                        );
+                        assert_eq!(
+                            c.observed_active_volume_index(&serial, volume_id)
+                                .await
+                                .unwrap(),
+                            head
+                        );
+                        library.with_cartridge_mut(barcode, |tape| {
+                            let LogicalObject::Record(bytes) =
+                                &mut tape.partitions[1].objects[original_block as usize]
+                            else {
+                                panic!("original body missing")
+                            };
+                            bytes[0] ^= 1;
+                        });
+                        let mut old_version = 0;
+                        let before = device.command_log().len();
+                        // Fault injection at catalog reply boundary after exact
+                        // physical verification and successful migration commit.
+                        assert!(
+                            c.fixture_checkpoint_typed_directory_with_version(
+                                leader,
+                                route,
+                                epoch,
+                                reservation,
+                                &device,
+                                true,
+                                &mut old_version
+                            )
+                            .await
+                            .is_err()
+                        );
+                        assert!(
+                            !device.command_log()[before..]
+                                .contains(&crate::scsi::cdb::opcode::WRITE_6)
+                        );
+                        assert!(
+                            old_version > 0,
+                            "expected exact committed migration before lost reply"
+                        );
+                        assert_eq!(
+                            c.observed_active_volume_index(&serial, volume_id)
+                                .await
+                                .unwrap()
+                                .generation,
+                            head.generation + 1
+                        );
+                        let mut pinned = c.db.create_trx().unwrap();
+                        pinned.set_read_version(old_version);
+                        assert!(
+                            pinned
+                                .get(&head_key(namespace, leader.file_id), false)
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                        assert!(
+                            matches!(lookup::resolve_read_path_at(&pinned, namespace, lookup::path_components(&paths[0]).unwrap(), false).await.unwrap(), Some(ResolvedPath::File { id, .. }) if id == leader.file_id)
+                        );
+                        let Some(ResolvedPath::Directory { id: parent, .. }) =
+                            lookup::resolve_read_path_at(
+                                &pinned,
+                                namespace,
+                                lookup::path_components(&root_path).unwrap(),
+                                false,
+                            )
+                            .await
+                            .unwrap()
+                        else {
+                            panic!("missing old original parent")
+                        };
+                        let old_children =
+                            lookup::list_active_children_at(&pinned, namespace, parent, None, 100)
+                                .await
+                                .unwrap();
+                        assert_eq!(old_children.items.len(), member_count);
+                        assert!(intents.iter().all(|intent| {
+                            old_children.items.iter().any(|child| {
+                                child.id == intent.file_id && child.name == intent.name
+                            })
+                        }));
+                        drop(pinned);
+                        let restarted = ManagedCatalog::open(Some(&cluster)).unwrap();
+                        let before = device.command_log();
+                        let result = restarted
+                            .fixture_checkpoint_typed_directory(
+                                leader,
+                                route,
+                                epoch,
+                                reservation,
+                                &device,
+                                false,
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(device.command_log(), before);
+                        assert_eq!(result.generation, head.generation + 1);
+                        assert_eq!(
+                            restarted
+                                .observed_active_volume_index(&serial, volume_id)
+                                .await
+                                .unwrap(),
+                            result
+                        );
+                        let tr = c.db.create_trx().unwrap();
+                        assert_eq!(
+                            tr.get(&marker, false).await.unwrap().unwrap().as_ref(),
+                            original_marker
+                        );
+                        for intent in &intents {
+                            assert!(
+                                tr.get(&head_key(namespace, intent.file_id), false)
+                                    .await
+                                    .unwrap()
+                                    .is_some()
+                            );
+                            assert!(
+                                tr.get(
+                                    &active_batch::file_claim_key_for(namespace, intent.file_id),
+                                    false
+                                )
+                                .await
+                                .unwrap()
+                                .is_none()
+                            );
+                            for key in c.fixture_directory_original_claim_keys(intent) {
+                                assert!(tr.get(&key, false).await.unwrap().is_none());
+                            }
+                        }
+                        drop(tr);
+                        let listed = restarted
+                            .list_active_children_for_route(&serial, &root_path, None, 100, route)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(listed.items.len(), member_count);
+                        for (intent, path) in
+                            [(leader, &paths[0]), (sibling, &paths[member_count - 1])]
+                        {
+                            assert_eq!(
+                                restarted
+                                    .active_upload_result(&intent.request(), route)
+                                    .await
+                                    .unwrap(),
+                                Some(PublishOutcome::AlreadyApplied(1))
+                            );
+                            assert!(
+                                matches!(restarted.active_upload_receipt(&intent.request(), route, 1 << 20).await.unwrap(), UploadReceiptOutcome::Committed(receipt) if receipt.receipt.file_id == intent.file_id)
+                            );
+                            assert!(
+                                matches!(restarted.resolve_active_metadata_for_route(&serial, path, route).await.unwrap(), Some(ResolvedPath::File { id, .. }) if id == intent.file_id)
+                            );
+                            let selected = restarted
+                                .resolve_active_read_source_for_drive(&serial, path, route, &owner)
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            selected
+                                .prepare_inline_body_plan(&restarted, 64 << 10)
+                                .await
+                                .unwrap();
+                        }
+                        // The retained marker is a permanent part of the
+                        // historical checkpoint, not optional metadata.
+                        let tr = c.db.create_trx().unwrap();
+                        tr.clear(&marker);
+                        tr.commit().await.unwrap();
+                        assert!(
+                            restarted
+                                .active_upload_result(&leader.request(), route)
+                                .await
+                                .is_err()
+                        );
+                        assert!(
+                            restarted
+                                .resolve_active_read_source_for_drive(
+                                    &serial, &paths[0], route, &owner
+                                )
+                                .await
+                                .is_err()
+                        );
+                        let tr = c.db.create_trx().unwrap();
+                        tr.set(&marker, &original_marker);
+                        tr.commit().await.unwrap();
+                        assert_eq!(
+                            restarted
+                                .active_upload_result(&leader.request(), route)
+                                .await
+                                .unwrap(),
+                            Some(PublishOutcome::AlreadyApplied(1))
+                        );
+                        // The durable plan explicitly carries the v9-only
+                        // version. Even deletion of all auxiliary records and
+                        // original leader proof cannot masquerade as v3 history.
+                        let [plan_key, proof_key, issue_key, settled_key] =
+                            c.fixture_typed_checkpoint_history_keys(leader);
+                        let tr = c.db.create_trx().unwrap();
+                        assert_eq!(tr.get(&plan_key, false).await.unwrap().unwrap()[32], 8);
+                        let mut historical = Vec::new();
+                        for key in [proof_key, issue_key, settled_key] {
+                            historical.push((
+                                key.clone(),
+                                tr.get(&key, false).await.unwrap().unwrap().to_vec(),
+                            ));
+                            tr.clear(&key);
+                        }
+                        tr.commit().await.unwrap();
+                        assert!(
+                            restarted
+                                .observed_active_volume_index(&serial, volume_id)
+                                .await
+                                .is_err()
+                        );
+                        let tr = c.db.create_trx().unwrap();
+                        for (key, raw) in historical {
+                            tr.set(&key, &raw);
+                        }
+                        tr.commit().await.unwrap();
+                        assert_eq!(
+                            restarted
+                                .observed_active_volume_index(&serial, volume_id)
+                                .await
+                                .unwrap(),
+                            result
+                        );
+                        // Historical reads must reject residue from any
+                        // original retired peer, including old protocol rows.
+                        let member = sibling;
+                        let stub = crate::managed_catalog::reservation::receipt_stub(member);
+                        let original_claim = [
+                            member.request_epoch.to_be_bytes().as_slice(),
+                            member.operation_id.as_bytes(),
+                        ]
+                        .concat();
+                        let foreign_claim = [
+                            member.request_epoch.to_be_bytes().as_slice(),
+                            Uuid::new_v4().as_bytes(),
+                        ]
+                        .concat();
+                        let [_, path, file, _, admission] =
+                            c.fixture_directory_original_claim_keys(member);
+                        let upgraded = crate::managed_catalog::reservation::upgraded_key_for(&stub);
+                        let legacy = crate::managed_catalog::requests::intent_key(&stub);
+                        let batch = active_batch::claim_key(&stub);
+                        for (key, value) in [
+                            (path.clone(), b"malformed claim".to_vec()),
+                            (path, foreign_claim),
+                            (file, original_claim),
+                            (admission, b"old admission".to_vec()),
+                            (upgraded, b"old upgrade".to_vec()),
+                            (legacy, b"old intent".to_vec()),
+                            (batch, b"old batch".to_vec()),
+                        ] {
+                            let tr = c.db.create_trx().unwrap();
+                            assert!(tr.get(&key, false).await.unwrap().is_none());
+                            tr.set(&key, &value);
+                            tr.commit().await.unwrap();
+                            assert!(
+                                restarted
+                                    .active_upload_result(&leader.request(), route)
+                                    .await
+                                    .is_err()
+                            );
+                            assert!(
+                                restarted
+                                    .resolve_active_read_source_for_drive(
+                                        &serial, &paths[0], route, &owner
+                                    )
+                                    .await
+                                    .is_err()
+                            );
+                            let tr = c.db.create_trx().unwrap();
+                            tr.clear(&key);
+                            tr.commit().await.unwrap();
+                        }
+                        // A legitimate later reservation may use an old target
+                        // while its original immutable result stays readable.
+                        let mounted = LtfsVolume::mount(&device).unwrap();
+                        let eod = mounted.append_position();
+                        drop(mounted);
+                        c.record_drive_write_space(
+                            &serial,
+                            route,
+                            epoch,
+                            result,
+                            8 << 30,
+                            Confirmed(eod),
+                        )
+                        .await
+                        .unwrap();
+                        let later = c
+                            .prepare_active_upload(
+                                &serial,
+                                route,
+                                epoch,
+                                barcode,
+                                &ActiveUploadSpec {
+                                    pool_id: pool.id,
+                                    path: member.ltfs_path().unwrap().into_bytes(),
+                                    operation_id: Uuid::new_v4(),
+                                    expected_version: Some(1),
+                                    size: member.expected_size,
+                                    digest: member.expected_digest,
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            c.reserve_active_file(&later).await.unwrap(),
+                            PublishOutcome::Registered
+                        );
+                        assert_eq!(
+                            restarted
+                                .active_upload_result(&leader.request(), route)
+                                .await
+                                .unwrap(),
+                            Some(PublishOutcome::AlreadyApplied(1))
+                        );
+                        assert!(
+                            restarted
+                                .resolve_active_read_source_for_drive(
+                                    &serial,
+                                    &paths[member_count - 1],
+                                    route,
+                                    &owner
+                                )
+                                .await
+                                .unwrap()
+                                .is_some()
+                        );
+                        assert_eq!(
+                            restarted
+                                .active_upload_result(&member.request(), route)
+                                .await
+                                .unwrap(),
+                            Some(PublishOutcome::AlreadyApplied(1))
+                        );
+                        assert!(matches!(
+                            restarted
+                                .active_upload_receipt(&member.request(), route, 1 << 20)
+                                .await
+                                .unwrap(),
+                            UploadReceiptOutcome::Committed(_)
+                        ));
+                        let before = device.command_log();
+                        assert_eq!(
+                            restarted
+                                .fixture_checkpoint_typed_directory(
+                                    leader,
+                                    route,
+                                    epoch,
+                                    reservation,
+                                    &device,
+                                    false
+                                )
+                                .await
+                                .unwrap(),
+                            result
+                        );
+                        assert_eq!(device.command_log(), before);
+                        assert_eq!(
+                            c.active_file_attempt(&later.request(), route)
+                                .await
+                                .unwrap(),
+                            Some(later.clone())
+                        );
+                        c.cancel_active_file_reservation(&later).await.unwrap();
+                        // Actual public GET of a migrated member must still
+                        // use its original body and pass the original SHA.
+                        Box::pin(crate::daemon::drive::fixture_http_paged_read(
+                            crate::daemon::executor::DeviceCatalog {
+                                catalog: std::sync::Arc::new(restarted),
+                                serial: serial.clone(),
+                                route,
+                                storage: Default::default(),
+                            },
+                            owner,
+                            epoch,
+                            pool.id,
+                            crate::daemon::file_service::FileService::new(root.join("spool"))
+                                .unwrap(),
+                            library,
+                            &leader.ltfs_path().unwrap(),
+                            &sources[0],
+                            None,
+                        ))
+                        .await;
+                        std::fs::remove_dir_all(root).unwrap();
+                        return;
+                    }
                     let restarted = ManagedCatalog::open(Some(&cluster)).unwrap();
                     for (intent, path) in [(leader, &paths[0]), (sibling, &paths[member_count - 1])]
                     {

@@ -695,6 +695,26 @@ pub(in crate::managed_catalog) async fn deferred_body_source_at(
         return Err(CatalogError::Corrupt("延迟正文副本与原持久化证明不同"));
     }
     source.require_publication_at(tr).await?;
+    #[cfg(test)]
+    if evidence.admission.paged_visibility {
+        // A typed v9 group cannot acquire an ordinary source through a
+        // prematurely installed DP1/copy. After atomic migration, authenticate
+        // its original historical group (including the bound directory root).
+        if matching_at(tr, &evidence.receipt).await?.is_some() {
+            // Only the explicitly scoped discarded RYW fixture can read
+            // live-original canonical rows. A public transaction cannot
+            // legitimize fabricated canonical records or missing locators.
+            debt::directory_overlay::require_projected_member(tr, &evidence.admission.original)?;
+        } else {
+            confirmed_group_at(
+                tr,
+                &evidence.admission.original.request(),
+                &evidence.receipt,
+                None,
+            )
+            .await?;
+        }
+    }
     if copy_id != source.receipt.copy_id {
         if copy.version <= original.version {
             return Err(CatalogError::Corrupt("延迟正文继承版本必须推进"));

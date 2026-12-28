@@ -61,12 +61,14 @@ fn state_key(leader: &ActiveFileIntent) -> Vec<u8> {
 enum Phase {
     Staged,
     Published,
+    Migrated,
 }
 
 fn state_value(leader: &ActiveFileIntent, root: &[u8], phase: Phase) -> Vec<u8> {
     let phase = match phase {
         Phase::Staged => 1,
         Phase::Published => 2,
+        Phase::Migrated => 3,
     };
     seal(DOMAIN, &state_key(leader), &[&[phase], root].concat())
 }
@@ -109,6 +111,22 @@ fn expected_rows(
             member_reference(leader, plan, ordinal, proof, debt)?.staged_rows(&proof.receipt.name)
         })
         .collect()
+}
+
+/// Projection into a discarded read transaction must never overlay actual
+/// typed locators, even if the typed registration itself is missing.
+pub(super) async fn require_no_locators_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+    members: &[(DurableBodyEvidence, IndexDebt)],
+    plan: &Plan,
+) -> Result<()> {
+    for (key, _) in expected_rows(leader, members, plan)?.into_iter().flatten() {
+        if tr.get(&key, false).await?.is_some() {
+            return Err(CatalogError::Incomplete);
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn existing_at(
@@ -208,6 +226,55 @@ pub(super) async fn require_untyped_at(tr: &Transaction, leader: &ActiveFileInte
 }
 
 impl ManagedCatalog {
+    /// Deliberate catalog corruption used by the public-source regression:
+    /// make original canonical bytes visible without any physical settlement,
+    /// remove the typed discovery records, and capture the previous exact rows
+    /// so the isolated test can restore its original state afterward.
+    pub(in crate::managed_catalog) async fn fixture_inject_unsettled_canonical_rows(
+        &self,
+        leader: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) -> Result<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+        let tr = self.db.create_trx()?;
+        let plan = prepare_at(&tr, leader, route, epoch, reservation).await?;
+        let members = load_ordered_group(&tr, leader)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let mut keys = std::collections::BTreeSet::from([state_key(leader)]);
+        for (ordinal, page) in plan.pages.iter().enumerate() {
+            keys.extend(
+                decode_page(leader, ordinal, page)?
+                    .into_iter()
+                    .map(|(key, _)| key),
+            );
+        }
+        keys.extend(
+            expected_rows(leader, &members, &plan)?
+                .into_iter()
+                .flatten()
+                .map(|(key, _)| key),
+        );
+        let mut saved = Vec::with_capacity(keys.len());
+        for key in keys {
+            let value = tr.get(&key, false).await?.map(|raw| raw.to_vec());
+            saved.push((key, value));
+        }
+        checkpoint_migrate_at(
+            &tr,
+            leader,
+            route,
+            epoch,
+            reservation,
+            Sha256::digest(&plan.root).into(),
+        )
+        .await?;
+        tr.clear(&state_key(leader));
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(saved)
+    }
+
     pub(in crate::managed_catalog) fn fixture_directory_typed_layout_seal_key(
         &self,
         leader: &ActiveFileIntent,
@@ -681,4 +748,87 @@ pub(in crate::managed_catalog) async fn require_binding_at(
         return Err(CatalogError::Corrupt("分页正文读取原绑定不同"));
     }
     Ok(member)
+}
+
+/// Validate all original published members and their exact staged directory
+/// pages under the current writer before sealing a physical checkpoint.
+pub(in crate::managed_catalog) async fn checkpoint_capture_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    reservation: crate::scsi::reservation::ReservationKey,
+) -> Result<[u8; 32]> {
+    let plan = prepare_at(tr, leader, route, epoch, reservation).await?;
+    let state = tr.get(&state_key(leader), false).await?;
+    if state.as_deref() != Some(state_value(leader, &plan.root, Phase::Published).as_slice()) {
+        return Err(CatalogError::Incomplete);
+    }
+    Ok(Sha256::digest(&plan.root).into())
+}
+
+/// Called only by the typed physical-settlement transaction. No per-member
+/// canonical directory publication or intermediate visibility version.
+pub(in crate::managed_catalog) async fn checkpoint_migrate_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    reservation: crate::scsi::reservation::ReservationKey,
+    root: [u8; 32],
+) -> Result<()> {
+    let plan = prepare_at(tr, leader, route, epoch, reservation).await?;
+    if <[u8; 32]>::from(Sha256::digest(&plan.root)) != root {
+        return Err(CatalogError::Corrupt("分页原结清目录根不同"));
+    }
+    let members = load_ordered_group(tr, leader)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let references = existing_at(tr, leader, &members)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    references.require_plan(&plan)?;
+    if references.phase != Phase::Published {
+        return Err(CatalogError::Incomplete);
+    }
+    // The entire set of member rows was authenticated in this transaction.
+    // Clear only the four original typed locator keys; layout rows already
+    // present under their seal have identical captured values.
+    let typed_rows = expected_rows(leader, &members, &plan)?;
+    for (ordinal, page) in plan.pages.iter().enumerate() {
+        let rows = decode_page(leader, ordinal, page)?;
+        for (key, _) in &typed_rows[ordinal] {
+            tr.clear(key);
+        }
+        for (key, value) in rows {
+            tr.set(&key, &value);
+        }
+    }
+    tr.set(
+        &state_key(leader),
+        &state_value(leader, &plan.root, Phase::Migrated),
+    );
+    Ok(())
+}
+
+/// Permanent historical directory root. Verify all retained immutable pages
+/// and the exact migrated original marker, independent of current path state.
+pub(in crate::managed_catalog) async fn checkpoint_history_root_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+    source: [u8; 32],
+) -> Result<[u8; 32]> {
+    let staged = Plan::staged_at(tr, leader)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let plan = Plan::build(leader, source, staged.pages)?;
+    if plan.root != staged.root
+        || tr.get(&state_key(leader), false).await?.as_deref()
+            != Some(state_value(leader, &plan.root, Phase::Migrated).as_slice())
+        || tr.get(&marker_key(leader), false).await?.as_deref()
+            != Some(plan.marker(leader).as_slice())
+    {
+        return Err(CatalogError::Corrupt("分页历史原结清目录不同"));
+    }
+    Ok(Sha256::digest(&plan.root).into())
 }

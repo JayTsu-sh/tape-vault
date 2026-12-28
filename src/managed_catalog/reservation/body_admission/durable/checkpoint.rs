@@ -161,15 +161,26 @@ fn encode(
         2
     } else {
         4
+    } + if checkpoint_common::groups(members).count() == 2 {
+        3
+    } else {
+        0
     };
-    let mut payload = vec![
+    #[cfg(test)]
+    let version = if evidence.admission.paged_visibility {
+        if version != 2
+            || members
+                .iter()
+                .any(|(member, _)| !member.admission.paged_visibility)
+        {
+            return Err(CatalogError::Invalid("分页原检查点仅限一个完整 DP/IP 组"));
+        }
+        // Older ordinary checkpoint decoders must reject this history.
+        typed_checkpoint::VERSION
+    } else {
         version
-            + if checkpoint_common::groups(members).count() == 2 {
-                3
-            } else {
-                0
-            },
-    ];
+    };
+    let mut payload = vec![version];
     payload.extend_from_slice(&plan.source_proof);
     active_volume::encode_index(&mut payload, plan.base.into());
     active_volume::encode_index(&mut payload, plan.dp.into());
@@ -202,6 +213,10 @@ fn committed(identity: ActiveIndexIdentity) -> CommittedIndexConstruct {
 }
 
 fn valid_plan_encoding(raw: &[u8]) -> bool {
+    #[cfg(test)]
+    if raw.len() == 267 && raw.get(32) == Some(&typed_checkpoint::VERSION) {
+        return true;
+    }
     matches!(
         (raw.len(), raw.get(32)),
         (267, Some(2 | 5)) | (379, Some(3 | 4 | 6 | 7))
@@ -547,9 +562,12 @@ async fn read_history_plan_at(
         SUBTYPE,
     );
     let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
+    let full = raw.get(32).is_some_and(|version| matches!(version, 2 | 5));
+    #[cfg(test)]
+    let full = full || raw.get(32) == Some(&typed_checkpoint::VERSION);
     if !valid_plan_encoding(&raw)
         || history.index.incremental != matches!(raw[32], 3 | 6)
-        || (history.ip_sha != [0; 32]) != matches!(raw[32], 2 | 5)
+        || (history.ip_sha != [0; 32]) != full
         || <[u8; 32]>::from(Sha256::digest(&raw)) != history.plan_sha
         || raw[33..65] != history.source_proof
         || raw[165..197] != history.ip_sha
@@ -572,7 +590,11 @@ pub(in crate::managed_catalog) async fn require_history_plan_at(
     if super::super::shared_records::require_shared_history_plan_at(tr, history).await? {
         return Ok(());
     }
-    read_history_plan_at(tr, history).await.map(|_| ())
+    let raw = read_history_plan_at(tr, history).await?;
+    #[cfg(test)]
+    typed_checkpoint::require_optional_history_at(tr, &raw, history).await?;
+    let _ = raw;
+    Ok(())
 }
 
 pub(super) async fn require_history_group_at(
@@ -581,6 +603,13 @@ pub(super) async fn require_history_group_at(
     members: &[(DurableBodyEvidence, IndexDebt)],
 ) -> Result<()> {
     let raw = read_history_plan_at(tr, history).await?;
+    #[cfg(test)]
+    if members
+        .first()
+        .is_some_and(|(proof, _)| proof.admission.paged_visibility)
+    {
+        typed_checkpoint::require_history_at(tr, members, &raw, history).await?;
+    }
     let description = decode(members, &raw)?;
     if completion_history(members, &description, &raw, history.file_count)? != *history {
         return Err(CatalogError::Corrupt("原副本延迟检查点成员证明不同"));
@@ -1359,3 +1388,6 @@ impl ManagedCatalog {
         Ok(recorded.description().dp.into())
     }
 }
+
+#[cfg(test)]
+mod typed_checkpoint;
