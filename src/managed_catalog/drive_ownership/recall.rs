@@ -5,6 +5,10 @@ use crate::changer::element::ElementAddressMap;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+mod read_waiters;
+mod turns;
+use read_waiters::ReadWaiters;
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DriveRecall {
@@ -372,6 +376,13 @@ pub(crate) enum RecallCandidateKind {
 
 fn recall_key(ns: Uuid, serial: &str) -> Vec<u8> {
     [PREFIX, b"drive-recall/1/", ns.as_bytes(), serial.as_bytes()].concat()
+}
+
+fn clear_recall(tr: &Transaction, ns: Uuid, serial: &str, recall: &DriveRecall) {
+    tr.clear(&recall_key(ns, serial));
+    if recall.write.is_none() {
+        ReadWaiters::new(ns, serial, recall.id).clear(tr);
+    }
 }
 
 // A scheduler invocation owns timeout/cancellation. A refused eviction belongs
@@ -1928,6 +1939,19 @@ impl ManagedCatalog {
         request: &RecallRequest,
         drives: &[&str],
     ) -> Result<Option<DriveRecall>> {
+        self.poll_drive_recall(serial, route, request, drives, None)
+            .await
+    }
+
+    /// A reader carries the last matching turn it joined across polls.
+    pub(crate) async fn poll_drive_recall(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        request: &RecallRequest,
+        drives: &[&str],
+        prior_read_turn: Option<Uuid>,
+    ) -> Result<Option<DriveRecall>> {
         let millis = |duration: Duration| {
             u64::try_from(duration.as_millis())
                 .map_err(|_| CatalogError::Invalid("冷读等待预算超出范围"))
@@ -1940,13 +1964,66 @@ impl ManagedCatalog {
         if !timing.valid(request.write.is_none()) {
             return Err(CatalogError::Invalid("冷读等待预算无效"));
         }
+        // A live reader can win more than one turn. A fresh recall UUID
+        // prevents an old admission from matching a new scheduling turn.
+        let recall_id = if request.write.is_some() {
+            request.id
+        } else {
+            Uuid::new_v4()
+        };
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
                         let ns = read_namespace(&tr, serial, route).await?;
-                        if let Some(recall) = pending(&tr, ns, serial).await? {
+                        if request.write.is_none() {
+                            ReadWaiters::exits(ns, serial)
+                                .require_open(&tr, request.id)
+                                .await?;
+                        }
+                        let current_recall = pending(&tr, ns, serial).await?;
+                        if let Some(turn) = prior_read_turn.filter(|_| request.write.is_none()) {
+                            let rejected = |recall: &DriveRecall| {
+                                recall.id == turn
+                                    && recall.pool == request.pool
+                                    && recall.volume == request.volume
+                                    && recall.write.is_none()
+                                    && recall.unload_rejection.is_some()
+                            };
+                            let refused = match current_recall.as_ref().filter(|r| r.id == turn) {
+                                Some(current) => rejected(current),
+                                None => load::<DriveRecall>(
+                                    &tr,
+                                    &rejection_key(ns, serial, turn, request.pool, None),
+                                )
+                                .await?
+                                .as_ref()
+                                .is_some_and(rejected),
+                            };
+                            if refused {
+                                return Err(CatalogError::Invalid(RECALL_REJECTED));
+                            }
+                        }
+                        if let Some(recall) = current_recall {
+                            if request.write.is_none()
+                                && recall.write.is_none()
+                                && recall.pool == request.pool
+                                && recall.volume == request.volume
+                                && recall.unstarted()
+                            {
+                                ReadWaiters::new(ns, serial, recall.id)
+                                    .renew(&tr, request.id)
+                                    .await?;
+                            } else if request.write.is_none()
+                                && recall.write.is_none()
+                                && (recall.pool, recall.volume) != (request.pool, request.volume)
+                            {
+                                turns::wait(&tr, ns, serial, request).await?;
+                            }
                             return Ok(Some(recall));
+                        }
+                        if !turns::may_start(&tr, ns, serial, request).await? {
+                            return Ok(None);
                         }
                         if let Some((drive, _)) =
                             request.write.as_ref().and_then(|w| w.resume.as_ref())
@@ -2030,7 +2107,7 @@ impl ManagedCatalog {
                             return Err(CatalogError::Invalid(RECALL_REJECTED));
                         }
                         let recall = DriveRecall {
-                            id: request.id,
+                            id: recall_id,
                             volume: request.volume,
                             pool: request.pool,
                             expires_unix_ms: None,
@@ -2045,6 +2122,12 @@ impl ManagedCatalog {
                         require_target(&tr, ns, serial, &recall).await?;
                         control::native_device::require_library_available(&tr, ns, serial).await?;
                         write(&tr, &recall_key(ns, serial), &recall)?;
+                        turns::started(&tr, ns, serial, request).await?;
+                        if recall.write.is_none() {
+                            let waiters = ReadWaiters::new(ns, serial, recall.id);
+                            waiters.track(&tr);
+                            waiters.renew(&tr, request.id).await?;
+                        }
                         Ok(Some(recall))
                     }
                     .await,
@@ -2104,7 +2187,8 @@ impl ManagedCatalog {
             && timing
                 .yield_after_ms
                 .is_some_and(|after| waited >= Duration::from_millis(after));
-        if !expired && !ready {
+        let check_read_waiters = original.unstarted() && original.write.is_none();
+        if !expired && !ready && !check_read_waiters {
             return Ok(Some(original));
         }
         let original = &original;
@@ -2120,11 +2204,24 @@ impl ManagedCatalog {
                             return Ok(None);
                         }
                         require_changer(&tr, ns, serial, claim).await?;
-                        let key = recall_key(ns, serial);
-                        if expired {
-                            tr.clear(&key);
+                        let has_live_waiters = if check_read_waiters {
+                            let waiters = ReadWaiters::new(ns, serial, saved.id);
+                            waiters.prune_expired(&tr).await?;
+                            waiters.has_live(&tr).await?
+                        } else {
+                            None
+                        };
+                        if expired || has_live_waiters == Some(false) {
+                            if expired && check_read_waiters {
+                                turns::yield_to_move(&tr, ns, serial).await?;
+                            }
+                            clear_recall(&tr, ns, serial, &saved);
                             return Ok(None);
                         }
+                        if !ready {
+                            return Ok(Some(saved));
+                        }
+                        let key = recall_key(ns, serial);
                         let updated = DriveRecall {
                             expires_unix_ms: None,
                             yield_after_unix_ms: None,
@@ -2320,7 +2417,7 @@ impl ManagedCatalog {
         {
             return Err(CatalogError::OwnerFenced);
         }
-        tr.clear(&recall_key(ns, serial));
+        clear_recall(tr, ns, serial, &saved);
         Ok(true)
     }
 
@@ -2440,6 +2537,16 @@ impl ManagedCatalog {
                                     && r.phase == *next
                                     && r.admitted_step == admitted_step
                             }));
+                        }
+                        if original.unstarted()
+                            && original.write.is_none()
+                            && ReadWaiters::new(ns, serial, original.id)
+                                .has_live(&tr)
+                                .await?
+                                == Some(false)
+                        {
+                            clear_recall(&tr, ns, serial, original);
+                            return Ok(None);
                         }
                         let expected = next
                             .plan()
@@ -2619,11 +2726,70 @@ impl ManagedCatalog {
                 requests::retry_result(
                     async {
                         let ns = read_namespace(&tr, serial, route).await?;
-                        if pending(&tr, ns, serial)
+                        if let Some(recall) = pending(&tr, ns, serial)
                             .await?
-                            .is_some_and(|r| r.id == id && r.unstarted())
+                            .filter(|r| r.id == id && r.unstarted())
+                            && (recall.write.is_some()
+                                || ReadWaiters::new(ns, serial, id).has_live(&tr).await?
+                                    != Some(true))
                         {
-                            tr.clear(&recall_key(ns, serial));
+                            clear_recall(&tr, ns, serial, &recall);
+                        }
+                        Ok(())
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn release_read_recall_waiter(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        id: Uuid,
+        waiter: Uuid,
+    ) -> Result<()> {
+        self.release_read_waiter(serial, route, waiter, None, Some(id))
+            .await
+    }
+
+    pub(crate) async fn release_read_waiter(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        waiter: Uuid,
+        queued: Option<(Uuid, Uuid)>,
+        recall: Option<Uuid>,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        // Exit is cleanup and needs the original route, even while
+                        // foreground reads are blocked by library maintenance.
+                        let ns =
+                            routing::require_expected_active_namespace(&tr, serial, Some(route))
+                                .await?;
+                        ReadWaiters::exits(ns, serial)
+                            .record_exit(&tr, waiter)
+                            .await?;
+                        if let Some((pool, volume)) = queued {
+                            turns::release(&tr, ns, serial, pool, volume, waiter).await?;
+                        }
+                        let Some(recall) = pending(&tr, ns, serial).await?.filter(|r| {
+                            r.write.is_none()
+                                && (recall == Some(r.id) || queued == Some((r.pool, r.volume)))
+                        }) else {
+                            return Ok(());
+                        };
+                        let waiters = ReadWaiters::new(ns, serial, recall.id);
+                        if waiters.remove(&tr, waiter).await?
+                            && recall.unstarted()
+                            && waiters.has_live(&tr).await? == Some(false)
+                        {
+                            clear_recall(&tr, ns, serial, &recall);
                         }
                         Ok(())
                     }
@@ -2682,13 +2848,15 @@ impl ManagedCatalog {
                         // A cold read that claimed a writer gets a short exclusive
                         // read window. This also lets the spool ask for the old write
                         // volume before new PUTs bind the just-loaded read cartridge.
-                        let yielded_writer = pending(&tr, ns, serial)
+                        let recall = pending(&tr, ns, serial)
                             .await?
-                            .as_ref()
-                            .filter(|recall| recall.write.is_none())
-                            .and_then(|recall| recall.phase.plan())
-                            .and_then(|plan| plan.eviction.as_ref())
-                            .is_some_and(|old| old.writer_epoch.is_some());
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        let yielded_writer = recall.write.is_none()
+                            && recall
+                                .phase
+                                .plan()
+                                .and_then(|plan| plan.eviction.as_ref())
+                                .is_some_and(|old| old.writer_epoch.is_some());
                         let write_after_unix_ms = if yielded_writer {
                             Some(
                                 std::time::SystemTime::UNIX_EPOCH
@@ -2711,7 +2879,7 @@ impl ManagedCatalog {
                                 ..record
                             },
                         )?;
-                        tr.clear(&recall_key(ns, serial));
+                        clear_recall(&tr, ns, serial, &recall);
                         Ok(())
                     }
                     .await,

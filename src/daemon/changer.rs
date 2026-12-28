@@ -2078,7 +2078,7 @@ mod onboard_tests {
             )
             .await
             .unwrap();
-        let recall = catalog
+        let (recall, _) = catalog
             .request_recall_fixture(&serial, route, pool, volume)
             .await;
         let plan = RecallPlan {
