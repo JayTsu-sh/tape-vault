@@ -2241,6 +2241,12 @@ fn paged_typed_checkpoint_settles_original_and_migrates_directory() {
 }
 
 #[test]
+#[ignore = "隔离 FDB；结清分页原组后由实际机械手和驱动器模拟冷召回"]
+fn paged_typed_checkpoint_cold_recall_uses_original_body_without_index_scan() {
+    run_body_fixture(BodyCase::PagedDirectoryColdRecall);
+}
+
+#[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；实验目录逐页物化及接管"]
 fn paged_directory_materialization_preserves_original_marker_and_receipts() {
     run_body_fixture(BodyCase::PagedDirectoryMaterialization);
@@ -2749,6 +2755,7 @@ enum BodyCase {
     PagedDirectoryVisibility,
     PagedDirectoryPublicRefs,
     PagedDirectoryCheckpoint,
+    PagedDirectoryColdRecall,
     PagedDirectoryMaterialization,
     LegacyCompanion,
     Frontier,
@@ -3021,6 +3028,7 @@ async fn run_body_execution(case: BodyCase) {
                 | BodyCase::PagedDirectoryVisibility
                 | BodyCase::PagedDirectoryPublicRefs
                 | BodyCase::PagedDirectoryCheckpoint
+                | BodyCase::PagedDirectoryColdRecall
                 | BodyCase::PagedDirectoryMaterialization
                 | BodyCase::LegacyCompanion
                 | BodyCase::Frontier
@@ -3042,7 +3050,10 @@ async fn run_body_execution(case: BodyCase) {
                 .await;
         let namespace = route.route.namespace;
         let drive = format!("DRV-{namespace}");
-        let library = if matches!(case, BodyCase::CapacitySwap(..)) {
+        let library = if matches!(
+            case,
+            BodyCase::CapacitySwap(..) | BodyCase::PagedDirectoryColdRecall
+        ) {
             SimLibrary::with_serials(&serial, vec![drive.clone()], 2, 1)
         } else {
             SimLibrary::new(1, 2, 1)
@@ -3129,7 +3140,9 @@ async fn run_body_execution(case: BodyCase) {
         let paged_get_permission = crate::daemon::permission::Permission::default();
         if matches!(
             case,
-            BodyCase::PagedDirectoryPublicRefs | BodyCase::PagedDirectoryCheckpoint
+            BodyCase::PagedDirectoryPublicRefs
+                | BodyCase::PagedDirectoryCheckpoint
+                | BodyCase::PagedDirectoryColdRecall
         ) {
             assert!(paged_get_permission.renew(
                 101,
@@ -7580,7 +7593,9 @@ async fn run_body_execution(case: BodyCase) {
             let new_key = successor.claim.reservation();
             if matches!(
                 case,
-                BodyCase::PagedDirectoryPublicRefs | BodyCase::PagedDirectoryCheckpoint
+                BodyCase::PagedDirectoryPublicRefs
+                    | BodyCase::PagedDirectoryCheckpoint
+                    | BodyCase::PagedDirectoryColdRecall
             ) {
                 assert!(paged_get_permission.renew(
                     successor.claim.round,
@@ -7720,6 +7735,7 @@ async fn run_body_execution(case: BodyCase) {
                     | BodyCase::PagedDirectoryVisibility
                     | BodyCase::PagedDirectoryPublicRefs
                     | BodyCase::PagedDirectoryCheckpoint
+                    | BodyCase::PagedDirectoryColdRecall
                     | BodyCase::PagedDirectoryMaterialization
             );
             let batch = Uuid::new_v4();
@@ -7736,6 +7752,7 @@ async fn run_body_execution(case: BodyCase) {
                     | BodyCase::PagedDirectoryVisibility
                     | BodyCase::PagedDirectoryPublicRefs
                     | BodyCase::PagedDirectoryCheckpoint
+                    | BodyCase::PagedDirectoryColdRecall
                     | BodyCase::PagedDirectoryMaterialization
             );
             let new_group = if matches!(
@@ -7744,6 +7761,7 @@ async fn run_body_execution(case: BodyCase) {
                     | BodyCase::PagedDirectoryMaterialization
                     | BodyCase::PagedDirectoryPublicRefs
                     | BodyCase::PagedDirectoryCheckpoint
+                    | BodyCase::PagedDirectoryColdRecall
             ) {
                 crate::managed_catalog::BodyAppendAdmission::new_deferred_paged_visibility_group
             } else if registration_paged {
@@ -8428,6 +8446,7 @@ async fn run_body_execution(case: BodyCase) {
                     | BodyCase::PagedDirectoryMaterialization
                     | BodyCase::PagedDirectoryPublicRefs
                     | BodyCase::PagedDirectoryCheckpoint
+                    | BodyCase::PagedDirectoryColdRecall
             ) {
                 c.register_deferred_group_with_manifest(
                     &mut volume,
@@ -8471,7 +8490,9 @@ async fn run_body_execution(case: BodyCase) {
                     .unwrap();
                 if matches!(
                     case,
-                    BodyCase::PagedDirectoryPublicRefs | BodyCase::PagedDirectoryCheckpoint
+                    BodyCase::PagedDirectoryPublicRefs
+                        | BodyCase::PagedDirectoryCheckpoint
+                        | BodyCase::PagedDirectoryColdRecall
                 ) {
                     assert!(matches!(
                         c.fixture_stage_directory_references(leader, route, epoch, reservation, true).await,
@@ -8590,7 +8611,10 @@ async fn run_body_execution(case: BodyCase) {
                     c.fixture_activate_directory_overlay(leader, route, epoch, reservation, false)
                         .await
                         .unwrap();
-                    if case == BodyCase::PagedDirectoryCheckpoint {
+                    if matches!(
+                        case,
+                        BodyCase::PagedDirectoryCheckpoint | BodyCase::PagedDirectoryColdRecall
+                    ) {
                         // Forge the exact canonical publication bytes while
                         // deleting every typed locator and registration. Live
                         // original Q still forbids an ordinary public source;
@@ -9053,6 +9077,137 @@ async fn run_body_execution(case: BodyCase) {
                                 .prepare_inline_body_plan(&restarted, 64 << 10)
                                 .await
                                 .unwrap();
+                        }
+                        if case == BodyCase::PagedDirectoryColdRecall {
+                            use crate::managed_catalog::UploadReceiptOutcome;
+                            let UploadReceiptOutcome::Committed(before) = restarted
+                                .active_upload_receipt(&leader.request(), route, 1 << 20)
+                                .await
+                                .unwrap()
+                            else {
+                                panic!("missing original receipt");
+                            };
+                            let mounted = LtfsVolume::mount(&device).unwrap();
+                            assert_eq!(
+                                mounted
+                                    .recovery()
+                                    .dp
+                                    .last_index
+                                    .as_ref()
+                                    .unwrap()
+                                    .index
+                                    .generation,
+                                result.generation
+                            );
+                            assert_eq!(
+                                mounted
+                                    .recovery()
+                                    .ip
+                                    .last_index
+                                    .as_ref()
+                                    .unwrap()
+                                    .index
+                                    .generation,
+                                result.generation
+                            );
+                            let selected = restarted
+                                .resolve_active_read_source_for_drive(
+                                    &serial, &paths[0], route, &owner,
+                                )
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            let layout = selected
+                                .body_layout(&restarted, 64 << 10)
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            let first_block = layout.extents()[0].start_block;
+                            drop(mounted);
+                            // Establish an empty-drive starting fixture only after the
+                            // exact settled DP/IP index and original claims were proved.
+                            let robot_device = library.changer();
+                            let mut robot =
+                                crate::changer::commands::MediumChanger::new(&robot_device);
+                            let map = robot.load_address_map().unwrap().clone();
+                            crate::tape::commands::TapeDrive::new(&device)
+                                .unload()
+                                .unwrap();
+                            robot.move_medium(map.dt_start, map.storage_start).unwrap();
+                            assert!(library.loaded_barcode(0).is_none());
+                            let tr = c.db.create_trx().unwrap();
+                            reservation::require_no_deferred_at(&tr, namespace, volume_id)
+                                .await
+                                .unwrap();
+                            volume_write_binding::retire_evicted_writer(&tr, namespace, volume_id);
+                            store(
+                                &tr,
+                                &owner_key(namespace, &serial, &drive),
+                                Record {
+                                    claim: owner.claim,
+                                    phase: Phase::Idle,
+                                    densities: crate::tape::recall_density(0x5e),
+                                    write_densities: crate::tape::recall_density(0x5e),
+                                    write_after_unix_ms: None,
+                                    recall_mount: None,
+                                    identity_wait: false,
+                                },
+                            )
+                            .unwrap();
+                            tr.commit().await.unwrap();
+                            let changer = DeviceClaim {
+                                node: 2,
+                                round: 102,
+                            };
+                            restarted
+                                .fence_test_changer(&serial, route, changer)
+                                .await
+                                .unwrap();
+                            library.set_quirks(crate::scsi::onboarding_test_fixture::SimQuirks {
+                                changer_leaves_drive_unthreaded: true,
+                                ..Default::default()
+                            });
+                            library.enable_changer_pr();
+                            assert!(matches!(
+                                fence(&robot_device, changer.reservation()).unwrap(),
+                                crate::scsi::reservation::FenceOutcome::Fenced { .. }
+                            ));
+                            let restarted = std::sync::Arc::new(restarted);
+                            Box::pin(crate::daemon::drive::fixture_http_typed_cold_recall(
+                                crate::daemon::executor::DeviceCatalog {
+                                    catalog: restarted.clone(),
+                                    serial: serial.clone(),
+                                    route,
+                                    storage: Default::default(),
+                                },
+                                owner.clone(),
+                                changer,
+                                pool.id,
+                                crate::daemon::file_service::FileService::new(root.join("spool"))
+                                    .unwrap(),
+                                library,
+                                &leader.ltfs_path().unwrap(),
+                                &sources[0],
+                                first_block,
+                            ))
+                            .await;
+                            let UploadReceiptOutcome::Committed(after) = restarted
+                                .active_upload_receipt(&leader.request(), route, 1 << 20)
+                                .await
+                                .unwrap()
+                            else {
+                                panic!("missing original receipt after recall");
+                            };
+                            assert_eq!(after.receipt, before.receipt);
+                            assert_eq!(
+                                restarted
+                                    .observed_active_volume_index(&serial, volume_id)
+                                    .await
+                                    .unwrap(),
+                                result
+                            );
+                            std::fs::remove_dir_all(root).unwrap();
+                            return;
                         }
                         // The retained marker is a permanent part of the
                         // historical checkpoint, not optional metadata.

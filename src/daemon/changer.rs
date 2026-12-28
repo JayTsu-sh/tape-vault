@@ -210,6 +210,53 @@ struct Active {
     assign_command: Option<(uuid::Uuid, uuid::Uuid)>,
 }
 
+/// Run the actual changer state machine for a pending simulated cold read.
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) async fn fixture_cold_recall(
+    control: DeviceCatalog,
+    drive: String,
+    claim: DeviceClaim,
+    raw: crate::scsi::onboarding_test_fixture::SimTransport,
+) -> Result<()> {
+    let permit = Arc::new(Permission::default());
+    let deadline = Instant::now() + Duration::from_secs(120);
+    for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
+        assert!(permit.renew(claim.round, phase, deadline));
+    }
+    let device = GuardedTransport::new(Box::new(raw), permit.clone(), claim.round);
+    let mut active = Active::new(claim, None, device);
+    active.onboarding_confirmed = true;
+    let worker = Worker {
+        control,
+        drives: vec![drive.clone()],
+        node: claim.node,
+        events: mpsc::channel().0,
+        writable: false,
+        shared_ie: None,
+        local_placement: true,
+        drive_statuses: Vec::new(),
+    };
+    loop {
+        if worker
+            .control
+            .catalog
+            .active_drive_read_owner(&worker.control.serial, worker.control.route, &drive)
+            .await
+            .map_err(catalog)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        worker.tick(&mut active, &permit).await?;
+        if Instant::now() >= deadline {
+            return Err(unavailable(
+                "simulated cold recall did not publish loaded owner",
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 impl Active {
     fn new(claim: DeviceClaim, reload: Option<uuid::Uuid>, device: GuardedTransport) -> Self {
         Self {

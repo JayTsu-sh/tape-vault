@@ -2941,6 +2941,197 @@ pub(crate) async fn fixture_http_cold_range_resume(
     }
 }
 
+/// Execute a cold S3 GET through the real changer and drive workers against a
+/// settled canonical copy, observing its exact physical positioning commands.
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) async fn fixture_http_typed_cold_recall(
+    control: DeviceCatalog,
+    owner: DriveReadOwner,
+    changer: DeviceClaim,
+    pool: uuid::Uuid,
+    files: Arc<FileService>,
+    library: crate::scsi::onboarding_test_fixture::SimLibrary,
+    path: &str,
+    expected: &[u8],
+    first_block: u64,
+) {
+    use axum::body::Body;
+    use hyper::service::Service;
+    use hyper_util::service::TowerToHyperService;
+    let (events, received) = mpsc::channel();
+    let (send, requests) = mpsc::channel();
+    let (ready, initialized) = mpsc::channel();
+    let node = owner.claim.node;
+    let round = owner.claim.round;
+    let raw = library.drive(0);
+    raw.start_timing(Instant::now());
+    let timing = raw.fixture_timing_handle();
+    let context = Arc::new(RuntimeContext {
+        status: Arc::new(Mutex::new(RaftNodeStatus {
+            id: u64::from(node),
+            executor: Some(super::state::Executor {
+                node: u64::from(node),
+                term: 1,
+                round,
+                fenced: true,
+            }),
+            executor_ready: true,
+            ..Default::default()
+        })),
+        files: files.clone(),
+        exec: Mutex::new(send.clone()),
+        node: Mutex::new(events.clone()),
+        client_addrs: Default::default(),
+        wait_timeout: Duration::from_secs(120),
+    });
+    let serial = control.serial.clone();
+    let route = control.route;
+    let catalog = control.catalog.clone();
+    let drive = DriveHandle {
+        library: serial.clone(),
+        drive: owner.drive.clone(),
+        context: context.clone(),
+    };
+    let changer_control = control.clone();
+    let changer_drive = owner.drive.clone();
+    let robot = library.changer();
+    let before_moves = library.move_commands();
+    let worker_library = library.clone();
+    let worker_files = files.clone();
+    let worker = std::thread::Builder::new()
+        .name("typed-cold-read-fixture".into())
+        .stack_size(32 << 20)
+        .spawn(move || {
+            let permit = Arc::new(Permission::default());
+            let deadline = Instant::now() + Duration::from_secs(240);
+            for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
+                assert!(permit.renew(round, phase, deadline));
+            }
+            let device = GuardedTransport::new(Box::new(raw), permit.clone(), round);
+            reservation::verify_holder(&device, owner.claim.reservation()).unwrap();
+            let mut active = Worker::fenced_drive(owner.claim, None, device);
+            active.onboarding_confirmed = true;
+            let open = Arc::new(move || -> Result<Box<dyn ScsiTransport + Send>> {
+                Ok(Box::new(worker_library.drive(0)))
+            });
+            Worker {
+                control,
+                drive: owner.drive,
+                node,
+                files: worker_files,
+                events,
+                writable: false,
+                shared_ie: None,
+            }
+            .run(open, requests, ready, Some((permit, active)));
+        })
+        .unwrap();
+    initialized
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    let routes = std::collections::BTreeMap::from([(serial.clone(), route)]);
+    let recalls = std::collections::BTreeSet::from([serial.clone()]);
+    let s3 = TowerToHyperService::new(super::http::s3::drive_recall_router(
+        catalog.clone(),
+        routes,
+        context,
+        Default::default(),
+        vec![drive],
+        recalls,
+    ));
+    let bucket = super::http::s3::bucket_name(&serial, &pool.to_string());
+    let request = axum::http::Request::builder()
+        .uri(format!("/{bucket}/{}", path.trim_start_matches('/')))
+        .body(Body::empty())
+        .unwrap();
+    let (response, _) = tokio::try_join!(
+        async {
+            let response = s3.call(request).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), expected.len() + 4096)
+                .await
+                .unwrap();
+            assert_eq!(
+                status,
+                200,
+                "cold GET {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+            Ok::<_, crate::error::TapeError>(body)
+        },
+        Box::pin(super::changer::fixture_cold_recall(
+            changer_control,
+            changer_drive,
+            changer,
+            robot
+        )),
+    )
+    .unwrap();
+    assert_eq!(response.as_ref(), expected);
+    assert_eq!(library.move_commands(), before_moves + 1);
+    let commands = timing.lock().unwrap().take().unwrap().1;
+    let loads = commands
+        .iter()
+        .filter(|command| {
+            command.cdb[0] == crate::scsi::cdb::opcode::LOAD_UNLOAD && command.cdb[4] & 1 != 0
+        })
+        .count();
+    assert_eq!(
+        loads, 1,
+        "cold GET must thread the mechanically loaded cartridge exactly once"
+    );
+    let reads = commands
+        .iter()
+        .filter(|command| command.cdb[0] == crate::scsi::cdb::opcode::READ_6)
+        .count();
+    let mut positions = Vec::new();
+    for command in &commands {
+        match command.cdb[0] {
+            crate::scsi::cdb::opcode::LOCATE_16 => positions.push((
+                command.cdb[3],
+                u64::from_be_bytes(command.cdb[4..12].try_into().unwrap()),
+            )),
+            crate::scsi::cdb::opcode::SPACE_6
+            | crate::scsi::cdb::opcode::WRITE_6
+            | crate::scsi::cdb::opcode::WRITE_FILEMARKS_6
+            | crate::scsi::cdb::opcode::WRITE_ATTRIBUTE => {
+                panic!("unexpected cold GET command {:?}", command.cdb)
+            }
+            _ => {}
+        }
+    }
+    // This fixture reads one fixed record for the original body. There
+    // must be no unpositioned sequential reads beyond label and body.
+    assert_eq!(
+        reads,
+        positions.len(),
+        "cold GET read outside the located label and body records"
+    );
+    assert_eq!(
+        positions.iter().filter(|&&p| p == (1, first_block)).count(),
+        1
+    );
+    assert!(
+        positions
+            .iter()
+            .all(|&position| position == (0, 2) || position == (1, first_block)),
+        "cold GET positioned outside label and original body: {positions:?}"
+    );
+    assert_eq!(std::fs::read_dir(files.spool_dir()).unwrap().count(), 0);
+    let (done, stopped) = mpsc::channel();
+    send.send(ExecRequest::Shutdown { done: Some(done) })
+        .unwrap();
+    stopped.recv_timeout(Duration::from_secs(120)).unwrap();
+    worker.join().unwrap();
+    for event in received.try_iter() {
+        assert!(
+            !matches!(event, NodeInput::Exec(ExecEvent::Lost { .. })),
+            "{event:?}"
+        );
+    }
+}
+
 /// Exercise both public routers with a real simulator drive worker while the
 /// original paged group is published and still holds its index obligation.
 #[cfg(all(test, feature = "fdb"))]
