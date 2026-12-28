@@ -9112,6 +9112,43 @@ async fn run_body_execution(case: BodyCase) {
                         let upgraded = crate::managed_catalog::reservation::upgraded_key_for(&stub);
                         let legacy = crate::managed_catalog::requests::intent_key(&stub);
                         let batch = active_batch::claim_key(&stub);
+                        let Some(ResolvedPath::File {
+                            head: original_head,
+                            copy: original_copy,
+                            ..
+                        }) = restarted
+                            .resolve_active_metadata_for_route(&serial, &paths[0], route)
+                            .await
+                            .unwrap()
+                        else {
+                            panic!("settled leader must have a canonical copy");
+                        };
+                        restarted
+                            .require_cold_read_layout(namespace, leader.file_id, &original_head)
+                            .await
+                            .expect("settled canonical member qualifies for cold recall");
+                        // Populate a read page with the exact original proof.
+                        // A later page must repeat full group authentication,
+                        // even when it requests only the unaffected leader.
+                        let mut tr = c.db.create_trx().unwrap();
+                        crate::managed_catalog::reservation::with_typed_history_read_scope(
+                            &mut tr,
+                            |tr| async {
+                                for _ in 0..2 {
+                                    crate::managed_catalog::lookup::deferred_serving_source_at(
+                                        tr,
+                                        namespace,
+                                        leader.file_id,
+                                        original_head.copy_id,
+                                        &original_copy,
+                                    )
+                                    .await
+                                    .unwrap();
+                                }
+                            },
+                        )
+                        .await;
+                        drop(tr);
                         for (key, value) in [
                             (path.clone(), b"malformed claim".to_vec()),
                             (path, foreign_claim),
@@ -9125,6 +9162,22 @@ async fn run_body_execution(case: BodyCase) {
                             assert!(tr.get(&key, false).await.unwrap().is_none());
                             tr.set(&key, &value);
                             tr.commit().await.unwrap();
+                            let mut read = c.db.create_trx().unwrap();
+                            assert!(
+                                crate::managed_catalog::reservation::with_typed_history_read_scope(
+                                    &mut read,
+                                    |tr| crate::managed_catalog::lookup::deferred_serving_source_at(
+                                        tr,
+                                        namespace,
+                                        leader.file_id,
+                                        original_head.copy_id,
+                                        &original_copy
+                                    )
+                                )
+                                .await
+                                .is_err()
+                            );
+                            drop(read);
                             assert!(
                                 restarted
                                     .active_upload_result(&leader.request(), route)
@@ -9235,6 +9288,25 @@ async fn run_body_execution(case: BodyCase) {
                             Some(later.clone())
                         );
                         c.cancel_active_file_reservation(&later).await.unwrap();
+                        // The canonical group now also exercises the actual
+                        // ordinary writer and metadata lifecycle against the
+                        // original immutable paged upload.
+                        let tr = c.db.create_trx().unwrap();
+                        store(
+                            &tr,
+                            &owner_key(namespace, &serial, &drive),
+                            Record {
+                                claim: owner.claim,
+                                phase: Phase::Reading { volume: volume_id },
+                                densities: crate::tape::recall_density(0x5e),
+                                write_densities: crate::tape::recall_density(0x5e),
+                                write_after_unix_ms: None,
+                                recall_mount: None,
+                                identity_wait: false,
+                            },
+                        )
+                        .unwrap();
+                        tr.commit().await.unwrap();
                         // Actual public GET of a migrated member must still
                         // use its original body and pass the original SHA.
                         Box::pin(crate::daemon::drive::fixture_http_paged_read(
@@ -9253,6 +9325,12 @@ async fn run_body_execution(case: BodyCase) {
                             &leader.ltfs_path().unwrap(),
                             &sources[0],
                             None,
+                            Some((
+                                &leader.request(),
+                                &intents[2].request(),
+                                &sibling.request(),
+                                sources.last().unwrap(),
+                            )),
                         ))
                         .await;
                         std::fs::remove_dir_all(root).unwrap();
@@ -9772,6 +9850,7 @@ async fn run_body_execution(case: BodyCase) {
                         library,
                         &sibling.ltfs_path().unwrap(),
                         sources.last().unwrap(),
+                        None,
                         None,
                     ))
                     .await;
@@ -11747,6 +11826,7 @@ async fn run_body_execution(case: BodyCase) {
                                 &shared[1].ltfs_path().unwrap(),
                                 &bodies[1],
                                 Some((100 * 1024 - 1, 100 * 1024 + 1)),
+                                None,
                             )).await;
                         }
                         std::fs::remove_dir_all(root).unwrap();

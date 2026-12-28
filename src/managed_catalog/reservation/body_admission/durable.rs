@@ -661,6 +661,69 @@ async fn confirmed_group_at(
     Ok(group)
 }
 
+// An existing settled proof is reusable only within one read-only FDB page.
+// All members were checked at that transaction's fixed read version. Keep the
+// exact original evidence, including its receipt, to avoid accepting another
+// original group or an inherited copy on the strength of a cached identifier.
+#[cfg(test)]
+struct TypedHistoryReadScope {
+    transaction: usize,
+    verified: std::cell::RefCell<std::collections::BTreeSet<Vec<u8>>>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TYPED_HISTORY_READ_SCOPE: TypedHistoryReadScope;
+}
+
+#[cfg(test)]
+pub(in crate::managed_catalog) async fn with_typed_history_read_scope<'tx, T, F, Fut>(
+    tr: &'tx mut Transaction,
+    read: F,
+) -> T
+where
+    F: FnOnce(&'tx Transaction) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let scope = TypedHistoryReadScope {
+        transaction: std::ptr::from_ref(tr) as usize,
+        verified: Default::default(),
+    };
+    TYPED_HISTORY_READ_SCOPE.scope(scope, read(tr)).await
+}
+
+#[cfg(test)]
+async fn require_typed_history_source_at(
+    tr: &Transaction,
+    evidence: &DurableBodyEvidence,
+) -> Result<()> {
+    let transaction = std::ptr::from_ref(tr) as usize;
+    if TYPED_HISTORY_READ_SCOPE
+        .try_with(|scope| {
+            scope.transaction == transaction && scope.verified.borrow().contains(&evidence.encode())
+        })
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let group = Box::pin(confirmed_group_at(
+        tr,
+        &evidence.admission.original.request(),
+        &evidence.receipt,
+        None,
+    ))
+    .await?;
+    let _ = TYPED_HISTORY_READ_SCOPE.try_with(|scope| {
+        if scope.transaction == transaction {
+            scope
+                .verified
+                .borrow_mut()
+                .extend(group.iter().map(|(proof, _)| proof.encode()));
+        }
+    });
+    Ok(())
+}
+
 pub(in crate::managed_catalog) async fn deferred_body_source_at(
     tr: &Transaction,
     namespace: Uuid,
@@ -720,13 +783,7 @@ pub(in crate::managed_catalog) async fn deferred_body_source_at(
             // legitimize fabricated canonical records or missing locators.
             debt::directory_overlay::require_projected_member(tr, &evidence.admission.original)?;
         } else {
-            Box::pin(confirmed_group_at(
-                tr,
-                &evidence.admission.original.request(),
-                &evidence.receipt,
-                None,
-            ))
-            .await?;
+            require_typed_history_source_at(tr, &evidence).await?;
         }
     }
     if copy_id != source.receipt.copy_id {

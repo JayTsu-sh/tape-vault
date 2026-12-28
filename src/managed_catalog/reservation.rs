@@ -16,6 +16,8 @@ use body_admission::VerifiedBodyAppend;
 pub(in crate::managed_catalog) use body_admission::directory_overlay;
 #[cfg(feature = "fdb")]
 pub(crate) use body_admission::shared_records;
+#[cfg(all(test, feature = "fdb"))]
+pub(in crate::managed_catalog) use body_admission::with_typed_history_read_scope;
 #[cfg(feature = "fdb")]
 pub(crate) use body_admission::{
     DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember, PublishedDeferredGroup,

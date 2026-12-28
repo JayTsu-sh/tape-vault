@@ -12,6 +12,8 @@ const FRONTIER_SUBTYPE: u8 = 17;
 mod durable;
 #[cfg(all(test, feature = "fdb"))]
 pub(in crate::managed_catalog) use durable::directory_overlay;
+#[cfg(all(test, feature = "fdb"))]
+pub(in crate::managed_catalog) use durable::with_typed_history_read_scope;
 #[cfg(feature = "fdb")]
 pub(crate) mod shared_records;
 #[cfg(feature = "fdb")]

@@ -802,7 +802,8 @@ impl ManagedCatalog {
         )?;
         let mut after = None;
         loop {
-            let tr = self.db.create_trx()?;
+            #[allow(unused_mut)]
+            let mut tr = self.db.create_trx()?;
             fs_node_tasks::require_rename_held_at(
                 &tr,
                 route,
@@ -823,64 +824,77 @@ impl ManagedCatalog {
                 32,
             )
             .await?;
-            let mut files = Vec::new();
-            for row in &page.items {
-                let Some((head, copy)) =
-                    live_guard::current_at(&tr, manifest.task.namespace, row, &binding).await?
-                else {
-                    continue;
-                };
-                let role = if let Some(source) = projection.source_file(row.file_id)? {
-                    let ResolvedPath::File {
+            let read_page = async |tr: &Transaction| {
+                let mut files = Vec::new();
+                for row in &page.items {
+                    let Some((head, copy)) =
+                        live_guard::current_at(tr, manifest.task.namespace, row, &binding).await?
+                    else {
+                        continue;
+                    };
+                    let role = if let Some(source) = projection.source_file(row.file_id)? {
+                        let ResolvedPath::File {
+                            head: expected,
+                            copy: expected_copy,
+                            placement,
+                            ..
+                        } = &source.node
+                        else {
+                            unreachable!()
+                        };
+                        if expected != &head
+                            || expected_copy.as_ref() != &copy
+                            || placement != &binding.placement
+                        {
+                            return Err(CatalogError::Corrupt(
+                                "rename 源文件与原清单的当前副本不符",
+                            ));
+                        }
+                        NodeRenameReferenceRole::Source
+                    } else if let Some(ResolvedPath::File {
+                        id,
                         head: expected,
                         copy: expected_copy,
-                        placement,
                         ..
-                    } = &source.node
-                    else {
-                        unreachable!()
-                    };
-                    if expected != &head
-                        || expected_copy.as_ref() != &copy
-                        || placement != &binding.placement
+                    }) = &baseline.target
+                        && *id == row.file_id
                     {
-                        return Err(CatalogError::Corrupt("rename 源文件与原清单的当前副本不符"));
-                    }
-                    NodeRenameReferenceRole::Source
-                } else if let Some(ResolvedPath::File {
-                    id,
-                    head: expected,
-                    copy: expected_copy,
-                    ..
-                }) = &baseline.target
-                    && *id == row.file_id
-                {
-                    if expected != &head || expected_copy.as_ref() != &copy {
-                        return Err(CatalogError::Corrupt("rename 原替换目标的当前副本不符"));
-                    }
-                    NodeRenameReferenceRole::Target
-                } else {
-                    NodeRenameReferenceRole::Other
-                };
-                files.push((
-                    NodeRenameLiveFile {
-                        node: NodeRenameRevision {
-                            namespace: row.namespace,
-                            inode: row.file_id,
-                            version: head.version,
+                        if expected != &head || expected_copy.as_ref() != &copy {
+                            return Err(CatalogError::Corrupt("rename 原替换目标的当前副本不符"));
+                        }
+                        NodeRenameReferenceRole::Target
+                    } else {
+                        NodeRenameReferenceRole::Other
+                    };
+                    files.push((
+                        NodeRenameLiveFile {
+                            node: NodeRenameRevision {
+                                namespace: row.namespace,
+                                inode: row.file_id,
+                                version: head.version,
+                            },
+                            copy_id: head.copy_id,
+                            metadata_uid: copy
+                                .media
+                                .as_ref()
+                                .map_or(copy.ltfs_file_uid, |m| m.logical_file_uid),
+                            data_uid: (!copy.media.as_ref().is_some_and(|m| m.native_symlink))
+                                .then_some(copy.ltfs_file_uid),
+                            role,
                         },
-                        copy_id: head.copy_id,
-                        metadata_uid: copy
-                            .media
-                            .as_ref()
-                            .map_or(copy.ltfs_file_uid, |m| m.logical_file_uid),
-                        data_uid: (!copy.media.as_ref().is_some_and(|m| m.native_symlink))
-                            .then_some(copy.ltfs_file_uid),
-                        role,
-                    },
-                    copy,
-                ));
-            }
+                        copy,
+                    ));
+                }
+                Ok::<_, CatalogError>(files)
+            };
+            #[cfg(test)]
+            let files =
+                crate::managed_catalog::reservation::with_typed_history_read_scope(&mut tr, |tr| {
+                    read_page(tr)
+                })
+                .await?;
+            #[cfg(not(test))]
+            let files = read_page(&tr).await?;
             drop(tr);
             guard.append(&files)?;
             after = page.next;

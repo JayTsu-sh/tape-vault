@@ -2954,20 +2954,29 @@ pub(crate) async fn fixture_http_paged_read(
     path: &str,
     expected: &[u8],
     range: Option<(usize, usize)>,
+    lifecycle: Option<(
+        &crate::managed_catalog::ActiveFileRequest,
+        &crate::managed_catalog::ActiveFileRequest,
+        &crate::managed_catalog::ActiveFileRequest,
+        &[u8],
+    )>,
 ) {
     use axum::body::Body;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use hyper::service::Service;
     use hyper_util::service::TowerToHyperService;
 
-    let (events, _received) = mpsc::channel();
+    let (events, received) = mpsc::channel();
     let (send, requests) = mpsc::channel();
     let (ready, initialized) = mpsc::channel();
+    let checkpoint_owner = owner.clone();
     let node = owner.claim.node;
     let round = owner.claim.round;
     // The original fixture reserved the drive through its default initiator.
     let raw = library.drive(0);
     let trace = raw.fixture_command_log_handle();
+    let writable = lifecycle.is_some();
+    let observed_library = library.clone();
     let context = Arc::new(RuntimeContext {
         status: Arc::new(Mutex::new(RaftNodeStatus {
             id: u64::from(node),
@@ -2995,6 +3004,7 @@ pub(crate) async fn fixture_http_paged_read(
         drive: drive_name.clone(),
         context: context.clone(),
     };
+    let worker_files = files.clone();
     let worker = std::thread::Builder::new()
         .name("http-paged-read-fixture".into())
         .stack_size(32 * 1024 * 1024)
@@ -3019,9 +3029,9 @@ pub(crate) async fn fixture_http_paged_read(
                 control,
                 drive: drive_name,
                 node,
-                files,
+                files: worker_files,
                 events,
-                writable: false,
+                writable,
                 shared_ie: None,
             }
             .run(open, requests, ready, Some((permit, active)));
@@ -3037,19 +3047,30 @@ pub(crate) async fn fixture_http_paged_read(
             catalog.clone(),
             routes.clone(),
             Default::default(),
-            None,
+            writable.then(Default::default),
             vec![drive.clone()],
             Default::default(),
         )
         .unwrap(),
     );
-    let s3 = TowerToHyperService::new(super::http::s3::loaded_drive_router(
-        catalog,
-        routes,
-        context,
-        Default::default(),
-        vec![drive],
-    ));
+    let s3 = TowerToHyperService::new(if writable {
+        super::http::s3::drive_write_router(
+            catalog.clone(),
+            routes,
+            context,
+            Default::default(),
+            vec![drive],
+            Default::default(),
+        )
+    } else {
+        super::http::s3::loaded_drive_router(
+            catalog.clone(),
+            routes,
+            context,
+            Default::default(),
+            vec![drive],
+        )
+    });
     let bucket = super::http::s3::bucket_name(&serial, &pool.to_string());
     let key = path.trim_start_matches('/');
     let request = |uri: String| {
@@ -3083,6 +3104,286 @@ pub(crate) async fn fixture_http_paged_read(
     } else {
         None
     };
+    let lifecycle_result = Box::pin(async {
+        if let Some((original, deleted, sibling, sibling_bytes)) = lifecycle {
+            use crate::managed_catalog::{PublishOutcome, UploadReceiptOutcome};
+            use sha2::{Digest, Sha256};
+            let original_receipt = |request: &crate::managed_catalog::ActiveFileRequest| {
+                let catalog = catalog.clone();
+                let request = request.clone();
+                async move {
+                    assert_eq!(
+                        catalog.active_upload_result(&request, route).await.unwrap(),
+                        Some(PublishOutcome::AlreadyApplied(1))
+                    );
+                    let UploadReceiptOutcome::Committed(receipt) = catalog
+                        .active_upload_receipt(&request, route, 1 << 20)
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("expected immutable migrated receipt");
+                    };
+                    assert_eq!(receipt.version, 1);
+                    receipt.receipt
+                }
+            };
+            let wait_for_checkpoint = async |prior_generation: u64| {
+                // A deferred body copy may refer to the prior observed index
+                // generation. Poll the original writer's actual pending
+                // group and require the physical index to advance.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+                loop {
+                    for input in received.try_iter() {
+                        if let NodeInput::Exec(ExecEvent::Lost { reason, .. }) = input {
+                            panic!("typed lifecycle idle checkpoint lost authority: {reason}");
+                        }
+                    }
+                    let epoch = catalog
+                        .current_volume_writer(&serial, route, &checkpoint_owner)
+                        .await
+                        .unwrap()
+                        .expect("worker retains exact writer during checkpoint");
+                    if catalog
+                        .pending_deferred_body(
+                            &serial,
+                            route,
+                            epoch,
+                            checkpoint_owner.volume,
+                            checkpoint_owner.claim.reservation(),
+                        )
+                        .await
+                        .unwrap()
+                        .is_none()
+                    {
+                        assert!(
+                            catalog
+                                .observed_active_volume_index(&serial, checkpoint_owner.volume)
+                                .await
+                                .unwrap()
+                                .generation
+                                > prior_generation
+                        );
+                        break;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "ordinary idle checkpoint did not settle published group"
+                    );
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            let before = original_receipt(original).await;
+            let sibling_before = original_receipt(sibling).await;
+            let deleted_before = original_receipt(deleted).await;
+            let deleted_key = deleted.ltfs_path().unwrap();
+            let deleted_url = format!("/{bucket}/{}", deleted_key.trim_start_matches('/'));
+            let renamed_key = "typed-renamed";
+            let renamed_url = format!("/{bucket}/{renamed_key}");
+            let sibling_key = sibling.ltfs_path().unwrap();
+            let sibling_url = format!("/{bucket}/{}", sibling_key.trim_start_matches('/'));
+            let rename_token = uuid::Uuid::new_v4().to_string();
+            let response = tokio::select! {
+                response = Box::pin(s3.call(
+                    axum::http::Request::builder()
+                        .method("PUT")
+                        .uri(format!("{renamed_url}?renameObject"))
+                        .header("x-amz-rename-source", format!("{bucket}/{key}"))
+                        .header("x-amz-client-token", &rename_token)
+                        .header("content-length", 0)
+                        .body(Body::empty())
+                        .unwrap()
+                )) => response.unwrap(),
+                reason = Box::pin(async {
+                    loop {
+                        for input in received.try_iter() {
+                            if let NodeInput::Exec(ExecEvent::Lost { reason, .. }) = input {
+                                return reason;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }) => panic!("typed lifecycle worker lost authority: {reason}"),
+            };
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            assert_eq!(
+                status,
+                200,
+                "rename {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(original_receipt(original).await, before);
+            assert_eq!(
+                Box::pin(s3.call(request(format!("/{bucket}/{key}"))))
+                    .await
+                    .unwrap()
+                    .status(),
+                404
+            );
+            let response = Box::pin(s3.call(request(renamed_url.clone())))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), expected.len())
+                    .await
+                    .unwrap(),
+                expected
+            );
+            // Metadata changes require original claims to have settled. Test
+            // canonical deletion before admitting newer deferred PUTs.
+            let response = Box::pin(
+                s3.call(
+                    axum::http::Request::builder()
+                        .method("DELETE")
+                        .uri(&deleted_url)
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            assert_eq!(
+                status,
+                204,
+                "delete {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(original_receipt(deleted).await, deleted_before);
+            assert_eq!(
+                Box::pin(s3.call(request(deleted_url.clone())))
+                    .await
+                    .unwrap()
+                    .status(),
+                404
+            );
+            let head = Box::pin(
+                s3.call(
+                    axum::http::Request::builder()
+                        .method("HEAD")
+                        .uri(&renamed_url)
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(head.status(), 200);
+            let etag = head.headers()["etag"].clone();
+            let replacement = vec![0x91; 4097];
+            let put = |url: &str, data: Vec<u8>, condition: (&str, &str)| {
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(url)
+                    .header("content-length", data.len())
+                    .header(
+                        "x-amz-content-sha256",
+                        format!("{:x}", Sha256::digest(&data)),
+                    )
+                    .header(condition.0, condition.1)
+                    .body(Body::from(data))
+                    .unwrap()
+            };
+            let before_replacement = catalog
+                .observed_active_volume_index(&serial, checkpoint_owner.volume)
+                .await
+                .unwrap()
+                .generation;
+            let put_response = Box::pin(s3.call(put(
+                &renamed_url,
+                replacement.clone(),
+                ("if-match", etag.to_str().unwrap()),
+            )))
+            .await
+            .unwrap();
+            let status = put_response.status();
+            let body = axum::body::to_bytes(put_response.into_body(), 8192)
+                .await
+                .unwrap();
+            assert_eq!(
+                status,
+                200,
+                "overwrite {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(original_receipt(original).await, before);
+            let response = Box::pin(s3.call(request(renamed_url.clone())))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), replacement.len())
+                    .await
+                    .unwrap(),
+                replacement
+            );
+            // This ordinary short-record group retains its claim until the
+            // normal idle worker publishes a checkpoint. Wait on its actual
+            // index generation before sending the next independent PUT.
+            wait_for_checkpoint(before_replacement).await;
+            let before_recreation = catalog
+                .observed_active_volume_index(&serial, checkpoint_owner.volume)
+                .await
+                .unwrap()
+                .generation;
+            let recreated = vec![0x98; 2307];
+            let response =
+                Box::pin(s3.call(put(&deleted_url, recreated.clone(), ("if-none-match", "*"))))
+                    .await
+                    .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            assert_eq!(
+                status,
+                200,
+                "recreate {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+            let response = Box::pin(s3.call(request(deleted_url))).await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), recreated.len())
+                    .await
+                    .unwrap(),
+                recreated
+            );
+            let response = Box::pin(s3.call(request(sibling_url))).await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), sibling_bytes.len())
+                    .await
+                    .unwrap(),
+                sibling_bytes
+            );
+            assert_eq!(original_receipt(original).await, before);
+            assert_eq!(original_receipt(sibling).await, sibling_before);
+            assert_eq!(original_receipt(deleted).await, deleted_before);
+            assert_eq!(std::fs::read_dir(files.spool_dir()).unwrap().count(), 0);
+            wait_for_checkpoint(before_recreation).await;
+            assert_eq!(original_receipt(original).await, before);
+            assert_eq!(original_receipt(sibling).await, sibling_before);
+            assert_eq!(original_receipt(deleted).await, deleted_before);
+            Some((
+                renamed_key,
+                replacement,
+                deleted_key,
+                recreated,
+                sibling_key,
+                sibling_bytes,
+            ))
+        } else {
+            None
+        }
+    })
+    .await;
     let (done, stopped) = mpsc::channel();
     send.send(ExecRequest::Shutdown { done: Some(done) })
         .unwrap();
@@ -3097,6 +3398,22 @@ pub(crate) async fn fixture_http_paged_read(
         let body = body.unwrap();
         assert_eq!(status, 206, "{}", String::from_utf8_lossy(&body));
         assert_eq!(body.as_ref(), &expected[start..end]);
+    }
+    if let Some((renamed, contents, deleted, recreated, sibling, sibling_bytes)) = lifecycle_result
+    {
+        let raw = observed_library.drive(0);
+        let mounted = crate::ltfs::volume::LtfsVolume::mount(&raw).unwrap();
+        assert!(mounted.index().find_file(path).is_none());
+        let mut actual = Vec::new();
+        mounted.read_file_to_writer(renamed, &mut actual).unwrap();
+        assert_eq!(actual, contents);
+        actual.clear();
+        mounted.read_file_to_writer(&deleted, &mut actual).unwrap();
+        assert_eq!(actual, recreated);
+        actual.clear();
+        mounted.read_file_to_writer(&sibling, &mut actual).unwrap();
+        assert_eq!(actual, sibling_bytes);
+        return;
     }
     assert!(!trace.lock().unwrap().iter().any(|&op| matches!(
         op,
