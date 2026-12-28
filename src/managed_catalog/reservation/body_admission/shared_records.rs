@@ -20,6 +20,7 @@ pub(in crate::managed_catalog) use mixed::{
 };
 mod deferred_publish;
 mod paged_checkpoint;
+pub(in crate::managed_catalog::reservation::body_admission) use paged_checkpoint::shared_physical_records;
 mod paged_shared;
 use super::*;
 use crate::error::{Result as TapeResult, TapeError};

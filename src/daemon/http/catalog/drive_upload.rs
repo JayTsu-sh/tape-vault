@@ -312,6 +312,24 @@ async fn select_loaded<'a>(
         else {
             continue;
         };
+        if let Some(shared) = candidate.paged_continuation
+            && !(crate::daemon::media_write::paged_fixed_request_selected(intent)
+                || (shared
+                    && !local_only
+                    && intent.expected_version.is_none()
+                    && intent.parent_path == b"/"
+                    && intent.name.len() <= 128
+                    && matches!(
+                        intent.expected_digest,
+                        crate::managed_catalog::ContentDigest::Sha256(_)
+                    )
+                    && crate::daemon::media_write::paged_route_size_selected(
+                        intent.expected_size,
+                        true,
+                    )))
+        {
+            continue;
+        }
         let ready = drive.ready_node(&candidate.owner);
         if local_only && ready.as_ref().ok().copied() != Some(u64::from(candidate.owner.claim.node))
         {

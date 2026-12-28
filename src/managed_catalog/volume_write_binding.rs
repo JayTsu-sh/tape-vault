@@ -17,6 +17,9 @@ struct VolumeWriteBinding {
     recovering: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     space: Option<WriteSpace>,
+    #[cfg(feature = "fdb")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qualified_paged: Option<reservation::QualifiedPagedRoute>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -958,6 +961,7 @@ pub(crate) struct LoadedWriteCandidate {
     pub(crate) writer_epoch: Option<u64>,
     pub(crate) densities: u16,
     pub(crate) remaining: Option<u64>,
+    pub(crate) paged_continuation: Option<bool>,
 }
 
 async fn appendable_at(
@@ -1343,6 +1347,7 @@ impl ManagedCatalog {
         if pending_current {
             return Ok(None);
         }
+        let mut paged_continuation = None;
         let group_remaining = if pending_next {
             let Some(writer) = writer.as_ref() else {
                 return Ok(None);
@@ -1354,32 +1359,63 @@ impl ManagedCatalog {
             {
                 return Ok(None);
             }
-            match reservation::pending_frontier_queueable_at(
-                &tr,
-                serial,
-                route,
-                writer.epoch,
-                current,
-                claim.reservation(),
-            )
-            .await
-            {
-                Ok(Some(bytes)) => Some(bytes),
-                Ok(None) => return Ok(None),
-                Err(error)
-                    if matches!(
-                        error.domain(),
-                        CatalogError::Incomplete
-                            | CatalogError::PoolBusy
-                            | CatalogError::OwnerFenced
-                            | CatalogError::Corrupt(_)
-                            | CatalogError::Invalid(_)
-                    ) =>
+            if let Some(qualified) = writer.qualified_paged.as_ref() {
+                match reservation::qualified_route_at(
+                    &tr,
+                    serial,
+                    route,
+                    writer.epoch,
+                    current,
+                    claim.reservation(),
+                    qualified,
+                )
+                .await
                 {
-                    log::debug!("写驱原正文暂不可继续 {}: {error}", volume);
-                    return Ok(None);
+                    Ok(true) => paged_continuation = Some(qualified.shared),
+                    Ok(false) => return Ok(None),
+                    Err(error)
+                        if matches!(
+                            error.domain(),
+                            CatalogError::Incomplete
+                                | CatalogError::PoolBusy
+                                | CatalogError::OwnerFenced
+                                | CatalogError::Corrupt(_)
+                                | CatalogError::Invalid(_)
+                        ) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
+                None
+            } else {
+                match reservation::pending_frontier_queueable_at(
+                    &tr,
+                    serial,
+                    route,
+                    writer.epoch,
+                    current,
+                    claim.reservation(),
+                )
+                .await
+                {
+                    Ok(Some(bytes)) => Some(bytes),
+                    Ok(None) => return Ok(None),
+                    Err(error)
+                        if matches!(
+                            error.domain(),
+                            CatalogError::Incomplete
+                                | CatalogError::PoolBusy
+                                | CatalogError::OwnerFenced
+                                | CatalogError::Corrupt(_)
+                                | CatalogError::Invalid(_)
+                        ) =>
+                    {
+                        log::debug!("写驱原正文暂不可继续 {}: {error}", volume);
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         } else {
             None
@@ -1425,6 +1461,7 @@ impl ManagedCatalog {
             writer_epoch: writer.map(|writer| writer.epoch),
             densities: write_densities,
             remaining,
+            paged_continuation,
         }))
     }
 
@@ -1573,6 +1610,8 @@ impl ManagedCatalog {
                             epoch,
                             recovering: previous.is_some(),
                             space: None,
+                            #[cfg(feature = "fdb")]
+                            qualified_paged: None,
                         })?;
                         // Domain errors returned by retry_result commit queued
                         // mutations. Finish all fallible preparation first.
@@ -1583,6 +1622,128 @@ impl ManagedCatalog {
                             tr.set(&fault_authority_key(ns, owner.volume), &history);
                         }
                         Ok(epoch)
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    /// Publish only the actor's exact retained paged session as a routing
+    /// hint; the actual body reservation still proves the full write lane.
+    #[cfg(feature = "fdb")]
+    pub(crate) async fn qualify_paged_route(
+        &self,
+        route: ActiveLibraryRoute,
+        original: &ActiveFileIntent,
+        reservation: crate::scsi::reservation::ReservationKey,
+        witness: &crate::ltfs::volume::PagedRouteWitness,
+        shared: bool,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = require_for_route(
+                            &tr,
+                            &original.library_serial,
+                            route,
+                            original.owner_epoch,
+                            original.volume_id,
+                        )
+                        .await?;
+                        let mut writer = writer_at(&tr, ns, original.volume_id)
+                            .await?
+                            .filter(|writer| {
+                                writer.epoch == original.owner_epoch
+                                    && !writer.recovering
+                                    && writer.claim.reservation() == reservation
+                            })
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        let qualification = super::reservation::qualify_route_at(
+                            &tr,
+                            original,
+                            route,
+                            original.owner_epoch,
+                            reservation,
+                            witness,
+                            shared,
+                        )
+                        .await?;
+                        writer.qualified_paged = Some(qualification);
+                        store_writer(&tr, ns, original.volume_id, &writer)
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fixture_qualified_route_stale_witness(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: &DriveReadOwner,
+        pool: &PoolRecord,
+    ) {
+        let key = key(route.route.namespace, owner.volume);
+        let tr = self.db.create_trx().unwrap();
+        let raw = tr.get(&key, false).await.unwrap().unwrap().to_vec();
+        for scenario in 0..3 {
+            let mut forged: VolumeWriteBinding = serde_json::from_slice(&raw).unwrap();
+            match scenario {
+                0 => forged.qualified_paged = None,
+                1 => forged.claim.round += 1,
+                2 => forged
+                    .qualified_paged
+                    .as_mut()
+                    .unwrap()
+                    .fixture_stale_root(),
+                _ => unreachable!(),
+            }
+            let tr = self.db.create_trx().unwrap();
+            tr.set(&key, &encode_writer(&forged).unwrap());
+            tr.commit().await.unwrap();
+            assert!(
+                self.loaded_write_candidate(serial, route, &owner.drive, pool)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let tr = self.db.create_trx().unwrap();
+        tr.set(&key, &raw);
+        tr.commit().await.unwrap();
+        assert!(
+            self.loaded_write_candidate(serial, route, &owner.drive, pool)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) async fn clear_qualified_paged_route(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        volume: Uuid,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = require_for_route(&tr, serial, route, epoch, volume).await?;
+                        let mut writer = writer_at(&tr, ns, volume)
+                            .await?
+                            .filter(|writer| writer.epoch == epoch)
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        if writer.qualified_paged.take().is_some() {
+                            store_writer(&tr, ns, volume, &writer)?;
+                        }
+                        Ok(())
                     }
                     .await,
                 )

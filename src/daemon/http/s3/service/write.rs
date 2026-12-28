@@ -150,6 +150,16 @@ pub(super) fn validate(req: &Request, q: &BTreeMap<String, String>) -> S3Result<
     Ok(())
 }
 
+pub(super) async fn route_new_file(
+    s: &FdbS3,
+    serial: &str,
+    pool: Uuid,
+    path: &str,
+) -> S3Result<bool> {
+    let before = resolve(s, serial, pool, path).await?;
+    Ok(file_version(before.as_ref(), serial, pool)?.is_none())
+}
+
 async fn resolve(
     s: &FdbS3,
     serial: &str,

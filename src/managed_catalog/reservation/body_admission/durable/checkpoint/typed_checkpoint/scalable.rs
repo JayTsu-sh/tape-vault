@@ -4,7 +4,7 @@ use super::super::debt::frontier::paged::{self, CheckpointGroup, PagedPrefixProo
 use super::*;
 use crate::ltfs::volume::VerifiedDeferredCheckpoint;
 use crate::managed_catalog::reservation::body_admission::shared_records::{
-    PagedSharedGroup, SharedCheckpointTransport,
+    SharedCheckpointTransport, shared_physical_records,
 };
 
 const CURSOR_SUBTYPE: u8 = 30;
@@ -442,39 +442,6 @@ pub(super) async fn require_history_at(
     Ok(prefix.has_shared)
 }
 
-/// Temporary physical verification ranges only. The catalog retains the
-/// original shared member layout (including nonzero byte/file offsets).
-/// Hash each entire record, including any final padding; adjacent logical
-/// members therefore never cause two reads of a physical record.
-fn shared_physical_records(shared: &PagedSharedGroup) -> TapeResult<Vec<(Extent, [u8; 32])>> {
-    let plan = shared.plan();
-    let records = shared.proof().records();
-    let count = u64::try_from(records.len()).map_err(|_| catalog(bad()))?;
-    if plan.start_block().checked_add(count) != Some(plan.end_block()) {
-        return Err(catalog(bad()));
-    }
-    records
-        .iter()
-        .enumerate()
-        .map(|(ordinal, (size, digest))| {
-            if *size == 0 || *size > crate::tape::commands::BATCH_RECORD_BYTES || *digest == [0; 32]
-            {
-                return Err(catalog(bad()));
-            }
-            Ok((
-                Extent {
-                    partition: plan.index().location.partition,
-                    start_block: plan.start_block() + ordinal as u64,
-                    byte_offset: 0,
-                    byte_count: *size as u64,
-                    file_offset: 0,
-                },
-                *digest,
-            ))
-        })
-        .collect()
-}
-
 fn verify_checkpoint_group(
     group: &CheckpointGroup,
     volume: &LtfsVolume<'_>,
@@ -502,7 +469,7 @@ fn verify_checkpoint_group(
             };
             let drive = TapeDrive::new(device);
             let mut buffer = crate::scsi::buffer::TransferBuffer::new(volume.block_size() as usize);
-            let records = shared_physical_records(shared)?;
+            let records = shared_physical_records(shared.plan(), shared.proof())?;
             if records.is_empty() || shared.plan().index().volume_uuid != volume.label().volume_uuid
             {
                 return Err(TapeError::ReadIntegrity("分页共享原记录范围不同"));
@@ -1172,7 +1139,7 @@ impl ManagedCatalog {
                     )
                     .map_err(catalog)?,
                     CheckpointGroup::Shared(shared) => {
-                        bodies.extend(shared_physical_records(&shared)?);
+                        bodies.extend(shared_physical_records(shared.plan(), shared.proof())?);
                         shared.replay(working).map_err(catalog)?
                     }
                 };

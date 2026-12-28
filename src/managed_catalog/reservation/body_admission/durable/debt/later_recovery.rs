@@ -3,7 +3,7 @@
 use super::*;
 use crate::error::{Result as TapeResult, TapeError};
 use crate::scsi::reservation::ReservationKey;
-use frontier::paged::{self, PagedPrefixProof};
+use frontier::paged::{self, CheckpointGroup, PagedPrefixProof};
 
 pub(in crate::managed_catalog::reservation::body_admission::durable) struct LaterRecoveryPrefix {
     pub leader: ActiveFileIntent,
@@ -83,20 +83,12 @@ impl LaterRecoveryPrefix {
             .await
     }
 
-    async fn predecessor_at(
-        &self,
-        tr: &Transaction,
-        ordinal: u64,
-    ) -> Result<checkpoint_common::Members> {
+    async fn predecessor_at(&self, tr: &Transaction, ordinal: u64) -> Result<CheckpointGroup> {
         let group =
-            paged::pending_predecessor_group_at(tr, &self.leader, ordinal, &self.proof).await?;
-        let leader = &group
-            .first()
-            .ok_or(CatalogError::Incomplete)?
-            .0
-            .admission
-            .original;
-        checkpoint::require_no_unregistered_checkpoint_at(tr, leader).await?;
+            paged::pending_predecessor_any_group_at(tr, &self.leader, ordinal, &self.proof).await?;
+        if matches!(&group, CheckpointGroup::Shared(_)) && !self.proof.has_shared {
+            return Err(CatalogError::Corrupt("后继分页前缀缺少共享原组标记"));
+        }
         Ok(group)
     }
 
@@ -190,29 +182,40 @@ impl LaterRecoveryPrefix {
                 .map_err(map)?;
             let group = self.predecessor_at(&tr, ordinal).await.map_err(map)?;
             drop(tr);
-            if group
-                .first()
-                .is_none_or(|(proof, _)| proof.admission.start_block != end)
-            {
+            let (start, next, source) = match &group {
+                CheckpointGroup::Typed(group) => {
+                    let first = group.first().ok_or_else(|| map(CatalogError::Incomplete))?;
+                    let last = group.last().ok_or_else(|| map(CatalogError::Incomplete))?;
+                    let refs = group
+                        .iter()
+                        .map(|(proof, debt)| (proof, debt))
+                        .collect::<Vec<_>>();
+                    (
+                        first.0.admission.start_block,
+                        last.0.admission.end_block,
+                        ordered_source_proof(&refs).map_err(map)?,
+                    )
+                }
+                CheckpointGroup::Shared(shared) => {
+                    let plan = shared.plan();
+                    (
+                        plan.start_block(),
+                        plan.end_block(),
+                        shared.summary().map_err(map)?.0,
+                    )
+                }
+            };
+            if start != end {
                 return Err(TapeError::ReadIntegrity("后继分页正文前缀非连续"));
             }
-            end = group
-                .last()
-                .expect("nonempty checked group")
-                .0
-                .admission
-                .end_block;
+            end = next;
+            let (next_working, added) =
+                paged::replay_pending_predecessor(group, base, working, &mut bodies)?;
             files = files
-                .checked_add(group.iter().map(|(_, debt)| debt.added_files()).sum())
+                .checked_add(added)
                 .ok_or(TapeError::ReadIntegrity("后继分页正文文件数溢出"))?;
-            let refs = group
-                .iter()
-                .map(|(proof, debt)| (proof, debt))
-                .collect::<Vec<_>>();
-            let source = ordered_source_proof(&refs).map_err(map)?;
             accumulated = Some(accumulated.map_or(source, |prior| fold_source(prior, source)));
-            working = checkpoint_common::replay_paged_refs(&refs, base, working, &mut bodies)
-                .map_err(map)?;
+            working = next_working;
         }
         if accumulated != Some(self.proof.source_proof)
             || end != self.proof.end

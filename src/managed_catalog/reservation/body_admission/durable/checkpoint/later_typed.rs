@@ -108,6 +108,12 @@ impl ManagedCatalog {
                 .await
                 .map_err(catalog)?
         };
+        let strict = prefix.proof.has_shared
+            .then(|| crate::managed_catalog::reservation::body_admission::shared_records::SharedCheckpointTransport::new(device))
+            .transpose()?;
+        let device: &dyn ScsiTransport = strict
+            .as_ref()
+            .map_or(device, |transport| transport as &dyn ScsiTransport);
         let handle = device
             .guarded_handle_id()
             .ok_or(TapeError::ReadIntegrity("后继分页原设备通道缺失"))?;
@@ -167,6 +173,9 @@ impl ManagedCatalog {
         self.publish_typed_deferred_group(leader, route, epoch, reservation, &lane)
             .await
             .map_err(catalog)?;
+        if let Some(transport) = &strict {
+            transport.check()?;
+        }
         Ok(())
     }
 }

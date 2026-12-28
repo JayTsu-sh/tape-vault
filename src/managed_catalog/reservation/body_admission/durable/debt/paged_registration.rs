@@ -968,6 +968,13 @@ impl ManagedCatalog {
                 .await
                 .map_err(map)?;
             drop(tr);
+            let strict = prefix.is_some_and(|prefix| prefix.proof.has_shared)
+                .then(|| crate::managed_catalog::reservation::body_admission::shared_records::SharedCheckpointTransport::new(device))
+                .transpose()?;
+            let device: &dyn crate::scsi::transport::ScsiTransport =
+                strict.as_ref().map_or(device, |transport| {
+                    transport as &dyn crate::scsi::transport::ScsiTransport
+                });
             let handle = device
                 .guarded_handle_id()
                 .ok_or(TapeError::ReadIntegrity("分页正文恢复缺少固定设备通道"))?;
@@ -991,6 +998,7 @@ impl ManagedCatalog {
                 checkpoint_common::recover_members(&refs, &mut volume)?
             };
             let mut authorized = Ok(());
+            let mut barrier = Ok(());
             let restored = volume.restore_unobserved_paged_body_with_admission(recovery, || {
                 authorized = futures_executor::block_on(tokio::task::unconstrained(async {
                     if let Some(prefix) = prefix {
@@ -1009,9 +1017,15 @@ impl ManagedCatalog {
                     }
                     Ok(())
                 }));
-                authorized.is_ok()
+                if authorized.is_ok()
+                    && let Some(transport) = &strict
+                {
+                    barrier = transport.permit_recovery_body_barrier();
+                }
+                authorized.is_ok() && barrier.is_ok()
             })?;
             authorized.map_err(map)?;
+            barrier?;
             if !restored {
                 return Err(map(CatalogError::Incomplete));
             }

@@ -2427,9 +2427,33 @@ fn paged_shared_retirement_fault_preserves_live_and_retired_reads() {
 }
 
 #[test]
+#[ignore = "isolated FDB and simulator; unknown typed barrier after typed and shared predecessors"]
+fn paged_shared_then_typed_recovers_unknown_wfm() {
+    run_body_fixture(BodyCase::PagedSharedTypedRecovery);
+}
+
+#[test]
+#[ignore = "isolated FDB and simulator; registered Range body after typed and shared predecessors"]
+fn paged_shared_then_range_recovers_registered_body() {
+    run_body_fixture(BodyCase::PagedSharedRangeRecovery);
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded worker; exact qualified paged route before body input"]
+fn qualified_paged_worker_routes_published_original() {
+    run_body_fixture(BodyCase::PagedQualifiedRoute);
+}
+
+#[test]
 #[ignore = "isolated FDB and guarded worker; typed17, shared3, eight Range lanes and aligned ordinary on one drive"]
 fn paged_shared_range_ordinary_worker_retains_common_prefix() {
     run_body_fixture(BodyCase::PagedSharedRange);
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded worker, shared original lost barrier after typed prefix"]
+fn paged_shared_pending_barrier_recovers_original_prefix() {
+    run_body_fixture(BodyCase::PagedSharedPending);
 }
 
 #[test]
@@ -3084,6 +3108,10 @@ enum BodyCase {
     PagedWorkerCohort(bool, bool, bool, bool, usize, bool, bool),
     PagedSharedFault,
     PagedSharedRange,
+    PagedSharedTypedRecovery,
+    PagedSharedRangeRecovery,
+    PagedSharedPending,
+    PagedQualifiedRoute,
     WorkerCopy(usize, usize),
     WorkerLabel(usize, u32),
     CapacitySelection,
@@ -3284,13 +3312,31 @@ async fn run_body_execution(case: BodyCase) {
     let mixed_metadata = matches!(case, BodyCase::MixedWrite(32..=34));
     let shared_group = matches!(
         case,
-        BodyCase::PagedSharedFault | BodyCase::PagedSharedRange
+        BodyCase::PagedSharedFault
+            | BodyCase::PagedSharedRange
+            | BodyCase::PagedSharedTypedRecovery
+            | BodyCase::PagedSharedRangeRecovery
+            | BodyCase::PagedSharedPending
     );
+    let shared_recovery = matches!(case, BodyCase::PagedSharedPending);
+    let route_qualified = matches!(case, BodyCase::PagedQualifiedRoute);
     let case = match case {
+        BodyCase::PagedSharedPending => {
+            BodyCase::PagedWorkerCohort(true, true, false, false, 0, true, false)
+        }
         BodyCase::PagedSharedFault => {
             BodyCase::PagedWorkerCohort(true, true, true, false, 0, true, false)
         }
         BodyCase::PagedSharedRange => {
+            BodyCase::PagedWorkerCohort(true, true, false, false, 1, true, true)
+        }
+        BodyCase::PagedSharedTypedRecovery => {
+            BodyCase::PagedWorkerCohort(true, true, false, true, 0, true, false)
+        }
+        BodyCase::PagedSharedRangeRecovery => {
+            BodyCase::PagedWorkerCohort(true, true, true, true, 0, true, true)
+        }
+        BodyCase::PagedQualifiedRoute => {
             BodyCase::PagedWorkerCohort(true, true, false, false, 1, true, true)
         }
         BodyCase::MixedWrite(30 | 32) => BodyCase::MixedWrite(10),
@@ -4869,7 +4915,9 @@ async fn run_body_execution(case: BodyCase) {
                 additional_groups,
                 scheduled,
                 shared_group,
+                shared_recovery,
                 range_group,
+                route_qualified,
                 crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
                 library,
                 alternate_writer,

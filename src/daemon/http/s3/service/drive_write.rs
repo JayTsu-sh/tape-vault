@@ -37,6 +37,9 @@ pub(super) async fn dispatch_loaded_put(
         .map_err(catalog_error)?
         .ok_or_else(|| unavailable("目标写入池不可用"))?;
     let mut candidates = Vec::new();
+    let mut new_file = original
+        .as_ref()
+        .map(|request| request.expected_version.is_none());
     for drive in s.loaded_drives.iter().filter(|d| d.library == serial) {
         if forwarded
             && req
@@ -80,6 +83,21 @@ pub(super) async fn dispatch_loaded_put(
             })
         {
             continue;
+        }
+        if let Some(shared) = candidate.paged_continuation {
+            if path
+                .rsplit_once('/')
+                .is_none_or(|(parent, name)| !parent.is_empty() || name.len() > 128)
+                || !crate::daemon::media_write::paged_route_size_selected(required_bytes, shared)
+            {
+                continue;
+            }
+            if new_file.is_none() {
+                new_file = Some(super::write::route_new_file(s, serial, pool, path).await?);
+            }
+            if new_file != Some(true) {
+                continue;
+            }
         }
         candidates.push((drive, candidate, status.id));
     }

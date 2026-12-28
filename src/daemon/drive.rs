@@ -264,6 +264,8 @@ struct ActiveDrive {
     #[cfg(feature = "fdb")]
     paged_continuation_qualified: bool,
     #[cfg(feature = "fdb")]
+    paged_route_advertised: bool,
+    #[cfg(feature = "fdb")]
     range_predecessor: Option<reservation::ReservationKey>,
     #[cfg(feature = "fdb")]
     range_resume: Option<crate::managed_catalog::RangeResumeTarget>,
@@ -433,6 +435,21 @@ impl Worker {
     }
 
     async fn clear_onboard_proof(&self, drive: &ActiveDrive) {
+        #[cfg(feature = "fdb")]
+        if drive.paged_route_advertised
+            && let (Some(epoch), Some(owner)) = (drive.writer, drive.owner.as_ref())
+        {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                self.control.catalog.clear_qualified_paged_route(
+                    &self.control.serial,
+                    self.control.route,
+                    epoch,
+                    owner.volume,
+                ),
+            )
+            .await;
+        }
         if !drive.onboarding_confirmed {
             let _ = tokio::time::timeout(
                 Duration::from_millis(500),
@@ -498,6 +515,9 @@ impl Worker {
         // invalidate its position-dependent continuous write session.
         #[cfg(feature = "fdb")]
         {
+            self.clear_paged_route(drive)
+                .await
+                .map_err(|error| ReadError::Lost(error.to_string()))?;
             drive.deferred_session = None;
         }
         Ok(drive)
@@ -618,6 +638,8 @@ impl Worker {
             shared_records_qualified: false,
             #[cfg(feature = "fdb")]
             paged_continuation_qualified: false,
+            #[cfg(feature = "fdb")]
+            paged_route_advertised: false,
             #[cfg(feature = "fdb")]
             range_predecessor: None,
             #[cfg(feature = "fdb")]

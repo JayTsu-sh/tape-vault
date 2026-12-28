@@ -725,6 +725,15 @@ pub(crate) struct DeferredVolumeSession {
 }
 
 #[cfg(feature = "fdb")]
+pub(crate) struct PagedRouteWitness {
+    pub base: crate::managed_catalog::ActiveIndexIdentity,
+    pub source: [u8; 32],
+    pub after: [u8; 32],
+    pub end: u64,
+    pub groups: u64,
+}
+
+#[cfg(feature = "fdb")]
 impl DeferredVolumeSession {
     pub(crate) fn mark_paged(&mut self) {
         self.paged = true;
@@ -734,6 +743,20 @@ impl DeferredVolumeSession {
     }
     pub(crate) fn paged_next_ready(&self) -> bool {
         self.paged && self.state.group_count > 0
+    }
+    pub(crate) fn paged_route_witness(
+        &self,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        key: crate::scsi::reservation::ReservationKey,
+    ) -> Option<PagedRouteWitness> {
+        (self.paged_next_ready() && self.first_group_pending() && self.matches_device(device, key))
+            .then(|| PagedRouteWitness {
+                base: self.session.committed_construct.into(),
+                source: self.state.source_proof,
+                after: self.state.after_view,
+                end: self.session.p1_write_head,
+                groups: self.state.group_count,
+            })
     }
 
     pub(crate) fn mixed_tail_ready(&self) -> bool {

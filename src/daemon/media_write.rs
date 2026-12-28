@@ -84,25 +84,31 @@ fn write_batch_cap_mib() -> usize {
 pub(in crate::daemon) fn paged_fixed_request_selected(
     request: &crate::managed_catalog::ActiveFileRequest,
 ) -> bool {
-    use crate::tape::commands::BATCH_RECORD_BYTES;
     request.expected_version.is_none()
         && request.parent_path == b"/"
         && request.name.len() <= 128
-        && request.expected_size > 0
-        && request.expected_size <= crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
-        && request
-            .expected_size
-            .is_multiple_of(BATCH_RECORD_BYTES as u64)
         && matches!(
             request.expected_digest,
             crate::managed_catalog::ContentDigest::Sha256(_)
         )
-        && crate::ltfs::volume::managed_write_batch_bytes(
-            BATCH_RECORD_BYTES as u32,
-            request.expected_size,
-            write_batch_cap_mib(),
-        )
-        .is_some()
+        && paged_route_size_selected(request.expected_size, false)
+}
+
+/// A shared-record qualified lane can queue a small ordinary upload for
+/// ready-only packing. The actual actor still requires a complete ready group.
+#[cfg(feature = "fdb")]
+pub(in crate::daemon) fn paged_route_size_selected(size: u64, shared: bool) -> bool {
+    use crate::tape::commands::BATCH_RECORD_BYTES;
+    (shared && size > 0 && size < BATCH_RECORD_BYTES as u64)
+        || (size > 0
+            && size <= crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
+            && size.is_multiple_of(BATCH_RECORD_BYTES as u64)
+            && crate::ltfs::volume::managed_write_batch_bytes(
+                BATCH_RECORD_BYTES as u32,
+                size,
+                write_batch_cap_mib(),
+            )
+            .is_some())
 }
 
 pub(in crate::daemon) fn direct_transfer_bytes(length: u64) -> usize {

@@ -1092,6 +1092,14 @@ impl ManagedCatalog {
         let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
         // Resolve a later original before selecting any physical index plan.
         // Incomplete evidence never makes the earlier prefix checkpointable.
+        Box::pin(self.recover_pending_paged_shared_original(
+            intent,
+            route,
+            writer_epoch,
+            reservation,
+            device,
+        ))
+        .await?;
         Box::pin(self.recover_later_typed_original(
             intent,
             route,
@@ -1604,4 +1612,9 @@ impl ManagedCatalog {
 
 mod later_typed;
 mod typed_checkpoint;
+
+#[cfg(test)]
+pub(super) fn fixture_typed_issue_key(intent: &ActiveFileIntent) -> Vec<u8> {
+    typed_checkpoint::issue_key(intent)
+}
 pub(in crate::managed_catalog::reservation::body_admission) use typed_checkpoint::scalable::require_shared_retired_at;

@@ -1,6 +1,7 @@
 //! Point-addressed original group phases. The original manifest, Q records and
 //! typed marker remain authoritative; this head does not grant device WRITE.
 use super::*;
+use crate::error::{Result as TapeResult, TapeError};
 
 const SUBTYPE: u8 = 28;
 const DOMAIN: &[u8] = b"tape-rs/paged-append-frontier/1";
@@ -928,61 +929,7 @@ async fn predecessor_at(
     let Some(head) = load_head(tr, next).await? else {
         return Ok(None);
     };
-    let namespace = volume_write_binding::require_deferred_checkpoint_writer_at(
-        tr,
-        &next.library_serial,
-        route,
-        epoch,
-        next.volume_id,
-        reservation,
-    )
-    .await?;
-    if namespace != next.namespace || next.owner_epoch != epoch {
-        return Err(CatalogError::OwnerFenced);
-    }
-    if !matches!(head.phase, Phase::Published { .. }) {
-        return Err(CatalogError::PoolBusy);
-    }
-    let proof = snapshot_with_head(tr, next, &head).await?;
-    let seed = load_seed(tr, next, &head).await?;
-    let (leader, group_route, group_reservation) = if seed.shared {
-        let pending = super::super::super::super::shared_records::load_paged_shared_at(
-            tr, next, seed.batch, false,
-        )
-        .await?;
-        (
-            pending.plan().members()[0].intent().clone(),
-            pending.plan().route,
-            pending.plan().reservation(),
-        )
-    } else {
-        let admission = read_admission(tr, next, &seed.members[0]).await?;
-        (admission.original, admission.route, admission.reservation)
-    };
-    if leader.owner_epoch != epoch
-        || group_route != route
-        || group_reservation != reservation
-        || leader.volume_scan_id != next.volume_scan_id
-        || leader.volume_generation != next.volume_generation
-        || leader.pool_id != next.pool_id
-        || leader.library_serial != next.library_serial
-    {
-        return Err(CatalogError::OwnerFenced);
-    }
-    checkpoint::require_no_unregistered_checkpoint_at(tr, &proof.first_leader).await?;
-    volume_write_binding::require_execution_at(tr, namespace, next.volume_id, epoch).await?;
-    ManagedCatalog::verify_reserved_append_tail_at(
-        tr,
-        &leader.library_serial,
-        route,
-        epoch,
-        proof.base,
-        proof.start,
-    )
-    .await?;
-    // Only the current final original is re-proved at append admission.
-    // Older original membership is retained by the immutable tree root.
-    any_group_with_head(tr, next, &head, head.ordinal, false).await?;
+    let proof = published_append_head_at(tr, next, &head, route, epoch, reservation).await?;
     let next_member = Member {
         epoch: next.request_epoch,
         operation: next.operation_id,
@@ -1024,8 +971,207 @@ async fn read_admission(
     BodyAppendAdmission::decode(&raw, original.namespace, member.epoch, member.operation)
 }
 
+/// Metadata proof common to route selection and final append admission.
+async fn published_append_head_at(
+    tr: &Transaction,
+    next: &ActiveFileIntent,
+    head: &Head,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    reservation: crate::scsi::reservation::ReservationKey,
+) -> Result<PagedPrefixProof> {
+    let namespace = volume_write_binding::require_deferred_checkpoint_writer_at(
+        tr,
+        &next.library_serial,
+        route,
+        epoch,
+        next.volume_id,
+        reservation,
+    )
+    .await?;
+    if namespace != next.namespace || next.owner_epoch != epoch {
+        return Err(CatalogError::OwnerFenced);
+    }
+    if !matches!(head.phase, Phase::Published { .. }) {
+        return Err(CatalogError::PoolBusy);
+    }
+    let proof = snapshot_with_head(tr, next, head).await?;
+    let seed = load_seed(tr, next, head).await?;
+    let (leader, group_route, group_reservation) = if seed.shared {
+        let pending = super::super::super::super::shared_records::load_paged_shared_at(
+            tr, next, seed.batch, false,
+        )
+        .await?;
+        (
+            pending.plan().members()[0].intent().clone(),
+            pending.plan().route,
+            pending.plan().reservation(),
+        )
+    } else {
+        let admission = read_admission(tr, next, &seed.members[0]).await?;
+        (admission.original, admission.route, admission.reservation)
+    };
+    if leader.owner_epoch != epoch
+        || group_route != route
+        || group_reservation != reservation
+        || leader.volume_scan_id != next.volume_scan_id
+        || leader.volume_generation != next.volume_generation
+        || leader.pool_id != next.pool_id
+        || leader.library_serial != next.library_serial
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
+    checkpoint::require_no_unregistered_checkpoint_at(tr, &proof.first_leader).await?;
+    volume_write_binding::require_execution_at(tr, namespace, next.volume_id, epoch).await?;
+    ManagedCatalog::verify_reserved_append_tail_at(
+        tr,
+        &leader.library_serial,
+        route,
+        epoch,
+        proof.base,
+        proof.start,
+    )
+    .await?;
+    // Only the current final original is re-proved at append admission.
+    // Older original membership is retained by the immutable tree root.
+    any_group_with_head(tr, next, head, head.ordinal, false).await?;
+    Ok(proof)
+}
+
+/// Advisory qualification from the actor's exact retained physical session.
+/// The current writer binding supplies claim and epoch; the immutable first
+/// original addresses the head without scanning the growing prefix.
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::managed_catalog) struct QualifiedPagedRoute {
+    request_epoch: u64,
+    operation: Uuid,
+    membership_root: [u8; 32],
+    prefix: [u8; 32],
+    source: [u8; 32],
+    end: u64,
+    groups: u64,
+    pub(in crate::managed_catalog) shared: bool,
+}
+
+pub(in crate::managed_catalog) async fn qualify_route_at(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    reservation: crate::scsi::reservation::ReservationKey,
+    witness: &crate::ltfs::volume::PagedRouteWitness,
+    shared: bool,
+) -> Result<QualifiedPagedRoute> {
+    let head = load_head(tr, original)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let proof = published_append_head_at(tr, original, &head, route, epoch, reservation).await?;
+    if proof.base != witness.base
+        || proof.source_proof != witness.source
+        || proof.after != witness.after
+        || proof.end != witness.end
+        || proof.group_count != witness.groups
+        || (proof.has_shared && !shared)
+    {
+        return Err(CatalogError::Incomplete);
+    }
+    Ok(QualifiedPagedRoute {
+        request_epoch: proof.first_leader.request_epoch,
+        operation: proof.first_leader.operation_id,
+        membership_root: proof.membership_root,
+        prefix: proof.prefix,
+        source: proof.source_proof,
+        end: proof.end,
+        groups: proof.group_count,
+        shared,
+    })
+}
+
+pub(in crate::managed_catalog) async fn qualified_route_at(
+    tr: &Transaction,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    base: ActiveIndexIdentity,
+    reservation: crate::scsi::reservation::ReservationKey,
+    qualified: &QualifiedPagedRoute,
+) -> Result<bool> {
+    let namespace = route.route.namespace;
+    let mut key = volume_prefix_for(namespace, base.volume_uuid);
+    key.extend_from_slice(&qualified.request_epoch.to_be_bytes());
+    key.extend_from_slice(qualified.operation.as_bytes());
+    let Some(raw) = tr.get(&key, false).await? else {
+        return Ok(false);
+    };
+    let admission = BodyAppendAdmission::decode(
+        &raw,
+        namespace,
+        qualified.request_epoch,
+        qualified.operation,
+    )?;
+    let original = &admission.original;
+    if !admission.paged_visibility
+        || original.library_serial != serial
+        || admission.index != base
+        || admission.reservation != reservation
+        || admission.route != route
+        || original.owner_epoch != epoch
+    {
+        return Ok(false);
+    }
+    let Some(head) = load_head(tr, original).await? else {
+        return Ok(false);
+    };
+    if !matches!(head.phase, Phase::Published { .. }) {
+        return Ok(false);
+    }
+    let proof = published_append_head_at(tr, original, &head, route, epoch, reservation).await?;
+    Ok(proof.first_leader == *original
+        && proof.base == base
+        && proof.membership_root == qualified.membership_root
+        && proof.prefix == qualified.prefix
+        && proof.source_proof == qualified.source
+        && proof.end == qualified.end
+        && proof.group_count == qualified.groups
+        && (!proof.has_shared || qualified.shared))
+}
+
+#[cfg(test)]
+impl QualifiedPagedRoute {
+    pub(in crate::managed_catalog) fn fixture_stale_root(&mut self) {
+        self.membership_root[0] ^= 1;
+    }
+}
+
 #[cfg(test)]
 impl ManagedCatalog {
+    pub(crate) async fn fixture_qualified_route_issued_checkpoint(
+        &self,
+        original: &ActiveFileIntent,
+        owner: &DriveReadOwner,
+        route: ActiveLibraryRoute,
+        pool: &PoolRecord,
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        let head = load_head(&tr, original).await.unwrap().unwrap();
+        let proof = snapshot_with_head(&tr, original, &head).await.unwrap();
+        let issue = checkpoint::fixture_typed_issue_key(&proof.first_leader);
+        assert!(tr.get(&issue, false).await.unwrap().is_none());
+        // Any already issued (including damaged) evidence must exclude
+        // routing before a body is consumed, independent of actor readiness.
+        tr.set(&issue, b"issued checkpoint fixture");
+        tr.commit().await.unwrap();
+        assert!(
+            self.loaded_write_candidate(&original.library_serial, route, &owner.drive, pool)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let tr = self.db.create_trx().unwrap();
+        tr.clear(&issue);
+        tr.commit().await.unwrap();
+    }
     pub(crate) async fn fixture_paged_old_membership_damage(
         &self,
         first: &ActiveFileIntent,
@@ -2320,9 +2466,6 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn pending_fir
         )
         .await?;
         require_shared_membership_at(tr, &pending, true).await?;
-        if !matches!(head.phase, Phase::Published { .. }) {
-            return Err(CatalogError::PoolBusy);
-        }
         pending.plan().members()[0].intent().clone()
     } else {
         let leader = read_admission(tr, original, &latest.members[0])
@@ -2375,10 +2518,21 @@ async fn pending_with_head(
         return Ok(None);
     }
     let seed = load_seed(tr, original, active).await?;
-    let latest = read_admission(tr, original, &seed.members[0])
-        .await?
-        .original;
-    live_group_at(tr, &latest).await?;
+    let latest = if seed.shared {
+        let shared = super::super::super::super::shared_records::load_paged_shared_at(
+            tr, original, seed.batch, false,
+        )
+        .await?;
+        require_shared_seed(&seed, active, &shared)?;
+        require_shared_membership_at(tr, &shared, true).await?;
+        shared.plan().members()[0].intent().clone()
+    } else {
+        let latest = read_admission(tr, original, &seed.members[0])
+            .await?
+            .original;
+        live_group_at(tr, &latest).await?;
+        latest
+    };
     let mut preceding = group_head_at(tr, original, active, active.ordinal - 1).await?;
     preceding.peaks = active.peaks.clone();
     let proof = snapshot_with_head(tr, original, &preceding).await?;
@@ -2387,6 +2541,7 @@ async fn pending_with_head(
         || seed.predecessor_source != proof.source_proof
         || seed.prior_files != proof.files
         || seed.prior_bytes != proof.bytes
+        || seed.prior_shared != proof.has_shared
         || seed.start != proof.end
         || seed.scope != proof.scope
     {
@@ -2422,9 +2577,132 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn pending_rec
     {
         return Err(corrupt());
     }
+    if load_seed(tr, original, &head).await?.shared
+        && !matches!(head.phase, Phase::Published { .. })
+    {
+        return Err(CatalogError::PoolBusy);
+    }
     Ok(pending_with_head(tr, original, &head)
         .await?
         .map(|(latest, _, proof)| (latest, proof)))
+}
+
+/// An unpublished shared tail is discovered only through its exact active
+/// paged head, never by scanning a separate shared reservation range.
+pub(in crate::managed_catalog::reservation::body_admission) async fn pending_shared_recovery_at(
+    tr: &Transaction,
+    first: &ActiveFileIntent,
+) -> Result<
+    Option<(
+        super::super::super::super::shared_records::DeferredSharedReservation,
+        PagedPrefixProof,
+    )>,
+> {
+    let Some(point) = load_point(tr, first).await? else {
+        return Ok(None);
+    };
+    let Some(head) = load_head(tr, first).await? else {
+        return Ok(None);
+    };
+    if point.session != head.session {
+        if tr
+            .get(&archive_key(first, point.session), false)
+            .await?
+            .is_none()
+        {
+            return Err(corrupt());
+        }
+        return Ok(None);
+    }
+    if head.ordinal == 0 || matches!(head.phase, Phase::Published { .. }) {
+        return Ok(None);
+    }
+    let seed = load_seed(tr, first, &head).await?;
+    if !seed.shared {
+        return Ok(None);
+    }
+    let (latest, _, proof) = pending_with_head(tr, first, &head)
+        .await?
+        .ok_or_else(corrupt)?;
+    if proof.first_leader != *first
+        || tr
+            .get(&archive_key(first, head.session), false)
+            .await?
+            .is_some()
+    {
+        return Err(corrupt());
+    }
+    let shared = super::super::super::super::shared_records::load_paged_shared_at(
+        tr, &latest, seed.batch, false,
+    )
+    .await?;
+    require_shared_seed(&seed, &head, &shared)?;
+    checkpoint::require_no_unregistered_checkpoint_at(tr, first).await?;
+    checkpoint::require_no_unregistered_checkpoint_at(tr, &latest).await?;
+    Ok(Some((shared, proof)))
+}
+
+pub(in crate::managed_catalog::reservation::body_admission) async fn pending_predecessor_any_group_at(
+    tr: &Transaction,
+    pending_leader: &ActiveFileIntent,
+    ordinal: u64,
+    expected: &PagedPrefixProof,
+) -> Result<CheckpointGroup> {
+    let head = load_head(tr, pending_leader).await?.ok_or_else(corrupt)?;
+    let (latest, preceding, proof) = pending_with_head(tr, pending_leader, &head)
+        .await?
+        .ok_or_else(corrupt)?;
+    if latest != *pending_leader || proof != *expected || ordinal >= proof.group_count {
+        return Err(corrupt());
+    }
+    let group = any_group_with_head(tr, pending_leader, &preceding, ordinal, false).await?;
+    let leader = match &group {
+        CheckpointGroup::Typed(members) => {
+            &members.first().ok_or_else(corrupt)?.0.admission.original
+        }
+        CheckpointGroup::Shared(shared) => {
+            shared.require_uncheckpointed_at(tr).await?;
+            shared.plan().members()[0].intent()
+        }
+    };
+    checkpoint::require_no_unregistered_checkpoint_at(tr, leader).await?;
+    Ok(group)
+}
+
+/// Replay one authenticated predecessor into the in-memory working index.
+/// Shared members keep their logical layout; only physical verification uses
+/// one extent and digest per actual packed record.
+pub(in crate::managed_catalog::reservation::body_admission) fn replay_pending_predecessor(
+    group: CheckpointGroup,
+    base: ActiveIndexIdentity,
+    working: LtfsIndex,
+    bodies: &mut Vec<(Extent, [u8; 32])>,
+) -> TapeResult<(LtfsIndex, u64)> {
+    match group {
+        CheckpointGroup::Typed(members) => {
+            let files = members.iter().map(|(_, debt)| debt.added_files()).sum();
+            let working = super::super::checkpoint_common::replay_paged_group(
+                &members, base, working, bodies,
+            )
+            .map_err(|e| TapeError::Catalog(e.to_string()))?;
+            Ok((working, files))
+        }
+        CheckpointGroup::Shared(shared) => {
+            let files = shared.plan().members().len() as u64;
+            bodies.extend(
+                super::super::super::super::shared_records::shared_physical_records(
+                    shared.plan(),
+                    shared.proof(),
+                )?,
+            );
+            Ok((
+                shared
+                    .replay(working)
+                    .map_err(|e| TapeError::Catalog(e.to_string()))?,
+                files,
+            ))
+        }
+    }
 }
 
 pub(in crate::managed_catalog::reservation::body_admission) async fn pending_predecessor_group_at(

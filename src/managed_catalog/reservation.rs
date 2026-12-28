@@ -41,6 +41,10 @@ pub(in crate::managed_catalog) use body_admission::{
 };
 
 #[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) use body_admission::paged_frontier::{
+    QualifiedPagedRoute, qualified_route_at, qualify_route_at,
+};
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use body_admission::{
     occupied_file_count_at, pending_frontier_queueable_at,
 };

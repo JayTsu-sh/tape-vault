@@ -3,6 +3,7 @@
 use super::*;
 use crate::ltfs::volume::SharedBodyEnd;
 use crate::scsi::{reservation::ReservationKey, transport::ScsiTransport};
+use durable::debt::frontier::paged::{self, PagedPrefixProof};
 
 fn corrupt() -> CatalogError {
     CatalogError::Corrupt("独立共享原发令、正文或者阶段不同")
@@ -176,6 +177,117 @@ async fn pending_at(
     Ok((pending, issue, proof, metadata))
 }
 
+async fn require_paged_prefix_at(
+    tr: &Transaction,
+    prefix: &PagedPrefixProof,
+    pending: &DeferredSharedReservation,
+) -> Result<()> {
+    let Some((fresh, saved)) = paged::pending_shared_recovery_at(tr, &prefix.first_leader).await?
+    else {
+        return Err(CatalogError::Incomplete);
+    };
+    if saved != *prefix || fresh.fingerprint() != pending.fingerprint() {
+        return Err(CatalogError::OwnerFenced);
+    }
+    for tag in [b"checkpoint/".as_slice(), b"checkpoint-issued/"] {
+        if tr.get(&pending.phase_key(tag), false).await?.is_some() {
+            return Err(corrupt());
+        }
+    }
+    Ok(())
+}
+
+impl ManagedCatalog {
+    /// Rebuild the authenticated earlier directory and physical verification
+    /// ranges with at most one original group's evidence per transaction.
+    async fn paged_shared_recovery_prefix(
+        &self,
+        mounted: &LtfsVolume<'_>,
+        prefix: &PagedPrefixProof,
+        pending: &DeferredSharedReservation,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        key: ReservationKey,
+    ) -> TapeResult<(crate::ltfs::index::LtfsIndex, Vec<(Extent, [u8; 32])>)> {
+        let first = pending.plan().members()[0].intent();
+        let base = ActiveIndexIdentity::from(mounted.verified_deferred_recovery_index_construct()?);
+        if base != prefix.base
+            || pending.plan().start_block() != prefix.end
+            || pending.plan().index() != base
+        {
+            return Err(TapeError::ReadIntegrity("分页共享恢复原物理基线不同"));
+        }
+        let current = async |tr: &Transaction| {
+            require_paged_prefix_at(tr, prefix, pending).await?;
+            mixed::require_cold_scope_at(tr, pending, route, epoch, key).await?;
+            Ok::<(), CatalogError>(())
+        };
+        let expected = prefix
+            .files
+            .checked_add(pending.plan().members().len() as u64)
+            .ok_or_else(|| tape(corrupt()))?;
+        for reverse in [false, true] {
+            let mut after = None;
+            let mut count = 0u64;
+            loop {
+                let tr = self
+                    .db
+                    .create_trx()
+                    .map_err(CatalogError::from)
+                    .map_err(tape)?;
+                current(&tr).await.map_err(tape)?;
+                let (next, page_count) = paged::validate_pending_claim_page_at(
+                    &tr,
+                    first,
+                    prefix,
+                    reverse,
+                    after.as_deref(),
+                )
+                .await
+                .map_err(tape)?;
+                count = count
+                    .checked_add(page_count)
+                    .ok_or_else(|| tape(corrupt()))?;
+                if count > expected || next.is_some() && next == after {
+                    return Err(tape(corrupt()));
+                }
+                if next.is_none() {
+                    break;
+                }
+                after = next;
+            }
+            if count != expected {
+                return Err(tape(corrupt()));
+            }
+        }
+        let mut working = mounted.index().clone();
+        let mut bodies = Vec::new();
+        let mut files = 0u64;
+        for ordinal in 0..prefix.group_count {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+            current(&tr).await.map_err(tape)?;
+            let group = paged::pending_predecessor_any_group_at(&tr, first, ordinal, prefix)
+                .await
+                .map_err(tape)?;
+            let (view, added) =
+                paged::replay_pending_predecessor(group, base, working, &mut bodies)?;
+            working = view;
+            files = files.checked_add(added).ok_or_else(|| tape(corrupt()))?;
+        }
+        if files != prefix.files
+            || working.highest_file_uid != prefix.after_uid
+            || durable::DeferredBodyRecovery::fingerprint_view(&working)? != prefix.after
+        {
+            return Err(TapeError::ReadIntegrity("分页共享恢复原累计目录不同"));
+        }
+        Ok((working, bodies))
+    }
+}
+
 pub(super) struct PublicationWitness<'a, 'device> {
     route: ActiveLibraryRoute,
     epoch: u64,
@@ -183,6 +295,7 @@ pub(super) struct PublicationWitness<'a, 'device> {
     proof: &'a DeferredSharedBodyProof,
     volume: &'a LtfsVolume<'device>,
     end: &'a SharedBodyEnd,
+    paged_prefix: Option<&'a PagedPrefixProof>,
 }
 
 impl<'a, 'device> PublicationWitness<'a, 'device> {
@@ -201,6 +314,7 @@ impl<'a, 'device> PublicationWitness<'a, 'device> {
             proof,
             volume,
             end,
+            paged_prefix: None,
         }
     }
     pub(super) fn check(&self) -> Result<()> {
@@ -226,6 +340,9 @@ impl<'a, 'device> PublicationWitness<'a, 'device> {
             self.key,
         )
         .await?;
+        if let Some(prefix) = self.paged_prefix {
+            require_paged_prefix_at(tr, prefix, original).await?;
+        }
         if fresh.fingerprint() != original.fingerprint()
             || saved.as_ref() != Some(proof)
             || proof != self.proof
@@ -276,6 +393,7 @@ impl ManagedCatalog {
             proof: &proof,
             volume,
             end: &end,
+            paged_prefix: None,
         };
         let outcomes = self
             .publish_verified_standalone_shared_group(pending, &witness)
@@ -296,6 +414,142 @@ impl ManagedCatalog {
         epoch: u64,
         key: ReservationKey,
         device: &dyn ScsiTransport,
+    ) -> TapeResult<Vec<PublishOutcome>> {
+        self.recover_standalone_or_paged_shared(
+            namespace,
+            volume,
+            group,
+            route,
+            epoch,
+            key,
+            device,
+            None,
+            #[cfg(test)]
+            false,
+        )
+        .await
+    }
+
+    pub(in crate::managed_catalog::reservation::body_admission) async fn recover_pending_paged_shared_original(
+        &self,
+        first: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        key: ReservationKey,
+        device: &dyn ScsiTransport,
+    ) -> TapeResult<()> {
+        self.recover_pending_paged_shared_inner(
+            first,
+            route,
+            epoch,
+            key,
+            device,
+            #[cfg(test)]
+            false,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fixture_recover_paged_shared_original(
+        &self,
+        first: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        key: ReservationKey,
+        device: &dyn ScsiTransport,
+        stop_after_registration: bool,
+    ) -> TapeResult<()> {
+        self.recover_pending_paged_shared_inner(
+            first,
+            route,
+            epoch,
+            key,
+            device,
+            stop_after_registration,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fixture_paged_shared_metadata_refuses_recovery(
+        &self,
+        first: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        key: ReservationKey,
+        device: &dyn ScsiTransport,
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        let (pending, _) = paged::pending_shared_recovery_at(&tr, first)
+            .await
+            .unwrap()
+            .unwrap();
+        let page = read_page(&tr, &pending.phase_key(b"metadata-member/"), None, 1, false)
+            .await
+            .unwrap();
+        let (metadata_key, raw) = page.items.first().unwrap();
+        let mut damaged = raw.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        tr.set(metadata_key, &damaged);
+        tr.commit().await.unwrap();
+        let rejected = self
+            .recover_pending_paged_shared_inner(first, route, epoch, key, device, false)
+            .await;
+        let tr = self.db.create_trx().unwrap();
+        tr.set(metadata_key, raw);
+        tr.commit().await.unwrap();
+        assert!(rejected.is_err());
+    }
+
+    async fn recover_pending_paged_shared_inner(
+        &self,
+        first: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        key: ReservationKey,
+        device: &dyn ScsiTransport,
+        #[cfg(test)] stop_after_registration: bool,
+    ) -> TapeResult<()> {
+        let tr = self
+            .db
+            .create_trx()
+            .map_err(CatalogError::from)
+            .map_err(tape)?;
+        let Some((pending, prefix)) = paged::pending_shared_recovery_at(&tr, first)
+            .await
+            .map_err(tape)?
+        else {
+            return Ok(());
+        };
+        drop(tr);
+        Box::pin(self.recover_standalone_or_paged_shared(
+            first.namespace,
+            first.volume_id,
+            pending.plan().group(),
+            route,
+            epoch,
+            key,
+            device,
+            Some(&prefix),
+            #[cfg(test)]
+            stop_after_registration,
+        ))
+        .await?;
+        Ok(())
+    }
+
+    async fn recover_standalone_or_paged_shared(
+        &self,
+        namespace: Uuid,
+        volume: Uuid,
+        group: Uuid,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        key: ReservationKey,
+        device: &dyn ScsiTransport,
+        paged_prefix: Option<&PagedPrefixProof>,
+        #[cfg(test)] stop_after_registration: bool,
     ) -> TapeResult<Vec<PublishOutcome>> {
         let tr = self
             .db
@@ -323,20 +577,35 @@ impl ManagedCatalog {
             pending_at(&tr, namespace, volume, group, route, epoch, key)
                 .await
                 .map_err(tape)?;
-        // The standalone physical replay cannot authenticate the earlier typed
-        // prefix. A paged shared pending original must await prefix recovery.
-        if durable::debt::frontier::paged::require_current_shared_at(&tr, &pending)
-            .await
-            .map_err(tape)?
-        {
-            return Err(TapeError::Refused {
-                reason: "分页共享原组等待完整前缀恢复".into(),
-            });
+        match paged_prefix {
+            Some(prefix) => require_paged_prefix_at(&tr, prefix, &pending)
+                .await
+                .map_err(tape)?,
+            None if paged::require_current_shared_at(&tr, &pending)
+                .await
+                .map_err(tape)? =>
+            {
+                return Err(TapeError::Refused {
+                    reason: "分页共享原组需要完整前缀恢复".into(),
+                });
+            }
+            None => {}
         }
         drop(tr);
         let transport = deferred_checkpoint::SharedCheckpointTransport::new(device)?;
         let mut mounted = LtfsVolume::mount_for_deferred_recovery(&transport, key)?;
-        let base = mounted.index().clone();
+        let (base, bodies, start) = if let Some(prefix) = paged_prefix {
+            let (working, bodies) = self
+                .paged_shared_recovery_prefix(&mounted, prefix, &pending, route, epoch, key)
+                .await?;
+            (working, bodies, prefix.start)
+        } else {
+            (
+                mounted.index().clone(),
+                Vec::new(),
+                pending.plan().start_block(),
+            )
+        };
         let time = issue_time(&pending, &issue).map_err(tape)?;
         let attributes = metadata.attributes(pending.plan()).map_err(tape)?;
         let mut end = mounted.restore_unregistered_shared_body(
@@ -344,8 +613,8 @@ impl ManagedCatalog {
             pending.proof(),
             &base,
             time,
-            pending.plan().start_block(),
-            &[],
+            start,
+            &bodies,
             &attributes,
         )?;
         let proof = if let Some(proof) = registered {
@@ -369,6 +638,11 @@ impl ManagedCatalog {
                     .map_err(tape)?;
             if fresh.fingerprint() != pending.fingerprint() || saved != issue || proof.is_some() {
                 return Err(tape(corrupt()));
+            }
+            if let Some(prefix) = paged_prefix {
+                require_paged_prefix_at(&tr, prefix, &pending)
+                    .await
+                    .map_err(tape)?;
             }
             end.check(&transport)?;
             transport.permit_recovery_body_barrier()?;
@@ -399,8 +673,22 @@ impl ManagedCatalog {
             {
                 return Err(tape(corrupt()));
             }
+            if let Some(prefix) = paged_prefix {
+                require_paged_prefix_at(&tr, prefix, &pending)
+                    .await
+                    .map_err(tape)?;
+            }
             debt.store_at(&tr, &pending).await.map_err(tape)?;
             tr.set(&pending.phase_key(b"body/"), &proof.encode());
+            if paged_prefix.is_some() {
+                let first = pending.plan().members()[0].intent();
+                let group = PagedSharedGroup::load_at(&tr, first, pending.plan().group(), false)
+                    .await
+                    .map_err(tape)?;
+                paged::prepare_shared_registered_at(&tr, &group)
+                    .await
+                    .map_err(tape)?;
+            }
             end.check(&transport)?;
             transport.check()?;
             tr.commit()
@@ -408,6 +696,12 @@ impl ManagedCatalog {
                 .map_err(foundationdb::FdbError::from)
                 .map_err(CatalogError::from)
                 .map_err(tape)?;
+            #[cfg(test)]
+            if stop_after_registration {
+                return Err(tape(CatalogError::Client(
+                    foundationdb::FdbError::from_code(1021),
+                )));
+            }
             proof
         };
         let witness = PublicationWitness {
@@ -417,6 +711,7 @@ impl ManagedCatalog {
             proof: &proof,
             volume: &mounted,
             end: &end,
+            paged_prefix,
         };
         witness.check().map_err(tape)?;
         let outcomes = self

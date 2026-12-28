@@ -371,7 +371,8 @@ impl<'a> MemberWriter<'a> {
             else {
                 continue;
             };
-            if !upload.matches_volume(candidate.owner.volume, &candidate.barcode)
+            if candidate.paged_continuation.is_some()
+                || !upload.matches_volume(candidate.owner.volume, &candidate.barcode)
                 || candidate
                     .remaining
                     .is_some_and(|remaining| remaining < upload.spec.size)
