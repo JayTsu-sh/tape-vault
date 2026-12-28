@@ -263,7 +263,10 @@ impl MixedReservation {
     }
 }
 
-async fn require_independent_member_at(tr: &Transaction, intent: &ActiveFileIntent) -> Result<()> {
+pub(super) async fn require_independent_member_at(
+    tr: &Transaction,
+    intent: &ActiveFileIntent,
+) -> Result<()> {
     if control::reclaim::require_intent_in(
         tr,
         intent,
@@ -335,7 +338,7 @@ async fn require_no_standalone_mixed_scope_at(
     Ok(())
 }
 
-async fn require_body_only_scope_at(
+pub(super) async fn require_body_only_scope_at(
     tr: &Transaction,
     shared: &DeferredSharedReservation,
 ) -> Result<()> {
@@ -1180,8 +1183,7 @@ pub(super) async fn require_publication_writer_at(
 
 // Cold recovery and checkpoint authority share the same exact current
 // writer, volume baseline, and exclusion of alternate recovery paths.
-#[cfg(test)]
-async fn require_cold_scope_at(
+pub(super) async fn require_cold_scope_at(
     tr: &Transaction,
     original: &DeferredSharedReservation,
     route: ActiveLibraryRoute,

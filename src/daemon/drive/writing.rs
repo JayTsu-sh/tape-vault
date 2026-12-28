@@ -88,7 +88,7 @@ impl Worker {
                 .map_err(catalog)?;
             let _activity = permission.begin_device_activity(active.claim.round)?;
             #[cfg(feature = "fdb")]
-            let (deferred, shared) =
+            let (deferred, shared, standalone_shared) =
                 match crate::daemon::media_write::discover_writer_body_recovery(
                     &control.catalog,
                     &control.serial,
@@ -99,17 +99,21 @@ impl Worker {
                 )
                 .await?
                 {
-                    crate::daemon::media_write::WriterBodyRecovery::Ordinary => (None, None),
+                    crate::daemon::media_write::WriterBodyRecovery::Ordinary => (None, None, None),
                     crate::daemon::media_write::WriterBodyRecovery::Deferred(intent) => {
-                        (Some(intent), None)
+                        (Some(intent), None, None)
                     }
                     crate::daemon::media_write::WriterBodyRecovery::Shared(index) => {
-                        (None, Some(index))
+                        (None, Some(index), None)
+                    }
+                    crate::daemon::media_write::WriterBodyRecovery::StandaloneShared(pending) => {
+                        (None, None, Some(pending))
                     }
                 };
             #[cfg(feature = "fdb")]
             let ip_maintenance = deferred.is_none()
                 && shared.is_none()
+                && standalone_shared.is_none()
                 && control
                     .catalog
                     .deferred_ip_maintenance_due(
@@ -125,7 +129,10 @@ impl Worker {
             #[cfg(feature = "fdb")]
             let clean_dp_only_restart = capture.is_some() && ip_maintenance;
             #[cfg(feature = "fdb")]
-            let strict = deferred.is_some() || ip_maintenance || shared.is_some();
+            let strict = deferred.is_some()
+                || ip_maintenance
+                || shared.is_some()
+                || standalone_shared.is_some();
             #[cfg(not(feature = "fdb"))]
             let strict = false;
             if strict {
@@ -158,6 +165,36 @@ impl Worker {
             #[cfg(feature = "fdb")]
             let mut range_resume = None;
             let result = async {
+                #[cfg(feature = "fdb")]
+                if let Some(pending) = standalone_shared {
+                    Box::pin(control.catalog.recover_original_standalone_shared_group(
+                        pending.namespace,
+                        owner.volume,
+                        pending.group,
+                        control.route,
+                        epoch,
+                        active.claim.reservation(),
+                        &checked,
+                    ))
+                    .await?;
+                    Box::pin(control.catalog.checkpoint_original_standalone_shared_group(
+                        pending.namespace,
+                        owner.volume,
+                        pending.group,
+                        control.route,
+                        epoch,
+                        active.claim.reservation(),
+                        &checked,
+                        true,
+                        || true,
+                    ))
+                    .await?
+                    .ok_or_else(|| unavailable("独立共享原检查点仍待结清"))?;
+                    checked.verify_proof()?;
+                    let mut volume = LtfsVolume::mount(&checked)?;
+                    volume.set_reservation_guard(Some(active.claim.reservation()));
+                    return Ok(volume.into_session());
+                }
                 #[cfg(feature = "fdb")]
                 if let Some(intent) = deferred {
                     if let Some(predecessor) = active.range_predecessor {
@@ -896,14 +933,25 @@ impl Worker {
             .writer
             .ok_or_else(|| unavailable("延迟索引缺少当前 writer"))?;
         let key = active.claim.reservation();
-        let Some(intent) = control
+        let (intent, shared) = match control
             .catalog
-            .pending_deferred_body(&control.serial, control.route, epoch, owner.volume, key)
+            .pending_writer_body(&control.serial, control.route, epoch, owner.volume, key)
             .await
             .map_err(catalog)?
-        else {
-            active.pending_deferred_volume = None;
-            return Ok(false);
+        {
+            crate::managed_catalog::PendingWriterBody::Ordinary => {
+                active.pending_deferred_volume = None;
+                return Ok(false);
+            }
+            crate::managed_catalog::PendingWriterBody::Deferred(intent) => (Some(intent), None),
+            crate::managed_catalog::PendingWriterBody::DeferredShared(pending)
+                if !pending.mixed
+                    && pending.phase
+                        != crate::managed_catalog::shared_records::SharedBodyPhase::Reserved =>
+            {
+                (None, Some(pending))
+            }
+            _ => return Err(unavailable("共享原预约等待专用恢复")),
         };
         self.require_current_mount(active).await?;
         if active.writer != Some(epoch) || active.owner.as_ref() != Some(&owner) {
@@ -937,6 +985,37 @@ impl Worker {
         active.session = None;
         active.read_session = None;
         let outcome = async {
+            if let Some(pending) = shared {
+                if session.is_some() {
+                    return Err(unavailable("独立共享原组不能继续普通延迟会话"));
+                }
+                Box::pin(control.catalog.recover_original_standalone_shared_group(
+                    pending.namespace,
+                    owner.volume,
+                    pending.group,
+                    control.route,
+                    epoch,
+                    key,
+                    &checked,
+                ))
+                .await?;
+                let settled =
+                    Box::pin(control.catalog.checkpoint_original_standalone_shared_group(
+                        pending.namespace,
+                        owner.volume,
+                        pending.group,
+                        control.route,
+                        epoch,
+                        key,
+                        &checked,
+                        false,
+                        &mut admit,
+                    ))
+                    .await?;
+                checked.verify_proof()?;
+                return Ok(settled);
+            }
+            let intent = intent.ok_or_else(|| unavailable("延迟正文原预约不存在"))?;
             let settled = if let Some(session) = session {
                 let usage = session.first_group_usage();
                 let mut volume = session.resume(&checked, key)?;
@@ -1065,6 +1144,8 @@ impl Worker {
         writes: &mut Vec<QueuedWrite>,
         rolling: Option<&mut RollingWriteQueue<'_>>,
     ) -> std::result::Result<Vec<std::result::Result<u64, ReadError>>, ReadError> {
+        #[cfg(feature = "fdb")]
+        let mut rolling = rolling;
         let lost = |error: TapeError| ReadError::Lost(error.to_string());
         let control = &self.control;
         // At the group boundary only. Blocking each later reservation would
@@ -1142,6 +1223,23 @@ impl Worker {
         #[cfg(not(feature = "fdb"))]
         let admitted_count = file_count;
         let slots = policy.file_limit.saturating_sub(admitted_count);
+        #[cfg(feature = "fdb")]
+        let shared_grant = if active.shared_records_qualified
+            && active.deferred_session.is_none()
+            && active.pending_deferred_volume.is_none()
+        {
+            rolling.as_deref_mut().and_then(|queue| {
+                queue.take_ready_shared(writes, slots, |request| {
+                    request
+                        .barcode
+                        .as_deref()
+                        .is_none_or(|requested| requested == barcode)
+                        && deferred_request_selected(request)
+                })
+            })
+        } else {
+            None
+        };
         let mut results =
             vec![Err(ReadError::Busy("写卷已达到池文件数上限".into())); writes.len()];
         let mut uploads = Vec::new();
@@ -1242,6 +1340,8 @@ impl Worker {
             writes,
             &mut positions,
             rolling,
+            #[cfg(feature = "fdb")]
+            shared_grant,
         ))
         .await?;
         results.resize(
@@ -1290,6 +1390,7 @@ impl Worker {
         writes: &mut Vec<QueuedWrite>,
         positions: &mut Vec<usize>,
         mut rolling: Option<&mut RollingWriteQueue<'_>>,
+        shared_grant: Option<super::super::executor::write_queue::SharedInputGrant>,
     ) -> std::result::Result<Vec<u64>, ReadError> {
         // Only a newly verified and published write may renew this label proof.
         active.recalled_label = None;
@@ -1327,11 +1428,18 @@ impl Worker {
                 return Err(unavailable("原写带命令失败，等待故障隔离与核验"));
             }
             let begin = std::time::Instant::now();
-            let observed = futures_executor::block_on(control.catalog.check_active_write_group(
-                &control.serial,
-                control.route,
-                epoch,
-                &intents.borrow(),
+            // The synchronous WRITE guard runs inside the actor's Tokio
+            // poll. A cooperative yield in this FDB future cannot replenish
+            // its budget until that poll returns, which would deadlock the
+            // body and its bounded producer. Only this blocking boundary is
+            // unconstrained; the group's async admission still yields normally.
+            let observed = futures_executor::block_on(tokio::task::unconstrained(
+                control.catalog.check_active_write_group(
+                    &control.serial,
+                    control.route,
+                    epoch,
+                    &intents.borrow(),
+                ),
             ));
             fdb_checks.set(fdb_checks.get() + 1);
             fdb_time.set(fdb_time.get() + begin.elapsed());
@@ -1492,6 +1600,119 @@ impl Worker {
                         .map_err(catalog_guard)?;
                 }
                 return Err(ReadError::Busy("目标卷剩余容量不足".into()));
+            }
+            if let Some(grant) = shared_grant
+                && !continuation
+                && uploads.len() == writes.len()
+                && uploads.len() >= 2
+                && volume
+                    .require_deferred_shared_execution_capability()
+                    .is_ok()
+            {
+                use crate::managed_catalog::shared_records::{SharedRecordPlan, SharedTail};
+                // The selector saw a complete ready prefix. Recheck logical
+                // parent dependencies before consuming any single-use source.
+                let mut default_metadata = true;
+                for upload in uploads {
+                    let request = upload.intent.request();
+                    if control
+                        .catalog
+                        .has_s3_upload_parents(&request)
+                        .await
+                        .map_err(catalog_guard)?
+                        || control
+                            .catalog
+                            .s3_upload_metadata(control.route, &request)
+                            .await
+                            .map_err(catalog_guard)?
+                            .is_some()
+                    {
+                        // The controlled shared producer only represents
+                        // default file metadata. Preserve S3 headers and
+                        // implicit parents by using the ordinary path before
+                        // opening any single-use source.
+                        default_metadata = false;
+                    }
+                    control
+                        .catalog
+                        .check_active_upload_intent_gate(control.route, &upload.intent)
+                        .await
+                        .map_err(catalog_guard)?;
+                }
+                if default_metadata {
+                    let mut count = 0u64;
+                    volume.index().walk_files(|_, _| count += 1);
+                    if count != file_count {
+                        return Err(ReadError::Lost("共享正文原卷目录数量不同".into()));
+                    }
+                    let (start, _lane) = volume.first_deferred_body_start().map_err(lost)?;
+                    let issue_guard = volume.deferred_shared_issue_guard().map_err(lost)?;
+                    let original = intents.borrow().clone();
+                    if let Ok(plan) = SharedRecordPlan::new(
+                        control.route,
+                        uuid::Uuid::new_v4(),
+                        &start,
+                        &original,
+                        SharedTail::Short,
+                    ) {
+                        // Grant and plan are fixed before opening any input.
+                        // A failure after consumption is an unissued client
+                        // retry, never a fallback that reuses the same body.
+                        let packed = grant
+                            .pack(
+                                plan,
+                                positions.iter().map(|&position| &writes[position].body),
+                            )
+                            .map_err(|error| ReadError::Failed(error.to_string()))?;
+                        control
+                            .catalog
+                            .reserve_deferred_shared_records_with_guard(
+                                &mut volume,
+                                &packed.packed,
+                                &issue_guard,
+                            )
+                            .await
+                            .map_err(lost)?;
+                        seen.borrow_mut().fill(true);
+                        #[cfg(test)]
+                        let reads_before = tracked.fixture_read_count();
+                        let outcomes = control
+                            .catalog
+                            .append_publish_deferred_shared_group_on_lane(
+                                &mut volume,
+                                &packed.packed,
+                                &issue_guard,
+                            )
+                            .await
+                            .map_err(lost)?;
+                        #[cfg(test)]
+                        assert_eq!(
+                            tracked.fixture_read_count(),
+                            reads_before,
+                            "qualified shared lane reused the verified physical baseline"
+                        );
+                        let versions = outcomes
+                            .into_iter()
+                            .map(|outcome| match outcome {
+                                PublishOutcome::Applied(version)
+                                | PublishOutcome::AlreadyApplied(version) => Ok(version),
+                                _ => Err(ReadError::Lost(format!(
+                                    "共享正文原发布回执无效：{outcome:?}"
+                                ))),
+                            })
+                            .collect::<std::result::Result<Vec<_>, _>>()?;
+                        if versions.len() != uploads.len() {
+                            return Err(ReadError::Lost("共享正文原发布回执数量不同".into()));
+                        }
+                        // This sealed terminal group cannot be extended using
+                        // an ordinary Frontier continuation. Keep it pending.
+                        active.pending_deferred_volume = Some(head.volume_id);
+                        active.deferred_session = None;
+                        return Ok((head.index, versions));
+                    }
+                    // A plan that cannot encode the bounded original metadata
+                    // has not consumed any input: ordinary handling is safe.
+                }
             }
             {
                 let max_attributes = usize::try_from(control.storage.index_bytes)
@@ -1751,6 +1972,308 @@ impl Worker {
             .await;
         }
         result.map(|(_, versions)| versions)
+    }
+}
+
+/// Exercise the real guarded worker entry with a predeclared bound cohort.
+/// The test does not enlarge the ordinary rolling queue or select a live drive.
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) async fn fixture_paged_worker_cohort(
+    control: DeviceCatalog,
+    owner: DriveReadOwner,
+    epoch: u64,
+    pool: uuid::Uuid,
+    barcode: &str,
+    paged: bool,
+    files: Arc<FileService>,
+    library: crate::scsi::onboarding_test_fixture::SimLibrary,
+) {
+    use crate::daemon::executor::write_queue::{UploadWindow, WriteArrival};
+    use crate::managed_catalog::{ActiveUploadProgress, ContentDigest};
+    use sha2::{Digest, Sha256};
+    let catalog = control.catalog.clone();
+    let serial = control.serial.clone();
+    let route = control.route;
+    let raw = library.drive_as(0, u32::from(owner.claim.node));
+    let trace = raw.fixture_command_log_handle();
+    let permit = Arc::new(Permission::default());
+    let deadline = Instant::now() + Duration::from_secs(300);
+    for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
+        assert!(permit.renew(owner.claim.round, phase, deadline));
+    }
+    let device = GuardedTransport::new(Box::new(raw), permit.clone(), owner.claim.round);
+    reservation::verify_holder(&device, owner.claim.reservation()).unwrap();
+    let mut active = Worker::fenced_drive(owner.claim, None, device);
+    active.writer = Some(epoch);
+    active.owner = Some(owner.clone());
+    active.onboarding_confirmed = true;
+    let (events, _received) = mpsc::channel();
+    let worker = Worker {
+        control,
+        drive: owner.drive.clone(),
+        node: owner.claim.node,
+        files,
+        events,
+        writable: true,
+        shared_ie: None,
+    };
+    let base = catalog
+        .observed_active_volume_index(&serial, owner.volume)
+        .await
+        .unwrap();
+    let mut writes = Vec::new();
+    let mut originals = Vec::new();
+    let mut producers = Vec::new();
+    let member_count = if paged { 17u8 } else { 16u8 };
+    for index in 0..member_count {
+        let size = if index == 0 { 32 << 20 } else { 8 << 20 };
+        let data = bytes::Bytes::from(vec![index; size]);
+        let digest: [u8; 32] = Sha256::digest(&data).into();
+        let spec = ActiveUploadSpec {
+            pool_id: pool,
+            path: format!("/paged-worker-{index:02}").into_bytes(),
+            operation_id: uuid::Uuid::new_v4(),
+            expected_version: None,
+            size: size as u64,
+            digest: ContentDigest::Sha256(digest),
+        };
+        let intent = catalog
+            .prepare_active_upload(&serial, route, epoch, barcode, &spec)
+            .await
+            .unwrap();
+        let request = intent.request();
+        let (body, sender) = WriteBody::stream_with_window(UploadWindow::acquire(0).unwrap());
+        producers.push(std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let mut data = data;
+                    let frames = std::iter::from_fn(move || {
+                        (!data.is_empty())
+                            .then(|| Ok::<_, std::io::Error>(data.split_to(65539.min(data.len()))))
+                    });
+                    crate::daemon::http::receive_stream(
+                        axum::body::Body::from_stream(futures_util::stream::iter(frames)),
+                        sender,
+                        size as u64,
+                        digest,
+                        Duration::from_secs(60),
+                    )
+                    .await
+                    .unwrap();
+                });
+        }));
+        // Ready cohort selection is the caller's job. No bodies wait behind
+        // the leader for missing input while the tape is moving.
+        body.prime_direct().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !body.ready_for(size as u64) {
+            assert!(Instant::now() < deadline, "direct prefix not ready");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        writes.push(QueuedWrite {
+            request: request.clone(),
+            queue: WriteArrival {
+                independent: true,
+                parent_plan_free: false,
+                at: Instant::now(),
+            },
+            body,
+            reply: mpsc::channel().0,
+        });
+        originals.push((request, size, index));
+    }
+    // A new arrival on the same volume cannot be consumed or reserved while
+    // the bounded original remains unsettled. No input has been supplied.
+    let later = catalog
+        .prepare_active_upload(
+            &serial,
+            route,
+            epoch,
+            barcode,
+            &ActiveUploadSpec {
+                pool_id: pool,
+                path: b"/paged-worker-later".to_vec(),
+                operation_id: uuid::Uuid::new_v4(),
+                expected_version: None,
+                size: 512 << 10,
+                digest: ContentDigest::Sha256(Sha256::digest(vec![0; 512 << 10]).into()),
+            },
+        )
+        .await
+        .unwrap()
+        .request();
+    let before = trace.lock().unwrap().len();
+    let results = Box::pin(worker.write_group(&mut active, &permit, &mut writes, None))
+        .await
+        .unwrap();
+    assert_eq!(results.len(), usize::from(member_count));
+    assert!(results.into_iter().all(|result| result.unwrap() == 1));
+    for producer in producers {
+        producer.join().unwrap();
+    }
+    assert_eq!(active.pending_deferred_volume, Some(owner.volume));
+    assert_eq!(
+        active.deferred_session.is_none(),
+        paged,
+        "paged group is not an ordinary continuation"
+    );
+    assert_eq!(
+        catalog
+            .observed_active_volume_index(&serial, owner.volume)
+            .await
+            .unwrap(),
+        base
+    );
+    let commands = trace.lock().unwrap()[before..].to_vec();
+    use crate::scsi::cdb::opcode;
+    assert_eq!(
+        commands.iter().filter(|&&op| op == opcode::WRITE_6).count(),
+        usize::from(member_count) * 4
+    );
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
+            .count(),
+        1
+    );
+    assert!(!commands.contains(&opcode::WRITE_ATTRIBUTE));
+    let first = commands
+        .iter()
+        .position(|&op| op == opcode::WRITE_6)
+        .unwrap();
+    let last = commands
+        .iter()
+        .rposition(|&op| op == opcode::WRITE_6)
+        .unwrap();
+    assert!(commands[first..=last].iter().all(|op| !matches!(
+        *op,
+        opcode::PERSISTENT_RESERVE_IN | opcode::READ_POSITION | opcode::MODE_SELECT_10
+    )));
+    for (request, _, _) in &originals {
+        assert_eq!(
+            catalog.active_upload_result(request, route).await.unwrap(),
+            Some(PublishOutcome::AlreadyApplied(1))
+        );
+    }
+    // The predeclared later request cannot be consumed or reserved while
+    // the original remains unsettled. No input has been supplied.
+    let (body, _sender) = WriteBody::stream();
+    let mut waiting = vec![QueuedWrite {
+        request: later.clone(),
+        queue: WriteArrival {
+            independent: true,
+            parent_plan_free: false,
+            at: Instant::now(),
+        },
+        body,
+        reply: mpsc::channel().0,
+    }];
+    let before = trace.lock().unwrap().len();
+    let mut result = Box::pin(worker.write_group(&mut active, &permit, &mut waiting, None))
+        .await
+        .unwrap();
+    assert!(matches!(result.pop().unwrap(), Err(ReadError::Busy(_))));
+    assert_eq!(
+        catalog.active_upload_progress(&later, route).await.unwrap(),
+        ActiveUploadProgress::Ready
+    );
+    assert!(
+        worker
+            .checkpoint_pending_deferred_body(&mut active, &permit, || false)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        trace.lock().unwrap().len(),
+        before,
+        "queued PUT must not force checkpoint"
+    );
+    if paged {
+        // Exercise the read path used by ReadLoadedDrive / HTTP before any
+        // physical index is written. Both ends of the marker's complete
+        // membership must resolve their exact version-one body layout.
+        use std::io::Read;
+        let before_read = trace.lock().unwrap().len();
+        for member in [0, originals.len() - 1] {
+            let (request, size, byte) = &originals[member];
+            let path = crate::managed_catalog::pool_catalog_path(
+                pool,
+                request.ltfs_path().unwrap().as_bytes(),
+            )
+            .unwrap();
+            let _activity = permit.begin_device_activity(active.claim.round).unwrap();
+            let read_start = active.device.session_epoch();
+            let mut saved = active.read_session.take();
+            let label = active.recalled_label.take();
+            let mut file = {
+                let tracked =
+                    crate::daemon::executor::monitor::Tracked::new(&active.device, "read");
+                let reader = worker.reader_on(&tracked, active.claim, &permit);
+                let file = reader
+                    .read_loaded_with_session(
+                        &owner,
+                        &path,
+                        pool,
+                        worker.files.spool_dir(),
+                        (&mut saved, label),
+                        Some((request.file_id, 1)),
+                    )
+                    .await
+                    .unwrap()
+                    .expect("published paged body must be readable");
+                worker
+                    .note_catalog_read(&owner, &permit, &tracked, true)
+                    .await;
+                file
+            };
+            active.finish_catalog_read(saved, read_start, route, true);
+            let mut data = Vec::new();
+            file.read_to_end(&mut data).unwrap();
+            assert_eq!(data, vec![*byte; *size]);
+        }
+        assert_eq!(
+            catalog
+                .observed_active_volume_index(&serial, owner.volume)
+                .await
+                .unwrap(),
+            base
+        );
+        assert_eq!(active.pending_deferred_volume, Some(owner.volume));
+        assert!(
+            !trace.lock().unwrap()[before_read..]
+                .iter()
+                .any(|op| matches!(
+                    *op,
+                    opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
+                ))
+        );
+    }
+    assert!(
+        worker
+            .checkpoint_pending_deferred_body(&mut active, &permit, || true)
+            .await
+            .unwrap()
+    );
+    assert_eq!(active.pending_deferred_volume, None);
+    worker
+        .checkpoint_ip_maintenance_if_due(&mut active, &permit, true, || true)
+        .await
+        .unwrap();
+    let mounted = LtfsVolume::mount(&active.device).unwrap();
+    for (request, size, byte) in originals {
+        let mut data = Vec::new();
+        mounted
+            .read_file_to_writer(&request.ltfs_path().unwrap(), &mut data)
+            .unwrap();
+        assert_eq!(data, vec![byte; size]);
+        assert_eq!(
+            catalog.active_upload_result(&request, route).await.unwrap(),
+            Some(PublishOutcome::AlreadyApplied(1))
+        );
     }
 }
 

@@ -4,7 +4,6 @@
 use super::*;
 
 mod checkpoint;
-#[cfg(test)]
 pub(in crate::managed_catalog) use checkpoint::shared_ip_catchup_description_at;
 mod debt;
 #[cfg(feature = "fdb")]

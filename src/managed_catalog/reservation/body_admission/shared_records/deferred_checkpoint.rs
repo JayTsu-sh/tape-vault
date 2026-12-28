@@ -5,13 +5,11 @@ use super::*;
 use crate::ltfs::volume::{
     CommittedIndexConstruct, DeferredCheckpointDescription, DeferredIncrementalProof,
 };
-#[cfg(test)]
 use crate::ltfs::volume::{SharedBodyEnd, VerifiedDeferredCheckpoint};
 use crate::scsi::reservation::ReservationKey;
 
 /// One independently retained physical witness spans the cold mount, original
 /// issue, all DP/IP mutations, MAM and final media verification.
-#[cfg(test)]
 pub(in crate::managed_catalog) struct SharedCheckpointTransport<'a> {
     device: &'a dyn crate::scsi::transport::ScsiTransport,
     _lane: crate::scsi::transport::GuardedLaneScope<'a>,
@@ -25,7 +23,6 @@ pub(in crate::managed_catalog) struct SharedCheckpointTransport<'a> {
     failed: std::cell::Cell<bool>,
 }
 
-#[cfg(test)]
 impl<'a> SharedCheckpointTransport<'a> {
     pub(in crate::managed_catalog) fn new(
         device: &'a dyn crate::scsi::transport::ScsiTransport,
@@ -83,6 +80,7 @@ impl<'a> SharedCheckpointTransport<'a> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn permit_recovery_record(&self, size: usize, sha: [u8; 32]) -> TapeResult<()> {
         self.check()?;
         if self.mutations_allowed.get()
@@ -205,7 +203,7 @@ impl<'a> SharedCheckpointTransport<'a> {
     }
 }
 
-#[cfg(test)]
+#[allow(dead_code)]
 impl crate::scsi::transport::ScsiTransport for SharedCheckpointTransport<'_> {
     crate::scsi::transport::forward_fc_path!(device);
     fn execute_no_data(
@@ -558,7 +556,6 @@ pub(in crate::managed_catalog) async fn shared_history_description_at(
     Ok(Some(description))
 }
 
-#[cfg(test)]
 async fn require_authority(
     tr: &Transaction,
     group: &Group,
@@ -601,7 +598,6 @@ async fn require_authority(
     group.require_published(tr).await
 }
 
-#[cfg(test)]
 impl ManagedCatalog {
     async fn settle_shared_checkpoint(
         &self,
@@ -679,12 +675,15 @@ impl ManagedCatalog {
         device.check().map_err(|_| corrupt())?;
         witness.check(device).map_err(|_| corrupt())?;
         tr.commit().await.map_err(foundationdb::FdbError::from)?;
-        Ok(crate::managed_catalog::SettledDeferredCheckpoint::fixture(
-            description,
-            verified.reservation(),
-        ))
+        Ok(
+            crate::managed_catalog::SettledDeferredCheckpoint::from_shared_settlement(
+                description,
+                verified.reservation(),
+            ),
+        )
     }
 
+    #[cfg(test)]
     pub(crate) async fn checkpoint_deferred_shared_group(
         &self,
         packed: &PackedSharedRecords,
@@ -704,6 +703,7 @@ impl ManagedCatalog {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn checkpoint_deferred_shared_dp_only(
         &self,
         packed: &PackedSharedRecords,
@@ -712,10 +712,21 @@ impl ManagedCatalog {
         reservation: ReservationKey,
         device: &dyn crate::scsi::transport::ScsiTransport,
     ) -> TapeResult<ActiveIndexIdentity> {
-        self.checkpoint_deferred_shared(packed, route, epoch, reservation, device, false, || {})
-            .await
+        self.checkpoint_deferred_shared(
+            DeferredSharedReservation::new(packed).map_err(tape)?,
+            route,
+            epoch,
+            reservation,
+            device,
+            false,
+            || {},
+            || true,
+        )
+        .await?
+        .ok_or_else(|| tape(CatalogError::Incomplete))
     }
 
+    #[cfg(test)]
     pub(crate) async fn fixture_checkpoint_deferred_shared_after_issue(
         &self,
         packed: &PackedSharedRecords,
@@ -726,28 +737,107 @@ impl ManagedCatalog {
         after_issue: impl FnOnce(),
     ) -> TapeResult<ActiveIndexIdentity> {
         self.checkpoint_deferred_shared(
-            packed,
+            DeferredSharedReservation::new(packed).map_err(tape)?,
             route,
             epoch,
             reservation,
             device,
             true,
             after_issue,
+            || true,
         )
-        .await
+        .await?
+        .ok_or_else(|| tape(CatalogError::Incomplete))
+    }
+
+    /// Authenticated original source needs no retained client data.
+    pub(crate) async fn checkpoint_original_standalone_shared_group(
+        &self,
+        namespace: Uuid,
+        volume: Uuid,
+        group: Uuid,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        force_ip: bool,
+        mut admit: impl FnMut() -> bool,
+    ) -> TapeResult<Option<ActiveIndexIdentity>> {
+        let tr = self
+            .db
+            .create_trx()
+            .map_err(CatalogError::from)
+            .map_err(tape)?;
+        let loaded = Group::load_at(&tr, namespace, volume, group)
+            .await
+            .map_err(tape)?;
+        loaded.require_published(&tr).await.map_err(tape)?;
+        // Prior DP-only issue is immutable; settle it before same-gen forced IP.
+        let prior_raw = tr
+            .get(&loaded.pending.phase_key(b"checkpoint/"), false)
+            .await
+            .map_err(CatalogError::from)
+            .map_err(tape)?;
+        let dp_only = prior_raw
+            .as_ref()
+            .map(|raw| decode(&loaded, raw))
+            .transpose()
+            .map_err(tape)?
+            .is_some_and(|p| !p.updates_ip());
+        let original = loaded.pending;
+        drop(tr);
+        let result = self
+            .checkpoint_deferred_shared(
+                original,
+                route,
+                epoch,
+                reservation,
+                device,
+                force_ip && !dp_only,
+                || {},
+                &mut admit,
+            )
+            .await?;
+        if force_ip && dp_only && result.is_some() {
+            // A previously issued DP-only plan may now be physically complete.
+            // Independently authorized same-generation IP maintenance settles it.
+            self.checkpoint_original_standalone_shared_ip_debt(
+                namespace,
+                volume,
+                route,
+                epoch,
+                reservation,
+                device,
+                &mut admit,
+            )
+            .await?;
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+            if active_volume::deferred_ip_debt_at(&tr, volume)
+                .await
+                .map_err(tape)?
+                .is_some()
+            {
+                return Ok(None);
+            }
+        }
+        Ok(result)
     }
 
     async fn checkpoint_deferred_shared(
         &self,
-        packed: &PackedSharedRecords,
+        original: DeferredSharedReservation,
         route: ActiveLibraryRoute,
         epoch: u64,
         reservation: ReservationKey,
         device: &dyn crate::scsi::transport::ScsiTransport,
         force_ip: bool,
         after_issue: impl FnOnce(),
-    ) -> TapeResult<ActiveIndexIdentity> {
-        let original = DeferredSharedReservation::new(packed).map_err(tape)?;
+        mut admit: impl FnMut() -> bool,
+    ) -> TapeResult<Option<ActiveIndexIdentity>> {
         let first = original.plan().members()[0].intent();
         let (group, plan, settled_eod, catchup) = {
             let tr = self
@@ -813,6 +903,9 @@ impl ManagedCatalog {
             }
             (group, plan, settled_eod, catchup)
         };
+        if plan.is_none() && !admit() {
+            return Ok(None);
+        }
         let transport = SharedCheckpointTransport::new(device)?;
         let mut volume = LtfsVolume::mount_for_deferred_recovery(&transport, reservation)?;
         transport.check()?;
@@ -835,11 +928,47 @@ impl ManagedCatalog {
                     &witness,
                 )?;
                 transport.check()?;
-                return Ok(plan.dp.into());
+                return Ok(Some(plan.dp.into()));
+            }
+            {
+                let tr = self
+                    .db
+                    .create_trx()
+                    .map_err(CatalogError::from)
+                    .map_err(tape)?;
+                let fresh = Group::load_at(
+                    &tr,
+                    first.namespace,
+                    first.volume_id,
+                    original.plan().group(),
+                )
+                .await
+                .map_err(tape)?;
+                require_authority(&tr, &fresh, route, epoch, reservation, false)
+                    .await
+                    .map_err(tape)?;
+                let raw = tr
+                    .get(&original.phase_key(b"checkpoint/"), false)
+                    .await
+                    .map_err(CatalogError::from)
+                    .map_err(tape)?
+                    .ok_or_else(|| tape(corrupt()))?;
+                require_issue_at(&tr, &original, &raw).await.map_err(tape)?;
+                if fresh.settled
+                    || fresh.pending.fingerprint() != original.fingerprint()
+                    || fresh.proof != group.proof
+                    || decode(&fresh, &raw).map_err(tape)? != plan
+                {
+                    return Err(tape(corrupt()));
+                }
+                witness.check(&transport)?;
             }
             transport.permit_mutations()?;
             volume.recover_verified_shared_checkpoint(
-                &crate::managed_catalog::RecordedDeferredCheckpoint::fixture(plan, reservation),
+                &crate::managed_catalog::RecordedDeferredCheckpoint::from_shared_issue(
+                    plan,
+                    reservation,
+                ),
                 &witness,
             )?
         } else {
@@ -905,6 +1034,13 @@ impl ManagedCatalog {
             {
                 return Err(tape(corrupt()));
             }
+            active_volume::require_checkpoint_target_unoccupied_at(&tr, original.plan().index())
+                .await
+                .map_err(tape)?;
+            if !admit() {
+                return Ok(None);
+            }
+            guard.check()?;
             tr.set(&original.phase_key(b"checkpoint/"), &raw);
             tr.set(&original.phase_key(b"checkpoint-issued/"), &issue);
             tr.commit()
@@ -916,7 +1052,7 @@ impl ManagedCatalog {
             guard.check()?;
             transport.permit_mutations()?;
             volume.commit_sealed_deferred_checkpoint(
-                &crate::managed_catalog::SealedDeferredCheckpoint::fixture(prepared),
+                &crate::managed_catalog::SealedDeferredCheckpoint::from_shared_issue(prepared),
             )?
         };
         transport.check()?;
@@ -928,8 +1064,115 @@ impl ManagedCatalog {
             .await
             .map_err(tape)?;
         volume.finish_deferred_checkpoint(&settled)?;
-        Ok(settled.description().dp.into())
+        Ok(Some(settled.description().dp.into()))
     }
+    /// Forced same-generation IP catchup uses permanent original source
+    /// evidence, not a reconstructed group or client payload.
+    pub(crate) async fn checkpoint_original_standalone_shared_ip_debt(
+        &self,
+        namespace: Uuid,
+        volume: Uuid,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        admit: &mut dyn FnMut() -> bool,
+    ) -> TapeResult<Option<ActiveIndexIdentity>> {
+        if !admit() {
+            return Ok(None);
+        }
+        let tr = self
+            .db
+            .create_trx()
+            .map_err(CatalogError::from)
+            .map_err(tape)?;
+        let Some(base) = active_volume::deferred_ip_debt_at(&tr, volume)
+            .await
+            .map_err(tape)?
+        else {
+            return Ok(None);
+        };
+        let saved = active_volume::deferred_checkpoint_history_at(&tr, base)
+            .await
+            .map_err(tape)?
+            .ok_or_else(|| tape(corrupt()))?;
+        if saved.namespace != namespace {
+            return Err(tape(corrupt()));
+        }
+        let description = shared_history_description_at(&tr, &saved)
+            .await
+            .map_err(tape)?
+            .ok_or_else(|| tape(corrupt()))?;
+        if description.updates_ip() || description.dp != committed(base) {
+            return Err(tape(corrupt()));
+        }
+        let raw = tr
+            .get(
+                &source_key(namespace, volume, saved.request_epoch, saved.operation),
+                false,
+            )
+            .await
+            .map_err(CatalogError::from)
+            .map_err(tape)?
+            .ok_or_else(|| tape(corrupt()))?;
+        if raw.len() != 52 || !raw.starts_with(b"SDS1") {
+            return Err(tape(corrupt()));
+        }
+        let group = Group::load_at(
+            &tr,
+            namespace,
+            volume,
+            uuid_from(&raw[4..20]).map_err(tape)?,
+        )
+        .await
+        .map_err(tape)?;
+        require_authority(&tr, &group, route, epoch, reservation, true)
+            .await
+            .map_err(tape)?;
+        let dp_eod = require_settled_at(&tr, &group).await.map_err(tape)?;
+        let serial = group.pending.plan().members()[0]
+            .intent()
+            .library_serial
+            .clone();
+        drop(tr);
+        let transport = SharedCheckpointTransport::new(device)?;
+        {
+            let mounted = LtfsVolume::mount_for_deferred_recovery(&transport, reservation)?;
+            if mounted.verified_deferred_recovery_index_construct()? != description.dp
+                || mounted.recovery().dp.eod != dp_eod
+            {
+                return Err(TapeError::ReadIntegrity("共享 IP 追平原 DP 不同"));
+            }
+            let witness = mounted.verify_shared_checkpoint_body(
+                group.pending.plan(),
+                group.pending.proof(),
+                dp_eod,
+            )?;
+            witness.check(&transport)?;
+        }
+        if !admit() {
+            return Ok(None);
+        }
+        transport.permit_mutations()?;
+        let result = self
+            .checkpoint_proven_standalone_shared_ip_maintenance(
+                &serial,
+                route,
+                epoch,
+                volume,
+                reservation,
+                &transport,
+                base,
+                saved.plan_sha,
+                dp_eod,
+                admit,
+            )
+            .await?;
+        transport.check()?;
+        Ok(result)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn checkpoint_deferred_shared_ip_catchup(
         &self,
         packed: &PackedSharedRecords,
@@ -949,6 +1192,7 @@ impl ManagedCatalog {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn fixture_checkpoint_deferred_shared_ip_catchup_after_body(
         &self,
         packed: &PackedSharedRecords,

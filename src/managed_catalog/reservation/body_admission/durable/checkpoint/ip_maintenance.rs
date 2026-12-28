@@ -363,7 +363,6 @@ pub(in crate::managed_catalog) async fn require_deferred_ip_catchup_at(
     verified_ip_catchup_at(tr, index).await.map(|_| ())
 }
 
-#[cfg(test)]
 pub(in crate::managed_catalog) async fn shared_ip_catchup_description_at(
     tr: &Transaction,
     index: ActiveIndexIdentity,
@@ -428,7 +427,6 @@ async fn context_at(
             }
         }
     }
-    #[cfg(test)]
     if history.origin.is_some() {
         volume_write_binding::require_execution_at(tr, namespace, volume, epoch).await?;
     }
@@ -573,7 +571,6 @@ async fn last_full_time_at(
     Err(CatalogError::Corrupt("DP 增量链超出边界"))
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy)]
 struct SharedIpCatchupScope<'a, 'device> {
     origin: StrictOrigin,
@@ -823,7 +820,7 @@ impl ManagedCatalog {
         reservation: ReservationKey,
         device: &dyn crate::scsi::transport::ScsiTransport,
         force_ip: bool,
-        admit: impl FnMut() -> bool,
+        mut admit: impl FnMut() -> bool,
         now: chrono::DateTime<chrono::Utc>,
     ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
         self.checkpoint_deferred_maintenance_inner(
@@ -834,10 +831,43 @@ impl ManagedCatalog {
             reservation,
             device,
             force_ip,
-            admit,
+            &mut admit,
             now,
-            #[cfg(test)]
             None,
+        )
+        .await
+    }
+
+    pub(in crate::managed_catalog) async fn checkpoint_proven_standalone_shared_ip_maintenance(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        volume_id: Uuid,
+        reservation: ReservationKey,
+        transport: &super::super::super::shared_records::SharedCheckpointTransport<'_>,
+        base: ActiveIndexIdentity,
+        plan_sha: [u8; 32],
+        dp_eod: u64,
+        admit: &mut dyn FnMut() -> bool,
+    ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
+        self.checkpoint_deferred_maintenance_inner(
+            serial,
+            route,
+            epoch,
+            volume_id,
+            reservation,
+            transport,
+            true,
+            admit,
+            chrono::Utc::now(),
+            Some(SharedIpCatchupScope {
+                origin: StrictOrigin::Shared,
+                transport,
+                base,
+                plan_sha,
+                dp_eod,
+            }),
         )
         .await
     }
@@ -855,23 +885,17 @@ impl ManagedCatalog {
         plan_sha: [u8; 32],
         dp_eod: u64,
     ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
-        self.checkpoint_deferred_maintenance_inner(
+        self.checkpoint_proven_standalone_shared_ip_maintenance(
             serial,
             route,
             epoch,
             volume_id,
             reservation,
             transport,
-            true,
-            || true,
-            chrono::Utc::now(),
-            Some(SharedIpCatchupScope {
-                origin: StrictOrigin::Shared,
-                transport,
-                base,
-                plan_sha,
-                dp_eod,
-            }),
+            base,
+            plan_sha,
+            dp_eod,
+            &mut || true,
         )
         .await
     }
@@ -897,7 +921,7 @@ impl ManagedCatalog {
             reservation,
             transport,
             true,
-            || true,
+            &mut || true,
             chrono::Utc::now(),
             Some(SharedIpCatchupScope {
                 origin: StrictOrigin::Mixed,
@@ -919,9 +943,9 @@ impl ManagedCatalog {
         reservation: ReservationKey,
         device: &dyn crate::scsi::transport::ScsiTransport,
         force_ip: bool,
-        mut admit: impl FnMut() -> bool,
+        admit: &mut dyn FnMut() -> bool,
         now: chrono::DateTime<chrono::Utc>,
-        #[cfg(test)] strict_shared: Option<SharedIpCatchupScope<'_, '_>>,
+        strict_shared: Option<SharedIpCatchupScope<'_, '_>>,
     ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
         #[cfg(not(test))]
         if device.execution_guard().is_none() {
@@ -945,13 +969,23 @@ impl ManagedCatalog {
             require_quiet(&tr, &context).await.map_err(catalog)?;
             context
         };
-        #[cfg(not(test))]
-        if context.origin.is_some() {
-            return Err(crate::error::TapeError::ReadIntegrity(
-                "共享 IP 追平需要原同代计划及严格执行通道",
-            ));
+        if strict_shared.is_none() && context.origin == Some(StrictOrigin::Shared) {
+            // A sealed original IP operation can also resume during idle.
+            // No new periodic DP Full is due for a shared DP Full.
+            if !force_ip && context.stored.is_none() {
+                return Ok(None);
+            }
+            return Box::pin(self.checkpoint_original_standalone_shared_ip_debt(
+                context.namespace,
+                volume_id,
+                route,
+                epoch,
+                reservation,
+                device,
+                admit,
+            ))
+            .await;
         }
-        #[cfg(test)]
         match strict_shared {
             Some(scope)
                 if context.origin == Some(scope.origin)
@@ -977,7 +1011,6 @@ impl ManagedCatalog {
         }
         let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
         let current = volume.verified_deferred_recovery_index_construct()?;
-        #[cfg(test)]
         if let Some(scope) = strict_shared {
             scope.transport.check()?;
             if current != committed(scope.base) || volume.recovery().dp.eod != scope.dp_eod {
@@ -1147,7 +1180,6 @@ impl ManagedCatalog {
         {
             return Err(catalog(CatalogError::Corrupt("周期 Full 实际检查点不同")));
         }
-        #[cfg(test)]
         let shared_witness = if let Some(scope) = strict_shared {
             scope.transport.check()?;
             if !plan.ip_catchup()
@@ -1207,7 +1239,6 @@ impl ManagedCatalog {
             )
             .await
             .map_err(catalog)?;
-            #[cfg(test)]
             if let (Some(scope), Some(witness)) = (strict_shared, shared_witness.as_ref()) {
                 scope.transport.check()?;
                 witness.check(scope.transport)?;

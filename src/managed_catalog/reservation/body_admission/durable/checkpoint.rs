@@ -9,7 +9,6 @@ use crate::scsi::reservation::ReservationKey;
 
 mod interrupted;
 mod ip_maintenance;
-#[cfg(test)]
 pub(in crate::managed_catalog) use ip_maintenance::shared_ip_catchup_description_at;
 pub(in crate::managed_catalog) use ip_maintenance::{
     deferred_maintenance_retains_ip_at, require_deferred_ip_catchup_at,
@@ -28,6 +27,11 @@ pub(crate) struct SealedDeferredCheckpoint {
 }
 
 impl SealedDeferredCheckpoint {
+    pub(in crate::managed_catalog) fn from_shared_issue(
+        prepared: PreparedDeferredCheckpoint,
+    ) -> Self {
+        Self { prepared }
+    }
     #[cfg(test)]
     pub(crate) fn fixture(prepared: PreparedDeferredCheckpoint) -> Self {
         Self { prepared }
@@ -45,6 +49,15 @@ pub(crate) struct RecordedDeferredCheckpoint {
     reservation: ReservationKey,
 }
 impl RecordedDeferredCheckpoint {
+    pub(in crate::managed_catalog) fn from_shared_issue(
+        description: DeferredCheckpointDescription,
+        reservation: ReservationKey,
+    ) -> Self {
+        Self {
+            description,
+            reservation,
+        }
+    }
     pub(crate) fn description(&self) -> &DeferredCheckpointDescription {
         &self.description
     }
@@ -70,6 +83,15 @@ pub(crate) struct SettledDeferredCheckpoint {
     reservation: ReservationKey,
 }
 impl SettledDeferredCheckpoint {
+    pub(in crate::managed_catalog) fn from_shared_settlement(
+        description: DeferredCheckpointDescription,
+        reservation: ReservationKey,
+    ) -> Self {
+        Self {
+            description,
+            reservation,
+        }
+    }
     pub(crate) fn description(&self) -> &DeferredCheckpointDescription {
         &self.description
     }

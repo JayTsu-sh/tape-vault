@@ -78,6 +78,26 @@ fn operation_key(namespace: Uuid, operation: Uuid) -> Vec<u8> {
     key
 }
 
+/// The bounded shared producer currently supports only default metadata.
+/// Check exact absence at the same transaction version as physical admission.
+pub(in crate::managed_catalog) async fn require_default_metadata_at(
+    tr: &Transaction,
+    request: &ActiveFileRequest,
+) -> Result<()> {
+    if tr.get(&key(request), false).await?.is_some()
+        || tr
+            .get(
+                &operation_key(request.namespace, request.operation_id),
+                false,
+            )
+            .await?
+            .is_some()
+    {
+        return Err(CatalogError::Invalid("共享正文仅允许默认新文件属性"));
+    }
+    Ok(())
+}
+
 fn encode_operation(original: &OriginalOperation) -> Result<Vec<u8>> {
     let payload =
         serde_json::to_vec(original).map_err(|_| CatalogError::Invalid("S3 原操作身份编码失败"))?;

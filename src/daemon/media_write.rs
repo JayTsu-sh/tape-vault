@@ -408,6 +408,7 @@ pub(crate) enum WriterBodyRecovery {
     Ordinary,
     Deferred(ActiveFileIntent),
     Shared(ActiveIndexIdentity),
+    StandaloneShared(crate::managed_catalog::shared_records::PendingSharedRecovery),
 }
 
 #[cfg(feature = "fdb")]
@@ -434,6 +435,13 @@ pub(crate) async fn discover_writer_body_recovery(
                 .map_err(|error| catalog_error("接任读取原共享预约", error))?
                 .ok_or(TapeError::ReadIntegrity("原共享接管预约发生变化"))?;
             Ok(WriterBodyRecovery::Shared(index))
+        }
+        PendingWriterBody::DeferredShared(pending)
+            if !pending.mixed
+                && pending.phase
+                    != crate::managed_catalog::shared_records::SharedBodyPhase::Reserved =>
+        {
+            Ok(WriterBodyRecovery::StandaloneShared(pending))
         }
         PendingWriterBody::DeferredShared(pending) => Err(TapeError::Refused {
             reason: format!(
@@ -1846,7 +1854,9 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         .first()
         .ok_or_else(|| TapeError::Catalog("延迟正文组为空".into()))?
         .intent;
-    if uploads.len() > DEFERRED_GROUP_FILE_LIMIT
+    let paged = uploads.len()
+        == crate::managed_catalog::DeferredManifestFormat::PagedRegistration.group_file_limit();
+    if (uploads.len() > DEFERRED_GROUP_FILE_LIMIT && !paged)
         || uploads
             .iter()
             .any(|upload| !BodyAppendAdmission::eligible_deferred(&upload.intent))
@@ -1856,7 +1866,47 @@ pub(in crate::daemon) async fn append_deferred_active_group(
             reason: "延迟正文不满足原成员范围及当前执行许可".into(),
         });
     }
-    let format = crate::managed_catalog::DeferredManifestFormat::Frontier;
+    let cap = write_batch_cap_mib();
+    if paged
+        && (prior.is_some()
+            || rolling.is_some()
+            || volume.block_size() as usize != crate::tape::commands::BATCH_RECORD_BYTES
+            || uploads.iter().any(|upload| {
+                let intent = &upload.intent;
+                // Initial bounded producer uses existing root directory, short
+                // names and default new-file metadata only. Every body uses the
+                // ordinary fixed-transfer policy; no fallback after first WRITE.
+                !upload.source.is_direct()
+                    || intent.expected_version.is_some()
+                    || intent.parent_path.as_slice() != b"/"
+                    || intent.name.len() > 128
+                    || intent.expected_size > crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
+                    || !intent
+                        .expected_size
+                        .is_multiple_of(u64::from(volume.block_size()))
+                    || crate::ltfs::volume::managed_write_batch_bytes(
+                        volume.block_size(),
+                        intent.expected_size,
+                        cap,
+                    )
+                    .is_none()
+            })
+            || uploads
+                .iter()
+                .try_fold(0u64, |sum, upload| {
+                    sum.checked_add(upload.intent.expected_size)
+                })
+                .is_none_or(|sum| sum > crate::managed_catalog::MAX_DEFERRED_GROUP_BYTES))
+    {
+        return Err(TapeError::Refused {
+            reason: "分页正文不满足预声明固定写入组预算".into(),
+        });
+    }
+    let format = if paged {
+        crate::managed_catalog::DeferredManifestFormat::PagedRegistration
+    } else {
+        crate::managed_catalog::DeferredManifestFormat::Frontier
+    };
     let previous = ActiveIndexIdentity::from(if let Some(prior) = prior {
         volume.next_deferred_body_start(prior)?.index
     } else {
@@ -1925,6 +1975,11 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     }
     let metadata =
         capture_replacement_metadata(catalog, route, uploads, max_attributes_bytes).await?;
+    if paged && metadata.iter().any(Option::is_some) {
+        return Err(TapeError::Refused {
+            reason: "预声明分页正文组仅支持默认新文件属性".into(),
+        });
+    }
     for ((upload, path), attributes) in uploads.iter().zip(&paths).zip(&metadata) {
         crate::managed_catalog::PreparedDeferredMember::require_budget(
             &volume,
@@ -1941,16 +1996,24 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     let reservation = start.reservation;
     let mut admissions = Vec::with_capacity(uploads.len());
     let mut inputs = Vec::with_capacity(uploads.len());
-    let cap = write_batch_cap_mib();
     for ((upload, path), attributes) in uploads.iter().zip(paths).zip(metadata) {
-        let admission = BodyAppendAdmission::new_ordered_deferred_group(
-            route,
-            batch,
-            &start,
-            &upload.intent,
-            prior.map_or(0, |proof| proof.files()) + admissions.len(),
-            true,
-        )
+        let admission = if paged {
+            BodyAppendAdmission::new_deferred_paged_visibility_group(
+                route,
+                batch,
+                &start,
+                &upload.intent,
+            )
+        } else {
+            BodyAppendAdmission::new_ordered_deferred_group(
+                route,
+                batch,
+                &start,
+                &upload.intent,
+                prior.map_or(0, |proof| proof.files()) + admissions.len(),
+                true,
+            )
+        }
         .map_err(|e| catalog_error("延迟正文原范围", e))?;
         start.block = admission.end_block();
         admissions.push(admission.clone());
@@ -1979,7 +2042,9 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         .map_err(|e| pool_gate_error("延迟正文组原预约", pool, e))?;
     armed();
     let result = async {
-        if let Some(prior) = prior {
+        if paged {
+            volume.begin_paged_fixed_group()?;
+        } else if let Some(prior) = prior {
             volume.begin_next_deferred_group(prior)?;
         } else if (inputs.len() > 1 || rolling.is_some())
             && inputs.iter().all(|member| {
@@ -2038,14 +2103,21 @@ pub(in crate::daemon) async fn append_deferred_active_group(
             )?);
             previous_view = volume.staged_index().clone();
         }
-        volume.finish_deferred_fixed_group()?;
-        catalog
-            .register_deferred_group_with_manifest(&mut volume, &members, format)
-            .await?;
-        let outcomes = catalog
-            .publish_deferred_group(intent)
-            .await
-            .map_err(|e| catalog_error("延迟正文组 FDB 发布", e))?;
+        let outcomes = if paged {
+            let witness = volume.finish_paged_fixed_group()?;
+            catalog
+                .register_and_publish_finished_paged_group(&mut volume, &members, witness)
+                .await?
+        } else {
+            volume.finish_deferred_fixed_group()?;
+            catalog
+                .register_deferred_group_with_manifest(&mut volume, &members, format)
+                .await?;
+            catalog
+                .publish_deferred_group(intent)
+                .await
+                .map_err(|e| catalog_error("延迟正文组 FDB 发布", e))?
+        };
         if outcomes.len() != admissions.len() {
             return Err(TapeError::Catalog("延迟正文组发布成员数不同".into()));
         }
@@ -2079,10 +2151,17 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         )
         .ok_or_else(|| TapeError::Catalog("延迟正文组字节数溢出".into()))?;
     let total_files = prior.map_or(0, |proof| proof.files()) + admissions.len();
-    let session = volume.into_deferred_session().map(|mut session| {
-        session.record_first_group_usage(total_files, total_bytes);
-        Box::new(session)
-    });
+    // A paged group is durably published but is not an ordinary Frontier
+    // continuation. The actor retains its original pending-volume marker for
+    // idle/cold settlement; queued requests cannot append to this cohort.
+    let session = if paged {
+        None
+    } else {
+        volume.into_deferred_session().map(|mut session| {
+            session.record_first_group_usage(total_files, total_bytes);
+            Box::new(session)
+        })
+    };
     Ok((previous, session, versions))
 }
 

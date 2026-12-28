@@ -136,7 +136,7 @@ impl Group {
         {
             return Err(corrupt());
         }
-        // SDI1 cannot coexist with a cancellation, legacy execution or any
+        // SDI3 cannot coexist with a cancellation, legacy execution or any
         // mixed original. A live standalone group also excludes all other
         // active frontiers and settlement evidence.
         if tr.get(&pending.0.execution_key(), false).await?.is_some() {
@@ -155,6 +155,7 @@ impl Group {
             }
         }
         mixed::require_no_target_history_at(tr, &pending).await?;
+        standalone::require_no_suffix_at(tr, &pending).await?;
         if !settled {
             if tr
                 .get(&pending.phase_key(b"settled/"), false)
@@ -174,12 +175,10 @@ impl Group {
             .get(&pending.phase_key(b"body/"), false)
             .await?
             .ok_or_else(corrupt)?;
-        if issue.len() != 68 || !issue.starts_with(b"SDI1") || issue[4..36] != pending.fingerprint()
-        {
-            return Err(corrupt());
-        }
+        let time = standalone::issue_time(&pending, &issue)?;
         let proof = DeferredSharedBodyProof::decode(&pending, &issue, &body)?;
         let debt = deferred_debt::Debt::load_at(tr, &pending, &proof).await?;
+        debt.require_mixed_issue_time(time)?;
         let members = debt.prepared_members(&pending, &proof)?;
         let group = Self {
             pending,
@@ -400,38 +399,66 @@ pub(in crate::managed_catalog) async fn confirmed_shared_receipt_at(
     Ok(true)
 }
 
-#[cfg(test)]
 impl ManagedCatalog {
+    #[cfg(test)]
     pub(crate) async fn publish_deferred_shared_group(
         &self,
         packed: &PackedSharedRecords,
     ) -> Result<Vec<PublishOutcome>> {
-        self.publish_shared_group_protocol(DeferredSharedReservation::new(packed)?, false, None)
-            .await
+        self.publish_shared_group_protocol(
+            DeferredSharedReservation::new(packed)?,
+            false,
+            None,
+            None,
+        )
+        .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn publish_mixed_shared_group(
         &self,
         packed: &PackedSharedRecords,
     ) -> Result<Vec<PublishOutcome>> {
-        self.publish_shared_group_protocol(DeferredSharedReservation::new(packed)?, true, None)
-            .await
+        self.publish_shared_group_protocol(
+            DeferredSharedReservation::new(packed)?,
+            true,
+            None,
+            None,
+        )
+        .await
     }
 
+    #[cfg(test)]
     pub(super) async fn publish_recovered_mixed_shared_group(
         &self,
         requested: DeferredSharedReservation,
         witness: &mixed::RecoveredMixedPublication<'_, '_>,
     ) -> Result<Vec<PublishOutcome>> {
-        self.publish_shared_group_protocol(requested, true, Some(witness))
+        self.publish_shared_group_protocol(requested, true, Some(witness), None)
             .await
+    }
+
+    pub(super) async fn publish_verified_standalone_shared_group(
+        &self,
+        requested: DeferredSharedReservation,
+        witness: &standalone::PublicationWitness<'_, '_>,
+    ) -> Result<Vec<PublishOutcome>> {
+        self.publish_shared_group_protocol(
+            requested,
+            false,
+            #[cfg(test)]
+            None,
+            Some(witness),
+        )
+        .await
     }
 
     async fn publish_shared_group_protocol(
         &self,
         requested: DeferredSharedReservation,
         mixed: bool,
-        recovered: Option<&mixed::RecoveredMixedPublication<'_, '_>>,
+        #[cfg(test)] recovered: Option<&mixed::RecoveredMixedPublication<'_, '_>>,
+        standalone: Option<&standalone::PublicationWitness<'_, '_>>,
     ) -> Result<Vec<PublishOutcome>> {
         let first = requested.plan().members()[0].intent();
         let tr = self.db.create_trx()?;
@@ -487,12 +514,19 @@ impl ManagedCatalog {
         if tr.get(&key, false).await?.is_some() {
             return group.replay_at(&tr).await;
         }
-        if let Some(witness) = recovered {
-            witness.require_at(&tr, &requested).await?;
-        } else if mixed {
-            mixed::require_publication_writer_at(&tr, &requested).await?;
+        if let Some(witness) = standalone {
+            witness.require_at(&tr, &requested, &group.proof).await?;
         } else {
-            Self::require_deferred_shared_attempt_at(&tr, &requested).await?;
+            #[cfg(not(test))]
+            return Err(corrupt());
+            #[cfg(test)]
+            if let Some(witness) = recovered {
+                witness.require_at(&tr, &requested).await?;
+            } else if mixed {
+                mixed::require_publication_writer_at(&tr, &requested).await?;
+            } else {
+                Self::require_deferred_shared_attempt_at(&tr, &requested).await?;
+            }
         }
         let placement = control::verified_placement(&tr, first.volume_id)
             .await?
@@ -593,7 +627,11 @@ impl ManagedCatalog {
         // Read-your-writes verifies the entire visible group, exact proof and
         // original receipts before the one atomic FDB commit.
         group.require_published(&tr).await?;
+        #[cfg(test)]
         if let Some(witness) = recovered {
+            witness.check()?;
+        }
+        if let Some(witness) = standalone {
             witness.check()?;
         }
         tr.commit().await.map_err(foundationdb::FdbError::from)?;

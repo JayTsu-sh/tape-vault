@@ -359,13 +359,13 @@ impl crate::scsi::transport::ScsiTransport for DeferredSharedIssueGuard<'_> {
 
 /// The shared barrier's inner PR/position reads may not absorb a new
 /// device epoch or medium token. Each individual CDB preserves the witness.
-#[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+#[cfg(feature = "fdb")]
 struct SharedBarrierReadGuard<'a> {
     device: &'a dyn crate::scsi::transport::ScsiTransport,
     witness: &'a SharedBodyEnd,
 }
 
-#[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+#[cfg(feature = "fdb")]
 impl crate::scsi::transport::ScsiTransport for SharedBarrierReadGuard<'_> {
     crate::scsi::transport::forward_fc_path!(device);
     fn execute_no_data(&self, _: &[u8], _: u32) -> Result<crate::scsi::device::ScsiResult> {
@@ -2119,11 +2119,35 @@ impl<'a> LtfsVolume<'a> {
         Ok(())
     }
 
+    /// A paged cohort needs the exact fixed group and original lane before
+    /// any constituent body can be issued.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn begin_paged_fixed_group(&mut self) -> Result<()> {
+        self.begin_deferred_fixed_group()?;
+        if self.deferred_fixed_group.is_none() {
+            return Err(TapeError::ReadIntegrity("分页正文组不能建立固定写入通道"));
+        }
+        Ok(())
+    }
+
     /// Recheck the actual device once at the group boundary before returning
     /// to variable mode; the original WFM0 protocol still independently
     /// checks the physical end and holder before publishing any member.
     #[cfg(feature = "fdb")]
     pub(crate) fn finish_deferred_fixed_group(&mut self) -> Result<()> {
+        self.finish_deferred_fixed_group_inner().map(|_| ())
+    }
+
+    /// Preserve the final exact fixed-group execution witness for a paged
+    /// original. Its multi-transaction staging must not rebase the channel.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn finish_paged_fixed_group(&mut self) -> Result<SharedBodyEnd> {
+        self.finish_deferred_fixed_group_inner()?
+            .ok_or(TapeError::ReadIntegrity("分页正文组缺少原固定写入证明"))
+    }
+
+    #[cfg(feature = "fdb")]
+    fn finish_deferred_fixed_group_inner(&mut self) -> Result<Option<SharedBodyEnd>> {
         if let Some(mut group) = self.deferred_fixed_group.take() {
             group.check(self.device)?;
             if group.end != self.p1_write_head || self.reservation_guard != Some(group.reservation)
@@ -2140,8 +2164,16 @@ impl<'a> LtfsVolume<'a> {
             group.check(self.device)?;
             self.drive.deferred_position(1, group.end)?;
             group.check(self.device)?;
+            return Ok(Some(SharedBodyEnd {
+                reservation: group.reservation,
+                end_block: group.end,
+                session: Some(group.epoch),
+                medium: group.medium,
+                execution: Some(group.execution),
+                guarded_handle: Some(group.handle),
+            }));
         }
-        Ok(())
+        Ok(None)
     }
 
     #[cfg(feature = "fdb")]
@@ -2292,6 +2324,25 @@ impl<'a> LtfsVolume<'a> {
             return Err(TapeError::ReadIntegrity("分页正文原屏障实际末块改变"));
         }
         witness.check_original(self.device)
+    }
+
+    /// Expose the exact registered original's transport only while the same
+    /// physical group and working view remain continuously authenticated.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn registered_paged_publication_device(
+        &self,
+        source: [u8; 32],
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) -> Result<(&'a dyn crate::scsi::transport::ScsiTransport, SharedBodyEnd)> {
+        self.require_deferred_pending()?;
+        let state = self
+            .deferred_recovery
+            .as_ref()
+            .expect("verified pending state");
+        if state.group_count != 1 || !state.continuous || state.source_proof != source {
+            return Err(TapeError::ReadIntegrity("分页发布原正文组证明不同"));
+        }
+        Ok((self.device, self.paged_registration_witness(reservation)?))
     }
 
     /// Keep the proven original tail in its continuous device session after
@@ -2535,13 +2586,13 @@ impl<'a> LtfsVolume<'a> {
         response.require_good()
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     fn persist_shared_body_append(&mut self, witness: &mut SharedBodyEnd) -> Result<()> {
         self.require_deferred_append_writable(witness.reservation)?;
         self.persist_verified_shared_body(witness)
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     fn persist_verified_shared_body(&mut self, witness: &mut SharedBodyEnd) -> Result<()> {
         if !self.dirty
             || self.reservation_guard != Some(witness.reservation)
@@ -5786,7 +5837,7 @@ impl<'a> LtfsVolume<'a> {
         result
     }
 
-    #[cfg(all(feature = "fdb", test))]
+    #[cfg(feature = "fdb")]
     fn mixed_issue_metadata(time: &str) -> Result<FileMetadata> {
         super::index::MetadataChange {
             modify_time: Some(time.to_owned()),
@@ -5806,7 +5857,7 @@ impl<'a> LtfsVolume<'a> {
         })
     }
 
-    #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
+    #[cfg(feature = "fdb")]
     fn write_verified_shared_body(
         &mut self,
         packed: &crate::managed_catalog::shared_records::PackedSharedRecords,
@@ -5893,11 +5944,30 @@ impl<'a> LtfsVolume<'a> {
         Ok(guard)
     }
 
-    #[cfg(all(feature = "fdb", test))]
+    #[cfg(feature = "fdb")]
+    pub(crate) fn require_shared_clean_baseline(
+        &self,
+        guard: &DeferredSharedIssueGuard<'_>,
+    ) -> Result<()> {
+        guard.check()?;
+        if !std::ptr::eq(self.device, guard.device)
+            || self.guarded_baseline != Some(guard.handle)
+            || self.dirty
+            || self.deferred_recovery.is_some()
+            || self.deferred_fixed_group.is_some()
+        {
+            return Err(TapeError::ReadIntegrity("共享原健康执行通道不同"));
+        }
+        self.ensure_writable()
+    }
+
+    #[cfg(feature = "fdb")]
     pub(crate) fn append_deferred_shared_records(
         &mut self,
         issued: crate::managed_catalog::shared_records::IssuedSharedRecords<'_>,
         guard: &DeferredSharedIssueGuard<'_>,
+        time: &str,
+        reuse_clean_baseline: bool,
     ) -> Result<SharedBodyEnd> {
         use crate::managed_catalog::ActiveIndexIdentity;
         let packed = issued.packed();
@@ -5916,34 +5986,38 @@ impl<'a> LtfsVolume<'a> {
             }
             crate::scsi::reservation::verify_holder_without_ua_retry(guard, plan.reservation())?;
             let drive = TapeDrive::new(guard);
-            let label = read_label_only(guard)?;
-            if label.volume_uuid != self.label.volume_uuid
-                || label.blocksize != self.label.blocksize
-                || label.data_partition != self.label.data_partition
-            {
-                return Err(TapeError::ReadIntegrity("延迟共享实际介质标签不同"));
-            }
-            let base = self.committed_construct;
-            if base.incremental {
-                recovery::verified_materialized_dp_index(
-                    &drive,
-                    &self.label,
-                    base.location,
-                    base.generation,
-                    base.sha256,
-                    true,
-                    &RecoveryBudget::default(),
-                )?;
+            if reuse_clean_baseline {
+                self.require_shared_clean_baseline(guard)?;
             } else {
-                recovery::scan_verified_full_dp_index(
-                    &drive,
-                    &self.label,
-                    base.location,
-                    base.generation,
-                    base.sha256,
-                    &RecoveryBudget::default(),
-                    |_| Ok(()),
-                )?;
+                let label = read_label_only(guard)?;
+                if label.volume_uuid != self.label.volume_uuid
+                    || label.blocksize != self.label.blocksize
+                    || label.data_partition != self.label.data_partition
+                {
+                    return Err(TapeError::ReadIntegrity("延迟共享实际介质标签不同"));
+                }
+                let base = self.committed_construct;
+                if base.incremental {
+                    recovery::verified_materialized_dp_index(
+                        &drive,
+                        &self.label,
+                        base.location,
+                        base.generation,
+                        base.sha256,
+                        true,
+                        &RecoveryBudget::default(),
+                    )?;
+                } else {
+                    recovery::scan_verified_full_dp_index(
+                        &drive,
+                        &self.label,
+                        base.location,
+                        base.generation,
+                        base.sha256,
+                        &RecoveryBudget::default(),
+                        |_| Ok(()),
+                    )?;
+                }
             }
             crate::scsi::reservation::verify_holder_without_ua_retry(guard, plan.reservation())?;
             drive.deferred_locate(1, None)?;
@@ -5957,7 +6031,12 @@ impl<'a> LtfsVolume<'a> {
                 execution: Some(guard.execution),
                 guarded_handle: Some(guard.handle),
             };
-            self.write_verified_shared_body(packed, witness, None, Self::persist_shared_body_append)
+            self.write_verified_shared_body(
+                packed,
+                witness,
+                Some(&Self::mixed_issue_metadata(time)?),
+                Self::persist_shared_body_append,
+            )
         })();
         if let Err(error) = &result {
             self.freeze_after_commit_failure("deferred_shared_records", error);
@@ -6027,7 +6106,7 @@ impl<'a> LtfsVolume<'a> {
 
     /// Verify every original shared physical record, including padding, once
     /// under a fresh pinned successor. No body command is reissued.
-    #[cfg(all(feature = "fdb", test))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn verify_shared_checkpoint_body(
         &self,
         plan: &crate::managed_catalog::shared_records::SharedRecordPlan,
@@ -6049,7 +6128,7 @@ impl<'a> LtfsVolume<'a> {
         self.verify_combined_checkpoint_body(plan, proof, eod, Some((start, ordinary)), None, None)
     }
 
-    #[cfg(all(feature = "fdb", test))]
+    #[cfg(feature = "fdb")]
     fn verify_combined_checkpoint_body(
         &self,
         plan: &crate::managed_catalog::shared_records::SharedRecordPlan,
@@ -6297,7 +6376,7 @@ impl<'a> LtfsVolume<'a> {
     /// Rebuild only the original unregistered working directory from its
     /// sealed issue time and verified physical hashes. The caller must renew
     /// FDB authority before allowing the original WFM0 on its strict transport.
-    #[cfg(all(feature = "fdb", test))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn restore_unregistered_mixed_body(
         &mut self,
         plan: &crate::managed_catalog::shared_records::SharedRecordPlan,
@@ -6392,7 +6471,7 @@ impl<'a> LtfsVolume<'a> {
         Ok(witness)
     }
 
-    #[cfg(all(feature = "fdb", test))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn persist_unregistered_mixed_body(
         &mut self,
         witness: &mut SharedBodyEnd,
@@ -6401,7 +6480,7 @@ impl<'a> LtfsVolume<'a> {
         self.verify_mixed_shared_body_end(witness)
     }
 
-    #[cfg(all(feature = "fdb", test))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn restore_verified_shared_checkpoint(
         &mut self,
         plan: &crate::managed_catalog::shared_records::SharedRecordPlan,
@@ -6441,7 +6520,7 @@ impl<'a> LtfsVolume<'a> {
         )
     }
 
-    #[cfg(all(feature = "fdb", test))]
+    #[cfg(feature = "fdb")]
     fn restore_verified_combined_checkpoint(
         &mut self,
         plan: &crate::managed_catalog::shared_records::SharedRecordPlan,
@@ -6603,7 +6682,7 @@ impl<'a> LtfsVolume<'a> {
         witness.check_original(self.device)
     }
 
-    #[cfg(all(feature = "fdb", test))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn shared_checkpoint_issue_guard(
         &self,
         prepared: &PreparedDeferredCheckpoint,
@@ -6626,7 +6705,7 @@ impl<'a> LtfsVolume<'a> {
         Ok(guard)
     }
 
-    #[cfg(all(feature = "fdb", test))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn recover_verified_shared_checkpoint(
         &mut self,
         recorded: &crate::managed_catalog::RecordedDeferredCheckpoint,
@@ -6642,7 +6721,7 @@ impl<'a> LtfsVolume<'a> {
         self.recover_completed_deferred_checkpoint(recorded)
     }
 
-    #[cfg(all(feature = "fdb", test))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn shared_verified_checkpoint_witness(
         &self,
         verified: &VerifiedDeferredCheckpoint,
@@ -6674,7 +6753,7 @@ impl<'a> LtfsVolume<'a> {
 
     /// Shared forced settlement requires positive current VCR and both VCI
     /// values, even on a transport where ordinary maintenance allows absent MAM.
-    #[cfg(all(feature = "fdb", test))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn verify_shared_checkpoint_vci(
         &self,
         plan: &DeferredCheckpointDescription,
@@ -6773,7 +6852,7 @@ impl<'a> LtfsVolume<'a> {
 
     /// Validate the exact body-only witness immediately before its immutable
     /// FDB registration. No index or mutating command is issued here.
-    #[cfg(all(feature = "fdb", test))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn verify_deferred_shared_body_end(
         &self,
         end: &mut SharedBodyEnd,
@@ -6781,7 +6860,7 @@ impl<'a> LtfsVolume<'a> {
         self.verify_mixed_shared_body_end(end)
     }
 
-    #[cfg(all(feature = "fdb", test))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn require_mixed_shared_body_witness(&self, end: &SharedBodyEnd) -> Result<()> {
         // At registration boundaries, recheck the live grant without sending
         // PR or any other CDB. The original lane remains pinned by the caller.
@@ -6789,7 +6868,7 @@ impl<'a> LtfsVolume<'a> {
         end.check(self.device)
     }
 
-    #[cfg(all(feature = "fdb", test))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn verify_mixed_shared_body_end(&self, end: &mut SharedBodyEnd) -> Result<[u8; 32]> {
         end.check(self.device)?;
         let _lane = self.device.pin_guarded_lane(end.guarded_handle)?;

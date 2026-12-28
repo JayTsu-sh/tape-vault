@@ -2073,6 +2073,7 @@ impl ManagedCatalog {
             volume,
             members,
             DeferredManifestFormat::PagedRegistration,
+            None,
             Some(stop_after),
             None,
         )
@@ -2090,6 +2091,7 @@ impl ManagedCatalog {
             volume,
             members,
             DeferredManifestFormat::PagedRegistration,
+            None,
             None,
             Some(hook),
         )
@@ -2124,6 +2126,7 @@ impl ManagedCatalog {
             volume,
             members,
             format,
+            None,
             #[cfg(test)]
             None,
             #[cfg(test)]
@@ -2132,11 +2135,57 @@ impl ManagedCatalog {
         .await
     }
 
+    /// Register and publish one complete original paged group on the worker's
+    /// still-held physical append channel. No canonical/index writes occur.
+    pub(crate) async fn register_and_publish_finished_paged_group(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        members: &[PreparedDeferredMember],
+        witness: crate::ltfs::volume::SharedBodyEnd,
+    ) -> crate::error::Result<Vec<PublishOutcome>> {
+        let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
+        let first = members
+            .first()
+            .ok_or_else(|| catalog(CatalogError::Incomplete))?;
+        self.register_deferred_group_inner(
+            volume,
+            members,
+            DeferredManifestFormat::PagedRegistration,
+            Some(witness),
+            #[cfg(test)]
+            None,
+            #[cfg(test)]
+            None,
+        )
+        .await?;
+        let refs = members
+            .iter()
+            .map(|member| (&member.evidence, &member.debt))
+            .collect::<Vec<_>>();
+        let source = ordered_source_proof(&refs).map_err(catalog)?;
+        let admission = &first.evidence.admission;
+        let (device, witness) =
+            volume.registered_paged_publication_device(source, admission.reservation)?;
+        let lane =
+            directory_overlay::TypedPublicationLane::capture(device, source).map_err(catalog)?;
+        volume.require_paged_registration_witness(&witness)?;
+        self.publish_typed_deferred_group(
+            &admission.original,
+            admission.route,
+            admission.original.owner_epoch,
+            admission.reservation,
+            &lane,
+        )
+        .await
+        .map_err(catalog)
+    }
+
     async fn register_deferred_group_inner(
         &self,
         volume: &mut LtfsVolume<'_>,
         members: &[PreparedDeferredMember],
         format: DeferredManifestFormat,
+        finished_witness: Option<crate::ltfs::volume::SharedBodyEnd>,
         #[cfg(test)] stop_after: Option<usize>,
         #[cfg(test)] after_stage: Option<&(dyn Fn() -> crate::error::Result<()> + Sync)>,
     ) -> crate::error::Result<()> {
@@ -2199,12 +2248,22 @@ impl ManagedCatalog {
                 .iter()
                 .map(|(evidence, _)| &evidence.admission)
                 .collect::<Vec<_>>();
-            let mut witness = first
-                .evidence
-                .admission
-                .paged_visibility
-                .then(|| volume.paged_body_end_witness(reservation, end))
-                .transpose()?;
+            let mut witness = if let Some(witness) = finished_witness {
+                if !first.evidence.admission.paged_visibility {
+                    return Err(catalog(CatalogError::Invalid(
+                        "原固定写入证明须绑定分页准入",
+                    )));
+                }
+                volume.require_paged_registration_witness(&witness)?;
+                Some(witness)
+            } else {
+                first
+                    .evidence
+                    .admission
+                    .paged_visibility
+                    .then(|| volume.paged_body_end_witness(reservation, end))
+                    .transpose()?
+            };
             for member in members {
                 if member.evidence.receipt.size > MAX_UPLOAD_DIGEST_BYTES {
                     let source = DeferredBodySource::from_evidence(&member.evidence, &member.debt)

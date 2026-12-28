@@ -43,6 +43,8 @@ mod unassign;
 mod validate;
 
 mod writing;
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) use writing::fixture_paged_worker_cohort;
 
 pub(super) fn scope(library: &str, drive: &str) -> Result<String> {
     if [library, drive].iter().any(|id| {
@@ -253,6 +255,10 @@ struct ActiveDrive {
     deferred_session: Option<Box<crate::ltfs::volume::DeferredVolumeSession>>,
     #[cfg(feature = "fdb")]
     pending_deferred_volume: Option<uuid::Uuid>,
+    // Shared physical records require qualification of terminal maintenance
+    // and SG recovery in addition to the normal deferred execution guard.
+    #[cfg(feature = "fdb")]
+    shared_records_qualified: bool,
     #[cfg(feature = "fdb")]
     range_predecessor: Option<reservation::ReservationKey>,
     #[cfg(feature = "fdb")]
@@ -603,6 +609,8 @@ impl Worker {
             deferred_session: None,
             #[cfg(feature = "fdb")]
             pending_deferred_volume: None,
+            #[cfg(feature = "fdb")]
+            shared_records_qualified: false,
             #[cfg(feature = "fdb")]
             range_predecessor: None,
             #[cfg(feature = "fdb")]
@@ -5687,3 +5695,8 @@ pub(crate) async fn fixture_http_deferred_singleton(
 mod replica_fixture;
 #[cfg(all(test, feature = "fdb"))]
 pub(crate) use replica_fixture::fixture_multi_drive_http;
+
+#[cfg(all(test, feature = "fdb"))]
+mod shared_actor_fixture;
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) use shared_actor_fixture::fixture_queued_shared_actor;

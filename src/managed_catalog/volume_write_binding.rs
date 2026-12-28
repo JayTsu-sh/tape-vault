@@ -462,7 +462,6 @@ pub(super) async fn plan_space_debit_bytes(
 
 /// Only the isolated deferred-shared fixture's exact never-issued group
 /// cancellation may restore its single original physical debit.
-#[cfg(test)]
 pub(super) async fn refund_unissued_shared_space_at(
     tr: &Transaction,
     intent: &ActiveFileIntent,

@@ -8,7 +8,7 @@
 mod deferred_checkpoint;
 mod deferred_debt;
 mod mixed;
-#[cfg(test)]
+mod standalone;
 pub(in crate::managed_catalog) use deferred_checkpoint::SharedCheckpointTransport;
 pub(in crate::managed_catalog) use deferred_checkpoint::shared_history_description_at;
 #[cfg(test)]
@@ -668,11 +668,10 @@ impl PendingSharedRecords {
 }
 
 /// Immutable deferred shared reservation and record proofs. The normal build
-/// decodes original evidence; the experimental producer is still test-only.
+/// decodes original evidence; automatic producer selection remains unqualified.
 pub(crate) struct DeferredSharedReservation(PendingSharedRecords);
 
 impl DeferredSharedReservation {
-    #[cfg(test)]
     fn new(packed: &PackedSharedRecords) -> Result<Self> {
         let pending = PendingSharedRecords {
             plan: packed.plan.clone(),
@@ -845,6 +844,7 @@ impl SharedBodyPhase {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PendingSharedRecovery {
+    pub(crate) namespace: Uuid,
     pub(crate) group: Uuid,
     pub(crate) mixed: bool,
     pub(crate) phase: SharedBodyPhase,
@@ -893,9 +893,11 @@ pub(super) async fn classify_pending_at(
     } else {
         require_no_live_frontier_at(tr, namespace, volume).await?;
         pending.0.require_original_claims(tr).await?;
-        if issue.as_deref().is_some_and(|raw| {
-            raw.len() != 68 || !raw.starts_with(b"SDI1") || raw[4..36] != pending.fingerprint()
-        }) || tr.get(&pending.0.execution_key(), false).await?.is_some()
+        standalone::require_no_suffix_at(tr, &pending).await?;
+        if issue
+            .as_deref()
+            .is_some_and(|raw| standalone::issue_time(&pending, raw).is_err())
+            || tr.get(&pending.0.execution_key(), false).await?.is_some()
         {
             return Err(corrupt());
         }
@@ -972,6 +974,7 @@ pub(super) async fn classify_pending_at(
         _ => return Err(corrupt()),
     };
     Ok(PendingSharedRecovery {
+        namespace,
         group: pending.plan().group(),
         mixed,
         phase,
@@ -1117,7 +1120,31 @@ impl ManagedCatalog {
             .await
     }
 
-    #[cfg(test)]
+    /// Retain the qualified original clean lane through reservation and issue.
+    pub(crate) async fn reserve_deferred_shared_records_on_lane<'device>(
+        &self,
+        volume: &mut LtfsVolume<'device>,
+        packed: &PackedSharedRecords,
+    ) -> TapeResult<crate::ltfs::volume::DeferredSharedIssueGuard<'device>> {
+        let guard = volume.deferred_shared_issue_guard()?;
+        self.reserve_deferred_shared_records_with_guard(volume, packed, &guard)
+            .await?;
+        Ok(guard)
+    }
+
+    /// The actor captures this exact guard before packing or other work that
+    /// can span asynchronous preparation. Never rebase the clean channel.
+    pub(crate) async fn reserve_deferred_shared_records_with_guard(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        packed: &PackedSharedRecords,
+        guard: &crate::ltfs::volume::DeferredSharedIssueGuard<'_>,
+    ) -> TapeResult<()> {
+        volume.require_shared_clean_baseline(guard)?;
+        self.reserve_deferred_shared_records(volume, packed).await?;
+        guard.check()
+    }
+
     pub(crate) async fn reserve_deferred_shared_records(
         &self,
         volume: &mut LtfsVolume<'_>,
@@ -1163,7 +1190,6 @@ impl ManagedCatalog {
         .map_err(|error| TapeError::Catalog(error.to_string()))
     }
 
-    #[cfg(test)]
     pub(crate) async fn pending_deferred_shared_records(
         &self,
         serial: &str,
@@ -1204,7 +1230,6 @@ impl ManagedCatalog {
         Ok(Some(pending))
     }
 
-    #[cfg(test)]
     async fn require_deferred_shared_attempt_at(
         tr: &Transaction,
         pending: &DeferredSharedReservation,
@@ -1254,7 +1279,6 @@ impl ManagedCatalog {
 
     /// Cancel only the exact still-unissued original group. The issue and
     /// cancellation transactions conflict on the same pending and phase keys.
-    #[cfg(test)]
     pub(crate) async fn cancel_deferred_shared_records(
         &self,
         packed: &PackedSharedRecords,
@@ -1274,6 +1298,7 @@ impl ManagedCatalog {
             return Ok(());
         }
         Self::require_deferred_shared_attempt_at(&tr, &pending).await?;
+        standalone::require_body_only_at(&tr, &pending).await?;
         deferred_debt::Debt::require_absent_at(&tr, &pending).await?;
         if tr
             .get(&pending.phase_key(b"issued/"), false)
@@ -1320,14 +1345,15 @@ impl ManagedCatalog {
         Ok(())
     }
 
-    #[cfg(test)]
     async fn issue_deferred_shared_record(
         &self,
         pending: &DeferredSharedReservation,
-        guard: [u8; 32],
+        guard: &crate::ltfs::volume::DeferredSharedIssueGuard<'_>,
     ) -> Result<Vec<u8>> {
         let tr = self.db.create_trx()?;
         Self::require_deferred_shared_attempt_at(&tr, pending).await?;
+        standalone::require_body_only_at(&tr, pending).await?;
+        standalone::require_default_members_at(&tr, pending).await?;
         deferred_debt::Debt::require_absent_at(&tr, pending).await?;
         let issued = pending.phase_key(b"issued/");
         if tr.get(&issued, false).await?.is_some()
@@ -1335,7 +1361,12 @@ impl ManagedCatalog {
         {
             return Err(CatalogError::PoolBusy);
         }
-        let value = [b"SDI1".as_slice(), &pending.fingerprint(), &guard].concat();
+        let value = standalone::issue_value(
+            pending,
+            guard.fingerprint(),
+            &crate::ltfs::label::ltfs_time_now(),
+        );
+        guard.check().map_err(|_| CatalogError::OwnerFenced)?;
         tr.set(&issued, &value);
         tr.commit().await.map_err(foundationdb::FdbError::from)?;
         Ok(value)
@@ -1351,7 +1382,7 @@ impl ManagedCatalog {
         let catalog = |error: CatalogError| TapeError::Catalog(error.to_string());
         let pending = DeferredSharedReservation::new(packed).map_err(catalog)?;
         let guard = volume.deferred_shared_issue_guard()?;
-        self.issue_deferred_shared_record(&pending, guard.fingerprint())
+        self.issue_deferred_shared_record(&pending, &guard)
             .await
             .map_err(catalog)?;
         Ok(())
@@ -1365,8 +1396,9 @@ impl ManagedCatalog {
         volume: &mut LtfsVolume<'_>,
         packed: &PackedSharedRecords,
     ) -> TapeResult<DeferredSharedBodyProof> {
-        self.fixture_append_deferred_shared_after_issue(volume, packed, || {})
+        self.append_standalone_body(volume, packed, None, || {})
             .await
+            .map(|(proof, _)| proof)
     }
 
     #[cfg(test)]
@@ -1376,26 +1408,58 @@ impl ManagedCatalog {
         packed: &PackedSharedRecords,
         after_issue: impl FnOnce(),
     ) -> TapeResult<DeferredSharedBodyProof> {
+        self.append_standalone_body(volume, packed, None, after_issue)
+            .await
+            .map(|(proof, _)| proof)
+    }
+
+    async fn append_standalone_body(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        packed: &PackedSharedRecords,
+        verified_lane: Option<&crate::ltfs::volume::DeferredSharedIssueGuard<'_>>,
+        after_issue: impl FnOnce(),
+    ) -> TapeResult<(DeferredSharedBodyProof, crate::ltfs::volume::SharedBodyEnd)> {
         let catalog = |error: CatalogError| TapeError::Catalog(error.to_string());
         volume.require_deferred_shared_execution_capability()?;
         let pending = DeferredSharedReservation::new(packed).map_err(catalog)?;
         let result = async {
-            let guard = volume.deferred_shared_issue_guard()?;
+            let fallback;
+            let guard = match verified_lane {
+                Some(guard) => {
+                    volume.require_shared_clean_baseline(guard)?;
+                    guard
+                }
+                None => {
+                    fallback = volume.deferred_shared_issue_guard()?;
+                    &fallback
+                }
+            };
             let value = self
-                .issue_deferred_shared_record(&pending, guard.fingerprint())
+                .issue_deferred_shared_record(&pending, guard)
                 .await
                 .map_err(catalog)?;
             after_issue();
             let issued = pending.phase_key(b"issued/");
             let body = pending.phase_key(b"body/");
-            let mut end =
-                volume.append_deferred_shared_records(IssuedSharedRecords(packed), &guard)?;
+            let mut end = volume.append_deferred_shared_records(
+                IssuedSharedRecords(packed),
+                guard,
+                standalone::issue_time(&pending, &value).map_err(catalog)?,
+                verified_lane.is_some(),
+            )?;
             let tr = self
                 .db
                 .create_trx()
                 .map_err(CatalogError::from)
                 .map_err(catalog)?;
             Self::require_deferred_shared_attempt_at(&tr, &pending)
+                .await
+                .map_err(catalog)?;
+            standalone::require_body_only_at(&tr, &pending)
+                .await
+                .map_err(catalog)?;
+            standalone::require_default_members_at(&tr, &pending)
                 .await
                 .map_err(catalog)?;
             if tr
@@ -1427,6 +1491,10 @@ impl ManagedCatalog {
                 volume.staged_index(),
             )
             .map_err(catalog)?;
+            debt.require_mixed_issue_time(
+                standalone::issue_time(&pending, &value).map_err(catalog)?,
+            )
+            .map_err(catalog)?;
             proof.debt = debt.fingerprint();
             debt.store_at(&tr, &pending).await.map_err(catalog)?;
             tr.set(&body, &proof.encode());
@@ -1437,7 +1505,7 @@ impl ManagedCatalog {
                 .map_err(CatalogError::from)
                 .map_err(catalog)?;
             volume.require_mixed_shared_body_witness(&end)?;
-            Ok(proof)
+            Ok((proof, end))
         }
         .await;
         volume.retain_deferred_body_attempt(pending.plan().reservation());
@@ -1460,12 +1528,7 @@ impl ManagedCatalog {
             .get(&pending.phase_key(b"issued/"), false)
             .await?
             .ok_or(CatalogError::Incomplete)?;
-        if issued.len() != 68
-            || !issued.starts_with(b"SDI1")
-            || issued[4..36] != pending.fingerprint()
-        {
-            return Err(CatalogError::PoolBusy);
-        }
+        standalone::issue_time(&pending, &issued)?;
         let proof = DeferredSharedBodyProof::decode(&pending, &issued, &raw)?;
         deferred_debt::Debt::load_at(&tr, &pending, &proof).await?;
         Ok(Some(proof))
@@ -1494,7 +1557,6 @@ impl ManagedCatalog {
             .replay(&pending, base)
     }
 
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
     async fn reserve_shared_records_inner(
         &self,
         pending: &PendingSharedRecords,
@@ -1531,6 +1593,12 @@ impl ManagedCatalog {
             if tr.get(key, false).await?.is_some() {
                 return Err(CatalogError::PoolBusy);
             }
+        }
+        if value.starts_with(b"SRD1") {
+            let deferred = DeferredSharedReservation::decode(value)?;
+            standalone::require_body_only_at(&tr, &deferred).await?;
+            standalone::require_default_members_at(&tr, &deferred).await?;
+            deferred_debt::Debt::require_absent_at(&tr, &deferred).await?;
         }
         let key = pending.key();
         let rows = read_page(&tr, &volume_prefix(first), None, 2, false).await?;
