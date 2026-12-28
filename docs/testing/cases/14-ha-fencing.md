@@ -157,7 +157,7 @@
 |---|---|
 |需求 / 场景|[F20-006](../specs/functional-specification.md#f20-006) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G0 · R2 · 通用 · 人工|
+|选测|G0 · R3 · 通用 · 人工|
 |必要验证层|T4|
 |T4 取证|真实持久性与冷读路径，核实际写屏障、复读长度和摘要|
 |故障时点|连续观测|
@@ -675,10 +675,11 @@
 |---|---|
 |需求 / 场景|[F16-001](../specs/functional-specification.md#f16-001) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G2 · R0 · 通用 · 半自动|
+|选测|G2 · R3 · 双驱及以上 · 半自动|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
+|操作限制|仅注入隔离模拟或虚拟节点，最少两台独立驱动器；网络隔离或停机须单独获得故障注入授权，按层保留两驱对照证据。|
 |故障时点|连续观测|
 |测试目的|验证业务口故障不扩散到控制及设备|
 |优先级 / 准入|P1 · VIP 入口|
@@ -1074,10 +1075,11 @@
 |---|---|
 |需求 / 场景|[F16-003](../specs/functional-specification.md#f16-003) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G3 · R0 · 通用 · 半自动|
+|选测|G3 · R3 · 双驱及以上 · 半自动|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
+|操作限制|仅注入隔离模拟或虚拟节点，最少两台独立驱动器；网络隔离或停机须单独获得故障注入授权，按层保留两驱对照证据。|
 |故障时点|连续观测|
 |测试目的|验证入口和 Leader 同机失效时健康驱动保持服务|
 |优先级 / 准入|P0 · 组合故障|

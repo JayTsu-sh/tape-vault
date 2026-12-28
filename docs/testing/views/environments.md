@@ -2,7 +2,7 @@
 
 [测试入口](../README.md) · [设计规范](../test-design.md) · 自动生成，请修改对应来源。
 
-去重主场景 621 个 / 分层执行项 1134 行 · 跨层场景 456 个
+去重主场景 624 个 / 分层执行项 1139 行 · 跨层场景 458 个
 
 ## T0 · 61 条
 
@@ -70,7 +70,7 @@
 |[FT-SEC-05](../cases/18-security.md#ft-sec-05)|扩展属性超限与原值保护|功能、边界、输入安全|P1 / G2|T0|通用|R0|
 |[FT-POOL-10](../cases/05-pool-media.md#ft-pool-10)|介质过滤与容量告警策略边界|功能、边界|P1 / G2|T0 T1|通用|R1|
 
-## T1 · 252 条
+## T1 · 253 条
 
 |用例|场景|属性|优先级 / 选测|必要层|拓扑|风险|
 |---|---|---|---|---|---|---|
@@ -102,6 +102,7 @@
 |[HA-REC-04](../cases/12-capacity-reclaim.md#ha-rec-04)|迁移子上传自动后继上限|可靠性、边界|P1 / G2|T1 T2 T4|双驱及以上|R4|
 |[HA-HIST-01](../cases/12-capacity-reclaim.md#ha-hist-01)|长链断点时接管保留源卷|可靠性、恢复|P0 / G2|T1 T2|双驱及以上|R4|
 |[HA-HIST-02](../cases/12-capacity-reclaim.md#ha-hist-02)|退休源引用前跨域增加引用|可靠性、恢复|P0 / G2|T1 T2|双驱及以上|R4|
+|[HA-IE-10](../cases/06-media-movement.md#ha-ie-10)|共享 I/E 批次提交未知后继续原队列|可靠性|P1 / G1|T1 T2|受控共享槽|R3|
 |[FT-IE-09](../cases/06-media-movement.md#ft-ie-09)|共享 I/E · 取消与过期|功能、共享槽|P0 / G2|T1 T2|受控共享槽|R3|
 |[FT-IE-10](../cases/06-media-movement.md#ft-ie-10)|共享 I/E · 幂等|功能、共享槽|P0 / G2|T1 T4|受控共享槽|R3|
 |[FT-EE-01](../cases/10-ltfs.md#ft-ee-01)|EE 历史卷默认导入|功能、兼容|P0 / G1|T1 T4|外部互通|R3|
@@ -212,11 +213,8 @@
 |[FT-IDX-01](../cases/10-ltfs.md#ft-idx-01)|连续追加与增量索引位置|功能|P0 / G1|T1 T4|通用|R2|
 |[FT-IDX-02](../cases/10-ltfs.md#ft-idx-02)|后台同步与前台排队|功能、并发|P0 / G1|T1 T4|通用|R2|
 |[FT-IDX-03](../cases/10-ltfs.md#ft-idx-03)|同步后重复释放|功能、可靠性|P0 / G1|T1 T4|通用|R2|
-|[FT-IDX-04](../cases/10-ltfs.md#ft-idx-04)|单卷释放的双分区证明|功能|P0 / G1|T1 T4|通用|R2|
-|[FT-IDX-05](../cases/10-ltfs.md#ft-idx-05)|整库排空后的同步范围|功能|P0 / G1|T1 T4|通用|R2|
 |[FT-IDX-06](../cases/10-ltfs.md#ft-idx-06)|收尾空间不足|功能|P0 / G1|T1 T4|通用|R2|
 |[FT-IDX-07](../cases/10-ltfs.md#ft-idx-07)|跨周期完整检查点与冷挂载重放|功能|P0 / G1|T1 T4|通用|R2|
-|[FT-IDX-08](../cases/10-ltfs.md#ft-idx-08)|逻辑停用、原位同步与机械卸载边界|功能、边界|P0 / G1|T1 T4|通用|R2|
 |[FT-REP-02](../cases/11-replication.md#ft-rep-02)|归档新文件与逐成员独立读取|功能|P0 / G1|T1 T4|通用|R2|
 |[FT-CAP-01](../cases/12-capacity-reclaim.md#ft-cap-01)|最后可用容量并发预约|功能、并发、边界|P0 / G1|T1 T4|通用|R2|
 |[FT-CAP-02](../cases/12-capacity-reclaim.md#ft-cap-02)|提前 EOM 与短写|功能|P0 / G1|T1 T4|通用|R2|
@@ -236,6 +234,9 @@
 |[HA-ONB-02](../cases/02-library-lifecycle.md#ha-onb-02)|纳管登记期间 Leader 切换|可靠性、业务恢复|P0 / G1|T1 T4|通用|R3|
 |[HA-ONB-04](../cases/02-library-lifecycle.md#ha-onb-04)|纳管响应丢失后找回原结果|可靠性、异常|P0 / G1|T1 T4|通用|R3|
 |[FT-SEQ-01](../cases/07-archive-read.md#ft-seq-01)|召回先到与介质先到|功能、时序|P0 / G1|T1 T2 T4|通用|R3|
+|[FT-IDX-04](../cases/10-ltfs.md#ft-idx-04)|单卷释放的双分区证明|功能|P0 / G1|T1 T4|通用|R3|
+|[FT-IDX-05](../cases/10-ltfs.md#ft-idx-05)|整库排空后的同步范围|功能|P0 / G1|T1 T4|通用|R3|
+|[FT-IDX-08](../cases/10-ltfs.md#ft-idx-08)|逻辑停用、原位同步与机械卸载边界|功能、边界|P0 / G1|T1 T4|通用|R3|
 |[FT-IO-08](../cases/13-scheduling.md#ft-io-08)|排队 GET 与到期释放竞争|功能、并发|P0 / G1|T1 T3 T4|通用|R3|
 |[FT-ONB-10](../cases/02-library-lifecycle.md#ft-onb-10)|新库首次建池与业务闭环|功能|P0 / G1|T1 T4|通用|R4|
 |[FT-ASG-01](../cases/05-pool-media.md#ft-asg-01)|新池选单卷|功能、可靠性|P0 / G1|T1 T4|通用|R4|
@@ -327,7 +328,7 @@
 |[FT-LAG-02](../cases/15-fdb-recovery.md#ft-lag-02)|恢复隔离下误解除保护|功能、边界|P0 / G3|T1 T2|通用|R1|
 |[HA-LAG-03](../cases/15-fdb-recovery.md#ha-lag-03)|旧恢复轮次迟到核验|可靠性、恢复|P0 / G3|T1 T2|通用|R1|
 
-## T2 · 338 条
+## T2 · 340 条
 
 |用例|场景|属性|优先级 / 选测|必要层|拓扑|风险|
 |---|---|---|---|---|---|---|
@@ -383,6 +384,7 @@
 |[HA-DRV-08](../cases/04-drive-changer.md#ha-drv-08)|同节点双 Drive|可靠性、业务恢复|P1 / G2|T2 T4|双驱及以上|R3|
 |[HA-DRV-09](../cases/04-drive-changer.md#ha-drv-09)|不同节点双 Drive|可靠性、业务恢复|P1 / G2|T2 T4|双驱及以上|R3|
 |[HA-DRV-10](../cases/04-drive-changer.md#ha-drv-10)|无可用候选节点|可靠性、业务恢复|P1 / G2|T2 T4|双驱及以上|R3|
+|[HA-VIP-05](../cases/14-ha-fencing.md#ha-vip-05)|VIP 网卡断开|可靠性、围栏与接管|P1 / G2|T2 T3|双驱及以上|R3|
 |[FT-REC-02](../cases/12-capacity-reclaim.md#ft-rec-02)|回收后自动解除归属|功能|P1 / G2|T2 T4|双驱及以上|R4|
 |[HA-REC-04](../cases/12-capacity-reclaim.md#ha-rec-04)|迁移子上传自动后继上限|可靠性、边界|P1 / G2|T1 T2 T4|双驱及以上|R4|
 |[HA-REC-05](../cases/12-capacity-reclaim.md#ha-rec-05)|迁移与源卷回收的分阶段恢复|可靠性、时序|P0 / G2|T2 T4|双驱及以上|R4|
@@ -390,6 +392,9 @@
 |[HA-HIST-02](../cases/12-capacity-reclaim.md#ha-hist-02)|退休源引用前跨域增加引用|可靠性、恢复|P0 / G2|T1 T2|双驱及以上|R4|
 |[HA-COM-03](../cases/14-ha-fencing.md#ha-com-03)|Leader 与 D1 Owner 同节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|双驱及以上|R0|
 |[HA-COM-05](../cases/14-ha-fencing.md#ha-com-05)|双 Drive 同一非 Leader 节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|双驱及以上|R0|
+|[HA-COM-02](../cases/14-ha-fencing.md#ha-com-02)|VIP 与 Leader 同节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|双驱及以上|R3|
+|[FT-EXP-09](../cases/06-media-movement.md#ft-exp-09)|共享 I/E 批次部分完成与原批续排|功能、可靠性|P1 / G1|T2 T4|受控共享槽|R3|
+|[HA-IE-10](../cases/06-media-movement.md#ha-ie-10)|共享 I/E 批次提交未知后继续原队列|可靠性|P1 / G1|T1 T2|受控共享槽|R3|
 |[FT-IE-09](../cases/06-media-movement.md#ft-ie-09)|共享 I/E · 取消与过期|功能、共享槽|P0 / G2|T1 T2|受控共享槽|R3|
 |[HA-IE-04](../cases/06-media-movement.md#ha-ie-04)|共享 I/E · 门周期中断|可靠性、共享槽|P0 / G3|T2 T4|受控共享槽|R3|
 |[HA-IE-06](../cases/06-media-movement.md#ha-ie-06)|共享 I/E · 在位代次变化|可靠性、共享槽|P0 / G3|T2 T4|受控共享槽|R3|
@@ -585,7 +590,6 @@
 |[HA-RAFT-05](../cases/14-ha-fencing.md#ha-raft-05)|单 Follower 故障|可靠性、围栏与接管|P1 / G2|T2 T3|通用|R0|
 |[HA-RAFT-14](../cases/14-ha-fencing.md#ha-raft-14)|区分再均衡与误迁移|可靠性、围栏与接管|P1 / G2|T2 T3|通用|R0|
 |[HA-VIP-02](../cases/14-ha-fencing.md#ha-vip-02)|VIP 正常迁移|可靠性、围栏与接管|P1 / G2|T2 T3|通用|R0|
-|[HA-VIP-05](../cases/14-ha-fencing.md#ha-vip-05)|VIP 网卡断开|可靠性、围栏与接管|P1 / G2|T2 T3|通用|R0|
 |[HA-VIP-06](../cases/14-ha-fencing.md#ha-vip-06)|VIP 网卡恢复|可靠性、围栏与接管|P1 / G2|T2 T3|通用|R0|
 |[HA-VIP-11](../cases/14-ha-fencing.md#ha-vip-11)|ARP 缓存未刷新|可靠性、围栏与接管|P1 / G2|T2 T3|通用|R0|
 |[HA-VIP-13](../cases/14-ha-fencing.md#ha-vip-13)|全部 Drive 故障|可靠性、围栏与接管|P1 / G2|T2 T3|通用|R0|
@@ -647,7 +651,6 @@
 |[FT-FMT-12](../cases/05-pool-media.md#ft-fmt-12)|显式重新格式化|功能、可靠性|P1 / G2|T2 T4|通用|R4|
 |[FT-FMT-14](../cases/05-pool-media.md#ft-fmt-14)|追加模式格式化许可|功能、可靠性|P1 / G2|T2 T4|通用|R4|
 |[HA-COM-01](../cases/14-ha-fencing.md#ha-com-01)|所有角色集中节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|通用|R0|
-|[HA-COM-02](../cases/14-ha-fencing.md#ha-com-02)|VIP 与 Leader 同节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|通用|R0|
 |[HA-COM-04](../cases/14-ha-fencing.md#ha-com-04)|VIP 与 D1 Owner 同节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|通用|R0|
 |[HA-COM-12](../cases/14-ha-fencing.md#ha-com-12)|仅剩一个节点可访问全部设备|可靠性、围栏与接管|P0 / G3|T2 T3|通用|R0|
 |[HA-COM-13](../cases/14-ha-fencing.md#ha-com-13)|少数派持有 VIP、Drive、Changer|可靠性、围栏与接管|P0 / G3|T2 T3|通用|R0|
@@ -676,9 +679,9 @@
 |---|---|---|---|---|---|---|
 |[FT-IO-04](../cases/13-scheduling.md#ft-io-04)|单驱写入结束后空闲驻留与同卷连续追加|功能|P1 / G0|T3 T4|仅单驱|R3|
 |[FT-REP-05](../cases/11-replication.md#ft-rep-05)|驱动数少于必要副本数|功能|P0 / G1|T1 T3|仅单驱|R2|
-|[Q-02](../cases/13-scheduling.md#q-02)|同一卷的并发写入与独立回执|功能、并发|P0 / G1|T3 T4|仅单驱|R2|
 |[FT-IO-01](../cases/13-scheduling.md#ft-io-01)|单驱冷读等待原写批结清后换带|功能|P0 / G1|T3 T4|仅单驱|R3|
 |[Q-01](../cases/13-scheduling.md#q-01)|核实装载来源后显式归槽，再召回同一卷|功能|P0 / G1|T3 T4|仅单驱|R3|
+|[Q-02](../cases/13-scheduling.md#q-02)|同一卷的并发写入与独立回执|功能、并发|P0 / G1|T3 T4|仅单驱|R3|
 |[Q-03](../cases/13-scheduling.md#q-03)|两池两卷同时读与单驱排队|功能、并发|P0 / G1|T3 T4|仅单驱|R3|
 |[FT-SEQ-02](../cases/13-scheduling.md#ft-seq-02)|单驱写尾与异卷请求先后顺序|功能、时序|P0 / G1|T1 T2 T3 T4|仅单驱|R3|
 |[FT-SEQ-03](../cases/13-scheduling.md#ft-seq-03)|单驱等待期间 B 客户端退出|功能、时序|P0 / G1|T1 T2 T3 T4|仅单驱|R3|
@@ -701,8 +704,10 @@
 |[PERF-X-10](../cases/19-performance.md#perf-x-10)|两驱独立并行|性能、并发|P1 / G2|T3 T4|双驱及以上|R2|
 |[PERF-X-11](../cases/19-performance.md#perf-x-11)|多副本慢成员代价|性能|P1 / G2|T3 T4|双驱及以上|R2|
 |[PERF-X-14](../cases/19-performance.md#perf-x-14)|多副本独立成员效率|性能|P1 / G2|T3 T4|双驱及以上|R2|
+|[HA-VIP-05](../cases/14-ha-fencing.md#ha-vip-05)|VIP 网卡断开|可靠性、围栏与接管|P1 / G2|T2 T3|双驱及以上|R3|
 |[HA-COM-03](../cases/14-ha-fencing.md#ha-com-03)|Leader 与 D1 Owner 同节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|双驱及以上|R0|
 |[HA-COM-05](../cases/14-ha-fencing.md#ha-com-05)|双 Drive 同一非 Leader 节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|双驱及以上|R0|
+|[HA-COM-02](../cases/14-ha-fencing.md#ha-com-02)|VIP 与 Leader 同节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|双驱及以上|R3|
 |[FT-IE-05](../cases/06-media-movement.md#ft-ie-05)|共享 I/E · 受控取走|功能、共享槽|P0 / G2|T3 T4|受控共享槽|R3|
 |[FT-IE-06](../cases/06-media-movement.md#ft-ie-06)|共享 I/E · 受控放入|功能、共享槽|P0 / G2|T3 T4|受控共享槽|R3|
 |[FT-IE-07](../cases/06-media-movement.md#ft-ie-07)|共享 I/E · 等待|功能、共享槽|P0 / G2|T3 T4|受控共享槽|R3|
@@ -804,7 +809,6 @@
 |[HA-RAFT-05](../cases/14-ha-fencing.md#ha-raft-05)|单 Follower 故障|可靠性、围栏与接管|P1 / G2|T2 T3|通用|R0|
 |[HA-RAFT-14](../cases/14-ha-fencing.md#ha-raft-14)|区分再均衡与误迁移|可靠性、围栏与接管|P1 / G2|T2 T3|通用|R0|
 |[HA-VIP-02](../cases/14-ha-fencing.md#ha-vip-02)|VIP 正常迁移|可靠性、围栏与接管|P1 / G2|T2 T3|通用|R0|
-|[HA-VIP-05](../cases/14-ha-fencing.md#ha-vip-05)|VIP 网卡断开|可靠性、围栏与接管|P1 / G2|T2 T3|通用|R0|
 |[HA-VIP-06](../cases/14-ha-fencing.md#ha-vip-06)|VIP 网卡恢复|可靠性、围栏与接管|P1 / G2|T2 T3|通用|R0|
 |[HA-VIP-11](../cases/14-ha-fencing.md#ha-vip-11)|ARP 缓存未刷新|可靠性、围栏与接管|P1 / G2|T2 T3|通用|R0|
 |[HA-VIP-13](../cases/14-ha-fencing.md#ha-vip-13)|全部 Drive 故障|可靠性、围栏与接管|P1 / G2|T2 T3|通用|R0|
@@ -845,7 +849,6 @@
 |[FT-ONB-08](../cases/02-library-lifecycle.md#ft-onb-08)|跨节点重复提交相同纳管参数|功能、可靠性|P1 / G2|T1 T3|通用|R3|
 |[HA-S3-02](../cases/08-s3.md#ha-s3-02)|普通 S3 PUT 结果未知后的原操作核实与条件重提交|可靠性、时序|P0 / G2|T2 T3 T4|通用|R3|
 |[HA-COM-01](../cases/14-ha-fencing.md#ha-com-01)|所有角色集中节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|通用|R0|
-|[HA-COM-02](../cases/14-ha-fencing.md#ha-com-02)|VIP 与 Leader 同节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|通用|R0|
 |[HA-COM-04](../cases/14-ha-fencing.md#ha-com-04)|VIP 与 D1 Owner 同节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|通用|R0|
 |[HA-COM-12](../cases/14-ha-fencing.md#ha-com-12)|仅剩一个节点可访问全部设备|可靠性、围栏与接管|P0 / G3|T2 T3|通用|R0|
 |[HA-COM-13](../cases/14-ha-fencing.md#ha-com-13)|少数派持有 VIP、Drive、Changer|可靠性、围栏与接管|P0 / G3|T2 T3|通用|R0|
@@ -861,14 +864,14 @@
 |[HA-CASCADE-02](../cases/14-ha-fencing.md#ha-cascade-02)|设备完成未确认再失去 FDB|可靠性、恢复|P0 / G3|T2 T3|通用|R3|
 |[HA-CASCADE-03](../cases/14-ha-fencing.md#ha-cascade-03)|VIP 已切换而 PR 尚未取得|可靠性、恢复|P0 / G3|T2 T3 T4|通用|R3|
 
-## T4 · 297 条
+## T4 · 299 条
 
 |用例|场景|属性|优先级 / 选测|必要层|拓扑|风险|
 |---|---|---|---|---|---|---|
 |[FT-IO-04](../cases/13-scheduling.md#ft-io-04)|单驱写入结束后空闲驻留与同卷连续追加|功能|P1 / G0|T3 T4|仅单驱|R3|
-|[Q-02](../cases/13-scheduling.md#q-02)|同一卷的并发写入与独立回执|功能、并发|P0 / G1|T3 T4|仅单驱|R2|
 |[FT-IO-01](../cases/13-scheduling.md#ft-io-01)|单驱冷读等待原写批结清后换带|功能|P0 / G1|T3 T4|仅单驱|R3|
 |[Q-01](../cases/13-scheduling.md#q-01)|核实装载来源后显式归槽，再召回同一卷|功能|P0 / G1|T3 T4|仅单驱|R3|
+|[Q-02](../cases/13-scheduling.md#q-02)|同一卷的并发写入与独立回执|功能、并发|P0 / G1|T3 T4|仅单驱|R3|
 |[Q-03](../cases/13-scheduling.md#q-03)|两池两卷同时读与单驱排队|功能、并发|P0 / G1|T3 T4|仅单驱|R3|
 |[FT-SEQ-02](../cases/13-scheduling.md#ft-seq-02)|单驱写尾与异卷请求先后顺序|功能、时序|P0 / G1|T1 T2 T3 T4|仅单驱|R3|
 |[FT-SEQ-03](../cases/13-scheduling.md#ft-seq-03)|单驱等待期间 B 客户端退出|功能、时序|P0 / G1|T1 T2 T3 T4|仅单驱|R3|
@@ -936,6 +939,7 @@
 |[FT-E2E-05](../cases/12-capacity-reclaim.md#ft-e2e-05)|长期覆盖删除与循环利用|功能|P1 / G2|T4|双驱及以上|R4|
 |[HA-REC-04](../cases/12-capacity-reclaim.md#ha-rec-04)|迁移子上传自动后继上限|可靠性、边界|P1 / G2|T1 T2 T4|双驱及以上|R4|
 |[HA-REC-05](../cases/12-capacity-reclaim.md#ha-rec-05)|迁移与源卷回收的分阶段恢复|可靠性、时序|P0 / G2|T2 T4|双驱及以上|R4|
+|[FT-EXP-09](../cases/06-media-movement.md#ft-exp-09)|共享 I/E 批次部分完成与原批续排|功能、可靠性|P1 / G1|T2 T4|受控共享槽|R3|
 |[FT-IE-05](../cases/06-media-movement.md#ft-ie-05)|共享 I/E · 受控取走|功能、共享槽|P0 / G2|T3 T4|受控共享槽|R3|
 |[FT-IE-06](../cases/06-media-movement.md#ft-ie-06)|共享 I/E · 受控放入|功能、共享槽|P0 / G2|T3 T4|受控共享槽|R3|
 |[FT-IE-07](../cases/06-media-movement.md#ft-ie-07)|共享 I/E · 等待|功能、共享槽|P0 / G2|T3 T4|受控共享槽|R3|
@@ -986,6 +990,7 @@
 |[FT-INB-05](../cases/06-media-movement.md#ft-inb-05)|多盘入库|功能、可靠性|P1 / G2|T2 T4|独占槽|R3|
 |[FT-INB-12](../cases/06-media-movement.md#ft-inb-12)|接收期间客户端退出|功能、可靠性|P1 / G2|T2 T4|独占槽|R3|
 |[FT-DUAL-02](../cases/11-replication.md#ft-dual-02)|单文件一次归档至两库并按 A、B 独立读回|功能|P0 / G1|T1 T2 T3 T4|跨物理库|R2|
+|[FT-E2E-09](../cases/02-library-lifecycle.md#ft-e2e-09)|第一库持续读写期间在线纳管第二库|功能、可靠性|P1 / G1|T4|跨物理库|R3|
 |[HA-REP-03](../cases/11-replication.md#ha-rep-03)|跨物理库单库失联与恢复|可靠性、业务恢复|P0 / G1|T3 T4|跨物理库|R3|
 |[FT-DUAL-01](../cases/11-replication.md#ft-dual-01)|双库各一成员创建父池|功能|P0 / G1|T1 T3 T4|跨物理库|R3|
 |[FT-DUAL-03](../cases/11-replication.md#ft-dual-03)|多文件连续追加保持两侧历史可读|功能|P0 / G2|T1 T3 T4|跨物理库|R2|
@@ -1009,7 +1014,7 @@
 |[HA-PHY-04](../cases/14-ha-fencing.md#ha-phy-04)|逐设备执行权|可靠性、围栏与接管|P0 / G0|T4|通用|R0|
 |[HA-READ-06](../cases/07-archive-read.md#ha-read-06)|读取中许可过期|可靠性、业务恢复|P0 / G0|T2 T3 T4|通用|R2|
 |[HA-PHY-05](../cases/14-ha-fencing.md#ha-phy-05)|实带基准读|可靠性、围栏与接管|P0 / G0|T4|通用|R2|
-|[HA-PHY-06](../cases/14-ha-fencing.md#ha-phy-06)|受管写入与冷读|可靠性、围栏与接管|P0 / G0|T4|通用|R2|
+|[HA-PHY-06](../cases/14-ha-fencing.md#ha-phy-06)|受管写入与冷读|可靠性、围栏与接管|P0 / G0|T4|通用|R3|
 |[HA-PR-01](../cases/14-ha-fencing.md#ha-pr-01)|正常 PR 接管|可靠性、围栏与接管|P0 / G0|T2 T4|通用|R3|
 |[FT-LIB-01](../cases/02-library-lifecycle.md#ft-lib-01)|库清单与设备身份|功能|P1 / G1|T1 T4|通用|R0|
 |[FT-TAPE-01](../cases/05-pool-media.md#ft-tape-01)|介质归属查询与过滤|功能|P1 / G1|T1 T4|通用|R0|
@@ -1040,11 +1045,8 @@
 |[FT-IDX-01](../cases/10-ltfs.md#ft-idx-01)|连续追加与增量索引位置|功能|P0 / G1|T1 T4|通用|R2|
 |[FT-IDX-02](../cases/10-ltfs.md#ft-idx-02)|后台同步与前台排队|功能、并发|P0 / G1|T1 T4|通用|R2|
 |[FT-IDX-03](../cases/10-ltfs.md#ft-idx-03)|同步后重复释放|功能、可靠性|P0 / G1|T1 T4|通用|R2|
-|[FT-IDX-04](../cases/10-ltfs.md#ft-idx-04)|单卷释放的双分区证明|功能|P0 / G1|T1 T4|通用|R2|
-|[FT-IDX-05](../cases/10-ltfs.md#ft-idx-05)|整库排空后的同步范围|功能|P0 / G1|T1 T4|通用|R2|
 |[FT-IDX-06](../cases/10-ltfs.md#ft-idx-06)|收尾空间不足|功能|P0 / G1|T1 T4|通用|R2|
 |[FT-IDX-07](../cases/10-ltfs.md#ft-idx-07)|跨周期完整检查点与冷挂载重放|功能|P0 / G1|T1 T4|通用|R2|
-|[FT-IDX-08](../cases/10-ltfs.md#ft-idx-08)|逻辑停用、原位同步与机械卸载边界|功能、边界|P0 / G1|T1 T4|通用|R2|
 |[HA-IDX-01](../cases/10-ltfs.md#ha-idx-01)|DP Full 完成而 IP Full 失败|可靠性、异常|P0 / G1|T2 T4|通用|R2|
 |[HA-IDX-02](../cases/10-ltfs.md#ha-idx-02)|双区写完但屏障结果未知|可靠性、异常|P0 / G1|T2 T4|通用|R2|
 |[FT-IDX-09](../cases/10-ltfs.md#ft-idx-09)|完整读后首次追加的标签复用边界|功能、可靠性|P0 / G1|T2 T4|通用|R2|
@@ -1089,6 +1091,9 @@
 |[FT-MOVE-03](../cases/06-media-movement.md#ft-move-03)|已装载卷的出库顺序|功能、可靠性|P0 / G1|T2 T4|通用|R3|
 |[FT-E2E-03](../cases/06-media-movement.md#ft-e2e-03)|出入库后读取原版本|功能|P0 / G1|T4|通用|R3|
 |[FT-SEQ-01](../cases/07-archive-read.md#ft-seq-01)|召回先到与介质先到|功能、时序|P0 / G1|T1 T2 T4|通用|R3|
+|[FT-IDX-04](../cases/10-ltfs.md#ft-idx-04)|单卷释放的双分区证明|功能|P0 / G1|T1 T4|通用|R3|
+|[FT-IDX-05](../cases/10-ltfs.md#ft-idx-05)|整库排空后的同步范围|功能|P0 / G1|T1 T4|通用|R3|
+|[FT-IDX-08](../cases/10-ltfs.md#ft-idx-08)|逻辑停用、原位同步与机械卸载边界|功能、边界|P0 / G1|T1 T4|通用|R3|
 |[FT-E2E-04](../cases/12-capacity-reclaim.md#ft-e2e-04)|连续归档跨卷读取|功能|P0 / G1|T4|通用|R3|
 |[FT-IO-08](../cases/13-scheduling.md#ft-io-08)|排队 GET 与到期释放竞争|功能、并发|P0 / G1|T1 T3 T4|通用|R3|
 |[HA-PR-02](../cases/14-ha-fencing.md#ha-pr-02)|旧 Owner 保留 PR|可靠性、围栏与接管|P0 / G1|T2 T4|通用|R3|

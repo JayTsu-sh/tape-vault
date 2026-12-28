@@ -1,15 +1,15 @@
-# 领域目录 · 621 个主编号
+# 领域目录 · 624 个主编号
 
 [测试入口](../README.md) · [设计规范](../test-design.md) · 自动生成，请修改对应来源。
 
 |领域|主编号数|含实带验收|
 |---|---|---|
 |[集群与管理客户端](../cases/01-cluster.md)|4|0|
-|[带库纳管与交还](../cases/02-library-lifecycle.md)|57|45|
+|[带库纳管与交还](../cases/02-library-lifecycle.md)|58|46|
 |[逻辑带库与隔离](../cases/03-logical-library.md)|12|0|
 |[驱动器与机械手](../cases/04-drive-changer.md)|22|20|
 |[存储池与磁带](../cases/05-pool-media.md)|69|46|
-|[出入库与介质移动](../cases/06-media-movement.md)|64|51|
+|[出入库与介质移动](../cases/06-media-movement.md)|66|52|
 |[归档读取与版本](../cases/07-archive-read.md)|52|15|
 |[S3对象接口](../cases/08-s3.md)|49|7|
 |[FUSE文件系统](../cases/09-fuse.md)|25|4|
@@ -73,6 +73,7 @@
 |[FT-ONB-17](../cases/02-library-lifecycle.md#ft-onb-17)|默认阻塞期间只读查询不触发恢复|功能|P1 / G2|T1 T2|通用|R3|
 |[FT-ONB-18](../cases/02-library-lifecycle.md#ft-onb-18)|默认阻塞期间拒绝改变原纳管选项|功能、异常|P1 / G2|T1 T2|通用|R3|
 |[FT-E2E-01](../cases/02-library-lifecycle.md#ft-e2e-01)|空库至首次独立读回|功能|P0 / G1|T4|通用|R4|
+|[FT-E2E-09](../cases/02-library-lifecycle.md#ft-e2e-09)|第一库持续读写期间在线纳管第二库|功能、可靠性|P1 / G1|T4|跨物理库|R3|
 |[FT-E2E-08](../cases/02-library-lifecycle.md#ft-e2e-08)|整库交还再取得业务连续性|功能|P0 / G1|T4|通用|R3|
 |[HA-HOF-01](../cases/02-library-lifecycle.md#ha-hof-01)|交还期间 Leader 切换|可靠性、业务恢复|P0 / G1|T2 T4|通用|R3|
 |[HA-HOF-02](../cases/02-library-lifecycle.md#ha-hof-02)|部分设备已释放时执行节点退出|可靠性、业务恢复|P0 / G1|T2 T4|通用|R3|
@@ -203,6 +204,8 @@
 |[FT-EXP-06](../cases/06-media-movement.md#ft-exp-06)|读取在途保护|功能、可靠性|P0 / G1|T2 T4|独占槽|R3|
 |[FT-EXP-07](../cases/06-media-movement.md#ft-exp-07)|批量出库|功能、可靠性|P1 / G2|T2 T4|独占槽|R3|
 |[FT-EXP-08](../cases/06-media-movement.md#ft-exp-08)|目标槽不足|功能、可靠性|P0 / G1|T1 T2|独占槽|R3|
+|[FT-EXP-09](../cases/06-media-movement.md#ft-exp-09)|共享 I/E 批次部分完成与原批续排|功能、可靠性|P1 / G1|T2 T4|受控共享槽|R3|
+|[HA-IE-10](../cases/06-media-movement.md#ha-ie-10)|共享 I/E 批次提交未知后继续原队列|可靠性|P1 / G1|T1 T2|受控共享槽|R3|
 |[FT-EXP-10](../cases/06-media-movement.md#ft-exp-10)|出库后的目录与归属|功能、可靠性|P0 / G1|T2 T4|独占槽|R3|
 |[FT-EXP-11](../cases/06-media-movement.md#ft-exp-11)|出库期间访问|功能、可靠性|P0 / G1|T2 T4|独占槽|R3|
 |[FT-EXP-12](../cases/06-media-movement.md#ft-exp-12)|人工取走后盘点|功能、可靠性|P0 / G1|T2 T4|独占槽|R3|
@@ -396,11 +399,11 @@
 |[FT-IDX-01](../cases/10-ltfs.md#ft-idx-01)|连续追加与增量索引位置|功能|P0 / G1|T1 T4|通用|R2|
 |[FT-IDX-02](../cases/10-ltfs.md#ft-idx-02)|后台同步与前台排队|功能、并发|P0 / G1|T1 T4|通用|R2|
 |[FT-IDX-03](../cases/10-ltfs.md#ft-idx-03)|同步后重复释放|功能、可靠性|P0 / G1|T1 T4|通用|R2|
-|[FT-IDX-04](../cases/10-ltfs.md#ft-idx-04)|单卷释放的双分区证明|功能|P0 / G1|T1 T4|通用|R2|
-|[FT-IDX-05](../cases/10-ltfs.md#ft-idx-05)|整库排空后的同步范围|功能|P0 / G1|T1 T4|通用|R2|
+|[FT-IDX-04](../cases/10-ltfs.md#ft-idx-04)|单卷释放的双分区证明|功能|P0 / G1|T1 T4|通用|R3|
+|[FT-IDX-05](../cases/10-ltfs.md#ft-idx-05)|整库排空后的同步范围|功能|P0 / G1|T1 T4|通用|R3|
 |[FT-IDX-06](../cases/10-ltfs.md#ft-idx-06)|收尾空间不足|功能|P0 / G1|T1 T4|通用|R2|
 |[FT-IDX-07](../cases/10-ltfs.md#ft-idx-07)|跨周期完整检查点与冷挂载重放|功能|P0 / G1|T1 T4|通用|R2|
-|[FT-IDX-08](../cases/10-ltfs.md#ft-idx-08)|逻辑停用、原位同步与机械卸载边界|功能、边界|P0 / G1|T1 T4|通用|R2|
+|[FT-IDX-08](../cases/10-ltfs.md#ft-idx-08)|逻辑停用、原位同步与机械卸载边界|功能、边界|P0 / G1|T1 T4|通用|R3|
 |[FT-LTFS-01](../cases/10-ltfs.md#ft-ltfs-01)|既有 LTFS 卷导入|功能、兼容|P0 / G1|T1|通用|R0|
 |[FT-LTFS-02](../cases/10-ltfs.md#ft-ltfs-02)|同卷追加后受管归槽、再召回与读回校验|功能|P1 / G2|T4|通用|R3|
 |[HA-IDX-01](../cases/10-ltfs.md#ha-idx-01)|DP Full 完成而 IP Full 失败|可靠性、异常|P0 / G1|T2 T4|通用|R2|
@@ -470,7 +473,7 @@
 |[FT-IO-07](../cases/13-scheduling.md#ft-io-07)|双驱混合读写与角色对换|功能|P1 / G2|T1 T3 T4|双驱及以上|R2|
 |[FT-IO-08](../cases/13-scheduling.md#ft-io-08)|排队 GET 与到期释放竞争|功能、并发|P0 / G1|T1 T3 T4|通用|R3|
 |[Q-01](../cases/13-scheduling.md#q-01)|核实装载来源后显式归槽，再召回同一卷|功能|P0 / G1|T3 T4|仅单驱|R3|
-|[Q-02](../cases/13-scheduling.md#q-02)|同一卷的并发写入与独立回执|功能、并发|P0 / G1|T3 T4|仅单驱|R2|
+|[Q-02](../cases/13-scheduling.md#q-02)|同一卷的并发写入与独立回执|功能、并发|P0 / G1|T3 T4|仅单驱|R3|
 |[Q-03](../cases/13-scheduling.md#q-03)|两池两卷同时读与单驱排队|功能、并发|P0 / G1|T3 T4|仅单驱|R3|
 |[FT-SEQ-02](../cases/13-scheduling.md#ft-seq-02)|单驱写尾与异卷请求先后顺序|功能、时序|P0 / G1|T1 T2 T3 T4|仅单驱|R3|
 |[FT-SEQ-03](../cases/13-scheduling.md#ft-seq-03)|单驱等待期间 B 客户端退出|功能、时序|P0 / G1|T1 T2 T3 T4|仅单驱|R3|
@@ -487,7 +490,7 @@
 |[HA-PHY-03](../cases/14-ha-fencing.md#ha-phy-03)|库存与介质清单|可靠性、围栏与接管|P0 / G0|T4|通用|R0|
 |[HA-PHY-04](../cases/14-ha-fencing.md#ha-phy-04)|逐设备执行权|可靠性、围栏与接管|P0 / G0|T4|通用|R0|
 |[HA-PHY-05](../cases/14-ha-fencing.md#ha-phy-05)|实带基准读|可靠性、围栏与接管|P0 / G0|T4|通用|R2|
-|[HA-PHY-06](../cases/14-ha-fencing.md#ha-phy-06)|受管写入与冷读|可靠性、围栏与接管|P0 / G0|T4|通用|R2|
+|[HA-PHY-06](../cases/14-ha-fencing.md#ha-phy-06)|受管写入与冷读|可靠性、围栏与接管|P0 / G0|T4|通用|R3|
 |[HA-PHY-07](../cases/14-ha-fencing.md#ha-phy-07)|双驱并行与故障域|可靠性、并发|P0 / G1|T4|双驱及以上|R2|
 |[HA-RAFT-01](../cases/14-ha-fencing.md#ha-raft-01)|Leader 正常退出|可靠性、围栏与接管|P0 / G0|T2 T3|通用|R0|
 |[HA-RAFT-02](../cases/14-ha-fencing.md#ha-raft-02)|Leader 进程崩溃|可靠性、围栏与接管|P0 / G1|T2 T3|通用|R0|
@@ -504,7 +507,7 @@
 |[HA-VIP-02](../cases/14-ha-fencing.md#ha-vip-02)|VIP 正常迁移|可靠性、围栏与接管|P1 / G2|T2 T3|通用|R0|
 |[HA-VIP-03](../cases/14-ha-fencing.md#ha-vip-03)|Holder 进程崩溃|可靠性、围栏与接管|P0 / G1|T2 T3|通用|R0|
 |[HA-VIP-04](../cases/14-ha-fencing.md#ha-vip-04)|旧端失联期间的 VIP 互斥|可靠性、并发|P0 / G1|T2 T3|通用|R0|
-|[HA-VIP-05](../cases/14-ha-fencing.md#ha-vip-05)|VIP 网卡断开|可靠性、围栏与接管|P1 / G2|T2 T3|通用|R0|
+|[HA-VIP-05](../cases/14-ha-fencing.md#ha-vip-05)|VIP 网卡断开|可靠性、围栏与接管|P1 / G2|T2 T3|双驱及以上|R3|
 |[HA-VIP-06](../cases/14-ha-fencing.md#ha-vip-06)|VIP 网卡恢复|可靠性、围栏与接管|P1 / G2|T2 T3|通用|R0|
 |[HA-VIP-07](../cases/14-ha-fencing.md#ha-vip-07)|VIP 进程暂停|可靠性、围栏与接管|P0 / G1|T2 T3|通用|R0|
 |[HA-VIP-08](../cases/14-ha-fencing.md#ha-vip-08)|暂停进程恢复|可靠性、围栏与接管|P0 / G1|T2 T3|通用|R0|
@@ -517,7 +520,7 @@
 |[HA-PR-10](../cases/14-ha-fencing.md#ha-pr-10)|旧 Owner 尝试继续写入|可靠性、围栏与接管|P0 / G1|T2 T4|通用|R3|
 |[HA-PR-18](../cases/14-ha-fencing.md#ha-pr-18)|交还应答丢失|可靠性、异常|P0 / G1|T2 T4|通用|R3|
 |[HA-COM-01](../cases/14-ha-fencing.md#ha-com-01)|所有角色集中节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|通用|R0|
-|[HA-COM-02](../cases/14-ha-fencing.md#ha-com-02)|VIP 与 Leader 同节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|通用|R0|
+|[HA-COM-02](../cases/14-ha-fencing.md#ha-com-02)|VIP 与 Leader 同节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|双驱及以上|R3|
 |[HA-COM-03](../cases/14-ha-fencing.md#ha-com-03)|Leader 与 D1 Owner 同节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|双驱及以上|R0|
 |[HA-COM-04](../cases/14-ha-fencing.md#ha-com-04)|VIP 与 D1 Owner 同节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|通用|R0|
 |[HA-COM-05](../cases/14-ha-fencing.md#ha-com-05)|双 Drive 同一非 Leader 节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|双驱及以上|R0|

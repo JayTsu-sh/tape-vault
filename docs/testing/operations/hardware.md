@@ -144,6 +144,8 @@ hof_acquire(){ tv library acquire --namespace "${NS:?}" --operation "${RELOAD:?}
 
 **机械往返**仅使用获准的离线测试卷和专用空槽。robot_only 只做存储槽与共享槽之间的认证批次，不直接从驱动器出库。**受控取放**另需独立站锁、连续在位代次、门周期和实物身份。仅有条码或 Full 位不能放行。现行 SG_IO 无相应证明时停止该分支，不人工开门或直接发 SCSI 命令绕过。驱动器归槽另需装载代次和卷 UUID，不能用共享槽收回代替。
 
+FT-EXP-09 用认证网关按原逻辑库提交三盘：`ltfsctl -e "$GATEWAY" tape move "$A" "$B" "$C" -l "$LL" -L ieslot --management-domain "$DOMAIN" --request "$MOVE_REQ" --async`。GATEWAY、DOMAIN 为本轮认证网关与原管理域，MOVE_REQ 为新的批次请求目录。用 `ltfsctl -e "$GATEWAY" task show "$BATCH" --management-domain "$DOMAIN"` 查询原批次，并按同一路径加 `--item "$ITEM"` 逐盘留证。确认 A 到位且获取其原出库与交接代次后，按网关契约使用 `tape pickup`；实际取走并确认门周期后再查原 B 项。介质重新放入时用 `tape deposit` 的原放入代次提交 `tape intake`。网关或 CLI 缺少相应能力时记 BLOCKED，保留原请求。
+
 [分支步骤与判据](../cases/06-media-movement.md#ft-ie-01) · [失权恢复](../cases/06-media-movement.md#ha-ie-01)
 
 每个分支分别记录环境、操作与批次 ID、原文件、前后库存、CDB 数量、门周期、结论及恢复人。收尾先查清所有在途操作，再在授权范围内收回原卷、复核站锁和预约。未结清时隔离对应槽位，转[共享槽恢复专项](../cases/06-media-movement.md#ha-ie-01)。
@@ -179,10 +181,13 @@ hof_acquire(){ tv library acquire --namespace "${NS:?}" --operation "${RELOAD:?}
 
 |链路与前置|顺序与操作入口|拒绝、等待与恢复|最终独立核验|
 |---|---|---|---|
-|首次纳管与两轮 EE 交接，空驱、独占、获准外部改写|FT-ONB-03 → 按 FT-LOG-03 划分授权资源并以 FT-LOG-01 查验 → FT-POOL-01 → FT-EE-01。按附录 N 在不同目录归档 A1/A2，记录属性并保留有欠账的装载卷。FT-IDX-05 → FT-HOF-02 → FT-EE-06|按原 release UUID 查封存和 PR。EE 先独立读取 A1/A2，再新增 E1/E2，分别对专用样本覆盖、改名、删除。EE 持有期间验证拒绝，正常同步并释放后按 FT-HOF-10 重获，FT-EE-07～09 刷新。中断按 HA-HOF-01/05 和 FT-EE-08 恢复原请求|FT-EE-10 追加新文件，再交还给 EE 实读。对照两轮清单，检验未变文件、新版、删除缺席、链接、索引代次及正文。槽内对照卷不应被整库交还召回|
-|文件跨入口，原生、S3 和 FUSE 指向同一资源|FT-E2E-06 按 N 建目录及对象，S 条件覆盖，F 保留打开句柄后改名、偏移写和同步，再用 N 查询新旧路径|复用 FT-CLI-01/02，分轮省略必填项、错库、旧 ETag、错误原 ID、重启后跨节点查原请求。故障时保留客户端请求与句柄日志，按 HA-WRITE-11 核实原尝试|按 FT-FILE-05 从三个入口分别读回，对照同一版本和字节差异。旧句柄按已确认语义验收，禁止跨版本拼接。再删除并核目录和事件|
+|首次纳管与两轮 EE 交接，空驱、独占、获准外部改写|FT-ONB-03 → 按 FT-LOG-03 划分授权资源并以 FT-LOG-01 查验 → FT-POOL-01 → FT-EE-01。按附录 N 在不同目录归档 A1/A2，记录属性并保留有欠账的装载卷。先用 FT-EE-06 的清单步骤留证。调用一次 R，沿同一 RELEASE 观察 FT-IDX-05 和 FT-HOF-02；移交后仅执行 FT-EE-06 的 EE 验读步骤。忙碌拒绝及单卷归槽重装另轮执行|按原 release UUID 查封存和 PR。EE 先独立读取 A1/A2，再新增 E1/E2，分别对专用样本覆盖、改名、删除。EE 持有期间验证拒绝，正常同步并释放后按 FT-HOF-10 重获，FT-EE-07～09 刷新。中断按 HA-HOF-01/05 和 FT-EE-08 恢复原请求|FT-EE-10 追加新文件，再交还给 EE 实读。对照两轮清单，检验未变文件、新版、删除缺席、链接、索引代次及正文。槽内对照卷不应被整库交还召回|
+|文件跨入口，原生、S3 和 FUSE 指向同一资源|按[同一文件操作序列](#same-file-journey)执行 FT-E2E-06，从原生 V1 到 S3 V2，再在 FUSE 原写句柄上提交 V3|复用 FT-CLI-01/02，分轮省略必填项、错库、旧 ETag、错误原 ID、重启后跨节点查原请求。故障时保留客户端请求与句柄日志，按 HA-WRITE-11 核实原尝试|按 FT-FILE-05 从三个入口分别读回，对照同一版本和字节差异。旧句柄按已确认语义验收，禁止跨版本拼接。再删除并核目录和事件|
 |双逻辑库、共享 I/E 与历史副本，要求受控取放、双驱及 EE|按 FT-LOG-03 分配两域独占资源并用 FT-LOG-01 核验，各建普通对照池。FT-IE-05～08 接收两组获准 EE 卷，按 FT-REP-01 使用未被其他池占用的卷创建成员，附录 P 归档新版本|错逻辑库认领、陈旧门代次、重复 MOVE 及跨池直接写分别拒绝。按 FT-EE-10 交接并外部修改专用历史样本，重获后仅按支持的刷新协议处理，保留原成员和旧引用。接口缺失记 BLOCKED，禁止绕过父池|FT-E2E-07 核实际副本来源，历史单份不虚增。逐成员指定读新版本，未确认或损坏成员不得代答，合法健康侧仍可读。核普通池、站锁和预约未串用|
 |长期介质循环，专用源卷、目的卷、备用卷和独立外部读取窗口|FT-ONB-03 → FT-EE-01 → FT-E2E-05，连续新增、覆盖、改名、删除，归槽后冷读。FT-E2E-04 触发安全换卷，附录 C 迁移幸存版本|HA-REC-01～03/05 分别中断迁移、发布和初始化；先核目的持久性、引用与摘要。只有逐卷明确授权后才可初始化。FT-REC-02 解除归属，按 FT-EXP-01 和 FT-INB-02 将未分池源卷出入库，FT-REC-08 重新分配后写入新对象，再按 FT-E2E-03 核带数据卷出入库和复读。搬带丢应答先核原位置再决定是否继续|核源卷新身份、目的卷全部幸存版本、属性和历史回执，禁止旧对象复活。按 FT-EE-06 交还目的卷所在库，由 EE 核对有效文件及独立摘要|
+
+|A 库持续业务时纳管 B 库，两个独立物理库|按 [FT-E2E-09](../cases/02-library-lifecycle.md#ft-e2e-09)，A 保持 PUT/GET，另端 discover、onboard、onboard-status B；按库序列号分别 pool create 同名池。|未纳管 B 独立验证业务预检拒绝，保留 A 在途原请求回执。B 未上线时不进行设备业务。|按各自池 UUID、实际桶映射与同键不同原件读回，分别对照摘要、执行权和真实轨迹。|
+|受控共享 I/E 一槽三盘|按 [FT-EXP-09](../cases/06-media-movement.md#ft-exp-09) 以同一请求提交 A/B/C，逐项查询，按 A 原门周期放行 B。|只在隔离层按 [HA-IE-10](../cases/06-media-movement.md#ha-ie-10) 注入提交确认丢失，用原批次和项 ID 恢复。|逐盘和汇总回执、预约、命令次数及入库归属全部对应。|
 
 每条链按[故障矩阵](../views/fault-matrix.md)选择实际可达时点。意图前拒绝须无登记和发令。M1～M2 竞争同一资源及独立资源，M3～M4 核实旧执行者停令、实际副作用及未决占用，M5～M7 核原证明、原回执和迟到结果。按轮切换进程退出、暂停跨任期、控制网隔离、单侧 FC 中断、FDB 中断及取消。记录 VIP、Leader、机械手和逐驱执行节点的实际分布，不能用入口漂移代替设备失权。只对已执行的组合记结论。
 
@@ -322,6 +327,76 @@ with open("old","rb") as f:
     assert f.read() == b"tape-vault-v1\n"
     assert not os.path.lexists("old")
 ```
+
+<a id="same-file-journey"></a>
+
+### 同一文件的 N → S → F 连续操作
+
+仅用于 FT-E2E-06。使用全新 ASCII 前缀 K、同一逻辑库和池，按附录 F 的可写命令启动挂载并核实 MNT。以下命令按顺序在操作端执行；每条保存原请求和证据。事先按附录 E 建立本轮事件观察点。
+
+```bash
+(
+set -eu
+DIR="/${K:?}"
+REMOTE="$DIR/object.bin"
+DEST="$DIR/renamed.bin"
+OBJ="$BASE$REMOTE"
+NEW_OBJ="$BASE$DEST"
+etag(){ awk 'tolower($1)=="etag:" {sub(/\r$/,"",$2); print $2}' "$1"; }
+tv -p "$P" fdb --logical-library "${LL:?}" fs prepare "$DIR" --namespace "$NS" \
+  --change '{"kind":"create-directory"}' --request e2e-parent
+ctl fdb fs run e2e-parent
+ctl fdb fs status e2e-parent
+tv -p "$P" fdb --logical-library "$LL" prepare "$V1" "$REMOTE" --request e2e-v1
+ctl fdb upload e2e-v1
+ctl fdb status e2e-v1 --details
+[[ $(req e2e-head-v1 -I "$OBJ") == 200\ * ]] || exit 1
+OLDTAG=$(etag e2e-head-v1.headers)
+test -n "$OLDTAG"
+SUM=$(sha256sum "$V2" | cut -d' ' -f1)
+[[ $(req e2e-v2 -H "If-Match: $OLDTAG" -H "x-amz-content-sha256: $SUM" -T "$V2" "$OBJ") == 200\ * ]] || exit 1
+[[ $(req e2e-get-v2 "$OBJ") == 200\ * ]] || exit 1
+cmp "$V2" e2e-get-v2.body || exit 1
+TAG_V2=$(etag e2e-get-v2.headers)
+test -n "$TAG_V2"
+test "$TAG_V2" != "$OLDTAG"
+STALE_SUM=$(sha256sum "$V1" | cut -d' ' -f1)
+[[ $(req e2e-stale -H "If-Match: $OLDTAG" -H "x-amz-content-sha256: $STALE_SUM" -T "$V1" "$OBJ") == 412\ * ]] || exit 1
+python3 - "$MNT$REMOTE" "$MNT$DEST" "$V2" <<'PY'
+import os
+import sys
+from pathlib import Path
+source, target, original = map(Path, sys.argv[1:])
+v2 = original.read_bytes()
+assert len(v2) > 3 and not target.exists()
+with source.open("r+b") as handle:
+    assert handle.read() == v2
+    inode = os.fstat(handle.fileno()).st_ino
+    source.rename(target)
+    assert target.stat().st_ino == inode and not source.exists()
+    handle.seek(2)
+    handle.write(b"XY")
+    handle.flush()
+    os.fsync(handle.fileno())
+expected = v2[:2] + b"XY" + v2[4:]
+assert target.read_bytes() == expected
+Path("e2e-v3.expected").write_bytes(expected)
+PY
+tv -p "$P" fdb --logical-library "$LL" stat "$DEST"
+tv -p "$P" fdb --logical-library "$LL" get "$DEST" e2e-v3.native
+[[ $(req e2e-get-v3 "$NEW_OBJ") == 200\ * ]] || exit 1
+cmp e2e-v3.expected e2e-v3.native && cmp e2e-v3.native e2e-get-v3.body || exit 1
+sha256sum e2e-v3.expected e2e-v3.native e2e-get-v3.body "$MNT$DEST"
+[[ $(req e2e-old -I "$OBJ") == 404\ * ]] || exit 1
+ETAG=$(etag e2e-get-v3.headers)
+test -n "$ETAG"
+test "$ETAG" != "$TAG_V2"
+[[ $(req e2e-delete -H "If-Match: $ETAG" -X DELETE "$NEW_OBJ") == 204\ * ]] || exit 1
+[[ $(req e2e-deleted -I "$NEW_OBJ") == 404\ * ]] || exit 1
+)
+```
+
+按附录 E 核对同一 inode 的 V1/V2/V3、改名及最终删除事件，并查询原生旧路径与删除后的新路径均不可见。命令异常时停止后续变更，保存原请求并核原尝试。
 
 ### D　实带调度
 

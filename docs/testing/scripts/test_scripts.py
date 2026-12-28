@@ -62,6 +62,43 @@ class Tests(unittest.TestCase):
                 self.assertEqual(c.fields[point+' 屏障'] in output,point in c.points_at(tier))
         self.assertFalse({'HA-CROSS-05','HA-S3-02'} & Quick(self.cs).cases())
 
+    def test_reviewed_hardware_risk_and_topology(self):
+        args = SimpleNamespace(costs=None, gate='all', tier='T4', req=[], drives=1,
+                               cap=[], max_risk=2, minutes=None, buffer=20, scope='all')
+        r2 = plan(self.cs, args)
+        for case in ('HA-PHY-06', 'FT-IDX-04', 'FT-IDX-08', 'Q-02'):
+            c = self.by[case]
+            self.assertNotIn(c.link, r2)
+            self.assertTrue(check_case(replace(c, risk='R2')))
+        args.max_risk = 3
+        args.tier = 'T3'
+        single = plan(self.cs, args)
+        args.drives = 2
+        dual = plan(self.cs, args)
+        for case in ('HA-COM-02', 'HA-VIP-05'):
+            c = self.by[case]
+            self.assertNotIn(c.link, single)
+            self.assertIn(c.link, dual)
+            self.assertTrue(check_case(replace(c, topology='通用')))
+
+    def test_cross_library_barriers_and_environment_example(self):
+        c = self.by['HA-CROSS-04']
+        args = SimpleNamespace(costs=None, gate='all', tier='T4', req=['F13-004'], drives=2,
+                               cap=['跨物理库'], max_risk=3, minutes=None, buffer=20, scope='hardware')
+        for tier in ('T2', 'T3', 'T4'):
+            args.tier = tier
+            output = plan([c], args)
+            self.assertEqual(output.count(c.link), 3 if tier == 'T4' else 4)
+            for point in c.points:
+                self.assertEqual(c.fields[point+' 屏障'] in output, point in c.points_at(tier))
+        bad = c.fields.copy()
+        bad['M4'] = bad.pop('M4 屏障')
+        self.assertTrue(check_case(replace(c, fields=bad)))
+        args.tier = 'T3'
+        self.assertIn(c.link, plan(self.cs, args))
+        guide = (ROOT / 'operations/environment.md').read_text(encoding='utf8')
+        self.assertIn('--tier T3 --scope hardware --gate all --drives 2 --cap 跨物理库 --max-risk 3 --req F13-004', guide)
+
     def test_evidence_checks(self):
         c = self.by['HA-FMT-02']
         for patch in [{'T4 取证':''},{'T4 取证':c.evidence('T2')},

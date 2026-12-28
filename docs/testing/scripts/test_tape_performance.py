@@ -17,6 +17,11 @@ else:
     import tape_performance as perf
 
 
+class LoopbackServer(ThreadingHTTPServer):
+    # Both the write and range fixtures release 16 clients together.
+    request_queue_size = 32
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -44,9 +49,23 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
             data = data[start:end+1]
         self.send_header("ETag", '"v1"')
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(len(data) + getattr(self.server, 'length_delta', 0)))
         self.end_headers()
         self.wfile.write(data)
+
+
+DIGEST = "a" * 64
+DATASET_SIZE = 2048 * perf.MIB
+
+
+def round_fixture(root, case, label, *, source=None, size=DATASET_SIZE, sha256=DIGEST):
+    folder = root / f"{case}-{label}"
+    folder.mkdir()
+    row = dict(case=case, label=label, source=source, endpoint="localhost", bucket="test",
+               sha256=sha256, size=size, ok=True, overlap=True, client_mib_s=1)
+    perf.save(folder / "plan.json", row)
+    perf.save(folder / "result.json", row)
+    return folder
 
 
 class TestIO(unittest.TestCase):
@@ -56,14 +75,9 @@ class TestIO(unittest.TestCase):
         proof = json.loads(section.split("```json", 1)[1].split("```", 1)[0])
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for case in ("W-02", "R-02"):
-                folder = root / (case + "-01")
-                folder.mkdir()
-                data = dict(case=case, label="01", source="01" if case=="R-02" else None,
-                            endpoint="localhost", bucket="test", sha256="sample",
-                            size=2048*perf.MIB, ok=True, overlap=True, client_mib_s=1)
-                perf.save(folder/"plan.json", dict(data, ok=False))
-                perf.save(folder/"result.json", data)
+            perf.save(root / "manifest.json", dict(size=DATASET_SIZE, sha256=DIGEST))
+            round_fixture(root, "W-02", "01")
+            round_fixture(root, "R-02", "01", source="01")
             perf.save(root/"W-02-01"/"evidence.json", proof)
             perf.report(root)
             stats = perf.load(root/"summary.json")["W-02"]
@@ -103,15 +117,11 @@ class TestIO(unittest.TestCase):
     def test_ratio_requires_matched_rounds(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
+            perf.save(root / "manifest.json", dict(size=DATASET_SIZE, sha256=DIGEST))
             for case, elapsed in (("R-01", 9), ("R-02", 10)):
                 for label in ["warmup", "01", "02", "03", "04", "05"]:
-                    folder = root / f"{case}-{label}"
-                    folder.mkdir()
-                    data = dict(case=case, label=label, source=label, endpoint="localhost",
-                                bucket="test", sha256="sample", size=perf.MIB, ok=True,
-                                overlap=True, client_mib_s=1)
-                    perf.save(folder / "plan.json", data)
-                    perf.save(folder / "result.json", data)
+                    round_fixture(root, perf.BASE_READ[case], label)
+                    folder = round_fixture(root, case, label, source=label)
                     perf.save(folder / "evidence.json",
                               dict(confirmed=True, reference="synthetic", business=[0, elapsed * 10**9]))
             perf.report(root)
@@ -132,6 +142,26 @@ class TestIO(unittest.TestCase):
             perf.report(root)
             self.assertNotIn("business_ratio", perf.load(root / "summary.json")["R-02"])
 
+    def test_report_rejects_mismatched_dataset_and_origin(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            perf.save(root / "manifest.json", dict(size=DATASET_SIZE, sha256=DIGEST))
+            for label in ("01", "02", "03", "04", "05"):
+                round_fixture(root, "W-01", label)
+                base = round_fixture(root, "R-01", label, source=label)
+                perf.save(base / "evidence.json", dict(confirmed=True, reference="base", business=[0, 10**9]))
+                sha256 = "b" * 64 if label == "02" else DIGEST
+                size = DATASET_SIZE // 2 if label == "01" else DATASET_SIZE
+                source = "missing" if label == "03" else label
+                round_fixture(root, "W-02", label, size=size, sha256=sha256)
+                other = round_fixture(root, "R-02", label, source=source, size=size, sha256=sha256)
+                perf.save(other / "evidence.json", dict(confirmed=True, reference="aggregate", business=[0, 10**9]))
+            perf.report(root)
+            stats = perf.load(root / "summary.json")
+            self.assertEqual(stats["R-02"]["invalid"], ["01", "02", "03"])
+            self.assertNotIn("business_ratio", stats["R-02"])
+            self.assertIn("business_mib_s", stats["R-01"])
+
     def test_atomic_interruption_and_exclusive_create(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "result.json"
@@ -147,15 +177,12 @@ class TestIO(unittest.TestCase):
     def test_invalid_round_is_kept(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
+            perf.save(root / "manifest.json", dict(size=DATASET_SIZE, sha256=DIGEST))
             for label in ("01","02","03","04","05","06"):
-                folder = root / ("R-01-" + label)
-                folder.mkdir()
-                data = dict(case="R-01",label=label,source=label,endpoint="localhost",
-                            bucket="test",sha256="sample",size=perf.MIB,ok=True,
-                            overlap=True,client_mib_s=1)
-                perf.save(folder/"plan.json",data)
-                if label!="06":
-                    perf.save(folder/"result.json",data)
+                round_fixture(root, "W-01", label)
+                folder = round_fixture(root, "R-01", label, source=label)
+                if label == "06":
+                    (folder / "result.json").unlink()
             for label,name in [("02","result"),("03","plan"),("04","evidence")]:
                 (root/("R-01-"+label)/(name+".json")).write_text('{"bad":',encoding="utf8")
             perf.save(root/"R-01-05"/"evidence.json",dict(confirmed=True,reference="x",device=[2,1]))
@@ -170,7 +197,7 @@ class TestIO(unittest.TestCase):
             self.assertEqual((root/"R-01-02"/"result.json").read_text(), '{"bad":')
 
     def test_local(self):
-        with TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        with TemporaryDirectory() as tmp, LoopbackServer(("127.0.0.1", 0), Handler) as server:
             server.data = {}
             threading.Thread(target=server.serve_forever, daemon=True).start()
             root = Path(tmp) / "samples"
@@ -207,6 +234,14 @@ class TestIO(unittest.TestCase):
                 self.assertEqual(summary["R-01"]["device_mib_s"]["median"], 1)
                 self.assertEqual(summary["R-01"]["business_mib_s"]["median"], .5)
                 self.assertEqual(len(server.data), 17)
+                server.length_delta = 1
+                for case in ("R-01", "R-03"):
+                    with self.assertRaises(ValueError):
+                        sample(case, "truncated", source="01")
+                    folder = root / f"{case}-truncated"
+                    self.assertFalse(perf.load(folder / "result.json")["ok"])
+                    self.assertIn("Content-Length", perf.load(folder / "worker-00.json")["error"])
+                server.length_delta = 0
                 path = next(iter(server.data))
                 server.data[path] = bytes(len(server.data[path]))
                 with self.assertRaises(ValueError):

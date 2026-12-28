@@ -11,12 +11,22 @@ WINDOWS = {
     'HA-CROSS-01': (['连续观测'], ['连续观测']),
     'HA-CROSS-05': (['M2'], ['M2']),
     'HA-S3-02': (list(POINTS), ['M3', 'M4', 'M5', 'M6']),
+    'HA-CROSS-04': (['M3', 'M4', 'M5', 'M6'], ['M3', 'M4', 'M5']),
 }
+
+
+# These combinations require the operation/topology even when their title is observational.
+MEDIA_MOVE_CASES = {'HA-PHY-06', 'FT-IDX-04', 'FT-IDX-08', 'Q-02'}
+DUAL_DRIVE_FAULT_CASES = {'HA-COM-02', 'HA-VIP-05'}
 
 
 def check_case(c):
     errors = []
     f = c.fields
+    if c.id in MEDIA_MOVE_CASES and c.risk not in {'R3', 'R4'}:
+        errors.append('包含装卸或搬带的组合不得低于 R3')
+    if c.id in DUAL_DRIVE_FAULT_CASES and (c.topology != '双驱及以上' or c.risk != 'R3'):
+        errors.append('双驱故障对照须显式标记双驱及 R3')
     if c.id.startswith(('FT-DUAL-', 'PERF-CROSS-', 'HA-CROSS-', 'FT-CROSS-03')):
         if c.topology != '跨物理库' or 'T4' not in c.levels or 'F13-004' not in c.req:
             errors.append('双库用例须绑定跨物理库拓扑、T4 实带和 F13-004')

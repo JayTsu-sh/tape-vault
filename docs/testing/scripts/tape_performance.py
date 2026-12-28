@@ -79,6 +79,22 @@ def prepare(root, size):
     save(root / "manifest.json", dict(size=size, sha256=whole.hexdigest(), parts=parts))
 
 
+def check_dataset(manifest, case, size, sha256):
+    gib, _, _ = CASES[case]
+    require(type(size) is int and size > 0 and size == gib * 1024 * MIB,
+            "数据集大小与用例不符")
+    require(isinstance(sha256, str) and re.fullmatch(r"[0-9a-f]{64}", sha256)
+            and manifest["size"] == size and manifest["sha256"] == sha256,
+            "样本与原件清单不符")
+
+
+def matches_source(source, *, case, label, endpoint, bucket, size, sha256):
+    return (source.get("ok") is True
+            and all(source.get(key) == value for key, value in
+                    dict(case=case, label=label, endpoint=endpoint, bucket=bucket,
+                         size=size, sha256=sha256).items()))
+
+
 def worker(job, gate, start, folder, timeout):
     result = dict(job)
     try:
@@ -119,6 +135,10 @@ def worker(job, gate, start, folder, timeout):
             if writing:
                 response.read()
             else:
+                declared = response.headers.get_all("Content-Length", [])
+                if declared:
+                    require(len(declared) == 1 and re.fullmatch(r"[0-9]+", declared[0])
+                            and int(declared[0]) == length, "响应 Content-Length 与预期不符")
                 for data in blocks(response, length):
                     stream.write(data)
                 require(not response.read(1), "响应过长")
@@ -165,15 +185,15 @@ def run(root, case, label, endpoint, bucket, timeout, write=False, source=None):
     require(re.fullmatch(r"[a-zA-Z0-9_-]+", label), "轮次名无效")
     manifest = load(root / "manifest.json")
     size = manifest["size"]
-    gib, objects, parent = CASES[case]
-    require(size == gib * 1024 * MIB, "数据集大小与用例不符")
+    _, objects, parent = CASES[case]
+    check_dataset(manifest, case, size, manifest["sha256"])
     count = 16 if case == "R-03" else objects
     length = size // count
     if parent:
         require(source and not write and re.fullmatch(r"[a-zA-Z0-9_-]+", source), "请指定来源轮次")
         prev = load(root / f"{parent}-{source}" / "result.json")
-        require(prev["ok"] and prev["case"] == parent and prev["bucket"] == bucket
-                and prev["endpoint"] == endpoint and prev["sha256"] == manifest["sha256"],
+        require(matches_source(prev, case=parent, label=source, endpoint=endpoint,
+                               bucket=bucket, size=size, sha256=manifest["sha256"]),
                 "写入来源不匹配")
         require(shutil.disk_usage(root).free > size, "下载空间不足")
     else:
@@ -226,9 +246,9 @@ def read_round(folder, case, label):
     require(plan["case"] == case and plan["label"] == label, "计划与目录不符")
     require(all(isinstance(plan[k], str) and plan[k].strip()
                 for k in ("endpoint", "bucket", "sha256")), "计划字段无效")
-    require(type(plan["size"]) is int and plan["size"] > 0, "样本长度无效")
-    require(isinstance(plan["source"], str) and bool(plan["source"]) if case.startswith("R")
-            else plan["source"] is None, "来源轮次无效")
+    check_dataset(load(folder.parent / "manifest.json"), case, plan["size"], plan["sha256"])
+    require(isinstance(plan["source"], str) and re.fullmatch(r"[a-zA-Z0-9_-]+", plan["source"])
+            if CASES[case][2] else plan["source"] is None, "来源轮次无效")
     result = folder / "result.json"
     if not result.exists():
         return dict(plan, ok=False)
@@ -268,15 +288,26 @@ def report(root):
             info = read_round(folder, case, label)
         except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
             info = dict(case=case, label=label, source=None, endpoint="", bucket="", ok=False,
-                        problem=f"异常样本 {folder.name} · {type(exc).__name__}")
+                        problem=f"异常样本 {folder.name} · {exc}")
         samples.append((folder, info))
-    verified = {(BASE_READ[r["case"]], r["source"], r["endpoint"], r["bucket"], r["sha256"])
+    by_round = {(r["case"], r["label"]): r for _, r in samples}
+    for folder, r in samples:
+        parent = CASES[r["case"]][2]
+        if not (r["ok"] and parent):
+            continue
+        source = by_round.get((parent, r["source"]), {})
+        if not matches_source(source, case=parent, label=r["source"], endpoint=r["endpoint"],
+                              bucket=r["bucket"], size=r["size"], sha256=r["sha256"]):
+            r.update(ok=False, problem=f"异常样本 {folder.name} · 写入来源不匹配")
+    verified = {(BASE_READ[r["case"]], r["source"], r["endpoint"], r["bucket"],
+                 r["size"], r["sha256"])
                 for _, r in samples if r["ok"] and r["case"] in BASE_READ}
     rows = []
     for folder, r in samples:
         case = r["case"]
         row = dict(case=case, label=r["label"], source=r["source"], endpoint=r["endpoint"],
-                   bucket=r["bucket"], client_mib_s=r.get("client_mib_s"), device_mib_s=None,
+                   bucket=r["bucket"], size=r.get("size"), sha256=r.get("sha256"),
+                   client_mib_s=r.get("client_mib_s"), device_mib_s=None,
                    business_mib_s=None, evidence="", state=r.get("problem","失败或未完成"))
         rows.append(row)
         if not r["ok"]:
@@ -284,7 +315,8 @@ def report(root):
         if not r["overlap"]:
             row["state"] = "未命中并发"
             continue
-        if case.startswith("W") and (case, r["label"], r["endpoint"], r["bucket"], r["sha256"]) not in verified:
+        if case.startswith("W") and (case, r["label"], r["endpoint"], r["bucket"],
+                                      r["size"], r["sha256"]) not in verified:
             row["state"] = "待完整读回"
             continue
         proof = r.get("proof")
@@ -316,8 +348,10 @@ def report(root):
                 group[key] = dict(mean=statistics.mean(values), median=statistics.median(values))
     for case, base in BASE.items():
         a, b = stats.get(case, {}), stats.get(base, {})
-        targets = {(r["label"], r["endpoint"], r["bucket"]) for r in rows if r["case"] == case}
-        baseline = {(r["label"], r["endpoint"], r["bucket"]) for r in rows if r["case"] == base}
+        def pairing(round_case):
+            return {(r["label"], r["source"], r["endpoint"], r["bucket"], r["size"], r["sha256"])
+                    for r in rows if r["case"] == round_case and r["label"] != "warmup"}
+        targets, baseline = pairing(case), pairing(base)
         if (targets == baseline and a.get("rounds", 0) >= 5
                 and "business_mib_s" in a and "business_mib_s" in b):
             a["business_ratio"] = a["business_mib_s"]["median"] / b["business_mib_s"]["median"]

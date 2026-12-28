@@ -2,7 +2,7 @@
 
 [测试入口](../README.md) · [设计规范](../test-design.md) · 自动生成，请修改对应来源。
 
-共 203 个主场景。各行均为设计要求，不能直接计为已通过。 [分层说明](../operations/evidence.md) · [排期](../operations/environment.md)
+共 204 个主场景。各行均为设计要求，不能直接计为已通过。 [分层说明](../operations/evidence.md) · [排期](../operations/environment.md)
 
 T2 用隔离故障桩，T3 使用 HOLO/VTL 和集群。可在此完成本组断言，不能据此证明其他场景的机械、介质或性能指标。
 
@@ -45,12 +45,13 @@ T2 用隔离故障桩，T3 使用 HOLO/VTL 和集群。可在此完成本组断�
 |[FT-TAPE-11](../cases/05-pool-media.md#ft-tape-11) 校验损坏链与标签诊断|G2 P1<br>R2 通用|无|T1 · 对照池成员、卷引用、策略修订与原回执，失败无部分变更<br>T3 · 虚拟驱动复现候选过滤与介质选择，核协议轨迹、任务及虚拟库存|
 |[FT-FMT-07](../cases/05-pool-media.md#ft-fmt-07) 已分池介质保护|G1 P0<br>R4 通用|无|T1 · P2 提交后复查 P1 原成员与修订<br>T2 · 模拟已分池标签及装载，FORMAT 调用必须为零|
 
-## 出入库与介质移动 · 10 个
+## 出入库与介质移动 · 11 个
 
 |场景|排期条件|时点|无需实带的断言和证据|
 |---|---|---|---|
 |[FT-MOVE-01](../cases/06-media-movement.md#ft-move-01) 在线已分池卷出库保护|G1 P0<br>R3 独占槽|无|T1 · 在线卷的池归属与预约保持<br>T2 · 采集拒绝状态及零 MOVE 命令|
 |[FT-EXP-08](../cases/06-media-movement.md#ft-exp-08) 目标槽不足|G1 P0<br>R3 独占槽|无|T1 · 目标已满时检查批次未错误到位<br>T2 · 模拟无可用槽，核邻槽无覆盖、无改投|
+|[HA-IE-10](../cases/06-media-movement.md#ha-ie-10) 共享 I/E 批次提交未知后继续原队列|G1 P1<br>R3 受控共享槽|M5|T1 · M5 · 隔离 FDB 的事务完成及回复丢失，原请求回执、单项和预约索引<br>T2 · M5 · 模拟站锁和介质位置，按原命令 ID 计数并核下一盘续排|
 |[FT-IEFLOW-02](../cases/06-media-movement.md#ft-ieflow-02) 纯机械共享槽禁止越权操作|G1 P0<br>R3 共享槽|无|T1 · 核共享槽模式、权限及返程预约<br>T2 · 模拟纯机械布局，拒绝驱动直出及受控动作，合法暂存走原槽|
 |[FT-INB-06](../cases/06-media-movement.md#ft-inb-06) 存储槽不足|G1 P0<br>R3 独占槽|无|T1 · 无合法目的时归属和库存不变<br>T2 · 模拟满槽与恢复，核等待原因和实际选择目标|
 |[FT-INB-07](../cases/06-media-movement.md#ft-inb-07) 重复条码|G1 P0<br>R3 独占槽|无|T1 · 条码冲突不改变原归属<br>T2 · 盘点桩返回重复条码，核身份诊断及零歧义 MOVE|
@@ -216,7 +217,7 @@ T2 用隔离故障桩，T3 使用 HOLO/VTL 和集群。可在此完成本组断�
 |[HA-VIP-02](../cases/14-ha-fencing.md#ha-vip-02) VIP 正常迁移|G2 P1<br>R0 通用|连续观测|T2 · 连续观测 · 按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者<br>T3 · 连续观测 · 多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
 |[HA-VIP-03](../cases/14-ha-fencing.md#ha-vip-03) Holder 进程崩溃|G1 P0<br>R0 通用|连续观测|T2 · 连续观测 · 按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者<br>T3 · 连续观测 · 多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
 |[HA-VIP-04](../cases/14-ha-fencing.md#ha-vip-04) 旧端失联期间的 VIP 互斥|G1 P0<br>R0 通用|连续观测|T2 · 连续观测 · 按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者<br>T3 · 连续观测 · 多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
-|[HA-VIP-05](../cases/14-ha-fencing.md#ha-vip-05) VIP 网卡断开|G2 P1<br>R0 通用|连续观测|T2 · 连续观测 · 按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者<br>T3 · 连续观测 · 多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
+|[HA-VIP-05](../cases/14-ha-fencing.md#ha-vip-05) VIP 网卡断开|G2 P1<br>R3 双驱及以上|连续观测|T2 · 连续观测 · 按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者<br>T3 · 连续观测 · 多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
 |[HA-VIP-06](../cases/14-ha-fencing.md#ha-vip-06) VIP 网卡恢复|G2 P1<br>R0 通用|连续观测|T2 · 连续观测 · 按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者<br>T3 · 连续观测 · 多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
 |[HA-VIP-07](../cases/14-ha-fencing.md#ha-vip-07) VIP 进程暂停|G1 P0<br>R0 通用|连续观测|T2 · 连续观测 · 按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者<br>T3 · 连续观测 · 多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
 |[HA-VIP-08](../cases/14-ha-fencing.md#ha-vip-08) 暂停进程恢复|G1 P0<br>R0 通用|连续观测|T2 · 连续观测 · 按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者<br>T3 · 连续观测 · 多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -225,7 +226,7 @@ T2 用隔离故障桩，T3 使用 HOLO/VTL 和集群。可在此完成本组断�
 |[HA-VIP-13](../cases/14-ha-fencing.md#ha-vip-13) 全部 Drive 故障|G2 P1<br>R0 通用|连续观测|T2 · 连续观测 · 按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者<br>T3 · 连续观测 · 多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
 |[HA-VIP-14](../cases/14-ha-fencing.md#ha-vip-14) 旧 Holder 恢复|G1 P0<br>R0 通用|M7|T2 · M7 · 按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者<br>T3 · M7 · 多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
 |[HA-COM-01](../cases/14-ha-fencing.md#ha-com-01) 所有角色集中节点断电|G3 P0<br>R0 通用|连续观测|T2 · 连续观测 · 按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者<br>T3 · 连续观测 · 多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
-|[HA-COM-02](../cases/14-ha-fencing.md#ha-com-02) VIP 与 Leader 同节点断电|G3 P0<br>R0 通用|连续观测|T2 · 连续观测 · 按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者<br>T3 · 连续观测 · 多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
+|[HA-COM-02](../cases/14-ha-fencing.md#ha-com-02) VIP 与 Leader 同节点断电|G3 P0<br>R3 双驱及以上|连续观测|T2 · 连续观测 · 按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者<br>T3 · 连续观测 · 多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
 |[HA-COM-03](../cases/14-ha-fencing.md#ha-com-03) Leader 与 D1 Owner 同节点断电|G3 P0<br>R0 双驱及以上|连续观测|T2 · 连续观测 · 按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者<br>T3 · 连续观测 · 多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
 |[HA-COM-04](../cases/14-ha-fencing.md#ha-com-04) VIP 与 D1 Owner 同节点断电|G3 P0<br>R0 通用|连续观测|T2 · 连续观测 · 按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者<br>T3 · 连续观测 · 多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
 |[HA-COM-05](../cases/14-ha-fencing.md#ha-com-05) 双 Drive 同一非 Leader 节点断电|G3 P0<br>R0 双驱及以上|连续观测|T2 · 连续观测 · 按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者<br>T3 · 连续观测 · 多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|

@@ -23,7 +23,7 @@
 |[F07-002](coverage.md#f07-002)|[HA-FMT-01](../cases/05-pool-media.md#ha-fmt-01)|[HA-FMT-11](../cases/05-pool-media.md#ha-fmt-11)|[HA-FMT-02](../cases/05-pool-media.md#ha-fmt-02)、[HA-FMT-07](../cases/05-pool-media.md#ha-fmt-07)、[HA-FMT-08](../cases/05-pool-media.md#ha-fmt-08)、[HA-FMT-09](../cases/05-pool-media.md#ha-fmt-09)、[HA-FMT-10](../cases/05-pool-media.md#ha-fmt-10)|[HA-FMT-03](../cases/05-pool-media.md#ha-fmt-03)|[HA-FMT-04](../cases/05-pool-media.md#ha-fmt-04)|[HA-FMT-05](../cases/05-pool-media.md#ha-fmt-05)|[HA-FMT-06](../cases/05-pool-media.md#ha-fmt-06)、[HA-FMT-08](../cases/05-pool-media.md#ha-fmt-08)|
 |[F08-001](coverage.md#f08-001)|[HA-EXP-01](../cases/06-media-movement.md#ha-exp-01)|[HA-EXP-07](../cases/06-media-movement.md#ha-exp-07)|[HA-EXP-02](../cases/06-media-movement.md#ha-exp-02)|[HA-EXP-03](../cases/06-media-movement.md#ha-exp-03)|[HA-EXP-04](../cases/06-media-movement.md#ha-exp-04)|[HA-EXP-05](../cases/06-media-movement.md#ha-exp-05)|[HA-EXP-06](../cases/06-media-movement.md#ha-exp-06)|
 |[F08-002](coverage.md#f08-002)|[HA-INB-01](../cases/06-media-movement.md#ha-inb-01)|[HA-INB-07](../cases/06-media-movement.md#ha-inb-07)|[HA-INB-02](../cases/06-media-movement.md#ha-inb-02)|[HA-INB-03](../cases/06-media-movement.md#ha-inb-03)|[HA-INB-04](../cases/06-media-movement.md#ha-inb-04)|[HA-INB-05](../cases/06-media-movement.md#ha-inb-05)|[HA-INB-06](../cases/06-media-movement.md#ha-inb-06)|
-|[F08-003](coverage.md#f08-003)|[HA-IE-03](../cases/06-media-movement.md#ha-ie-03)、[HA-IE-05](../cases/06-media-movement.md#ha-ie-05)|[HA-IE-01](../cases/06-media-movement.md#ha-ie-01)|[HA-IE-04](../cases/06-media-movement.md#ha-ie-04)|[HA-IE-02](../cases/06-media-movement.md#ha-ie-02)|—|—|[HA-IE-06](../cases/06-media-movement.md#ha-ie-06)|
+|[F08-003](coverage.md#f08-003)|[HA-IE-03](../cases/06-media-movement.md#ha-ie-03)、[HA-IE-05](../cases/06-media-movement.md#ha-ie-05)|[HA-IE-01](../cases/06-media-movement.md#ha-ie-01)|[HA-IE-04](../cases/06-media-movement.md#ha-ie-04)|[HA-IE-02](../cases/06-media-movement.md#ha-ie-02)|[HA-IE-10](../cases/06-media-movement.md#ha-ie-10)|—|[HA-IE-06](../cases/06-media-movement.md#ha-ie-06)|
 |[F08-004](coverage.md#f08-004)|—|—|—|—|[HA-SLOT-03](../cases/06-media-movement.md#ha-slot-03)|—|—|
 |[F09-001](coverage.md#f09-001)|[HA-PUT-09](../cases/07-archive-read.md#ha-put-09)|—|—|—|[HA-WRITE-17](../cases/07-archive-read.md#ha-write-17)|[HA-WRITE-19](../cases/07-archive-read.md#ha-write-19)|—|
 |[F09-002](coverage.md#f09-002)|[HA-READ-19](../cases/07-archive-read.md#ha-read-19)|[HA-READ-19](../cases/07-archive-read.md#ha-read-19)|[HA-READ-01](../cases/07-archive-read.md#ha-read-01)、[HA-READ-02](../cases/07-archive-read.md#ha-read-02)、[HA-READ-05](../cases/07-archive-read.md#ha-read-05)、[HA-READ-06](../cases/07-archive-read.md#ha-read-06)、[HA-READ-12](../cases/07-archive-read.md#ha-read-12)、[HA-READ-15](../cases/07-archive-read.md#ha-read-15)、[HA-READ-16](../cases/07-archive-read.md#ha-read-16)、[FT-S3-31](../cases/08-s3.md#ft-s3-31)|[HA-READ-19](../cases/07-archive-read.md#ha-read-19)|—|—|[HA-READ-19](../cases/07-archive-read.md#ha-read-19)|
@@ -73,6 +73,7 @@
 |用例|场景|属性|优先级 / 选测|必要层|拓扑|风险|
 |---|---|---|---|---|---|---|
 |[HA-STOP-01](../cases/01-cluster.md#ha-stop-01)|停机排空与撤址确认身份|可靠性、业务恢复|P0 / G1|T2 T3|通用|R1|
+|[FT-E2E-09](../cases/02-library-lifecycle.md#ft-e2e-09)|第一库持续读写期间在线纳管第二库|功能、可靠性|P1 / G1|T4|跨物理库|R3|
 |[HA-HOF-01](../cases/02-library-lifecycle.md#ha-hof-01)|交还期间 Leader 切换|可靠性、业务恢复|P0 / G1|T2 T4|通用|R3|
 |[HA-HOF-04](../cases/02-library-lifecycle.md#ha-hof-04)|已交还状态下三节点服务重启|可靠性、业务恢复|P0 / G1|T2 T4|通用|R3|
 |[HA-HOF-06](../cases/02-library-lifecycle.md#ha-hof-06)|重新取得时第二驱动不可达|可靠性、业务恢复|P0 / G1|T2 T4|双驱及以上|R3|
@@ -117,7 +118,7 @@
 |[HA-PHY-03](../cases/14-ha-fencing.md#ha-phy-03)|库存与介质清单|可靠性、围栏与接管|P0 / G0|T4|通用|R0|
 |[HA-PHY-04](../cases/14-ha-fencing.md#ha-phy-04)|逐设备执行权|可靠性、围栏与接管|P0 / G0|T4|通用|R0|
 |[HA-PHY-05](../cases/14-ha-fencing.md#ha-phy-05)|实带基准读|可靠性、围栏与接管|P0 / G0|T4|通用|R2|
-|[HA-PHY-06](../cases/14-ha-fencing.md#ha-phy-06)|受管写入与冷读|可靠性、围栏与接管|P0 / G0|T4|通用|R2|
+|[HA-PHY-06](../cases/14-ha-fencing.md#ha-phy-06)|受管写入与冷读|可靠性、围栏与接管|P0 / G0|T4|通用|R3|
 |[HA-PHY-07](../cases/14-ha-fencing.md#ha-phy-07)|双驱并行与故障域|可靠性、并发|P0 / G1|T4|双驱及以上|R2|
 |[HA-RAFT-01](../cases/14-ha-fencing.md#ha-raft-01)|Leader 正常退出|可靠性、围栏与接管|P0 / G0|T2 T3|通用|R0|
 |[HA-RAFT-02](../cases/14-ha-fencing.md#ha-raft-02)|Leader 进程崩溃|可靠性、围栏与接管|P0 / G1|T2 T3|通用|R0|
@@ -134,7 +135,7 @@
 |[HA-VIP-02](../cases/14-ha-fencing.md#ha-vip-02)|VIP 正常迁移|可靠性、围栏与接管|P1 / G2|T2 T3|通用|R0|
 |[HA-VIP-03](../cases/14-ha-fencing.md#ha-vip-03)|Holder 进程崩溃|可靠性、围栏与接管|P0 / G1|T2 T3|通用|R0|
 |[HA-VIP-04](../cases/14-ha-fencing.md#ha-vip-04)|旧端失联期间的 VIP 互斥|可靠性、并发|P0 / G1|T2 T3|通用|R0|
-|[HA-VIP-05](../cases/14-ha-fencing.md#ha-vip-05)|VIP 网卡断开|可靠性、围栏与接管|P1 / G2|T2 T3|通用|R0|
+|[HA-VIP-05](../cases/14-ha-fencing.md#ha-vip-05)|VIP 网卡断开|可靠性、围栏与接管|P1 / G2|T2 T3|双驱及以上|R3|
 |[HA-VIP-06](../cases/14-ha-fencing.md#ha-vip-06)|VIP 网卡恢复|可靠性、围栏与接管|P1 / G2|T2 T3|通用|R0|
 |[HA-VIP-07](../cases/14-ha-fencing.md#ha-vip-07)|VIP 进程暂停|可靠性、围栏与接管|P0 / G1|T2 T3|通用|R0|
 |[HA-VIP-08](../cases/14-ha-fencing.md#ha-vip-08)|暂停进程恢复|可靠性、围栏与接管|P0 / G1|T2 T3|通用|R0|
@@ -145,7 +146,7 @@
 |[HA-PR-02](../cases/14-ha-fencing.md#ha-pr-02)|旧 Owner 保留 PR|可靠性、围栏与接管|P0 / G1|T2 T4|通用|R3|
 |[HA-PR-10](../cases/14-ha-fencing.md#ha-pr-10)|旧 Owner 尝试继续写入|可靠性、围栏与接管|P0 / G1|T2 T4|通用|R3|
 |[HA-COM-01](../cases/14-ha-fencing.md#ha-com-01)|所有角色集中节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|通用|R0|
-|[HA-COM-02](../cases/14-ha-fencing.md#ha-com-02)|VIP 与 Leader 同节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|通用|R0|
+|[HA-COM-02](../cases/14-ha-fencing.md#ha-com-02)|VIP 与 Leader 同节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|双驱及以上|R3|
 |[HA-COM-03](../cases/14-ha-fencing.md#ha-com-03)|Leader 与 D1 Owner 同节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|双驱及以上|R0|
 |[HA-COM-04](../cases/14-ha-fencing.md#ha-com-04)|VIP 与 D1 Owner 同节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|通用|R0|
 |[HA-COM-05](../cases/14-ha-fencing.md#ha-com-05)|双 Drive 同一非 Leader 节点断电|可靠性、围栏与接管|P0 / G3|T2 T3|双驱及以上|R0|

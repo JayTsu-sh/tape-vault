@@ -236,7 +236,7 @@
 |---|---|
 |需求 / 场景|[F15-001](../specs/functional-specification.md#f15-001)、[F15-003](../specs/functional-specification.md#f15-003) · 功能 · 并发|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 仅单驱 · 人工|
+|选测|G1 · R3 · 仅单驱 · 人工|
 |必要验证层|T3 T4|
 |T3 取证|在指定虚拟拓扑回放排队，核命令重叠、串行搬移和业务完成次序|
 |T4 取证|需实际驱动位置与时序，按 SN 对齐 READ、WRITE、装卸、排队和完成时间|

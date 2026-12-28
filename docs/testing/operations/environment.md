@@ -13,8 +13,8 @@ python -B docs/testing/scripts/generate_plan.py --tier T0 --gate all
 python -B docs/testing/scripts/generate_plan.py --tier T1 --scope software --gate all
 # 需要真机的初始化场景，先在双驱模拟器做时序预验
 python -B docs/testing/scripts/generate_plan.py --tier T2 --scope hardware --gate all --drives 2 --req F07-002
-# 两个虚拟库各一驱，预验不要求实带的故障组合
-python -B docs/testing/scripts/generate_plan.py --tier T3 --scope simulation --gate all --drives 2 --cap 跨物理库 --max-risk 2 --req F13-004
+# 两个虚拟库各一驱，预验最终需要双库实带的故障场景（不连接实带）
+python -B docs/testing/scripts/generate_plan.py --tier T3 --scope hardware --gate all --drives 2 --cap 跨物理库 --max-risk 3 --req F13-004
 # 单驱物理窗口仅排已获准的读写和换带分支，示例预算两小时
 python -B docs/testing/scripts/generate_plan.py --tier T4 --scope hardware --gate all --drives 1 --max-risk 3 --minutes 120 --req F15-001
 ```
