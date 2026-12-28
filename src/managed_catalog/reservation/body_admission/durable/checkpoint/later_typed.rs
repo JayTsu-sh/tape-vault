@@ -114,10 +114,7 @@ impl ManagedCatalog {
         let device: &dyn ScsiTransport = strict
             .as_ref()
             .map_or(device, |transport| transport as &dyn ScsiTransport);
-        let handle = device
-            .guarded_handle_id()
-            .ok_or(TapeError::ReadIntegrity("后继分页原设备通道缺失"))?;
-        let _pin = device.pin_guarded_lane(Some(handle))?;
+        let (_, _pin) = crate::scsi::transport::pin_recovery_lane(device)?;
         let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
         let refs = member_refs(&members);
         let mut physical_files = 0u64;

@@ -937,10 +937,7 @@ impl ManagedCatalog {
                 .map_err(catalog)?;
             (members, expected_files)
         };
-        let handle = device
-            .guarded_handle_id()
-            .ok_or(TapeError::ReadIntegrity("分页原设备通道缺失"))?;
-        let _pin = device.pin_guarded_lane(Some(handle))?;
+        let (_, _pin) = crate::scsi::transport::pin_recovery_lane(device)?;
         let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
         let mut physical_files = 0u64;
         volume.index().walk_files(|_, _| physical_files += 1);
@@ -1153,10 +1150,7 @@ impl ManagedCatalog {
         let device = strict_transport
             .as_ref()
             .map_or(device, |transport| transport as &dyn ScsiTransport);
-        let handle = device
-            .guarded_handle_id()
-            .ok_or(TapeError::ReadIntegrity("分页原设备通道缺失"))?;
-        let _lane = device.pin_guarded_lane(Some(handle))?;
+        let (_, _lane) = crate::scsi::transport::pin_recovery_lane(device)?;
         let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
         let current = volume.verified_deferred_recovery_index_construct()?;
         let mut physical_files = 0u64;

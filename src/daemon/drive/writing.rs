@@ -4040,6 +4040,20 @@ pub(crate) async fn fixture_paged_worker_cohort(
                 .unwrap()
         );
     } else {
+        if paged && shared_group {
+            // A completed command on a sibling dispatcher invalidates the
+            // local lane without changing the original FDB or tape body.
+            reservation::verify_holder(&active.device, owner.claim.reservation()).unwrap();
+            let sibling = active.device.for_same_device(Box::new(
+                library.drive_as(0, u32::from(owner.claim.node)),
+            ));
+            sibling
+                .execute_no_data(&crate::scsi::cdb::test_unit_ready(), 1000)
+                .unwrap()
+                .into_good()
+                .unwrap();
+            assert!(active.device.guarded_handle_id().is_none());
+        }
         assert!(
             worker
                 .checkpoint_pending_deferred_body(&mut active, &permit, || true)

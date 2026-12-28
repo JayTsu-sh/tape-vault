@@ -1152,6 +1152,72 @@ mod tests {
         drop(lane);
     }
 
+    #[cfg(feature = "hardware-fault-tests")]
+    #[test]
+    fn paged_cold_recovery_pins_fresh_lane_before_mount_and_body_proof() {
+        use crate::daemon::executor::{monitor::Tracked, operation_guard::Guard};
+        use crate::ltfs::{
+            mkltfs::{MkltfsOptions, mkltfs},
+            volume::LtfsVolume,
+        };
+        use crate::scsi::{
+            onboarding_test_fixture::{SimCartridge, SimLibrary},
+            reservation,
+            transport::pin_recovery_lane,
+        };
+        let library = SimLibrary::new(1, 1, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("L00001L8", 8 << 30), 0)
+            .unwrap();
+        library.load_into_drive("L00001L8", 0).unwrap();
+        let raw = library.drive(0);
+        mkltfs(&raw, &MkltfsOptions::default()).unwrap();
+        let key = reservation::ReservationKey::new(1, 1);
+        reservation::fence(&raw, key).unwrap();
+        let original = LtfsVolume::mount(&raw)
+            .unwrap()
+            .committed_index_construct();
+        let permit = Arc::new(Permission::default());
+        assert!(permit.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(30)));
+        let guarded = GuardedTransport::new(Box::new(raw), permit, 1);
+        let tur = crate::scsi::cdb::test_unit_ready();
+        guarded.execute_no_data(&tur, 1000).unwrap().into_good().unwrap();
+        let preceding_handle = guarded.guarded_handle_id().unwrap();
+        let sibling = guarded.for_same_device(Box::new(library.drive(0)));
+        sibling
+            .execute_no_data(&tur, 1000)
+            .unwrap()
+            .into_good()
+            .unwrap();
+        assert_eq!(guarded.guarded_handle_id(), None);
+        let tracked = Tracked::new(&guarded, "recover-writer");
+        let checked = Guard::new_bracketed_read(&tracked, || {
+            reservation::verify_holder_without_ua_retry(&guarded, key)
+        });
+
+        let (handle, lane) = pin_recovery_lane(&checked).unwrap();
+        assert_ne!(handle, preceding_handle);
+        assert!(checked.pin_guarded_lane(Some(preceding_handle)).is_err());
+        assert!(sibling.execute_no_data(&tur, 1000).is_err());
+        let mounted = LtfsVolume::mount_for_deferred_recovery(&checked, key).unwrap();
+        assert_eq!(
+            mounted
+                .verified_deferred_recovery_index_construct()
+                .unwrap(),
+            original
+        );
+        checked.verify_proof().unwrap();
+        assert_eq!(checked.guarded_handle_id(), Some(handle));
+        assert!(sibling.execute_no_data(&tur, 1000).is_err());
+        drop(lane);
+        sibling
+            .execute_no_data(&tur, 1000)
+            .unwrap()
+            .into_good()
+            .unwrap();
+        assert_eq!(checked.guarded_handle_id(), None);
+    }
+
     #[cfg(feature = "fdb")]
     #[test]
     fn guarded_handle_identity_distinguishes_reopened_lane_under_same_permission() {
