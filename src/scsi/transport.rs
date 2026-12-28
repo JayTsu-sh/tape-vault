@@ -391,6 +391,20 @@ pub trait ScsiTransport {
     fn identity(&self) -> &str;
 }
 
+/// Pin the local execution lane before a fresh, independent recovery mount.
+/// Only call before collecting original physical evidence. Existing witnesses
+/// must continue to compare their captured lane without requalification.
+#[cfg(feature = "fdb")]
+pub(crate) fn pin_recovery_lane(
+    device: &dyn ScsiTransport,
+) -> Result<(uuid::Uuid, GuardedLaneScope<'_>)> {
+    let handle = device
+        .qualify_guarded_lane()?
+        .ok_or(TapeError::ReadIntegrity("分页原设备通道缺失"))?;
+    let scope = device.pin_guarded_lane(Some(handle))?;
+    Ok((handle, scope))
+}
+
 /// Select the physical witness supported by this managed command lane.
 /// `None` here denotes exact SG command/session evidence, not an attested
 /// mutation token. The caller must pin the actual managed execution lane and

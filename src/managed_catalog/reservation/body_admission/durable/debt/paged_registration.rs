@@ -975,10 +975,7 @@ impl ManagedCatalog {
                 strict.as_ref().map_or(device, |transport| {
                     transport as &dyn crate::scsi::transport::ScsiTransport
                 });
-            let handle = device
-                .guarded_handle_id()
-                .ok_or(TapeError::ReadIntegrity("分页正文恢复缺少固定设备通道"))?;
-            let _lane = device.pin_guarded_lane(Some(handle))?;
+            let (_, _lane) = crate::scsi::transport::pin_recovery_lane(device)?;
             let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
             let refs = members
                 .iter()

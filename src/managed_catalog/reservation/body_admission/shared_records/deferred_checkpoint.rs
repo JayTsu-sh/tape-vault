@@ -28,10 +28,9 @@ impl<'a> SharedCheckpointTransport<'a> {
         device: &'a dyn crate::scsi::transport::ScsiTransport,
     ) -> TapeResult<Self> {
         let execution = device.execution_guard().ok_or_else(Self::lost)?;
-        let handle = device.guarded_handle_id().ok_or_else(Self::lost)?;
+        let (handle, lane) = crate::scsi::transport::pin_recovery_lane(device)?;
         let medium = crate::scsi::transport::shared_medium_evidence(device)?;
         let session = device.session_epoch().ok_or_else(Self::lost)?;
-        let lane = device.pin_guarded_lane(Some(handle))?;
         let transport = Self {
             device,
             _lane: lane,
