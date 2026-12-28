@@ -36,6 +36,7 @@ mod drive_content;
 mod drive_upload;
 mod handoff;
 mod inventory;
+mod library_tasks;
 mod lifecycle;
 mod management;
 mod nodes;
@@ -424,6 +425,12 @@ fn metadata_router(ctx: Arc<Context>) -> Router {
             axum::routing::post(replicated_pools::resolve),
         )
         .route("/admin/libraries", get(queries::libraries))
+        .route("/admin/library-tasks", get(library_tasks::libraries))
+        .route("/admin/library-tasks/{id}", get(library_tasks::show))
+        .route(
+            "/admin/libraries/{serial}/lifecycle-tasks",
+            get(library_tasks::list),
+        )
         .route("/libraries/{serial}/admin/library", get(queries::library))
         .route("/libraries/{serial}/admin/drives", get(queries::drives))
         .route(

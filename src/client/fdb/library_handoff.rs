@@ -78,19 +78,33 @@ impl FdbClient {
             return Err(rejected(response));
         }
         let value = response.json();
-        if value["library_serial"] != library
-            || value["namespace"] != namespace.to_string()
-            || value["operation"] != operation.to_string()
-            || change.is_some_and(|release| value["release"] != json!(release))
-            || !matches!(
-                value["phase"].as_str(),
-                Some("releasing" | "released" | "loading" | "blocked" | "online" | "failed")
-            )
-        {
+        verify_handoff_receipt(&value, library, namespace, operation)?;
+        if change.is_some_and(|release| value["release"] != json!(release)) {
             return Err(ClientError::Verification(
                 "带库交还或加载回执与原请求不符".into(),
             ));
         }
         Ok(Some(value))
     }
+}
+
+pub(super) fn verify_handoff_receipt(
+    value: &Value,
+    library: &str,
+    namespace: Uuid,
+    operation: Uuid,
+) -> Result<()> {
+    if value["library_serial"] != library
+        || value["namespace"] != namespace.to_string()
+        || value["operation"] != operation.to_string()
+        || !matches!(
+            value["phase"].as_str(),
+            Some("releasing" | "released" | "loading" | "blocked" | "online" | "failed")
+        )
+    {
+        return Err(ClientError::Verification(
+            "带库交还或加载回执与原请求不符".into(),
+        ));
+    }
+    Ok(())
 }

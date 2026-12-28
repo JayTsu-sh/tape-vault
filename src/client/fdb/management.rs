@@ -506,7 +506,15 @@ impl ManagementRequestFile {
 impl FdbClient {
     pub fn management_context(&self, library: &str) -> Result<Value> {
         let value = parsed(
-            self.retry_request("GET", &format!("{}/context", base(library)?), None, &[])?,
+            self.retry_request_accepting(
+                "GET",
+                &format!("{}/context", base(library)?),
+                None,
+                &[],
+                |response| {
+                    response.status != 404 || response.json()["error"] != "library_not_found"
+                },
+            )?,
             &[200],
         )?;
         let ns = value["namespace"]
@@ -566,11 +574,14 @@ impl FdbClient {
                 .unwrap_or_default()
         );
         let value = parsed(
-            self.retry_request(
+            self.retry_request_accepting(
                 "GET",
                 &route,
                 None,
                 &header_refs(&pool_headers(namespace, logical)?),
+                |response| {
+                    response.status != 404 || response.json()["error"] != "library_not_found"
+                },
             )?,
             &[200],
         )?;

@@ -393,7 +393,7 @@ async fn onboard_by_serial_at(
     Ok(Some(decode_record_for_serial(serial, &raw)?))
 }
 
-fn decode_record_for_serial(serial: &str, raw: &[u8]) -> Result<LibraryOnboardRecord> {
+pub(super) fn decode_record_for_serial(serial: &str, raw: &[u8]) -> Result<LibraryOnboardRecord> {
     let record = decode_onboard_record(raw)?;
     if record.changer_serial != serial {
         return Err(CatalogError::Corrupt("纳管记录与机械手序列号不符"));
@@ -713,6 +713,17 @@ fn decode_library_scope(bytes: &[u8]) -> Result<ManagedPhysicalLibrary> {
     Ok(stored.library)
 }
 
+fn save_onboard_record(tr: &Transaction, record: &LibraryOnboardRecord) {
+    let serial = &record.changer_serial;
+    let raw = encode_onboard_record(record);
+    tr.set(&onboard_record_key(serial), &raw);
+    library_task_history::record_serial(tr, serial);
+    tr.set(
+        &library_task_history::receipt_key(serial, record.namespace, None),
+        &raw,
+    );
+}
+
 fn encode_onboard_record(record: &LibraryOnboardRecord) -> Vec<u8> {
     serde_json::to_vec(&StoredOnboardRecord {
         version: SCHEMA_VERSION,
@@ -894,10 +905,7 @@ async fn try_complete_onboarding_at(
     let updated =
         transition_onboard_record(current, LibraryOnboardPhase::Online, None, now_millis())?;
     tr.clear(&drive_ownership::onboard_changer_pr_receipt_key(ns, serial));
-    tr.set(
-        &onboard_record_key(serial),
-        &encode_onboard_record(&updated),
-    );
+    save_onboard_record(tr, &updated);
     tr.clear(&onboard_check_key(serial));
     clear_onboard_retries(tr, serial);
     for drive in &updated.drive_serials {
@@ -1201,10 +1209,7 @@ impl ManagedCatalog {
                                 now_millis(),
                             )?;
                             clear_onboard_retries(&tr, serial);
-                            tr.set(
-                                &onboard_record_key(serial),
-                                &encode_onboard_record(&resumed),
-                            );
+                            save_onboard_record(&tr, &resumed);
                         }
                         Ok(())
                     }
@@ -1293,10 +1298,7 @@ impl ManagedCatalog {
                         current.reason = None;
                         current.updated_at_millis = next_onboard_update(&current, ts);
                         tr.set(&library_key, &encode_library(&library));
-                        tr.set(
-                            &onboard_record_key(serial),
-                            &encode_onboard_record(&current),
-                        );
+                        save_onboard_record(&tr, &current);
                         tr.set(
                             &switch,
                             &serde_json::to_vec(&OnboardFcSwitch::AwaitingRaft(revision)).unwrap(),
@@ -1496,7 +1498,13 @@ impl ManagedCatalog {
         let page = read_page(&tr, &library_prefix(), after.as_deref(), limit, false).await?;
         page.items
             .into_iter()
-            .map(|(_, value)| Ok(decode_library_scope(&value)?.changer_serial))
+            .map(|(key, value)| {
+                let serial = decode_library_scope(&value)?.changer_serial;
+                if library_key(&serial) != key {
+                    return Err(CatalogError::Corrupt("受管物理带库登记与序列号不符"));
+                }
+                Ok(serial)
+            })
             .collect()
     }
 
@@ -1804,10 +1812,7 @@ impl ManagedCatalog {
                                     )?;
                                     tr.clear(&onboard_check_key(serial));
                                     clear_onboard_retries(&tr, serial);
-                                    tr.set(
-                                        &onboard_record_key(serial),
-                                        &encode_onboard_record(&resumed),
-                                    );
+                                    save_onboard_record(&tr, &resumed);
                                     return Ok(LibraryOnboardOutcome::Resumed {
                                         library,
                                         route,
@@ -1927,7 +1932,7 @@ impl ManagedCatalog {
                             for device in &input.devices {
                                 tr.set(&device_owner_key(device), serial.as_bytes());
                             }
-                            tr.set(&onboard_record_key(serial), &encode_onboard_record(&record));
+                            save_onboard_record(&tr, &record);
 
                             Ok(LibraryOnboardOutcome::Admitted {
                                 library,
@@ -1987,10 +1992,7 @@ impl ManagedCatalog {
                                         defer_onboard_retry_at(&tr, serial, None, ts).await?;
                                     }
                                     tr.clear(&onboard_check_key(serial));
-                                    tr.set(
-                                        &onboard_record_key(serial),
-                                        &encode_onboard_record(&updated),
-                                    );
+                                    save_onboard_record(&tr, &updated);
                                     Ok(updated)
                                 }
                             }
@@ -2448,10 +2450,7 @@ impl ManagedCatalog {
                                         ts,
                                     )?;
                                     tr.clear(&onboard_check_key(changer_serial));
-                                    tr.set(
-                                        &onboard_record_key(changer_serial),
-                                        &encode_onboard_record(&updated),
-                                    );
+                                    save_onboard_record(&tr, &updated);
                                     Ok(Some(updated))
                                 }
                             }
@@ -2485,10 +2484,7 @@ impl ManagedCatalog {
                             None,
                             ts,
                         )?;
-                        tr.set(
-                            &onboard_record_key(changer_serial),
-                            &encode_onboard_record(&updated),
-                        );
+                        save_onboard_record(&tr, &updated);
                         Ok(updated)
                     }
                     .await,
