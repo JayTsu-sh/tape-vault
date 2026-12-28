@@ -25,25 +25,28 @@ pub(in crate::daemon) struct DriveRouting<'a, 'b> {
 struct ReadRecallWaiter<'a, 'b, 'c> {
     routing: &'c DriveRouting<'a, 'b>,
     waiter: Uuid,
+    pool: Uuid,
+    volume: Uuid,
     recall: Option<Uuid>,
 }
 
 impl Drop for ReadRecallWaiter<'_, '_, '_> {
     fn drop(&mut self) {
-        let (Some(recall), Ok(runtime)) = (self.recall, tokio::runtime::Handle::try_current())
-        else {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let catalog = self.routing.catalog.clone();
         let serial = self.routing.serial.to_owned();
         let route = self.routing.route;
         let waiter = self.waiter;
+        let scope = (self.pool, self.volume);
+        let recall = self.recall;
         runtime.spawn(async move {
             if let Err(error) = catalog
-                .release_read_recall_waiter(&serial, route, recall, waiter)
+                .release_read_waiter(&serial, route, waiter, Some(scope), recall)
                 .await
             {
-                log::debug!("冷读 {recall} 等待退出确认失败，由等待记录到期收尾：{error}");
+                log::debug!("冷读等待者 {waiter} 退出确认失败，由等待记录到期收尾：{error}");
             }
         });
     }
@@ -207,11 +210,13 @@ impl<'a> DriveRouting<'a, '_> {
             write,
         };
         let mut pending = None;
-        let mut read_waiter = ReadRecallWaiter {
+        let mut read_waiter = recall.write.is_none().then(|| ReadRecallWaiter {
             routing: self,
             waiter: id,
+            pool,
+            volume,
             recall: None,
-        };
+        });
         let result = tokio::time::timeout(timeout, async {
             let mut watch_enabled = true;
             loop {
@@ -220,15 +225,21 @@ impl<'a> DriveRouting<'a, '_> {
                 }
                 pending = self
                     .catalog
-                    .request_drive_recall(self.serial, self.route, &recall, &drives)
+                    .poll_drive_recall(
+                        self.serial,
+                        self.route,
+                        &recall,
+                        &drives,
+                        read_waiter.as_ref().and_then(|waiter| waiter.recall),
+                    )
                     .await
                     .map_err(DriveAccessError::Catalog)?;
-                if recall.write.is_none()
+                if let Some(waiter) = &mut read_waiter
                     && let Some(shared) = pending.as_ref().filter(|shared| {
                         shared.write.is_none() && shared.pool == pool && shared.volume == volume
                     })
                 {
-                    read_waiter.recall = Some(shared.id);
+                    waiter.recall = Some(shared.id);
                 }
                 let next_poll = tokio::time::Instant::now() + RECALL_POLL_INTERVAL;
                 if let Some(original) = pending
@@ -324,7 +335,7 @@ impl DriveHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Router, http::StatusCode, routing::get};
+    use axum::{Router, extract::Path, http::StatusCode, routing::get};
     use tokio::{
         io::AsyncWriteExt,
         net::{TcpListener, TcpStream},
@@ -339,17 +350,19 @@ mod tests {
         let (serial, route, recall) = catalog.seed_waiting_read_recall_for_test().await;
         let pool = recall.pool;
         let volume = recall.volume;
+        let queued_volume = Uuid::new_v4();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = {
             let catalog = catalog.clone();
             let serial = serial.clone();
             Router::new().route(
-                "/",
-                get(move || {
+                "/{volume}",
+                get(move |Path(volume): Path<String>| {
                     let catalog = catalog.clone();
                     let serial = serial.clone();
                     async move {
+                        let volume = Uuid::parse_str(&volume).unwrap();
                         let routing = DriveRouting {
                             catalog: &catalog,
                             serial: &serial,
@@ -367,7 +380,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut client = TcpStream::connect(addr).await.unwrap();
         client
-            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .write_all(format!("GET /{volume} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
             .await
             .unwrap();
 
@@ -382,6 +395,39 @@ mod tests {
         })
         .await
         .unwrap();
+        let mut queued = TcpStream::connect(addr).await.unwrap();
+        queued
+            .write_all(
+                format!("GET /{queued_volume} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !catalog
+                .has_queued_read_turn_for_test(&serial, route, pool, queued_volume)
+                .await
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(queued);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while catalog
+                .has_queued_read_turn_for_test(&serial, route, pool, queued_volume)
+                .await
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("TCP 断开应在租期之前释放排队记录");
+        assert_eq!(
+            catalog.pending_drive_recall(&serial, route).await.unwrap(),
+            Some(recall)
+        );
+
         drop(client);
         tokio::time::timeout(Duration::from_secs(5), async {
             while catalog

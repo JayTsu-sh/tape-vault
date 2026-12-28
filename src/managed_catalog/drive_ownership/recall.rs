@@ -1939,6 +1939,19 @@ impl ManagedCatalog {
         request: &RecallRequest,
         drives: &[&str],
     ) -> Result<Option<DriveRecall>> {
+        self.poll_drive_recall(serial, route, request, drives, None)
+            .await
+    }
+
+    /// A reader carries the last matching turn it joined across polls.
+    pub(crate) async fn poll_drive_recall(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        request: &RecallRequest,
+        drives: &[&str],
+        prior_read_turn: Option<Uuid>,
+    ) -> Result<Option<DriveRecall>> {
         let millis = |duration: Duration| {
             u64::try_from(duration.as_millis())
                 .map_err(|_| CatalogError::Invalid("冷读等待预算超出范围"))
@@ -1963,7 +1976,30 @@ impl ManagedCatalog {
                 requests::retry_result(
                     async {
                         let ns = read_namespace(&tr, serial, route).await?;
-                        if let Some(recall) = pending(&tr, ns, serial).await? {
+                        let current_recall = pending(&tr, ns, serial).await?;
+                        if let Some(turn) = prior_read_turn.filter(|_| request.write.is_none()) {
+                            let rejected = |recall: &DriveRecall| {
+                                recall.id == turn
+                                    && recall.pool == request.pool
+                                    && recall.volume == request.volume
+                                    && recall.write.is_none()
+                                    && recall.unload_rejection.is_some()
+                            };
+                            let refused = match current_recall.as_ref().filter(|r| r.id == turn) {
+                                Some(current) => rejected(current),
+                                None => load::<DriveRecall>(
+                                    &tr,
+                                    &rejection_key(ns, serial, turn, request.pool, None),
+                                )
+                                .await?
+                                .as_ref()
+                                .is_some_and(rejected),
+                            };
+                            if refused {
+                                return Err(CatalogError::Invalid(RECALL_REJECTED));
+                            }
+                        }
+                        if let Some(recall) = current_recall {
                             if request.write.is_none()
                                 && recall.write.is_none()
                                 && recall.pool == request.pool
@@ -2702,6 +2738,7 @@ impl ManagedCatalog {
             .await?
     }
 
+    #[cfg(test)]
     pub(crate) async fn release_read_recall_waiter(
         &self,
         serial: &str,
@@ -2709,11 +2746,29 @@ impl ManagedCatalog {
         id: Uuid,
         waiter: Uuid,
     ) -> Result<()> {
+        self.release_read_waiter(serial, route, waiter, None, Some(id))
+            .await
+    }
+
+    pub(crate) async fn release_read_waiter(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        waiter: Uuid,
+        queued: Option<(Uuid, Uuid)>,
+        recall: Option<Uuid>,
+    ) -> Result<()> {
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
                         let ns = read_namespace(&tr, serial, route).await?;
+                        if let Some((pool, volume)) = queued {
+                            turns::release(&tr, ns, serial, pool, volume, waiter).await?;
+                        }
+                        let Some(id) = recall else {
+                            return Ok(());
+                        };
                         let Some(recall) = pending(&tr, ns, serial)
                             .await?
                             .filter(|r| r.id == id && r.write.is_none())

@@ -16,6 +16,14 @@ impl ReadWaiters {
         Self(key)
     }
 
+    pub(super) fn queued(ns: Uuid, serial: &str, pool: Uuid, volume: Uuid) -> Self {
+        let mut key = [PREFIX, b"drive-recall-queued-waiters/1/", ns.as_bytes()].concat();
+        append_component(&mut key, serial.as_bytes());
+        key.extend_from_slice(pool.as_bytes());
+        key.extend_from_slice(volume.as_bytes());
+        Self(key)
+    }
+
     pub(super) fn track(&self, tr: &Transaction) {
         tr.set(&self.0, b"");
     }
@@ -40,18 +48,31 @@ impl ReadWaiters {
         if tr.get(&self.0, false).await?.is_none() {
             return Ok(());
         }
+        self.renew_lease(tr, waiter, tr.get_read_version().await?)
+            .await
+            .map(|_| ())
+    }
+
+    pub(super) async fn enroll(&self, tr: &Transaction, waiter: Uuid, now: i64) -> Result<i64> {
+        if tr.get(&self.0, false).await?.is_none() {
+            self.track(tr);
+        }
+        self.prune_expired(tr).await?;
+        self.renew_lease(tr, waiter, now).await
+    }
+
+    async fn renew_lease(&self, tr: &Transaction, waiter: Uuid, now: i64) -> Result<i64> {
         let key = self.waiter(waiter);
-        let now = tr.get_read_version().await?;
         if let Some(expires) = self.expiration(tr, &key).await? {
             if expires > now.saturating_add(RENEW_WITHIN) {
-                return Ok(());
+                return Ok(expires);
             }
             tr.clear(&self.lease(waiter, expires));
         }
         let expires = now.saturating_add(LEASE_VERSIONS);
         tr.set(&key, &expires.to_be_bytes());
         tr.set(&self.lease(waiter, expires), b"");
-        Ok(())
+        Ok(expires)
     }
 
     pub(super) async fn prune_expired(&self, tr: &Transaction) -> Result<()> {
@@ -62,18 +83,21 @@ impl ReadWaiters {
             limit: Some(32),
             ..foundationdb::RangeOption::from((prefix.as_slice(), end.as_slice()))
         };
-        for row in tr.get_range(&options, 1, false).await?.iter() {
-            let suffix = row
-                .key()
-                .strip_prefix(prefix.as_slice())
-                .ok_or_else(invalid)?;
+        let expired: Vec<_> = tr
+            .get_range(&options, 1, false)
+            .await?
+            .iter()
+            .map(|row| row.key().to_vec())
+            .collect();
+        for lease in expired {
+            let suffix = lease.strip_prefix(prefix.as_slice()).ok_or_else(invalid)?;
             let (version, waiter) = suffix.split_first_chunk::<8>().ok_or_else(invalid)?;
             let waiter = Uuid::from_slice(waiter).map_err(|_| invalid())?;
             let key = self.waiter(waiter);
             if self.expiration(tr, &key).await? == Some(i64::from_be_bytes(*version)) {
                 tr.clear(&key);
             }
-            tr.clear(row.key());
+            tr.clear(&lease);
         }
         Ok(())
     }
@@ -148,6 +172,24 @@ impl ManagedCatalog {
         (serial, route, recall)
     }
 
+    pub(crate) async fn has_queued_read_turn_for_test(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        pool: Uuid,
+        volume: Uuid,
+    ) -> bool {
+        turns::contains(
+            &self.db.create_trx().unwrap(),
+            route.route.namespace,
+            serial,
+            pool,
+            volume,
+        )
+        .await
+        .unwrap()
+    }
+
     pub(crate) async fn has_read_recall_waiters_for_test(
         &self,
         serial: &str,
@@ -165,6 +207,65 @@ impl ManagedCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "需要独立 FDB_TEST_CLUSTER，不访问设备"]
+    async fn read_recall_poll_observes_its_previous_turn_rejection() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let (serial, route, recall) = catalog.seed_waiting_read_recall_for_test().await;
+        let ns = route.route.namespace;
+        let request = RecallRequest {
+            id: Uuid::new_v4(),
+            pool: recall.pool,
+            volume: recall.volume,
+            timeout: Duration::from_secs(600),
+            yield_after: None,
+            write: None,
+        };
+        let observed = catalog
+            .request_drive_recall(&serial, route, &request, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(observed.id, request.id);
+
+        // Preserve the receipt under the admitted turn's key after settling it.
+        let mut rejected = observed.clone();
+        rejected.unload_rejection = Some(RecallRejection {
+            inventory: None,
+            status: 2,
+            sense: vec![0x72, 5, 0x53, 2, 0, 0, 0, 0],
+        });
+        let tr = catalog.db.create_trx().unwrap();
+        write(&tr, &rejected.rejection_key(ns, &serial), &rejected).unwrap();
+        clear_recall(&tr, ns, &serial, &observed);
+        tr.commit().await.unwrap();
+
+        let err = catalog
+            .poll_drive_recall(&serial, route, &request, &[], Some(observed.id))
+            .await
+            .unwrap_err();
+        assert!(err.recall_rejected(), "{err}");
+        assert!(
+            catalog
+                .pending_drive_recall(&serial, route)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // A different GET must still reach normal scheduling.
+        let fresh = RecallRequest {
+            id: Uuid::new_v4(),
+            ..request
+        };
+        let err = catalog
+            .request_drive_recall(&serial, route, &fresh, &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(err.domain(), CatalogError::Incomplete), "{err}");
+    }
 
     #[tokio::test]
     #[ignore = "需要独立 FDB_TEST_CLUSTER，不访问设备"]
