@@ -4,19 +4,31 @@ use crate::managed_catalog::{NotifyConnectionAction, NotifyFilter};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
-fn scope(ctx: &Context, request: &Request) -> Result<(String, ActiveLibraryRoute), Box<Response>> {
-    let serial = match query_value(request, "library") {
-        Ok(Some(s)) => http::percent_decode(s),
-        Ok(None) if ctx.routes.len() == 1 => ctx.routes.keys().next().unwrap().clone(),
-        Ok(None) => return Err(bad("多个带库时通知接口必须指定 library")),
-        Err(e) => return Err(bad(e)),
-    };
-    let route = ctx
-        .routes
-        .get(&serial)
-        .copied()
-        .ok_or_else(|| Box::new(reply(StatusCode::NOT_FOUND, json!({"error":"带库未配置"}))))?;
-    Ok((serial, route))
+async fn scope(
+    ctx: &Context,
+    library: Result<Option<&str>, &'static str>,
+) -> Result<(String, ActiveLibraryRoute), Box<Response>> {
+    let configured = || Box::new(reply(StatusCode::NOT_FOUND, json!({"error":"带库未配置"})));
+    match library.map_err(bad)? {
+        Some(serial) => {
+            let serial = http::percent_decode(serial);
+            let route = queries::read_library_route(ctx, &serial)
+                .await
+                .map_err(|error| Box::new(catalog_error(error)))?
+                .ok_or_else(configured)?;
+            Ok((serial, route))
+        }
+        None => {
+            let routes = ctx
+                .catalog_routes()
+                .await
+                .map_err(|error| Box::new(catalog_error(error)))?;
+            if routes.len() != 1 {
+                return Err(bad("通知接口未指定 library 时要求恰好一台带库"));
+            }
+            Ok(routes.into_iter().next().expect("one checked route"))
+        }
+    }
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -118,7 +130,7 @@ pub(super) async fn create(
         Ok(v) => v,
         Err(e) => return *e,
     };
-    let (serial, route) = match scope(&ctx, &request) {
+    let (serial, route) = match scope(&ctx, query_value(&request, "library")).await {
         Ok(v) => v,
         Err(e) => return *e,
     };
@@ -144,7 +156,7 @@ pub(super) async fn show(
         Ok(v) => v,
         Err(e) => return *e,
     };
-    let (serial, route) = match scope(&ctx, &request) {
+    let (serial, route) = match scope(&ctx, query_value(&request, "library")).await {
         Ok(v) => v,
         Err(e) => return *e,
     };
@@ -158,7 +170,7 @@ pub(super) async fn list(State(ctx): State<Arc<Context>>, request: Request) -> R
         Ok(v) => v,
         Err(e) => return *e,
     };
-    let (serial, route) = match scope(&ctx, &request) {
+    let (serial, route) = match scope(&ctx, query_value(&request, "library")).await {
         Ok(v) => v,
         Err(e) => return *e,
     };
@@ -192,7 +204,7 @@ pub(super) async fn delete(
         Ok(v) => v,
         Err(e) => return *e,
     };
-    let (serial, route) = match scope(&ctx, &request) {
+    let (serial, route) = match scope(&ctx, query_value(&request, "library")).await {
         Ok(v) => v,
         Err(e) => return *e,
     };
@@ -225,7 +237,7 @@ pub(super) async fn ack(
         Ok(v) => v,
         Err(e) => return *e,
     };
-    let (serial, route) = match scope(&ctx, &request) {
+    let (serial, route) = match scope(&ctx, query_value(&request, "library")).await {
         Ok(v) => v,
         Err(e) => return *e,
     };
@@ -260,7 +272,7 @@ pub(super) async fn batch(
         Ok(v) => v,
         Err(e) => return *e,
     };
-    let (serial, route) = match scope(&ctx, &request) {
+    let (serial, route) = match scope(&ctx, query_value(&request, "library")).await {
         Ok(v) => v,
         Err(e) => return *e,
     };
@@ -297,7 +309,7 @@ pub(super) async fn stream(
         Ok(v) => v,
         Err(e) => return *e,
     };
-    let (serial, route) = match scope(&ctx, &request) {
+    let (serial, route) = match scope(&ctx, query_value(&request, "library")).await {
         Ok(v) => v,
         Err(e) => return *e,
     };
@@ -452,7 +464,7 @@ pub(super) async fn inject(State(ctx): State<Arc<Context>>, request: Request) ->
         Ok(v) => v,
         Err(e) => return *e,
     };
-    let (serial, route) = match scope(&ctx, &request) {
+    let (serial, route) = match scope(&ctx, query_value(&request, "library")).await {
         Ok(v) => v,
         Err(e) => return *e,
     };

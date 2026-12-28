@@ -368,6 +368,9 @@ pub(super) async fn create_pool_at(
         tr.set(&binding, logical.as_bytes());
         tr.set(&member, b"");
     }
+    s3_buckets::record(tr, serial, namespace, pool.id, logical)
+        .await
+        .map_err(notifications::atomic_error)?;
     if let Some(receipt) = receipt {
         tr.set(&receipt, &encoded);
     }
@@ -400,6 +403,9 @@ pub(super) async fn discard_empty_selection_at(
         ));
     }
     require_indexes(tr, ns, pool).await?;
+    if let Some(index) = s3_buckets::matching_key(tr, serial, ns, pool.id, logical).await? {
+        tr.clear(&index);
+    }
     tr.clear(&key);
     tr.clear(&pool_name_key(ns, &pool.name));
     tr.clear(&child_key(ns, Uuid::nil(), pool.id.to_string().as_bytes()));
@@ -414,7 +420,6 @@ pub(super) async fn discard_empty_selection_at(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；仅池元数据、事务冲突与虚拟根，不访问设备"]
@@ -424,13 +429,8 @@ mod tests {
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
         let namespace = Uuid::new_v4();
         let serial = format!("SIM-POOLS-{namespace}");
-        let challenge = Uuid::new_v4();
-        let replies=(1..=3).map(|id| json!({"version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":id,"term":7,"leader":2,
-            "role":if id==2 {"Leader"} else {"Follower"},"members":{"1":"a:1","2":"b:2","3":"c:3"},
-            "quiesce_index":89,"frozen_index":90,"applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect::<Vec<_>>();
-        let proof = verify_native_barriers(&serial, challenge, &replies).unwrap();
         let route = catalog
-            .initialize_native_library(namespace, &proof)
+            .init_test_whole_library_route(&serial, namespace)
             .await
             .unwrap();
         catalog

@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use super::permission::Permission;
 
-/// 合批策略：四个触发条件任一满足就提交一批。推导见研究笔记 pooling-slice-plan.md。
-/// 字节数和文件数是触发阈值，不是硬上限：到达阈值就提交，取队列时把已到齐的全部带走。
+/// 合批资源阈值。现行驱动器队列只接纳已就绪请求，协议硬限始终优先。
+/// 保留历史等待参数兼容现有配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatchPolicy {
     /// 队列里累计的字节数
@@ -99,10 +99,6 @@ impl FileService {
 
     pub fn control_only(audit: Option<super::control_only::BoundDirectoryAudit>) -> Arc<Self> {
         Self::without_storage(audit, None)
-    }
-
-    pub fn catalog_bootstrap(directory_path: PathBuf) -> Arc<Self> {
-        Self::without_storage(None, Some(directory_path))
     }
 
     fn without_storage(

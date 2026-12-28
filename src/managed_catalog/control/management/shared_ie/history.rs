@@ -5,6 +5,25 @@ mod review;
 pub(crate) use review::HistoryReview;
 pub(super) use review::{confirmed_label_identity, revision};
 
+// A newly admitted item can be refused before it owns any resource. An
+// existing task must preserve its original evidence if history cannot be read.
+#[derive(Clone, Copy)]
+pub(super) enum CheckMode {
+    Admission,
+    Execution,
+}
+
+impl CheckMode {
+    pub(super) fn classify(self, error: CatalogError) -> CatalogError {
+        match (self, error) {
+            (Self::Admission, CatalogError::Corrupt(reason)) => {
+                CatalogError::DamagedHistory(reason)
+            }
+            (_, error) => error,
+        }
+    }
+}
+
 fn identity_key(identity: Uuid) -> Vec<u8> {
     [PREFIX, b"shared-ie/identity/1/", identity.as_bytes()].concat()
 }
@@ -15,6 +34,7 @@ impl ManagedCatalog {
         &self,
         ns: Uuid,
         serial: &str,
+        drive: &str,
         barcode: &str,
         volume: Uuid,
         bind: bool,
@@ -50,7 +70,7 @@ impl ManagedCatalog {
         }
         drive_ownership::store(
             &tr,
-            &drive_ownership::owner_key(ns, serial, "SIMDRV0000"),
+            &drive_ownership::owner_key(ns, serial, drive),
             drive_ownership::Record {
                 claim: DeviceClaim {
                     node: 1,
@@ -173,6 +193,22 @@ pub(in crate::managed_catalog) async fn check_robot_identity(
         return Err(CatalogError::Incomplete);
     }
     Ok(None)
+}
+
+pub(in crate::managed_catalog) async fn unclaimed_for_logical_change(
+    tr: &Transaction,
+    serial: &str,
+    barcode: &str,
+) -> Result<bool> {
+    Ok(tr
+        .get(&barcode_key(serial, barcode), false)
+        .await?
+        .is_none()
+        && tr
+            .get(&physical_key(serial, 0x01, barcode.as_bytes()), false)
+            .await?
+            .is_none()
+        && !review::has_revision(tr, serial, barcode).await?)
 }
 
 fn coverage_key(serial: &str) -> Vec<u8> {
@@ -738,6 +774,7 @@ pub(in crate::managed_catalog) async fn checked_home_address(
     // Only classify missing evidence after checking every recorded claim.
     // Another source cannot replace a missing reverse reservation.
     let reserved = reverse_home_matches(tr, serial, home, barcode).await?;
+    moves::onboard_homes::require_slot_available(tr, ns, serial, home, Some(barcode)).await?;
     if observed_map.is_none()
         || (shared.is_some() && !reserved)
         || (require_shared && shared.is_none())

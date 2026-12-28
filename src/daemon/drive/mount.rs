@@ -207,7 +207,8 @@ impl Worker {
 
     pub(super) async fn verify_unload_source(
         &self,
-        active: &ActiveDrive,
+        active: &mut ActiveDrive,
+        permit: &Permission,
         volume: Uuid,
         writer: Option<u64>,
         mount: Option<RecallMount>,
@@ -221,16 +222,18 @@ impl Worker {
         }
         verify_identity(&active.device, mount)?;
         let checked = async {
-            if read_label_only(&active.device)?.volume_uuid != volume {
-                return Err(unavailable("退带前实际 LTFS 卷身份不匹配"));
-            }
             match writer {
                 Some(epoch) if active.writer == Some(epoch) => self
-                    .verify_writer_boundary(active, epoch, volume)
+                    .verify_writer_boundary(active, permit, epoch, volume)
                     .await
                     .map(Some),
                 Some(_) => Err(unavailable("写驱尚未恢复原会话")),
-                None => Ok(None),
+                None => {
+                    if read_label_only(&active.device)?.volume_uuid != volume {
+                        return Err(unavailable("退带前实际 LTFS 卷身份不匹配"));
+                    }
+                    Ok(None)
+                }
             }
         }
         .await;

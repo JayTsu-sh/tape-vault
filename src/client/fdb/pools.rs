@@ -55,6 +55,22 @@ pub(super) fn verify_pool(value: &Value, library: &str) -> Result<Uuid> {
 }
 
 impl FdbClient {
+    fn pool_headers<'a>(&'a self, namespace: &'a str) -> Vec<(&'static str, &'a str)> {
+        let mut headers = vec![("x-tapers-catalog-namespace", namespace)];
+        if let Some(id) = self.file_logical_scope() {
+            headers.push(("x-tapers-logical-library", id));
+        }
+        headers
+    }
+
+    fn verify_pool_scope(&self, value: &Value, library: &str) -> Result<()> {
+        reading::check_scope(value, library)?;
+        if value["logical_library"] != serde_json::json!(self.file_logical_scope()) {
+            return Err(ClientError::Verification("池应答逻辑带库范围不符".into()));
+        }
+        Ok(())
+    }
+
     /// Persist namespace, UUID and creation timestamp before the first call.
     /// Retrying the same complete specification is idempotent; a different one conflicts.
     pub fn create_pool(
@@ -78,20 +94,21 @@ impl FdbClient {
             ));
         }
         let body = serde_json::json!({"version":1,"id":id.to_string(),"name":name,"file_limit":file_limit,"created_at_millis":created_at_millis,"policy":management::defaults()}).to_string();
-        let response = self.retry_request(
+        let namespace_text = namespace.to_string();
+        let mut headers = self.pool_headers(&namespace_text);
+        headers.push(("Content-Type", "application/json"));
+        let response = self.catalog_write(
             "POST",
             &base,
-            Some(body.as_bytes()),
-            &[
-                ("Content-Type", "application/json"),
-                ("x-tapers-catalog-namespace", &namespace.to_string()),
-            ],
+            body.as_bytes(),
+            &headers,
+            &format!("{base}/{id}"),
         )?;
         if !matches!(response.status, 200 | 201) {
             return Err(rejected(response));
         }
-        let value = response.json();
-        reading::check_scope(&value, library)?;
+        let mut value = response.json();
+        self.verify_pool_scope(&value, library)?;
         let pool = &value["pool"];
         if value["namespace"] != namespace.to_string()
             || verify_pool(pool, library)? != id
@@ -102,6 +119,10 @@ impl FdbClient {
                 != serde_json::json!({"media_restriction":"none","mount_limit":0,"low_space_warning_enabled":true,"low_space_warning_threshold":0,"no_space_warning_enabled":true})
         {
             return Err(ClientError::Verification("池创建应答与原请求不符".into()));
+        }
+        // A GET after an uncertain POST proves existence, not first creation.
+        if value.get("created").is_none() {
+            value["created"] = Value::Bool(false);
         }
         Ok(value)
     }
@@ -117,7 +138,7 @@ impl FdbClient {
             "GET",
             &format!("{base}/{id}"),
             None,
-            &[("x-tapers-catalog-namespace", namespace)],
+            &self.pool_headers(namespace),
         )?;
         if response.status == 404 {
             return Ok(None);
@@ -126,7 +147,7 @@ impl FdbClient {
             return Err(rejected(response));
         }
         let value = response.json();
-        reading::check_scope(&value, library)?;
+        self.verify_pool_scope(&value, library)?;
         if value["namespace"] != namespace || verify_pool(&value["pool"], library)? != id {
             return Err(ClientError::Verification("池详情 UUID 不符".into()));
         }
@@ -148,17 +169,12 @@ impl FdbClient {
         }
         let context = self.management_context(library)?;
         let namespace = context["namespace"].as_str().expect("validated namespace");
-        let response = self.retry_request(
-            "GET",
-            &route,
-            None,
-            &[("x-tapers-catalog-namespace", namespace)],
-        )?;
+        let response = self.retry_request("GET", &route, None, &self.pool_headers(namespace))?;
         if response.status != 200 {
             return Err(rejected(response));
         }
         let value = response.json();
-        reading::check_scope(&value, library)?;
+        self.verify_pool_scope(&value, library)?;
         let bad = || ClientError::Verification("池分页应答无效".into());
         let rows = value["items"].as_array().ok_or_else(bad)?;
         if value["namespace"] != namespace || rows.len() > limit {
@@ -193,6 +209,64 @@ mod tests {
         json!({"id":Uuid::new_v4().to_string(),"library_serial":"SIM-POOLS","name":"归档","file_limit":200_000,"revision":1,
             "created_at_millis":time,"created_at":chrono::DateTime::from_timestamp_millis(time).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
             "policy":{"media_restriction":"none","mount_limit":0,"low_space_warning_enabled":true,"low_space_warning_threshold":0,"no_space_warning_enabled":true}})
+    }
+
+    #[test]
+    fn direct_pool_create_retries_only_undispatched() {
+        use super::super::tests::{response, server};
+        use std::time::Duration;
+        let namespace = Uuid::new_v4();
+        let pool = sample();
+        let id = Uuid::parse_str(pool["id"].as_str().unwrap()).unwrap();
+        let body =
+            json!({"library_serial":"SIM-POOLS","namespace":namespace,"pool":pool}).to_string();
+        for (first, delay, post) in [
+            (
+                r#"{"error":"writer_route_unavailable","dispatched":false}"#,
+                Duration::ZERO,
+                true,
+            ),
+            ("{}", Duration::ZERO, false),
+            (
+                r#"{"error":"writer_route_unavailable","dispatched":true}"#,
+                Duration::ZERO,
+                false,
+            ),
+            ("{}", Duration::from_millis(600), false),
+        ] {
+            let (a, ta) = server(response(503, first), delay);
+            let (b, tb) = server(
+                response(if post { 201 } else { 200 }, &body),
+                Duration::ZERO,
+            );
+            let result = FdbClient::new([a, b])
+                .unwrap()
+                .with_timeouts(Duration::from_secs(3), Duration::from_millis(300))
+                .create_pool(
+                    "SIM-POOLS",
+                    namespace,
+                    id,
+                    "归档",
+                    200_000,
+                    1_793_405_000_123,
+                );
+            let a = String::from_utf8(ta.join().unwrap()).unwrap();
+            let b = String::from_utf8(tb.join().unwrap()).unwrap();
+            assert!(a.starts_with("POST "));
+            assert_eq!(
+                b.split_whitespace().next().unwrap(),
+                if post { "POST" } else { "GET" }
+            );
+            if post {
+                assert_eq!(
+                    a.split_once("\r\n\r\n").unwrap().1,
+                    b.split_once("\r\n\r\n").unwrap().1
+                );
+            } else {
+                assert!(b.contains(&id.to_string()));
+            }
+            assert_eq!(result.unwrap()["pool"]["id"], id.to_string());
+        }
     }
 
     #[test]

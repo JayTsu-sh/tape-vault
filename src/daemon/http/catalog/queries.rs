@@ -2,7 +2,7 @@
 use super::*;
 use uuid::Uuid;
 
-fn known_query(request: &Request, allowed: &[&str]) -> Result<(), Box<Response>> {
+pub(super) fn known_query(request: &Request, allowed: &[&str]) -> Result<(), Box<Response>> {
     for part in request
         .uri()
         .query()
@@ -32,12 +32,77 @@ pub(super) fn scoped(
     known_query(request, allowed)?;
     Ok((permit, route))
 }
+pub(super) async fn scoped_metadata(
+    ctx: &Context,
+    serial: &str,
+) -> Result<(OwnedSemaphorePermit, ActiveLibraryRoute), Box<Response>> {
+    metadata_with_permit(ctx, serial, pools::budget(ctx)?).await
+}
+
+pub(super) async fn scoped_metadata_write(
+    ctx: &Context,
+    serial: &str,
+) -> Result<(OwnedSemaphorePermit, ActiveLibraryRoute), Box<Response>> {
+    // Only this pre-body refusal is known not to have reached the catalog.
+    let permit =
+        pools::budget(ctx).map_err(|_| Box::new(nodes::writer_unavailable("管理并发已达上限")))?;
+    metadata_with_permit(ctx, serial, permit).await
+}
+
+async fn metadata_with_permit(
+    ctx: &Context,
+    serial: &str,
+    permit: OwnedSemaphorePermit,
+) -> Result<(OwnedSemaphorePermit, ActiveLibraryRoute), Box<Response>> {
+    let route = read_library_route(ctx, serial)
+        .await
+        .map_err(|error| Box::new(pools::failure(error)))?
+        .ok_or_else(pools::library_not_found)?;
+    Ok((permit, route))
+}
+
+pub(super) fn validate_metadata_request(
+    request: &Request,
+    allowed: &[&str],
+    (permit, route): (OwnedSemaphorePermit, ActiveLibraryRoute),
+) -> Result<(OwnedSemaphorePermit, ActiveLibraryRoute), Box<Response>> {
+    pools::namespace(request.headers(), route)?;
+    known_query(request, allowed)?;
+    Ok((permit, route))
+}
+
 fn age(time: &Value) -> Value {
     time.as_str()
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|t| json!((chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds()))
         .unwrap_or(Value::Null)
 }
+
+pub(super) async fn read_library_route(
+    ctx: &Context,
+    serial: &str,
+) -> crate::managed_catalog::Result<Option<ActiveLibraryRoute>> {
+    if ctx.owner.is_some()
+        && let Some((_, route)) = ctx.catalog.get_active_managed_library(serial).await?
+    {
+        return Ok(Some(route));
+    }
+    Ok(ctx.route(serial))
+}
+
+/// File metadata reads need the active namespace, not a local writer.
+/// Keep the existing missing-library response of each wire endpoint.
+pub(super) async fn file_route(
+    ctx: &Context,
+    serial: &str,
+    missing: &'static str,
+) -> Result<ActiveLibraryRoute, Response> {
+    read_library_route(ctx, serial)
+        .await
+        .map_err(catalog_error)?
+        .ok_or_else(|| reply(StatusCode::NOT_FOUND, json!({"error":missing})))
+}
+
 pub(super) async fn library_view(
     ctx: &Context,
     serial: &str,
@@ -78,10 +143,7 @@ pub(super) async fn library_view(
         .unwrap_or(Value::Null);
     let mut nodes = Vec::new();
     let mut active = Value::Null;
-    if let Some(owner) = &ctx.owner
-        && let Some(changer) = owner.changers.get(serial)
-    {
-        let status = changer.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(owner) = &ctx.owner {
         let peers = owner.peers.iter().collect::<BTreeMap<_, _>>();
         for (id, address) in peers {
             let reported = status.candidates.get(id);
@@ -90,7 +152,8 @@ pub(super) async fn library_view(
         if !status.shutting_down
             && !status.catalog_pending
             && status.executor_ready
-            && status.catalog_frozen_index == Some(route.frozen_index)
+            && (view["drive_level_ha"] == true
+                || status.catalog_frozen_index == Some(route.frozen_index))
             && let Some(e) = status.executor.as_ref().filter(|e| {
                 e.fenced
                     && e.node > 0
@@ -101,9 +164,23 @@ pub(super) async fn library_view(
             active = json!(e.node);
         }
     }
+    if view["drive_level_ha"] == true
+        && let Some(handoff) = ctx.catalog.library_handoff(serial, route, None).await?
+    {
+        view["lifecycle_state"] = json!(handoff.phase);
+        if handoff.phase == crate::managed_catalog::LibraryHandoffPhase::Released {
+            active = Value::Null;
+        }
+    }
     view["nodes"] = json!(nodes);
     view["active_node"] = active;
-    view["execution_readiness"] = json!("unknown");
+    let local_attached = ctx.owner.as_ref().map(|_| ctx.contains_route(serial));
+    view["local_attached"] = json!(local_attached);
+    view["execution_readiness"] = if local_attached == Some(false) {
+        json!("unattached")
+    } else {
+        json!("unknown")
+    };
     if !details && !view["inventory"].is_null() {
         view["inventory"] = json!({"owner":view["inventory"]["owner"],"round":view["inventory"]["round"],"observed_at":view["inventory"]["observed_at"]});
     }
@@ -121,12 +198,22 @@ pub(super) async fn libraries(State(ctx): State<Arc<Context>>, request: Request)
         Ok(v) => v,
         Err(e) => return invalid(e),
     };
-    if filter.is_some_and(|v| !ctx.routes.contains_key(v)) {
+    let routes = match filter {
+        Some(serial) => match read_library_route(&ctx, serial).await {
+            Ok(Some(route)) => BTreeMap::from([(serial.to_owned(), route)]),
+            Ok(None) => BTreeMap::new(),
+            Err(error) => return pools::failure(error),
+        },
+        None => match ctx.catalog_routes().await {
+            Ok(routes) => routes,
+            Err(error) => return pools::failure(error),
+        },
+    };
+    if filter.is_some_and(|v| !routes.contains_key(v)) {
         return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
     }
     let mut items = Vec::new();
-    for (serial, route) in ctx
-        .routes
+    for (serial, route) in routes
         .iter()
         .filter(|(s, _)| filter.is_none_or(|f| f == s.as_str()))
     {
@@ -142,10 +229,20 @@ pub(super) async fn library(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let (_permit, route) = match scoped(&ctx, &serial, &request, &[]) {
-        Ok(v) => v,
+    let _permit = match pools::budget(&ctx) {
+        Ok(permit) => permit,
         Err(e) => return *e,
     };
+    let route = match read_library_route(&ctx, &serial).await {
+        Ok(Some(route)) => route,
+        Ok(None) => return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"})),
+        Err(error) => return pools::failure(error),
+    };
+    if let Err(e) =
+        pools::namespace(request.headers(), route).and_then(|()| known_query(&request, &[]))
+    {
+        return *e;
+    }
     match library_view(&ctx, &serial, route, true).await {
         Ok(v) => reply(
             StatusCode::OK,
@@ -167,7 +264,10 @@ async fn resources(
     drives: bool,
     target: Option<String>,
 ) -> Response {
-    let (_permit, route) = match scoped(&ctx, &serial, &request, &[]) {
+    let (_permit, route) = match scoped_metadata(&ctx, &serial)
+        .await
+        .and_then(|scope| validate_metadata_request(&request, &[], scope))
+    {
         Ok(value) => value,
         Err(error) => return *error,
     };
@@ -184,18 +284,26 @@ async fn resources(
     for item in source.as_array().into_iter().flatten() {
         let mut item = item.clone();
         if drives {
-            let Some(id) = item["serial"].as_str() else {
+            let Some(id) = item["serial"].as_str().map(str::to_owned) else {
                 return unavailable("驱动器观测缺少序列号");
             };
-            if target.as_ref().is_some_and(|target| target != id) {
+            if target.as_ref().is_some_and(|target| target != &id) {
                 continue;
             }
             item["policy"] = match ctx
                 .catalog
-                .active_resource_policy(&serial, route, "drive", id)
+                .active_resource_policy(&serial, route, "drive", &id)
                 .await
             {
                 Ok(policy) => policy,
+                Err(error) => return pools::failure(error),
+            };
+            item["write_restrictions"] = match ctx
+                .catalog
+                .active_drive_write_restrictions(&serial, route, &id)
+                .await
+            {
+                Ok(value) => value,
                 Err(error) => return pools::failure(error),
             };
         } else {
@@ -225,12 +333,10 @@ async fn resources(
 pub(super) async fn drives(
     State(ctx): State<Arc<Context>>,
     Path(serial): Path<String>,
-    loaded: Option<axum::Extension<Arc<Vec<crate::daemon::drive::DriveHandle>>>>,
     request: Request,
 ) -> Response {
-    if let Some(axum::Extension(loaded)) = loaded
-        && loaded.iter().any(|drive| drive.library == serial)
-    {
+    let loaded = ctx.drives_for_library(&serial);
+    if !loaded.is_empty() {
         return loaded_drives(&ctx, &serial, None, request, &loaded).await;
     }
     resources(ctx, serial, request, true, None).await
@@ -238,12 +344,10 @@ pub(super) async fn drives(
 pub(super) async fn drive(
     State(ctx): State<Arc<Context>>,
     Path((serial, target)): Path<(String, String)>,
-    loaded: Option<axum::Extension<Arc<Vec<crate::daemon::drive::DriveHandle>>>>,
     request: Request,
 ) -> Response {
-    if let Some(axum::Extension(loaded)) = loaded
-        && loaded.iter().any(|drive| drive.library == serial)
-    {
+    let loaded = ctx.drives_for_library(&serial);
+    if !loaded.is_empty() {
         return loaded_drives(&ctx, &serial, Some(&target), request, &loaded).await;
     }
     resources(ctx, serial, request, true, Some(target)).await
@@ -427,7 +531,10 @@ pub(super) async fn tapes(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let (_permit, route) = match scoped(&ctx, &serial, &request, &["pool", "limit", "after"]) {
+    let (_permit, route) = match scoped_metadata(&ctx, &serial)
+        .await
+        .and_then(|scope| validate_metadata_request(&request, &["pool", "limit", "after"], scope))
+    {
         Ok(v) => v,
         Err(e) => return *e,
     };
@@ -461,12 +568,13 @@ pub(super) async fn tapes(
         .await
     {
         Ok(mut v) => {
-            let status = match inventory::snapshot(&ctx, &serial).await {
+            let status = match inventory::snapshot(&ctx, &serial, route).await {
                 Ok(value) => value,
                 Err(error) => return pools::failure(error),
             };
             for row in v["items"].as_array_mut().expect("catalog tape page") {
-                if let Err(error) = inventory::enrich_tape(&ctx, &serial, &status, row).await {
+                if let Err(error) = inventory::enrich_tape(&ctx, &serial, route, &status, row).await
+                {
                     return pools::failure(error);
                 }
             }
@@ -483,7 +591,10 @@ pub(super) async fn tape(
     Path((serial, barcode)): Path<(String, String)>,
     request: Request,
 ) -> Response {
-    let (_permit, route) = match scoped(&ctx, &serial, &request, &["pool"]) {
+    let (_permit, route) = match scoped_metadata(&ctx, &serial)
+        .await
+        .and_then(|scope| validate_metadata_request(&request, &["pool"], scope))
+    {
         Ok(v) => v,
         Err(e) => return *e,
     };
@@ -503,11 +614,13 @@ pub(super) async fn tape(
         Ok(Some(mut value))
             if pool.is_none_or(|p| value["assignment"]["pool"] == p.to_string()) =>
         {
-            let status = match inventory::snapshot(&ctx, &serial).await {
+            let status = match inventory::snapshot(&ctx, &serial, route).await {
                 Ok(value) => value,
                 Err(error) => return pools::failure(error),
             };
-            if let Err(error) = inventory::enrich_tape(&ctx, &serial, &status, &mut value).await {
+            if let Err(error) =
+                inventory::enrich_tape(&ctx, &serial, route, &status, &mut value).await
+            {
                 return pools::failure(error);
             }
             reply(

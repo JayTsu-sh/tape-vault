@@ -35,25 +35,12 @@ impl Worker {
             return Ok(true);
         }
         let index = if work.command.is_none() {
-            if active
-                .owner
-                .as_ref()
-                .is_none_or(|owner| owner.volume != work.volume)
-                || read_label_only(&active.device)?.volume_uuid != work.volume
-            {
-                return Err(unavailable("解绑前原卷身份不符"));
-            }
-            if let Some(epoch) = work.writer {
-                if active.writer != Some(epoch) {
-                    return Err(unavailable("原解绑写驱尚未恢复"));
-                }
-                Some(
-                    self.verify_writer_boundary(active, epoch, work.volume)
-                        .await?,
-                )
-            } else {
-                None
-            }
+            let mount = catalog
+                .maintenance_mount(&control.serial, control.route, &self.drive, claim)
+                .await
+                .map_err(super::catalog)?;
+            self.verify_unload_source(active, permit, work.volume, work.writer, mount)
+                .await?
         } else {
             None
         };

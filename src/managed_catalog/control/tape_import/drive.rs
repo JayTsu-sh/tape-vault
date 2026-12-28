@@ -87,12 +87,125 @@ pub(super) async fn publish_drive_at(
     )
 }
 
+// Another independent task can enter the mechanical queue only when a distinct idle
+// drive is available within its original logical scope and its pool is free.
+pub(in crate::managed_catalog::control) async fn next_parallel_task_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    drives: &[String],
+    kinds: &[&str],
+) -> Result<Option<ManagementRequest>> {
+    let mut free = Vec::new();
+    for drive in drives {
+        if native_device::loaded_device_task_at(tr, route, serial, drive)
+            .await?
+            .is_some()
+        {
+            continue;
+        }
+        let Some(record) =
+            drive_ownership::current(tr, &drive_ownership::owner_key(ns, serial, drive)).await?
+        else {
+            continue;
+        };
+        if record.phase != Phase::Idle || record.identity_wait {
+            continue;
+        }
+        let policy = management::extensions::settings(tr, ns, drive).await?;
+        if policy["enabled"] == true
+            && policy["role"]
+                .as_str()
+                .is_some_and(|role| role.contains('r'))
+        {
+            free.push((drive, record.densities));
+        }
+    }
+    if free.is_empty() {
+        return Ok(None);
+    }
+    let prefix = management::library_prefix(ns, serial, b'q');
+    let page = read_page(tr, &prefix, None, management::MAX_QUEUED, false).await?;
+    if page.next.is_some() {
+        return Err(CatalogError::Corrupt("管理队列超过上限"));
+    }
+    for (key, raw) in page.items {
+        if key.len() != prefix.len() + 24 || !raw.is_empty() {
+            return Err(CatalogError::Corrupt("管理队列索引编码"));
+        }
+        let epoch = read_u64(&key[prefix.len()..prefix.len() + 8]);
+        let operation = uuid_from(&key[prefix.len() + 8..])?;
+        let (request, task) =
+            management::task_for_identity(tr, serial, ns, epoch, operation).await?;
+        if task["status"] != "queued"
+            || !request.value()["change"]["kind"]
+                .as_str()
+                .is_some_and(|kind| kinds.contains(&kind))
+            || (request.value()["change"]["kind"] == "media-import"
+                && selected_pool::original_tape_at(tr, &request)
+                    .await?
+                    .is_some())
+        {
+            continue;
+        }
+        let pool = Uuid::parse_str(
+            request.value()["change"]["pool"]
+                .as_str()
+                .expect("validated pool"),
+        )
+        .expect("validated UUID");
+        match require_pool_readable(tr, ns, pool).await {
+            Ok(()) => {}
+            Err(CatalogError::PoolBusy | CatalogError::PoolImporting) => continue,
+            Err(error) => return Err(error),
+        }
+        let barcode = request.value()["change"]["barcode"]
+            .as_str()
+            .expect("validated barcode");
+        if ManagedCatalog::verified_assignment(tr, serial, barcode)
+            .await?
+            .is_some_and(|assignment| assignment.namespace != ns || assignment.pool_id != pool)
+        {
+            continue;
+        }
+        let Some(density) = crate::tape::barcode_density(barcode).map(crate::tape::recall_density)
+        else {
+            continue;
+        };
+        let scope = logical_libraries::mechanical_resources_at(tr, ns, serial, &request).await?;
+        if free.iter().any(|(drive, supported)| {
+            supported & density != 0
+                && scope
+                    .as_ref()
+                    .is_none_or(|scope| scope.drives.contains(drive))
+        }) {
+            return Ok(Some(request));
+        }
+    }
+    Ok(None)
+}
+
+async fn drive_import_task_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    drive: &str,
+) -> Result<Option<Value>> {
+    if let Some(task) = native_device::loaded_device_task_at(tr, route, serial, drive).await? {
+        return Ok(Some(task));
+    }
+    management::moves::pending_at(tr, ns, serial).await
+}
+
 impl ManagedCatalog {
     pub(crate) async fn next_changer_media_import(
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
         claim: DeviceClaim,
+        drives: &[String],
     ) -> Result<Option<TapeImport>> {
         let tr = self.db.create_trx()?;
         let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
@@ -101,10 +214,29 @@ impl ManagedCatalog {
         }
         let task = management::moves::pending_at(&tr, ns, serial).await?;
         let request = if let Some(task) = task {
-            if task["request"]["change"]["kind"] != "media-import" {
+            let current = if task["request"]["change"]["kind"] == "media-import" {
+                Some(ManagementRequest::parse(task["request"].clone())?)
+            } else {
+                None
+            };
+            let next = if native_device::registered_loaded_task_at(&tr, route, &task).await?
+                && management::exclusion::current_at(&tr, ns, serial)
+                    .await?
+                    .is_none()
+                && drive_ownership::recall::pending(&tr, ns, serial)
+                    .await?
+                    .is_none()
+            {
+                next_parallel_task_at(&tr, ns, serial, route, drives, &["media-import"])
+                    .await?
+                    .or(current)
+            } else {
+                current
+            };
+            let Some(next) = next else {
                 return Ok(None);
-            }
-            ManagementRequest::parse(task["request"].clone())?
+            };
+            next
         } else {
             match management::exclusion::require_available_at(&tr, ns, serial).await {
                 Ok(()) => {}
@@ -184,6 +316,10 @@ impl ManagedCatalog {
                             .as_str()
                             .expect("barcode");
                         let pool = request.value()["change"]["pool"].as_str().expect("pool");
+                        management::moves::onboard_homes::require_returned_at(
+                            &tr, ns, serial, barcode,
+                        )
+                        .await?;
                         selected_pool::require_tape_available(&tr, ns, serial, barcode).await?;
                         replicated_pools::require_independent_at(
                             &tr,
@@ -237,6 +373,9 @@ impl ManagedCatalog {
             if resources
                 .as_ref()
                 .is_some_and(|resources| !resources.drives.contains(drive))
+                || native_device::loaded_device_task_at(&tr, import.route(), serial, drive)
+                    .await?
+                    .is_some()
                 || !drive_ownership::current(&tr, &drive_ownership::owner_key(ns, serial, drive))
                     .await?
                     .is_some_and(|record| {
@@ -272,7 +411,7 @@ impl ManagedCatalog {
         if !routing::drive_mode_at(&tr, serial).await? {
             return Ok(None);
         }
-        let Some(task) = management::moves::pending_at(&tr, ns, serial).await? else {
+        let Some(task) = drive_import_task_at(&tr, ns, serial, route, drive_serial).await? else {
             return Ok(None);
         };
         if task["request"]["change"]["kind"] != "media-import" {
@@ -331,7 +470,8 @@ impl ManagedCatalog {
                         if !routing::drive_mode_at(&tr, serial).await? {
                             return Ok(false);
                         }
-                        let Some(task) = management::moves::pending_at(&tr, ns, serial).await?
+                        let Some(task) =
+                            drive_import_task_at(&tr, ns, serial, route, drive_serial).await?
                         else {
                             return Ok(false);
                         };

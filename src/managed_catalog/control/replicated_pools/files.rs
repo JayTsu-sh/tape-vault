@@ -259,21 +259,27 @@ pub(super) fn hex(digest: &[u8; 32]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+pub(super) async fn resolution_at(
+    tr: &Transaction,
+    id: Uuid,
+    choice: &ResolveReplicatedPoolConflict,
+) -> Result<Option<ResolveReplicatedPoolConflict>> {
+    pool_catalog_path(id, choice.path.as_bytes())?;
+    let key = resolution_key(id, &choice.path, choice.revision);
+    tr.get(&key, false)
+        .await?
+        .as_deref()
+        .map(decode)
+        .transpose()
+}
+
 pub(super) async fn resolve_at(
     tr: &Transaction,
     id: Uuid,
     choice: &ResolveReplicatedPoolConflict,
 ) -> Result<()> {
     let path = choice.path.as_str();
-    pool_catalog_path(id, path.as_bytes())?;
     let receipt = resolution_key(id, path, choice.revision);
-    if let Some(raw) = tr.get(&receipt, false).await? {
-        return if decode::<ResolveReplicatedPoolConflict>(&raw)? == *choice {
-            Ok(())
-        } else {
-            Err(CatalogError::IdempotencyMismatch)
-        };
-    }
     let key = path_key(id, b'h', path);
     let raw = tr
         .get(&key, false)
@@ -484,11 +490,11 @@ impl ManagedCatalog {
         &self,
         parent: Uuid,
         path: &str,
-        routes: &BTreeMap<String, ActiveLibraryRoute>,
+        routes: Option<&BTreeMap<String, ActiveLibraryRoute>>,
     ) -> Result<Option<ReplicaFile>> {
         pool_catalog_path(parent, path.as_bytes())?;
         let tr = self.db.create_trx()?;
-        let creation = archive::require_published(&tr, parent, routes).await?;
+        let creation = archive::require_published_query(&tr, parent, routes).await?;
         if path == "/" {
             return Ok(Some(ReplicaFile {
                 info: json!({"path":"/","kind":"directory","file_version":1,"size":0}),
@@ -700,14 +706,14 @@ impl ManagedCatalog {
         pool: Uuid,
         path: &str,
         after: Option<&str>,
-        routes: &BTreeMap<String, ActiveLibraryRoute>,
+        routes: Option<&BTreeMap<String, ActiveLibraryRoute>>,
     ) -> Result<Option<Value>> {
         pool_catalog_path(pool, path.as_bytes())?;
         if let Some(name) = after {
             validate_name(name.as_bytes())?;
         }
         let tr = self.db.create_trx()?;
-        archive::require_published(&tr, pool, routes).await?;
+        archive::require_published_query(&tr, pool, routes).await?;
         if path != "/" {
             match head(&tr, pool, path).await? {
                 None => return Ok(None),

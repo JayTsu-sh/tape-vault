@@ -54,6 +54,6 @@ impl RuntimeContext {
             .send(make_request(tx))
             .map_err(|_| ReadError::Busy("owner 执行线程已停止".into()))?;
         rx.recv()
-            .map_err(|_| ReadError::Busy("owner 回执已断开".into()))?
+            .map_err(|_| ReadError::Lost("owner 回执已断开".into()))?
     }
 }

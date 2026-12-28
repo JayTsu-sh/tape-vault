@@ -12,7 +12,7 @@ async fn mounted_home_requires_matching_pool_even_for_the_same_volume() {
     let pool = Uuid::new_v4();
     let barcode = "T001L8";
     let map = catalog
-        .mounted_home_fixture(ns, &serial, barcode, volume, true)
+        .mounted_home_fixture(ns, &serial, &format!("DRV-{serial}"), barcode, volume, true)
         .await;
     catalog
         .pooled_drive_fixture(ns, &serial, None, pool, volume, true)
@@ -98,14 +98,14 @@ async fn recall_eviction_requires_original_home_through_admission() {
     let (serial, _, ns, route, claim) = new_physical_library(&catalog).await;
     let old = Uuid::new_v4();
     let pool = Uuid::new_v4();
-    let drive = "SIMDRV0000";
+    let drive = &format!("DRV-{serial}");
     let map = catalog
-        .mounted_home_fixture(ns, &serial, "T001L8", old, true)
+        .mounted_home_fixture(ns, &serial, drive, "T001L8", old, true)
         .await;
     catalog
         .pooled_drive_fixture(ns, &serial, None, pool, old, true)
         .await;
-    let recall = catalog
+    let (recall, waiter) = catalog
         .request_recall_fixture(&serial, route, pool, Uuid::new_v4())
         .await;
     let select = async |home, map: &crate::changer::element::ElementAddressMap| {
@@ -171,6 +171,19 @@ async fn recall_eviction_requires_original_home_through_admission() {
         .cancel_unstarted_recall(&serial, route, recall.id)
         .await
         .unwrap();
+    assert_eq!(
+        catalog
+            .pending_drive_recall(&serial, route)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        recall.id
+    );
+    catalog
+        .release_read_recall_waiter(&serial, route, recall.id, waiter)
+        .await
+        .unwrap();
     assert!(
         catalog
             .pending_drive_recall(&serial, route)
@@ -178,6 +191,115 @@ async fn recall_eviction_requires_original_home_through_admission() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER"]
+async fn recall_turn_yields_to_another_volume_and_a_queued_move() {
+    use crate::managed_catalog::RecallRequest;
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (serial, _, ns, route, claim) = new_physical_library(&catalog).await;
+    let (old, a, b, pool) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    let drive = format!("DRV-{serial}");
+    catalog
+        .mounted_home_fixture(ns, &serial, &drive, "T001L8", old, true)
+        .await;
+    catalog
+        .pooled_drive_fixture(ns, &serial, None, pool, old, true)
+        .await;
+    let (original, first) = catalog
+        .request_recall_fixture(&serial, route, pool, a)
+        .await;
+    let tr = catalog.db.create_trx().unwrap();
+    ManagedCatalog::install_recall_target(&tr, &serial, ns, pool, b, "T003L8");
+    tr.commit().await.unwrap();
+
+    let request = |volume| RecallRequest {
+        id: Uuid::new_v4(),
+        volume,
+        pool,
+        timeout: Duration::from_secs(120),
+        yield_after: None,
+        write: None,
+    };
+    let a_follower = request(a);
+    let b_reader = request(b);
+    let poll = async |r: &RecallRequest| {
+        catalog
+            .request_drive_recall(&serial, route, r, &[drive.as_str()])
+            .await
+            .unwrap()
+    };
+    assert_eq!(poll(&a_follower).await.as_ref(), Some(&original));
+    catalog
+        .release_read_recall_waiter(&serial, route, original.id, first)
+        .await
+        .unwrap();
+    assert_eq!(poll(&b_reader).await.as_ref(), Some(&original));
+
+    let update = async |recall: &crate::managed_catalog::DriveRecall, elapsed| {
+        catalog
+            .update_drive_recall_wait(&serial, route, claim, recall.clone(), elapsed)
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        update(&original, Duration::from_secs(119)).await.as_ref(),
+        Some(&original)
+    );
+    assert!(update(&original, Duration::from_secs(120)).await.is_none());
+    assert!(
+        poll(&a_follower).await.is_none(),
+        "原卷不得在先到的异卷前取得下一轮"
+    );
+    let b_turn = poll(&b_reader).await.unwrap();
+    assert_eq!(b_turn.volume, b);
+    assert_ne!(b_turn.id, original.id);
+    catalog
+        .release_read_recall_waiter(&serial, route, b_turn.id, b_reader.id)
+        .await
+        .unwrap();
+
+    let a_turn = poll(&a_follower).await.unwrap();
+    assert_eq!(a_turn.volume, a);
+    assert_ne!(a_turn.id, original.id);
+    let move_request = ManagementRequest::parse(json!({
+        "version":1,"library":serial,"namespace":ns,"epoch":1,"operation":Uuid::new_v4(),
+        "change":{"kind":"media-move","pool":pool,"volume":old,"revision":1,
+                  "barcode":"T001L8","destination":"homeslot"}
+    }))
+    .unwrap();
+    let queued = catalog
+        .admit_changer_move(&serial, route, &move_request)
+        .await
+        .unwrap();
+    assert_eq!(queued["status"], "queued");
+    assert!(
+        catalog
+            .next_changer_move(&serial, route, claim)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(poll(&a_follower).await.as_ref(), Some(&a_turn));
+    assert!(update(&a_turn, Duration::from_secs(120)).await.is_none());
+    assert!(
+        poll(&a_follower).await.is_none(),
+        "已排队的显式 MOVE 应先获得准入机会"
+    );
+    let next = catalog
+        .next_changer_move(&serial, route, claim)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.request.operation(), move_request.operation());
 }
 
 #[tokio::test]
@@ -212,17 +334,10 @@ pub(super) async fn physical_library_in(
     domain: Uuid,
 ) -> (String, Uuid, Uuid, ActiveLibraryRoute, DeviceClaim) {
     let serial = format!("DIRECT-{}", Uuid::new_v4());
-    let challenge = Uuid::new_v4();
-    let barriers:Vec<_>=(1..=3).map(|node|json!({"version":1,"library_serial":serial,
-            "challenge":challenge,"node_id":node,"term":7,"leader":2,"role":if node==2 {"Leader"} else {"Follower"},
-            "members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,
-            "applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,
-            "catalog_empty":true,"devices":[serial,"SIMDRV0000"]})).collect();
-    let proof =
-        crate::managed_catalog::verify_native_barriers(&serial, challenge, &barriers).unwrap();
     let ns = Uuid::new_v4();
+    let drive = format!("DRV-{serial}");
     let route = catalog
-        .initialize_native_drive_library(ns, &proof)
+        .init_test_physical_drive_route(&serial, ns, &drive)
         .await
         .unwrap();
     catalog
@@ -234,20 +349,7 @@ pub(super) async fn physical_library_in(
         round: 100,
     };
     catalog
-        .begin_recall_changer(
-            &serial,
-            route,
-            claim,
-            &crate::scsi::reservation::PrStatus {
-                generation: 0,
-                keys: vec![],
-                holder: None,
-            },
-        )
-        .await
-        .unwrap();
-    catalog
-        .confirm_recall_changer(&serial, route, claim)
+        .fence_test_changer(&serial, route, claim)
         .await
         .unwrap();
     (serial, domain, ns, route, claim)
@@ -298,7 +400,7 @@ impl ManagedCatalog {
         };
         let member = namespace_assignment_key(ns, pool, serial, barcode);
         let tr = self.db.create_trx().unwrap();
-        let key = drive_ownership::owner_key(ns, serial, "SIMDRV0000");
+        let key = drive_ownership::owner_key(ns, serial, &format!("DRV-{serial}"));
         let mut owner = drive_ownership::current(&tr, &key).await.unwrap().unwrap();
         if mounted {
             assert!(matches!(
@@ -344,9 +446,9 @@ impl ManagedCatalog {
         ns: Uuid,
         pool: Uuid,
         volume: Uuid,
+        target: &str,
     ) {
         use crate::managed_catalog::{VolumePlacement, control::*};
-        let target = "T002L8";
         tr.set(
             &namespace_assignment_key(ns, pool, serial, target),
             &encode_namespace_assignment(serial, target),
@@ -374,24 +476,25 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         pool: Uuid,
         volume: Uuid,
-    ) -> crate::managed_catalog::DriveRecall {
+    ) -> (crate::managed_catalog::DriveRecall, Uuid) {
         use crate::managed_catalog::{RecallRequest, drive_ownership};
         let catalog = self;
         let ns = route.route.namespace;
-        let drive = "SIMDRV0000";
+        let drive = &format!("DRV-{serial}");
         let tr = catalog.db.create_trx().unwrap();
         let key = drive_ownership::owner_key(ns, serial, drive);
         let mut owner = drive_ownership::current(&tr, &key).await.unwrap().unwrap();
         owner.densities = 1;
         drive_ownership::store(&tr, &key, owner).unwrap();
-        Self::install_recall_target(&tr, serial, ns, pool, volume);
+        Self::install_recall_target(&tr, serial, ns, pool, volume, "T002L8");
         tr.commit().await.unwrap();
-        catalog
+        let waiter = Uuid::new_v4();
+        let recall = catalog
             .request_drive_recall(
                 serial,
                 route,
                 &RecallRequest {
-                    id: Uuid::new_v4(),
+                    id: waiter,
                     volume,
                     pool,
                     timeout: Duration::from_secs(120),
@@ -402,7 +505,8 @@ impl ManagedCatalog {
             )
             .await
             .unwrap()
-            .unwrap()
+            .unwrap();
+        (recall, waiter)
     }
 
     pub(crate) async fn drive_policy_fixture(&self, serial: &str, online: bool, blacklisted: bool) {
@@ -458,4 +562,168 @@ fn robot_rejects_same_barcode_on_a_different_cartridge() {
     assert!(before.same_move_evidence(&capture(Some(id))));
     assert!(!before.same_move_evidence(&capture(Some(Uuid::new_v4()))));
     assert!(!before.same_move_evidence(&capture(None)));
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn seed_completed_shared_ie_receipts(
+        &self,
+        serial: &str,
+        ns: Uuid,
+        domain: Uuid,
+        operator: Uuid,
+    ) -> (Uuid, Uuid) {
+        use crate::changer::element::ElementAddressMap;
+
+        let door_id = Uuid::new_v4();
+        let intake_id = Uuid::new_v4();
+        let layout = Uuid::new_v4();
+        let claim = DeviceClaim { node: 1, round: 10 };
+        let door: door::DoorTask = serde_json::from_value(json!({
+            "version":3, "request":{"request_id":door_id},
+            "domain":domain, "namespace":ns, "principal":operator,
+            "scope":{"library_serial":serial, "lock_domain":"test", "ie_slots":[101]},
+            "claim":claim, "target":101, "layout":layout, "phase":"closed", "result":"closed"
+        }))
+        .unwrap();
+        let map = ElementAddressMap {
+            transport_start: 0,
+            transport_count: 1,
+            storage_start: 1001,
+            storage_count: 4,
+            ie_start: 101,
+            ie_count: 1,
+            dt_start: 1,
+            dt_count: 1,
+        };
+        let intake: intake::IntakeTask = serde_json::from_value(json!({
+            "version":4, "request":{"request_id":intake_id},
+            "scope":{"library_serial":serial}, "principal":operator,
+            "plan":{"version":1,"barcode":"T001L8","captured_at":chrono::Utc::now().to_rfc3339(),
+                "map":map,"source":{"address":101,"kind":"import_export"},
+                "destination":{"address":1001,"kind":"storage"},"home_address":1001},
+            "placement":vec![0; 24], "phase":{"phase":"succeeded"}, "claim":claim,
+            "domain":domain, "namespace":ns, "layout":layout, "deposit":door_id, "first_intake":true
+        }))
+        .unwrap();
+        let tr = self.db.create_trx().unwrap();
+        write(&tr, &physical_key(serial, b'D', door_id.as_bytes()), &door).unwrap();
+        intake::save(&tr, &intake).unwrap();
+        tr.commit().await.unwrap();
+        (door_id, intake_id)
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，使用固定库存样本"]
+async fn discovery_rejects_oversized_shared_ie_range_without_partial_layout() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (serial, domain, _, route, claim) = new_physical_library(&catalog).await;
+    for count in [257, 256, 257] {
+        let before = catalog
+            .shared_ie_physical_view(&serial, route, domain)
+            .await
+            .unwrap();
+        let previous = catalog
+            .active_library_inventory(&serial, route)
+            .await
+            .unwrap();
+        let map = ElementAddressMap {
+            transport_start: 0,
+            transport_count: 1,
+            storage_start: 1001,
+            storage_count: 2,
+            ie_start: 101,
+            ie_count: count,
+            dt_start: 1,
+            dt_count: 1,
+        };
+        let sample = json!({"num_of_slots":2,"num_of_ieslots":count,"scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
+            "library_serial":serial,"owner":claim.node,"round":claim.round,"observed_at":chrono::Utc::now().to_rfc3339(),
+            "slot_layout":{"storage_start":map.storage_start,"ie_start":map.ie_start},"move_map":map,
+            "volumes":[],"drives":[{"serial":format!("DRV-{serial}"),"address":map.dt_start,"barcode":null}]});
+        let result = catalog
+            .publish_changer_inventory(
+                &serial,
+                route,
+                claim,
+                &sample,
+                &[],
+                None,
+                Some((domain, true)),
+            )
+            .await;
+        let view = catalog
+            .shared_ie_physical_view(&serial, route, domain)
+            .await
+            .unwrap();
+        if count == 257 {
+            assert_eq!(view["layout_generation"], before["layout_generation"]);
+            assert_eq!(view["slots"], before["slots"]);
+            assert_eq!(
+                catalog
+                    .active_library_inventory(&serial, route)
+                    .await
+                    .unwrap(),
+                previous
+            );
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("共享 I/E") && error.contains("256"),
+                "{error}"
+            );
+        } else {
+            result.unwrap();
+            assert_eq!(view["slots"].as_array().unwrap().len(), 256);
+            assert_eq!(view["slots"][255]["address"], 356);
+        }
+    }
+
+    let tr = catalog.db.create_trx().unwrap();
+    let layout = layout_at(&tr, &serial).await.unwrap().unwrap();
+    let mut deposits = BTreeMap::new();
+    for &address in &layout.slots {
+        let deposit = door::Deposit {
+            generation: Uuid::new_v4(),
+            layout: layout.generation,
+            barcode: format!("T{address:03}L8"),
+            placement: [1; 24],
+            quarantined: false,
+            media_identity: Some(Uuid::new_v4()),
+        };
+        write(&tr, &door::deposit_key(&serial, address), &deposit).unwrap();
+        deposits.insert(address, deposit);
+    }
+    let case = door::isolate(&tr, &serial, 356, layout.generation)
+        .await
+        .unwrap();
+    tr.commit().await.unwrap();
+
+    let view = catalog
+        .shared_ie_physical_view(&serial, route, domain)
+        .await
+        .unwrap();
+    let slots = view["slots"].as_array().unwrap();
+    assert_eq!(slots.len(), 256);
+    for (slot, (address, deposit)) in slots.iter().zip(&deposits) {
+        assert_eq!(slot["address"], *address);
+        assert_eq!(slot["reservation"]["generation"], json!(deposit.generation));
+        assert_eq!(slot["reservation"]["barcode"], deposit.barcode);
+        if *address == 356 {
+            assert_eq!(slot["case_id"], json!(case));
+            assert_eq!(slot["reservation"]["state"], "needs_reconciliation");
+        } else {
+            assert_eq!(slot["case_id"], Value::Null);
+            assert_eq!(slot["reservation"]["state"], "pending_claim");
+        }
+    }
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(&door::deposit_key(&serial, 356), b"invalid");
+    tr.commit().await.unwrap();
+    let error = catalog
+        .shared_ie_physical_view(&serial, route, domain)
+        .await
+        .unwrap_err();
+    assert!(matches!(error.domain(), CatalogError::Corrupt(_)));
 }

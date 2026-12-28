@@ -655,11 +655,56 @@ async fn inline_read_plan_verifies_fdb_and_prefetch_requires_current_head() {
     assert_eq!(prefetched, binding);
     assert_eq!(checksums.digests, [digest]);
 
+    let mut empty = verified(layout(0));
+    empty.receipt.namespace = namespace;
+    empty.receipt.file_id = Uuid::new_v4();
+    empty.receipt.content_digest = ContentDigest::Sha256(Sha256::digest(b"").into());
+    empty.receipt.copy_id = derive_copy_id(&empty.receipt);
+    let empty_binding = catalog
+        .stage_test_body_layout(Uuid::new_v4(), &empty)
+        .await
+        .unwrap();
+    let empty_plan = catalog
+        .prepare_inline_body_read_plan_at(
+            &empty_binding,
+            &ordinary,
+            u64::from(empty_binding.manifest.len),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(empty_plan.binding(), &empty_binding);
+    assert_eq!(empty_plan.length(), 0);
+    assert!(empty_plan.matches_extents(&[]).unwrap());
+
+    let object_tail = chunk_key(namespace, binding.manifest, 1);
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(&object_tail, b"extra layout chunk");
+    tr.commit().await.unwrap();
+    let extra = catalog
+        .prepare_inline_body_read_plan_at(&binding, &ordinary, maximum)
+        .await;
+    let tr = catalog.db.create_trx().unwrap();
+    tr.clear(&object_tail);
+    tr.commit().await.unwrap();
+    assert!(matches!(
+        extra,
+        Err(crate::error::TapeError::Catalog(message)) if message.contains("正文布局有清单之外的分片")
+    ));
+    assert!(
+        catalog
+            .prepare_inline_body_read_plan_at(&binding, &ordinary, maximum)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
     // 保持当前版本，单独验证布局损坏。
     let object = chunk_key(namespace, binding.manifest, 0);
     let original = proof.layout.chunk(binding.manifest, 0).unwrap();
     let mut damaged = original.clone();
-    *damaged.last_mut().unwrap() ^= 1;
+    // 修改合法的物理起始块，单独触发布局摘要校验。
+    damaged[LAYOUT_HEADER + 8] ^= 1;
     let tr = catalog.db.create_trx().unwrap();
     tr.set(&object, &damaged);
     tr.commit().await.unwrap();
@@ -669,12 +714,12 @@ async fn inline_read_plan_verifies_fdb_and_prefetch_requires_current_head() {
             .await,
         Err(CatalogError::Corrupt(_))
     ));
-    assert!(
+    assert!(matches!(
         catalog
             .prepare_inline_body_read_plan_at(&binding, &ordinary, maximum)
-            .await
-            .is_err()
-    );
+            .await,
+        Err(crate::error::TapeError::Catalog(message)) if message.contains("正文布局完整长度或摘要不符")
+    ));
 
     // 恢复完整布局，仅让原读取版本过期。
     let tr = catalog.db.create_trx().unwrap();
@@ -937,4 +982,251 @@ fn required_copy_marker_has_fixed_version_and_domain_separated_digest() {
         ]
     );
     assert_ne!(value, required_copy_value(b"other binding"));
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；仅构造摘要页，不分配正文"]
+async fn paged_checksums_cover_large_upload_and_conditional_ranges() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let namespace = Uuid::new_v4();
+    catalog.begin_import(namespace).await.unwrap();
+    let length = 64_u64 << 30;
+    let mut body = layout(1);
+    body.length = length;
+    body.extents.to_mut()[0].byte_count = length;
+    let mut proof = verified(body);
+    proof.receipt.namespace = namespace;
+    proof.receipt.copy_id = derive_copy_id(&proof.receipt);
+    let binding = catalog
+        .stage_test_body_layout(Uuid::new_v4(), &proof)
+        .await
+        .unwrap();
+    let mut hashes = vec![[11; 32]; 32768];
+    hashes[16384] = [22; 32];
+    hashes[32767] = [33; 32];
+    let head = FileHead {
+        version: binding.version,
+        size: length,
+        copy_id: binding.copy,
+    };
+    let tr = catalog.db.create_trx().unwrap();
+    store_upload_digests_at(&tr, &proof.receipt, &hashes)
+        .await
+        .unwrap();
+    tr.set(&head_key(namespace, binding.file), &encode_head(&head));
+    tr.commit().await.unwrap();
+    let (_, whole) = catalog
+        .prefetch_whole_checksums(namespace, binding.file, &head)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(whole.digests, hashes);
+    let boundary = 32_u64 << 30;
+    let range = catalog
+        .read_range_checksums(&binding, boundary - 1, boundary + 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(range.first_offset, boundary - RANGE_CHUNK_BYTES);
+    assert_eq!(range.digests, [[11; 32], [22; 32]]);
+    let tr = catalog.db.create_trx().unwrap();
+    store_upload_digests_at(&tr, &proof.receipt, &hashes)
+        .await
+        .unwrap();
+    tr.commit().await.unwrap();
+    let mut changed = hashes.clone();
+    changed[16384] = [44; 32];
+    let first_page = range_checksums::binding_digest_key(&binding, 0).unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    tr.clear(&first_page);
+    tr.commit().await.unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(matches!(
+        store_upload_digests_at(&tr, &proof.receipt, &changed).await,
+        Err(CatalogError::Corrupt(_))
+    ));
+    // Even a caller committing after a domain error must not stage a partial
+    // checksum update before discovering the conflicting later page.
+    tr.commit().await.unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(tr.get(&first_page, false).await.unwrap().is_none());
+    store_upload_digests_at(&tr, &proof.receipt, &hashes)
+        .await
+        .unwrap();
+    tr.commit().await.unwrap();
+    let page = range_checksums::binding_digest_key(&binding, 16).unwrap();
+    let fallback = range_checksums::range_key(&binding, 16).unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(&fallback, &vec![55; 32 * 1024]);
+    tr.commit().await.unwrap();
+    let range = catalog
+        .read_range_checksums(&binding, boundary - 1, boundary + 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(range.digests, [[11; 32], [22; 32]]);
+    let key = head_key(namespace, binding.file);
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(&page, &[1]);
+    tr.commit().await.unwrap();
+    assert!(matches!(
+        catalog
+            .read_range_checksums(&binding, boundary - 1, boundary + 1)
+            .await,
+        Err(CatalogError::Corrupt(_))
+    ));
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(
+        &key,
+        &encode_head(&FileHead {
+            version: head.version + 1,
+            ..head.clone()
+        }),
+    );
+    tr.commit().await.unwrap();
+    assert!(
+        catalog
+            .read_range_checksums(&binding, boundary - 1, boundary + 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(&key, &encode_head(&head));
+    tr.clear(&page);
+    tr.commit().await.unwrap();
+    let range = catalog
+        .read_range_checksums(&binding, boundary - 1, boundary + 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(range.digests, [[11; 32], [55; 32]]);
+    let tr = catalog.db.create_trx().unwrap();
+    tr.clear(&fallback);
+    tr.commit().await.unwrap();
+    assert!(
+        catalog
+            .read_range_checksums(&binding, boundary - 1, boundary + 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        catalog
+            .prefetch_whole_checksums(namespace, binding.file, &head)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let tail = catalog
+        .read_range_checksums(&binding, length - 4096, length)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tail.digests, [[33; 32]]);
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；共享记录独立布局对象，不访问设备"]
+async fn shared_record_members_preserve_independent_layout_identity_and_offsets() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let namespace = Uuid::new_v4();
+    catalog.begin_import(namespace).await.unwrap();
+    let batch = Uuid::new_v4();
+    let volume = Uuid::new_v4();
+    let block_size = 512 << 10;
+    let left = BodyLayout::new(
+        volume,
+        2,
+        412 << 10,
+        block_size,
+        ['a', 'b'],
+        vec![Extent {
+            partition: 'b',
+            start_block: 100,
+            byte_offset: 0,
+            byte_count: 412 << 10,
+            file_offset: 0,
+        }],
+    )
+    .unwrap();
+    let crossing = BodyLayout::new(
+        volume,
+        3,
+        150 << 10,
+        block_size,
+        ['a', 'b'],
+        vec![
+            Extent {
+                partition: 'b',
+                start_block: 100,
+                byte_offset: 412 << 10,
+                byte_count: 100 << 10,
+                file_offset: 0,
+            },
+            Extent {
+                partition: 'b',
+                start_block: 101,
+                byte_offset: 0,
+                byte_count: 50 << 10,
+                file_offset: 100 << 10,
+            },
+        ],
+    )
+    .unwrap();
+    let mut bindings = Vec::new();
+    let mut proofs = Vec::new();
+    for (name, layout) in [("left", left), ("crossing", crossing)] {
+        let mut proof = verified(layout);
+        proof.receipt.namespace = namespace;
+        proof.receipt.file_id = Uuid::new_v4();
+        proof.receipt.name = name.as_bytes().to_vec();
+        proof.receipt.operation_id = Uuid::new_v4();
+        proof.receipt.copy_id = derive_copy_id(&proof.receipt);
+        proof.path = format!("/{name}");
+        let binding = catalog.stage_test_body_layout(batch, &proof).await.unwrap();
+        assert_eq!(
+            catalog
+                .load_body_layout(&binding, u64::MAX)
+                .await
+                .unwrap()
+                .unwrap(),
+            proof.layout
+        );
+        proofs.push(proof);
+        bindings.push(binding);
+    }
+    assert_ne!(bindings[0].file, bindings[1].file);
+    assert_ne!(bindings[0].copy, bindings[1].copy);
+    assert_ne!(bindings[0].manifest, bindings[1].manifest);
+    let tr = catalog.db.create_trx().unwrap();
+    require_binding_at(&tr, batch, &proofs[0].receipt, proofs[0].source)
+        .await
+        .unwrap();
+    require_binding_at(&tr, batch, &proofs[1].receipt, proofs[1].source)
+        .await
+        .unwrap();
+    // A metadata fault in one immutable layout cannot be mistaken for the
+    // adjacent member's layout merely because their physical block overlaps.
+    let manifest = proofs[0].layout.manifest().unwrap();
+    tr.clear(&chunk_key(namespace, manifest, 0));
+    tr.commit().await.unwrap();
+    assert!(
+        catalog
+            .load_body_layout(&bindings[0], u64::MAX)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        catalog
+            .load_body_layout(&bindings[1], u64::MAX)
+            .await
+            .unwrap()
+            .unwrap(),
+        proofs[1].layout
+    );
 }

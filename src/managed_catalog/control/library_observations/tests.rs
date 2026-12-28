@@ -34,19 +34,7 @@ async fn rows(c: &ManagedCatalog, keys: &[Vec<u8>]) -> Vec<Option<Vec<u8>>> {
 async fn setup(c: &ManagedCatalog) -> (Uuid, String, ActiveLibraryRoute) {
     let ns = Uuid::new_v4();
     let serial = format!("OBS-{ns}");
-    let challenge = Uuid::new_v4();
-    let replies:Vec<_>=(1..=3).map(|id|json!({"version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":id,
-        "term":7,"leader":2,"role":if id==2{"Leader"}else{"Follower"},
-        "members":{"1":"127.0.0.1:8001","2":"127.0.0.1:8002","3":"127.0.0.1:8003"},
-        "quiesce_index":89,"frozen_index":90,"applied_index":92,"executor_absent":true,
-        "catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect();
-    let route = c
-        .initialize_native_library(
-            ns,
-            &verify_native_barriers(&serial, challenge, &replies).unwrap(),
-        )
-        .await
-        .unwrap();
+    let route = c.init_test_whole_library_route(&serial, ns).await.unwrap();
     (ns, serial, route)
 }
 
@@ -79,6 +67,16 @@ async fn changer_rescan_rolls_back_inventory_when_receipt_transaction_fails() {
         )
         .await
         .unwrap();
+    let issue = Uuid::new_v4();
+    for update in [
+        crate::managed_catalog::InitialRegistrationUpdate::Issue,
+        crate::managed_catalog::InitialRegistrationUpdate::Confirm,
+    ] {
+        catalog
+            .update_initial_registration(&serial, route, &serial, claim, issue, update)
+            .await
+            .unwrap();
+    }
     catalog
         .confirm_recall_changer(&serial, route, claim)
         .await
@@ -729,20 +727,7 @@ async fn move_source_location_does_not_substitute_for_placement_proof() {
         round: 100,
     };
     catalog
-        .begin_recall_changer(
-            &serial,
-            route,
-            claim,
-            &crate::scsi::reservation::PrStatus {
-                generation: 0,
-                keys: Vec::new(),
-                holder: None,
-            },
-        )
-        .await
-        .unwrap();
-    catalog
-        .confirm_recall_changer(&serial, route, claim)
+        .fence_test_changer(&serial, route, claim)
         .await
         .unwrap();
     let empty = catalog.db.create_trx().unwrap();
@@ -783,6 +768,182 @@ async fn move_source_location_does_not_substitute_for_placement_proof() {
 
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn invalid_element_geometry_cannot_replace_published_inventory() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (ns, serial, route) = setup(&catalog).await;
+    let tr = catalog.db.create_trx().unwrap();
+    let mut active = routing::encode_active(route);
+    active[0] = routing::DRIVE_ROUTE_VERSION;
+    tr.set(&routing::active_key(&serial), &active);
+    tr.commit().await.unwrap();
+    let claim = DeviceClaim {
+        node: 1,
+        round: 100,
+    };
+    catalog
+        .fence_test_changer(&serial, route, claim)
+        .await
+        .unwrap();
+    let mut sample = observation(&serial, claim.round);
+    sample["slot_layout"] = json!({"storage_start":1001,"ie_start":501});
+    sample["move_map"] = json!({"transport_start":0,"transport_count":1,
+        "storage_start":1001,"storage_count":8,"ie_start":501,"ie_count":1,
+        "dt_start":256,"dt_count":2});
+    sample["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+    catalog
+        .record_changer_inventory_sample(&serial, route, claim, &sample, None)
+        .await
+        .unwrap();
+    let keys = [inventory_key(ns, &serial), element_sample_key(ns, &serial)];
+    let original = rows(&catalog, &keys).await;
+    for (path, value) in [
+        ("/move_map/transport_start", json!(1001)),
+        ("/move_map/dt_start", json!(65535)),
+        ("/move_map/dt_start", json!(257)),
+        ("/drives/1/address", json!(258)),
+        ("/volumes/0/address", json!(42)),
+    ] {
+        let mut invalid = sample.clone();
+        invalid["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+        *invalid.pointer_mut(path).unwrap() = value;
+        assert!(
+            matches!(catalog.record_changer_inventory_sample(&serial,route,claim,&invalid,None).await, Err(error) if matches!(error.domain(),CatalogError::Invalid(_))),
+            "accepted malformed geometry at {path}: {invalid}"
+        );
+        assert_eq!(rows(&catalog, &keys).await, original);
+    }
+    for (field, address) in [
+        ("unavailable_storage", 256),
+        ("unavailable_drives", 1001),
+        ("deposit_slots", 502),
+    ] {
+        let mut invalid = sample.clone();
+        invalid["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+        invalid[field] = json!([address]);
+        assert!(
+            matches!(catalog.record_changer_inventory_sample(&serial,route,claim,&invalid,None).await, Err(error) if matches!(error.domain(),CatalogError::Invalid(_))),
+            "accepted capability {field}"
+        );
+        assert_eq!(rows(&catalog, &keys).await, original);
+    }
+    let mut oversized = sample.clone();
+    oversized["move_map"]["dt_start"] = json!(2000);
+    oversized["move_map"]["dt_count"] = json!(4096);
+    oversized["drives"][0]["address"] = json!(2000);
+    oversized["drives"][1]["address"] = json!(2001);
+    oversized["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+    assert!(
+        matches!(catalog.record_changer_inventory_sample(&serial,route,claim,&oversized,None).await, Err(error) if matches!(error.domain(),CatalogError::Invalid(_)))
+    );
+    assert_eq!(rows(&catalog, &keys).await, original);
+    // The final 16-bit address is legitimate, including an unconfigured DTE.
+    sample["move_map"]["dt_start"] = json!(65534);
+    sample["drives"][0]["address"] = json!(65534);
+    sample["drives"].as_array_mut().unwrap().pop();
+    sample["volumes"].as_array_mut().unwrap().push(json!({"barcode":"DETACHEDL8","address":65535,"element_type":4,"medium_type":1,"source_address":null,"home_slot":null}));
+    sample["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+    catalog
+        .record_changer_inventory_sample(&serial, route, claim, &sample, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn inventory_publication_rejects_older_and_conflicting_samples() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (ns, serial, route) = setup(&catalog).await;
+    let tr = catalog.db.create_trx().unwrap();
+    let mut active = routing::encode_active(route);
+    active[0] = routing::DRIVE_ROUTE_VERSION;
+    tr.set(&routing::active_key(&serial), &active);
+    tr.commit().await.unwrap();
+    let claim = DeviceClaim {
+        node: 1,
+        round: 100,
+    };
+    catalog
+        .fence_test_changer(&serial, route, claim)
+        .await
+        .unwrap();
+    let captured = chrono::Utc::now();
+    let mut sample = observation(&serial, claim.round);
+    sample["slot_layout"] = json!({"storage_start":1001,"ie_start":501});
+    sample["move_map"] = json!({"transport_start":0,"transport_count":1,
+        "storage_start":1001,"storage_count":8,"ie_start":501,"ie_count":1,
+        "dt_start":256,"dt_count":2});
+    sample["observed_at"] = json!(captured.to_rfc3339());
+    let identity = Uuid::new_v4();
+    sample["volumes"][0]["media_identity"] = json!(identity);
+    let placements = BTreeMap::from([(1001, [7; 24])]);
+    let publish = async |sample: &Value, placements: Option<&BTreeMap<u16, [u8; 24]>>| {
+        catalog
+            .record_changer_inventory_sample(&serial, route, claim, sample, placements)
+            .await
+    };
+    publish(&sample, Some(&placements)).await.unwrap();
+    let keys = [
+        inventory_key(ns, &serial),
+        element_sample_key(ns, &serial),
+        placement_stamp(ns, &serial),
+        placement_key(&placement_prefix(ns, &serial), 1001),
+    ];
+    let original = rows(&catalog, &keys).await;
+    publish(&sample, Some(&placements)).await.unwrap();
+    assert_eq!(rows(&catalog, &keys).await, original);
+    let mut stale = sample.clone();
+    stale["observed_at"] = json!((captured - chrono::Duration::seconds(1)).to_rfc3339());
+    let mut changed_identity = sample.clone();
+    changed_identity["volumes"][0]["media_identity"] = json!(Uuid::new_v4());
+    let mut inaccessible = sample.clone();
+    inaccessible["unavailable_storage"] = json!([1003]);
+    let mut different_map = sample.clone();
+    different_map["move_map"]["transport_start"] = json!(10);
+    let mut changed_rows = sample.clone();
+    changed_rows["volumes"][0]["barcode"] = json!("OTHERL8");
+    for invalid in [
+        &stale,
+        &changed_identity,
+        &inaccessible,
+        &different_map,
+        &changed_rows,
+    ] {
+        assert!(
+            matches!(publish(invalid, Some(&placements)).await, Err(error) if matches!(error.domain(), CatalogError::Invalid(_))),
+            "conflicting sample accepted: {invalid}"
+        );
+        assert_eq!(rows(&catalog, &keys).await, original);
+    }
+    for evidence in [None, Some(&BTreeMap::from([(1001, [8; 24])]))] {
+        assert!(
+            matches!(publish(&sample, evidence).await, Err(error) if matches!(error.domain(), CatalogError::Invalid(_)))
+        );
+        assert_eq!(rows(&catalog, &keys).await, original);
+    }
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(matches!(
+        commit_changer_inventory_at(&tr, ns, &serial, claim, &stale).await,
+        Err(CatalogError::Invalid(_))
+    ));
+    assert!(matches!(
+        commit_changer_inventory_at(&tr, ns, &serial, claim, &sample).await,
+        Err(CatalogError::Invalid(_))
+    ));
+    drop(tr);
+    let mut newer = sample.clone();
+    newer["observed_at"] = json!((captured + chrono::Duration::seconds(1)).to_rfc3339());
+    publish(&newer, Some(&placements)).await.unwrap();
+    assert!(
+        matches!(publish(&sample,Some(&placements)).await, Err(error) if matches!(error.domain(), CatalogError::Invalid(_)))
+    );
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
 async fn ie_placement_identity_and_generation_must_match_same_inventory() {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
@@ -798,20 +959,7 @@ async fn ie_placement_identity_and_generation_must_match_same_inventory() {
         round: 100,
     };
     catalog
-        .begin_recall_changer(
-            &serial,
-            route,
-            claim,
-            &crate::scsi::reservation::PrStatus {
-                generation: 0,
-                keys: Vec::new(),
-                holder: None,
-            },
-        )
-        .await
-        .unwrap();
-    catalog
-        .confirm_recall_changer(&serial, route, claim)
+        .fence_test_changer(&serial, route, claim)
         .await
         .unwrap();
     let identity = Uuid::new_v4();
@@ -876,4 +1024,92 @@ async fn ie_placement_identity_and_generation_must_match_same_inventory() {
         current_ie_placement_matches(&tr, ns, &serial, 501, "IE001L8", generation, identity).await,
         Err(CatalogError::Corrupt(_))
     ));
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn export_pickup_requires_unique_replacement_and_original_absence() {
+    use crate::managed_catalog::{MoveLocation, MoveLocationKind, MovePlan};
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (ns, serial, route) = setup(&catalog).await;
+    let tr = catalog.db.create_trx().unwrap();
+    let mut active = routing::encode_active(route);
+    active[0] = routing::DRIVE_ROUTE_VERSION;
+    tr.set(&routing::active_key(&serial), &active);
+    tr.commit().await.unwrap();
+    let claim = DeviceClaim {
+        node: 1,
+        round: 100,
+    };
+    catalog
+        .fence_test_changer(&serial, route, claim)
+        .await
+        .unwrap();
+    let replacement = Uuid::new_v4();
+    let original = Uuid::new_v4();
+    let mut sample = observation(&serial, claim.round);
+    sample["slot_layout"] = json!({"storage_start":1001,"ie_start":501});
+    sample["move_map"] = json!({"transport_start":0,"transport_count":1,
+        "storage_start":1001,"storage_count":8,"ie_start":501,"ie_count":1,
+        "dt_start":256,"dt_count":2});
+    let plan = MovePlan {
+        version: 1,
+        barcode: "OLDL8".into(),
+        captured_at: chrono::Utc::now().to_rfc3339(),
+        map: serde_json::from_value(sample["move_map"].clone()).unwrap(),
+        source: MoveLocation {
+            address: 1001,
+            kind: MoveLocationKind::Storage,
+            drive_serial: None,
+        },
+        destination: MoveLocation {
+            address: 501,
+            kind: MoveLocationKind::ImportExport,
+            drive_serial: None,
+        },
+        home_address: Some(1001),
+    };
+    let row = |barcode, address, kind, identity| {
+        json!({"barcode":barcode,"address":address,
+        "element_type":kind,"medium_type":1,"source_address":null,"home_slot":null,
+        "media_identity":identity})
+    };
+    let placements = BTreeMap::from([(501, [7; 24])]);
+    for (other_identity, other_address, other_kind, target_identity, valid) in [
+        (replacement, 1002, 2, Some(replacement), false),
+        (replacement, 256, 4, Some(replacement), false),
+        (original, 1002, 2, None, false),
+        (original, 256, 4, Some(replacement), false),
+        (Uuid::new_v4(), 1002, 2, Some(original), false),
+        (Uuid::new_v4(), 1002, 2, Some(replacement), true),
+        (Uuid::new_v4(), 1002, 2, None, true),
+    ] {
+        sample["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+        let mut volumes = vec![row("OTHERL8", other_address, other_kind, other_identity)];
+        if let Some(identity) = target_identity {
+            volumes.push(row("NEWL8", 501, 3, identity));
+        }
+        sample["volumes"] = json!(volumes);
+        sample["drives"][0]["barcode"] = if other_kind == 4 {
+            json!("OTHERL8")
+        } else {
+            Value::Null
+        };
+        catalog
+            .record_changer_inventory_sample(&serial, route, claim, &sample, Some(&placements))
+            .await
+            .unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        let result = export_pickup_inventory_at(&tr, ns, &serial, &plan, original).await;
+        if valid {
+            assert_eq!(result.unwrap().medium.map(|m| m.identity), target_identity);
+        } else {
+            assert!(
+                matches!(result, Err(CatalogError::Invalid(_))),
+                "conflicting identity was accepted at {other_address}"
+            );
+        }
+    }
 }

@@ -1,6 +1,6 @@
 //! Strict original physical plan. Reconciliation never chooses a new target.
 use super::*;
-use crate::changer::element::ElementAddressMap;
+use crate::changer::element::{ElementAddressMap, ElementType};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +75,10 @@ pub(super) struct UnloadCheck {
 }
 
 impl UnloadCheck {
+    const FRESH_MICROS: i64 = 1_000_000;
+    pub(super) const FRESH_FOR: std::time::Duration =
+        std::time::Duration::from_micros(Self::FRESH_MICROS as u64);
+
     pub(super) fn pending(command: Uuid) -> Self {
         Self {
             command,
@@ -86,8 +90,39 @@ impl UnloadCheck {
     // Both actors use the same FDB version domain. No cross-node wall clock
     // can cause an expired grant to become valid again.
     pub(super) fn current_owner(self, version: i64) -> Option<DeviceClaim> {
-        let age = version.checked_sub(self.verified_version?)?;
-        self.verified_by.filter(|_| (0..1_000_000).contains(&age))
+        self.fresh_owner(version, false).map(|(owner, _)| owner)
+    }
+
+    // Untagged versions on old unassigned-home grants were taken after
+    // capture. Old consumers see the tagged version as expired or overflow.
+    // Shared I/E continues to use the original nonnegative version domain.
+    pub(super) fn encode_sample_version(sampled: i64) -> Option<i64> {
+        i64::MIN
+            .checked_add(sampled)
+            .filter(|encoded| *encoded <= -Self::FRESH_MICROS)
+    }
+
+    pub(super) fn fresh_owner(
+        self,
+        version: i64,
+        unassigned: bool,
+    ) -> Option<(DeviceClaim, std::time::Duration)> {
+        let stored_version = self.verified_version?;
+        let sampled = match unassigned {
+            true if stored_version <= -Self::FRESH_MICROS => {
+                stored_version.checked_sub(i64::MIN)?
+            }
+            false if stored_version >= 0 => stored_version,
+            _ => return None,
+        };
+        Some((self.verified_by?, Self::remaining(sampled, version)?))
+    }
+
+    pub(super) fn remaining(sampled: i64, version: i64) -> Option<std::time::Duration> {
+        let age = u64::try_from(version.checked_sub(sampled)?).ok()?;
+        Self::FRESH_FOR
+            .checked_sub(std::time::Duration::from_micros(age))
+            .filter(|remaining| !remaining.is_zero())
     }
 }
 
@@ -113,9 +148,6 @@ pub struct MoveExecution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) preflight_rejection: Option<String>,
 }
-fn contains(start: u16, count: u16, address: u16) -> bool {
-    (u32::from(start)..u32::from(start) + u32::from(count)).contains(&u32::from(address))
-}
 impl MovePlan {
     pub fn parse(value: Value) -> Result<Self> {
         let plan: Self = serde_json::from_value(value.clone())
@@ -135,37 +167,17 @@ impl MovePlan {
             return Err(CatalogError::Invalid("搬带计划版本或原采样时间无效"));
         }
         let m = &self.map;
-        let ranges = [
-            (m.transport_start, m.transport_count),
-            (m.storage_start, m.storage_count),
-            (m.ie_start, m.ie_count),
-            (m.dt_start, m.dt_count),
-        ];
         if m.transport_count == 0 || m.storage_count == 0 {
             return Err(CatalogError::Invalid("搬带地址map缺少机械手或存储槽"));
         }
-        for (i, &(start, count)) in ranges.iter().enumerate() {
-            let (start, end) = (u32::from(start), u32::from(start) + u32::from(count));
-            if end > 65536 {
-                return Err(CatalogError::Invalid("搬带地址map超过16位地址空间"));
-            }
-            if count > 0
-                && ranges[..i].iter().any(|&(s, c)| {
-                    c > 0 && start < u32::from(s) + u32::from(c) && u32::from(s) < end
-                })
-            {
-                return Err(CatalogError::Invalid("搬带地址map元素空间重叠"));
-            }
-        }
+        m.validate_ranges().map_err(CatalogError::Invalid)?;
         for location in [&self.source, &self.destination] {
             let valid = match location.kind {
-                MoveLocationKind::Storage => {
-                    contains(m.storage_start, m.storage_count, location.address)
-                }
+                MoveLocationKind::Storage => m.contains(ElementType::Storage, location.address),
                 MoveLocationKind::ImportExport => {
-                    contains(m.ie_start, m.ie_count, location.address)
+                    m.contains(ElementType::ImportExport, location.address)
                 }
-                MoveLocationKind::Drive => contains(m.dt_start, m.dt_count, location.address),
+                MoveLocationKind::Drive => m.contains(ElementType::DataTransfer, location.address),
             };
             if !valid
                 || (location.kind == MoveLocationKind::Drive) != location.drive_serial.is_some()
@@ -179,7 +191,7 @@ impl MovePlan {
         if self.destination.kind == MoveLocationKind::Drive
             || self
                 .home_address
-                .is_some_and(|a| !contains(m.storage_start, m.storage_count, a))
+                .is_some_and(|a| !m.contains(ElementType::Storage, a))
         {
             return Err(CatalogError::Invalid("搬带目标或home地址无效"));
         }
@@ -390,6 +402,23 @@ mod tests {
         assert_eq!(check.current_owner(2000), Some(owner));
         assert_eq!(check.current_owner(1_001_999), Some(owner));
         assert_eq!(check.current_owner(1_002_000), None);
+        assert_eq!(check.fresh_owner(2000, true), None);
+
+        let tagged = UnloadCheck::encode_sample_version(2000).unwrap();
+        check.verified_version = Some(tagged);
+        assert_eq!(check.current_owner(2000), None);
+        assert_eq!(check.fresh_owner(1999, true), None);
+        assert_eq!(
+            check.fresh_owner(1_001_999, true),
+            Some((owner, std::time::Duration::from_micros(1)))
+        );
+        assert_eq!(check.fresh_owner(1_002_000, true), None);
+        // Older consumers subtract the persisted version directly.
+        assert!(0_i64.checked_sub(tagged).is_none_or(|age| age >= 1_000_000));
+        assert!(2000_i64.checked_sub(tagged).is_none());
+        assert_eq!(UnloadCheck::encode_sample_version(-1), None);
+        assert_eq!(UnloadCheck::encode_sample_version(i64::MAX), None);
+
         check.verified_version = None;
         assert_eq!(check.current_owner(2000), None);
     }

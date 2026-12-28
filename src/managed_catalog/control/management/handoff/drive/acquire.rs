@@ -18,6 +18,18 @@ struct AcquireCheckpoint {
     operation: Uuid,
     release: Uuid,
     devices: std::collections::BTreeMap<String, Step>,
+    // A successor may report the missing reservation before the issuer
+    // reports local refusal. Never lift another device's block with it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    blockers: std::collections::BTreeMap<String, Option<Uuid>>,
+}
+
+// Only the caller that made this exact transition may undo it, and
+// only with positive local proof that no write reached the transport.
+pub(crate) struct AcquireTicket {
+    id: Uuid,
+    previous: Step,
+    binding: Option<Vec<u8>>,
 }
 
 pub(crate) enum DeviceAcquireWork {
@@ -116,7 +128,9 @@ impl ManagedCatalog {
                             if existing.phase == LibraryHandoffPhase::Blocked
                                 && read_at(&tr, ns, serial, None).await?.as_ref() == Some(&existing)
                             {
-                                let checkpoint = current(&tr, &existing).await?;
+                                let mut checkpoint = current(&tr, &existing).await?;
+                                checkpoint.blockers.clear();
+                                write(&tr, &key(ns, serial), &checkpoint)?;
                                 existing.phase = LibraryHandoffPhase::Acquiring;
                                 if !checkpoint
                                     .devices
@@ -144,6 +158,7 @@ impl ManagedCatalog {
                         let checkpoint = AcquireCheckpoint {
                             operation,
                             release,
+                            blockers: Default::default(),
                             devices: row
                                 .devices
                                 .iter()
@@ -198,6 +213,7 @@ impl ManagedCatalog {
                         }
                         require_drained_at(&tr, ns, serial).await?;
                         let mut checkpoint = current(&tr, &row).await?;
+                        checkpoint.blockers.clear();
                         for step in checkpoint.devices.values_mut() {
                             *step = Step::Waiting;
                         }
@@ -222,7 +238,7 @@ impl ManagedCatalog {
         serial: &str,
         route: ActiveLibraryRoute,
         device: &str,
-    ) -> Result<Option<DeviceAcquireWork>> {
+    ) -> Result<Option<(DeviceAcquireWork, AcquireTicket)>> {
         let tr = self.db.create_trx()?;
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
         let Some(row) = read_at(&tr, ns, serial, None).await?.filter(|row| {
@@ -234,15 +250,34 @@ impl ManagedCatalog {
             return Ok(None);
         };
         let checkpoint = current(&tr, &row).await?;
-        match checkpoint.devices.get(device) {
-            Some(Step::Waiting) if row.phase == LibraryHandoffPhase::Acquiring => {
-                Ok(Some(DeviceAcquireWork::Waiting(row.operation)))
+        let previous = *checkpoint
+            .devices
+            .get(device)
+            .ok_or(CatalogError::OwnerFenced)?;
+        let work = match previous {
+            Step::Waiting if row.phase == LibraryHandoffPhase::Acquiring => {
+                DeviceAcquireWork::Waiting(row.operation)
             }
-            Some(Step::Issued { claim, .. } | Step::Verified(claim)) => {
-                Ok(Some(DeviceAcquireWork::Issued(row.operation, *claim)))
+            Step::Issued { claim, .. } | Step::Verified(claim) => {
+                DeviceAcquireWork::Issued(row.operation, claim)
             }
-            _ => Err(CatalogError::OwnerFenced),
-        }
+            _ => return Err(CatalogError::OwnerFenced),
+        };
+        let binding = tr
+            .get(
+                &drive_ownership::predecessor_path_key(ns, serial, device),
+                false,
+            )
+            .await?
+            .map(|raw| raw.to_vec());
+        Ok(Some((
+            work,
+            AcquireTicket {
+                id: Uuid::new_v4(),
+                previous,
+                binding,
+            },
+        )))
     }
 
     pub(crate) async fn issue_device_acquire(
@@ -253,6 +288,8 @@ impl ManagedCatalog {
         operation: Uuid,
         claim: DeviceClaim,
         prior: Option<DeviceClaim>,
+        path: Option<crate::scsi::reservation::FcPrNexus>,
+        ticket: &AcquireTicket,
     ) -> Result<bool> {
         claim.validate()?;
         if prior
@@ -260,7 +297,6 @@ impl ManagedCatalog {
         {
             return Err(CatalogError::OwnerFenced);
         }
-        let ticket = Uuid::new_v4();
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
@@ -283,7 +319,7 @@ impl ManagedCatalog {
                             .ok_or(CatalogError::OwnerFenced)?;
                         let proposed = Step::Issued {
                             claim,
-                            ticket,
+                            ticket: ticket.id,
                             prior,
                         };
                         if *state == proposed {
@@ -297,12 +333,84 @@ impl ManagedCatalog {
                             ) => claim == original,
                             _ => false,
                         };
-                        if !available {
+                        if !available
+                            || *state != ticket.previous
+                            || (ticket.binding.is_some() && path.is_none())
+                        {
                             return Ok(false);
+                        }
+                        // Keep the exact issuing path even if the PR OUT reply is lost.
+                        // The claim alone never proves ownership of a registration.
+                        let binding = drive_ownership::predecessor_path_key(ns, serial, device);
+                        if tr.get(&binding, false).await?.as_deref() != ticket.binding.as_deref() {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        if let Some(path) = path {
+                            tr.set(&binding, &serde_json::to_vec(&(claim, path)).unwrap());
+                        } else {
+                            tr.clear(&binding);
                         }
                         *state = proposed;
                         write(&tr, &key(ns, serial), &checkpoint)?;
                         Ok(true)
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn cancel_unissued_acquire(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        device: &str,
+        operation: Uuid,
+        ticket: &AcquireTicket,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        let mut row = read_at(&tr, ns, serial, None)
+                            .await?
+                            .filter(|row| {
+                                row.operation == operation
+                                    && matches!(
+                                        row.phase,
+                                        LibraryHandoffPhase::Acquiring
+                                            | LibraryHandoffPhase::Blocked
+                                    )
+                            })
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        let mut checkpoint = current(&tr, &row).await?;
+                        let state = checkpoint
+                            .devices
+                            .get_mut(device)
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        if !matches!(*state, Step::Issued { ticket: id, .. } if id == ticket.id) {
+                            return Ok(());
+                        }
+                        *state = ticket.previous;
+                        if checkpoint.blockers.get(device) == Some(&Some(ticket.id)) {
+                            checkpoint.blockers.remove(device);
+                            if let Some((other, _)) = checkpoint.blockers.first_key_value() {
+                                row.detail = Some(format!("设备 {other} 仍有未结清的加载阻塞"));
+                            } else {
+                                row.phase = LibraryHandoffPhase::Acquiring;
+                                row.detail = None;
+                            }
+                            save(&tr, &row);
+                        }
+                        let binding = drive_ownership::predecessor_path_key(ns, serial, device);
+                        if let Some(raw) = &ticket.binding {
+                            tr.set(&binding, raw);
+                        } else {
+                            tr.clear(&binding);
+                        }
+                        write(&tr, &key(ns, serial), &checkpoint)
                     }
                     .await
                     .map_err(notifications::atomic_error),
@@ -336,7 +444,7 @@ impl ManagedCatalog {
                                     )
                             })
                             .ok_or(CatalogError::OwnerFenced)?;
-                        let saved = current(&tr, &row).await?;
+                        let mut saved = current(&tr, &row).await?;
                         let matches = match (saved.devices.get(device), issued) {
                             (Some(Step::Waiting), None) => true,
                             (
@@ -347,6 +455,16 @@ impl ManagedCatalog {
                         };
                         if !matches {
                             return Err(CatalogError::OwnerFenced);
+                        }
+                        // Legacy blocked checkpoints have no attribution. They still
+                        // require explicit resubmission of the acquire request.
+                        if row.phase != LibraryHandoffPhase::Blocked || !saved.blockers.is_empty() {
+                            let source = match saved.devices.get(device) {
+                                Some(Step::Issued { ticket, .. }) => Some(*ticket),
+                                _ => None,
+                            };
+                            saved.blockers.insert(device.to_owned(), source);
+                            write(&tr, &key(ns, serial), &saved)?;
                         }
                         row.phase = LibraryHandoffPhase::Blocked;
                         let detail = if let Some(claim) = issued {

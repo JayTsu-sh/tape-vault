@@ -7,11 +7,18 @@ use std::path::Path;
 use uuid::Uuid;
 
 mod conditions;
+mod progress;
 pub use conditions::UploadCondition;
+pub use progress::UploadProgress;
 mod ie_door;
 pub use ie_door::{IntakeCheckpoint, PreparedIntake, ReturnCheckpoint};
 mod inventory;
+mod library_acquire;
 mod library_handoff;
+mod library_onboard;
+mod library_tasks;
+mod lifecycle_checkpoint;
+pub use library_onboard::LibraryOnboardOptions;
 mod listing;
 mod logical_libraries;
 pub mod management;
@@ -864,6 +871,60 @@ mod upload_tests {
     }
 
     #[test]
+    fn lost_pool_creation_response_queries_original_uuid_before_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let id = Uuid::new_v4();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            listener.set_nonblocking(true).unwrap();
+            let until = Instant::now() + Duration::from_secs(4);
+            while requests.len() < 2 && Instant::now() < until {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = std::io::BufReader::new(&mut stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(std::io::BufRead::read_line(&mut reader, &mut headers).unwrap() > 0);
+                }
+                requests.push(headers);
+                if requests.len() == 2 {
+                    write!(stream, "HTTP/1.1 404 Missing\r\nContent-Length: 0\r\n\r\n").unwrap();
+                }
+            }
+            requests
+        });
+        let logical = Uuid::new_v4();
+        let client = FdbClient::new([addr])
+            .unwrap()
+            .with_logical_library(logical)
+            .unwrap()
+            .with_timeouts(Duration::from_secs(1), Duration::from_secs(2));
+        let result = client.create_pool("LIB", Uuid::new_v4(), id, "pool", 100, 12345);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains(&format!("x-tapers-logical-library: {logical}\r\n")),
+                "{request}"
+            );
+        }
+        assert!(requests[0].starts_with("POST "));
+        assert!(
+            requests[1].starts_with("GET ") && requests[1].contains(&id.to_string()),
+            "{requests:?}"
+        );
+        assert!(matches!(result, Err(ClientError::Indeterminate(_))));
+    }
+
+    #[test]
     fn uncertain_put_queries_original_request_and_never_retransmits() {
         let root = std::env::temp_dir().join(format!("fdb-client-retry-{}", Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
@@ -1045,24 +1106,10 @@ impl FdbClient {
     }
 
     pub fn status(&self, request: &PreparedUpload) -> Result<UploadStatus> {
-        self.require_upload_scope(request.value["logical_library"].as_str())?;
-        let response =
-            self.retry_request("GET", &request.route("uploads"), None, &request.headers())?;
-        let value = response.json();
-        match (
-            response.status,
-            value["status"].as_str(),
-            value["version"].as_u64(),
-        ) {
-            (200, Some("committed"), Some(version))
-                if version == request.identity()["previous"].as_u64().unwrap_or(0) + 1 =>
-            {
-                Ok(UploadStatus::Committed(version))
-            }
-            (202, Some("unconfirmed"), _) => Ok(UploadStatus::Unconfirmed),
-            (200 | 202, _, _) => Err(ClientError::Verification("上传结果应答无效".into())),
-            _ => Err(rejected(response)),
-        }
+        Ok(match self.upload_progress(request)? {
+            UploadProgress::Committed { version, .. } => UploadStatus::Committed(version),
+            _ => UploadStatus::Unconfirmed,
+        })
     }
     pub fn upload_saved(&self, state: &Path) -> Result<CommittedUpload> {
         let mut saved = UploadJournal::open(state)?;
@@ -1084,8 +1131,17 @@ impl FdbClient {
         let request = self.prepare_journal(saved)?;
         let identity = request.identity();
         let size = identity["size"].as_u64().unwrap();
-        if let UploadStatus::Committed(version) = self.status(&request)? {
-            return self.committed_upload(&request, version);
+        match self.upload_progress(&request)? {
+            UploadProgress::Committed { version, .. } => {
+                return self.committed_upload(&request, version);
+            }
+            UploadProgress::Pending => {
+                return Err(ClientError::Indeterminate(
+                    "原上传已有物理尝试，等待结清后再查询原请求，未重传正文".into(),
+                ));
+            }
+            // Pre-extension servers still enforce original-request admission.
+            UploadProgress::Ready | UploadProgress::LegacyUnconfirmed => {}
         }
         let payload = saved.payload()?;
         let mut problem = "尚未收到上传回执".to_owned();
@@ -1114,6 +1170,14 @@ impl FdbClient {
                         && !matches!(response.status, 408 | 429) =>
                 {
                     return Err(rejected(response));
+                }
+                Ok(response)
+                    if response.status == 503 && {
+                        let body = response.json();
+                        body["error"] == "upload_route_unavailable" && body["dispatched"] == false
+                    } =>
+                {
+                    continue;
                 }
                 Ok(response) => {
                     problem = format!(

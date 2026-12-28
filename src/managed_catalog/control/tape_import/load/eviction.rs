@@ -42,6 +42,8 @@ async fn require_victim_at(
     {
         return Err(CatalogError::OwnerFenced);
     }
+    management::moves::onboard_homes::require_slot_available(tr, ns, serial, plan.home, None)
+        .await?;
     selected_pool::require_home_available(tr, ns, serial, plan.home, None).await
 }
 
@@ -657,6 +659,8 @@ impl ManagedCatalog {
                             .await?;
                         } else {
                             node_attempts::require_no_pending_at(&tr, volume).await?;
+                            volume_write_binding::require_deferred_release_at(&tr, ns, volume)
+                                .await?;
                         }
                         record.drive_unload = Some(DriveUnload {
                             command,

@@ -274,6 +274,10 @@ impl ManagedCatalog {
                         }
                         tr.set(&by_id(at(ns, serial, b'v'), logical.id), &1u64.to_be_bytes());
                         for pool in &pools {
+                            s3_buckets::record(&tr, serial, ns, pool.id, Some(logical.id)).await.map_err(notifications::atomic_error)?;
+                            if let Some(key) = s3_buckets::matching_key(&tr, serial, ns, pool.id, None).await.map_err(notifications::atomic_error)? {
+                                tr.clear(&key);
+                            }
                             tr.set(&pool_binding_key(ns, serial, pool.id), logical.id.as_bytes());
                             tr.set(&pool_membership_key(ns, serial, logical.id, pool.id), b"");
                         }

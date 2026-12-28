@@ -100,7 +100,7 @@ async fn project_progress(tr: &Transaction, value: &mut Value) -> Result<()> {
     Ok(())
 }
 
-const MAX_QUEUED: usize = 100;
+pub(super) const MAX_QUEUED: usize = 100;
 // One empty key per ordinary task. The paginated API never walks private children.
 const VISIBLE_TASK: u8 = 0x90;
 
@@ -110,7 +110,7 @@ pub(crate) fn prefix(namespace: Uuid, kind: u8) -> Vec<u8> {
     out.push(kind);
     out
 }
-fn library_prefix(namespace: Uuid, serial: &str, kind: u8) -> Vec<u8> {
+pub(super) fn library_prefix(namespace: Uuid, serial: &str, kind: u8) -> Vec<u8> {
     let mut out = prefix(namespace, kind);
     append_component(&mut out, serial.as_bytes());
     out
@@ -604,9 +604,19 @@ async fn cancel_queued_at(
     request: &ManagementRequest,
     mut value: Value,
 ) -> Result<Value> {
-    value["status"] = json!("cancelled");
+    let expired = if value["status"] == "queued" {
+        moves::expired_drive_result(tr, serial, request).await?
+    } else {
+        None
+    };
+    if let Some(result) = expired {
+        value["status"] = json!("failed");
+        value["result"] = result;
+    } else {
+        value["status"] = json!("cancelled");
+        value["result"] = json!({"cancelled":true});
+    }
     value["owner_epoch"] = json!(owner);
-    value["result"] = json!({"cancelled":true});
     value["completed_at_millis"] =
         json!(now().max(value["created_at_millis"].as_u64().expect("validated time")));
     write_task(tr, request, &value).await?;
@@ -897,16 +907,8 @@ mod tests {
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
         let ns = Uuid::new_v4();
         let serial = format!("ORIGINAL-{ns}");
-        let challenge = Uuid::new_v4();
-        let barriers: Vec<_> = (1..=3).map(|id| json!({"version":1,"library_serial":serial,
-            "challenge":challenge,"node_id":id,"term":7,"leader":2,"role":if id==2 {"Leader"} else {"Follower"},
-            "members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,
-            "applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect();
         let route = catalog
-            .initialize_native_library(
-                ns,
-                &verify_native_barriers(&serial, challenge, &barriers).unwrap(),
-            )
+            .init_test_whole_library_route(&serial, ns)
             .await
             .unwrap();
         let owner = route.initial_owner_epoch;
@@ -995,19 +997,7 @@ mod tests {
         let c = ManagedCatalog::open(Some(&cluster)).unwrap();
         let ns = Uuid::new_v4();
         let serial = format!("LEDGER-{ns}");
-        let challenge = Uuid::new_v4();
-        let replies:Vec<_>=(1..=3).map(|id|json!({"version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":id,
-            "term":7,"leader":2,"role":if id==2{"Leader"}else{"Follower"},
-            "members":{"1":"127.0.0.1:8001","2":"127.0.0.1:8002","3":"127.0.0.1:8003"},
-            "quiesce_index":89,"frozen_index":90,"applied_index":92,"executor_absent":true,
-            "catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect();
-        let route = c
-            .initialize_native_library(
-                ns,
-                &verify_native_barriers(&serial, challenge, &replies).unwrap(),
-            )
-            .await
-            .unwrap();
+        let route = c.init_test_whole_library_route(&serial, ns).await.unwrap();
         let owner = route.initial_owner_epoch;
         let op = Uuid::new_v4();
         let first = request(ns, &serial, op, json!({"kind":"library-rescan"}));

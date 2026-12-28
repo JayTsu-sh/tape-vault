@@ -22,7 +22,7 @@ impl Worker {
             .await
             .map_err(super::catalog)?;
         let intake = catalog
-            .next_changer_media_import(&control.serial, control.route, claim)
+            .next_changer_media_import(&control.serial, control.route, claim, &self.drives)
             .await;
         let Some(import) = (match intake {
             Err(error)
@@ -45,12 +45,20 @@ impl Worker {
             .tape_import_load_progress(&import, claim.round)
             .await
             .map_err(super::catalog)?;
+        if progress
+            .as_ref()
+            .is_some_and(|progress| progress.phase == TapeImportLoadPhase::Loaded)
+        {
+            if self.poll_rescan(active, permit).await? {
+                return Ok(true);
+            }
+            self.refresh_inventory(active, permit).await?;
+            return Ok(false);
+        }
         if progress.as_ref().is_some_and(|progress| {
             matches!(
                 progress.phase,
-                TapeImportLoadPhase::Moved
-                    | TapeImportLoadPhase::LoadIssued
-                    | TapeImportLoadPhase::Loaded
+                TapeImportLoadPhase::Moved | TapeImportLoadPhase::LoadIssued
             )
         }) {
             return Ok(true);

@@ -172,6 +172,11 @@ fn commit_faults_and_reservation_loss_freeze_without_publish_or_retry() {
                 sha256: [0; 32],
                 incremental: false,
             },
+            mount_chain: Vec::new(),
+            #[cfg(feature = "fdb")]
+            commit_vcr: None,
+            #[cfg(feature = "fdb")]
+            append_witness: None,
             block_size: DEFAULT_BLOCK_SIZE,
             write_buffer: None,
             read_buffer: Default::default(),
@@ -189,6 +194,7 @@ fn commit_faults_and_reservation_loss_freeze_without_publish_or_retry() {
                 history_checked: false,
                 chain_depth: 0,
                 incremental_depth: 0,
+                last_dp_full_time: None,
                 chain_truncated_by_budget: false,
                 ip_debt: false,
                 append_ok: true,
@@ -201,6 +207,11 @@ fn commit_faults_and_reservation_loss_freeze_without_publish_or_retry() {
             reservation_guard: stage
                 .starts_with("guard")
                 .then(|| ReservationKey::new(1, 4)),
+            deferred_recovery: None,
+            deferred_mount: None,
+            guarded_baseline: None,
+            #[cfg(feature = "fdb")]
+            deferred_fixed_group: None,
         };
         let result = if stage == "index_partition" {
             volume.commit()
@@ -272,4 +283,284 @@ impl ScsiTransport for CompletedDp {
     fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
         panic!("recovery must not write")
     }
+}
+
+#[test]
+fn deferred_mount_latches_conflict_and_does_not_issue_again() {
+    let library = crate::scsi::onboarding_test_fixture::SimLibrary::new(1, 2, 1);
+    let device = library.drive(0);
+    for raw_status in [false, true] {
+        let probe = DeferredMountProbe {
+            inner: &device,
+            expected_handle: device.guarded_handle_id(),
+            failure: std::cell::RefCell::new(None),
+        };
+        let result = probe.issue(|| {
+            if raw_status {
+                Ok(ScsiResult {
+                    status: 0x18,
+                    sense: SenseInfo::from_bytes(&[]),
+                    transferred: 0,
+                    duration_ms: 0,
+                })
+            } else {
+                Err(TapeError::ReservationConflict {
+                    device: "simulated".into(),
+                })
+            }
+        });
+        assert!(result.is_err());
+        assert!(probe.failure.borrow().is_some());
+        assert!(
+            probe
+                .issue(|| panic!("lost ownership must not issue a second command"))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn deferred_mount_preserves_first_path_requalification_failure() {
+    let library = crate::scsi::onboarding_test_fixture::SimLibrary::new(1, 2, 1);
+    let device = library.drive(0);
+    let probe = DeferredMountProbe {
+        inner: &device,
+        expected_handle: device.guarded_handle_id(),
+        failure: std::cell::RefCell::new(None),
+    };
+    let error = probe
+        .issue(|| {
+            Err(TapeError::OwnershipLost {
+                device: "simulated".into(),
+                detail: "路径已重新核验，发出磁带 READ 前须重新完成读取准入".into(),
+            })
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("路径已重新核验"));
+    assert!(probe.failure.borrow().is_some());
+    let repeated = probe
+        .issue(|| panic!("latched path failure must not issue again"))
+        .unwrap_err();
+    assert_eq!(error.to_string(), repeated.to_string());
+}
+
+#[test]
+fn deferred_mount_latches_changed_pinned_handle_without_further_dispatch() {
+    struct Handle(Cell<Option<uuid::Uuid>>);
+    impl ScsiTransport for Handle {
+        fn identity(&self) -> &str {
+            "simulated"
+        }
+        fn guarded_handle_id(&self) -> Option<uuid::Uuid> {
+            self.0.get()
+        }
+        fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+            panic!("unexpected command")
+        }
+        fn execute_read(&self, _: &[u8], _: &mut [u8], _: u32) -> Result<ScsiResult> {
+            panic!("unexpected command")
+        }
+        fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+            panic!("unexpected command")
+        }
+    }
+    let handle = uuid::Uuid::new_v4();
+    let transport = Handle(Cell::new(Some(handle)));
+    let probe = DeferredMountProbe {
+        inner: &transport,
+        expected_handle: Some(handle),
+        failure: RefCell::new(None),
+    };
+    let failure = probe
+        .issue(|| {
+            transport.0.set(None);
+            Err(TapeError::ReadIntegrity("原设备执行通道已改变，禁止发令"))
+        })
+        .unwrap_err();
+    assert!(failure.to_string().contains("禁止发令"));
+    assert_eq!(
+        probe
+            .issue(|| panic!("no later dispatch"))
+            .unwrap_err()
+            .to_string(),
+        failure.to_string()
+    );
+    let probe = DeferredMountProbe {
+        inner: &transport,
+        expected_handle: Some(handle),
+        failure: RefCell::new(None),
+    };
+    assert!(
+        probe
+            .issue(|| panic!("changed handle must be checked before dispatch"))
+            .is_err()
+    );
+}
+
+#[cfg(feature = "fdb")]
+#[test]
+fn deferred_recovery_mount_returns_original_failure_and_stops_actual_reads() {
+    use crate::ltfs::mkltfs::mkltfs;
+    use crate::scsi::onboarding_test_fixture::{SimCartridge, SimLibrary, SimTransport};
+    struct FaultingMount {
+        inner: SimTransport,
+        read_count: Cell<usize>,
+        fail_read: usize,
+        failed: Cell<bool>,
+    }
+    impl ScsiTransport for FaultingMount {
+        crate::scsi::transport::forward_fc_path!(inner);
+        fn identity(&self) -> &str {
+            self.inner.identity()
+        }
+        fn session_epoch(&self) -> Option<u64> {
+            self.inner.session_epoch()
+        }
+        fn medium_change_token(&self) -> Option<[u8; 32]> {
+            self.inner.medium_change_token()
+        }
+        fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
+            assert!(
+                !self.failed.get(),
+                "latched mount must issue no additional actual CDB"
+            );
+            self.inner.execute_no_data(cdb, timeout)
+        }
+        fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+            assert!(
+                !self.failed.get(),
+                "latched mount must issue no additional actual CDB"
+            );
+            if cdb.first() == Some(&crate::scsi::cdb::opcode::READ_6) {
+                self.read_count.set(self.read_count.get() + 1);
+                if self.read_count.get() == self.fail_read {
+                    self.failed.set(true);
+                    return Err(TapeError::OwnershipLost {
+                        device: "simulated".into(),
+                        detail: "路径已重新核验，发出磁带 READ 前须重新完成读取准入".into(),
+                    });
+                }
+            }
+            self.inner.execute_read(cdb, data, timeout)
+        }
+        fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+            panic!("mount recovery must not write")
+        }
+    }
+    let library = SimLibrary::new(1, 1, 1);
+    library
+        .insert_cartridge(SimCartridge::blank("L00001L8", 8 << 30), 0)
+        .unwrap();
+    library.load_into_drive("L00001L8", 0).unwrap();
+    let key = ReservationKey::new(1, 1);
+    let device = library.drive(0);
+    mkltfs(&device, &MkltfsOptions::default()).unwrap();
+    crate::scsi::reservation::fence(&device, key).unwrap();
+    // The first read is the volume label; a later read is in the recovered index path.
+    for fail_read in [1, 3] {
+        let fault = FaultingMount {
+            inner: library.drive(0),
+            read_count: Cell::new(0),
+            fail_read,
+            failed: Cell::new(false),
+        };
+        let result = LtfsVolume::mount_for_deferred_recovery(&fault, key);
+        let error = result
+            .err()
+            .expect("injected path failure must refuse the mount");
+        assert!(fault.failed.get());
+        assert!(error.to_string().contains("路径已重新核验"), "{error}");
+    }
+}
+
+#[cfg(feature = "fdb")]
+#[test]
+fn steady_batch_timing_counts_threshold_and_retains_first_maximum() {
+    use std::time::Duration;
+    let mut timing = FixedWriteTiming::default();
+    assert_eq!((timing.count, timing.slow, timing.longest_index), (0, 0, 0));
+    for (index, ms) in [(2, 89), (3, 90), (4, 102), (5, 102)] {
+        timing.record(index, Duration::from_millis(ms));
+    }
+    assert_eq!((timing.count, timing.slow, timing.longest_index), (4, 3, 4));
+    assert_eq!(timing.elapsed, Duration::from_millis(383));
+    assert_eq!(timing.longest, Duration::from_millis(102));
+}
+
+#[cfg(feature = "fdb")]
+#[test]
+fn fixed_original_group_unknown_second_member_never_restores_or_barriers() {
+    use crate::ltfs::mkltfs::{MkltfsOptions, mkltfs};
+    use crate::scsi::cdb::opcode;
+    use crate::scsi::onboarding_test_fixture::{Fault, FaultAction, SimCartridge, SimLibrary};
+    use crate::scsi::reservation::{ReservationKey, fence};
+
+    let library = SimLibrary::new(1, 1, 1);
+    library
+        .insert_cartridge(SimCartridge::blank("G00001L8", 8 << 30), 0)
+        .unwrap();
+    library.load_into_drive("G00001L8", 0).unwrap();
+    let device = library.drive(0);
+    mkltfs(&device, &MkltfsOptions::default()).unwrap();
+    let key = ReservationKey::new(1, 1);
+    fence(&device, key).unwrap();
+    device.fixture_set_execution_guard(Some((1, 1)));
+    let mut volume = LtfsVolume::mount(&device).unwrap();
+    volume.set_reservation_guard(Some(key));
+    let (start, _lane) = volume.first_deferred_body_start().unwrap();
+    volume.begin_deferred_fixed_group().unwrap();
+    let data = vec![0x58; 8 << 20];
+    assert_eq!(
+        volume
+            .append_deferred_managed_file(
+                "/first",
+                &mut data.as_slice(),
+                None,
+                data.len() as u64,
+                2,
+                key
+            )
+            .unwrap(),
+        data.len() as u64
+    );
+    let before = device.command_log().len();
+    device.inject(Fault {
+        opcode: opcode::WRITE_6,
+        action: FaultAction::GoodShort(1),
+        after: 0,
+        remaining: 1,
+    });
+    assert!(
+        volume
+            .append_deferred_managed_file(
+                "/second",
+                &mut data.as_slice(),
+                None,
+                data.len() as u64,
+                2,
+                key
+            )
+            .is_err()
+    );
+    assert!(!volume.writable());
+    let trace = device.command_log();
+    assert_eq!(&trace[before..], &[opcode::WRITE_6]);
+    assert!(
+        volume
+            .append_deferred_managed_file(
+                "/second",
+                &mut data.as_slice(),
+                None,
+                data.len() as u64,
+                2,
+                key
+            )
+            .is_err()
+    );
+    assert!(
+        volume
+            .persist_original_body_append(key, start.block + 32)
+            .is_err()
+    );
+    assert_eq!(device.command_log(), trace);
 }

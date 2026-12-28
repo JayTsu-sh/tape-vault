@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 const INTENT_HEADER: &str = "x-tapers-fdb-write";
 
-fn parse(
+pub(super) fn parse(
     request: &Request,
     serial: &str,
     route: ActiveLibraryRoute,
@@ -143,8 +143,9 @@ pub(super) async fn status(
             json!({"error":"method_not_allowed"}),
         );
     }
-    let Some(&route) = ctx.routes.get(&serial) else {
-        return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
+    let route = match queries::file_route(&ctx, &serial, "library_not_found").await {
+        Ok(route) => route,
+        Err(error) => return error,
     };
     let intent = match parse(&request, &serial, route) {
         Ok(intent) => intent,
@@ -159,15 +160,29 @@ pub(super) async fn status(
     {
         return *error;
     }
-    match ctx.catalog.active_upload_result(&intent, route).await {
-        Ok(Some(PublishOutcome::AlreadyApplied(version))) => reply(
-            StatusCode::OK,
-            json!({"status":"committed", "version":version}),
-        ),
-        Ok(Some(result)) => reply(StatusCode::CONFLICT, json!({"error":format!("{result:?}")})),
-        Ok(None) => reply(StatusCode::ACCEPTED, json!({"status":"unconfirmed"})),
-        Err(error) => catalog_error(error),
+    use crate::managed_catalog::ActiveUploadProgress::*;
+    let (status, phase, version) = match ctx.catalog.active_upload_progress(&intent, route).await {
+        Ok(Terminal(PublishOutcome::AlreadyApplied(version))) => {
+            (StatusCode::OK, "published", Some(version))
+        }
+        Ok(Terminal(result)) => {
+            return reply(StatusCode::CONFLICT, json!({"error":format!("{result:?}")}));
+        }
+        Ok(Ready) => (StatusCode::ACCEPTED, "ready", None),
+        Ok(Pending) => (StatusCode::ACCEPTED, "pending", None),
+        Err(error) => return catalog_error(error),
+    };
+    let mut value = json!({
+        "status":if version.is_some() {"committed"} else {"unconfirmed"},
+        "mode":"whole-v1", "phase":phase, "operation":intent.operation_id,
+        "epoch":intent.request_epoch,"size":intent.expected_size,
+        "confirmed_bytes":if version.is_some(){intent.expected_size}else{0},
+        "retry_allowed":phase=="ready",
+    });
+    if let Some(version) = version {
+        value["version"] = json!(version);
     }
+    reply(status, value)
 }
 
 /// Read immutable original S4 evidence without an executor or current path.
@@ -183,8 +198,9 @@ pub(super) async fn receipt(
             json!({"error":"method_not_allowed"}),
         );
     }
-    let Some(&route) = ctx.routes.get(&serial) else {
-        return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
+    let route = match queries::file_route(&ctx, &serial, "library_not_found").await {
+        Ok(route) => route,
+        Err(error) => return error,
     };
     let intent = match parse(&request, &serial, route) {
         Ok(value) => value,
@@ -246,12 +262,33 @@ pub(super) async fn receipt(
         .into_response()
 }
 
+// This response is reserved for local rejection before handing the
+// original request to any writer. Other 503s can follow a dispatched write.
+pub(super) fn not_dispatched() -> Response {
+    reply(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"error":"upload_route_unavailable","dispatched":false}),
+    )
+}
+
+pub(super) async fn local_upload_route(
+    ctx: &Context,
+    serial: &str,
+) -> Result<ActiveLibraryRoute, Response> {
+    if let Some(route) = ctx.route(serial) {
+        return Ok(route);
+    }
+    queries::file_route(ctx, serial, "library_not_found").await?;
+    Err(not_dispatched())
+}
+
 async fn dispatch(ctx: Arc<Context>, serial: String, request: Request) -> Response {
     let Some(budget) = ctx.upload_budget else {
         return unavailable("未启用 FDB writer");
     };
-    let Some(&route) = ctx.routes.get(&serial) else {
-        return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
+    let route = match local_upload_route(&ctx, &serial).await {
+        Ok(route) => route,
+        Err(response) => return response,
     };
     let intent = match parse(&request, &serial, route) {
         Ok(intent) => intent,
@@ -297,14 +334,10 @@ async fn dispatch(ctx: Arc<Context>, serial: String, request: Request) -> Respon
             json!({"error":"upload_too_large"}),
         );
     }
-    let Some(drives) = request
-        .extensions()
-        .get::<Arc<Vec<crate::daemon::drive::DriveHandle>>>()
-        .filter(|drives| drives.iter().any(|drive| drive.library == serial))
-        .cloned()
-    else {
-        return unavailable("带库驱动器当前不可达");
-    };
+    let drives = ctx.drives_for_library(&serial);
+    if drives.is_empty() {
+        return not_dispatched();
+    }
     super::drive_upload::write(&ctx, route, intent, request, &drives, budget).await
 }
 

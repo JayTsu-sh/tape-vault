@@ -27,7 +27,13 @@ fn released(devices: &[ManagedDevice], original: &LibraryHandoff) -> Result<Vec<
         return Err(TapeError::NotReady("交还设备身份或作用范围变化".into()));
     }
     for device in devices {
-        require_handoff_released(device.dev.as_ref())?;
+        let status = reservation::read_handoff_status(device.dev.as_ref())?;
+        if status.holder.is_some() || !status.keys.is_empty() {
+            return Err(TapeError::NotReady(format!(
+                "设备 {} 仍有预留或注册",
+                device.serial
+            )));
+        }
     }
     Ok(observed)
 }
@@ -255,7 +261,7 @@ pub async fn apply_shared_ie_layout_offline(
     let elements = changer.read_all_status()?;
     let addresses = map
         .shared_ie_addresses()
-        .ok_or_else(|| TapeError::NotReady("共享 I/E 地址范围无效".into()))?;
+        .map_err(|reason| TapeError::NotReady(reason.into()))?;
     for &address in &addresses {
         if !elements.iter().any(|element| {
             element.address == address
@@ -339,6 +345,34 @@ pub async fn apply_shared_ie_layout_offline(
         .publish_shared_ie_layout(route, domain, &application, &proof)
         .await
         .map_err(catalog_error)
+}
+
+/// Resolve the FDB device scope before the offline activation CLI opens devices.
+pub async fn logical_activation_device_scope(
+    catalog: &crate::managed_catalog::ManagedCatalog,
+    serial: &str,
+) -> Result<crate::managed_catalog::ManagedPhysicalLibrary> {
+    let catalog_error = |error: CatalogError| TapeError::Catalog(error.to_string());
+    if let Some(library) = catalog
+        .get_managed_library(serial)
+        .await
+        .map_err(catalog_error)?
+    {
+        return Ok(library);
+    }
+    let reason = if catalog
+        .active_library_route(serial)
+        .await
+        .map_err(catalog_error)?
+        .is_some()
+    {
+        format!(
+            "带库 {serial} 只有旧 FDB Active 路由，缺少权威设备清单。本版本无法离线启用逻辑带库，请使用支持该旧路由的版本完成维护"
+        )
+    } else {
+        format!("FDB 中不存在已纳管带库 {serial}")
+    };
+    Err(TapeError::NotReady(reason))
 }
 
 /// 在原设备组已交还且所有执行器离线时，预览或提交一次性迁移。

@@ -12,10 +12,13 @@ mod coordinator;
 #[cfg(feature = "fdb")]
 mod device_handoff;
 pub mod directory;
+pub mod discovery;
 #[cfg(feature = "fdb")]
 pub mod drive;
 #[cfg(feature = "fdb")]
 mod drive_upload_spool;
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) use drive_upload_spool::check_interrupted_spool;
 pub mod executor;
 pub mod file_service;
 pub mod http;
@@ -42,3 +45,6 @@ pub mod state;
 pub mod vip;
 
 mod scheduling;
+
+#[cfg(all(test, feature = "hardware-fault-tests"))]
+pub(crate) mod write_perf_fixture;

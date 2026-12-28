@@ -140,3 +140,19 @@ nix::ioctl_read_bad!(sg_get_request_table, 0x2286, [SgRequestInfo; SG_MAX_QUEUE]
 // Linux <scsi/sg.h>：参数均是 int*，每 fd 的间接 I/O 预留缓冲；不是 SG_IO CDB。
 nix::ioctl_write_ptr_bad!(sg_set_reserved_size, 0x2275, i32);
 nix::ioctl_read_bad!(sg_get_reserved_size, 0x2272, i32);
+
+/// Layout of Linux sg_scsi_id for SG_GET_SCSI_ID.
+#[repr(C)]
+#[derive(Default)]
+pub(super) struct SgScsiId {
+    pub(super) host: nix::libc::c_int,
+    pub(super) channel: nix::libc::c_int,
+    pub(super) target: nix::libc::c_int,
+    pub(super) lun: nix::libc::c_int,
+    scsi_type: nix::libc::c_int,
+    host_cmds_per_lun: nix::libc::c_short,
+    queue_depth: nix::libc::c_short,
+    unused: [nix::libc::c_int; 2],
+}
+
+nix::ioctl_read_bad!(sg_get_scsi_id, 0x2276, SgScsiId);

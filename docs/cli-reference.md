@@ -39,7 +39,7 @@
 cargo build --release -p tape-rs --bin ltfsctl
 ```
 
-普通 `ltfsctl` 通过 HTTP 使用 FDB 功能，无需 FDB C 客户端库。直连数据库的 `fdb init` 需要给 `tape-rs` 包启用 `fdb` 特性。`ltfsd` 由 `cargo build --release -p tape-rs-server` 构建，固定链接 `libfdb_c.so`。S3 服务统一通过 FDB owner 提供，启动要求 `--fdb-s3`。
+普通 `ltfsctl` 通过 HTTP 使用 FDB 功能，无需 FDB C 客户端库。`ltfsd` 由 `cargo build --release -p tape-rs-server` 构建，固定链接 `libfdb_c.so`。S3 服务统一通过 FDB owner 提供，启动要求 `--fdb-s3`。
 
 本文示例中的 `LIBRARY_SERIAL`、`POOL_UUID`、`NAMESPACE_UUID` 和条码需替换为实际查询结果；`/var/lib/tape-client` 为客户端保存原请求的位置，不是服务端目录。示例中的格式化命令会改变介质内容，应单独选择需要初始化的介质执行。
 
@@ -275,7 +275,7 @@ ctl tape move TAPE001L8 -l LIBRARY_SERIAL -L ieslot \
   --request /var/lib/tape-client/move-ie.json
 ```
 
-上述为未分池带；已分池带必须附加所属 `-p POOL`。去 I/E 前已分池带须先设为 offline，策略操作见下一节。
+归槽时，`-l` 可填写物理带库序列号或逻辑带库 UUID。介质和驱动器尚未划分时，使用物理带库序列号并省略 `--logical-library`。已划分资源可以使用所属逻辑带库 UUID，或同时传入物理序列号和 `--logical-library UUID`。上述为未分池带；已分池带必须附加所属 `-p POOL`。去 I/E 前已分池带须先设为 offline，策略操作见下一节。
 
 `homeslot` 回到可信原存储槽，`ieslot` 移到可用 I/E 槽，不接受任意整数槽地址。执行前核验条码、实际位置、address map、home、目的槽空闲及当前所有权；已知 home 被占、无效或来源冲突时拒绝。move 不隐式分池或导入目录；从驱动器移出可能先执行正常关闭和退带。
 
@@ -479,7 +479,7 @@ ctl fdb rename status /var/lib/tape-client/rename-one
 
 修改/删除节点须提供原逻辑版本；创建要求父目录存在。rename 准备阶段固定两端身份，替换目标须用其原 `--expected-target-version`，与 `--no-replace` 互斥。rename 的 run/status/cancel 从原目录读取作用域，不再附加 `-l/-p`。
 
-S3 客户端也访问同一 FDB 目录：List/HEAD/GET、PutObject 创建/覆盖、DeleteObject 和 RenameObject 统一走此权威。S3 PUT/DELETE 等待磁带提交及 FDB 发布，不把受理当作成功；具体请求和 SDK 配置见 [S3接口](s3.md)。
+S3 客户端也访问同一 FDB 目录：List/HEAD/GET、PutObject 创建/覆盖、DeleteObject 和 RenameObject 统一走此权威。S3 PUT 等待原正文持久证明及 FDB 发布，DELETE 等待索引提交及 FDB 发布，不把受理当作成功；具体请求和 SDK 配置见 [S3接口](s3.md)。
 
 完整文件系统变更 JSON 契约、取消与物理提交边界见 [FoundationDB](foundationdb.md)。顶层 `put/get/delete/copy/list/stat/file-task` 的参数也列在附录中；本节为当前 FDB 部署的推荐持久请求工作流。
 
@@ -498,11 +498,15 @@ FDB namespace 模式默认只读；显式提供 `--fdb-journal-dir` 才启用持
 
 ### ltfsd
 
-主要参数为 `--id`、`--listen`、重复的 `--peer`、`--data-dir`、`--libraries-config`、`--client-listen`、`--fdb-cluster-file`、`--fdb-owner-writable`，需要 S3 时增加 `--fdb-s3` 和监听参数。完整默认值见 [ltfsd 参数](reference/ltfsd.md)。
+主要参数为 `--id`、`--listen`、重复的 `--peer`、`--data-dir`、`--client-listen`、`--fdb-cluster-file`、`--fdb-owner-writable`，需要 S3 时增加 `--fdb-s3` 和监听参数。已纳管物理带库清单以 FDB 为唯一权威来源，支持 0 库直接启动。完整默认值见 [ltfsd 参数](reference/ltfsd.md)。
 
 生产配置按节点固定，带库按真实设备序列号绑定。`--fdb-metadata-readonly`、`--fdb-owner-readonly` 与 `--fdb-owner-writable` 分别对应不同服务能力。正常停止使用部署单位的 `systemctl stop tape-rs-physical.service`，由服务完成提交、退带和释放预留；停机宽限不是机械 CDB 超时。
 
-`ltfsctl fdb init` 初始化新的空 namespace。启动三个节点时提供 FDB、多库和 HTTP 地址，省略 FDB 服务模式参数，即可为尚无 Active 路由的库启动无设备控制面。初始化仍需三节点冻结屏障及固定 UUID，完成后显式启动 FDB owner。部署步骤见 [FoundationDB](foundationdb.md)。
+新增物理带库时，通过 `ltfsctl library discover` 查看各节点可见的机械手与纳管候选，再用 `ltfsctl library onboard <CHANGER_SERIAL>` 提交幂等在线纳管并通过 `ltfsctl library onboard-status <CHANGER_SERIAL>` 查询进度与终态回执。部署步骤见[在线纳管物理带库](foundationdb.md#在线纳管物理带库)。
+
+默认表格显示可见机械手、节点设备路径和探测状态。可见性来自 Linux sysfs，无需打开 SG 设备；序列号缺失时显示为未知。FDB 受管目录中的机械手显示为已纳管，未完成主动探测的机械手显示为待验证。各节点并发运行主动探测和 sysfs 枚举。主动探测失败时仍可返回该节点的 sysfs 观测。
+
+脚本可使用 `ltfsctl library discover --json`。JSON 保留 `candidates` 和 `node_errors`，并通过 `visible_changers` 返回 sysfs 观测（有记录时）。`candidates` 继续提供主动探测所得的未纳管候选库及纳管资格。主动探测仍受节点设备访问控制。表格的 `PR_STATUS` 列显示 `registered` 表示本集群已纳管，显示 `reserved` 表示未纳管带库探测到外部预留。只探测到外部注册键时显示 `外部注册`。`clear` 表示确认无占用，`unknown` 表示未确认。JSON `pr_status` 保留设备明细，包括 `holder_key`、`holder_type` 和 `keys`。提交 CLI 纳管时传入候选库的 `changer_serial`，服务会自动选择控制端口。
 
 ## 常用操作流程
 

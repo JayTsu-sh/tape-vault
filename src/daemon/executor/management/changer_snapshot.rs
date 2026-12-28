@@ -1,7 +1,9 @@
 //! Planning and reconciliation against one complete changer sample.
 use crate::changer::element::{ElementAddressMap, ElementStatus, ElementType};
 use crate::error::{Result, TapeError};
-use crate::managed_catalog::{ManagementRequest, MoveLocation, MoveLocationKind, MovePlan};
+use crate::managed_catalog::{
+    ManagementRequest, MoveLocation, MoveLocationKind, MovePlan, OnboardHome,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -45,7 +47,7 @@ impl Snapshot {
         Ok(source)
     }
     pub(in crate::daemon) fn confirmed_empty(row: &ElementStatus) -> bool {
-        !row.full && !row.exception && !row.disabled
+        row.confirmed_empty()
     }
 
     pub(in crate::daemon) fn storage_unavailable(&self, address: u16) -> bool {
@@ -114,6 +116,7 @@ impl Snapshot {
         &self,
         request: &ManagementRequest,
         home: Option<&MovePlan>,
+        onboard_home: Option<&OnboardHome>,
         resources: Option<&crate::logical_library::LogicalLibraryResources>,
         shared_ie_addresses: &[u16],
     ) -> Result<MovePlan> {
@@ -145,8 +148,25 @@ impl Snapshot {
             }),
             _ => None,
         };
-        let home_address = home.and_then(|h| h.home_address).or(learned);
-        if learned.zip(home_address).is_some_and(|(a, b)| a != b) {
+        let onboard_address = if let Some(assigned) = onboard_home {
+            let address = assigned
+                .address
+                .ok_or_else(|| refused("纳管时没有匹配到安全空槽"))?;
+            if assigned.map != self.map
+                || assigned.source != source_location
+                || assigned.reported_source != source.source_address
+                || home.is_some_and(|known| known.home_address != Some(address))
+            {
+                return Err(refused("当前装载或地址 map 与纳管时归槽指派不符"));
+            }
+            Some(address)
+        } else {
+            None
+        };
+        let home_address = onboard_address
+            .or_else(|| home.and_then(|h| h.home_address))
+            .or(learned);
+        if onboard_address.is_none() && learned.zip(home_address).is_some_and(|(a, b)| a != b) {
             return Err(refused("介质当前来源与已保存home不一致"));
         }
         let destination = match request.value()["change"]["destination"].as_str() {
@@ -312,7 +332,7 @@ mod tests {
         }
         snapshot.rows[slot].disabled = false;
         assert!(snapshot.reconcile(&plan).unwrap());
-        snapshot.rows[slot].drive_id = Some("OTHERDRV01".into());
+        snapshot.rows[slot].drive_identifier.as_mut().unwrap().raw = b"OTHERDRV01".to_vec();
         assert!(snapshot.reconcile(&plan).is_err());
     }
 
@@ -330,10 +350,10 @@ mod tests {
                 "kind":"media-move","barcode":"TEST01L8","destination":"ieslot", "pool":null,
                 "volume":null,"revision":null}}))
         .unwrap();
-        let plan = snapshot.plan(&request, None, None, &[]).unwrap();
+        let plan = snapshot.plan(&request, None, None, None, &[]).unwrap();
         let other_ie = plan.destination.address + 1;
         let other = snapshot
-            .plan(&request, None, None, &[plan.destination.address])
+            .plan(&request, None, None, None, &[plan.destination.address])
             .unwrap();
         assert_eq!(other.destination.address, other_ie);
         let mut duplicate = snapshot.at(plan.source.address).unwrap().clone();
@@ -341,7 +361,7 @@ mod tests {
         snapshot.rows.push(duplicate);
         assert!(
             snapshot
-                .plan(&request, None, None, &[])
+                .plan(&request, None, None, None, &[])
                 .unwrap_err()
                 .to_string()
                 .contains("重复")
@@ -356,7 +376,7 @@ mod tests {
         ie.export_enabled = Some(false);
         assert!(
             snapshot
-                .plan(&request, None, None, &[other_ie])
+                .plan(&request, None, None, None, &[other_ie])
                 .unwrap_err()
                 .to_string()
                 .contains("允许出库")
@@ -380,7 +400,7 @@ mod tests {
         let return_request = ManagementRequest::parse(return_request).unwrap();
         assert!(
             snapshot
-                .plan(&return_request, Some(&plan), None, &[])
+                .plan(&return_request, Some(&plan), None, None, &[])
                 .is_ok()
         );
         let ie = snapshot
@@ -391,7 +411,7 @@ mod tests {
         ie.operator_inserted = Some(true);
         assert!(
             snapshot
-                .plan(&return_request, Some(&plan), None, &[])
+                .plan(&return_request, Some(&plan), None, None, &[])
                 .unwrap_err()
                 .to_string()
                 .contains("人工放入")

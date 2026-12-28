@@ -189,16 +189,20 @@ pub(super) async fn window(tr: &Transaction, namespace: Uuid) -> Result<RequestW
 }
 
 pub(super) fn terminal_result(bytes: &[u8], fingerprint: &[u8]) -> Result<PublishOutcome> {
-    if !matches!(bytes.len(), 41 | 73)
-        || bytes[0] > 1
-        || (bytes[0] == 0 && read_u64(&bytes[33..41]) == 0)
+    if !matches!(bytes.len(), 41 | 73) {
+        return Err(CatalogError::Corrupt("请求终态标记"));
+    }
+    let deferred = bytes[0] == 2;
+    if (!deferred && bytes[0] > 1)
+        || (deferred && bytes.len() != 73)
+        || (bytes[0] != 1 && read_u64(&bytes[33..41]) == 0)
         || (bytes[0] == 1 && (bytes.len() != 41 || read_u64(&bytes[33..41]) != 0))
     {
         return Err(CatalogError::Corrupt("请求终态标记"));
     }
     Ok(if &bytes[1..33] != fingerprint {
         PublishOutcome::OperationConflict
-    } else if bytes[0] == 0 {
+    } else if bytes[0] != 1 {
         PublishOutcome::AlreadyApplied(read_u64(&bytes[33..41]))
     } else {
         PublishOutcome::RequestCancelled
@@ -213,7 +217,7 @@ pub(super) fn reservation_terminal_result(
     fingerprint: &[u8; 32],
 ) -> Result<PublishOutcome> {
     let result = terminal_result(bytes, bytes.get(1..33).unwrap_or_default())?;
-    if bytes[0] == 0 && bytes.len() != 73 {
+    if bytes[0] != 1 && bytes.len() != 73 {
         return Err(CatalogError::Corrupt("上传终态缺少原请求指纹"));
     }
     let saved = if bytes.len() == 73 {
@@ -235,11 +239,19 @@ pub(super) fn terminal_value(fingerprint: &[u8], version: Option<u64>) -> Vec<u8
     out
 }
 
-pub(super) async fn prefix_has_rows(tr: &Transaction, prefix: &[u8]) -> Result<bool> {
-    Ok(!read_page(tr, prefix, None, 1, false)
-        .await?
-        .items
-        .is_empty())
+pub(super) fn prefix_has_rows(
+    tr: &Transaction,
+    prefix: &[u8],
+) -> impl Future<Output = Result<bool>> + use<> {
+    let range = RangeOption {
+        begin: KeySelector::first_greater_or_equal(prefix.to_vec()),
+        end: KeySelector::first_greater_or_equal(prefix_end(prefix)),
+        limit: Some(1),
+        mode: foundationdb::options::StreamingMode::Exact,
+        ..RangeOption::default()
+    };
+    let first = tr.get_range(&range, 1, false);
+    async move { Ok(!first.await?.is_empty()) }
 }
 
 pub(super) async fn has_file_holds(tr: &Transaction, namespace: Uuid) -> Result<bool> {
@@ -447,6 +459,8 @@ impl ManagedCatalog {
                             if !control::receipt_placement_matches(&tr, &r).await? {
                                 return Ok(PublishOutcome::PlacementMismatch);
                             }
+                            reservation::require_no_deferred_at(&tr, r.namespace, r.volume_id)
+                                .await?;
                             if active {
                                 let Some(current) =
                                     active_volume::request_current_index(&tr, &r).await?
@@ -619,6 +633,8 @@ impl ManagedCatalog {
                             } else {
                                 None
                             };
+                            reservation::require_no_deferred_at(&tr, r.namespace, r.volume_id)
+                                .await?;
                             let release = maintenance::release(&tr, r.namespace, permit).await?;
                             if s3_upload::parents::release_claim(&tr, &r).await? {
                                 s3_upload::parents::forget_plan(&tr, &r);
@@ -852,9 +868,25 @@ pub(super) async fn purge_expired_page(
         ..RangeOption::default()
     };
     let rows = tr.get_range(&range, 1, false).await?;
+    #[cfg(feature = "fdb")]
+    let range_keys = reservation::expired_range_record_keys_at(
+        tr,
+        namespace,
+        w.first_retained,
+        limit - rows.len(),
+    )
+    .await?;
     for row in rows.iter() {
         tr.clear(row.key());
     }
+    #[cfg(feature = "fdb")]
+    {
+        for key in &range_keys {
+            tr.clear(key);
+        }
+        return Ok(rows.len() + range_keys.len());
+    }
+    #[cfg(not(feature = "fdb"))]
     Ok(rows.len())
 }
 
@@ -893,6 +925,30 @@ pub(super) mod tests {
         }
         terminal[0] = 1;
         assert!(reservation_terminal_result(&terminal, &upload).is_err());
+    }
+
+    #[test]
+    fn deferred_success_has_distinct_terminal_tag_and_original_request() {
+        let receipt = [0x21; 32];
+        let original = [0x32; 32];
+        let mut terminal = terminal_value(&receipt, Some(1));
+        terminal[0] = 2;
+        assert!(terminal_result(&terminal, &receipt).is_err());
+        terminal.extend_from_slice(&original);
+        assert_eq!(
+            terminal_result(&terminal, &receipt).unwrap(),
+            PublishOutcome::AlreadyApplied(1)
+        );
+        assert_eq!(
+            reservation_terminal_result(&terminal, &original).unwrap(),
+            PublishOutcome::AlreadyApplied(1)
+        );
+        assert_eq!(
+            reservation_terminal_result(&terminal, &[0x33; 32]).unwrap(),
+            PublishOutcome::OperationConflict
+        );
+        terminal[0] = 3;
+        assert!(terminal_result(&terminal, &receipt).is_err());
     }
 
     #[test]

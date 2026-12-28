@@ -1,5 +1,4 @@
 use super::*;
-use serde_json::json;
 
 #[tokio::test]
 #[ignore = "需要隔离FDB；损坏子树页失败不推进原游标，不访问介质"]
@@ -9,13 +8,8 @@ async fn subtree_capture_rejects_corrupt_edges_claims_and_orphans_without_advanc
     let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
     let ns = Uuid::new_v4();
     let serial = format!("RENAME-{}", Uuid::new_v4());
-    let challenge = Uuid::new_v4();
-    let replies=(1..=3).map(|node|json!({"version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":node,"term":7,"leader":2,"role":if node==2{"Leader"}else{"Follower"},"members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,"applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect::<Vec<_>>();
     let route = catalog
-        .initialize_native_library(
-            ns,
-            &verify_native_barriers(&serial, challenge, &replies).unwrap(),
-        )
+        .init_test_whole_library_route(&serial, ns)
         .await
         .unwrap();
     catalog

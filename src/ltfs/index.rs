@@ -183,7 +183,7 @@ pub enum IndexEntry {
     Directory { path: String, node: DirectoryNode },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LtfsIndex {
     pub incremental: bool,
     /// 已重放的完整内存视图不是原始增量 XML，禁止误序列化成缺少删除项的增量。

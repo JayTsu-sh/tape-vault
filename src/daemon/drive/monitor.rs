@@ -53,15 +53,26 @@ impl Worker {
             reservation::verify_holder(&active.device, owner.claim.reservation())
         };
         let checked = Guard::new_bracketed_read(&active.device, authorize);
-        if poll.pending.is_none() {
-            let barcode = self.monitored_barcode(owner).await?;
-            let sample = capture_sample(&checked, &self.drive)
-                .map_err(|error| unavailable(error.to_string()))?;
-            checked.verify_proof()?;
-            poll.pending = Some((owner.clone(), barcode, sample));
-        } else {
-            checked.verify_proof()?;
+        let mut admission = super::super::executor::DeviceActivityAdmission::begin(control, owner)
+            .await
+            .map_err(catalog)?;
+        admission.set_commands_confirmed(false);
+        let sampled: Result<()> = async {
+            if poll.pending.is_none() {
+                let barcode = self.monitored_barcode(owner).await?;
+                let sample = capture_sample(&checked, &self.drive)
+                    .map_err(|error| unavailable(error.to_string()))?;
+                checked.verify_proof()?;
+                poll.pending = Some((owner.clone(), barcode, sample));
+            } else {
+                checked.verify_proof()?;
+            }
+            Ok(())
         }
+        .await;
+        admission.set_commands_confirmed(active.device.commands_confirmed());
+        drop(admission);
+        sampled?;
         let (owner, barcode, sample) = poll.pending.as_ref().expect("captured TapeAlert");
         if let Err(error) = control
             .catalog
@@ -97,10 +108,49 @@ impl Worker {
             .ok_or_else(|| unavailable("监控卷没有对应的 FDB 位置"))
     }
 
+    pub(super) async fn persist_write_fault(
+        &self,
+        owner: &DriveReadOwner,
+        epoch: u64,
+        tracked: &Tracked<'_>,
+    ) -> Option<TapeError> {
+        let observation = tracked.write_fault()?;
+        let evidence = observation.error;
+        // Do not issue a diagnostic PR after an uncertain command. The saved
+        // original writer authority permits evidence persistence across a
+        // takeover, and local execution stays stopped if it cannot be confirmed.
+        let control = &self.control;
+        let outcome = control
+            .catalog
+            .record_write_isolation(
+                &control.serial,
+                control.route,
+                owner,
+                Some(epoch),
+                uuid::Uuid::new_v4(),
+                observation.fault,
+                &evidence,
+                observation.transfer,
+            )
+            .await;
+        let detail = match outcome {
+            Ok(()) => format!("写带故障已隔离：{}", evidence.message),
+            Err(error) => format!(
+                "写带故障隔离记录未确认：{error}；原错误：{}",
+                evidence.message
+            ),
+        };
+        Some(TapeError::OwnershipLost {
+            device: owner.drive.clone(),
+            detail,
+        })
+    }
+
     pub(super) async fn note_tape_io(
         &self,
         owner: &DriveReadOwner,
         permit: &Permission,
+        device: &GuardedTransport,
         tracked: &Tracked<'_>,
         index: Option<ActiveIndexIdentity>,
     ) {
@@ -109,13 +159,23 @@ impl Worker {
         } else {
             None
         };
-        if (index.is_none() && error.is_none())
-            || !permit.allows(owner.claim.round, Phase::Serving)
-            || reservation::verify_holder(tracked, owner.claim.reservation()).is_err()
+        if (index.is_none() && error.is_none()) || !permit.allows(owner.claim.round, Phase::Serving)
         {
             return;
         }
         let control = &self.control;
+        let Ok(mut observation) =
+            super::super::executor::DeviceActivityAdmission::begin(control, owner).await
+        else {
+            return;
+        };
+        observation.set_commands_confirmed(false);
+        let result = reservation::verify_holder(tracked, owner.claim.reservation());
+        observation.set_commands_confirmed(device.commands_confirmed());
+        drop(observation);
+        if result.is_err() {
+            return;
+        }
         let outcome = async {
             let barcode = self.monitored_barcode(owner).await?;
             control
@@ -146,11 +206,25 @@ impl Worker {
         &self,
         owner: &DriveReadOwner,
         permit: &Permission,
+        device: &GuardedTransport,
         tracked: &Tracked<'_>,
         completed: bool,
     ) {
         if !completed {
-            self.note_tape_io(owner, permit, tracked, None).await;
+            if let Some(error) = tracked.error()
+                && error.cdb == crate::scsi::cdb::mode_select_10(true, false, 16)
+            {
+                // The read has fenced this mode transition. The generic
+                // monitor must not issue a fresh PR on that device turn.
+                log::warn!(
+                    "驱动器 {} 块模式切换需重新隔离核验：{}",
+                    self.drive,
+                    error.message
+                );
+                return;
+            }
+            self.note_tape_io(owner, permit, device, tracked, None)
+                .await;
             return;
         }
         let control = &self.control;

@@ -44,8 +44,12 @@ impl ScsiResult {
     // READ can report filemarks via CHECK CONDITION. Only commands that
     // require GOOD to establish device state should opt in.
     pub(crate) fn require_good(self) -> Result<()> {
+        self.into_good().map(drop)
+    }
+
+    pub(crate) fn into_good(self) -> Result<Self> {
         if self.status == SCSI_STATUS_GOOD {
-            return Ok(());
+            return Ok(self);
         }
         Err(TapeError::ScsiCommand {
             status: self.status,
@@ -53,6 +57,14 @@ impl ScsiResult {
             asc: self.sense.asc,
             ascq: self.sense.ascq,
             sense: Some(Box::new(self.sense)),
+        })
+    }
+
+    /// Strict proofs must use an in-range SG residual, even if legacy command
+    /// handling normalized it into an apparently usable transfer length.
+    pub(crate) fn valid_transfer_count(&self) -> bool {
+        self.sense.sg_completion().is_none_or(|sg| {
+            sg.reported_transferred().map(|bytes| bytes as usize) == Some(self.transferred)
         })
     }
 
@@ -85,12 +97,16 @@ pub struct DirectIoStats {
 
 /// SCSI 通用设备
 pub struct ScsiDevice {
+    pub(crate) opened_fc_target: Option<u64>,
+    pub(crate) opened_non_fc: bool,
     fd: OwnedFd,
     path: String,
     direct: [AtomicU64; 2],
     mixed: [AtomicU64; 2],
     indirect: [AtomicU64; 2],
-    command: Mutex<()>,
+    // Largest SG reserve requested on this fd, protected by the same lock
+    // that serializes synchronous SG_IO. Failed growth is attempted once.
+    command: Mutex<usize>,
     failed: AtomicBool,
     session_epoch: AtomicU64,
 }
@@ -156,11 +172,26 @@ impl ReadOnlyCapture {
     }
 }
 
-/// 打开后、发出任何命令前配置；申请失败或不足仍可由 sg 动态分配间接缓冲。
-fn configure_reserved_buffer(fd: &OwnedFd, path: &str) {
-    let requested: i32 = 1024 * 1024;
+// Identity probes only transfer small replies. Leave the kernel default
+// alone until a data command needs a larger buffer on this same fd.
+const SMALL_TRANSFER_BYTES: usize = 32 << 10;
+const INITIAL_RESERVE_BYTES: usize = 1 << 20;
+
+fn prepare_transfer_buffer(attempted: &mut usize, transfer: usize, configure: impl FnOnce(usize)) {
+    if *attempted == 0 && transfer > SMALL_TRANSFER_BYTES {
+        configure(INITIAL_RESERVE_BYTES);
+        *attempted = INITIAL_RESERVE_BYTES;
+    }
+}
+
+#[cfg(feature = "fdb")]
+const MAX_WRITE_RESERVE_BYTES: usize = 8 << 20;
+
+/// 仅在无在途命令且持有命令互斥时配置。预留不足仍由 sg 选择映射方式。
+fn configure_reserved_buffer(fd: &OwnedFd, path: &str, bytes: usize) {
+    let requested = bytes as i32;
     // SAFETY: fd 在本调用期间由 OwnedFd 保持有效；内核同步读取一个有效的 int，
-    // 不保留此指针。此时尚未发布句柄，无并发命令、mmap 或在途 DMA。
+    // 不保留此指针。调用方保证无并发命令、mmap 或在途 DMA。
     if let Err(e) = unsafe { crate::scsi::sg_io::sg_set_reserved_size(fd.as_raw_fd(), &requested) }
     {
         warn!("{}: SG 预留缓冲申请失败，继续使用内核间接分配: {}", path, e);
@@ -168,9 +199,20 @@ fn configure_reserved_buffer(fd: &OwnedFd, path: &str) {
     let mut actual: i32 = 0;
     // SAFETY: 同上；actual 为完整、可写且存活至 ioctl 返回的 int。
     match unsafe { crate::scsi::sg_io::sg_get_reserved_size(fd.as_raw_fd(), &mut actual) } {
-        Ok(_) if actual >= requested => debug!("{}: SG 预留缓冲 {} 字节", path, actual),
+        Ok(_) if actual >= requested => {
+            if bytes > INITIAL_RESERVE_BYTES {
+                log::info!(
+                    "{}: SG 写入预留缓冲 requested={} actual={}",
+                    path,
+                    bytes,
+                    actual
+                );
+            } else {
+                debug!("{}: SG 预留缓冲 {} 字节", path, actual);
+            }
+        }
         Ok(_) => warn!(
-            "{}: SG 预留缓冲 {} 字节，小于申请的 {}，大请求使用间接分配",
+            "{}: SG 预留缓冲 {} 字节，小于申请的 {}，实际映射以 SG_IO 返回为准",
             path, actual, requested
         ),
         Err(e) => warn!("{}: SG 预留缓冲回读失败，继续使用内核间接分配: {}", path, e),
@@ -178,7 +220,18 @@ fn configure_reserved_buffer(fd: &OwnedFd, path: &str) {
 }
 
 impl ScsiDevice {
-    /// 打开 SCSI 通用设备（/dev/sg*）
+    /// 读取已打开的 sg 文件描述符所对应的 H:C:T:L。
+    pub(crate) fn scsi_address(&self) -> Result<String> {
+        let mut id = super::sg_io::SgScsiId::default();
+        // SG_GET_SCSI_ID writes a fixed-size sg_scsi_id into this live buffer.
+        unsafe { super::sg_io::sg_get_scsi_id(self.fd.as_raw_fd(), &mut id)? };
+        Ok(format!(
+            "{}:{}:{}:{}",
+            id.host, id.channel, id.target, id.lun
+        ))
+    }
+
+    /// 打开 SCSI 通用设备（/dev/sg*）。
     pub fn open(path: &str) -> Result<Self> {
         // 非阻塞打开：别的进程以 O_EXCL 持有该 sg 节点时（IBM LTFS 对它自己的驱动器就是这样），
         // 阻塞式 open 会在内核 sg_open/open_wait 里无限等待。O_NONBLOCK 下立即得到 EBUSY。
@@ -198,9 +251,6 @@ impl ScsiDevice {
 
         // direct I/O 的错误返回必须能查询尚未完成的命令，先核实当前 fd 支持 sg v3。
         pending_io(fd.as_raw_fd())?;
-        // 与 LTFS sg 后端一致，按 fd 预留 1MiB，覆盖常用 512KiB 记录。
-        // 仅调整内核缓冲，不改变介质/驱动模式或全机 allow_dio。
-        configure_reserved_buffer(&fd, path);
         Ok(Self::with_fd(fd, path))
     }
 
@@ -233,12 +283,14 @@ impl ScsiDevice {
 
     fn with_fd(fd: OwnedFd, path: &str) -> Self {
         Self {
+            opened_fc_target: None,
+            opened_non_fc: false,
             fd,
             path: path.to_string(),
             direct: std::array::from_fn(|_| AtomicU64::new(0)),
             mixed: std::array::from_fn(|_| AtomicU64::new(0)),
             indirect: std::array::from_fn(|_| AtomicU64::new(0)),
-            command: Mutex::new(()),
+            command: Mutex::new(0),
             failed: AtomicBool::new(false),
             session_epoch: AtomicU64::new(0),
         }
@@ -247,6 +299,18 @@ impl ScsiDevice {
     /// 获取设备路径
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// Prepare the local SG buffer before write admission and positioning.
+    /// This ioctl allocates host memory and never issues a tape CDB.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn prepare_write_buffer(&self, bytes: usize) {
+        let mut attempted = self.command.lock().unwrap_or_else(|e| e.into_inner());
+        let requested = bytes.min(MAX_WRITE_RESERVE_BYTES);
+        if !self.failed.load(Ordering::Relaxed) && requested > *attempted {
+            configure_reserved_buffer(&self.fd, &self.path, requested);
+            *attempted = requested;
+        }
     }
 
     pub(crate) fn session_epoch_value(&self) -> u64 {
@@ -288,7 +352,7 @@ impl ScsiDevice {
         timeout_ms: u32,
         capture: Option<&mut Option<RawCompletion>>,
     ) -> Result<ScsiResult> {
-        let _command = self.command.lock().unwrap_or_else(|e| e.into_inner());
+        let mut attempted = self.command.lock().unwrap_or_else(|e| e.into_inner());
         if self.failed.load(Ordering::Relaxed) {
             return Err(TapeError::Refused {
                 reason: format!("{} 的 SG_IO 结果未定，需要重新打开并恢复", self.path),
@@ -300,6 +364,13 @@ impl ScsiDevice {
         let mut hdr = SgIoHdr::new();
 
         let (cmd_len, dxfer_len) = checked_lengths(cdb.len(), dxfer_len)?;
+        // Read-only diagnostics never change SG settings. A pre-sized managed
+        // WRITE must not shrink its reservation on a later small transfer.
+        if capture.is_none() && !matches!(direction, Direction::None) {
+            prepare_transfer_buffer(&mut attempted, dxfer_len as usize, |bytes| {
+                configure_reserved_buffer(&self.fd, &self.path, bytes);
+            });
+        }
         hdr.cmd_len = cmd_len;
         hdr.cmdp = cdb.as_ptr() as u64;
         hdr.mx_sb_len = sense_buf.len() as u8;
@@ -370,36 +441,22 @@ impl ScsiDevice {
             };
             counter.fetch_add(1, Ordering::Relaxed);
         }
-        if hdr.sb_len_wr as usize > sense_buf.len() {
-            return Err(TapeError::InvalidResponse {
-                expected: sense_buf.len(),
-                actual: hdr.sb_len_wr as usize,
-            });
-        }
-        // 检查 host/driver 错误。driver_status 低 4 位的 0x08 (DRIVER_SENSE)
-        // 只是表示"sense buffer 有效"，配合 CHECK CONDITION 一起来，不是错误。
         if hdr.host_status != 0 {
-            return Err(TapeError::ScsiHost(hdr.host_status));
+            warn!(
+                "SG_IO 主机错误 device={} opcode={:#04x} bytes={} timeout_ms={} wall_us={} duration_ms={} status={:#x} host={:#x} driver={:#x} resid={}",
+                self.path,
+                cdb[0],
+                dxfer_len,
+                timeout_ms,
+                wall_us,
+                hdr.duration,
+                hdr.status,
+                hdr.host_status,
+                hdr.driver_status,
+                hdr.resid
+            );
         }
-        let driver_suggest = hdr.driver_status & 0xF0;
-        let driver_code = hdr.driver_status & 0x0F;
-        if driver_code != 0 && driver_code != 0x08 {
-            return Err(TapeError::ScsiDriver(hdr.driver_status));
-        }
-        if driver_suggest != 0 && driver_suggest != 0x80 {
-            // 0x80 = SUGGEST_SENSE，也无需当错误
-            return Err(TapeError::ScsiDriver(hdr.driver_status));
-        }
-
-        let sense = SenseInfo::from_bytes(&sense_buf[..hdr.sb_len_wr as usize]);
-        let transferred = transferred_bytes(cdb, hdr.status, hdr.dxfer_len, hdr.resid)?;
-
-        debug!(
-            "SCSI 命令完成: cdb={:02x?}, status={:#04x}, transferred={}, duration={}ms, info={:#x}, sense={}",
-            cdb, hdr.status, transferred, hdr.duration, hdr.info, sense
-        );
-
-        finish_command(hdr.status, sense, transferred, hdr.duration, &self.path)
+        decode_completion(cdb, &hdr, &sense_buf, &self.path)
     }
 
     /// 执行 SCSI 命令（兼容旧接口，保留可变缓冲区签名）
@@ -438,6 +495,56 @@ impl ScsiDevice {
     }
 }
 
+/// Interpret the actual SG header before any upper layer loses its residual or sense.
+pub(crate) fn decode_completion(
+    cdb: &[u8],
+    hdr: &SgIoHdr,
+    sense_buf: &[u8],
+    device: &str,
+) -> Result<ScsiResult> {
+    if hdr.sb_len_wr as usize > sense_buf.len() {
+        return Err(TapeError::InvalidResponse {
+            expected: sense_buf.len(),
+            actual: hdr.sb_len_wr as usize,
+        });
+    }
+    // 检查 host/driver 错误。driver_status 低 4 位的 0x08 (DRIVER_SENSE)
+    // 只是表示"sense buffer 有效"，配合 CHECK CONDITION 一起来，不是错误。
+    if hdr.host_status != 0 {
+        return Err(TapeError::ScsiHost(hdr.host_status));
+    }
+    let driver_suggest = hdr.driver_status & 0xF0;
+    let driver_code = hdr.driver_status & 0x0F;
+    if driver_code != 0 && driver_code != 0x08 {
+        return Err(TapeError::ScsiDriver(hdr.driver_status));
+    }
+    if driver_suggest != 0 && driver_suggest != 0x80 {
+        // 0x80 = SUGGEST_SENSE，也无需当错误
+        return Err(TapeError::ScsiDriver(hdr.driver_status));
+    }
+
+    let sense = SenseInfo::from_sg(&sense_buf[..hdr.sb_len_wr as usize], hdr);
+    let transferred = match transferred_bytes(cdb, hdr.status, hdr.dxfer_len, hdr.resid) {
+        Ok(transferred) => transferred,
+        Err(_) if invalid_write_residual(cdb, hdr.dxfer_len, hdr.resid) => {
+            return Err(TapeError::ScsiWriteResidual {
+                status: hdr.status,
+                requested: hdr.dxfer_len,
+                residual: hdr.resid,
+                sense: Box::new(sense),
+            });
+        }
+        Err(error) => return Err(error),
+    };
+
+    debug!(
+        "SCSI 命令完成: cdb={:02x?}, status={:#04x}, transferred={}, duration={}ms, info={:#x}, sense={}",
+        cdb, hdr.status, transferred, hdr.duration, hdr.info, sense
+    );
+
+    finish_command(hdr.status, sense, transferred, hdr.duration, device)
+}
+
 fn pending_io(fd: std::os::fd::RawFd) -> nix::Result<bool> {
     use crate::scsi::sg_io::{SG_MAX_QUEUE, SgRequestInfo, sg_get_request_table};
     let mut requests = [SgRequestInfo::default(); SG_MAX_QUEUE];
@@ -463,13 +570,32 @@ fn wait_for_io_completion(mut pending: impl FnMut() -> nix::Result<bool>, mut wa
     }
 }
 
+fn invalid_write_residual(cdb: &[u8], length: u32, resid: i32) -> bool {
+    use crate::scsi::cdb::opcode::{WRITE_6, WRITE_ATTRIBUTE, WRITE_FILEMARKS_6};
+    matches!(
+        cdb.first().copied(),
+        Some(WRITE_6 | WRITE_ATTRIBUTE | WRITE_FILEMARKS_6)
+    ) && (resid < 0 || resid as u32 > length)
+}
+
 fn transferred_bytes(cdb: &[u8], status: u8, length: u32, resid: i32) -> Result<usize> {
-    use crate::scsi::cdb::opcode::{MODE_SENSE_10, PERSISTENT_RESERVE_IN, READ_ELEMENT_STATUS};
+    use crate::scsi::cdb::opcode::{
+        INQUIRY, MODE_SENSE_10, PERSISTENT_RESERVE_IN, PERSISTENT_RESERVE_OUT, READ_ELEMENT_STATUS,
+    };
+    // Writes must never normalize invalid residuals, regardless of status.
+    // The SG caller retains the original residual and sense in its typed error.
+    if invalid_write_residual(cdb, length, resid) {
+        return Err(TapeError::NotReady(format!(
+            "写入命令残差异常，resid={resid}，分配长度={length}"
+        )));
+    }
     // 预留和机械手盘点证据不能掩盖异常残差。非 GOOD 仍保留原始状态和 sense。
     if status == SCSI_STATUS_GOOD
         && (matches!(
             cdb.first(),
-            Some(&PERSISTENT_RESERVE_IN | &READ_ELEMENT_STATUS)
+            Some(
+                &INQUIRY | &PERSISTENT_RESERVE_OUT | &PERSISTENT_RESERVE_IN | &READ_ELEMENT_STATUS
+            )
         ) || matches!(cdb, [MODE_SENSE_10, _, page, ..] if page & 0x3f == 0x1d))
         && (resid < 0 || resid as u32 > length)
     {
@@ -572,6 +698,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn small_probes_do_not_grow_the_sg_buffer_and_bulk_io_grows_it_once() {
+        let mut attempted = 0;
+        let mut requests = Vec::new();
+        for bytes in [0, 96, 252, 4096, SMALL_TRANSFER_BYTES] {
+            prepare_transfer_buffer(&mut attempted, bytes, |size| requests.push(size));
+        }
+        assert!(requests.is_empty());
+        for bytes in [524288, 524288, 8 << 20] {
+            prepare_transfer_buffer(&mut attempted, bytes, |size| requests.push(size));
+        }
+        assert_eq!(requests, [INITIAL_RESERVE_BYTES]);
+        let mut prepared = 8 << 20;
+        prepare_transfer_buffer(&mut prepared, 524288, |_| panic!("预留不得缩小"));
+        assert_eq!(prepared, 8 << 20);
+    }
+
+    #[test]
+    fn write_residual_cannot_be_normalized_into_success() {
+        for command in [
+            crate::scsi::cdb::opcode::WRITE_6,
+            crate::scsi::cdb::opcode::WRITE_ATTRIBUTE,
+        ] {
+            for residual in [-1, 17] {
+                assert!(transferred_bytes(&[command], 0, 16, residual).is_err());
+            }
+            assert_eq!(transferred_bytes(&[command], 0, 16, 3).unwrap(), 13);
+        }
+    }
+
+    #[test]
+    fn identity_and_reservation_reject_invalid_residual() {
+        for (opcode, len) in [(0x12, 96), (0x5f, 24)] {
+            assert!(transferred_bytes(&[opcode], 0, len, -1).is_err());
+            assert!(transferred_bytes(&[opcode], 0, len, len as i32 + 1).is_err());
+            assert_eq!(
+                transferred_bytes(&[opcode], 0, len, 1).unwrap(),
+                (len - 1) as usize
+            );
+        }
+    }
+    #[test]
     fn status_reads_check_signed_residual_only_on_good_completions() {
         let cdb = crate::scsi::cdb::persistent_reserve_in(0, 1024);
         assert!(transferred_bytes(&cdb, 0, 1024, -1).is_err());
@@ -609,6 +776,76 @@ mod tests {
         assert_eq!(completion.sense_bytes, [0x72, 6, 0x29]);
         assert_eq!(completion.resid, -9);
         assert_eq!(completion.requested_len, 4096);
+    }
+
+    #[test]
+    fn sg_check_condition_retains_reported_transfer_on_command_error() {
+        let hdr = SgIoHdr {
+            status: 2,
+            driver_status: 8,
+            dxfer_len: 512,
+            resid: 128,
+            sb_len_wr: 8,
+            duration: 7,
+            ..Default::default()
+        };
+        let raw = [0x72, 3, 0x0c, 0, 0, 0, 0, 0];
+        let error = decode_completion(&[0x0a], &hdr, &raw, "test:drive").unwrap_err();
+        let TapeError::ScsiCommand { status: 2, .. } = error else {
+            panic!("expected CHECK CONDITION error: {error:?}");
+        };
+        let sense = error.sense_info().unwrap();
+        assert_eq!(sense.raw_bytes(), raw);
+        let completion = sense.sg_completion().unwrap();
+        assert_eq!(completion.resid(), 128);
+        assert_eq!(completion.requested_len(), 512);
+        assert_eq!(completion.reported_transferred(), Some(384));
+    }
+
+    #[test]
+    fn sg_completion_preserves_invalid_write_residual_and_does_not_certify_host_error() {
+        let raw = [0x72, 0, 0, 0, 0, 0, 0, 0];
+        let mut hdr = SgIoHdr {
+            status: 2,
+            driver_status: 8,
+            dxfer_len: 512,
+            resid: -1,
+            sb_len_wr: 8,
+            ..Default::default()
+        };
+        for residual in [-1, 513] {
+            hdr.resid = residual;
+            let error = decode_completion(&[0x0a], &hdr, &raw, "test:drive").unwrap_err();
+            assert!(
+                matches!(error, TapeError::ScsiWriteResidual { residual: value, .. } if value == residual)
+            );
+            let completion = error.sense_info().unwrap().sg_completion().unwrap();
+            assert_eq!(completion.resid(), residual);
+            assert_eq!(completion.reported_transferred(), None);
+        }
+        hdr.resid = 0;
+        let reply = decode_completion(&[0x0a], &hdr, &raw, "test:drive").unwrap();
+        let error = reply.into_good().unwrap_err();
+        assert_eq!(
+            error
+                .sense_info()
+                .unwrap()
+                .sg_completion()
+                .unwrap()
+                .reported_transferred(),
+            Some(512)
+        );
+        hdr.host_status = 3;
+        assert!(matches!(
+            decode_completion(&[0x0a], &hdr, &raw, "test:drive"),
+            Err(TapeError::ScsiHost(3))
+        ));
+        hdr.host_status = 0;
+        hdr.driver_status = 4;
+        assert!(matches!(
+            decode_completion(&[0x0a], &hdr, &raw, "test:drive"),
+            Err(TapeError::ScsiDriver(4))
+        ));
     }
 
     #[test]

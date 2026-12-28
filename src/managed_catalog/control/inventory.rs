@@ -167,11 +167,15 @@ pub(super) async fn inventory_entry(
     let pool = decode_pool(assignment.pool_id, &raw)?;
     active_pools::require_indexes(tr, ns, &pool).await?;
     let task = tape_import::inventory_task(tr, serial, ns, assignment.pool_id, barcode).await?;
+    let write_restriction = match assignment.volume_id {
+        Some(volume) => write_isolation::volume_view_at(tr, volume).await?,
+        None => serde_json::Value::Null,
+    };
     let monitor = tape_monitor::read_at(tr, ns, serial, barcode)
         .await?
         .map(|r| r.to_json());
     Ok(Some(
         serde_json::json!({"barcode":barcode,"assignment":tape_policy::view_at(tr, &assignment).await?,"pool":pool.to_json()?,
-        "monitor":monitor,"task_id":task.as_ref().and_then(|v|v["task_id"].as_str()),"task_progress":task.as_ref().map(|v|&v["progress"])}),
+        "monitor":monitor,"write_restriction":write_restriction,"task_id":task.as_ref().and_then(|v|v["task_id"].as_str()),"task_progress":task.as_ref().map(|v|&v["progress"])}),
     ))
 }

@@ -153,6 +153,7 @@ HTTP 使用 `POST /v1/fdb/replicated-pools/{id}/archives` 受理 JSON。每个�
 
 ```sh
 curl --fail-with-body --upload-file report.txt \
+  -H "x-amz-content-sha256: $(sha256sum report.txt | cut -d' ' -f1)" \
   -H 'X-Tapers-Operation: OPERATION_UUID' -H 'If-None-Match: *' \
   http://NODE:7402/replica-POOL_UUID/report.txt
 curl --fail-with-body http://NODE:7402/replica-POOL_UUID/report.txt -o saved.txt

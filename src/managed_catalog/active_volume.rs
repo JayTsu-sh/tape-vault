@@ -89,8 +89,93 @@ fn recovery_key(volume: Uuid) -> Vec<u8> {
     out
 }
 
-pub(super) async fn recovery_active(tr: &Transaction, volume: Uuid) -> Result<bool> {
+pub(super) async fn ordinary_recovery_active(tr: &Transaction, volume: Uuid) -> Result<bool> {
     Ok(tr.get(&recovery_key(volume), false).await?.is_some())
+}
+
+pub(super) async fn recovery_active(tr: &Transaction, volume: Uuid) -> Result<bool> {
+    Ok(ordinary_recovery_active(tr, volume).await?
+        || tr
+            .get(&deferred_maintenance_key(volume), false)
+            .await?
+            .is_some())
+}
+
+#[cfg(test)]
+pub(super) fn fixture_deferred_ip_debt_key(volume: Uuid) -> Vec<u8> {
+    deferred_ip_debt_key(volume)
+}
+
+fn deferred_ip_debt_key(volume: Uuid) -> Vec<u8> {
+    let mut key = observed_key(volume);
+    key.push(b'i');
+    key
+}
+
+pub(super) fn deferred_maintenance_key(volume: Uuid) -> Vec<u8> {
+    let mut key = observed_key(volume);
+    key.push(b'm');
+    key
+}
+
+pub(super) async fn deferred_ip_debt_at(
+    tr: &Transaction,
+    volume: Uuid,
+) -> Result<Option<ActiveIndexIdentity>> {
+    let (debt, observed) = tokio::join!(
+        tr.get(&deferred_ip_debt_key(volume), false),
+        tr.get(&observed_key(volume), false),
+    );
+    let debt = debt?
+        .as_deref()
+        .map(|raw| decode_index(volume, raw))
+        .transpose()?;
+    let observed = observed?
+        .as_deref()
+        .map(|raw| decode_record(volume, raw).map(|(_, index)| (index, raw[0])))
+        .transpose()?;
+    #[cfg(feature = "fdb")]
+    if let Some((current, 3 | 5)) = observed {
+        reservation::require_deferred_ip_catchup_at(tr, current).await?;
+    }
+    let expected = if let Some((current, version)) =
+        observed.filter(|(index, version)| index.incremental || matches!(*version, 2 | 4))
+    {
+        let versioned_debt = matches!(version, 2 | 4);
+        let raw = tr
+            .get(&generation_key(volume, current.generation), false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let (kind, index) = decode_history(volume, &raw)?;
+        if index != current {
+            return Err(CatalogError::Corrupt("周期 IP 欠账索引历史不同"));
+        }
+        if let IndexKind::DeferredCheckpoint(operation) = kind {
+            let history = deferred_checkpoint_history_at(tr, current)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            if version == 4 || history.operation != operation || history.ip_sha != [0; 32] {
+                return Err(CatalogError::Corrupt("周期 IP 欠账原检查点不同"));
+            }
+            Some(current)
+        } else if version == 4 && matches!(kind, IndexKind::DeferredMaintenance(_)) {
+            #[cfg(feature = "fdb")]
+            if !reservation::deferred_maintenance_retains_ip_at(tr, current).await? {
+                return Err(CatalogError::Corrupt("DP Full 维护计划未保留 IP"));
+            }
+            Some(current)
+        } else if versioned_debt {
+            return Err(CatalogError::Corrupt("DP Full 欠账缺少原检查点"));
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if expected != debt {
+        return Err(CatalogError::Corrupt("周期 IP 欠账与当前检查点历史不同"));
+    }
+    Ok(debt)
 }
 
 fn observed_key(volume: Uuid) -> Vec<u8> {
@@ -104,6 +189,7 @@ fn observed_key(volume: Uuid) -> Vec<u8> {
 /// history remains available, and a future import establishes its own baseline.
 pub(super) fn clear_unassigned_cursor_at(tr: &Transaction, volume: Uuid) {
     tr.clear(&observed_key(volume));
+    volume_write_binding::clear_capacity_observation_at(tr, volume);
 }
 
 pub(super) fn generation_key(volume: Uuid, generation: u64) -> Vec<u8> {
@@ -157,6 +243,8 @@ pub(super) enum IndexKind {
     NodeRenameDiscard(Uuid),
     ReclaimMetadata(Uuid),
     ReclaimRecovery(Uuid),
+    DeferredCheckpoint(Uuid),
+    DeferredMaintenance(Uuid),
 }
 
 fn encode_history(kind: IndexKind, index: ActiveIndexIdentity) -> Vec<u8> {
@@ -170,6 +258,8 @@ fn encode_history(kind: IndexKind, index: ActiveIndexIdentity) -> Vec<u8> {
         IndexKind::NodeRenameDiscard(id) => (6, id),
         IndexKind::ReclaimMetadata(id) => (7, id),
         IndexKind::ReclaimRecovery(id) => (8, id),
+        IndexKind::DeferredCheckpoint(id) => (9, id),
+        IndexKind::DeferredMaintenance(id) => (10, id),
     };
     out.push(tag);
     out.extend_from_slice(id.as_bytes());
@@ -178,7 +268,7 @@ fn encode_history(kind: IndexKind, index: ActiveIndexIdentity) -> Vec<u8> {
 }
 
 fn decode_history(volume: Uuid, bytes: &[u8]) -> Result<(IndexKind, ActiveIndexIdentity)> {
-    if bytes.len() != HISTORY_LEN || !matches!(bytes[0], 1..=8) {
+    if bytes.len() != HISTORY_LEN || (!matches!(bytes[0], 1..=8) && !matches!(bytes[0], 9 | 10)) {
         return Err(CatalogError::Corrupt("活动卷历史批次版本或长度"));
     }
     let id = uuid_from(&bytes[1..17])?;
@@ -194,6 +284,8 @@ fn decode_history(volume: Uuid, bytes: &[u8]) -> Result<(IndexKind, ActiveIndexI
         6 => IndexKind::NodeRenameDiscard(id),
         7 => IndexKind::ReclaimMetadata(id),
         8 => IndexKind::ReclaimRecovery(id),
+        9 => IndexKind::DeferredCheckpoint(id),
+        10 => IndexKind::DeferredMaintenance(id),
         _ => unreachable!("validated tag"),
     };
     Ok((kind, decode_index(volume, &bytes[17..])?))
@@ -231,6 +323,14 @@ pub(super) async fn history_at(
     if let IndexKind::ReclaimRecovery(attempt) = kind {
         control::require_reclaim_metadata_resolution_at(tr, serial, attempt, index).await?;
     }
+    #[cfg(feature = "fdb")]
+    if let IndexKind::DeferredCheckpoint(operation) = kind {
+        require_deferred_checkpoint_history_at(tr, index, operation).await?;
+    }
+    #[cfg(feature = "fdb")]
+    if let IndexKind::DeferredMaintenance(operation) = kind {
+        reservation::require_deferred_maintenance_history_at(tr, index, operation).await?;
+    }
     Ok((kind, index))
 }
 
@@ -243,7 +343,7 @@ fn encode_record(previous: ActiveIndexIdentity, current: ActiveIndexIdentity) ->
 }
 
 fn decode_record(volume: Uuid, bytes: &[u8]) -> Result<(ActiveIndexIdentity, ActiveIndexIdentity)> {
-    if bytes.len() != RECORD_LEN || bytes[0] != 1 {
+    if bytes.len() != RECORD_LEN || (!matches!(bytes[0], 1 | 2) && !matches!(bytes[0], 3..=5)) {
         return Err(CatalogError::Corrupt("活动卷索引记录版本或长度"));
     }
     let previous = decode_index(volume, &bytes[1..1 + INDEX_LEN])?;
@@ -272,7 +372,7 @@ async fn active_baseline(
     tr: &Transaction,
     serial: &str,
     volume: Uuid,
-) -> Result<(VolumeScan, ActiveIndexIdentity)> {
+) -> Result<(Uuid, VolumeScan, ActiveIndexIdentity)> {
     let placement = control::verified_placement(tr, volume)
         .await?
         .ok_or(CatalogError::Incomplete)?;
@@ -289,6 +389,7 @@ async fn active_baseline(
         return Err(CatalogError::Corrupt("活动卷就绪扫描带库序列号不一致"));
     }
     Ok((
+        placement.namespace,
         scan,
         index_evidence::require_identity(tr, volume, scan)
             .await?
@@ -302,16 +403,88 @@ pub(super) async fn observed_at(
     serial: &str,
     volume: Uuid,
 ) -> Result<(VolumeScan, ActiveIndexIdentity)> {
-    let (scan, baseline) = active_baseline(tr, serial, volume).await?;
+    let head = observed_head_at(tr, serial, volume).await?;
+    Ok((head.scan, head.index))
+}
+
+pub(super) async fn observed_index_with_namespace_at(
+    tr: &Transaction,
+    serial: &str,
+    volume: Uuid,
+) -> Result<(Uuid, ActiveIndexIdentity)> {
+    let head = observed_head_at(tr, serial, volume).await?;
+    Ok((head.namespace, head.index))
+}
+
+struct ObservedHead {
+    namespace: Uuid,
+    scan: VolumeScan,
+    index: ActiveIndexIdentity,
+    kind: Option<IndexKind>,
+}
+
+async fn observed_head_at(tr: &Transaction, serial: &str, volume: Uuid) -> Result<ObservedHead> {
+    let (namespace, scan, baseline) = active_baseline(tr, serial, volume).await?;
     let Some(value) = tr.get(&observed_key(volume), false).await? else {
-        return Ok((scan, baseline));
+        return Ok(ObservedHead {
+            namespace,
+            scan,
+            index: baseline,
+            kind: None,
+        });
     };
-    let (previous, current) = decode_record(volume, &value)?;
+    let (kind, index) = validate_observed_head_at(tr, serial, baseline, &value).await?;
+    Ok(ObservedHead {
+        namespace,
+        scan,
+        index,
+        kind: Some(kind),
+    })
+}
+
+async fn validate_observed_head_at(
+    tr: &Transaction,
+    serial: &str,
+    baseline: ActiveIndexIdentity,
+    value: &[u8],
+) -> Result<(IndexKind, ActiveIndexIdentity)> {
+    let volume = baseline.volume_uuid;
+    let (previous, current) = decode_record(volume, value)?;
     require_after_baseline(baseline, previous, current)?;
-    if history_at(tr, serial, volume, current.generation).await?.1 != current {
+    let (kind, index) = history_at(tr, serial, volume, current.generation).await?;
+    if index != current {
         return Err(CatalogError::Corrupt("活动卷最新代数与索引身份不一致"));
     }
-    Ok((scan, current))
+    if let IndexKind::DeferredCheckpoint(operation) = kind {
+        if matches!(value[0], 4 | 5) {
+            return Err(CatalogError::Corrupt("DP Full 正文检查点游标不同"));
+        }
+        if !current.incremental || value[0] == 2 {
+            let history = deferred_checkpoint_history_at(tr, current)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            if history.operation != operation
+                || (history.ip_sha == [0; 32]) != matches!(value[0], 2 | 3)
+            {
+                return Err(CatalogError::Corrupt("DP Full 原检查点与 IP 欠账游标不同"));
+            }
+        }
+    } else if matches!(kind, IndexKind::DeferredMaintenance(_)) {
+        #[cfg(feature = "fdb")]
+        if reservation::deferred_maintenance_retains_ip_at(tr, current).await?
+            != matches!(value[0], 4 | 5)
+            || matches!(value[0], 2 | 3)
+        {
+            return Err(CatalogError::Corrupt("DP Full 维护历史与 IP 欠账游标不同"));
+        }
+    } else if matches!(value[0], 2..=5) {
+        return Err(CatalogError::Corrupt("DP Full 欠账游标缺少原检查点"));
+    }
+    #[cfg(feature = "fdb")]
+    if matches!(value[0], 3 | 5) {
+        reservation::require_deferred_ip_catchup_at(tr, current).await?;
+    }
+    Ok((kind, current))
 }
 
 /// Raw current observation and original/current generation rows, from the
@@ -382,6 +555,294 @@ fn encode_file_count(index: ActiveIndexIdentity, count: u64) -> Vec<u8> {
     .concat()
 }
 
+fn deferred_completed_key(index: ActiveIndexIdentity) -> Vec<u8> {
+    let mut key = generation_key(index.volume_uuid, index.generation);
+    key.push(b'd');
+    key
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DeferredCheckpointHistory {
+    pub operation: Uuid,
+    pub namespace: Uuid,
+    pub request_epoch: u64,
+    pub scan: Uuid,
+    pub source_proof: [u8; 32],
+    pub plan_sha: [u8; 32],
+    pub ip_sha: [u8; 32],
+    pub index: ActiveIndexIdentity,
+    pub file_count: u64,
+}
+
+impl DeferredCheckpointHistory {
+    fn encode(&self) -> Result<Vec<u8>> {
+        use sha2::{Digest, Sha256};
+        if self.operation.is_nil()
+            || self.namespace.is_nil()
+            || self.scan.is_nil()
+            || self.request_epoch == 0
+            || self.file_count == 0
+            || self.source_proof == [0; 32]
+            || self.plan_sha == [0; 32]
+            || (self.index.incremental && self.ip_sha != [0; 32])
+            || !valid_index(self.index.volume_uuid, self.index)
+        {
+            return Err(CatalogError::Invalid("延迟索引检查点原结清记录无效"));
+        }
+        let mut payload = vec![1];
+        payload.extend_from_slice(self.operation.as_bytes());
+        payload.extend_from_slice(self.namespace.as_bytes());
+        payload.extend_from_slice(&self.request_epoch.to_be_bytes());
+        payload.extend_from_slice(self.scan.as_bytes());
+        payload.extend_from_slice(&self.source_proof);
+        payload.extend_from_slice(&self.plan_sha);
+        payload.extend_from_slice(&self.ip_sha);
+        encode_index(&mut payload, self.index);
+        payload.extend_from_slice(&self.file_count.to_be_bytes());
+        let mut raw = Sha256::new()
+            .chain_update(b"tape-rs/deferred-checkpoint-complete/1")
+            .chain_update(deferred_completed_key(self.index))
+            .chain_update(&payload)
+            .finalize()
+            .to_vec();
+        raw.extend_from_slice(&payload);
+        Ok(raw)
+    }
+    fn decode(index: ActiveIndexIdentity, raw: &[u8]) -> Result<Self> {
+        let corrupt = || CatalogError::Corrupt("延迟索引检查点结清记录无效");
+        if raw.len() != 243 || raw[32] != 1 {
+            return Err(corrupt());
+        }
+        let history = Self {
+            operation: uuid_from(&raw[33..49])?,
+            namespace: uuid_from(&raw[49..65])?,
+            request_epoch: read_u64(&raw[65..73]),
+            scan: uuid_from(&raw[73..89])?,
+            source_proof: raw[89..121].try_into().expect("fixed source proof"),
+            plan_sha: raw[121..153].try_into().expect("fixed plan hash"),
+            ip_sha: raw[153..185].try_into().expect("fixed IP hash"),
+            index: decode_index(index.volume_uuid, &raw[185..235])?,
+            file_count: read_u64(&raw[235..243]),
+        };
+        if history.index != index || history.encode()? != raw {
+            return Err(corrupt());
+        }
+        Ok(history)
+    }
+}
+
+pub(super) async fn deferred_checkpoint_history_at(
+    tr: &Transaction,
+    index: ActiveIndexIdentity,
+) -> Result<Option<DeferredCheckpointHistory>> {
+    tr.get(&deferred_completed_key(index), false)
+        .await?
+        .map(|raw| DeferredCheckpointHistory::decode(index, &raw))
+        .transpose()
+}
+
+#[cfg(feature = "fdb")]
+async fn require_deferred_checkpoint_history_at(
+    tr: &Transaction,
+    index: ActiveIndexIdentity,
+    operation: Uuid,
+) -> Result<()> {
+    let history = deferred_checkpoint_history_at(tr, index)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    if history.operation != operation
+        || stored_file_count_at(tr, index).await? != Some(history.file_count)
+    {
+        return Err(CatalogError::Corrupt("延迟索引历史与原结清记录不同"));
+    }
+    reservation::require_history_plan_at(tr, &history).await?;
+    Ok(())
+}
+
+#[cfg(feature = "fdb")]
+pub(super) async fn record_deferred_checkpoint_at(
+    tr: &Transaction,
+    serial: &str,
+    previous: ActiveIndexIdentity,
+    history: &DeferredCheckpointHistory,
+    added_files: u64,
+) -> Result<()> {
+    let (scan, current) = observed_at(tr, serial, previous.volume_uuid).await?;
+    if current != previous
+        || scan.id != history.scan
+        || history.index.volume_uuid != previous.volume_uuid
+        || previous.generation.checked_add(1) != Some(history.index.generation)
+        || previous.location.partition != history.index.location.partition
+        || previous.location.start_block >= history.index.location.start_block
+        || recovery_active(tr, previous.volume_uuid).await?
+        || deferred_ip_debt_at(tr, previous.volume_uuid)
+            .await?
+            .is_some_and(|debt| debt != previous)
+        || file_count_at(tr, serial, previous.volume_uuid)
+            .await?
+            .checked_add(added_files)
+            != Some(history.file_count)
+    {
+        return Err(CatalogError::Invalid("延迟索引结清基线、代次或文件数不同"));
+    }
+    if tr
+        .get(
+            &generation_key(history.index.volume_uuid, history.index.generation),
+            false,
+        )
+        .await?
+        .is_some()
+        || stored_file_count_at(tr, history.index).await?.is_some()
+        || deferred_checkpoint_history_at(tr, history.index)
+            .await?
+            .is_some()
+    {
+        return Err(CatalogError::Corrupt("延迟索引目标历史已被占用"));
+    }
+    let raw = history.encode()?;
+    if history.ip_sha == [0; 32] {
+        let mut debt = Vec::new();
+        encode_index(&mut debt, history.index);
+        tr.set(&deferred_ip_debt_key(history.index.volume_uuid), &debt);
+    } else {
+        tr.clear(&deferred_ip_debt_key(history.index.volume_uuid));
+    }
+    tr.set(&deferred_completed_key(history.index), &raw);
+    tr.set(
+        &file_count_key(history.index.volume_uuid, history.index.generation),
+        &encode_file_count(history.index, history.file_count),
+    );
+    let mut observation = encode_record(previous, history.index);
+    let previous_versioned_debt = tr
+        .get(&observed_key(previous.volume_uuid), false)
+        .await?
+        .is_some_and(|raw| matches!(raw.first(), Some(2 | 4)));
+    if history.ip_sha == [0; 32] && (!history.index.incremental || previous_versioned_debt) {
+        // Retain the new cursor through subsequent increments until IP is
+        // settled. Older executors cannot mistake this volume for legacy debt.
+        observation[0] = 2;
+    }
+    tr.set(&observed_key(previous.volume_uuid), &observation);
+    tr.set(
+        &generation_key(history.index.volume_uuid, history.index.generation),
+        &encode_history(
+            IndexKind::DeferredCheckpoint(history.operation),
+            history.index,
+        ),
+    );
+    Ok(())
+}
+
+#[cfg(feature = "fdb")]
+pub(super) fn deferred_maintenance_history_key(index: ActiveIndexIdentity) -> Vec<u8> {
+    let mut key = generation_key(index.volume_uuid, index.generation);
+    key.push(b'm');
+    key
+}
+
+#[cfg(feature = "fdb")]
+pub(super) fn deferred_ip_catchup_history_key(index: ActiveIndexIdentity) -> Vec<u8> {
+    let mut key = deferred_maintenance_history_key(index);
+    key.push(b'i');
+    key
+}
+
+#[cfg(feature = "fdb")]
+pub(super) async fn record_deferred_maintenance_at(
+    tr: &Transaction,
+    serial: &str,
+    previous: ActiveIndexIdentity,
+    current: ActiveIndexIdentity,
+    operation: Uuid,
+    scan_id: Uuid,
+    file_count: u64,
+    raw: &[u8],
+    ip_catchup: bool,
+    dp_only: bool,
+) -> Result<()> {
+    let history_key = if ip_catchup
+        && tr
+            .get(&deferred_maintenance_history_key(current), false)
+            .await?
+            .is_some()
+    {
+        deferred_ip_catchup_history_key(current)
+    } else {
+        deferred_maintenance_history_key(current)
+    };
+    let (scan, observed) = observed_at(tr, serial, previous.volume_uuid).await?;
+    if (ip_catchup && dp_only)
+        || observed != previous
+        || scan.id != scan_id
+        || deferred_ip_debt_at(tr, previous.volume_uuid).await? != Some(previous)
+        || tr
+            .get(&deferred_maintenance_key(previous.volume_uuid), false)
+            .await?
+            .as_deref()
+            != Some(raw)
+        || tr
+            .get(&recovery_key(previous.volume_uuid), false)
+            .await?
+            .is_some()
+        || current.incremental
+        || current.volume_uuid != previous.volume_uuid
+        || current.location.partition != previous.location.partition
+        || (ip_catchup && previous != current)
+        || (!ip_catchup
+            && (current.location.start_block <= previous.location.start_block
+                || previous.generation.checked_add(1) != Some(current.generation)
+                || tr
+                    .get(
+                        &generation_key(current.volume_uuid, current.generation),
+                        false,
+                    )
+                    .await?
+                    .is_some()
+                || stored_file_count_at(tr, current).await?.is_some()))
+        || file_count_at(tr, serial, current.volume_uuid).await? != file_count
+        || tr.get(&history_key, false).await?.is_some()
+    {
+        return Err(CatalogError::Incomplete);
+    }
+    tr.set(&history_key, raw);
+    if ip_catchup {
+        let key = observed_key(current.volume_uuid);
+        let mut observation = tr
+            .get(&key, false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?
+            .to_vec();
+        if !matches!(observation[0], 2 | 4) {
+            return Err(CatalogError::Corrupt("IP 追平缺少原 DP Full 欠账游标"));
+        }
+        observation[0] = if observation[0] == 4 { 5 } else { 3 };
+        tr.set(&key, &observation);
+        tr.clear(&deferred_ip_debt_key(current.volume_uuid));
+        tr.clear(&deferred_maintenance_key(current.volume_uuid));
+        return Ok(());
+    }
+    tr.set(
+        &file_count_key(current.volume_uuid, current.generation),
+        &encode_file_count(current, file_count),
+    );
+    let mut observation = encode_record(previous, current);
+    if dp_only {
+        observation[0] = 4;
+        let mut debt = Vec::new();
+        encode_index(&mut debt, current);
+        tr.set(&deferred_ip_debt_key(current.volume_uuid), &debt);
+    } else {
+        tr.clear(&deferred_ip_debt_key(current.volume_uuid));
+    }
+    tr.set(&observed_key(current.volume_uuid), &observation);
+    tr.set(
+        &generation_key(current.volume_uuid, current.generation),
+        &encode_history(IndexKind::DeferredMaintenance(operation), current),
+    );
+    tr.clear(&deferred_maintenance_key(current.volume_uuid));
+    Ok(())
+}
+
 /// The caller already checked the Active route and owner in this transaction.
 /// Return None for a receipt bound to an obsolete import scan or placement.
 pub(super) async fn request_current_index(
@@ -432,7 +893,7 @@ pub(super) async fn observed_completed_batch_at(
     if generation != scan.generation {
         return observed_batch_at(tr, serial, volume, generation).await;
     }
-    let (_, baseline) = active_baseline(tr, serial, volume).await?;
+    let (_, _, baseline) = active_baseline(tr, serial, volume).await?;
     let (kind, index) = history_at(tr, serial, volume, generation).await?;
     if index != baseline {
         return Err(CatalogError::Corrupt("已完成批次与导入基线索引身份不一致"));
@@ -460,7 +921,8 @@ pub(super) async fn observed_copy_index_at(
                 IndexKind::FileBatch(_)
                 | IndexKind::NodeMutation(_)
                 | IndexKind::NodeRename(_)
-                | IndexKind::ReclaimMetadata(_),
+                | IndexKind::ReclaimMetadata(_)
+                | IndexKind::DeferredCheckpoint(_),
                 index,
             )) => Some(index),
             Some((IndexKind::ReclaimRecovery(attempt), index)) => {
@@ -479,21 +941,39 @@ pub(super) async fn observed_copy_index_at(
     )
 }
 
+/// A deferred body proves its exact original physical baseline independently
+/// of which operation established that index. Maintenance and recovery can
+/// therefore be valid append baselines without becoming new file sources.
+#[cfg(feature = "fdb")]
+pub(super) async fn observed_deferred_base_at(
+    tr: &Transaction,
+    serial: &str,
+    volume: Uuid,
+    generation: u64,
+) -> Result<Option<ActiveIndexIdentity>> {
+    Ok(observed_history_at(tr, serial, volume, generation)
+        .await?
+        .map(|(_, index)| index))
+}
+
 async fn observed_history_at(
     tr: &Transaction,
     serial: &str,
     volume: Uuid,
     generation: u64,
 ) -> Result<Option<(IndexKind, ActiveIndexIdentity)>> {
-    let (scan, current) = observed_at(tr, serial, volume).await?;
-    if generation <= scan.generation || generation > current.generation {
+    let head = observed_head_at(tr, serial, volume).await?;
+    if generation <= head.scan.generation || generation > head.index.generation {
         return Ok(None);
     }
-    let (kind, index) = history_at(tr, serial, volume, generation).await?;
-    if index.generation != generation || (generation == current.generation && index != current) {
-        return Err(CatalogError::Corrupt("活动卷历史代数与最新游标不一致"));
+    if generation == head.index.generation {
+        // The same transaction has already verified this exact typed row,
+        // including any proof required by its publication kind.
+        #[cfg(feature = "hardware-fault-tests")]
+        log::trace!("复用活动卷当前历史 volume={volume} generation={generation}");
+        return Ok(head.kind.map(|kind| (kind, head.index)));
     }
-    Ok(Some((kind, index)))
+    history_at(tr, serial, volume, generation).await.map(Some)
 }
 
 /// The reclaim publisher calls this after validating live media evidence and
@@ -754,7 +1234,17 @@ impl ManagedCatalog {
         control::validate_physical_serial(serial)?;
         let tr = self.db.create_trx()?;
         let namespace = fence.namespace(&tr, serial, route).await?;
-        let Some(assignment) = Self::verified_assignment(&tr, serial, barcode).await? else {
+        Self::loaded_volume_head_at(&tr, serial, barcode, namespace, fence).await
+    }
+
+    pub(super) async fn loaded_volume_head_at(
+        tr: &Transaction,
+        serial: &str,
+        barcode: &str,
+        namespace: Uuid,
+        fence: ReadCatalogFence<'_>,
+    ) -> Result<Option<ActiveLoadedVolumeHead>> {
+        let Some(assignment) = Self::verified_assignment(tr, serial, barcode).await? else {
             return Ok(None);
         };
         if assignment.namespace != namespace {
@@ -775,13 +1265,13 @@ impl ManagedCatalog {
                 // A successful assign has a bound physical identity but no
                 // imported baseline yet. It must not prevent other tapes or
                 // management jobs from recovering on an owner takeover.
-                control::verified_placement(&tr, volume_id)
+                control::verified_placement(tr, volume_id)
                     .await?
                     .ok_or(CatalogError::Corrupt("未导入卷缺少分配放置证明"))?;
                 return Ok(None);
             }
         }
-        let (_, index) = observed_at(&tr, serial, volume_id).await?;
+        let (_, index) = observed_at(tr, serial, volume_id).await?;
         Ok(Some(ActiveLoadedVolumeHead {
             volume_id,
             pool_id: assignment.pool_id,
@@ -838,7 +1328,7 @@ impl ManagedCatalog {
         if current != head {
             return Err(CatalogError::Incomplete);
         }
-        let (scan, baseline) = active_baseline(&tr, serial, head.volume_uuid).await?;
+        let (_, scan, baseline) = active_baseline(&tr, serial, head.volume_uuid).await?;
         let source = index_evidence::require_identity(&tr, head.volume_uuid, scan).await?;
         let mut successor = head;
         for (offset, predecessor) in predecessors.iter().enumerate() {
@@ -914,14 +1404,26 @@ impl ManagedCatalog {
         if placement.namespace != namespace {
             return Err(CatalogError::Invalid("活动卷与活动命名空间不一致"));
         }
-        let (_, baseline) = active_baseline(&tr, serial, volume).await?;
+        let (_, _, baseline) = active_baseline(&tr, serial, volume).await?;
         if generation < baseline.generation {
             return Ok(None);
+        }
+        let latest = tr.get(&observed_key(volume), false).await?;
+        // The IP-catchup cursor must be verified in this read version even
+        // when recovering an older physical index or the import baseline.
+        if let Some(raw) = latest
+            .as_ref()
+            .filter(|raw| matches!(raw.first(), Some(3..=5)))
+        {
+            let (_, current) = validate_observed_head_at(&tr, serial, baseline, raw).await?;
+            if generation == current.generation {
+                return Ok(Some(current));
+            }
         }
         if generation == baseline.generation {
             return Ok(Some(baseline));
         }
-        let Some(latest) = tr.get(&observed_key(volume), false).await? else {
+        let Some(latest) = latest else {
             return Ok(None);
         };
         let (previous, current) = decode_record(volume, &latest)?;
@@ -950,6 +1452,102 @@ impl ManagedCatalog {
         previous: ActiveIndexIdentity,
         current: ActiveIndexIdentity,
         file_count: u64,
+    ) -> Result<ActiveIndexOutcome> {
+        self.record_active_volume_index_with_tail(
+            serial,
+            owner_epoch,
+            volume,
+            batch_id,
+            previous,
+            current,
+            file_count,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn record_active_volume_index_with_tail(
+        &self,
+        serial: &str,
+        owner_epoch: u64,
+        volume: Uuid,
+        batch_id: Uuid,
+        previous: ActiveIndexIdentity,
+        current: ActiveIndexIdentity,
+        file_count: u64,
+        actual_eod: Option<u64>,
+    ) -> Result<ActiveIndexOutcome> {
+        self.record_active_volume_index_inner(
+            serial,
+            owner_epoch,
+            volume,
+            batch_id,
+            previous,
+            current,
+            file_count,
+            actual_eod,
+            None,
+        )
+        .await
+    }
+
+    #[cfg(feature = "fdb")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn record_shared_active_volume_index(
+        &self,
+        serial: &str,
+        owner_epoch: u64,
+        volume: Uuid,
+        batch_id: Uuid,
+        previous: ActiveIndexIdentity,
+        current: ActiveIndexIdentity,
+        file_count: u64,
+        eod: u64,
+        pending_key: &[u8],
+        pending_value: &[u8],
+        history_key: &[u8],
+        history_value: &[u8],
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) -> Result<ActiveIndexOutcome> {
+        self.record_active_volume_index_inner(
+            serial,
+            owner_epoch,
+            volume,
+            batch_id,
+            previous,
+            current,
+            file_count,
+            Some(eod),
+            Some((
+                pending_key,
+                pending_value,
+                history_key,
+                history_value,
+                reservation,
+            )),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_active_volume_index_inner(
+        &self,
+        serial: &str,
+        owner_epoch: u64,
+        volume: Uuid,
+        batch_id: Uuid,
+        previous: ActiveIndexIdentity,
+        current: ActiveIndexIdentity,
+        file_count: u64,
+        actual_eod: Option<u64>,
+        shared: Option<(
+            &[u8],
+            &[u8],
+            &[u8],
+            &[u8],
+            crate::scsi::reservation::ReservationKey,
+        )>,
     ) -> Result<ActiveIndexOutcome> {
         control::validate_physical_serial(serial)?;
         if batch_id.is_nil()
@@ -985,8 +1583,43 @@ impl ManagedCatalog {
                             {
                                 return Ok(ActiveIndexOutcome::StaleOwner);
                             }
+                            if let Some((key, value, history_key, history_value, reservation)) =
+                                shared
+                            {
+                                volume_write_binding::require_execution_at(
+                                    &tr,
+                                    placement.namespace,
+                                    volume,
+                                    owner_epoch,
+                                )
+                                .await?;
+                                #[cfg(feature = "fdb")]
+                                reservation::shared_records::require_shared_observation_at(
+                                    &tr,
+                                    key,
+                                    value,
+                                    history_key,
+                                    history_value,
+                                    previous,
+                                    current,
+                                    actual_eod,
+                                    batch_id,
+                                    owner_epoch,
+                                    reservation,
+                                )
+                                .await?;
+                                #[cfg(not(feature = "fdb"))]
+                                return Err(CatalogError::PoolBusy);
+                            } else {
+                                reservation::require_no_deferred_at(
+                                    &tr,
+                                    placement.namespace,
+                                    volume,
+                                )
+                                .await?;
+                            }
                             control::node_attempts::require_no_pending_at(&tr, volume).await?;
-                            let (scan, baseline) = active_baseline(&tr, serial, volume).await?;
+                            let (_, scan, baseline) = active_baseline(&tr, serial, volume).await?;
                             let saved = tr.get(&observed, false).await?;
                             let observed_index = if let Some(bytes) = saved {
                                 let (saved_previous, saved_current) =
@@ -1017,6 +1650,24 @@ impl ManagedCatalog {
                                         return Err(CatalogError::Corrupt(
                                             "已观察卷文件数缺失或冲突",
                                         ));
+                                    }
+                                    if let Some(eod) = actual_eod {
+                                        let key = volume_write_binding::append_tail_key(
+                                            placement.namespace,
+                                            volume,
+                                        );
+                                        let expected = volume_write_binding::append_tail(
+                                            owner_epoch,
+                                            current,
+                                            eod,
+                                        )?;
+                                        if tr.get(&key, false).await?.as_deref()
+                                            != Some(expected.as_slice())
+                                        {
+                                            return Err(CatalogError::Corrupt(
+                                                "重放提交的卷尾缺失或冲突",
+                                            ));
+                                        }
                                     }
                                     return Ok(
                                         if recorded_kind == IndexKind::FileBatch(batch_id) {
@@ -1063,11 +1714,23 @@ impl ManagedCatalog {
                                 &file_count_key(volume, current.generation),
                                 &encode_file_count(current, file_count),
                             );
+                            if let Some(eod) = actual_eod {
+                                tr.set(
+                                    &volume_write_binding::append_tail_key(
+                                        placement.namespace,
+                                        volume,
+                                    ),
+                                    &volume_write_binding::append_tail(owner_epoch, current, eod)?,
+                                );
+                            }
                             tr.set(&observed, &encode_record(previous, current));
                             tr.set(
                                 &generation,
                                 &encode_history(IndexKind::FileBatch(batch_id), current),
                             );
+                            if let Some((key, _, _, _, _)) = shared {
+                                tr.clear(key);
+                            }
                             Ok(ActiveIndexOutcome::Recorded)
                         }
                         .await,
@@ -1117,6 +1780,8 @@ impl ManagedCatalog {
                             {
                                 return Ok(ActiveRecoveryOutcome::StaleOwner);
                             }
+                            reservation::require_no_deferred_at(&tr, placement.namespace, volume)
+                                .await?;
                             control::node_attempts::require_no_pending_at(&tr, volume).await?;
                             let (_, current) = observed_at(&tr, serial, volume).await?;
                             if current != previous {
@@ -1268,6 +1933,126 @@ impl ManagedCatalog {
 }
 
 #[cfg(test)]
+pub(in crate::managed_catalog) async fn fixture_check_observed_history_reuse(
+    catalog: &ManagedCatalog,
+    serial: &str,
+    volume: Uuid,
+) {
+    let tr = catalog.db.create_trx().unwrap();
+    let (_, _, baseline) = active_baseline(&tr, serial, volume).await.unwrap();
+    assert!(
+        tr.get(&observed_key(volume), false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        observed_history_at(&tr, serial, volume, baseline.generation)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let previous = ActiveIndexIdentity {
+        generation: baseline.generation + 1,
+        incremental: true,
+        ..baseline
+    };
+    let current = ActiveIndexIdentity {
+        generation: previous.generation + 1,
+        sha256: [0x5c; 32],
+        ..previous
+    };
+    let batch = Uuid::new_v4();
+    set_node_index_at(&tr, baseline, previous, IndexKind::EmptyRecovery, 2);
+    set_node_index_at(&tr, previous, current, IndexKind::FileBatch(batch), 2);
+    tr.commit().await.unwrap();
+
+    let snapshot = catalog.db.create_trx().unwrap();
+    assert_eq!(
+        observed_history_at(&snapshot, serial, volume, previous.generation)
+            .await
+            .unwrap(),
+        Some((IndexKind::EmptyRecovery, previous))
+    );
+    assert_eq!(
+        observed_history_at(&snapshot, serial, volume, current.generation)
+            .await
+            .unwrap(),
+        Some((IndexKind::FileBatch(batch), current))
+    );
+    assert!(
+        observed_copy_index_at(&snapshot, serial, volume, previous.generation)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        observed_copy_index_at(&snapshot, serial, volume, current.generation)
+            .await
+            .unwrap(),
+        Some(current)
+    );
+    assert!(
+        observed_history_at(&snapshot, serial, volume, current.generation + 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let current_key = generation_key(volume, current.generation);
+    let tr = catalog.db.create_trx().unwrap();
+    let corrupted = ActiveIndexIdentity {
+        sha256: [0x7d; 32],
+        ..current
+    };
+    tr.set(
+        &current_key,
+        &encode_history(IndexKind::FileBatch(batch), corrupted),
+    );
+    tr.commit().await.unwrap();
+    assert_eq!(
+        observed_copy_index_at(&snapshot, serial, volume, current.generation)
+            .await
+            .unwrap(),
+        Some(current)
+    );
+    snapshot.set(
+        &file_count_key(volume, current.generation),
+        &encode_file_count(current, 2),
+    );
+    assert_eq!(snapshot.commit().await.unwrap_err().code(), 1020);
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(matches!(
+        observed_copy_index_at(&tr, serial, volume, current.generation).await,
+        Err(CatalogError::Corrupt("活动卷最新代数与索引身份不一致"))
+    ));
+    tr.set(
+        &current_key,
+        &encode_history(IndexKind::NodeMutation(Uuid::new_v4()), current),
+    );
+    tr.commit().await.unwrap();
+
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(matches!(
+        observed_copy_index_at(&tr, serial, volume, current.generation).await,
+        Err(CatalogError::Corrupt("节点历史索引缺少 S4 观察"))
+    ));
+    tr.clear(&current_key);
+    tr.commit().await.unwrap();
+
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(matches!(
+        observed_copy_index_at(&tr, serial, volume, current.generation).await,
+        Err(CatalogError::Corrupt("活动卷历史代数缺少索引身份"))
+    ));
+    tr.clear(&observed_key(volume));
+    tr.clear(&generation_key(volume, previous.generation));
+    tr.clear(&file_count_key(volume, current.generation));
+    tr.clear(&file_count_key(volume, previous.generation));
+    tr.commit().await.unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1345,7 +2130,7 @@ mod tests {
             (IndexKind::ReclaimRecovery(batch_id), current)
         );
         let mut unknown = metadata.clone();
-        unknown[0] = 9;
+        unknown[0] = u8::MAX;
         assert!(decode_history(volume, &unknown).is_err());
         let mut nil = metadata;
         nil[1..17].fill(0);
@@ -1384,7 +2169,7 @@ mod tests {
             (IndexKind::NodeRenameDiscard(batch_id), current)
         );
         let mut invalid = renamed.clone();
-        invalid[0] = 9;
+        invalid[0] = u8::MAX;
         assert!(decode_history(volume, &invalid).is_err());
         invalid = renamed;
         invalid[1..17].fill(0);

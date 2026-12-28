@@ -16,7 +16,7 @@ use crate::error::{Result, TapeError};
 use crate::ltfs::index_projection::VolumePathRecord;
 use crate::ltfs::volume::LtfsVolume;
 use crate::scsi::device::ScsiDevice;
-use crate::scsi::inquiry::{enumerate_sg_nodes, read_unit_serial};
+use crate::scsi::inquiry::{enumerate_sg_nodes, read_unit_serial_checked, standard_inquiry};
 use crate::scsi::reservation::{self, ReservationKey, ownership_lost};
 use crate::scsi::transport::ScsiTransport;
 use crate::tape::commands::TapeDrive;
@@ -69,7 +69,7 @@ impl DeviceProvider for SgProvider {
 }
 
 impl SgProvider {
-    fn open_paths(&self, paths: Vec<std::path::PathBuf>) -> Result<Vec<ManagedDevice>> {
+    pub(crate) fn open_paths(&self, paths: Vec<std::path::PathBuf>) -> Result<Vec<ManagedDevice>> {
         let mut wanted: Vec<(String, DeviceKind)> = self
             .drive_serials
             .iter()
@@ -93,7 +93,10 @@ impl SgProvider {
             let Ok(dev) = ScsiDevice::open(p) else {
                 continue;
             };
-            let Some(serial) = read_unit_serial(&dev) else {
+            let Ok(inquiry) = standard_inquiry(&dev) else {
+                continue;
+            };
+            let Ok(serial) = read_unit_serial_checked(&dev, inquiry.peripheral_type) else {
                 continue;
             };
             if self.changer_serial.as_deref() == Some(serial.as_str()) && changer_port.is_none() {
@@ -112,6 +115,14 @@ impl SgProvider {
                 }
             }
             if let Some(i) = wanted.iter().position(|(s, _)| *s == serial) {
+                if inquiry.peripheral_type
+                    != match wanted[i].1 {
+                        DeviceKind::Changer => 8,
+                        DeviceKind::Drive => 1,
+                    }
+                {
+                    continue;
+                }
                 if wanted[i].1 == DeviceKind::Changer
                     && crate::scsi::inquiry::fc_target_port(&path)?.as_ref()
                         != changer_port.as_ref()
@@ -137,54 +148,57 @@ impl SgProvider {
     }
 }
 
-/// Offline handoff runs outside the owner's service device allowlist.
-/// Consult sysfs before opening any SG path, then still confirm VPD on the handle.
+/// 离线核验只探测 sysfs 身份匹配的路径与显式授权的候选路径。
 #[cfg(feature = "fdb")]
-pub struct OfflineSgProvider(pub SgProvider);
-
-#[cfg(feature = "fdb")]
-impl DeviceProvider for OfflineSgProvider {
-    fn open_all(&self) -> Result<Vec<ManagedDevice>> {
-        self.0.open_paths(self.selected_paths()?)
-    }
+pub struct OfflineSgProvider {
+    pub(super) spec: super::discovery::DynamicDeviceSpec,
+    candidates: Vec<std::path::PathBuf>,
+    exclusions: Vec<std::path::PathBuf>,
 }
 
 #[cfg(feature = "fdb")]
 impl OfflineSgProvider {
-    fn selected_paths(&self) -> Result<Vec<std::path::PathBuf>> {
-        let provider = &self.0;
-        let expected_port = provider
-            .changer_target_port
-            .as_deref()
-            .map(crate::scsi::inquiry::normalize_fc_target_port)
-            .transpose()?;
-        let mut selected = Vec::new();
-        for path in enumerate_sg_nodes()? {
-            let Some(serial) = crate::scsi::inquiry::sysfs_unit_serial(&path) else {
-                continue;
-            };
-            if provider.changer_serial.as_deref() == Some(serial.as_str()) {
-                if crate::scsi::inquiry::fc_target_port(&path)? == expected_port {
-                    selected.push(path);
-                }
-            } else if provider.drive_serials.contains(&serial) {
-                selected.push(path);
-            }
+    pub fn from_registration(
+        provider: &crate::managed_catalog::ManagedPhysicalLibrary,
+        candidates: Vec<std::path::PathBuf>,
+    ) -> crate::error::Result<Self> {
+        if !provider.has_complete_models() {
+            return Err(crate::error::TapeError::NotReady(
+                "离线操作缺少登记设备型号".into(),
+            ));
         }
-        Ok(selected)
+        let mut spec = super::discovery::DynamicDeviceSpec::library(
+            &provider.changer_serial,
+            provider.changer_target_port.clone(),
+            provider.drive_serials.clone(),
+        );
+        spec.registered_models = provider.device_models.clone();
+        Ok(Self {
+            spec,
+            candidates,
+            exclusions: Vec::new(),
+        })
+    }
+
+    pub fn with_identity_exclusions(mut self, paths: Vec<std::path::PathBuf>) -> Self {
+        self.exclusions = paths;
+        self
     }
 
     /// Select only a single verified local path for a scoped runtime.
     pub fn open_scoped(&self) -> Result<Box<dyn ScsiTransport + Send>> {
-        let paths = self.selected_paths()?;
-        if paths.len() != 1 {
-            return Err(TapeError::NotReady("设备缺少唯一 FC/SCSI 路径".into()));
-        }
-        let mut found = self.0.open_paths(paths)?;
+        let mut found = self.open_all()?;
         if found.len() != 1 {
             return Err(TapeError::NotReady("驱动器级运行时须绑定单一设备".into()));
         }
         Ok(found.pop().expect("已验证唯一设备").dev)
+    }
+}
+
+#[cfg(feature = "fdb")]
+impl DeviceProvider for OfflineSgProvider {
+    fn open_all(&self) -> Result<Vec<ManagedDevice>> {
+        super::discovery::open_offline_sg_scope(&self.spec, &self.candidates, &self.exclusions)
     }
 }
 
@@ -217,11 +231,20 @@ pub enum ExecRequest {
         round: u64,
         epoch: u64,
         intent: Box<crate::managed_catalog::ActiveFileRequest>,
-        file: std::fs::File,
+        body: write_queue::WriteBody,
+        queue: write_queue::WriteArrival,
+        reply: Sender<std::result::Result<u64, ReadError>>,
+    },
+    #[cfg(feature = "fdb")]
+    ResumeRange {
+        admission: DeviceActivityAdmission,
+        target: Box<crate::managed_catalog::RangeResumeTarget>,
+        body: write_queue::WriteBody,
         reply: Sender<std::result::Result<u64, ReadError>>,
     },
     #[cfg(feature = "fdb")]
     ReadLoadedDrive {
+        admission: Option<DeviceActivityAdmission>,
         round: u64,
         volume: uuid::Uuid,
         target: LoadedRead,
@@ -229,6 +252,7 @@ pub enum ExecRequest {
     },
     #[cfg(feature = "fdb")]
     FdbStreamLoaded {
+        admission: Option<DeviceActivityAdmission>,
         target: LoadedRead,
         owner: (u64, uuid::Uuid),
         request: super::media_read::range::StreamReadRequest,
@@ -286,6 +310,10 @@ impl std::fmt::Display for ReadError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecEvent {
     #[cfg(feature = "fdb")]
+    ChangerOnline {
+        round: u64,
+    },
+    #[cfg(feature = "fdb")]
     ReclaimPlacement(Option<(String, String)>),
     Management {
         round: u64,
@@ -308,6 +336,8 @@ pub enum ExecEvent {
         round: u64,
     },
     FenceFailed {
+        /// The failed changer belongs to an automatically resumed FC admission.
+        auto_fc_resume: bool,
         round: u64,
         reason: String,
     },
@@ -379,7 +409,47 @@ mod reclaim_spool_test_hook;
 pub(super) mod writing;
 
 #[cfg(feature = "fdb")]
+pub(super) mod read_queue;
+#[cfg(feature = "fdb")]
 pub(super) mod write_queue;
+
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) fn fixture_direct_reader(
+    data: Vec<u8>,
+    abort_after_write: Option<Box<dyn Fn() -> bool + Send>>,
+) -> (Box<dyn std::io::Read + Send>, std::thread::JoinHandle<()>) {
+    let (body, sender) = write_queue::WriteBody::stream();
+    let producer = std::thread::spawn(move || {
+        futures_executor::block_on(async {
+            for record in data.chunks(crate::tape::commands::BATCH_RECORD_BYTES) {
+                sender.send_record(record.to_vec()).await.unwrap();
+                if let Some(written) = &abort_after_write {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !written() {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "simulated first WRITE did not start"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    return;
+                }
+            }
+            sender.finish().await.unwrap();
+        });
+    });
+    let crate::daemon::media_write::UploadSource::Direct(body) = body.media_source() else {
+        panic!("direct input")
+    };
+    (body.open().unwrap(), producer)
+}
+
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) fn fixture_cancelled_direct_prime() -> std::io::Result<()> {
+    let (body, sender) = write_queue::WriteBody::stream();
+    drop(sender);
+    body.prime_direct()
+}
 
 #[cfg(feature = "fdb")]
 pub(in crate::daemon) mod assign;
@@ -395,7 +465,8 @@ pub(crate) use library_handoff::{OfflineLogicalLibraryInventory, OfflineSharedIe
 #[cfg(feature = "fdb")]
 pub use library_handoff::{
     activate_logical_library_offline, apply_shared_ie_layout_offline,
-    verify_library_acquire_offline, verify_library_release_offline,
+    logical_activation_device_scope, verify_library_acquire_offline,
+    verify_library_release_offline,
 };
 
 /// Shared catalog identity for independently fenced physical actors.
@@ -406,6 +477,110 @@ pub struct DeviceCatalog {
     pub serial: String,
     pub route: crate::managed_catalog::ActiveLibraryRoute,
     pub storage: super::media_read::ReadStorageBudget,
+}
+
+/// An FDB marker for queued work and active or unconfirmed device commands.
+#[cfg(feature = "fdb")]
+pub struct DeviceActivityAdmission {
+    catalog: crate::managed_catalog::ManagedCatalog,
+    key: Vec<u8>,
+    commands_confirmed: bool,
+    runtime: tokio::runtime::Handle,
+}
+
+#[cfg(feature = "fdb")]
+impl std::fmt::Debug for DeviceActivityAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceActivityAdmission")
+            .field("commands_confirmed", &self.commands_confirmed)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "fdb")]
+impl DeviceActivityAdmission {
+    pub(super) async fn begin(
+        control: &DeviceCatalog,
+        owner: &crate::managed_catalog::DriveReadOwner,
+    ) -> crate::managed_catalog::Result<Self> {
+        Self::begin_on_route(&control.catalog, &control.serial, control.route, owner).await
+    }
+
+    pub(super) async fn begin_on_route(
+        catalog: &crate::managed_catalog::ManagedCatalog,
+        serial: &str,
+        route: crate::managed_catalog::ActiveLibraryRoute,
+        owner: &crate::managed_catalog::DriveReadOwner,
+    ) -> crate::managed_catalog::Result<Self> {
+        // The booking task owns the guard even if the HTTP caller is cancelled
+        // while FDB commits. An unclaimed result drops the marker without I/O.
+        let catalog = catalog.clone();
+        let serial = serial.to_owned();
+        let owner = owner.clone();
+        tokio::spawn(async move {
+            let key = catalog
+                .begin_release_read_activity(&serial, route, &owner)
+                .await?;
+            Ok(Self::with_key(catalog, key))
+        })
+        .await
+        .map_err(|_| crate::managed_catalog::CatalogError::OwnerFenced)?
+    }
+
+    pub(super) async fn begin_inventory(
+        control: &DeviceCatalog,
+        claim: crate::managed_catalog::DeviceClaim,
+    ) -> crate::managed_catalog::Result<Option<Self>> {
+        let control = control.clone();
+        tokio::spawn(async move {
+            let key = control
+                .catalog
+                .begin_changer_inventory_observation(&control.serial, control.route, claim)
+                .await?;
+            Ok(key.map(|key| Self::with_key((*control.catalog).clone(), key)))
+        })
+        .await
+        .map_err(|_| crate::managed_catalog::CatalogError::OwnerFenced)?
+    }
+
+    fn with_key(catalog: crate::managed_catalog::ManagedCatalog, key: Vec<u8>) -> Self {
+        Self {
+            catalog,
+            key,
+            commands_confirmed: true,
+            runtime: tokio::runtime::Handle::current(),
+        }
+    }
+
+    pub(super) fn run<T>(
+        mut self,
+        operation: impl FnOnce() -> std::result::Result<T, ReadError>,
+    ) -> std::result::Result<T, ReadError> {
+        self.set_commands_confirmed(false);
+        let result = operation();
+        self.set_commands_confirmed(!matches!(result, Err(ReadError::Lost(_))));
+        result
+    }
+
+    pub(super) fn set_commands_confirmed(&mut self, confirmed: bool) {
+        self.commands_confirmed = confirmed;
+    }
+}
+
+#[cfg(feature = "fdb")]
+impl Drop for DeviceActivityAdmission {
+    fn drop(&mut self) {
+        if !self.commands_confirmed {
+            return;
+        }
+        let key = std::mem::take(&mut self.key);
+        let catalog = self.catalog.clone();
+        self.runtime.spawn(async move {
+            if let Err(error) = catalog.finish_release_read_activity(&key).await {
+                log::warn!("带库读活动记录仍待结清：{error}");
+            }
+        });
+    }
 }
 
 // 仅用于转移 Box 所有权，不会执行设备命令。
@@ -569,6 +744,16 @@ pub(in crate::daemon) fn test_inventory() -> (ElementAddressMap, Vec<ElementStat
     .into_iter()
     .map(|(element_type, address)| {
         let full = address == map.storage_start;
+        let drive_id =
+            (element_type == DataTransfer).then(|| format!("SIMDRV{:04}", address - map.dt_start));
+        let drive_identifier =
+            drive_id
+                .as_ref()
+                .map(|serial| crate::changer::element::DriveIdentifier {
+                    code_set: 2,
+                    identifier_type: 0,
+                    raw: serial.as_bytes().to_vec(),
+                });
         ElementStatus {
             address,
             element_type,
@@ -584,8 +769,8 @@ pub(in crate::daemon) fn test_inventory() -> (ElementAddressMap, Vec<ElementStat
             medium_type: Some(1),
             volume_tag: full.then(|| "TEST01L8".into()),
             source_address: None,
-            drive_id: (element_type == DataTransfer)
-                .then(|| format!("SIMDRV{:04}", address - map.dt_start)),
+            drive_id,
+            drive_identifier,
         }
     })
     .collect();

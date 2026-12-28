@@ -925,6 +925,13 @@ mod tests {
             volume_tag: full.then(|| "TEST00L8".into()),
             source_address: (kind == ElementType::DataTransfer).then_some(100),
             drive_id: (kind == ElementType::DataTransfer).then(|| "DRIVE1".into()),
+            drive_identifier: (kind == ElementType::DataTransfer).then(|| {
+                crate::changer::element::DriveIdentifier {
+                    code_set: 2,
+                    identifier_type: 0,
+                    raw: b"DRIVE1".to_vec(),
+                }
+            }),
         };
         let plan = ReclaimMediaPlan {
             action: ReclaimMediaAction::Move,
@@ -947,17 +954,21 @@ mod tests {
     #[test]
     fn vendor_model_dvcid_requires_one_exact_serial_at_the_original_address() {
         let (plan, mut rows) = fixture();
-        rows[0].drive_id = Some("IBM ULT3580-TD8 DRIVE1".into());
+        rows[0].drive_identifier = Some(crate::changer::element::DriveIdentifier {
+            code_set: 2,
+            identifier_type: 1,
+            raw: b"IBM     ULT3580-TD8     DRIVE1".to_vec(),
+        });
         assert!(
             plan.condition(&plan.map, &rows, Some(false), false)
                 .unwrap()
         );
-        rows[0].drive_id = Some("IBM ULT3580-TD8 DRIVE10".into());
+        rows[0].drive_identifier.as_mut().unwrap().raw.push(b'0');
         assert!(
             plan.condition(&plan.map, &rows, Some(false), false)
                 .is_err()
         );
-        rows[0].drive_id = Some("IBM ULT3580-TD8 DRIVE1".into());
+        rows[0].drive_identifier.as_mut().unwrap().raw.pop();
         let mut duplicate = rows[0].clone();
         duplicate.address = 11;
         let mut plan = plan;

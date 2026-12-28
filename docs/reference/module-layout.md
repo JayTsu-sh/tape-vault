@@ -27,7 +27,7 @@
 
 | 领域 | 从哪里读 | 约束由哪里执行 |
 | --- | --- | --- |
-| 服务启动 | [ltfsd](../../server/src/bin/ltfsd/main.rs) → [带库组装](../../server/src/bin/ltfsd/libraries.rs) | 原生初始化、绑定的只读控制和逐驱服务各有明确的启动状态。启动设备前核对活动路由和设备集合。 |
+| 服务启动 | [ltfsd](../../server/src/bin/ltfsd/main.rs) → [带库组装](../../server/src/bin/ltfsd/libraries.rs) | FDB owner 可空库启动并在线纳管。绑定的只读控制与业务服务使用独立的启动模式。启动设备前核对活动路由和设备集合。 |
 | HTTP | [监听](../../src/daemon/http.rs) → [控制](../../src/daemon/http/control.rs)、[目录](../../src/daemon/http/catalog.rs)、[S3](../../src/daemon/http/s3.rs) | 转发只发送一次。共用下载保留并发许可，普通和多副本上传都校验正文。HTTP 负责正文和转发目标的解析，并将两种协议的成员写入交给同一归档用例。 |
 | 多副本归档 | [领域状态](../../domain/src/archive.rs) → [成员写入用例](../../src/daemon/application/replica_member.rs) → [FDB 归档事务](../../src/managed_catalog/control/replicated_pools/archive.rs) | 成员执行核对原任务、卷和许可。事务收集原提交证明，按领域决策等待、取消或发布。 |
 | 控制与设备 | [Raft](../../src/daemon/node.rs) → [运行上下文](../../src/daemon/runtime.rs)、[驱动器](../../src/daemon/drive.rs)、[机械手](../../src/daemon/changer.rs) | 每台设备核对自己的运行许可、持久预留和目录执行身份。驱动器和机械手共用[设备交还与取得](../../src/daemon/device_handoff.rs)的执行逻辑。目录分别记录[驱动器所有权](../../src/managed_catalog/drive_ownership.rs)和[卷写入绑定](../../src/managed_catalog/volume_write_binding.rs)。双驱回收沿用两台设备的独立许可及原任务检查点。 |

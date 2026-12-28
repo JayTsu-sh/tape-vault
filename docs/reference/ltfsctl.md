@@ -38,7 +38,6 @@
 - [ltfsctl fdb drive](#ltfsctl-fdb-drive)
 - [ltfsctl fdb drive show](#ltfsctl-fdb-drive-show)
 - [ltfsctl fdb drive set](#ltfsctl-fdb-drive-set)
-- [ltfsctl fdb init](#ltfsctl-fdb-init)
 - [ltfsctl fdb stat](#ltfsctl-fdb-stat)
 - [ltfsctl fdb list](#ltfsctl-fdb-list)
 - [ltfsctl fdb children](#ltfsctl-fdb-children)
@@ -51,8 +50,10 @@
 - [ltfsctl list](#ltfsctl-list)
 - [ltfsctl cluster](#ltfsctl-cluster)
 - [ltfsctl library](#ltfsctl-library)
+- [ltfsctl library discover](#ltfsctl-library-discover)
+- [ltfsctl library onboard](#ltfsctl-library-onboard)
+- [ltfsctl library onboard-status](#ltfsctl-library-onboard-status)
 - [ltfsctl library shared-ie](#ltfsctl-library-shared-ie)
-- [ltfsctl library native-barrier](#ltfsctl-library-native-barrier)
 - [ltfsctl library list](#ltfsctl-library-list)
 - [ltfsctl library show](#ltfsctl-library-show)
 - [ltfsctl library rescan](#ltfsctl-library-rescan)
@@ -325,7 +326,6 @@ Commands:
   fs        文件、目录和链接变更；先保存逻辑请求，再提交或查询原请求
   control   FDB 持久化管理任务：查询、重试及取消原请求
   drive     FDB 驱动器策略
-  init      从三节点冻结屏障初始化全新空目录；需 fdb 特性，不导入旧目录、不操作磁带
   stat      查询库级命名空间的路径元数据（不读磁带）
   list      按 S3 ListObjectsV2 规则列举池内对象；完整对象键字典序
   children  库级目录的一页直接子项；内部诊断用途
@@ -689,22 +689,6 @@ Options:
   -h, --help                                   Print help
 ```
 
-## ltfsctl fdb init
-
-```text
-从三节点冻结屏障初始化全新空目录；需 fdb 特性，不导入旧目录、不操作磁带
-
-Usage: ltfsctl fdb init [OPTIONS] --cluster-file <CLUSTER_FILE> --namespace <NAMESPACE>
-
-Options:
-      --cluster-file <CLUSTER_FILE>
-  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
-      --namespace <NAMESPACE>                  稳定初始化身份；重复执行必须使用同一 UUID
-  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
-  -h, --help                                   Print help
-```
-
 ## ltfsctl fdb stat
 
 ```text
@@ -906,8 +890,10 @@ Options:
 Usage: ltfsctl --endpoint <ENDPOINTS> library [OPTIONS] <COMMAND>
 
 Commands:
+  discover        跨节点只读发现可见机械手和纳管候选库
+  onboard         显式提交整库在线纳管
+  onboard-status  查询在线纳管状态
   shared-ie       只读查询物理库共享布局、预约和当前库存凭证，需要 -l 序列号
-  native-barrier  从单一物理节点读取已冻结空目录屏障，不写FDB或磁带
   list            列出集群内所有带库
   show            查询一台带库；单库可省略，多库须指定此参数或 --library
   rescan          刷新指定库的设备库存。新扫描省略 --library 时逐库扫描全部配置库
@@ -937,20 +923,17 @@ Options:
   -h, --help                                   Print help
 ```
 
-## ltfsctl library native-barrier
+## ltfsctl library discover
 
-```text
-从单一物理节点读取已冻结空目录屏障，不写FDB或磁带
+`ltfsctl library discover [--json | --jsonpp]` 只读查询可见机械手与纳管候选库。默认表格包含 sysfs 可见路径和探测状态。JSON 的 `candidates` 包含主动探测结果及 FC 路径、PR 和纳管资格。
 
-Usage: ltfsctl library native-barrier [OPTIONS] --challenge <CHALLENGE>
+## ltfsctl library onboard
 
-Options:
-      --challenge <CHALLENGE>
-  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
-  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
-  -h, --help                                   Print help
-```
+`ltfsctl library onboard SERIAL [--name NAME] [--auto-resume]` 按机械手序列号提交整库纳管，控制端口由服务端自动选择。用同一序列号再次提交时，省略的选项沿用首次保存的值。
+
+## ltfsctl library onboard-status
+
+`ltfsctl library onboard-status SERIAL` 只读查询当前纳管阶段、阻塞原因、目录 UUID 和生效 FC 端口。
 
 ## ltfsctl library list
 
@@ -1006,15 +989,20 @@ Options:
 
 ## ltfsctl library release
 
+`ltfsctl library release SERIAL [--force] [--request PATH]` 预览并提交临时交还，保留 FDB 目录。`--force` 跳过交互确认，预览摘要及服务端检查仍生效。`library release --request PATH` 重试保存的原操作。
+
 ```text
 将整座带库交给外部应用，保留驱动器内的磁带
 
-Usage: ltfsctl library release [OPTIONS] --namespace <NAMESPACE> --operation <OPERATION>
+Usage: ltfsctl library release [OPTIONS] [SERIAL]
+
+Arguments:
+  [SERIAL]  机械手序列号。重试时可只指定 --request。
 
 Options:
-      --namespace <NAMESPACE>
+      --force                                  跳过交互确认，仍显示影响并执行服务端准入检查
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
-      --operation <OPERATION>
+      --request <REQUEST>                      保存或重用原交还请求文件
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
@@ -1022,20 +1010,9 @@ Options:
 
 ## ltfsctl library acquire
 
-```text
-外部应用停止使用后，引用交还回执重新取得整座带库
+`ltfsctl library acquire SERIAL [--name NAME] [--auto-resume] [--request PATH]` 按机械手序列号首次纳管或接回整座带库。服务端从 FDB 判定操作，并在接回时核对原交还回执。首次纳管可以设置名称和阻塞后自动续跑。
 
-Usage: ltfsctl library acquire [OPTIONS] --namespace <NAMESPACE> --operation <OPERATION> --release <RELEASE>
-
-Options:
-      --namespace <NAMESPACE>
-  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
-      --operation <OPERATION>
-  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --release <RELEASE>
-      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
-  -h, --help                                   Print help
-```
+`ltfsctl library acquire --request PATH` 读取已保存的请求和原操作 UUID，按原目录及交还回执重试。查询任务使用 `task show TASK_ID`。旧的 `-l SERIAL --namespace NAMESPACE --operation OPERATION --release RELEASE` 调用保持兼容。
 
 ## ltfsctl library handoff-status
 

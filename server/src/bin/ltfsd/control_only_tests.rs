@@ -24,8 +24,6 @@ fn control_only_real_startup_has_no_provider_or_business_files_and_restarts() {
     let root = std::env::temp_dir().join(format!("control-startup-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();
     let config=LibrariesConfig::parse(&serde_json::json!({"default_library":"B","libraries":[{"changer_serial":"B","drive_serials":["D1"]},{"changer_serial":"C","drive_serials":["D2"]}]})).unwrap();
-    let config_path = root.join("config.json");
-    std::fs::write(&config_path, serde_json::to_vec(&config.value()).unwrap()).unwrap();
     std::fs::write(
         root.join("libraries.json"),
         serde_json::to_vec(&config.value()).unwrap(),
@@ -174,8 +172,6 @@ fn control_only_real_startup_has_no_provider_or_business_files_and_restarts() {
             "3=127.0.0.1:2",
             "--data-dir",
             root.to_str().unwrap(),
-            "--libraries-config",
-            config_path.to_str().unwrap(),
             "--tick-ms",
             "20",
         ])
@@ -238,8 +234,6 @@ fn control_only_cli_requires_binding_and_rejects_execution_flags() {
         "127.0.0.1:7000",
         "--data-dir",
         "/tmp/control-cli",
-        "--libraries-config",
-        "/tmp/libs.json",
         "--fdb-cluster-file",
         "/tmp/fdb.cluster",
         "--fdb-control-only",
@@ -253,7 +247,6 @@ fn control_only_cli_requires_binding_and_rejects_execution_flags() {
         "--fdb-owner-readonly",
         "--fdb-owner-writable",
         "--fdb-metadata-readonly",
-        "--expand-libraries-offline",
     ] {
         let mut argv = base.to_vec();
         argv.push(flag);
