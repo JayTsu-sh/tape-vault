@@ -162,12 +162,16 @@ pub(super) struct LiveActiveRoute {
 }
 
 pub(super) fn decode_live_active(bytes: &[u8]) -> Result<LiveActiveRoute> {
-    let (route, floor) = if let Some(raw) = bytes.strip_prefix(b"F") {
+    let (route, floor) = if matches!(bytes.first(), Some(b'F' | b'G')) {
+        let raw = &bytes[1..];
         if raw.len() != ACTIVE_ROUTE_LEN + authority_floor::ReaderFloor::BYTES {
             return Err(CatalogError::Corrupt("活动带库格式兼容性权威长度"));
         }
         let (route, floor) = raw.split_at(ACTIVE_ROUTE_LEN);
-        (route, Some(authority_floor::ReaderFloor::decode(floor)?))
+        (
+            route,
+            Some(authority_floor::ReaderFloor::decode(floor, bytes[0])?),
+        )
     } else {
         (bytes, None)
     };
@@ -431,6 +435,26 @@ pub(super) async fn active_context(
     let owner = active_context_local(tr, serial, live).await?;
     if let Some(floor) = live.floor {
         // Keep the new floor scan out of the ordinary async state size.
+        Box::pin(authority_floor::require_current_scope(
+            tr,
+            live.identity.route.namespace,
+            floor,
+            Some((serial, live)),
+        ))
+        .await?;
+    }
+    Ok(owner)
+}
+
+/// Full management discovery verifies every original mutable scope row,
+/// including for the compact floor. Ordinary routed IO uses active_context.
+pub(super) async fn audit_active_context(
+    tr: &Transaction,
+    serial: &str,
+    live: LiveActiveRoute,
+) -> Result<u64> {
+    let owner = active_context_local(tr, serial, live).await?;
+    if let Some(floor) = live.floor {
         Box::pin(authority_floor::require_library_scope(
             tr,
             live.identity.route.namespace,
@@ -865,6 +889,8 @@ impl ManagedCatalog {
                                         "当前预备路由已有不同的切换来源证明",
                                     ));
                                 }
+                                authority_floor::require_unsealed_scope(&tr, old.route.namespace)
+                                    .await?;
                             }
                             tr.set(&key, &encoded);
                             Ok(true)
@@ -1001,6 +1027,12 @@ impl ManagedCatalog {
                             {
                                 return Ok(PrepareRouteOutcome::Unchanged(route));
                             }
+                            if let Some(route) = current
+                                && !route.namespace.is_nil()
+                            {
+                                authority_floor::require_unsealed_scope(&tr, route.namespace)
+                                    .await?;
+                            }
                             let revision = current
                                 .map_or(Some(1), |route| route.revision.checked_add(1))
                                 .ok_or(CatalogError::Corrupt("预备带库路由修订号溢出"))?;
@@ -1050,6 +1082,7 @@ impl ManagedCatalog {
                             if current.revision != expected_revision {
                                 return Ok(ForgetRouteOutcome::RevisionConflict(current));
                             }
+                            authority_floor::require_unsealed_scope(&tr, current.namespace).await?;
                             let revision = current
                                 .revision
                                 .checked_add(1)

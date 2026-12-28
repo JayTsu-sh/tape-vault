@@ -132,6 +132,7 @@ pub(super) async fn require_sealed_ready(tr: &Transaction, namespace: Uuid) -> R
     {
         return Err(CatalogError::Incomplete);
     }
+    super::authority_floor::require_unsealed_scope(tr, namespace).await?;
     let proof = tr
         .get(&projection_key(namespace), false)
         .await?
@@ -177,6 +178,7 @@ async fn require_verified_copy_fence(tr: &Transaction, namespace: Uuid) -> Resul
     {
         return Err(CatalogError::Incomplete);
     }
+    super::authority_floor::require_unsealed_scope(tr, namespace).await?;
     let manifest = tr
         .get(&staged_import::manifest_key(namespace), false)
         .await?

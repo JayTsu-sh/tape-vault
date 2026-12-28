@@ -81,6 +81,7 @@ async fn purge_page(tr: &Transaction, namespace: Uuid, limit: usize) -> Result<P
     {
         return Err(CatalogError::Invalid("只能清理显式废弃的导入候选"));
     }
+    authority_floor::require_unsealed_scope(tr, namespace).await?;
     if requests::has_namespace_holds(tr, namespace).await? {
         return Err(CatalogError::Invalid(
             "候选仍有待处理请求或保留引用，禁止清理",
@@ -148,6 +149,11 @@ impl ManagedCatalog {
                         Ok(Err(CatalogError::Invalid("不能废弃已开放的命名空间")))
                     }
                     Ok(Some(_)) => {
+                        if let Err(error) =
+                            authority_floor::require_unsealed_scope(&tr, namespace).await
+                        {
+                            return requests::retry_result(Err(error));
+                        }
                         match requests::has_namespace_holds(&tr, namespace).await {
                             Ok(false) => {}
                             Ok(true) => {

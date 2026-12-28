@@ -813,6 +813,11 @@ impl ManagedCatalog {
                             {
                                 return Ok(Err(CatalogError::Corrupt("受管命名空间缺少根记录")));
                             }
+                            if let Err(error) =
+                                authority_floor::require_unsealed_scope(&tr, namespace).await
+                            {
+                                return requests::retry_result(Err(error));
+                            }
                             // Do not bless orphan records as current-layout
                             // data merely by creating a new namespace header.
                             for &kind in cleanup::NAMESPACE_ROWS {
@@ -878,6 +883,11 @@ impl ManagedCatalog {
                     };
                     match decode_namespace_state(&state) {
                         Ok(NamespaceState::Verified) => {
+                            if let Err(error) =
+                                authority_floor::require_unsealed_scope(&tr, namespace).await
+                            {
+                                return requests::retry_result(Err(error));
+                            }
                             tr.set(&state_key, &[NamespaceState::Ready as u8]);
                             Ok(Ok(true))
                         }
@@ -2219,10 +2229,11 @@ fn decode_namespace_state(bytes: &[u8]) -> Result<NamespaceState> {
 fn decode_namespace_authority(
     bytes: &[u8],
 ) -> Result<(NamespaceState, Option<authority_floor::ReaderFloor>)> {
-    if let Some(payload) = bytes.strip_prefix(b"F\x07") {
+    if matches!(bytes, [b'F' | b'G', 7, ..]) {
+        let payload = &bytes[2..];
         return Ok((
             NamespaceState::Active,
-            Some(authority_floor::ReaderFloor::decode(payload)?),
+            Some(authority_floor::ReaderFloor::decode(payload, bytes[0])?),
         ));
     }
     let state = decode_legacy_namespace_state(bytes)?;

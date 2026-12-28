@@ -684,6 +684,11 @@ impl ManagedCatalog {
                 };
                 let progress_key = progress_key(namespace);
                 if state == NamespaceState::Building {
+                    if let Err(error) =
+                        authority_floor::require_unsealed_scope(&tr, namespace).await
+                    {
+                        return requests::retry_result(Err(error));
+                    }
                     tr.set(&state_key, &[NamespaceState::Verifying as u8]);
                     tr.set(&proof_key(namespace, Uuid::nil()), &0u16.to_be_bytes());
                     tr.set(
@@ -793,6 +798,9 @@ impl ManagedCatalog {
                         | NamespaceState::Discarded
                 ) {
                     return Ok(Ok(NamespaceVerificationOutcome::NotVerifying));
+                }
+                if let Err(error) = authority_floor::require_unsealed_scope(&tr, namespace).await {
+                    return requests::retry_result(Err(error));
                 }
                 let progress_key = progress_key(namespace);
                 let bytes = tr.get(&progress_key, false).await?;

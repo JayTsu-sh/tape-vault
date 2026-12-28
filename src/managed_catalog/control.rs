@@ -1028,6 +1028,11 @@ impl ManagedCatalog {
                     if let Err(error) = require_control_building_or_ready(&tr, namespace).await {
                         return Ok(Err(error));
                     }
+                    if let Err(error) =
+                        authority_floor::require_unsealed_scope(&tr, namespace).await
+                    {
+                        return requests::retry_result(Err(error));
+                    }
                     match tr.get(&record, false).await? {
                         Some(value) if value.is_empty() => Ok(Ok(ControlOutcome::AlreadyExists)),
                         Some(_) => Ok(Err(CatalogError::Corrupt("物理带库归属记录"))),

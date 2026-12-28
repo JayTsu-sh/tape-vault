@@ -549,6 +549,9 @@ where
     if start_point(namespace_key(input.namespace)).await?.is_some() {
         return Ok(Some("目标 namespace 已被占用".into()));
     }
+    if start_scan(authority_floor::compact_scope_prefix(input.namespace)).await? {
+        return Ok(Some("目标 namespace 已封存格式兼容性范围".into()));
+    }
     for kinds in cleanup::NAMESPACE_ROWS.chunks(ONBOARD_READ_BATCH_SIZE) {
         let prefixes: Vec<_> = kinds
             .iter()
@@ -1604,8 +1607,12 @@ impl ManagedCatalog {
                                     ));
                                 }
                                 if live.floor.is_some() {
-                                    routing::active_context(&tr, &library.changer_serial, live)
-                                        .await?;
+                                    routing::audit_active_context(
+                                        &tr,
+                                        &library.changer_serial,
+                                        live,
+                                    )
+                                    .await?;
                                 }
                                 out.push((library, live.identity));
                             }
@@ -2670,6 +2677,7 @@ impl ManagedCatalog {
                             if tr.get(&namespace_key(namespace), false).await?.is_some() {
                                 return Err(CatalogError::Invalid("初始化要求未使用的 namespace"));
                             }
+                            authority_floor::require_unsealed_scope(&tr, namespace).await?;
                             for &kind in cleanup::NAMESPACE_ROWS {
                                 let mut prefix = key(kind);
                                 prefix.extend_from_slice(namespace.as_bytes());
