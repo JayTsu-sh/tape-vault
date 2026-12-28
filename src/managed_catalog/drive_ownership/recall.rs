@@ -1976,6 +1976,11 @@ impl ManagedCatalog {
                 requests::retry_result(
                     async {
                         let ns = read_namespace(&tr, serial, route).await?;
+                        if request.write.is_none() {
+                            ReadWaiters::exits(ns, serial)
+                                .require_open(&tr, request.id)
+                                .await?;
+                        }
                         let current_recall = pending(&tr, ns, serial).await?;
                         if let Some(turn) = prior_read_turn.filter(|_| request.write.is_none()) {
                             let rejected = |recall: &DriveRecall| {
@@ -2762,22 +2767,28 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = read_namespace(&tr, serial, route).await?;
+                        // Exit is cleanup and needs the original route, even while
+                        // foreground reads are blocked by library maintenance.
+                        let ns =
+                            routing::require_expected_active_namespace(&tr, serial, Some(route))
+                                .await?;
+                        ReadWaiters::exits(ns, serial)
+                            .record_exit(&tr, waiter)
+                            .await?;
                         if let Some((pool, volume)) = queued {
                             turns::release(&tr, ns, serial, pool, volume, waiter).await?;
                         }
-                        let Some(id) = recall else {
+                        let Some(recall) = pending(&tr, ns, serial).await?.filter(|r| {
+                            r.write.is_none()
+                                && (recall == Some(r.id) || queued == Some((r.pool, r.volume)))
+                        }) else {
                             return Ok(());
                         };
-                        let Some(recall) = pending(&tr, ns, serial)
-                            .await?
-                            .filter(|r| r.id == id && r.write.is_none())
-                        else {
-                            return Ok(());
-                        };
-                        let waiters = ReadWaiters::new(ns, serial, id);
-                        waiters.remove(&tr, waiter).await?;
-                        if recall.unstarted() && waiters.has_live(&tr).await? == Some(false) {
+                        let waiters = ReadWaiters::new(ns, serial, recall.id);
+                        if waiters.remove(&tr, waiter).await?
+                            && recall.unstarted()
+                            && waiters.has_live(&tr).await? == Some(false)
+                        {
                             clear_recall(&tr, ns, serial, &recall);
                         }
                         Ok(())

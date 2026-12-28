@@ -197,8 +197,7 @@ pub(super) async fn release(
         return Ok(());
     };
     let waiters = ReadWaiters::queued(ns, serial, pool, volume);
-    waiters.remove(tr, waiter).await?;
-    if waiters.has_live(tr).await? == Some(false) {
+    if waiters.remove(tr, waiter).await? && waiters.has_live(tr).await? == Some(false) {
         turns.reads.remove(index);
         waiters.clear(tr);
         turns.save(tr, &key)?;

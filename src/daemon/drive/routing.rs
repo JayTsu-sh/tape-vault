@@ -40,10 +40,9 @@ impl Drop for ReadRecallWaiter<'_, '_, '_> {
         let route = self.routing.route;
         let waiter = self.waiter;
         let scope = (self.pool, self.volume);
-        let recall = self.recall;
         runtime.spawn(async move {
             if let Err(error) = catalog
-                .release_read_waiter(&serial, route, waiter, Some(scope), recall)
+                .release_read_waiter(&serial, route, waiter, Some(scope), None)
                 .await
             {
                 log::debug!("冷读等待者 {waiter} 退出确认失败，由等待记录到期收尾：{error}");

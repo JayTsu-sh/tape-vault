@@ -24,6 +24,29 @@ impl ReadWaiters {
         Self(key)
     }
 
+    pub(super) fn exits(ns: Uuid, serial: &str) -> Self {
+        let mut key = [PREFIX, b"drive-recall-read-exits/1/", ns.as_bytes()].concat();
+        append_component(&mut key, serial.as_bytes());
+        Self(key)
+    }
+
+    pub(super) async fn require_open(&self, tr: &Transaction, waiter: Uuid) -> Result<()> {
+        // A normal point read makes an in-flight registration conflict with exit.
+        if let Some(expires) = self.expiration(tr, &self.waiter(waiter)).await?
+            && expires > tr.get_read_version().await?
+        {
+            return Err(CatalogError::Invalid("冷读请求已退出"));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn record_exit(&self, tr: &Transaction, waiter: Uuid) -> Result<()> {
+        self.prune_expired(tr).await?;
+        self.renew_lease(tr, waiter, tr.get_read_version().await?)
+            .await?;
+        Ok(())
+    }
+
     pub(super) fn track(&self, tr: &Transaction) {
         tr.set(&self.0, b"");
     }
@@ -102,13 +125,14 @@ impl ReadWaiters {
         Ok(())
     }
 
-    pub(super) async fn remove(&self, tr: &Transaction, waiter: Uuid) -> Result<()> {
+    pub(super) async fn remove(&self, tr: &Transaction, waiter: Uuid) -> Result<bool> {
         let key = self.waiter(waiter);
-        if let Some(expires) = self.expiration(tr, &key).await? {
-            tr.clear(&self.lease(waiter, expires));
-            tr.clear(&key);
-        }
-        Ok(())
+        let Some(expires) = self.expiration(tr, &key).await? else {
+            return Ok(false);
+        };
+        tr.clear(&self.lease(waiter, expires));
+        tr.clear(&key);
+        Ok(true)
     }
 
     pub(super) fn clear(&self, tr: &Transaction) {
@@ -207,6 +231,151 @@ impl ManagedCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "需要独立 FDB_TEST_CLUSTER，不访问设备"]
+    async fn read_exit_conflicts_with_late_queue_registration() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let (serial, route, active) = catalog.seed_waiting_read_recall_for_test().await;
+        let ns = route.route.namespace;
+        let request = RecallRequest {
+            id: Uuid::new_v4(),
+            pool: active.pool,
+            volume: Uuid::new_v4(),
+            timeout: Duration::from_secs(600),
+            yield_after: None,
+            write: None,
+        };
+        // Freeze registration after reading the request's exit record, before commit.
+        let registration = catalog.db.create_trx().unwrap();
+        ReadWaiters::exits(ns, &serial)
+            .require_open(&registration, request.id)
+            .await
+            .unwrap();
+        turns::wait(&registration, ns, &serial, &request)
+            .await
+            .unwrap();
+        catalog
+            .release_read_waiter(
+                &serial,
+                route,
+                request.id,
+                Some((request.pool, request.volume)),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            registration.commit().await.is_err(),
+            "a canceled waiter must not commit"
+        );
+        assert!(
+            !turns::contains(
+                &catalog.db.create_trx().unwrap(),
+                ns,
+                &serial,
+                request.pool,
+                request.volume
+            )
+            .await
+            .unwrap()
+        );
+
+        let error = catalog
+            .request_drive_recall(&serial, route, &request, &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.domain(),
+            CatalogError::Invalid("冷读请求已退出")
+        ));
+        let fresh = RecallRequest {
+            id: Uuid::new_v4(),
+            ..request
+        };
+        assert_eq!(
+            catalog
+                .request_drive_recall(&serial, route, &fresh, &[])
+                .await
+                .unwrap(),
+            Some(active)
+        );
+        assert!(
+            turns::contains(
+                &catalog.db.create_trx().unwrap(),
+                ns,
+                &serial,
+                fresh.pool,
+                fresh.volume
+            )
+            .await
+            .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "需要独立 FDB_TEST_CLUSTER，不访问设备"]
+    async fn read_exit_finds_committed_waiter_without_recall_reply() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let (serial, route, active) = catalog.seed_waiting_read_recall_for_test().await;
+        let request = RecallRequest {
+            id: Uuid::new_v4(),
+            pool: active.pool,
+            volume: active.volume,
+            timeout: Duration::from_secs(600),
+            yield_after: None,
+            write: None,
+        };
+        let scope = Some((request.pool, request.volume));
+        let second = RecallRequest {
+            id: Uuid::new_v4(),
+            write: None,
+            ..request
+        };
+        for reader in [&request, &second] {
+            assert_eq!(
+                catalog
+                    .request_drive_recall(&serial, route, reader, &[])
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(&active)
+            );
+        }
+        // Model a committed registration whose reply was never observed by the ingress.
+        // A late exit from another request sharing the same volume must leave both intact.
+        catalog
+            .release_read_waiter(&serial, route, Uuid::new_v4(), scope, None)
+            .await
+            .unwrap();
+        catalog
+            .release_read_waiter(&serial, route, request.id, scope, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            catalog
+                .pending_drive_recall(&serial, route)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&active)
+        );
+        catalog
+            .release_read_waiter(&serial, route, second.id, scope, None)
+            .await
+            .unwrap();
+        assert!(
+            catalog
+                .pending_drive_recall(&serial, route)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     #[ignore = "需要独立 FDB_TEST_CLUSTER，不访问设备"]
