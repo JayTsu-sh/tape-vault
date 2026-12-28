@@ -1500,6 +1500,16 @@ impl Worker {
                             });
                         }
                     }
+                    Err(error) if reservation::ownership_lost(&error) => {
+                        if let Some((a, permit)) = active.take().zip(permission.as_deref()) {
+                            permit.close(a.claim.round);
+                            runtime.block_on(self.clear_onboard_proof(&a));
+                            self.event(ExecEvent::Lost {
+                                round: a.claim.round,
+                                reason: error.to_string(),
+                            });
+                        }
+                    }
                     Err(error) => {
                         log::debug!("带库 {} 机械手交还等待核验：{error}", self.control.serial)
                     }
@@ -1912,27 +1922,33 @@ mod onboard_tests {
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟机械手与驱动器"]
     async fn successor_settles_original_recall_while_library_release_drains() {
-        Box::pin(exercise_release_and_reload(false, false, false)).await;
+        Box::pin(exercise_release_and_reload(false, false, false, false)).await;
+    }
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟机械手与驱动器"]
+    async fn release_proof_with_unknown_device_response_blocks_the_same_claim() {
+        Box::pin(exercise_release_and_reload(false, false, false, true)).await;
     }
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟设备"]
     async fn reload_lost_register_reply_fences_successor_even_without_a_holder() {
-        Box::pin(exercise_release_and_reload(true, false, false)).await;
+        Box::pin(exercise_release_and_reload(true, false, false, false)).await;
     }
     #[tokio::test]
     #[ignore = "隔离 FDB 和模拟设备"]
     async fn reload_lost_authority_after_reserve_cannot_publish() {
-        Box::pin(exercise_release_and_reload(false, true, false)).await;
+        Box::pin(exercise_release_and_reload(false, true, false, false)).await;
     }
     #[tokio::test]
     #[ignore = "隔离 FDB 和模拟机械手，执行中触发 88h 超时"]
     async fn same_node_rechecks_interrupted_recall_without_repeating_move() {
-        Box::pin(exercise_release_and_reload(false, false, true)).await;
+        Box::pin(exercise_release_and_reload(false, false, true, false)).await;
     }
     async fn exercise_release_and_reload(
         register_took_effect: bool,
         lost_after_reserve: bool,
         same_node: bool,
+        release_proof_fault: bool,
     ) {
         use crate::logical_library::{CreateLogicalLibrary, LogicalLibraryResources};
         use crate::managed_catalog::{
@@ -2313,7 +2329,7 @@ mod onboard_tests {
             );
         }
         let open_drive = || Ok(Box::new(devices.drive_as(0, 1)) as Box<dyn ScsiTransport + Send>);
-        if !register_took_effect && !lost_after_reserve {
+        if release_proof_fault {
             use crate::scsi::{
                 cdb::opcode,
                 onboarding_test_fixture::{Fault, FaultAction},
@@ -2342,6 +2358,23 @@ mod onboard_tests {
                     .is_err(),
                 "索引观测失败不能放行设备释放"
             );
+            let before = data_lun.command_log().len();
+            assert!(
+                poll_release(
+                    &worker.control,
+                    &drive,
+                    Some((claim, &data_lun)),
+                    Some(std::env::temp_dir().as_path()),
+                    &open_drive,
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(data_lun.command_log().len(), before);
+            reservation::verify_holder(&data_lun, claim.reservation()).unwrap();
+            return;
+        }
+        if !register_took_effect && !lost_after_reserve {
             assert!(devices.with_cartridge_mut("T002L8", |media| *media = stale));
             assert!(
                 poll_release(
@@ -2381,6 +2414,11 @@ mod onboard_tests {
             .await
             .unwrap()
         );
+        catalog
+            .require_offline_drive_release_drained(&serial, route, release)
+            .await
+            .unwrap();
+        assert!(super::super::executor::require_handoff_released(&data_lun).is_err());
         if !register_took_effect && !lost_after_reserve {
             use crate::managed_catalog::DeviceReleaseWork;
             use crate::scsi::{

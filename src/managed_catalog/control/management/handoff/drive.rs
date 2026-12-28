@@ -2,6 +2,7 @@ use super::*;
 use crate::library_release::{ReleaseBasis, ReleasePreview};
 use crate::managed_catalog::control::replicated_pools;
 use crate::managed_catalog::drive_ownership::{self, Phase, recall};
+use sha2::{Digest, Sha256};
 
 mod acquire;
 mod media;
@@ -15,20 +16,25 @@ fn release_basis_key(ns: Uuid, serial: &str, operation: Uuid) -> Vec<u8> {
     key
 }
 
-async fn release_preview_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<ReleasePreview> {
+async fn release_basis_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<ReleaseBasis> {
+    let connection = tr
+        .get(b"\xff\xff/connection_string", false)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let connection =
+        std::str::from_utf8(&connection).map_err(|_| CatalogError::Corrupt("FDB 集群标识无效"))?;
+    let (cluster, _) = connection
+        .split_once('@')
+        .filter(|(cluster, _)| !cluster.is_empty())
+        .ok_or(CatalogError::Corrupt("FDB 集群标识缺失"))?;
     let previous = read_at(tr, ns, serial, None)
         .await?
         .map(|row| row.operation);
-    let (replica_scope, replicated_pools) =
-        replicated_pools::release_impact_at(tr, ns, serial).await?;
-    Ok(ReleasePreview {
-        serial: serial.to_owned(),
-        basis: ReleaseBasis {
-            namespace: ns,
-            previous,
-            replica_scope,
-        },
-        replicated_pools,
+    Ok(ReleaseBasis {
+        cluster: format!("{:x}", Sha256::digest(cluster)),
+        namespace: ns,
+        previous,
+        replica_scope: replicated_pools::release_revision_at(tr, ns).await?,
     })
 }
 
@@ -52,7 +58,7 @@ struct Activation {
 #[derive(Copy, Clone, Serialize, Deserialize)]
 enum DeviceRelease {
     Waiting(Option<DeviceClaim>),
-    Issued(DeviceClaim),
+    Issued { owner: DeviceClaim, attempt: Uuid },
     Verified,
 }
 
@@ -195,10 +201,14 @@ pub(in crate::managed_catalog) async fn require_device_at(
 }
 
 pub(crate) enum DeviceReleaseWork {
-    InspectInventory(Vec<String>),
+    InspectInventory {
+        drives: Vec<String>,
+        attempt: Uuid,
+    },
     VerifyMedia {
         index: Option<ActiveIndexIdentity>,
         changer: DeviceClaim,
+        attempt: Uuid,
     },
     Release(ReservationKey),
     Observe,
@@ -248,7 +258,30 @@ impl ManagedCatalog {
         if !routing::drive_mode_at(&tr, serial).await? {
             return Err(CatalogError::Invalid("交还需要逐驱动器模式"));
         }
-        release_preview_at(&tr, ns, serial).await
+        let basis = release_basis_at(&tr, ns, serial).await?;
+        drop(tr);
+        let mut pools = std::collections::BTreeMap::new();
+        let mut after = None;
+        loop {
+            let tr = self.db.create_trx()?;
+            let page = replicated_pools::release_impact_page_at(
+                &tr,
+                ns,
+                serial,
+                &basis.replica_scope,
+                after.as_deref(),
+            )
+            .await?;
+            pools.extend(page.items.into_iter().map(|pool| (pool.id, pool)));
+            let Some(next) = page.next else {
+                return Ok(ReleasePreview {
+                    serial: serial.to_owned(),
+                    basis,
+                    replicated_pools: pools.into_values().collect(),
+                });
+            };
+            after = Some(next);
+        }
     }
 
     pub(crate) async fn begin_drive_ha_release(
@@ -307,7 +340,7 @@ impl ManagedCatalog {
                             }
                         }
                         if let Some(expected) = expected
-                            && release_preview_at(&tr, ns, serial).await?.basis != *expected
+                            && release_basis_at(&tr, ns, serial).await? != *expected
                         {
                             return Err(CatalogError::ReleasePreviewChanged);
                         }
@@ -406,6 +439,9 @@ impl ManagedCatalog {
         device: &str,
         claim: Option<DeviceClaim>,
     ) -> Result<Option<(Uuid, DeviceReleaseWork)>> {
+        // A retry inside this FDB call may discover its own committed grant.
+        // The actor has not received it or sent any device commands yet.
+        let attempt = Uuid::new_v4();
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
@@ -435,8 +471,10 @@ impl ManagedCatalog {
                                     row.media_proof_required = true;
                                     save(&tr, &row);
                                 }
-                                if let media::Progress::Pending(work) =
-                                    media::progress_at(&tr, ns, serial, &row, device, claim).await?
+                                if let media::Progress::Pending(work) = media::progress_at(
+                                    &tr, ns, serial, &row, device, claim, attempt,
+                                )
+                                .await?
                                 {
                                     return Ok(work.map(|work| (row.operation, work)));
                                 }
@@ -479,19 +517,25 @@ impl ManagedCatalog {
                             .ok_or(CatalogError::OwnerFenced)?;
                         let work = match *step {
                             DeviceRelease::Waiting(Some(owner)) if claim == Some(owner) => {
-                                *step = DeviceRelease::Issued(owner);
+                                *step = DeviceRelease::Issued { owner, attempt };
                                 write(&tr, &key, &drain)?;
                                 DeviceReleaseWork::Release(owner.reservation())
                             }
                             DeviceRelease::Waiting(None) => DeviceReleaseWork::Observe,
+                            DeviceRelease::Issued {
+                                owner,
+                                attempt: saved,
+                            } if claim == Some(owner) && saved == attempt => {
+                                DeviceReleaseWork::Release(owner.reservation())
+                            }
                             // Only this actor knows that its original PR command
                             // returned. A different actor could see the key gone
                             // before the original in-flight command has settled.
-                            DeviceRelease::Issued(owner) if claim == Some(owner) => {
+                            DeviceRelease::Issued { owner, .. } if claim == Some(owner) => {
                                 DeviceReleaseWork::Observe
                             }
                             DeviceRelease::Waiting(Some(_))
-                            | DeviceRelease::Issued(_)
+                            | DeviceRelease::Issued { .. }
                             | DeviceRelease::Verified => {
                                 return Ok(None);
                             }
@@ -548,8 +592,16 @@ impl ManagedCatalog {
                             require_drained_at(&tr, ns, serial).await?;
                             row.phase = LibraryHandoffPhase::Released;
                             row.detail = None;
-                            save(&tr, &row);
+                        } else {
+                            let verified = drain
+                                .steps
+                                .values()
+                                .filter(|step| matches!(step, DeviceRelease::Verified))
+                                .count();
+                            row.detail =
+                                Some(format!("已核验设备释放 {verified}/{}", drain.steps.len()));
                         }
+                        save(&tr, &row);
                         Ok(())
                     }
                     .await,
@@ -574,7 +626,7 @@ impl ManagedCatalog {
             return Err(CatalogError::OwnerFenced);
         }
         media::require_sealed_at(&tr, ns, serial, &row).await?;
-        require_issued_drain_at(&tr, ns, serial, &row).await
+        require_sealed_drain_at(&tr, ns, serial, &row).await
     }
 
     pub(crate) async fn complete_offline_drive_release(
@@ -609,7 +661,7 @@ impl ManagedCatalog {
                         }
                         require_drained_at(&tr, ns, serial).await?;
                         media::require_sealed_at(&tr, ns, serial, original).await?;
-                        require_issued_drain_at(&tr, ns, serial, original).await?;
+                        require_sealed_drain_at(&tr, ns, serial, original).await?;
                         let drain = Drain {
                             operation: original.operation,
                             steps: observed
@@ -637,7 +689,7 @@ fn require_drain_identity(drain: &Drain, row: &LibraryHandoff) -> Result<()> {
     Ok(())
 }
 
-async fn require_issued_drain_at(
+async fn require_sealed_drain_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
@@ -646,13 +698,5 @@ async fn require_issued_drain_at(
     let drain = load::<Drain>(tr, &drain_key(ns, serial))
         .await?
         .ok_or(CatalogError::Incomplete)?;
-    require_drain_identity(&drain, row)?;
-    if drain
-        .steps
-        .values()
-        .any(|step| matches!(step, DeviceRelease::Waiting(Some(_))))
-    {
-        return Err(CatalogError::Incomplete);
-    }
-    Ok(())
+    require_drain_identity(&drain, row)
 }

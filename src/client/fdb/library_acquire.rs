@@ -10,6 +10,14 @@ fn unsupported(response: &Response) -> bool {
     response.status == 404 && response.body.is_empty()
 }
 
+fn refused_before_dispatch(response: &Response) -> bool {
+    response.status == 503
+        && matches!(
+            response.json()["error"].as_str(),
+            Some("acquisition_writer_unavailable" | "discovery_busy")
+        )
+}
+
 impl PreparedLibraryAcquire {
     pub fn save_new(&self, path: &Path) -> Result<()> {
         self.validate().map_err(invalid)?;
@@ -67,24 +75,24 @@ impl FdbClient {
                 path.display()
             ))
         };
+        let possibly_dispatched = std::cell::Cell::new(false);
         let response = self.retry_request_tracking(
             "PUT",
             &route(&request.serial)?,
             Some(&body),
             &[("Content-Type", "application/json")],
             |response| !unsupported(response),
-            |response| response.status == 503,
+            |response| {
+                if !refused_before_dispatch(response) {
+                    possibly_dispatched.set(true);
+                }
+                true
+            },
             || Err(indeterminate()),
         );
         let response = match response {
             Ok(response) if response.status < 500 && response.status != 408 => response,
-            Ok(response)
-                if response.status == 503
-                    && matches!(
-                        response.json()["error"].as_str(),
-                        Some("acquisition_writer_unavailable" | "discovery_busy")
-                    ) =>
-            {
+            Ok(response) if refused_before_dispatch(&response) && !possibly_dispatched.get() => {
                 return Err(rejected(response));
             }
             Ok(_)

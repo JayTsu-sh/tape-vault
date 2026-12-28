@@ -768,6 +768,20 @@ fn library_tasks_read_original_receipts_without_device_ownership() {
                 .preview_drive_ha_release(&serial, route)
                 .await
                 .unwrap();
+            let mut other_cluster = preview.basis.clone();
+            other_cluster.cluster = "00".repeat(32);
+            assert_ne!(preview.basis.cluster, other_cluster.cluster);
+            assert!(matches!(
+                catalog
+                    .begin_drive_ha_release_with_preview(
+                        &serial,
+                        route,
+                        operation,
+                        Some(&other_cluster),
+                    )
+                    .await,
+                Err(crate::managed_catalog::CatalogError::ReleasePreviewChanged)
+            ));
             for _ in 0..2 {
                 let receipt = catalog
                     .begin_drive_ha_release_with_preview(

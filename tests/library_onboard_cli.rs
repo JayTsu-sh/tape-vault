@@ -575,12 +575,50 @@ fn unified_acquire_prepares_once_and_replays_the_saved_request() {
 }
 
 #[test]
+fn acquire_distinguishes_an_explicit_refusal_from_an_unknown_result() {
+    use std::time::Duration;
+    use tape_rs::client::{ClientError, fdb::FdbClient};
+    use tape_rs::library_acquire::{AcquireTarget, PreparedLibraryAcquire};
+
+    let request = PreparedLibraryAcquire {
+        serial: "IBM-01".into(),
+        operation: Uuid::new_v4(),
+        target: AcquireTarget::Initial { previous: None },
+        name: None,
+        auto_resume: None,
+    };
+    let path = std::path::Path::new("acquire.json");
+    let refusal = json!({"error":"acquisition_writer_unavailable"}).to_string();
+    let (endpoint, _, server) = serve_sequence(vec![(503, refusal.clone())]);
+    let client = FdbClient::new([endpoint])
+        .unwrap()
+        .with_timeouts(Duration::ZERO, Duration::from_secs(2));
+    assert!(matches!(
+        client.submit_library_acquire(&request, path),
+        Err(ClientError::Rejected { status: 503, body }) if body == refusal
+    ));
+    server.join().unwrap();
+
+    let (unknown, _, first) = serve_sequence(vec![(503, String::new())]);
+    let (unavailable, _, second) = serve_sequence(vec![(503, refusal)]);
+    let client = FdbClient::new([unknown, unavailable])
+        .unwrap()
+        .with_timeouts(Duration::ZERO, Duration::from_secs(2));
+    assert!(matches!(
+        client.submit_library_acquire(&request, path),
+        Err(ClientError::Indeterminate(_))
+    ));
+    first.join().unwrap();
+    second.join().unwrap();
+}
+
+#[test]
 fn release_force_still_displays_replica_impact_and_preserves_busy_rejection() {
     let dir = std::env::temp_dir().join(format!("tape-295-release-{}", Uuid::new_v4()));
     std::fs::create_dir(&dir).unwrap();
     let request_file = dir.join("release.json");
     let namespace = Uuid::new_v4();
-    let basis = json!({"namespace":namespace,"previous":null,"replica_scope":"00".repeat(32)});
+    let basis = json!({"cluster":"11".repeat(32),"namespace":namespace,"previous":null,"replica_scope":"00".repeat(32)});
     let preview = json!({"serial":"IBM-01","basis":basis,"replicated_pools":[{
         "id":Uuid::new_v4(),"name":"archive-dual","local_members":["primary"],
         "other_libraries":["IBM-02"]

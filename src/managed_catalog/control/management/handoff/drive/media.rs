@@ -32,6 +32,32 @@ struct Scope {
     slots: BTreeMap<String, Slot>,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+struct ProofAttempt {
+    claim: DeviceClaim,
+    id: Uuid,
+}
+
+fn proof_attempt_key(ns: Uuid, serial: &str, operation: Uuid, device: &str) -> Vec<u8> {
+    let mut key = library_prefix(ns, serial, b'E');
+    key.push(b'j');
+    key.extend_from_slice(operation.as_bytes());
+    append_component(&mut key, device.as_bytes());
+    key
+}
+
+async fn begin_proof_at(tr: &Transaction, key: &[u8], attempt: ProofAttempt) -> Result<()> {
+    if let Some(original) = load::<ProofAttempt>(tr, key).await?
+        && original.claim == attempt.claim
+        && original.id != attempt.id
+    {
+        return Err(CatalogError::LibraryHandoffBusy(vec![original.id]));
+    }
+    // The caller already checked the settled device claim. A newer settled
+    // claim can replace the old attempt after the normal ownership fence.
+    write(tr, key, &attempt)
+}
+
 fn key(ns: Uuid, serial: &str, operation: Uuid) -> Vec<u8> {
     let mut key = library_prefix(ns, serial, b'E');
     key.push(b'i');
@@ -103,20 +129,29 @@ pub(super) async fn progress_at(
     row: &LibraryHandoff,
     device: &str,
     claim: Option<DeviceClaim>,
+    attempt: Uuid,
 ) -> Result<Progress> {
     let changer = recall::settled_release_claim(tr, ns, serial).await?;
     let scope = load::<Scope>(tr, &key(ns, serial, row.operation)).await?;
     if scope.as_ref().map(|scope| scope.changer) != changer || scope.is_none() {
-        let work = (device == serial && claim.is_some() && claim == changer).then(|| {
-            DeviceReleaseWork::InspectInventory(
-                row.devices
-                    .iter()
-                    .filter(|id| *id != serial)
-                    .cloned()
-                    .collect(),
+        if let Some(claim) = claim.filter(|claim| device == serial && Some(*claim) == changer) {
+            begin_proof_at(
+                tr,
+                &proof_attempt_key(ns, serial, row.operation, device),
+                ProofAttempt { claim, id: attempt },
             )
-        });
-        return Ok(Progress::Pending(work));
+            .await?;
+            let drives = row
+                .devices
+                .iter()
+                .filter(|id| *id != serial)
+                .cloned()
+                .collect();
+            return Ok(Progress::Pending(Some(
+                DeviceReleaseWork::InspectInventory { drives, attempt },
+            )));
+        }
+        return Ok(Progress::Pending(None));
     }
     let scope = scope.expect("checked range");
     if !row
@@ -160,9 +195,19 @@ pub(super) async fn progress_at(
         }
         complete = false;
         if drive == device && claim == Some(current) {
+            begin_proof_at(
+                tr,
+                &proof_attempt_key(ns, serial, row.operation, device),
+                ProofAttempt {
+                    claim: current,
+                    id: attempt,
+                },
+            )
+            .await?;
             work = Some(DeviceReleaseWork::VerifyMedia {
                 index: target,
                 changer: scope.changer,
+                attempt,
             });
         }
     }
@@ -277,6 +322,36 @@ pub(in crate::managed_catalog) async fn release_loaded_index_at(
 }
 
 impl ManagedCatalog {
+    pub(crate) async fn finish_release_proof_attempt(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        operation: Uuid,
+        device: &str,
+        claim: DeviceClaim,
+        attempt: Uuid,
+    ) -> Result<()> {
+        let key = proof_attempt_key(route.route.namespace, serial, operation, device);
+        self.db
+            .run(|tr, _| {
+                let key = &key;
+                async move {
+                    requests::retry_result(
+                        async {
+                            if load::<ProofAttempt>(&tr, key).await?
+                                == Some(ProofAttempt { claim, id: attempt })
+                            {
+                                tr.clear(key);
+                            }
+                            Ok(())
+                        }
+                        .await,
+                    )
+                }
+            })
+            .await?
+    }
+
     pub(crate) async fn release_media_needs_checkpoint(
         &self,
         serial: &str,
@@ -302,7 +377,7 @@ impl ManagedCatalog {
             .is_some())
     }
 
-    pub(crate) async fn record_release_media_blocker(
+    pub(crate) async fn record_release_blocker(
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
@@ -313,7 +388,14 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let (_, mut row) = active_at(&tr, serial, route, operation).await?;
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        let mut row = read_at(&tr, ns, serial, None)
+                            .await?
+                            .filter(|row| {
+                                row.operation == operation
+                                    && row.phase == LibraryHandoffPhase::Releasing
+                            })
+                            .ok_or(CatalogError::OwnerFenced)?;
                         if row.detail.as_deref() != Some(detail) {
                             row.detail = Some(detail.to_owned());
                             save(&tr, &row);
@@ -465,7 +547,7 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let (ns, _) = active_at(&tr, serial, route, operation).await?;
+                        let (ns, mut row) = active_at(&tr, serial, route, operation).await?;
                         let key = key(ns, serial, operation);
                         let mut scope = load::<Scope>(&tr, &key)
                             .await?
@@ -501,7 +583,18 @@ impl ManagedCatalog {
                                 bytes
                             }),
                         });
-                        write(&tr, &key, &scope)
+                        write(&tr, &key, &scope)?;
+                        let verified = scope
+                            .slots
+                            .values()
+                            .filter(|slot| slot.proof.is_some())
+                            .count();
+                        row.detail = Some(format!(
+                            "已取得驱动器介质证明 {verified}/{}，封存前仍需复核当前执行权",
+                            scope.slots.len()
+                        ));
+                        save(&tr, &row);
+                        Ok(())
                     }
                     .await,
                 )

@@ -336,6 +336,7 @@ fn guard_read_fault_does_not_prove_supersession() {
         .restore_variable_blocks()
         .unwrap_err();
     assert!(matches!(error, TapeError::OwnershipLost { .. }));
+    assert!(guard.commands_resolved(), "前置核验失败时未发出原设备命令");
     assert!(!is_superseded_round_error(&error, true));
     assert!(is_superseded_round_error(&error, false));
 }
@@ -1544,6 +1545,16 @@ impl Worker {
                             self.event(ExecEvent::Lost {
                                 round: a.claim.round,
                                 reason: "驱动器已确认交还".into(),
+                            });
+                        }
+                    }
+                    Err(error) if reservation::ownership_lost(&error) => {
+                        if let Some((a, permit)) = active.take().zip(permission.as_deref()) {
+                            permit.close(a.claim.round);
+                            runtime.block_on(self.clear_onboard_proof(&a));
+                            self.event(ExecEvent::Lost {
+                                round: a.claim.round,
+                                reason: error.to_string(),
                             });
                         }
                     }

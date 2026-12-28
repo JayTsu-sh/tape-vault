@@ -27,7 +27,13 @@ fn released(devices: &[ManagedDevice], original: &LibraryHandoff) -> Result<Vec<
         return Err(TapeError::NotReady("交还设备身份或作用范围变化".into()));
     }
     for device in devices {
-        require_handoff_released(device.dev.as_ref())?;
+        let status = reservation::read_handoff_status(device.dev.as_ref())?;
+        if status.holder.is_some() || !status.keys.is_empty() {
+            return Err(TapeError::NotReady(format!(
+                "设备 {} 仍有预留或注册",
+                device.serial
+            )));
+        }
     }
     Ok(observed)
 }

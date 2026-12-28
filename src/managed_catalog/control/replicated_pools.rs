@@ -122,36 +122,57 @@ async fn read_at(tr: &Transaction, id: Uuid) -> Result<Option<Creation>> {
     Ok(Some(creation))
 }
 
-/// The namespace member index avoids scanning unrelated replicated pools.
-pub(in crate::managed_catalog::control) async fn release_impact_at(
+fn release_revision_key(ns: Uuid) -> Vec<u8> {
+    let mut key = domain(b'v');
+    key.extend_from_slice(ns.as_bytes());
+    key
+}
+
+fn save_creation(tr: &Transaction, creation: &Creation) -> Result<()> {
+    let raw = encode(creation)?;
+    let revision = Uuid::new_v4();
+    tr.set(&task_key(creation.input.id, b'i'), &raw);
+    for member in &creation.input.members {
+        tr.set(&release_revision_key(member.namespace), revision.as_bytes());
+    }
+    Ok(())
+}
+
+pub(in crate::managed_catalog::control) async fn release_revision_at(
+    tr: &Transaction,
+    ns: Uuid,
+) -> Result<String> {
+    let revision = tr
+        .get(&release_revision_key(ns), false)
+        .await?
+        .as_deref()
+        .map(uuid_from)
+        .transpose()?
+        .unwrap_or(Uuid::nil());
+    Ok(format!("{:x}", Sha256::digest(revision.as_bytes())))
+}
+
+/// Each page uses a fresh transaction pinned to the preview's catalog revision.
+pub(in crate::managed_catalog::control) async fn release_impact_page_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
-) -> Result<(String, Vec<crate::library_release::ReleaseReplicaImpact>)> {
+    revision: &str,
+    after: Option<&[u8]>,
+) -> Result<Page<crate::library_release::ReleaseReplicaImpact>> {
     use crate::library_release::ReleaseReplicaImpact;
+    if release_revision_at(tr, ns).await? != revision {
+        return Err(CatalogError::ReleasePreviewChanged);
+    }
     let mut prefix = domain(b'm');
     prefix.extend_from_slice(ns.as_bytes());
-    let mut after = None;
-    let mut parents = BTreeMap::<Uuid, BTreeSet<Uuid>>::new();
-    loop {
-        let page = read_page(tr, &prefix, after.as_deref(), 64, false).await?;
-        for (key, raw) in page.items {
-            if key.len() != prefix.len() + 16 {
-                return Err(CatalogError::Corrupt("多副本池成员索引键无效"));
-            }
-            parents
-                .entry(uuid_from(&raw)?)
-                .or_default()
-                .insert(uuid_from(&key[prefix.len()..])?);
-        }
-        after = page.next;
-        if after.is_none() {
-            break;
-        }
+    let page = read_page(tr, &prefix, after, 16, false).await?;
+    let mut parents = BTreeMap::<Uuid, Vec<Uuid>>::new();
+    for (key, raw) in page.items {
+        let member = uuid_from(&key[prefix.len()..])?;
+        parents.entry(uuid_from(&raw)?).or_default().push(member);
     }
-
-    let mut fingerprint = Sha256::new();
-    let mut impact = Vec::new();
+    let mut items = Vec::with_capacity(parents.len());
     for (id, members) in parents {
         let creation = read_at(tr, id).await?.ok_or(CatalogError::Incomplete)?;
         let local = creation
@@ -160,17 +181,14 @@ pub(in crate::managed_catalog::control) async fn release_impact_at(
             .iter()
             .filter(|member| member.namespace == ns && member.library_serial == serial)
             .collect::<Vec<_>>();
-        if members.iter().any(|id| {
-            !creation
-                .input
-                .members
-                .iter()
-                .any(|member| member.namespace == ns && member.pool_id == *id)
-        }) || local
+        if members
             .iter()
-            .any(|member| !members.contains(&member.pool_id))
+            .any(|id| !local.iter().any(|member| member.pool_id == *id))
         {
             return Err(CatalogError::Corrupt("多副本池成员索引与原请求不符"));
+        }
+        for member in &local {
+            require_member(tr, id, member).await?;
         }
         let other_libraries = creation
             .input
@@ -179,15 +197,10 @@ pub(in crate::managed_catalog::control) async fn release_impact_at(
             .filter(|member| member.library_serial != serial)
             .map(|member| member.library_serial.clone())
             .collect::<BTreeSet<_>>();
-        if local.is_empty() || other_libraries.is_empty() || creation.failed {
+        if other_libraries.is_empty() || creation.failed {
             continue;
         }
-        // The current policy requires all original members for a new archive.
-        // The parent record binds the member set and publication state.
-        let encoded = encode(&creation)?;
-        fingerprint.update((encoded.len() as u64).to_be_bytes());
-        fingerprint.update(encoded);
-        impact.push(ReleaseReplicaImpact {
+        items.push(ReleaseReplicaImpact {
             id,
             name: creation.input.name,
             local_members: local
@@ -197,7 +210,10 @@ pub(in crate::managed_catalog::control) async fn release_impact_at(
             other_libraries: other_libraries.into_iter().collect(),
         });
     }
-    Ok((files::hex(&fingerprint.finalize().into()), impact))
+    Ok(Page {
+        items,
+        next: page.next,
+    })
 }
 
 pub(in crate::managed_catalog::control) async fn parent_at(
@@ -375,7 +391,7 @@ pub(super) async fn fail_creation_at(tr: &Transaction, id: Uuid) -> Result<()> {
         }
         tr.clear(&key);
         creation.failed = true;
-        tr.set(&task_key(id, b'i'), &encode(&creation)?);
+        save_creation(tr, &creation)?;
     }
     Ok(())
 }
@@ -402,7 +418,7 @@ pub(super) async fn try_publish_at(tr: &Transaction, id: Uuid) -> Result<bool> {
         selected_pool::release_replicated_at(tr, member.namespace, member.pool_id, id).await?;
     }
     creation.published = true;
-    tr.set(&task_key(id, b'i'), &encode(&creation)?);
+    save_creation(tr, &creation)?;
     Ok(true)
 }
 
@@ -522,15 +538,15 @@ impl ManagedCatalog {
             );
         }
         tr.set(&name_key(&input.name), input.id.as_bytes());
-        tr.set(
-            &task_key(input.id, b'i'),
-            &encode(&Creation {
+        save_creation(
+            &tr,
+            &Creation {
                 input,
                 published: true,
                 failed: false,
-            })
-            .unwrap(),
-        );
+            },
+        )
+        .unwrap();
         tr.commit().await.unwrap();
     }
 
@@ -602,7 +618,7 @@ impl ManagedCatalog {
                             failed: false,
                         };
                         tr.set(&name, input.id.as_bytes());
-                        tr.set(&task_key(input.id, b'i'), &encode(&creation)?);
+                        save_creation(&tr, &creation)?;
                         view_at(&tr, &creation, false).await
                     }
                     .await

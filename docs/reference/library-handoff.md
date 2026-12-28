@@ -22,22 +22,18 @@ FDB writer 可以按机械手序列号把一座受管带库交给外部应用。
 
 使用 `ltfsctl -e "$ENDPOINT" library release "$LIBRARY"` 提交临时交还。命令先显示机械手序列号、目录和跨库多副本池影响，并要求重新输入序列号。`--force` 只跳过输入确认，仍显示影响并执行同样的服务端检查。交还忙碌时返回 `409 busy`，不会创建交还任务或停止普通业务。提交返回 `task_id`，通过 `task show TASK_ID` 查看结果。命令会保存原请求，可用 `library release --request PATH` 重试。`library list` 中已交还的带库仍显示，当前状态为 `released`。
 
-用明确的库序列号、当前 FDB namespace 和自己生成并保存的操作 UUID。以下示例假定已在环境中设好 `ENDPOINT`、`LIBRARY`、`NAMESPACE`、`RELEASE` 和 `RELOAD`。
+用 `ENDPOINT` 指定集群入口，用 `LIBRARY` 指定机械手序列号。提交后从响应中读取实际任务号：
 
 ```sh
-ltfsctl -e "$ENDPOINT" -l "$LIBRARY" library release \
-  --namespace "$NAMESPACE" --operation "$RELEASE"
-ltfsctl -e "$ENDPOINT" -l "$LIBRARY" library handoff-status \
-  --namespace "$NAMESPACE" --operation "$RELEASE"
+release=$(ltfsctl -e "$ENDPOINT" library release "$LIBRARY" --request ./release-request.json)
+ltfsctl -e "$ENDPOINT" task show "$(jq -er .task_id <<<"$release")"
 ```
 
 外部应用接手须同时满足原设备交还回执和本次封存装载范围的完整索引同步要求；历史回执缺少 `media_proof_required` 时，只能确认原设备交还状态。成功回执不证明未装载介质的索引状态。外部应用停止操作并注销其设备注册后，再提交加载并查询原加载回执。
 
 ```sh
-ltfsctl -e "$ENDPOINT" -l "$LIBRARY" library acquire \
-  --namespace "$NAMESPACE" --operation "$RELOAD" --release "$RELEASE"
-ltfsctl -e "$ENDPOINT" -l "$LIBRARY" library handoff-status \
-  --namespace "$NAMESPACE" --operation "$RELOAD"
+acquire=$(ltfsctl -e "$ENDPOINT" library acquire "$LIBRARY" --request ./acquire-request.json)
+ltfsctl -e "$ENDPOINT" task show "$(jq -er .task_id <<<"$acquire")"
 ```
 
 ## Rust SDK 和 HTTP
@@ -45,7 +41,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIBRARY" library handoff-status \
 SDK 用 `FdbClient::preview_library_release` 读取预览，用 `FdbClient::submit_library_release` 提交已确认的 `PreparedLibraryRelease`。HTTP 客户端直接执行以下同一流程：
 
 1. `GET /libraries/{serial}/admin/library/release-preview` 返回 `serial`、`basis` 和 `replicated_pools`。客户端用预览展示影响，保留原 `basis` 和自选非零操作 UUID。
-2. `PUT /libraries/{serial}/admin/library/handoffs/{operation}`，设置 `x-tapers-catalog-namespace` 为 `basis.namespace`，提交 `{"action":"release","preview":<原 basis>}`。提交即表示明确确认这份预览。服务端在同一 FDB 事务内核对预览和空闲条件，并在受理时封闭新任务准入。影响或目录有变化时返回 `409 release_preview_changed`。响应丢失后用同一 UUID 和原请求重试，返回原任务回执。
+2. `PUT /libraries/{serial}/admin/library/handoffs/{operation}`，设置 `x-tapers-catalog-namespace` 为 `basis.namespace`，提交 `{"action":"release","preview":<原 basis>}`。提交即表示明确确认这份预览。服务端在同一 FDB 事务内核对预览和空闲条件，并在受理时封闭新任务准入。集群标识、影响或目录有变化时返回 `409 release_preview_changed`。若协调服务器变更导致 FDB 集群连接标识更新，先查询原任务。原任务尚未受理时，重新读取并确认预览。响应丢失后用同一 UUID 和原请求重试，返回原任务回执。
 3. 用回执中的 `task_id` 查询 `GET /admin/library-tasks/{id}`。任务完成后也可用原交还回执检查状态。
 
 旧式无预览请求仅可重试已登记的交还。统一接回入口见 [CLI acquire](ltfsctl.md#ltfsctl-library-acquire)。
@@ -64,14 +60,15 @@ SDK 用 `FdbClient::preview_library_release` 读取预览，用 `FdbClient::subm
 
 各设备分别保存原交还步骤和核验结果。命令回应未知时，用原 UUID 查询。执行器在封存本次介质证明后核验原设备释放状态，全部设备确认后提交 `released`。
 
-现场确认全部执行器已经停止且已提交的设备命令已经排空后，可在原节点配置上执行离线核验。命令按设备序列号和 FC 端口打开实际设备。离线入口只在原索引证明和设备释放步骤已封存时恢复原回执，并核验设备预留和注册均已释放。
+现场确认全部执行器和外部设备访问已经停止，且已提交的设备命令已经排空后，可在原节点配置上执行离线核验。命令按设备序列号和 FC 端口打开实际设备。离线入口只在原索引证明和设备释放范围已封存时恢复原 UUID，并核验全部设备的预留和注册均已释放。
 
 ```sh
 ltfsd --id "$NODE" --listen "$RAFT_LISTEN" \
   --peer "$PEER1" --peer "$PEER2" --peer "$PEER3" \
   --data-dir "$DATA_DIR" --fdb-cluster-file "$FDB" \
   --verify-library-release-offline "$LIBRARY" \
-  --handoff-namespace "$NAMESPACE" --verify-release-operation "$RELEASE"
+  --handoff-namespace "$NAMESPACE" --verify-release-operation "$RELEASE" \
+  --confirm-release-commands-drained
 ```
 
 加载遇到部分注册或无法核验原 PR 时，保留原加载 UUID。所有成员及外部访问停止、原设备命令排空，并使用各原注册发起方确认设备注册和预留均已清理后，可以离线重开原加载。核验只读设备。任何预留、注册、设备范围变化或操作 UUID 不符都会拒绝提交。

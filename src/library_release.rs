@@ -5,6 +5,7 @@ use uuid::Uuid;
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseBasis {
+    pub cluster: String,
     pub namespace: Uuid,
     pub previous: Option<Uuid>,
     pub replica_scope: String,
@@ -41,11 +42,15 @@ impl PreparedLibraryRelease {
         if self.operation.is_nil()
             || basis.namespace.is_nil()
             || basis.previous.is_some_and(|id| id.is_nil())
-            || basis.replica_scope.len() != 64
-            || !basis.replica_scope.bytes().all(|c| c.is_ascii_hexdigit())
+            || !valid_identity(&basis.cluster)
+            || !valid_identity(&basis.replica_scope)
         {
             return Err("暂时交还请求的原操作、目录或多副本预览无效");
         }
         Ok(())
     }
+}
+
+fn valid_identity(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit())
 }

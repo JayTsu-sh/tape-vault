@@ -1012,47 +1012,91 @@ pub(super) async fn poll_release(
     spool_dir: Option<&std::path::Path>,
     open: &(dyn Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync),
 ) -> Result<bool> {
-    let Some((operation, work)) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        control.catalog.drive_release_work(
+    // Let the catalog's bounded transaction finish resolving its own grant.
+    let Some((operation, work)) = control
+        .catalog
+        .drive_release_work(
             &control.serial,
             control.route,
             serial,
             active.map(|(claim, _)| claim),
-        ),
-    )
-    .await
-    .map_err(|_| TapeError::NotReady("交还任务查询超时".into()))?
-    .map_err(catalog)?
+        )
+        .await
+        .map_err(catalog)?
     else {
         return Ok(false);
     };
     match work {
-        DeviceReleaseWork::InspectInventory(drives) => {
+        DeviceReleaseWork::InspectInventory { drives, attempt } => {
             let (claim, device) = active.expect("必须保留原机械手执行权");
-            let checked = release_media_guard(control, serial, operation, claim, None, device);
-            let inventory = inspect_release_inventory(&checked, serial, claim, &drives)?;
-            checked.verify_proof()?;
-            control
-                .catalog
-                .seal_release_inventory(
-                    &control.serial,
-                    control.route,
+            let pr_unconfirmed = Cell::new(false);
+            let checked = release_media_guard(
+                control,
+                serial,
+                operation,
+                claim,
+                None,
+                device,
+                &pr_unconfirmed,
+            );
+            let result: Result<()> = async {
+                let inventory = inspect_release_inventory(&checked, serial, claim, &drives)?;
+                checked.verify_proof()?;
+                control
+                    .catalog
+                    .seal_release_inventory(
+                        &control.serial,
+                        control.route,
+                        operation,
+                        claim,
+                        &inventory,
+                    )
+                    .await
+                    .map_err(catalog)
+            }
+            .await;
+            let resolved = checked.commands_resolved() && !pr_unconfirmed.get();
+            if resolved {
+                control
+                    .catalog
+                    .finish_release_proof_attempt(
+                        &control.serial,
+                        control.route,
+                        operation,
+                        serial,
+                        claim,
+                        attempt,
+                    )
+                    .await
+                    .map_err(catalog)?;
+            }
+            if let Err(error) = result {
+                record_release_proof_error(
+                    control,
                     operation,
-                    claim,
-                    &inventory,
+                    format!("机械手 {serial} 等待核验交还库存：{error}"),
                 )
-                .await
-                .map_err(catalog)?;
+                .await;
+                return Err(proof_error(serial, error, resolved));
+            }
             return Ok(false);
         }
         DeviceReleaseWork::VerifyMedia {
             index: expected,
             changer,
+            attempt,
         } => {
             let (claim, device) = active.expect("必须保留原驱动器执行权");
-            let checked =
-                release_media_guard(control, serial, operation, claim, Some(changer), device);
+            let pr_unconfirmed = Cell::new(false);
+            let checked = release_media_guard(
+                control,
+                serial,
+                operation,
+                claim,
+                Some(changer),
+                device,
+                &pr_unconfirmed,
+            );
             let proof: Result<()> = (|| {
                 let Some(expected) = expected else {
                     if !super::drive::no_medium(&checked)? {
@@ -1091,24 +1135,29 @@ pub(super) async fn poll_release(
                 checked.verify_proof()?;
                 Ok(())
             })();
-            if let Err(error) = proof {
-                let detail: String = format!("驱动器 {serial} 等待核验交还索引：{error}")
-                    .chars()
-                    .take(512)
-                    .collect();
-                if let Err(problem) = control
+            let resolved = checked.commands_resolved() && !pr_unconfirmed.get();
+            if resolved {
+                control
                     .catalog
-                    .record_release_media_blocker(
+                    .finish_release_proof_attempt(
                         &control.serial,
                         control.route,
                         operation,
-                        &detail,
+                        serial,
+                        claim,
+                        attempt,
                     )
                     .await
-                {
-                    log::debug!("未能保存原交还索引阻塞项：{problem}");
-                }
-                return Err(error);
+                    .map_err(catalog)?;
+            }
+            if let Err(error) = proof {
+                record_release_proof_error(
+                    control,
+                    operation,
+                    format!("驱动器 {serial} 等待核验交还索引：{error}"),
+                )
+                .await;
+                return Err(proof_error(serial, error, resolved));
             }
             control
                 .catalog
@@ -1127,13 +1176,30 @@ pub(super) async fn poll_release(
         }
         DeviceReleaseWork::Release(key) => {
             let (_, device) = active.expect("只有原执行器可释放原 PR");
-            reservation::clear_reload_registration(device, key)?;
-            require_handoff_released(device)?;
+            if let Err(error) = reservation::clear_reload_registration(device, key)
+                .and_then(|()| require_handoff_released(device))
+            {
+                record_release_proof_error(
+                    control,
+                    operation,
+                    format!("设备 {serial} 等待确认预留释放：{error}"),
+                )
+                .await;
+                return Err(error);
+            }
         }
         DeviceReleaseWork::Observe => {
             // Use an independent discovery handle for PR IN only.
-            let device = open()?;
-            require_handoff_released(device.as_ref())?;
+            if let Err(error) = open().and_then(|device| require_handoff_released(device.as_ref()))
+            {
+                record_release_proof_error(
+                    control,
+                    operation,
+                    format!("设备 {serial} 等待核验预留释放：{error}"),
+                )
+                .await;
+                return Err(error);
+            }
         }
     }
     control
@@ -1144,6 +1210,31 @@ pub(super) async fn poll_release(
     Ok(true)
 }
 
+fn proof_error(serial: &str, error: TapeError, resolved: bool) -> TapeError {
+    if resolved {
+        return error;
+    }
+    TapeError::OwnershipLost {
+        device: serial.to_owned(),
+        detail: format!("交还核验存在结果未明的设备命令：{error}"),
+    }
+}
+
+async fn record_release_proof_error(
+    control: &DeviceCatalog,
+    operation: uuid::Uuid,
+    detail: String,
+) {
+    let detail: String = detail.chars().take(512).collect();
+    if let Err(error) = control
+        .catalog
+        .record_release_blocker(&control.serial, control.route, operation, &detail)
+        .await
+    {
+        log::debug!("未能保存原交还核验阻塞项：{error}");
+    }
+}
+
 fn release_media_guard<'a>(
     control: &'a DeviceCatalog,
     serial: &'a str,
@@ -1151,6 +1242,7 @@ fn release_media_guard<'a>(
     claim: DeviceClaim,
     inventory_claim: Option<DeviceClaim>,
     device: &'a dyn ScsiTransport,
+    pr_unconfirmed: &'a Cell<bool>,
 ) -> super::executor::operation_guard::Guard<'a, impl Fn() -> Result<()> + 'a> {
     super::executor::operation_guard::Guard::new_bracketed_read(device, move || {
         futures_executor::block_on(control.catalog.require_release_media_authority(
@@ -1162,7 +1254,11 @@ fn release_media_guard<'a>(
             inventory_claim,
         ))
         .map_err(catalog)?;
-        reservation::verify_holder_without_ua_retry(device, claim.reservation())
+        let result = reservation::verify_holder_without_ua_retry(device, claim.reservation());
+        if result.is_err() {
+            pr_unconfirmed.set(true);
+        }
+        result
     })
 }
 

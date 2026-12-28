@@ -93,9 +93,10 @@ pub(super) fn run(
 
 fn show_preview(preview: &ReleasePreview, endpoints: &[String]) {
     eprintln!(
-        "经 {} 临时交还带库 {}（目录 {}）。交还后本库暂停服务，保留 FDB 目录。",
+        "经 {} 临时交还带库 {}（集群 {}，目录 {}）。交还后本库暂停服务，保留 FDB 目录。",
         endpoints.join(", "),
         preview.serial,
+        preview.basis.cluster,
         preview.basis.namespace
     );
     for pool in &preview.replicated_pools {
