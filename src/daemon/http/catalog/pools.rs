@@ -275,7 +275,7 @@ pub(super) async fn body_with_limit<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&bytes).map_err(|_| bad("管理JSON字段无效、重复或超出类型范围"))
 }
 
-pub(super) const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 async fn read_body(request: Request, limit: usize) -> Result<axum::body::Bytes, Box<Response>> {
     tokio::time::timeout(
@@ -528,22 +528,6 @@ pub(super) async fn create_status(
     }
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
-#[serde(tag = "kind", deny_unknown_fields)]
-enum ReadOnlyChange {
-    #[serde(rename = "library-rescan")]
-    LibraryRescan {},
-}
-#[derive(serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-struct RescanEnvelope {
-    version: u8,
-    library: String,
-    namespace: String,
-    epoch: u64,
-    operation: String,
-    change: ReadOnlyChange,
-}
 /// HTTP only admits the immutable intent; the guarded device thread executes it.
 pub(super) async fn rescan(
     State(ctx): State<Arc<Context>>,
@@ -560,6 +544,12 @@ pub(super) async fn rescan(
         Ok(p) => p,
         Err(_) => return nodes::writer_unavailable("管理并发已达上限"),
     };
+    let headers = request.headers().clone();
+    match read_body(request, 4096).await {
+        Ok(bytes) if bytes.is_empty() => {}
+        Ok(_) => return *bad("带库扫描请求正文必须为空"),
+        Err(response) => return *response,
+    }
     let expected = match nodes::local_writer_route_with_lookup_error(&ctx, &serial, |error| {
         rescan_preflight_failure(error, catalog_error)
     })
@@ -569,48 +559,30 @@ pub(super) async fn rescan(
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let supplied_namespace = request.headers().contains_key(NAMESPACE);
-    if supplied_namespace && let Err(response) = namespace(request.headers(), expected) {
+    if headers.contains_key(NAMESPACE)
+        && let Err(response) = namespace(&headers, expected)
+    {
         return *response;
     }
-    let bytes = match read_body(request, 4096).await {
-        Ok(bytes) => bytes,
-        Err(response) => return *response,
+    let window = match ctx
+        .catalog
+        .active_management_window(&serial, expected)
+        .await
+    {
+        Ok(window) => window,
+        Err(error) => return rescan_preflight_failure(error, failure),
     };
-    let simple = bytes.is_empty();
-    let value = if simple {
-        let window = match ctx
-            .catalog
-            .active_management_window(&serial, expected)
-            .await
-        {
-            Ok(window) => window,
-            Err(error) => return rescan_preflight_failure(error, failure),
-        };
-        let id = match ManagementTaskId::new(
-            expected.route.namespace,
-            &serial,
-            window.accepting,
-            Uuid::new_v4(),
-        ) {
-            Ok(id) => id,
-            Err(error) => return invalid(error),
-        };
-        json!({"version":1,"library":serial,"namespace":id.namespace,"epoch":id.epoch,
-            "operation":id.operation,"change":{"kind":"library-rescan"}})
-    } else {
-        if !supplied_namespace {
-            return reply(
-                StatusCode::CONFLICT,
-                json!({"error":"namespace_changed","detail":"完整扫描请求须携带目录命名空间"}),
-            );
-        }
-        let envelope: RescanEnvelope = match serde_json::from_slice(&bytes) {
-            Ok(envelope) => envelope,
-            Err(_) => return invalid("管理JSON字段无效、重复或超出类型范围"),
-        };
-        serde_json::to_value(envelope).expect("validated envelope serializes")
+    let id = match ManagementTaskId::new(
+        expected.route.namespace,
+        &serial,
+        window.accepting,
+        Uuid::new_v4(),
+    ) {
+        Ok(id) => id,
+        Err(error) => return invalid(error),
     };
+    let value = json!({"version":1,"library":serial,"namespace":id.namespace,"epoch":id.epoch,
+        "operation":id.operation,"change":{"kind":"library-rescan"}});
     let intent = match crate::managed_catalog::ManagementRequest::parse(value) {
         Ok(v) => v,
         Err(e) => return failure(e),
@@ -620,7 +592,6 @@ pub(super) async fn rescan(
         .admit_changer_rescan(&serial, expected, &intent)
         .await
     {
-        Ok(RescanAdmission::Accepted(task)) if !simple => reply(StatusCode::ACCEPTED, task),
         Ok(RescanAdmission::Accepted(task)) => rescan_task_response(StatusCode::ACCEPTED, &task),
         Ok(RescanAdmission::InProgress(task)) => rescan_conflict(&task),
         Err(error) => failure(error),
@@ -647,7 +618,7 @@ fn rescan_preflight_failure(
     fallback(error)
 }
 
-pub(super) fn rescan_metadata_only() -> Response {
+fn rescan_metadata_only() -> Response {
     reply(
         StatusCode::SERVICE_UNAVAILABLE,
         json!({"error":"writer_route_unavailable","dispatched":false,
@@ -655,7 +626,7 @@ pub(super) fn rescan_metadata_only() -> Response {
     )
 }
 
-pub(super) fn rescan_conflict(task: &Value) -> Response {
+fn rescan_conflict(task: &Value) -> Response {
     rescan_task_response(StatusCode::CONFLICT, task)
 }
 

@@ -706,7 +706,9 @@ impl FdbClient {
             ManagementIntent::Native { .. } => {
                 return Err(invalid("原生变更请使用prepare_control固定请求"));
             }
-            ManagementIntent::LibraryRescan => {}
+            ManagementIntent::LibraryRescan => {
+                return Err(invalid("带库扫描仅支持提交新扫描，请使用 rescan_library"));
+            }
             ManagementIntent::TapeAssign {
                 barcode,
                 pool_selector,
@@ -760,9 +762,7 @@ impl FdbClient {
                 }
                 json!({"version":1,"library":library,"namespace":namespace,"epoch":context["window"]["accepting"],"operation":Uuid::new_v4().to_string(),"change":{"kind":"media-assign","barcode":barcode,"pool":pool["pool"]["id"],"volume":Uuid::new_v4().to_string(),"confirm_format":confirm_format,"force_format":force_format}})
             }
-            ManagementIntent::LibraryRescan => {
-                json!({"version":1,"library":library,"namespace":namespace,"epoch":context["window"]["accepting"],"operation":Uuid::new_v4().to_string(),"change":{"kind":"library-rescan"}})
-            }
+            ManagementIntent::LibraryRescan => unreachable!("扫描请求在联网前拒绝"),
             ManagementIntent::TapeMove {
                 barcode,
                 destination,
@@ -834,6 +834,9 @@ impl FdbClient {
     /// Requires the exact checkpoint saved before the first mutation request.
     pub fn submit_management(&self, checkpoint: &Path) -> Result<Value> {
         let p = ManagementRequestFile::load(checkpoint)?;
+        if p.request["change"]["kind"] == "library-rescan" {
+            return Err(invalid("带库扫描仅支持提交新扫描，请使用 rescan_library"));
+        }
         std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(nix::libc::O_NOFOLLOW)
@@ -847,11 +850,6 @@ impl FdbClient {
         )?
         .sync_all()?;
         let (method, route, statuses) = match &p.input {
-            ManagementIntent::Native { change } if change["kind"] == "library-rescan" => (
-                "POST",
-                format!("{}/library/rescan", base(&p.library)?),
-                vec![200, 202],
-            ),
             ManagementIntent::Native { .. } => (
                 "POST",
                 format!("{}/requests", base(&p.library)?),
@@ -866,11 +864,7 @@ impl FdbClient {
                 ),
                 vec![202],
             ),
-            ManagementIntent::LibraryRescan => (
-                "POST",
-                format!("{}/library/rescan", base(&p.library)?),
-                vec![202],
-            ),
+            ManagementIntent::LibraryRescan => unreachable!("扫描请求在提交前拒绝"),
             ManagementIntent::TapeMove { barcode, .. } => (
                 "POST",
                 format!("{}/tapes/{}/move", base(&p.library)?, encode_query(barcode)),
@@ -1494,73 +1488,40 @@ mod tests {
     }
 
     #[test]
-    fn rescan_reuses_the_durable_management_protocol_and_rejects_bad_receipts() {
-        use super::super::tests::{response, server};
+    fn rescan_saved_requests_are_rejected_before_contacting_a_server() {
         let mut p = prepared();
-        p.input = ManagementIntent::LibraryRescan;
-        p.request = json!({"version":1,"library":p.library,"namespace":p.namespace,"epoch":1,"operation":Uuid::new_v4().to_string(),"change":{"kind":"library-rescan"}});
-        p.fingerprint = p.digest();
-        let dir = dir();
-        let path = dir.join("rescan.json");
-        p.save_new(&path).unwrap();
-        let bytes = std::fs::read(&path).unwrap();
-        let receipt = queued(&p);
-        let (address, worker) = server(response(202, &receipt.to_string()), Duration::ZERO);
-        let task = FdbClient::new([address])
+        let change = json!({"kind":"library-rescan"});
+        p.request = json!({"version":1,"library":p.library,"namespace":p.namespace,"epoch":1,
+            "operation":Uuid::new_v4().to_string(),"change":change});
+        let root = dir();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let client = FdbClient::new([listener.local_addr().unwrap().to_string()])
             .unwrap()
-            .submit_management(&path)
-            .unwrap();
-        assert_eq!(task, receipt);
-        assert!(
-            String::from_utf8(worker.join().unwrap())
-                .unwrap()
-                .starts_with("POST /libraries/LIB%20%E4%B8%AD%E6%96%87/admin/library/rescan ")
-        );
-        // Losing a POST response must lead to a GET of the same operation.
-        for failure in [Vec::new(), response(503, "{}")] {
-            let (a, first) = server(failure, Duration::ZERO);
-            let (b, second) = server(response(200, &receipt.to_string()), Duration::ZERO);
-            let recovered = FdbClient::new([a, b])
-                .unwrap()
-                .with_timeouts(Duration::from_secs(1), Duration::from_secs(2))
-                .submit_management(&path)
-                .unwrap();
-            assert_eq!(recovered, receipt);
-            assert!(first.join().unwrap().starts_with(b"POST "));
-            let get = String::from_utf8(second.join().unwrap()).unwrap();
-            assert!(
-                get.starts_with("GET ") && get.contains(p.request["operation"].as_str().unwrap())
+            .with_timeouts(Duration::ZERO, Duration::from_millis(200));
+        for (index, intent) in [
+            ManagementIntent::LibraryRescan,
+            ManagementIntent::Native { change },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            p.input = intent;
+            p.fingerprint = p.digest();
+            let path = root.join(format!("rescan-{index}.json"));
+            p.save_new(&path).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let error = client.submit_management_saved(&path).unwrap_err();
+            assert!(error.to_string().contains("仅支持提交新扫描"), "{error:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
             );
         }
-        let mut malformed = vec!["null".to_owned(), json!({"status":"succeeded"}).to_string()];
-        for (field, bad) in [
-            ("fingerprint", json!("0".repeat(64))),
-            ("created_at_millis", json!(0)),
-            ("owner_epoch", json!(5)),
-            ("result", json!({})),
-            ("extra", json!(true)),
-            ("execution", json!({"phase":"confirmed"})),
-        ] {
-            let mut value = receipt.clone();
-            value[field] = bad;
-            malformed.push(value.to_string());
-        }
-        for body in malformed {
-            let (address, worker) = server(response(202, &body), Duration::ZERO);
-            assert!(matches!(
-                FdbClient::new([address]).unwrap().submit_management(&path),
-                Err(ClientError::Indeterminate(_))
-            ));
-            worker.join().unwrap();
-            assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        }
-        let loaded = ManagementRequestFile::load(&path).unwrap();
-        assert!(loaded.matches(&p.library, &ManagementIntent::LibraryRescan));
-        p.request["change"]["force"] = json!(true);
-        p.fingerprint = p.digest();
-        assert!(p.validate().is_err());
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
+
     #[test]
     fn move_checkpoint_pins_assignment_and_never_re_resolves_during_replay() {
         use super::super::tests::{response, server};

@@ -521,6 +521,9 @@ impl FdbClient {
         change: Value,
     ) -> Result<PreparedManagementRequest> {
         Client::new(Vec::<String>::new()).with_library(library)?;
+        if change["kind"] == "library-rescan" {
+            return Err(invalid("带库扫描仅支持提交新扫描，请使用 rescan_library"));
+        }
         if change["kind"] == "tape" && change["patch"]["online"] == true {
             return Err(invalid("online=true 必须通过 tape online 的实带核验任务"));
         }
@@ -590,6 +593,9 @@ impl FdbClient {
     /// Retrying always uses the saved identity, including after a lost response.
     pub fn run_management_saved(&self, path: &Path) -> Result<Value> {
         let request = PreparedManagementRequest::load(path)?;
+        if request.value()["change"]["kind"] == "library-rescan" {
+            return Err(invalid("带库扫描仅支持提交新扫描，请使用 rescan_library"));
+        }
         if matches!(
             request.value()["change"]["kind"].as_str(),
             Some("media-import")
@@ -601,8 +607,7 @@ impl FdbClient {
         if matches!(
             request.value()["change"]["kind"].as_str(),
             Some(
-                "library-rescan"
-                    | "media-assign"
+                "media-assign"
                     | "media-unassign"
                     | "media-validate"
                     | "media-online"

@@ -16,9 +16,9 @@ HTTP 客户端可直接发送空正文的 `POST /libraries/SERIAL/admin/library/
 
 提交响应丢失或成功回执无法核验时，可用 `task list -l SERIAL` 核对受理结果。再次发送空正文是一次新提交，仍受同库在途检查约束。
 
-兼容客户端可以继续提交包含 `version`、`library`、`namespace`、`epoch`、`operation` 和 `change: {"kind":"library-rescan"}` 的完整 JSON，并携带 `x-tapers-catalog-namespace`。同一原请求返回原任务及原回执，新的完整请求也受同库在途检查约束。 SDK 提交旧版保存的扫描请求时也使用该入口，并沿用原 namespace、epoch 和 operation。旧客户端向 `/admin/requests` 提交原请求时，元数据只读端点可在查询路由前明确拒绝派发。
+扫描提交只接受空正文。HTTP 通用管理请求及其准备接口会拒绝 `library-rescan` 请求体。Rust SDK 通过 `rescan_library(serial)` 提交新扫描，保存文件的提交接口会拒绝扫描请求。`ltfsctl library rescan` 已移除 `--request`，旧脚本应改为 `library rescan -l SERIAL`，并用返回的任务号查询状态。
 
-所有扫描受理节点升级后，同库单任务限制才对集群所有入口生效。升级前已登记的扫描任务沿原队列执行。元数据只读入口允许查询任务，提交由 owner 服务受理。 元数据只读端点返回 HTTP 503、`error: "writer_route_unavailable"`、`dispatched: false` 和 `reason: "metadata_only"`。SDK 在本次提交中跳过已确认只读的端点，继续尝试其他端点。所有端点都明确只读时立即返回拒绝。 扫描提交在查询带库路由或读取管理窗口时若遇到临时 FDB 故障，服务端同样返回 `dispatched: false`，SDK 可以尝试其他端点。开始入队后，结果不确定的请求须先核对任务记录。
+所有扫描受理节点升级后，同库单任务限制才对集群所有入口生效。升级前已登记的扫描任务沿原队列执行。元数据只读入口允许查询任务，提交由 owner 服务受理。元数据只读端点返回 HTTP 503、`error: "writer_route_unavailable"`、`dispatched: false` 和 `reason: "metadata_only"`。SDK 在本次提交中跳过已确认只读的端点，继续尝试其他端点。所有端点都明确只读时立即返回拒绝。扫描提交在查询带库路由或读取管理窗口时若遇到临时 FDB 故障，服务端同样返回 `dispatched: false`，SDK 可以尝试其他端点。开始入队后，结果不确定的请求须先核对任务记录。
 
 执行时先持久化 `running`，再采样完整库存。成功时在同一个 FDB 事务中提交库存、巡检和任务终态。失败时保留设备诊断及尝试时间，沿用上一次完整库存和 `last_success`。当前 owner 提交回执未确认时保留原样本，优先确认原提交。
 
@@ -28,7 +28,7 @@ HTTP 客户端可直接发送空正文的 `POST /libraries/SERIAL/admin/library/
 
 EE 命令文档说明 rescan 刷新带库资源，show 读取缓存。本实现复用现有完整 READ ELEMENT STATUS 采集，不声称复制 EE 内部尚未观测的完整 SCSI 调用序列。
 
-## 真实 B 库验收（2026-11-06）
+## 真实 B 库验收（2026-11-06，旧版请求协议）
 
 实际部署源码 `4e2e63431fd2591c8d7362c3f262ded961159e16`，三节点使用原 B-only 配置、新三节点 FDB 和既有 namespace。非 owner 208 入口的 CLI 与 HTTP 均完成异步扫描，得到提交后的 8 盘磁带、2 个驱动器新观测；三节点查询和原请求重放返回相同终态。完整新增事件范围为六条任务状态事件，没有新增库存或巡检事件。负 namespace、未知字段及错误任务种类在 208 入口被拒绝。
 

@@ -27,18 +27,12 @@ pub(super) fn header_scope(request: &Request, route: ActiveLibraryRoute) -> Resu
     }
     Ok(())
 }
-pub(super) const MAX_REQUEST_BODY: usize = 4096;
-
 pub(super) async fn body(request: Request) -> Result<ManagementRequest, Response> {
-    let bytes = axum::body::to_bytes(request.into_body(), MAX_REQUEST_BODY)
+    let bytes = axum::body::to_bytes(request.into_body(), 4096)
         .await
         .map_err(|_| invalid("管理请求体无效或超过 4 KiB"))?;
-    decode_body(&bytes)
-}
-
-pub(super) fn decode_body(bytes: &[u8]) -> Result<ManagementRequest, Response> {
-    let value: Value = serde_json::from_slice(bytes).map_err(|_| invalid("管理请求不是 JSON"))?;
-    if value.to_string().as_bytes() != bytes {
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid("管理请求不是 JSON"))?;
+    if value.to_string().as_bytes() != bytes.as_ref() {
         return Err(invalid("管理请求须为规范 JSON，禁止重复字段"));
     }
     ManagementRequest::parse(value).map_err(catalog_error)
@@ -59,6 +53,9 @@ pub(super) async fn prepare(
         Ok(request) => request,
         Err(r) => return r,
     };
+    if request.value()["change"]["kind"] == "library-rescan" {
+        return invalid("带库扫描仅支持专用空正文提交入口");
+    }
     if let Err(error) = ManagementRequest::parse(request.value().clone()) {
         return catalog_error(error);
     }
@@ -96,18 +93,13 @@ pub(super) async fn admit(
         Err(response) => return response,
     };
     let kind = intent.value()["change"]["kind"].as_str();
+    if kind == Some("library-rescan") {
+        return invalid("带库扫描仅支持专用空正文提交入口");
+    }
     if ctx.upload_budget.is_none()
         && !matches!(
             kind,
-            Some(
-                "pool"
-                    | "pool-delete"
-                    | "tape"
-                    | "drive"
-                    | "library-rescan"
-                    | "media-assign"
-                    | "media-move"
-            )
+            Some("pool" | "pool-delete" | "tape" | "drive" | "media-assign" | "media-move")
         )
     {
         return reply(
@@ -151,21 +143,7 @@ pub(super) async fn admit(
                 .admit_changer_move(&serial, route, &intent)
                 .await
         }
-        _ => {
-            use crate::managed_catalog::RescanAdmission;
-            if ctx.owner.is_none() {
-                return pools::rescan_metadata_only();
-            }
-            match ctx
-                .catalog
-                .admit_changer_rescan(&serial, route, &intent)
-                .await
-            {
-                Ok(RescanAdmission::Accepted(task)) => Ok(task),
-                Ok(RescanAdmission::InProgress(task)) => return pools::rescan_conflict(&task),
-                Err(error) => Err(error),
-            }
-        }
+        _ => return invalid("不支持的管理变更"),
     };
     match result {
         Ok(task) => reply(
