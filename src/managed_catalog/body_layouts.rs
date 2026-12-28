@@ -1169,9 +1169,8 @@ async fn require_namespace(tr: &Transaction, namespace: Uuid) -> Result<()> {
     if namespace.is_nil() {
         return Err(CatalogError::Invalid("正文布局命名空间为 nil"));
     }
-    let state = tr.get(&namespace_key(namespace), false).await?;
     if !matches!(
-        state.as_deref().map(decode_namespace_state).transpose()?,
+        authority_floor::read_namespace_state_at(tr, namespace, false).await?,
         Some(NamespaceState::Building | NamespaceState::Ready | NamespaceState::Active)
     ) {
         return Err(CatalogError::Incomplete);

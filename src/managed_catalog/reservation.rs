@@ -695,8 +695,8 @@ impl ManagedCatalog {
             return Err(CatalogError::Invalid("写前预约分页参数无效"));
         }
         let tr = self.db.create_trx()?;
-        if tr.get(&namespace_key(namespace), false).await?.as_deref()
-            != Some(&[NamespaceState::Active as u8][..])
+        if authority_floor::read_namespace_state_at(&tr, namespace, false).await?
+            != Some(NamespaceState::Active)
         {
             return Err(CatalogError::Incomplete);
         }

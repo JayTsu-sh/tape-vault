@@ -51,8 +51,9 @@ pub(super) async fn logical_business_enabled_at(tr: &Transaction, serial: &str) 
         .get(&routing::active_key(serial), false)
         .await?
         .ok_or(CatalogError::Incomplete)?;
-    let active = routing::decode_active(&route)?;
-    match route[0] {
+    let live = routing::verified_live_active_at(tr, serial, &route).await?;
+    let active = live.identity;
+    match live.mode {
         routing::LOGICAL_ROUTE_VERSION => Ok(true),
         mode if routing::is_drive_route(mode) => {
             if library_registry::has_managed_library_at(tr, serial).await? {
@@ -1133,14 +1134,15 @@ impl ManagedCatalog {
     pub(crate) async fn enable_logical_business_fixture(&self, serial: &str) -> Result<()> {
         let tr = self.db.create_trx()?;
         let key = routing::active_key(serial);
-        let mut raw = tr
+        let raw = tr
             .get(&key, false)
             .await?
             .ok_or(CatalogError::Incomplete)?
             .to_vec();
-        routing::decode_active(&raw)?;
-        raw[0] = routing::LOGICAL_ROUTE_VERSION;
-        tr.set(&key, &raw);
+        tr.set(
+            &key,
+            &routing::change_live_mode(&raw, routing::LOGICAL_ROUTE_VERSION)?,
+        );
         tr.commit().await.expect("提交测试带库的逻辑路由");
         Ok(())
     }

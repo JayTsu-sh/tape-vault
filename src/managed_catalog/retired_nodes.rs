@@ -174,8 +174,7 @@ pub(super) async fn deleted_copy_at(
         .await?
         .ok_or(CatalogError::Corrupt("删除 inode 缺少历史 head"))?;
     let head = decode_head(&head)?;
-    if tr.get(&namespace_key(namespace), false).await?.as_deref()
-        != Some(&[NamespaceState::Active as u8][..])
+    if !namespace_is_active(tr.get(&namespace_key(namespace), false).await?.as_deref())?
         || retired.kind != NodeKind::File
         || retired.previous_head.as_ref() != Some(&head)
         || version == 0

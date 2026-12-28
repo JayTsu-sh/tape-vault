@@ -340,6 +340,7 @@ pub(super) async fn active_context(
     tr: &Transaction,
     serial: &str,
     active: ActiveLibraryRoute,
+    floor: Option<authority_floor::ReaderFloor>,
     certificate: &[u8],
 ) -> Result<u64> {
     let (namespace, proof) = decode(certificate)?;
@@ -369,7 +370,7 @@ pub(super) async fn active_context(
         tr.get(&owner_key, false),
     );
     if route?.as_deref() != Some(routing::encode_route(active.route).as_slice())
-        || state?.as_deref() != Some(&[NamespaceState::Active as u8])
+        || !authority_floor::matches_active_state(state?.as_deref(), floor)?
         || managed?.as_deref() != Some(&[])
         || library?.as_deref() != Some(&[])
         || root?.as_deref() != Some(root_value().as_slice())

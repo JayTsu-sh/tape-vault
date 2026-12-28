@@ -527,8 +527,7 @@ async fn require_serving_copy_with_scan_at(
         return Err(CatalogError::Corrupt("卷扫描带库序列号与放置不一致"));
     }
     if copy.volume_generation > baseline.generation
-        && tr.get(&namespace_key(namespace), true).await?.as_deref()
-            == Some(&[NamespaceState::Active as u8][..])
+        && namespace_is_active(tr.get(&namespace_key(namespace), true).await?.as_deref())?
     {
         if copy.volume_scan_id != baseline.id
             || routing::require_active_namespace(tr, &serial).await? != namespace
@@ -1144,13 +1143,12 @@ impl ManagedCatalog {
     pub async fn resolve_path(&self, namespace: Uuid, path: &[u8]) -> Result<Option<ResolvedPath>> {
         let components = path_components(path)?;
         let tr = self.db.create_trx()?;
-        let resolved = if tr.get(&namespace_key(namespace), true).await?.as_deref()
-            == Some(&[NamespaceState::Active as u8][..])
-        {
-            resolve_active_path_at(&tr, namespace, components).await?
-        } else {
-            resolve_path_at(&tr, namespace, components, true).await?
-        };
+        let resolved =
+            if namespace_is_active(tr.get(&namespace_key(namespace), true).await?.as_deref())? {
+                resolve_active_path_at(&tr, namespace, components).await?
+            } else {
+                resolve_path_at(&tr, namespace, components, true).await?
+            };
         drop(tr);
         self.hydrate_resolved(namespace, resolved).await
     }

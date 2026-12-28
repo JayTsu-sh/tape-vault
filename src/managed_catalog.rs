@@ -151,6 +151,9 @@ pub(crate) use reservation::{MAX_RANGE_PARTS, OriginalRangePart, RangeResumeTarg
 mod retired_nodes;
 mod upload;
 pub use upload::ActiveUploadSpec;
+mod authority_floor;
+#[cfg(test)]
+mod authority_floor_tests;
 mod routing;
 mod s3_rename;
 mod s3_upload;
@@ -854,10 +857,7 @@ impl ManagedCatalog {
 
     pub async fn namespace_state(&self, namespace: Uuid) -> Result<Option<NamespaceState>> {
         let tr = self.db.create_trx()?;
-        tr.get(&namespace_key(namespace), true)
-            .await?
-            .map(|bytes| decode_namespace_state(&bytes))
-            .transpose()
+        authority_floor::read_namespace_state_at(&tr, namespace, true).await
     }
 
     /// Expose an imported namespace only after all verification phases passed.
@@ -1135,8 +1135,8 @@ impl ManagedCatalog {
     pub async fn node(&self, namespace: Uuid, id: Uuid) -> Result<Option<Node>> {
         let tr = self.db.create_trx()?;
         require_namespace_readable(&tr, namespace).await?;
-        let active = tr.get(&namespace_key(namespace), true).await?.as_deref()
-            == Some(&[NamespaceState::Active as u8][..]);
+        let active =
+            namespace_is_active(tr.get(&namespace_key(namespace), true).await?.as_deref())?;
         let published = if active {
             lookup::published_file_receipt_at(&tr, namespace, id).await?
         } else {
@@ -1827,8 +1827,7 @@ impl ManagedCatalog {
         let key = child_key(namespace, parent, name);
         let tr = self.db.create_trx()?;
         require_namespace_readable(&tr, namespace).await?;
-        if tr.get(&namespace_key(namespace), true).await?.as_deref()
-            == Some(&[NamespaceState::Active as u8][..])
+        if namespace_is_active(tr.get(&namespace_key(namespace), true).await?.as_deref())?
             && let Some(id) = lookup::published_child_id_at(&tr, namespace, parent, name).await?
         {
             return Ok(Some(id));
@@ -1840,8 +1839,8 @@ impl ManagedCatalog {
     pub async fn file_head(&self, namespace: Uuid, file_id: Uuid) -> Result<Option<FileHead>> {
         let tr = self.db.create_trx()?;
         require_namespace_readable(&tr, namespace).await?;
-        let active = tr.get(&namespace_key(namespace), true).await?.as_deref()
-            == Some(&[NamespaceState::Active as u8][..]);
+        let active =
+            namespace_is_active(tr.get(&namespace_key(namespace), true).await?.as_deref())?;
         let published = if active {
             lookup::published_file_receipt_at(&tr, namespace, file_id).await?
         } else {
@@ -1876,8 +1875,7 @@ impl ManagedCatalog {
     ) -> Result<Option<PhysicalCopy>> {
         let tr = self.db.create_trx()?;
         require_namespace_readable(&tr, namespace).await?;
-        if tr.get(&namespace_key(namespace), true).await?.as_deref()
-            == Some(&[NamespaceState::Active as u8][..])
+        if namespace_is_active(tr.get(&namespace_key(namespace), true).await?.as_deref())?
             && let Some((_, receipt, _)) =
                 lookup::published_file_receipt_at(&tr, namespace, file_id).await?
             && receipt.copy_id == copy_id
@@ -1931,9 +1929,7 @@ impl ManagedCatalog {
         }
         let tr = self.db.create_trx()?;
         require_namespace_readable(&tr, namespace).await?;
-        if tr.get(&namespace_key(namespace), true).await?.as_deref()
-            == Some(&[NamespaceState::Active as u8][..])
-        {
+        if namespace_is_active(tr.get(&namespace_key(namespace), true).await?.as_deref())? {
             return lookup::list_active_children_at(&tr, namespace, parent, after, limit).await;
         }
         let rows = read_page(&tr, &prefix, after, limit, true).await?;
@@ -1961,11 +1957,11 @@ impl ManagedCatalog {
     ) -> Result<Page<VolumeCopy>> {
         let tr = self.db.create_trx()?;
         if let Some(placement) = control::verified_placement(&tr, volume_id).await?
-            && tr
-                .get(&namespace_key(placement.namespace), true)
-                .await?
-                .as_deref()
-                == Some(&[NamespaceState::Active as u8][..])
+            && namespace_is_active(
+                tr.get(&namespace_key(placement.namespace), true)
+                    .await?
+                    .as_deref(),
+            )?
         {
             if !(1..=100).contains(&limit) {
                 return Err(CatalogError::Invalid("活动卷副本分页大小必须在 1..=100"));
@@ -2217,6 +2213,27 @@ async fn advance_source_revision(tr: &Transaction, namespace: Uuid) -> Result<()
 }
 
 fn decode_namespace_state(bytes: &[u8]) -> Result<NamespaceState> {
+    Ok(decode_namespace_authority(bytes)?.0)
+}
+
+fn decode_namespace_authority(
+    bytes: &[u8],
+) -> Result<(NamespaceState, Option<authority_floor::ReaderFloor>)> {
+    if let Some(payload) = bytes.strip_prefix(b"F\x07") {
+        return Ok((
+            NamespaceState::Active,
+            Some(authority_floor::ReaderFloor::decode(payload)?),
+        ));
+    }
+    let state = decode_legacy_namespace_state(bytes)?;
+    Ok((state, None))
+}
+
+fn namespace_is_active(value: Option<&[u8]>) -> Result<bool> {
+    Ok(value.map(decode_namespace_state).transpose()? == Some(NamespaceState::Active))
+}
+
+fn decode_legacy_namespace_state(bytes: &[u8]) -> Result<NamespaceState> {
     match bytes {
         [0] => Ok(NamespaceState::Building),
         [1] => Ok(NamespaceState::Ready),
@@ -2231,8 +2248,7 @@ fn decode_namespace_state(bytes: &[u8]) -> Result<NamespaceState> {
 }
 
 async fn require_namespace_readable(tr: &Transaction, namespace: Uuid) -> Result<()> {
-    let state = tr.get(&namespace_key(namespace), true).await?;
-    match state.as_deref().map(decode_namespace_state).transpose()? {
+    match authority_floor::read_namespace_state_at(tr, namespace, true).await? {
         Some(NamespaceState::Ready | NamespaceState::Sealed | NamespaceState::Active) => Ok(()),
         _ => Err(CatalogError::Incomplete),
     }

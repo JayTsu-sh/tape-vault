@@ -91,8 +91,9 @@ pub(super) async fn drive_mode_at(tr: &Transaction, serial: &str) -> Result<bool
         .get(&active_key(serial), false)
         .await?
         .ok_or(CatalogError::Incomplete)?;
-    decode_active(&raw)?;
-    Ok(is_drive_route(raw[0]))
+    Ok(is_drive_route(
+        verified_live_active_at(tr, serial, &raw).await?.mode,
+    ))
 }
 
 /// Older binaries must reject the authority pointer before they can use a
@@ -100,14 +101,15 @@ pub(super) async fn drive_mode_at(tr: &Transaction, serial: &str) -> Result<bool
 pub(super) async fn mark_shared_ie_route(tr: &Transaction, serial: &str) -> Result<()> {
     let key = active_key(serial);
     let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
-    decode_active(&raw)?;
-    if !is_drive_route(raw[0]) {
+    let live = decode_live_active(&raw)?;
+    if !is_drive_route(live.mode) {
         return Err(CatalogError::OwnerFenced);
     }
-    if raw[0] != SHARED_IE_ROUTE_VERSION {
-        let mut updated = raw.to_vec();
-        updated[0] = SHARED_IE_ROUTE_VERSION;
-        tr.set(&key, &updated);
+    if live.floor.is_some() {
+        Box::pin(active_context(tr, serial, live)).await?;
+    }
+    if live.mode != SHARED_IE_ROUTE_VERSION {
+        tr.set(&key, &change_live_mode(&raw, SHARED_IE_ROUTE_VERSION)?);
     }
     Ok(())
 }
@@ -147,6 +149,60 @@ pub(super) fn decode_active(bytes: &[u8]) -> Result<ActiveLibraryRoute> {
         return Err(CatalogError::Corrupt("活动带库路由内容"));
     }
     Ok(value)
+}
+
+/// Live authority envelope; historical admissions and receipts continue to
+/// use the exact 73-byte identity codec above. Format support is a reader floor,
+/// not activation permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LiveActiveRoute {
+    pub identity: ActiveLibraryRoute,
+    pub mode: u8,
+    pub floor: Option<authority_floor::ReaderFloor>,
+}
+
+pub(super) fn decode_live_active(bytes: &[u8]) -> Result<LiveActiveRoute> {
+    let (route, floor) = if let Some(raw) = bytes.strip_prefix(b"F") {
+        if raw.len() != ACTIVE_ROUTE_LEN + authority_floor::ReaderFloor::BYTES {
+            return Err(CatalogError::Corrupt("活动带库格式兼容性权威长度"));
+        }
+        let (route, floor) = raw.split_at(ACTIVE_ROUTE_LEN);
+        (route, Some(authority_floor::ReaderFloor::decode(floor)?))
+    } else {
+        (bytes, None)
+    };
+    let identity = decode_active(route)?;
+    Ok(LiveActiveRoute {
+        identity,
+        mode: route[0],
+        floor,
+    })
+}
+
+/// Live mode/identity discovery from an already-read authority record. Legacy
+/// discovery adds no queries. A new floor requires the exact immutable scope
+/// and original route proof even when the caller is not a full routed lookup.
+pub(super) async fn verified_live_active_at(
+    tr: &Transaction,
+    serial: &str,
+    raw: &[u8],
+) -> Result<LiveActiveRoute> {
+    let live = decode_live_active(raw)?;
+    if live.floor.is_some() {
+        Box::pin(active_context(tr, serial, live)).await?;
+    }
+    Ok(live)
+}
+
+/// Changing the route mode must retain an installed format floor byte-for-byte.
+pub(super) fn change_live_mode(raw: &[u8], mode: u8) -> Result<Vec<u8>> {
+    let live = decode_live_active(raw)?;
+    if mode != 1 && !supports_handoff(mode) {
+        return Err(CatalogError::Invalid("活动带库路由模式不支持"));
+    }
+    let mut updated = raw.to_vec();
+    updated[usize::from(live.floor.is_some())] = mode;
+    Ok(updated)
 }
 
 pub(super) fn certificate_key(serial: &str) -> Vec<u8> {
@@ -363,20 +419,47 @@ async fn sealed_context(
     ))
 }
 
+/// Live routed authority. Legacy requests validate exactly the original
+/// certificate and owner. An installed floor additionally seals the complete
+/// original namespace scope, without treating local proof as authorization
+/// for an omitted or replaced sibling route.
 pub(super) async fn active_context(
     tr: &Transaction,
     serial: &str,
-    active: ActiveLibraryRoute,
+    live: LiveActiveRoute,
 ) -> Result<u64> {
+    let owner = active_context_local(tr, serial, live).await?;
+    if let Some(floor) = live.floor {
+        // Keep the new floor scan out of the ordinary async state size.
+        Box::pin(authority_floor::require_library_scope(
+            tr,
+            live.identity.route.namespace,
+            floor,
+            Some((serial, live)),
+        ))
+        .await?;
+    }
+    Ok(owner)
+}
+
+/// Only the exact local route certificate, pair and owner proof. The bounded
+/// scope verifier calls this for other members, avoiding recursive scans.
+pub(super) async fn active_context_local(
+    tr: &Transaction,
+    serial: &str,
+    live: LiveActiveRoute,
+) -> Result<u64> {
+    let active = live.identity;
     let certificate = tr
         .get(&certificate_key(serial), false)
         .await?
         .ok_or(CatalogError::Incomplete)?;
     if certificate.first() == Some(&b'N') {
-        return native_init::active_context(tr, serial, active, &certificate).await;
+        return native_init::active_context(tr, serial, active, live.floor, &certificate).await;
     }
     if certificate.first() == Some(&b'O') {
-        return library_registry::active_context(tr, serial, active, &certificate).await;
+        return library_registry::active_context(tr, serial, active, live.floor, &certificate)
+            .await;
     }
     control::require_managed_layout(tr, active.route.namespace).await?;
     let decoded = decode_certificate(&certificate)?;
@@ -390,11 +473,12 @@ pub(super) async fn active_context(
             .map(decode_route)
             .transpose()?
             != Some(active.route)
-        || tr
-            .get(&namespace_key(active.route.namespace), false)
-            .await?
-            .as_deref()
-            != Some(&[NamespaceState::Active as u8][..])
+        || !authority_floor::matches_active_state(
+            tr.get(&namespace_key(active.route.namespace), false)
+                .await?
+                .as_deref(),
+            live.floor,
+        )?
         || tr
             .get(&control::managed_key(active.route.namespace), false)
             .await?
@@ -463,14 +547,15 @@ pub(super) async fn require_active_owner(
         .get(&active_key(serial), false)
         .await?
         .ok_or(CatalogError::Incomplete)?;
-    let active = decode_active(&saved)?;
+    let live = decode_live_active(&saved)?;
+    let active = live.identity;
     if active.route.namespace != namespace {
         return Err(CatalogError::Invalid("活动带库与请求命名空间不一致"));
     }
-    if is_drive_route(saved[0]) {
+    if is_drive_route(live.mode) {
         return Ok(false);
     }
-    let owner = active_context(tr, serial, active).await?;
+    let owner = active_context(tr, serial, live).await?;
     Ok(owner == epoch
         && control::management::handoff::allows_owner(tr, namespace, serial, epoch).await?)
 }
@@ -533,12 +618,13 @@ pub(super) async fn require_expected_active_route(
         .get(&active_key(serial), false)
         .await?
         .ok_or(CatalogError::Incomplete)?;
-    let active = decode_active(&saved)?;
+    let live = decode_live_active(&saved)?;
+    let active = live.identity;
     if expected.is_some_and(|expected| expected != active) {
         return Err(CatalogError::Incomplete);
     }
-    let owner = active_context(tr, serial, active).await?;
-    Ok((active, saved[0], owner))
+    let owner = active_context(tr, serial, live).await?;
+    Ok((active, live.mode, owner))
 }
 
 impl ManagedCatalog {
@@ -566,9 +652,10 @@ impl ManagedCatalog {
                                 .get(&active_key(&serial), false)
                                 .await?
                                 .ok_or(CatalogError::Incomplete)?;
-                            let active = decode_active(&saved)?;
-                            active_context(&tr, &serial, active).await?;
-                            if is_drive_route(saved[0]) {
+                            let live = decode_live_active(&saved)?;
+                            let active = live.identity;
+                            active_context(&tr, &serial, live).await?;
+                            if is_drive_route(live.mode) {
                                 return Err(CatalogError::OwnerFenced);
                             }
                             if !control::management::handoff::allows_owner(
@@ -621,8 +708,9 @@ impl ManagedCatalog {
                     requests::retry_result(
                         async {
                             if let Some(saved) = tr.get(&active_key(&serial), false).await? {
-                                let active = decode_active(&saved)?;
-                                active_context(&tr, &serial, active).await?;
+                                let live = decode_live_active(&saved)?;
+                                let active = live.identity;
+                                active_context(&tr, &serial, live).await?;
                                 if active.route == expected.route
                                     && active.frozen_index == expected.frozen_index
                                     && active.certificate_sha256
@@ -686,8 +774,9 @@ impl ManagedCatalog {
         let Some(saved) = tr.get(&active_key(serial), false).await? else {
             return Ok(None);
         };
-        let active = decode_active(&saved)?;
-        active_context(&tr, serial, active).await?;
+        let live = decode_live_active(&saved)?;
+        let active = live.identity;
+        active_context(&tr, serial, live).await?;
         Ok(Some(active))
     }
 
@@ -703,8 +792,9 @@ impl ManagedCatalog {
         let Some(saved) = tr.get(&active_key(serial), false).await? else {
             return Ok(None);
         };
-        let active = decode_active(&saved)?;
-        active_context(&tr, serial, active).await?;
+        let live = decode_live_active(&saved)?;
+        let active = live.identity;
+        active_context(&tr, serial, live).await?;
         let owner = tr
             .get(&owner_key(serial), false)
             .await?

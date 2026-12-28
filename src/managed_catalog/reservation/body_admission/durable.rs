@@ -467,12 +467,18 @@ pub(in crate::managed_catalog) async fn confirmed_deferred_member_at(
     attempt: Option<&ActiveFileIntent>,
 ) -> Result<()> {
     #[cfg(test)]
-    if super::shared_records::confirmed_shared_receipt_at(tr, request, receipt, attempt).await? {
+    if Box::pin(super::shared_records::confirmed_shared_receipt_at(
+        tr, request, receipt, attempt,
+    ))
+    .await?
+    {
         return Ok(());
     }
     #[cfg(test)]
-    if super::shared_records::confirmed_mixed_ordinary_receipt_at(tr, request, receipt, attempt)
-        .await?
+    if Box::pin(super::shared_records::confirmed_mixed_ordinary_receipt_at(
+        tr, request, receipt, attempt,
+    ))
+    .await?
     {
         return Ok(());
     }
@@ -507,12 +513,18 @@ pub(in crate::managed_catalog) async fn confirmed_deferred_receipt_at(
         return confirmed_deferred_member_at(tr, request, receipt, Some(&attempt)).await;
     }
     #[cfg(test)]
-    if super::shared_records::confirmed_shared_receipt_at(tr, request, receipt, None).await? {
+    if Box::pin(super::shared_records::confirmed_shared_receipt_at(
+        tr, request, receipt, None,
+    ))
+    .await?
+    {
         return Ok(());
     }
     #[cfg(test)]
-    if super::shared_records::confirmed_mixed_ordinary_receipt_at(tr, request, receipt, None)
-        .await?
+    if Box::pin(super::shared_records::confirmed_mixed_ordinary_receipt_at(
+        tr, request, receipt, None,
+    ))
+    .await?
     {
         return Ok(());
     }
@@ -665,8 +677,10 @@ pub(in crate::managed_catalog) async fn deferred_body_source_at(
         return Err(CatalogError::Invalid("副本不是延迟正文来源"));
     };
     #[cfg(test)]
-    if let Some(shared) =
-        super::shared_records::shared_source_at(tr, namespace, file, copy_id, copy).await?
+    if let Some(shared) = Box::pin(super::shared_records::shared_source_at(
+        tr, namespace, file, copy_id, copy,
+    ))
+    .await?
     {
         return Ok(shared);
     }
@@ -706,12 +720,12 @@ pub(in crate::managed_catalog) async fn deferred_body_source_at(
             // legitimize fabricated canonical records or missing locators.
             debt::directory_overlay::require_projected_member(tr, &evidence.admission.original)?;
         } else {
-            confirmed_group_at(
+            Box::pin(confirmed_group_at(
                 tr,
                 &evidence.admission.original.request(),
                 &evidence.receipt,
                 None,
-            )
+            ))
             .await?;
         }
     }

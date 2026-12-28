@@ -910,6 +910,7 @@ pub(super) async fn active_context(
     tr: &Transaction,
     serial: &str,
     active: ActiveLibraryRoute,
+    floor: Option<authority_floor::ReaderFloor>,
     certificate: &[u8],
 ) -> Result<u64> {
     let (namespace, cert_serial, _) = decode_onboard_certificate(certificate)?;
@@ -946,7 +947,7 @@ pub(super) async fn active_context(
         attributes: None,
     });
     if route?.as_deref() != Some(routing::encode_route(active.route).as_slice())
-        || state?.as_deref() != Some(&[NamespaceState::Active as u8])
+        || !authority_floor::matches_active_state(state?.as_deref(), floor)?
         || managed?.as_deref() != Some(&[])
         || library?.as_deref() != Some(&[])
         || root?.as_deref() != Some(root_bytes.as_slice())
@@ -1539,7 +1540,16 @@ impl ManagedCatalog {
                             .get(&routing::active_key(changer_serial), false)
                             .await?
                             .ok_or(CatalogError::Incomplete)?;
-                        let route = routing::decode_active(&raw_route)?;
+                        let live = routing::decode_live_active(&raw_route)?;
+                        if library.changer_serial != changer_serial
+                            || library.namespace != live.identity.route.namespace
+                        {
+                            return Err(CatalogError::Corrupt("受管带库登记与活动路由不同"));
+                        }
+                        if live.floor.is_some() {
+                            routing::active_context(&tr, changer_serial, live).await?;
+                        }
+                        let route = live.identity;
                         Ok(Some((library, route)))
                     }
                     .await,
@@ -1568,8 +1578,11 @@ impl ManagedCatalog {
                             let reads = page
                                 .items
                                 .into_iter()
-                                .map(|(_, value)| {
+                                .map(|(key, value)| {
                                     let library = decode_library_scope(&value)?;
+                                    if key != library_key(&library.changer_serial) {
+                                        return Err(CatalogError::Corrupt("受管带库登记键不一致"));
+                                    }
                                     let route = tr
                                         .get(&routing::active_key(&library.changer_serial), false);
                                     Ok((library, route))
@@ -1584,7 +1597,17 @@ impl ManagedCatalog {
                                     continue;
                                 }
                                 let raw_route = route.await?.ok_or(CatalogError::Incomplete)?;
-                                out.push((library, routing::decode_active(&raw_route)?));
+                                let live = routing::decode_live_active(&raw_route)?;
+                                if library.namespace != live.identity.route.namespace {
+                                    return Err(CatalogError::Corrupt(
+                                        "受管带库登记与活动路由不同",
+                                    ));
+                                }
+                                if live.floor.is_some() {
+                                    routing::active_context(&tr, &library.changer_serial, live)
+                                        .await?;
+                                }
+                                out.push((library, live.identity));
                             }
                             after = page.next;
                             if after.is_none() {
@@ -1774,7 +1797,19 @@ impl ManagedCatalog {
                                     .get(&routing::active_key(&existing.changer_serial), false)
                                     .await?
                                     .ok_or(CatalogError::Incomplete)?;
-                                let route = routing::decode_active(&route_raw)?;
+                                let live = routing::decode_live_active(&route_raw)?;
+                                if library.changer_serial != existing.changer_serial
+                                    || library.namespace != live.identity.route.namespace
+                                {
+                                    return Err(CatalogError::Corrupt(
+                                        "受管带库登记与活动路由不同",
+                                    ));
+                                }
+                                if live.floor.is_some() {
+                                    routing::active_context(&tr, &existing.changer_serial, live)
+                                        .await?;
+                                }
+                                let route = live.identity;
                                 if existing.phase == LibraryOnboardPhase::Blocked
                                     && basis == Some(&existing)
                                 {
@@ -2612,8 +2647,9 @@ impl ManagedCatalog {
                     requests::retry_result(
                         async {
                             if let Some(raw) = tr.get(&routing::active_key(serial), false).await? {
-                                let existing = routing::decode_active(&raw)?;
-                                routing::active_context(&tr, serial, existing).await?;
+                                let live = routing::decode_live_active(&raw)?;
+                                routing::active_context(&tr, serial, live).await?;
+                                let existing = live.identity;
                                 if existing.route.namespace != namespace {
                                     return Err(CatalogError::Invalid(
                                         "带库已由不同初始化请求激活",

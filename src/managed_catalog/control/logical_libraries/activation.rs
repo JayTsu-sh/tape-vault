@@ -195,7 +195,8 @@ impl ManagedCatalog {
                         }
                         let active = routing::active_key(serial);
                         let raw = tr.get(&active, false).await?.ok_or(CatalogError::Incomplete)?;
-                        if raw[0] != routing::HANDOFF_ROUTE_VERSION && !routing::is_drive_route(raw[0]) {
+                        let live = routing::decode_live_active(&raw)?;
+                        if live.mode != routing::HANDOFF_ROUTE_VERSION && !routing::is_drive_route(live.mode) {
                             return Err(CatalogError::Invalid("首次启用逻辑带库须采用受保护的交还路由"));
                         }
                         if release.phase != LibraryHandoffPhase::Released
@@ -281,10 +282,8 @@ impl ManagedCatalog {
                             tr.set(&pool_binding_key(ns, serial, pool.id), logical.id.as_bytes());
                             tr.set(&pool_membership_key(ns, serial, logical.id, pool.id), b"");
                         }
-                        if raw[0] == routing::HANDOFF_ROUTE_VERSION {
-                            let mut upgraded = raw.to_vec();
-                            upgraded[0] = routing::LOGICAL_ROUTE_VERSION;
-                            tr.set(&active, &upgraded);
+                        if live.mode == routing::HANDOFF_ROUTE_VERSION {
+                            tr.set(&active, &routing::change_live_mode(&raw, routing::LOGICAL_ROUTE_VERSION)?);
                         }
                         report["status"] = json!("enabled");
                         report.as_object_mut().expect("回执为 JSON 对象").remove("pools");

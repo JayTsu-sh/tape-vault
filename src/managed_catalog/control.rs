@@ -679,7 +679,7 @@ async fn verified_placement_in_state(
     Ok(Some(p))
 }
 
-fn library_prefix(namespace: Uuid) -> Vec<u8> {
+pub(super) fn library_prefix(namespace: Uuid) -> Vec<u8> {
     let mut k = key(b'U');
     k.extend_from_slice(namespace.as_bytes());
     k

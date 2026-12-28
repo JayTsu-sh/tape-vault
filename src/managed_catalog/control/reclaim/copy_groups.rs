@@ -1246,11 +1246,15 @@ pub(in crate::managed_catalog) async fn require_no_group_recovery_at(
         return Ok(());
     }
     validate_parent_intent(&saved["intent"])?;
-    let route = routing::decode_active(
+    let route = routing::verified_live_active_at(
+        tr,
+        &placement.library_serial,
         &tr.get(&routing::active_key(&placement.library_serial), false)
             .await?
             .ok_or(CatalogError::Incomplete)?,
-    )?;
+    )
+    .await?
+    .identity;
     let parent = ReclaimReservation {
         intent: saved["intent"].clone(),
         route,

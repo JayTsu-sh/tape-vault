@@ -869,11 +869,15 @@ pub(in crate::managed_catalog) async fn require_checkpoint_at(
     let serial = route.parent["library"]
         .as_str()
         .ok_or(CatalogError::Incomplete)?;
-    let active_route = routing::decode_active(
+    let active_route = routing::verified_live_active_at(
+        tr,
+        serial,
         &tr.get(&routing::active_key(serial), false)
             .await?
             .ok_or(CatalogError::Incomplete)?,
-    )?;
+    )
+    .await?
+    .identity;
     let parent = ReclaimReservation {
         intent: route.parent.clone(),
         route: active_route,
