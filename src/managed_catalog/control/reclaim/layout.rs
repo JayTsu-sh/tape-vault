@@ -334,10 +334,9 @@ impl ManagedCatalog {
         let Some(raw) = tr.get(&routing::active_key(serial), false).await? else {
             return Ok(None);
         };
-        let live = routing::decode_live_active(&raw)?;
-        routing::active_context(&tr, serial, live).await?;
-        let route = live.identity;
-        if !routing::is_drive_route(live.mode) {
+        let route = routing::decode_active(&raw)?;
+        routing::active_context(&tr, serial, route).await?;
+        if !routing::is_drive_route(raw[0]) {
             return Err(CatalogError::OwnerFenced);
         }
         drive_placement_at(&tr, route.route.namespace, serial).await

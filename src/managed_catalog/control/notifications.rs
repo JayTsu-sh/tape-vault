@@ -480,11 +480,10 @@ pub(super) async fn tape_changed_at(
         // Staged imports have no active virtual pool roots yet. Notifications
         // begin with the live management model, never with provisional imports.
         let Some(active) = tr.get(&routing::active_key(serial), false).await? else { return Ok(()); };
-        let live = routing::verified_live_active_at(tr, serial, &active).await?;
-        if live.identity.route.namespace != ns { return Ok(()); }
+        if routing::decode_active(&active)?.route.namespace != ns { return Ok(()); }
         let data = inventory::inventory_entry(tr, serial, ns, barcode).await?
             .unwrap_or_else(|| json!({"barcode":barcode,"assignment":null,"pool":null}));
-        let (observation, owner_matches) = if routing::is_drive_route(live.mode) {
+        let (observation, owner_matches) = if routing::is_drive_route(active[0]) {
             let (inventory, current) = library_observations::management_inventory_at(
                 tr, ns, serial, None, true,
             ).await?;

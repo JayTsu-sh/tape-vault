@@ -1819,9 +1819,7 @@ pub(super) async fn task_progress(tr: &Transaction, task: &Value) -> Result<Valu
         .get(&routing::active_key(serial), false)
         .await?
         .ok_or(CatalogError::Corrupt("设备任务活动路由缺失"))?;
-    let route = routing::verified_live_active_at(tr, serial, &active)
-        .await?
-        .identity;
+    let route = routing::decode_active(&active)?;
     if route.route.namespace != request.namespace() {
         return Err(CatalogError::Corrupt("设备任务进度命名空间与路由不符"));
     }

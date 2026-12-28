@@ -155,15 +155,11 @@ fn save(tr: &Transaction, value: &LibraryHandoff) {
 
 async fn require_protected_route(tr: &Transaction, serial: &str) -> Result<()> {
     let route = tr.get(&routing::active_key(serial), false).await?;
-    let mode = match route.as_deref() {
-        Some(raw) => Some(
-            routing::verified_live_active_at(tr, serial, raw)
-                .await?
-                .mode,
-        ),
-        None => None,
-    };
-    if !mode.is_some_and(routing::supports_handoff) {
+    if !route
+        .as_deref()
+        .and_then(|raw| raw.first().copied())
+        .is_some_and(routing::supports_handoff)
+    {
         return Err(CatalogError::Invalid(
             "带库缺少离线启用的交还路由保护，须先确认旧执行器和设备命令已排空",
         ));
@@ -298,11 +294,10 @@ impl ManagedCatalog {
                             .get(&routing::active_key(serial), false)
                             .await?
                             .ok_or(CatalogError::Incomplete)?;
-                        let live = routing::decode_live_active(&raw)?;
-                        if routing::is_drive_route(live.mode) {
+                        if routing::is_drive_route(raw[0]) {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        if !routing::supports_handoff(live.mode) {
+                        if !routing::supports_handoff(raw[0]) {
                             return Ok(false);
                         }
                         if read_at(&tr, ns, serial, None)
@@ -418,13 +413,12 @@ impl ManagedCatalog {
                         // commands, so only here may an unresolved fence be removed.
                         let prefix = fence_prefix(namespace, serial);
                         tr.clear_range(&prefix, &prefix_end(&prefix));
-                        if routing::supports_handoff(routing::decode_live_active(&saved)?.mode) {
+                        if routing::supports_handoff(saved[0]) {
                             return Ok(());
                         }
-                        tr.set(
-                            &key,
-                            &routing::change_live_mode(&saved, routing::HANDOFF_ROUTE_VERSION)?,
-                        );
+                        let mut upgraded = saved.to_vec();
+                        upgraded[0] = routing::HANDOFF_ROUTE_VERSION;
+                        tr.set(&key, &upgraded);
                         Ok(())
                     }
                     .await,

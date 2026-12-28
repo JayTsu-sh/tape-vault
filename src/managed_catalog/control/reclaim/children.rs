@@ -299,15 +299,11 @@ async fn child_at_with_request(
     if parent["owner_epoch"] != owner {
         return Err(CatalogError::OwnerFenced);
     }
-    let route = routing::verified_live_active_at(
-        tr,
-        &intent.library_serial,
+    let route = routing::decode_active(
         &tr.get(&routing::active_key(&intent.library_serial), false)
             .await?
             .ok_or(CatalogError::Incomplete)?,
-    )
-    .await?
-    .identity;
+    )?;
     let reservation = ReclaimReservation {
         intent: parent["intent"].clone(),
         route,
@@ -361,15 +357,11 @@ async fn parent_for_request_at(
     if token["library"] != request.library_serial || reverse.is_none() {
         return Err(CatalogError::PoolBusy);
     }
-    let route = routing::verified_live_active_at(
-        tr,
-        &request.library_serial,
+    let route = routing::decode_active(
         &tr.get(&routing::active_key(&request.library_serial), false)
             .await?
             .ok_or(CatalogError::Incomplete)?,
-    )
-    .await?
-    .identity;
+    )?;
     if route.route.namespace != request.namespace {
         return Err(CatalogError::OwnerFenced);
     }
@@ -803,15 +795,11 @@ pub(super) async fn parent_for_stored_child_at(
         .ok_or(CatalogError::Incomplete)?;
     let saved = decode(&raw)?;
     validate_parent_intent(&saved["intent"])?;
-    let route = routing::verified_live_active_at(
-        tr,
-        &child.library_serial,
+    let route = routing::decode_active(
         &tr.get(&routing::active_key(&child.library_serial), false)
             .await?
             .ok_or(CatalogError::Incomplete)?,
-    )
-    .await?
-    .identity;
+    )?;
     let parent = ReclaimReservation {
         intent: saved["intent"].clone(),
         route,

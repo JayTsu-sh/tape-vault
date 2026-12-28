@@ -344,8 +344,8 @@ impl ManagedCatalog {
         if let Some(bytes) = raw.as_deref()
             && retired_nodes::from_node_record(namespace, id, bytes)?.is_some()
         {
-            let active =
-                namespace_is_active(tr.get(&namespace_key(namespace), true).await?.as_deref())?;
+            let active = tr.get(&namespace_key(namespace), true).await?.as_deref()
+                == Some(&[NamespaceState::Active as u8][..]);
             if !active || published.is_some() {
                 return Err(CatalogError::Corrupt(
                     "已删除 inode 与命名空间或活动发布不一致",

@@ -300,7 +300,8 @@ pub(super) async fn require_namespace(tr: &Transaction, namespace: Uuid) -> Resu
 }
 
 pub(super) async fn require_recorded_namespace(tr: &Transaction, namespace: Uuid) -> Result<()> {
-    match authority_floor::read_namespace_state_at(tr, namespace, false).await? {
+    let state = tr.get(&namespace_key(namespace), false).await?;
+    match state.as_deref().map(decode_namespace_state).transpose()? {
         Some(state) if state != NamespaceState::Discarded => Ok(()),
         _ => Err(CatalogError::Incomplete),
     }
@@ -349,8 +350,8 @@ impl ManagedCatalog {
         }
         let tr = self.db.create_trx()?;
         require_recorded_namespace(&tr, namespace).await?;
-        let active =
-            namespace_is_active(tr.get(&namespace_key(namespace), true).await?.as_deref())?;
+        let active = tr.get(&namespace_key(namespace), true).await?.as_deref()
+            == Some(&[NamespaceState::Active as u8][..]);
         let w = window(&tr, namespace).await?;
         let page = read_page(&tr, &prefix, after, limit, true).await?;
         let mut items = Vec::with_capacity(page.items.len());
@@ -420,9 +421,9 @@ impl ManagedCatalog {
                     retry_result(
                         async {
                             if active {
-                                if !namespace_is_active(
-                                    tr.get(&namespace_key(r.namespace), false).await?.as_deref(),
-                                )? {
+                                if tr.get(&namespace_key(r.namespace), false).await?.as_deref()
+                                    != Some(&[NamespaceState::Active as u8][..])
+                                {
                                     return Err(CatalogError::Incomplete);
                                 }
                                 if !routing::require_active_owner(
@@ -561,9 +562,9 @@ impl ManagedCatalog {
                     retry_result(
                         async {
                             require_recorded_namespace(&tr, r.namespace).await?;
-                            let active = namespace_is_active(
-                                tr.get(&namespace_key(r.namespace), false).await?.as_deref(),
-                            )?;
+                            let active =
+                                tr.get(&namespace_key(r.namespace), false).await?.as_deref()
+                                    == Some(&[NamespaceState::Active as u8][..]);
                             if active
                                 && !routing::require_active_owner(
                                     &tr,

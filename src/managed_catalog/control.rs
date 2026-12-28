@@ -679,7 +679,7 @@ async fn verified_placement_in_state(
     Ok(Some(p))
 }
 
-pub(super) fn library_prefix(namespace: Uuid) -> Vec<u8> {
+fn library_prefix(namespace: Uuid) -> Vec<u8> {
     let mut k = key(b'U');
     k.extend_from_slice(namespace.as_bytes());
     k
@@ -1027,11 +1027,6 @@ impl ManagedCatalog {
                 async move {
                     if let Err(error) = require_control_building_or_ready(&tr, namespace).await {
                         return Ok(Err(error));
-                    }
-                    if let Err(error) =
-                        authority_floor::require_unsealed_scope(&tr, namespace).await
-                    {
-                        return requests::retry_result(Err(error));
                     }
                     match tr.get(&record, false).await? {
                         Some(value) if value.is_empty() => Ok(Ok(ControlOutcome::AlreadyExists)),

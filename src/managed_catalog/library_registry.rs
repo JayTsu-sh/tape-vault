@@ -549,9 +549,6 @@ where
     if start_point(namespace_key(input.namespace)).await?.is_some() {
         return Ok(Some("目标 namespace 已被占用".into()));
     }
-    if start_scan(authority_floor::compact_scope_prefix(input.namespace)).await? {
-        return Ok(Some("目标 namespace 已封存格式兼容性范围".into()));
-    }
     for kinds in cleanup::NAMESPACE_ROWS.chunks(ONBOARD_READ_BATCH_SIZE) {
         let prefixes: Vec<_> = kinds
             .iter()
@@ -913,7 +910,6 @@ pub(super) async fn active_context(
     tr: &Transaction,
     serial: &str,
     active: ActiveLibraryRoute,
-    floor: Option<authority_floor::ReaderFloor>,
     certificate: &[u8],
 ) -> Result<u64> {
     let (namespace, cert_serial, _) = decode_onboard_certificate(certificate)?;
@@ -950,7 +946,7 @@ pub(super) async fn active_context(
         attributes: None,
     });
     if route?.as_deref() != Some(routing::encode_route(active.route).as_slice())
-        || !authority_floor::matches_active_state(state?.as_deref(), floor)?
+        || state?.as_deref() != Some(&[NamespaceState::Active as u8])
         || managed?.as_deref() != Some(&[])
         || library?.as_deref() != Some(&[])
         || root?.as_deref() != Some(root_bytes.as_slice())
@@ -1543,16 +1539,7 @@ impl ManagedCatalog {
                             .get(&routing::active_key(changer_serial), false)
                             .await?
                             .ok_or(CatalogError::Incomplete)?;
-                        let live = routing::decode_live_active(&raw_route)?;
-                        if library.changer_serial != changer_serial
-                            || library.namespace != live.identity.route.namespace
-                        {
-                            return Err(CatalogError::Corrupt("受管带库登记与活动路由不同"));
-                        }
-                        if live.floor.is_some() {
-                            routing::active_context(&tr, changer_serial, live).await?;
-                        }
-                        let route = live.identity;
+                        let route = routing::decode_active(&raw_route)?;
                         Ok(Some((library, route)))
                     }
                     .await,
@@ -1581,11 +1568,8 @@ impl ManagedCatalog {
                             let reads = page
                                 .items
                                 .into_iter()
-                                .map(|(key, value)| {
+                                .map(|(_, value)| {
                                     let library = decode_library_scope(&value)?;
-                                    if key != library_key(&library.changer_serial) {
-                                        return Err(CatalogError::Corrupt("受管带库登记键不一致"));
-                                    }
                                     let route = tr
                                         .get(&routing::active_key(&library.changer_serial), false);
                                     Ok((library, route))
@@ -1600,21 +1584,7 @@ impl ManagedCatalog {
                                     continue;
                                 }
                                 let raw_route = route.await?.ok_or(CatalogError::Incomplete)?;
-                                let live = routing::decode_live_active(&raw_route)?;
-                                if library.namespace != live.identity.route.namespace {
-                                    return Err(CatalogError::Corrupt(
-                                        "受管带库登记与活动路由不同",
-                                    ));
-                                }
-                                if live.floor.is_some() {
-                                    routing::audit_active_context(
-                                        &tr,
-                                        &library.changer_serial,
-                                        live,
-                                    )
-                                    .await?;
-                                }
-                                out.push((library, live.identity));
+                                out.push((library, routing::decode_active(&raw_route)?));
                             }
                             after = page.next;
                             if after.is_none() {
@@ -1804,19 +1774,7 @@ impl ManagedCatalog {
                                     .get(&routing::active_key(&existing.changer_serial), false)
                                     .await?
                                     .ok_or(CatalogError::Incomplete)?;
-                                let live = routing::decode_live_active(&route_raw)?;
-                                if library.changer_serial != existing.changer_serial
-                                    || library.namespace != live.identity.route.namespace
-                                {
-                                    return Err(CatalogError::Corrupt(
-                                        "受管带库登记与活动路由不同",
-                                    ));
-                                }
-                                if live.floor.is_some() {
-                                    routing::active_context(&tr, &existing.changer_serial, live)
-                                        .await?;
-                                }
-                                let route = live.identity;
+                                let route = routing::decode_active(&route_raw)?;
                                 if existing.phase == LibraryOnboardPhase::Blocked
                                     && basis == Some(&existing)
                                 {
@@ -2654,9 +2612,8 @@ impl ManagedCatalog {
                     requests::retry_result(
                         async {
                             if let Some(raw) = tr.get(&routing::active_key(serial), false).await? {
-                                let live = routing::decode_live_active(&raw)?;
-                                routing::active_context(&tr, serial, live).await?;
-                                let existing = live.identity;
+                                let existing = routing::decode_active(&raw)?;
+                                routing::active_context(&tr, serial, existing).await?;
                                 if existing.route.namespace != namespace {
                                     return Err(CatalogError::Invalid(
                                         "带库已由不同初始化请求激活",
@@ -2677,7 +2634,6 @@ impl ManagedCatalog {
                             if tr.get(&namespace_key(namespace), false).await?.is_some() {
                                 return Err(CatalogError::Invalid("初始化要求未使用的 namespace"));
                             }
-                            authority_floor::require_unsealed_scope(&tr, namespace).await?;
                             for &kind in cleanup::NAMESPACE_ROWS {
                                 let mut prefix = key(kind);
                                 prefix.extend_from_slice(namespace.as_bytes());
