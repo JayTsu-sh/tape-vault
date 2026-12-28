@@ -228,8 +228,12 @@ impl BodyAppendAdmission {
         if intent.expected_version.is_some()
             || intent.expected_size == 0
             || intent.expected_size > crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
+            || start.block_size as usize != crate::tape::commands::BATCH_RECORD_BYTES
+            || !intent
+                .expected_size
+                .is_multiple_of(u64::from(start.block_size))
         {
-            return Err(CatalogError::Invalid("实验分页目录仅支持非空新文件"));
+            return Err(CatalogError::Invalid("分页目录仅支持非空对齐新文件"));
         }
         let mut admission =
             Self::new_deferred_paged_registration_group(route, batch, start, intent)?;
@@ -356,6 +360,10 @@ impl BodyAppendAdmission {
     #[cfg(not(test))]
     pub(super) fn is_paged_registration(&self) -> bool {
         self.paged_registration
+    }
+
+    pub(super) fn is_paged_visibility(&self) -> bool {
+        self.paged_visibility
     }
 
     /// Recover the exact original append range from its versioned row. The
@@ -644,6 +652,14 @@ pub(in crate::managed_catalog) async fn require_no_deferred_at(
 }
 
 #[cfg(feature = "fdb")]
+pub(crate) enum PendingWriterBody {
+    Ordinary,
+    Deferred(ActiveFileIntent),
+    LegacyShared,
+    DeferredShared(shared_records::PendingSharedRecovery),
+}
+
+#[cfg(feature = "fdb")]
 impl ManagedCatalog {
     /// Discover the first original member of the deferred volume group under
     /// the current writer authority. Physical order determines its leader.
@@ -655,6 +671,26 @@ impl ManagedCatalog {
         volume: Uuid,
         reservation: crate::scsi::reservation::ReservationKey,
     ) -> Result<Option<ActiveFileIntent>> {
+        match self
+            .pending_writer_body(serial, route, writer_epoch, volume, reservation)
+            .await?
+        {
+            PendingWriterBody::Ordinary => Ok(None),
+            PendingWriterBody::Deferred(intent) => Ok(Some(intent)),
+            PendingWriterBody::LegacyShared | PendingWriterBody::DeferredShared(_) => {
+                Err(CatalogError::PoolBusy)
+            }
+        }
+    }
+
+    pub(crate) async fn pending_writer_body(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        volume: Uuid,
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) -> Result<PendingWriterBody> {
         let tr = self.db.create_trx()?;
         let namespace = volume_write_binding::require_deferred_checkpoint_writer_at(
             &tr,
@@ -672,7 +708,28 @@ impl ManagedCatalog {
         }
         if rows.items.is_empty() {
             require_no_live_frontier_at(&tr, namespace, volume).await?;
-            return Ok(None);
+            return Ok(PendingWriterBody::Ordinary);
+        }
+        if rows
+            .items
+            .iter()
+            .any(|(key, raw)| key.len() == prefix.len() + 16 && raw.starts_with(b"SRD1"))
+        {
+            return shared_records::classify_pending_at(
+                &tr,
+                serial,
+                route,
+                namespace,
+                volume,
+                writer_epoch,
+                &rows,
+            )
+            .await
+            .map(PendingWriterBody::DeferredShared);
+        }
+        if matches!(rows.items.as_slice(), [(key, raw)] if key.len() == prefix.len() + 16 && raw.starts_with(b"SRR1"))
+        {
+            return Ok(PendingWriterBody::LegacyShared);
         }
         let mut group = Vec::with_capacity(rows.items.len());
         for (key, value) in rows.items {
@@ -688,7 +745,7 @@ impl ManagedCatalog {
             group.push(original);
         }
         if group.len() == 1 && !group[0].is_deferred() {
-            return Ok(None);
+            return Ok(PendingWriterBody::Ordinary);
         }
         sort_volume_members(&mut group)?;
         validate_volume_groups(&group)?;
@@ -701,7 +758,7 @@ impl ManagedCatalog {
                 return Err(CatalogError::Corrupt("原延迟正文准入缺少原预约"));
             }
         }
-        Ok(Some(group[0].original.clone()))
+        Ok(PendingWriterBody::Deferred(group[0].original.clone()))
     }
 }
 
@@ -719,6 +776,15 @@ async fn deferred_volume_rows(
 ) -> Result<Vec<BodyAppendAdmission>> {
     let prefix = volume_prefix(intent);
     let rows = read_page(tr, &prefix, None, MAX_PAGED_GROUP_FILES, false).await?;
+    decode_deferred_volume_rows(intent, &prefix, rows)
+}
+
+#[cfg(feature = "fdb")]
+fn decode_deferred_volume_rows(
+    intent: &ActiveFileIntent,
+    prefix: &[u8],
+    rows: Page<(Vec<u8>, Vec<u8>)>,
+) -> Result<Vec<BodyAppendAdmission>> {
     if rows.next.is_some() {
         return Err(CatalogError::PoolBusy);
     }
@@ -740,6 +806,39 @@ async fn deferred_volume_rows(
         validate_volume_groups(&group)?;
     }
     Ok(group)
+}
+
+/// The successful ordinary member path already reads the volume reservation
+/// range. Classify an explicit SRD1 row in that range before attempting the
+/// ordinary-only decoder. Full mixed-envelope validation still follows in
+/// the receipt verifier, and no other decoding or FDB error selects it.
+#[cfg(feature = "fdb")]
+async fn live_receipt_has_mixed_group_at(
+    tr: &Transaction,
+    candidate: &BodyAppendAdmission,
+) -> Result<bool> {
+    let intent = &candidate.original;
+    let prefix = volume_prefix(intent);
+    let rows = read_page(tr, &prefix, None, MAX_PAGED_GROUP_FILES, false).await?;
+    if rows.next.is_some() {
+        return Err(CatalogError::PoolBusy);
+    }
+    if candidate.frontier_group
+        && rows
+            .items
+            .iter()
+            .any(|(key, raw)| key.len() == prefix.len() + 16 && raw.starts_with(b"SRD1"))
+    {
+        return Ok(true);
+    }
+    let group = decode_deferred_volume_rows(intent, &prefix, rows)?;
+    if !group
+        .iter()
+        .any(|member| member.encode() == candidate.encode())
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    Ok(false)
 }
 
 #[cfg(feature = "fdb")]

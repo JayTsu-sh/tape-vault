@@ -4,12 +4,14 @@ use super::deferred_publish::{Group, source_key};
 use super::*;
 use crate::ltfs::volume::{
     CommittedIndexConstruct, DeferredCheckpointDescription, DeferredIncrementalProof,
-    SharedBodyEnd, VerifiedDeferredCheckpoint,
 };
+#[cfg(test)]
+use crate::ltfs::volume::{SharedBodyEnd, VerifiedDeferredCheckpoint};
 use crate::scsi::reservation::ReservationKey;
 
 /// One independently retained physical witness spans the cold mount, original
 /// issue, all DP/IP mutations, MAM and final media verification.
+#[cfg(test)]
 pub(in crate::managed_catalog) struct SharedCheckpointTransport<'a> {
     device: &'a dyn crate::scsi::transport::ScsiTransport,
     _lane: crate::scsi::transport::GuardedLaneScope<'a>,
@@ -23,6 +25,7 @@ pub(in crate::managed_catalog) struct SharedCheckpointTransport<'a> {
     failed: std::cell::Cell<bool>,
 }
 
+#[cfg(test)]
 impl<'a> SharedCheckpointTransport<'a> {
     pub(in crate::managed_catalog) fn new(
         device: &'a dyn crate::scsi::transport::ScsiTransport,
@@ -202,6 +205,7 @@ impl<'a> SharedCheckpointTransport<'a> {
     }
 }
 
+#[cfg(test)]
 impl crate::scsi::transport::ScsiTransport for SharedCheckpointTransport<'_> {
     crate::scsi::transport::forward_fc_path!(device);
     fn execute_no_data(
@@ -504,6 +508,7 @@ pub(super) async fn require_settled_at(tr: &Transaction, group: &Group) -> Resul
         || settled.as_ref() != settled_value(&group.pending, &raw, eod, files)
         || active_volume::deferred_checkpoint_history_at(tr, plan.dp.into()).await?
             != Some(history(group, &plan, &raw, files))
+        || active_volume::stored_file_count_at(tr, plan.dp.into()).await? != Some(files)
     {
         return Err(corrupt());
     }
@@ -553,13 +558,7 @@ pub(in crate::managed_catalog) async fn shared_history_description_at(
     Ok(Some(description))
 }
 
-pub(in crate::managed_catalog) async fn require_shared_history_plan_at(
-    tr: &Transaction,
-    saved: &active_volume::DeferredCheckpointHistory,
-) -> Result<bool> {
-    Ok(shared_history_description_at(tr, saved).await?.is_some())
-}
-
+#[cfg(test)]
 async fn require_authority(
     tr: &Transaction,
     group: &Group,
@@ -602,6 +601,7 @@ async fn require_authority(
     group.require_published(tr).await
 }
 
+#[cfg(test)]
 impl ManagedCatalog {
     async fn settle_shared_checkpoint(
         &self,

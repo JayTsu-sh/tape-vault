@@ -19,10 +19,9 @@ pub(in crate::managed_catalog) use checkpoint::{
     deferred_maintenance_retains_ip_at, require_deferred_ip_catchup_at,
     require_deferred_maintenance_history_at, require_history_plan_at,
 };
-#[cfg(test)]
 pub(super) use debt::MixedOrdinary;
-#[cfg(test)]
-pub(super) use debt::frontier::{encode_mixed_live, mixed_live_leader, mixed_live_shared_proof};
+pub(super) use debt::frontier::encode_mixed_live;
+pub(super) use debt::frontier::{mixed_live_leader, mixed_live_shared_proof};
 pub(in crate::managed_catalog) use debt::occupied_file_count_at;
 pub(crate) use debt::{
     DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember, PublishedDeferredGroup,
@@ -307,7 +306,6 @@ fn record_key_for_identity(
 /// the verified pre-append index baseline; the file did not come from it.
 #[derive(Clone, Debug)]
 pub(in crate::managed_catalog) struct DeferredBodySource {
-    #[cfg(test)]
     pub(in crate::managed_catalog) shared_deferred: bool,
     pub(in crate::managed_catalog) receipt: CommitReceipt,
     /// The original receipt stays immutable when a node publication inherits its body.
@@ -325,7 +323,6 @@ impl DeferredBodySource {
     fn from_evidence(evidence: &DurableBodyEvidence, debt: &debt::IndexDebt) -> Result<Self> {
         let admission = &evidence.admission;
         Ok(Self {
-            #[cfg(test)]
             shared_deferred: false,
             receipt: evidence.receipt.clone(),
             inherited_copy: None,
@@ -453,23 +450,9 @@ pub(in crate::managed_catalog) async fn confirmed_deferred_member_at(
     receipt: &CommitReceipt,
     attempt: Option<&ActiveFileIntent>,
 ) -> Result<()> {
-    #[cfg(test)]
-    if Box::pin(super::shared_records::confirmed_shared_receipt_at(
-        tr, request, receipt, attempt,
-    ))
-    .await?
-    {
+    let Some(group) = confirmed_group_at(tr, request, receipt, attempt).await? else {
         return Ok(());
-    }
-    #[cfg(test)]
-    if Box::pin(super::shared_records::confirmed_mixed_ordinary_receipt_at(
-        tr, request, receipt, attempt,
-    ))
-    .await?
-    {
-        return Ok(());
-    }
-    let group = confirmed_group_at(tr, request, receipt, attempt).await?;
+    };
     let live_window = if attempt.is_some() {
         Some(requests::window(tr, receipt.namespace).await?)
     } else {
@@ -499,23 +482,9 @@ pub(in crate::managed_catalog) async fn confirmed_deferred_receipt_at(
     if let Some(attempt) = active_file_attempt_at(tr, request).await? {
         return confirmed_deferred_member_at(tr, request, receipt, Some(&attempt)).await;
     }
-    #[cfg(test)]
-    if Box::pin(super::shared_records::confirmed_shared_receipt_at(
-        tr, request, receipt, None,
-    ))
-    .await?
-    {
+    let Some(group) = confirmed_group_at(tr, request, receipt, None).await? else {
         return Ok(());
-    }
-    #[cfg(test)]
-    if Box::pin(super::shared_records::confirmed_mixed_ordinary_receipt_at(
-        tr, request, receipt, None,
-    ))
-    .await?
-    {
-        return Ok(());
-    }
-    let group = confirmed_group_at(tr, request, receipt, None).await?;
+    };
     require_historical_publications_at(tr, &group).await
 }
 
@@ -538,7 +507,7 @@ async fn confirmed_group_at(
     request: &ActiveFileRequest,
     receipt: &CommitReceipt,
     attempt: Option<&ActiveFileIntent>,
-) -> Result<Vec<(DurableBodyEvidence, debt::IndexDebt)>> {
+) -> Result<Option<Vec<(DurableBodyEvidence, debt::IndexDebt)>>> {
     let key = record_key_for_identity(
         receipt.namespace,
         receipt.volume_id,
@@ -546,7 +515,16 @@ async fn confirmed_group_at(
         receipt.operation_id,
         SUBTYPE,
     );
-    let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
+    let Some(raw) = tr.get(&key, false).await? else {
+        if Box::pin(super::shared_records::confirmed_shared_receipt_at(
+            tr, request, receipt, attempt,
+        ))
+        .await?
+        {
+            return Ok(None);
+        }
+        return Err(CatalogError::Incomplete);
+    };
     let evidence = DurableBodyEvidence::decode_for_key(
         receipt.namespace,
         receipt.volume_id,
@@ -569,8 +547,20 @@ async fn confirmed_group_at(
         {
             return Err(CatalogError::Corrupt("原副本延迟正文预约不同"));
         }
-        require_available(tr, original, Some(&evidence.admission), true).await?;
         if evidence.admission.is_grouped() {
+            if live_receipt_has_mixed_group_at(tr, &evidence.admission).await? {
+                if Box::pin(super::shared_records::confirmed_mixed_ordinary_receipt_at(
+                    tr,
+                    request,
+                    receipt,
+                    Some(attempt),
+                ))
+                .await?
+                {
+                    return Ok(None);
+                }
+                return Err(CatalogError::Corrupt("共享预约缺少原混合前沿"));
+            }
             let admitted = deferred_group_rows(tr, original).await?;
             let leader = &admitted.first().ok_or(CatalogError::Incomplete)?.original;
             let group = debt::load_ordered_group(tr, leader)
@@ -586,6 +576,7 @@ async fn confirmed_group_at(
             .await?;
             group
         } else {
+            require_available(tr, original, Some(&evidence.admission), true).await?;
             debt::load_ordered_group(tr, original)
                 .await?
                 .ok_or(CatalogError::Incomplete)?
@@ -607,6 +598,16 @@ async fn confirmed_group_at(
         if history.namespace != receipt.namespace || history.scan != receipt.volume_scan_id {
             return Err(CatalogError::Corrupt("原副本延迟检查点历史身份不同"));
         }
+        let Some(raw_plan) = checkpoint::read_optional_history_plan_at(tr, &history).await? else {
+            if Box::pin(super::shared_records::confirmed_historical_ordinary_at(
+                tr, request, receipt, &history,
+            ))
+            .await?
+            {
+                return Ok(None);
+            }
+            return Err(CatalogError::Incomplete);
+        };
         let leader_key = record_key_for_identity(
             receipt.namespace,
             receipt.volume_id,
@@ -628,7 +629,7 @@ async fn confirmed_group_at(
         let (group, _) = debt::checkpoint_common::load_at(tr, &leader.admission.original)
             .await?
             .ok_or(CatalogError::Incomplete)?;
-        checkpoint::require_history_group_at(tr, &history, &group).await?;
+        checkpoint::require_history_group_at(tr, &history, &group, &raw_plan).await?;
         for (proof, _) in &group {
             let member = &proof.admission.original;
             if matching_at(tr, &proof.receipt).await?.is_some()
@@ -645,7 +646,7 @@ async fn confirmed_group_at(
     {
         return Err(CatalogError::Corrupt("原副本延迟正文组缺少成员"));
     }
-    Ok(group)
+    Ok(Some(group))
 }
 
 // An existing settled proof is reusable only within one read-only FDB page.
@@ -695,7 +696,8 @@ async fn require_typed_history_source_at(
         &evidence.receipt,
         None,
     ))
-    .await?;
+    .await?
+    .ok_or(CatalogError::Incomplete)?;
     let _ = TYPED_HISTORY_READ_SCOPE.try_with(|scope| {
         if scope.transaction == transaction {
             scope
@@ -740,16 +742,17 @@ pub(in crate::managed_catalog) async fn classify_deferred_body_source_at(
     else {
         return Err(CatalogError::Invalid("副本不是延迟正文来源"));
     };
-    #[cfg(test)]
-    if let Some(shared) = Box::pin(super::shared_records::shared_source_at(
-        tr, namespace, file, copy_id, copy,
-    ))
-    .await?
-    {
-        return Ok(DeferredBodyResolution::Canonical(shared));
-    }
     let key = record_key_for_identity(namespace, copy.volume_id, request_epoch, operation, SUBTYPE);
-    let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
+    let Some(raw) = tr.get(&key, false).await? else {
+        // Shared files have no individual ordinary body record. Only exact
+        // absence allows the independently authenticated SDS1 group source.
+        let shared = Box::pin(super::shared_records::shared_source_at(
+            tr, namespace, file, copy_id, copy,
+        ))
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+        return Ok(DeferredBodyResolution::Canonical(shared));
+    };
     let evidence = DurableBodyEvidence::decode_for_key(
         namespace,
         copy.volume_id,

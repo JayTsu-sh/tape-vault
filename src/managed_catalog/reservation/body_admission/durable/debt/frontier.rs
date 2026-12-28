@@ -80,7 +80,6 @@ impl Group {
         })
     }
 
-    #[cfg(test)]
     fn require_mixed_budget(
         &self,
         shared_files: usize,
@@ -282,7 +281,6 @@ fn decode_live(raw: &[u8], key: &[u8]) -> Result<Vec<(Group, bool)>> {
 /// The test-only mixed envelope occupies the same old live key. Its payload
 /// binds the authenticated singleton ordinary value and the exact shared
 /// reservation and claims. The ordinary decoder above rejects its version.
-#[cfg(test)]
 pub(in crate::managed_catalog::reservation::body_admission) fn encode_mixed_live(
     key: &[u8],
     original_live: &[u8],
@@ -303,7 +301,6 @@ pub(in crate::managed_catalog::reservation::body_admission) fn encode_mixed_live
 /// Identify the exact shared original in a current valid mixed envelope.
 /// A later valid ordinary frontier has no shared original. Unknown or damaged
 /// live encodings cannot establish a successful cancelled-result replay.
-#[cfg(test)]
 pub(in crate::managed_catalog::reservation::body_admission) fn mixed_live_shared_proof(
     raw: &[u8],
     key: &[u8],
@@ -332,7 +329,6 @@ pub(in crate::managed_catalog::reservation::body_admission) fn mixed_live_shared
     Ok(Some(shared))
 }
 
-#[cfg(test)]
 pub(in crate::managed_catalog::reservation::body_admission) fn mixed_live_leader(
     raw: &[u8],
     key: &[u8],
@@ -429,7 +425,6 @@ pub(super) async fn leaders_at(
 
 /// Reconstruct only a single published ordinary original, reserving the
 /// maximum encoded member debt for the new shared group before admission.
-#[cfg(test)]
 pub(super) async fn require_mixed_prefix_at(
     tr: &Transaction,
     members: &[(&DurableBodyEvidence, &IndexDebt)],

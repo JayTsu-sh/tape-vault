@@ -13,10 +13,10 @@ pub(super) const DP_ONLY_VERSION: u8 = 9;
 const ISSUE_SUBTYPE: u8 = 26;
 const SETTLED_SUBTYPE: u8 = 27;
 
-fn issue_key(intent: &ActiveFileIntent) -> Vec<u8> {
+pub(super) fn issue_key(intent: &ActiveFileIntent) -> Vec<u8> {
     record_key_for(intent, ISSUE_SUBTYPE)
 }
-fn settled_key(intent: &ActiveFileIntent) -> Vec<u8> {
+pub(super) fn settled_key(intent: &ActiveFileIntent) -> Vec<u8> {
     record_key_for(intent, SETTLED_SUBTYPE)
 }
 fn bad() -> CatalogError {
@@ -126,6 +126,30 @@ async fn authority_at(
         .await?
         .checked_add(members.iter().map(|(_, debt)| debt.added_files()).sum())
         .ok_or_else(bad)
+}
+
+async fn require_unpublished_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+    members: &[(DurableBodyEvidence, IndexDebt)],
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    reservation: ReservationKey,
+) -> Result<()> {
+    for key in [key_for(leader), issue_key(leader), settled_key(leader)] {
+        if tr.get(&key, false).await?.is_some() {
+            return Err(bad());
+        }
+    }
+    super::debt::directory_overlay::require_pending_typed_at(
+        tr,
+        leader,
+        members,
+        route,
+        epoch,
+        reservation,
+    )
+    .await
 }
 
 async fn original_at(
@@ -550,6 +574,118 @@ impl ManagedCatalog {
         .await
     }
 
+    /// An exact registered v9 body may remain unpublished when its writer
+    /// fails before the marker. Reauthenticate the original under the current
+    /// writer, then prove the complete physical body and the durable barrier.
+    /// This resolves the original request even if new index maintenance is
+    /// not currently admitted.
+    async fn recover_unpublished_typed_group(
+        &self,
+        leader: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: ReservationKey,
+        device: &dyn ScsiTransport,
+        #[cfg(test)] after_verified: impl FnOnce() -> TapeResult<()>,
+    ) -> TapeResult<()> {
+        let (members, expected_files) = {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            if !super::debt::directory_overlay::typed_marker_absent_at(&tr, leader)
+                .await
+                .map_err(catalog)?
+            {
+                return Ok(());
+            }
+            let members = original_at(&tr, leader).await.map_err(catalog)?;
+            let expected_files = authority_at(&tr, &members, route, epoch, reservation)
+                .await
+                .map_err(catalog)?;
+            require_unpublished_at(&tr, leader, &members, route, epoch, reservation)
+                .await
+                .map_err(catalog)?;
+            (members, expected_files)
+        };
+        let handle = device
+            .guarded_handle_id()
+            .ok_or(TapeError::ReadIntegrity("分页原设备通道缺失"))?;
+        let _pin = device.pin_guarded_lane(Some(handle))?;
+        let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
+        let mut physical_files = 0u64;
+        volume.index().walk_files(|_, _| physical_files += 1);
+        if physical_files.checked_add(members.iter().map(|(_, debt)| debt.added_files()).sum())
+            != Some(expected_files)
+        {
+            return Err(catalog(bad()));
+        }
+        let recovery = checkpoint_common::recover_members(&member_refs(&members), &mut volume)?;
+        let mut admission = Ok(());
+        let restored =
+            volume.restore_previously_persisted_deferred_body_with_admission(recovery, || {
+                admission = futures_executor::block_on(async {
+                    let tr = self
+                        .db
+                        .create_trx()
+                        .map_err(CatalogError::from)
+                        .map_err(catalog)?;
+                    let current = original_at(&tr, leader).await.map_err(catalog)?;
+                    require_same_group(&members, &current).map_err(catalog)?;
+                    if authority_at(&tr, &members, route, epoch, reservation)
+                        .await
+                        .map_err(catalog)?
+                        != expected_files
+                    {
+                        return Err(catalog(bad()));
+                    }
+                    require_unpublished_at(&tr, leader, &members, route, epoch, reservation)
+                        .await
+                        .map_err(catalog)
+                });
+                admission.is_ok()
+            })?;
+        admission?;
+        if !restored {
+            return Err(catalog(CatalogError::Incomplete));
+        }
+        // The exact body proof remains bound to this lane as the two FDB
+        // transactions await. No SCSI side effect can occur inside a retry.
+        let witness = volume.paged_registration_witness(reservation)?;
+        #[cfg(test)]
+        after_verified()?;
+        let source = debt::ordered_source_proof(&member_refs(&members)).map_err(catalog)?;
+        let lane = super::debt::directory_overlay::TypedPublicationLane::capture(device, source)
+            .map_err(catalog)?;
+        volume.require_paged_registration_witness(&witness)?;
+        self.publish_typed_deferred_group(leader, route, epoch, reservation, &lane)
+            .await
+            .map_err(catalog)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::managed_catalog) async fn fixture_recover_unpublished_typed_after_verified(
+        &self,
+        leader: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: ReservationKey,
+        device: &dyn ScsiTransport,
+        after_verified: impl FnOnce() -> TapeResult<()>,
+    ) -> TapeResult<()> {
+        self.recover_unpublished_typed_group(
+            leader,
+            route,
+            epoch,
+            reservation,
+            device,
+            after_verified,
+        )
+        .await
+    }
+
     pub(super) async fn run_typed_checkpoint(
         &self,
         leader: &ActiveFileIntent,
@@ -564,6 +700,16 @@ impl ManagedCatalog {
         #[cfg(test)] old_version: &mut i64,
         #[cfg(test)] after_body_reads: impl FnOnce() -> TapeResult<()>,
     ) -> TapeResult<Option<ActiveIndexIdentity>> {
+        self.recover_unpublished_typed_group(
+            leader,
+            route,
+            epoch,
+            reservation,
+            device,
+            #[cfg(test)]
+            || Ok(()),
+        )
+        .await?;
         let (members, root, plan, expected_files) = {
             let tr = self
                 .db

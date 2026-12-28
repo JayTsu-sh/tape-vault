@@ -139,8 +139,9 @@ pub(crate) use reservation::shared_records;
 pub(crate) use reservation::{ActiveUploadProgress, BodyAppendAdmission};
 #[cfg(feature = "fdb")]
 pub(crate) use reservation::{
-    DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember, PublishedDeferredGroup,
-    RecordedDeferredCheckpoint, SealedDeferredCheckpoint, SettledDeferredCheckpoint,
+    DeferredBodyRecovery, DeferredManifestFormat, PendingWriterBody, PreparedDeferredMember,
+    PublishedDeferredGroup, RecordedDeferredCheckpoint, SealedDeferredCheckpoint,
+    SettledDeferredCheckpoint,
 };
 #[cfg(feature = "fdb")]
 pub(crate) use reservation::{MAX_DEFERRED_GROUP_BYTES, MAX_DEFERRED_GROUP_FILES};

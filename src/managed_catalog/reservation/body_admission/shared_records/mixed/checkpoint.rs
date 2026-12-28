@@ -1,5 +1,6 @@
 //! Isolated two-kind common Full. The common issue and history are
 //! independent of the old homogeneous and singleton shared checkpoint codecs.
+#[cfg(test)]
 use super::super::deferred_checkpoint::SharedCheckpointTransport;
 use super::*;
 use crate::ltfs::volume::{
@@ -59,7 +60,7 @@ fn history_key(namespace: Uuid, index: ActiveIndexIdentity) -> Vec<u8> {
     ]
     .concat()
 }
-pub(super) async fn require_no_target_history_at(
+pub(in crate::managed_catalog::reservation::body_admission::shared_records) async fn require_no_target_history_at(
     tr: &Transaction,
     original: &DeferredSharedReservation,
 ) -> Result<()> {
@@ -294,45 +295,6 @@ struct Historical {
     plan: DeferredCheckpointDescription,
     eod: u64,
 }
-/// A retired original may share a target with an actual later reservation.
-/// Malformed or orphan claim bytes cannot corroborate historical settlement.
-async fn require_later_claim_at(
-    tr: &Transaction,
-    intent: &ActiveFileIntent,
-    claim_key: Vec<u8>,
-) -> Result<()> {
-    let Some(raw) = tr.get(&claim_key, false).await? else {
-        return Ok(());
-    };
-    let original = super::super::super::super::claim_value(intent);
-    if raw.len() != original.len() || raw.as_ref() == original {
-        return Err(corrupt());
-    }
-    let epoch = read_u64(&raw[..8]);
-    let operation = uuid_from(&raw[8..])?;
-    if epoch == 0 || operation.is_nil() {
-        return Err(corrupt());
-    }
-    let reservation_key = [
-        requests::epoch_prefix(b'0', intent.namespace, epoch),
-        operation.as_bytes().to_vec(),
-    ]
-    .concat();
-    let saved = tr.get(&reservation_key, false).await?.ok_or_else(corrupt)?;
-    let (later, _) =
-        super::super::super::super::decode(&saved, intent.namespace, epoch, operation)?;
-    if (claim_key != path_key(&later) && claim_key != file_key(&later))
-        || !claims_match(tr, &later).await?
-        || tr
-            .get(&super::super::super::super::volume_key(&later), false)
-            .await?
-            .as_deref()
-            != Some(later.namespace.as_bytes())
-    {
-        return Err(corrupt());
-    }
-    Ok(())
-}
 
 async fn require_retired(tr: &Transaction, mixed: &MixedReservation) -> Result<()> {
     let leader = mixed.leader();
@@ -365,27 +327,7 @@ async fn require_retired(tr: &Transaction, mixed: &MixedReservation) -> Result<(
                 .map(SharedRecordMember::intent),
         )
     {
-        let stub = receipt_stub(intent);
-        if matching_at(tr, &stub).await?.is_some()
-            || tr
-                .get(&super::super::super::super::volume_key(intent), false)
-                .await?
-                .is_some()
-            || tr
-                .get(&super::super::super::super::upgraded_key_for(&stub), false)
-                .await?
-                .is_some()
-            || tr.get(&requests::intent_key(&stub), false).await?.is_some()
-            || tr
-                .get(&active_batch::claim_key(&stub), false)
-                .await?
-                .is_some()
-            || tr.get(&record_key(intent), false).await?.is_some()
-        {
-            return Err(corrupt());
-        }
-        require_later_claim_at(tr, intent, path_key(intent)).await?;
-        require_later_claim_at(tr, intent, file_key(intent)).await?;
+        require_retired_member_at(tr, intent).await?;
     }
     if leader.volume_id != mixed.shared.plan().index().volume_uuid {
         return Err(corrupt());
@@ -540,27 +482,14 @@ pub(in crate::managed_catalog) async fn mixed_history_description_at(
     }
     Ok(Some(saved.plan))
 }
-pub(in crate::managed_catalog) async fn require_mixed_history_plan_at(
-    tr: &Transaction,
-    history: &History,
-) -> Result<bool> {
-    Ok(mixed_history_description_at(tr, history).await?.is_some())
-}
-pub(super) async fn confirmed_historical_ordinary_at(
+
+pub(in crate::managed_catalog) async fn confirmed_historical_ordinary_at(
     tr: &Transaction,
     request: &ActiveFileRequest,
     receipt: &CommitReceipt,
+    history: &History,
 ) -> Result<bool> {
-    let Some(index) = active_volume::observed_copy_index_at(
-        tr,
-        &receipt.library_serial,
-        receipt.volume_id,
-        receipt.volume_generation,
-    )
-    .await?
-    else {
-        return Ok(false);
-    };
+    let index = history.index;
     let Some(raw) = tr
         .get(&history_key(receipt.namespace, index), false)
         .await?
@@ -570,21 +499,23 @@ pub(super) async fn confirmed_historical_ordinary_at(
     let saved = historical_at(tr, receipt.namespace, receipt.volume_id, uuid_from(&raw)?)
         .await?
         .ok_or_else(corrupt)?;
-    if !saved
-        .mixed
-        .ordinary
-        .admissions
-        .iter()
-        .zip(&saved.mixed.ordinary.receipts)
-        .any(|(admission, original)| {
-            admission.original.request() == *request && original == receipt
-        })
+    if saved.history != *history
+        || !saved
+            .mixed
+            .ordinary
+            .admissions
+            .iter()
+            .zip(&saved.mixed.ordinary.receipts)
+            .any(|(admission, original)| {
+                admission.original.request() == *request && original == receipt
+            })
     {
         return Err(corrupt());
     }
     Ok(true)
 }
 
+#[cfg(test)]
 impl ManagedCatalog {
     pub(crate) async fn checkpoint_mixed_dp_only(
         &self,

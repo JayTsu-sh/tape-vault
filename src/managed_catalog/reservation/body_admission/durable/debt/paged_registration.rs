@@ -8,11 +8,20 @@ const PLAN_DOMAIN: &[u8] = b"tape-rs/paged-body-registration/1";
 const BARRIER_DOMAIN: &[u8] = b"tape-rs/paged-body-barrier/1";
 const PAGE_BYTES: usize = 64 * 1024;
 const MAX_MEMBER_BYTES: usize = (1 << 20) + 2 * PAGE_BYTES;
-#[cfg(test)]
 const MAX_MEMBER_PAGES: usize = MAX_MEMBER_BYTES.div_ceil(PAGE_BYTES);
 const MANIFEST_BYTES: usize = 99;
 const DESCRIPTOR_BYTES: usize = 36;
 const MAX_PLAN_BYTES: usize = 6 << 20;
+
+// The v9 admission's file/byte limits conservatively bound staged metadata:
+// each original proof + debt + framing fits two 64 KiB pages; each file's
+// last partial digest chunk may add one 32-byte digest. The writer still
+// preflights variable LTFS attributes via PreparedDeferredMember::require_budget.
+const _: () = assert!(
+    super::super::super::MAX_PAGED_GROUP_FILES * (2 * PAGE_BYTES + 32)
+        + (super::super::super::MAX_DEFERRED_GROUP_BYTES / RANGE_CHUNK_BYTES) as usize * 32
+        <= MAX_PLAN_BYTES
+);
 
 fn guard_key(leader: &ActiveFileIntent) -> Vec<u8> {
     let mut key = group_key(leader);
@@ -24,28 +33,24 @@ fn barrier_key(leader: &ActiveFileIntent) -> Vec<u8> {
     super::super::record_key_for(leader, SUBTYPE)
 }
 
-#[cfg(test)]
 fn stage_prefix(leader: &ActiveFileIntent) -> Vec<u8> {
     let mut key = barrier_key(leader);
     key.push(b'p');
     key
 }
 
-#[cfg(test)]
 fn member_prefix(leader: &ActiveFileIntent, ordinal: usize) -> Vec<u8> {
     let mut key = stage_prefix(leader);
     key.extend_from_slice(&(ordinal as u16).to_be_bytes());
     key
 }
 
-#[cfg(test)]
 fn member_page_key(prefix: &[u8], page: usize) -> Vec<u8> {
     let mut key = prefix.to_vec();
     key.extend_from_slice(&(page as u16).to_be_bytes());
     key
 }
 
-#[cfg(test)]
 fn member_seal_key(leader: &ActiveFileIntent, ordinal: usize) -> Vec<u8> {
     let mut key = stage_prefix(leader);
     key.extend_from_slice(&u16::MAX.to_be_bytes());
@@ -64,14 +69,12 @@ fn sealed(domain: &[u8], key: &[u8], payload: &[u8]) -> Vec<u8> {
     raw
 }
 
-#[cfg(test)]
 #[derive(Clone)]
 struct MemberDescriptor {
     bytes: usize,
     seal: [u8; 32],
 }
 
-#[cfg(test)]
 impl MemberDescriptor {
     fn new(bytes: &[u8]) -> Result<Self> {
         if bytes.is_empty() || bytes.len() > MAX_MEMBER_BYTES {
@@ -92,15 +95,12 @@ impl MemberDescriptor {
 }
 
 struct Plan {
-    #[cfg(test)]
     raw: Vec<u8>,
     manifest: Vec<u8>,
-    #[cfg(test)]
     members: Vec<MemberDescriptor>,
 }
 
 impl Plan {
-    #[cfg(test)]
     fn new(leader: &ActiveFileIntent, manifest: &[u8], payloads: &[Vec<u8>]) -> Result<Self> {
         let mut payload = vec![1];
         payload.extend_from_slice(manifest);
@@ -134,7 +134,6 @@ impl Plan {
             return Err(invalid());
         }
         let mut total = 0usize;
-        #[cfg(test)]
         let mut members = Vec::with_capacity(count);
         for member in raw[header..].chunks_exact(DESCRIPTOR_BYTES) {
             let bytes = u32::from_be_bytes(member[..4].try_into().expect("fixed length")) as usize;
@@ -142,7 +141,6 @@ impl Plan {
                 return Err(invalid());
             }
             total = total.checked_add(bytes).ok_or_else(invalid)?;
-            #[cfg(test)]
             members.push(MemberDescriptor {
                 bytes,
                 seal: member[4..].try_into().expect("fixed seal"),
@@ -152,20 +150,16 @@ impl Plan {
             return Err(invalid());
         }
         Ok(Self {
-            #[cfg(test)]
             raw: raw.to_vec(),
             manifest,
-            #[cfg(test)]
             members,
         })
     }
 
-    #[cfg(test)]
     fn barrier(&self, leader: &ActiveFileIntent) -> Vec<u8> {
         sealed(BARRIER_DOMAIN, &barrier_key(leader), &self.raw)
     }
 
-    #[cfg(test)]
     async fn require_barrier_at(&self, tr: &Transaction, leader: &ActiveFileIntent) -> Result<()> {
         if tr.get(&barrier_key(leader), false).await?.as_deref()
             != Some(self.barrier(leader).as_slice())
@@ -175,7 +169,6 @@ impl Plan {
         Ok(())
     }
 
-    #[cfg(test)]
     async fn require_guard_at(&self, tr: &Transaction, leader: &ActiveFileIntent) -> Result<()> {
         if tr.get(&guard_key(leader), false).await?.as_deref() != Some(self.raw.as_slice()) {
             return Err(CatalogError::Corrupt("分页正文原登记计划不同"));
@@ -183,7 +176,49 @@ impl Plan {
         Ok(())
     }
 
-    #[cfg(test)]
+    /// All staged member pages and seals are an exact key union fixed by the
+    /// original plan. Never clear an extra original ordinal during sealing.
+    async fn require_staged_members_at(
+        &self,
+        tr: &Transaction,
+        leader: &ActiveFileIntent,
+    ) -> Result<()> {
+        let count = self
+            .members
+            .iter()
+            .map(|member| member.bytes.div_ceil(PAGE_BYTES) + 1)
+            .sum::<usize>();
+        let saved = read_page(tr, &stage_prefix(leader), None, count + 1, false).await?;
+        let corrupt = || CatalogError::Corrupt("分页正文原成员暂存键集合不同");
+        if saved.next.is_some() || saved.items.len() != count {
+            return Err(corrupt());
+        }
+        let mut rows = saved.items.iter();
+        for (ordinal, descriptor) in self.members.iter().enumerate() {
+            let prefix = member_prefix(leader, ordinal);
+            let mut hash = Sha256::new();
+            for page in 0..descriptor.bytes.div_ceil(PAGE_BYTES) {
+                let (key, bytes) = rows.next().ok_or_else(corrupt)?;
+                if *key != member_page_key(&prefix, page)
+                    || bytes.len() != (descriptor.bytes - page * PAGE_BYTES).min(PAGE_BYTES)
+                {
+                    return Err(corrupt());
+                }
+                hash.update(bytes);
+            }
+            if <[u8; 32]>::from(hash.finalize()) != descriptor.seal {
+                return Err(corrupt());
+            }
+        }
+        for (ordinal, descriptor) in self.members.iter().enumerate() {
+            let (key, bytes) = rows.next().ok_or_else(corrupt)?;
+            if *key != member_seal_key(leader, ordinal) || bytes.as_slice() != descriptor.seal {
+                return Err(corrupt());
+            }
+        }
+        Ok(())
+    }
+
     async fn require_pages_at(
         &self,
         tr: &Transaction,
@@ -200,7 +235,6 @@ impl Plan {
     }
 }
 
-#[cfg(test)]
 struct Member {
     evidence: DurableBodyEvidence,
     debt: IndexDebt,
@@ -208,7 +242,6 @@ struct Member {
     segment_seal: Option<[u8; 32]>,
 }
 
-#[cfg(test)]
 impl Member {
     fn encode(member: &PreparedDeferredMember) -> Result<Vec<u8>> {
         let proof = member.evidence.encode();
@@ -325,7 +358,11 @@ pub(super) async fn require_sealed_barrier_at(
     Ok(())
 }
 
-#[cfg(test)]
+async fn require_registration_phase_at(tr: &Transaction, leader: &ActiveFileIntent) -> Result<()> {
+    super::super::checkpoint::require_no_unregistered_checkpoint_at(tr, leader).await?;
+    directory_overlay::require_no_directory_overlay_at(tr, leader).await
+}
+
 fn set_retry_budget(tr: &Transaction) -> std::result::Result<(), foundationdb::FdbError> {
     use foundationdb::options::TransactionOption;
     tr.set_option(TransactionOption::Timeout(4000))?;
@@ -333,7 +370,6 @@ fn set_retry_budget(tr: &Transaction) -> std::result::Result<(), foundationdb::F
     Ok(())
 }
 
-#[cfg(test)]
 pub(super) async fn stage(
     catalog: &ManagedCatalog,
     members: &[PreparedDeferredMember],
@@ -363,6 +399,9 @@ pub(super) async fn stage(
             let result = async {
                 super::super::super::require_exact_group_at(&tr, admissions).await?;
                 first.require_registration_at(&tr).await?;
+                if first.admission.paged_visibility {
+                    require_registration_phase_at(&tr, leader).await?;
+                }
                 if tr.get(&barrier_key(leader), false).await?.is_some() {
                     return Err(CatalogError::Incomplete);
                 }
@@ -430,17 +469,31 @@ pub(super) async fn stage(
             })
             .await??;
     }
+    // Verify the entire bounded original set before allowing WFM0.
+    let tr = catalog.db.create_trx()?;
+    super::super::super::require_exact_group_at(&tr, admissions).await?;
+    first.require_registration_at(&tr).await?;
+    if first.admission.paged_visibility {
+        require_registration_phase_at(&tr, leader).await?;
+    }
+    plan.require_guard_at(&tr, leader).await?;
+    plan.require_pages_at(&tr, leader, pages).await?;
+    plan.require_staged_members_at(&tr, leader).await?;
+    if tr.get(&barrier_key(leader), false).await?.is_some() {
+        return Err(CatalogError::Incomplete);
+    }
     Ok(plan.raw.clone())
 }
 
 /// Only called immediately following successful original physical persistence.
 /// A retry can persist the exact same observation, but cannot issue a CDB.
-#[cfg(test)]
 pub(super) async fn observe_barrier(
     catalog: &ManagedCatalog,
     members: &[PreparedDeferredMember],
     pages: &paged_manifest::Rows,
     original_plan: &[u8],
+    volume: &LtfsVolume<'_>,
+    witness: Option<&crate::ltfs::volume::SharedBodyEnd>,
 ) -> Result<()> {
     let first = &members.first().ok_or(CatalogError::Incomplete)?.evidence;
     if !first.admission.paged_registration {
@@ -459,29 +512,35 @@ pub(super) async fn observe_barrier(
             let result = async {
                 super::super::super::require_exact_group_at(&tr, admissions).await?;
                 first.require_registration_at(&tr).await?;
+                if first.admission.paged_visibility {
+                    require_registration_phase_at(&tr, leader).await?;
+                }
                 let plan = Plan::decode(leader, original_plan)?;
                 plan.require_guard_at(&tr, leader).await?;
                 plan.require_pages_at(&tr, leader, pages).await?;
                 if plan.members.len() != members.len() {
                     return Err(CatalogError::Corrupt("分页正文原屏障成员数不同"));
                 }
-                for (ordinal, descriptor) in plan.members.iter().enumerate() {
-                    if tr
-                        .get(&member_seal_key(leader, ordinal), false)
-                        .await?
-                        .as_deref()
-                        != Some(descriptor.seal.as_slice())
-                    {
-                        return Err(CatalogError::Incomplete);
-                    }
-                }
+                plan.require_staged_members_at(&tr, leader).await?;
                 require_segments_at(&tr, admissions, members).await?;
                 let key = barrier_key(leader);
                 let value = plan.barrier(leader);
+                if let Some(witness) = witness {
+                    volume
+                        .require_paged_registration_witness(witness)
+                        .map_err(|_| CatalogError::OwnerFenced)?;
+                }
                 match tr.get(&key, false).await? {
                     Some(saved) if saved.as_ref() == value => {}
                     Some(_) => return Err(CatalogError::Corrupt("分页正文原屏障观察不可替换")),
-                    None => tr.set(&key, &value),
+                    None => {
+                        if let Some(witness) = witness {
+                            volume
+                                .require_paged_registration_witness(witness)
+                                .map_err(|_| CatalogError::OwnerFenced)?;
+                        }
+                        tr.set(&key, &value);
+                    }
                 }
                 Ok(())
             }
@@ -492,7 +551,6 @@ pub(super) async fn observe_barrier(
     Ok(())
 }
 
-#[cfg(test)]
 pub(in super::super) async fn resume(
     catalog: &ManagedCatalog,
     leader: &ActiveFileIntent,
@@ -532,6 +590,10 @@ pub(in super::super) async fn resume(
         return Err(CatalogError::Corrupt("分页正文原登记预约不同"));
     }
     plan.require_barrier_at(&tr, leader).await?;
+    if group[0].paged_visibility {
+        plan.require_staged_members_at(&tr, leader).await?;
+        require_registration_phase_at(&tr, leader).await?;
+    }
     let rows = read_page(
         &tr,
         &group_key(leader),
@@ -560,6 +622,7 @@ pub(in super::super) async fn resume(
     }
     let admissions = &admissions;
     let plan = &plan;
+    #[cfg(test)]
     if stop_after == Some(0) {
         return Err(CatalogError::Client(foundationdb::FdbError::from_code(
             1021,
@@ -602,6 +665,7 @@ pub(in super::super) async fn resume(
                 requests::retry_result(result)
             })
             .await??;
+        #[cfg(test)]
         if stop_after == Some(ordinal + 1) {
             return Err(CatalogError::Client(foundationdb::FdbError::from_code(
                 1021,
@@ -636,6 +700,9 @@ pub(in super::super) async fn resume(
                     return Ok(());
                 }
                 plan.require_guard_at(&tr, leader).await?;
+                if admissions[0].paged_visibility {
+                    require_registration_phase_at(&tr, leader).await?;
+                }
                 let mut members = Vec::with_capacity(admissions.len());
                 for admission in admissions.iter() {
                     let (proof, debt) = IndexDebt::load_at(&tr, &admission.original)
@@ -659,6 +726,7 @@ pub(in super::super) async fn resume(
                     return Err(CatalogError::Corrupt("分页正文原登记清单不同"));
                 }
                 plan.require_pages_at(&tr, leader, &pages).await?;
+                plan.require_staged_members_at(&tr, leader).await?;
                 tr.set(&group_key(leader), &manifest);
                 tr.clear(&guard_key(leader));
                 let prefix = stage_prefix(leader);
@@ -731,5 +799,235 @@ impl ManagedCatalog {
             barrier_key(leader),
             member_page_key(&member_prefix(leader, 2), 0),
         ]
+    }
+}
+/// Read every staged member and the exact original immutable plan before
+/// authorizing a missing-barrier recovery.
+async fn complete_unobserved_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    reservation: crate::scsi::reservation::ReservationKey,
+) -> Result<(Plan, Vec<Member>)> {
+    let group = deferred_group_rows(tr, leader).await?;
+    if group
+        .first()
+        .is_none_or(|first| first.original != *leader || !first.paged_visibility)
+    {
+        return Err(CatalogError::Incomplete);
+    }
+    let admissions = group.iter().collect::<Vec<_>>();
+    super::super::super::require_exact_group_at(tr, &admissions).await?;
+    let ns = volume_write_binding::require_deferred_checkpoint_writer_at(
+        tr,
+        &leader.library_serial,
+        route,
+        epoch,
+        leader.volume_id,
+        reservation,
+    )
+    .await?;
+    if ns != leader.namespace {
+        return Err(CatalogError::OwnerFenced);
+    }
+    super::super::super::require_no_live_frontier_at(tr, ns, leader.volume_id).await?;
+    let raw = tr
+        .get(&guard_key(leader), false)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let plan = Plan::decode(leader, &raw)?;
+    if plan.members.len() != group.len()
+        || tr.get(&group_key(leader), false).await?.is_some()
+        || tr.get(&barrier_key(leader), false).await?.is_some()
+    {
+        return Err(CatalogError::Incomplete);
+    }
+    plan.require_staged_members_at(tr, leader).await?;
+    let seals = segment_proof::load_seals_at(tr, &admissions).await?;
+    let mut members = Vec::with_capacity(group.len());
+    for (ordinal, admission) in group.iter().enumerate() {
+        require_registration_phase_at(tr, &admission.original).await?;
+        if ordinal != 0 && group_manifest_exists(tr, &admission.original).await? {
+            return Err(CatalogError::Corrupt("分页正文原登记出现额外清单"));
+        }
+        if member_evidence_exists(tr, &admission.original).await? {
+            // Missing barrier evidence after any registration is contradictory.
+            return Err(CatalogError::Corrupt("分页正文已有登记但缺少原屏障观察"));
+        }
+        let member = Member::load_at(tr, &plan, leader, ordinal, admission).await?;
+        member
+            .evidence
+            .require_recovered_registration_at(tr, route, epoch, reservation)
+            .await?;
+        if seals[ordinal].seal != member.segment_seal {
+            return Err(CatalogError::Corrupt("分页正文原分段证明不同"));
+        }
+        members.push(member);
+    }
+    let refs = members
+        .iter()
+        .map(|member| (&member.evidence, &member.debt))
+        .collect::<Vec<_>>();
+    let (manifest, pages) = build_group_manifest(&refs, DeferredManifestFormat::PagedRegistration)?;
+    if manifest != plan.manifest {
+        return Err(CatalogError::Corrupt("分页正文原登记清单不同"));
+    }
+    plan.require_pages_at(tr, leader, &pages).await?;
+    Ok((plan, members))
+}
+
+impl ManagedCatalog {
+    /// Resume the original paged registration, before typed publication.
+    /// The explicit admission discriminator and guard precede device commands.
+    pub(crate) async fn recover_pending_paged_registration(
+        &self,
+        leader: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: crate::scsi::reservation::ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+    ) -> crate::error::Result<bool> {
+        use crate::error::TapeError;
+        let map = |error: CatalogError| TapeError::Catalog(error.to_string());
+        let tr = self
+            .db
+            .create_trx()
+            .map_err(CatalogError::from)
+            .map_err(map)?;
+        if !has_guard_at(&tr, leader).await.map_err(map)? {
+            return Ok(false);
+        }
+        let group = deferred_group_rows(&tr, leader).await.map_err(map)?;
+        let first = group.first().ok_or_else(|| map(CatalogError::Incomplete))?;
+        if first.original != *leader || !first.paged_registration {
+            return Err(map(CatalogError::Corrupt("分页正文原登记准入不同")));
+        }
+        #[cfg(not(test))]
+        if !first.paged_visibility || device.execution_guard().is_none() {
+            return Err(map(CatalogError::Incomplete));
+        }
+        let observed = tr
+            .get(&barrier_key(leader), false)
+            .await
+            .map_err(CatalogError::from)
+            .map_err(map)?
+            .is_some();
+        if observed {
+            drop(tr);
+        } else {
+            if !first.paged_visibility {
+                return Err(map(CatalogError::Incomplete));
+            }
+            let (plan, members) = complete_unobserved_at(&tr, leader, route, epoch, reservation)
+                .await
+                .map_err(map)?;
+            drop(tr);
+            let handle = device
+                .guarded_handle_id()
+                .ok_or(TapeError::ReadIntegrity("分页正文恢复缺少固定设备通道"))?;
+            let _lane = device.pin_guarded_lane(Some(handle))?;
+            let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
+            let refs = members
+                .iter()
+                .map(|member| (&member.evidence, &member.debt))
+                .collect::<Vec<_>>();
+            let recovery = checkpoint_common::recover_members(&refs, &mut volume)?;
+            let mut authorized = Ok(());
+            let restored = volume.restore_unobserved_paged_body_with_admission(recovery, || {
+                authorized = futures_executor::block_on(async {
+                    let tr = self.db.create_trx()?;
+                    let (fresh, _) =
+                        complete_unobserved_at(&tr, leader, route, epoch, reservation).await?;
+                    if fresh.raw != plan.raw {
+                        return Err(CatalogError::Corrupt("分页正文恢复原计划改变"));
+                    }
+                    Ok(())
+                });
+                authorized.is_ok()
+            })?;
+            authorized.map_err(map)?;
+            if !restored {
+                return Err(map(CatalogError::Incomplete));
+            }
+            let witness = volume.paged_registration_witness(reservation)?;
+            self.db
+                .run(|tr, _| {
+                    let plan = &plan;
+                    let volume = &volume;
+                    let witness = &witness;
+                    async move {
+                        set_retry_budget(&tr)?;
+                        let outcome = async {
+                            let key = barrier_key(leader);
+                            let value = plan.barrier(leader);
+                            if let Some(saved) = tr.get(&key, false).await? {
+                                let ns =
+                                    volume_write_binding::require_deferred_checkpoint_writer_at(
+                                        &tr,
+                                        &leader.library_serial,
+                                        route,
+                                        epoch,
+                                        leader.volume_id,
+                                        reservation,
+                                    )
+                                    .await?;
+                                if ns != leader.namespace {
+                                    return Err(CatalogError::OwnerFenced);
+                                }
+                                if saved.as_ref() != value {
+                                    return Err(CatalogError::Corrupt(
+                                        "分页正文原屏障观察不可替换",
+                                    ));
+                                }
+                                plan.require_guard_at(&tr, leader).await?;
+                                let group = deferred_group_rows(&tr, leader).await?;
+                                let admissions = group.iter().collect::<Vec<_>>();
+                                super::super::super::require_exact_group_at(&tr, &admissions)
+                                    .await?;
+                                if group.first().is_none_or(|first| {
+                                    first.original != *leader || !first.paged_visibility
+                                }) {
+                                    return Err(CatalogError::Incomplete);
+                                }
+                                volume
+                                    .require_paged_registration_witness(witness)
+                                    .map_err(|_| CatalogError::OwnerFenced)?;
+                            } else {
+                                let (fresh, _) =
+                                    complete_unobserved_at(&tr, leader, route, epoch, reservation)
+                                        .await?;
+                                if fresh.raw != plan.raw {
+                                    return Err(CatalogError::Corrupt("分页正文恢复原计划改变"));
+                                }
+                                volume
+                                    .require_paged_registration_witness(witness)
+                                    .map_err(|_| CatalogError::OwnerFenced)?;
+                                tr.set(&key, &value);
+                            }
+                            Ok(())
+                        }
+                        .await;
+                        requests::retry_result(outcome)
+                    }
+                })
+                .await
+                .map_err(CatalogError::from)
+                .map_err(map)?
+                .map_err(map)?;
+            volume.require_paged_registration_witness(&witness)?;
+        }
+        resume(
+            self,
+            leader,
+            route,
+            epoch,
+            reservation,
+            #[cfg(test)]
+            None,
+        )
+        .await
+        .map_err(map)?;
+        Ok(true)
     }
 }

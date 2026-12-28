@@ -419,23 +419,30 @@ pub(crate) async fn discover_writer_body_recovery(
     volume: Uuid,
     key: ReservationKey,
 ) -> Result<WriterBodyRecovery> {
-    if let Some(index) = catalog
-        .pending_confirmed_shared_recovery(serial, route, epoch, volume, key)
+    use crate::managed_catalog::PendingWriterBody;
+    match catalog
+        .pending_writer_body(serial, route, epoch, volume, key)
         .await
-        .map_err(|error| catalog_error("接任读取原共享预约", error))?
+        .map_err(|error| catalog_error("接任读取原正文预约", error))?
     {
-        return Ok(WriterBodyRecovery::Shared(index));
+        PendingWriterBody::Ordinary => Ok(WriterBodyRecovery::Ordinary),
+        PendingWriterBody::Deferred(intent) => Ok(WriterBodyRecovery::Deferred(intent)),
+        PendingWriterBody::LegacyShared => {
+            let index = catalog
+                .pending_confirmed_shared_recovery(serial, route, epoch, volume, key)
+                .await
+                .map_err(|error| catalog_error("接任读取原共享预约", error))?
+                .ok_or(TapeError::ReadIntegrity("原共享接管预约发生变化"))?;
+            Ok(WriterBodyRecovery::Shared(index))
+        }
+        PendingWriterBody::DeferredShared(pending) => Err(TapeError::Refused {
+            reason: format!(
+                "延迟共享原组 {} ({}) 等待专用恢复通道",
+                pending.group,
+                pending.phase.description()
+            ),
+        }),
     }
-    Ok(
-        match catalog
-            .pending_deferred_body(serial, route, epoch, volume, key)
-            .await
-            .map_err(|error| catalog_error("接任读取原正文预约", error))?
-        {
-            Some(intent) => WriterBodyRecovery::Deferred(intent),
-            None => WriterBodyRecovery::Ordinary,
-        },
-    )
 }
 
 /// Shared takeover has a single read-only destination. Never let an unknown

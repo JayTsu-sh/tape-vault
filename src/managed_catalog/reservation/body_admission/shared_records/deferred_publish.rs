@@ -136,7 +136,34 @@ impl Group {
         {
             return Err(corrupt());
         }
+        // SDI1 cannot coexist with a cancellation, legacy execution or any
+        // mixed original. A live standalone group also excludes all other
+        // active frontiers and settlement evidence.
+        if tr.get(&pending.0.execution_key(), false).await?.is_some() {
+            return Err(corrupt());
+        }
+        for phase in [
+            b"cancelled/".as_slice(),
+            b"mixed-envelope/",
+            b"mixed-original/",
+            b"mixed-settled/",
+            b"mixed-plan/",
+            b"mixed-issued/",
+        ] {
+            if tr.get(&pending.phase_key(phase), false).await?.is_some() {
+                return Err(corrupt());
+            }
+        }
+        mixed::require_no_target_history_at(tr, &pending).await?;
         if !settled {
+            if tr
+                .get(&pending.phase_key(b"settled/"), false)
+                .await?
+                .is_some()
+            {
+                return Err(corrupt());
+            }
+            require_no_live_frontier_at(tr, namespace, volume).await?;
             pending.0.require_original_claims(tr).await?;
         }
         let issue = tr
@@ -164,19 +191,7 @@ impl Group {
         if settled {
             deferred_checkpoint::require_settled_at(tr, &group).await?;
             for member in &group.members {
-                let intent = &member.intent;
-                if matching_at(tr, &member.source.receipt).await?.is_some()
-                    || tr
-                        .get(&super::super::volume_key(intent), false)
-                        .await?
-                        .is_some()
-                    || tr.get(&path_key(intent), false).await?.as_deref()
-                        == Some(super::super::super::claim_value(intent).as_slice())
-                    || tr.get(&file_key(intent), false).await?.as_deref()
-                        == Some(super::super::super::claim_value(intent).as_slice())
-                {
-                    return Err(corrupt());
-                }
+                require_retired_member_at(tr, &member.intent).await?;
             }
         }
         Ok(group)
@@ -323,17 +338,28 @@ pub(in crate::managed_catalog) async fn shared_source_at(
     else {
         return Ok(None);
     };
-    let member = group
+    let mut member = group
         .members
         .into_iter()
         .find(|member| {
             member.intent.request_epoch == request_epoch && member.intent.operation_id == operation
         })
         .ok_or_else(corrupt)?;
-    if member.source.receipt.file_id != file
-        || member.source.receipt.copy_id != copy_id
-        || member.source.copy()? != *copy
+    let original = member.source.copy()?;
+    let mut expected = original.clone();
+    expected.version = copy.version;
+    if member.source.receipt.file_id != file || expected != *copy || copy.version < original.version
     {
+        return Err(corrupt());
+    }
+    if copy_id != member.source.receipt.copy_id {
+        if !group.settled || copy.version <= original.version {
+            return Err(corrupt());
+        }
+        body_layouts::require_deferred_inheritance_at(tr, &member.source, copy_id, copy.version)
+            .await?;
+        member.source.inherited_copy = Some((copy_id, copy.version));
+    } else if copy.version != original.version {
         return Err(corrupt());
     }
     Ok(Some(member.source))
@@ -374,6 +400,7 @@ pub(in crate::managed_catalog) async fn confirmed_shared_receipt_at(
     Ok(true)
 }
 
+#[cfg(test)]
 impl ManagedCatalog {
     pub(crate) async fn publish_deferred_shared_group(
         &self,

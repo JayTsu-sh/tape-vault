@@ -394,6 +394,13 @@ impl crate::scsi::transport::ScsiTransport for SharedBarrierReadGuard<'_> {
     }
 }
 
+#[cfg(feature = "fdb")]
+enum DeferredRestoreBarrier {
+    Reestablish,
+    PagedUnobserved,
+    PagedObserved,
+}
+
 pub(crate) struct SharedBodyEnd {
     reservation: crate::scsi::reservation::ReservationKey,
     end_block: u64,
@@ -2210,6 +2217,83 @@ impl<'a> LtfsVolume<'a> {
         ));
     }
 
+    /// Keep the exact completed v9 body channel through page staging and the
+    /// original persistence barrier.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn paged_body_end_witness(
+        &self,
+        reservation: crate::scsi::reservation::ReservationKey,
+        end_block: u64,
+    ) -> Result<SharedBodyEnd> {
+        self.require_deferred_append_writable(reservation)?;
+        if !self.dirty
+            || self.deferred_recovery.is_some()
+            || self
+                .device
+                .execution_guard()
+                .is_none_or(|guard| guard.0 != reservation.round())
+        {
+            return Err(TapeError::ReadIntegrity("分页正文暂存前原执行证据不同"));
+        }
+        let witness = SharedBodyEnd {
+            reservation,
+            end_block,
+            session: self.device.session_epoch(),
+            medium: self.device.medium_change_token(),
+            execution: self.device.execution_guard(),
+            guarded_handle: self.guarded_baseline,
+        };
+        self.require_paged_registration_witness(&witness)?;
+        Ok(witness)
+    }
+
+    /// Pin the original physical persistence observation while its paged
+    /// metadata registration runs across multiple FDB transactions.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn paged_registration_witness(
+        &self,
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) -> Result<SharedBodyEnd> {
+        let (key, session, medium, guarded_handle, execution) =
+            if let Some(state) = &self.deferred_recovery {
+                (
+                    state.reservation,
+                    state.device_epoch,
+                    state.medium_token,
+                    state.guarded_handle,
+                    state.execution_guard,
+                )
+            } else {
+                let (key, session, medium, handle) = self
+                    .deferred_mount
+                    .ok_or(TapeError::ReadIntegrity("分页正文缺少原屏障设备证明"))?;
+                (key, session, medium, handle, self.device.execution_guard())
+            };
+        if key != reservation || execution.is_none_or(|guard| guard.0 != key.round()) {
+            return Err(TapeError::ReadIntegrity("分页正文原屏障预留不同"));
+        }
+        let witness = SharedBodyEnd {
+            reservation,
+            end_block: self.p1_write_head,
+            session,
+            medium,
+            execution,
+            guarded_handle,
+        };
+        self.require_paged_registration_witness(&witness)?;
+        Ok(witness)
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) fn require_paged_registration_witness(&self, witness: &SharedBodyEnd) -> Result<()> {
+        if self.reservation_guard != Some(witness.reservation)
+            || self.p1_write_head != witness.end_block
+        {
+            return Err(TapeError::ReadIntegrity("分页正文原屏障实际末块改变"));
+        }
+        witness.check_original(self.device)
+    }
+
     /// Keep the proven original tail in its continuous device session after
     /// the immutable FDB registration. Do not reconstruct it from a stale index.
     #[cfg(feature = "fdb")]
@@ -2336,13 +2420,36 @@ impl<'a> LtfsVolume<'a> {
         reservation: crate::scsi::reservation::ReservationKey,
         end_block: u64,
     ) -> Result<()> {
+        self.persist_original_body_append_inner(reservation, end_block, None)
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) fn persist_paged_body_append(&mut self, witness: &mut SharedBodyEnd) -> Result<()> {
+        self.require_paged_registration_witness(witness)?;
+        if self.deferred_recovery.is_some() {
+            return Err(TapeError::ReadIntegrity("分页正文不允许连续前沿屏障"));
+        }
+        self.persist_original_body_append_inner(
+            witness.reservation,
+            witness.end_block,
+            Some(witness),
+        )
+    }
+
+    #[cfg(feature = "fdb")]
+    fn persist_original_body_append_inner(
+        &mut self,
+        reservation: crate::scsi::reservation::ReservationKey,
+        end_block: u64,
+        paged: Option<&mut SharedBodyEnd>,
+    ) -> Result<()> {
         self.require_deferred_append_writable(reservation)?;
         if !self.dirty {
             return Err(TapeError::Refused {
                 reason: "正文屏障必须覆盖当前待提交正文".into(),
             });
         }
-        let mut witness = self
+        let mut continuation = self
             .deferred_recovery
             .as_ref()
             .filter(|state| state.next_group.is_some())
@@ -2354,6 +2461,7 @@ impl<'a> LtfsVolume<'a> {
                 execution: state.execution_guard,
                 guarded_handle: state.guarded_handle,
             });
+        let mut witness = paged.or(continuation.as_mut());
         let _lane = witness
             .as_ref()
             .and_then(|w| w.guarded_handle)
@@ -2391,6 +2499,8 @@ impl<'a> LtfsVolume<'a> {
         self.finish_commit(result)?;
         if let Some(witness) = witness {
             witness.check_original(self.device)?;
+        }
+        if let Some(witness) = continuation {
             let state = self
                 .deferred_recovery
                 .as_mut()
@@ -2957,6 +3067,39 @@ impl<'a> LtfsVolume<'a> {
         plan: crate::managed_catalog::DeferredBodyRecovery,
         admit: impl FnOnce() -> bool,
     ) -> Result<bool> {
+        self.restore_deferred_body_inner(plan, admit, DeferredRestoreBarrier::Reestablish)
+    }
+
+    /// The immutable paged registration already contains the original
+    /// successful physical barrier. Cold publication still re-verifies the
+    /// complete original bytes and exact current lane.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn restore_previously_persisted_deferred_body_with_admission(
+        &mut self,
+        plan: crate::managed_catalog::DeferredBodyRecovery,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        self.restore_deferred_body_inner(plan, admit, DeferredRestoreBarrier::PagedObserved)
+    }
+
+    /// An immutable, completely staged paged original can re-establish its
+    /// missing barrier only after exact original byte and lane verification.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn restore_unobserved_paged_body_with_admission(
+        &mut self,
+        plan: crate::managed_catalog::DeferredBodyRecovery,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        self.restore_deferred_body_inner(plan, admit, DeferredRestoreBarrier::PagedUnobserved)
+    }
+
+    #[cfg(feature = "fdb")]
+    fn restore_deferred_body_inner(
+        &mut self,
+        plan: crate::managed_catalog::DeferredBodyRecovery,
+        admit: impl FnOnce() -> bool,
+        persistence: DeferredRestoreBarrier,
+    ) -> Result<bool> {
         let (baseline, working, bodies, end, source_proof, after_view) = plan.into_parts();
         let refuse = || TapeError::RecoveryRestricted {
             reason: "延迟正文恢复的原物理基线或卷尾不同".into(),
@@ -3080,15 +3223,51 @@ impl<'a> LtfsVolume<'a> {
                 "延迟正文恢复读取期间介质或许可改变",
             ));
         }
+        let verified_epoch = self.device.session_epoch();
+        let mut paged =
+            (!matches!(persistence, DeferredRestoreBarrier::Reestablish)).then(|| SharedBodyEnd {
+                reservation: key,
+                end_block: end,
+                session: verified_epoch,
+                medium: medium_before,
+                execution: execution_guard,
+                guarded_handle,
+            });
+        if let Some(witness) = &paged {
+            witness.check_original(self.device)?;
+        }
         if !admit() {
             return Ok(false);
         }
-        if has_body {
+        if self.device.session_epoch() != verified_epoch
+            || self.device.medium_change_token() != medium_before
+            || self.device.execution_guard() != execution_guard
+            || self.device.guarded_handle_id() != guarded_handle
+        {
+            return Err(TapeError::ReadIntegrity("延迟正文原读回后设备证据改变"));
+        }
+        if has_body && !matches!(persistence, DeferredRestoreBarrier::PagedObserved) {
             self.drive.deferred_body_barrier()?;
+            if let Some(witness) = &mut paged {
+                witness
+                    .advance_original(self.device, crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)?;
+            }
+        }
+        if let Some(witness) = &paged {
+            witness.check_original(self.device)?;
         }
         // The known successful WFM0 may advance the device evidence.
-        let medium_token = self.device.medium_change_token();
-        let device_epoch = self.device.session_epoch();
+        // A paged original has an exact mutation witness. Keep its held
+        // state across the final position check rather than recapturing it.
+        let (medium_token, device_epoch) = paged.as_ref().map_or_else(
+            || {
+                (
+                    self.device.medium_change_token(),
+                    self.device.session_epoch(),
+                )
+            },
+            |witness| (witness.medium, witness.session),
+        );
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, key)?;
         self.drive.deferred_position(1, end)?;
         if self.device.medium_change_token() != medium_token
@@ -3097,6 +3276,9 @@ impl<'a> LtfsVolume<'a> {
             || self.device.guarded_handle_id() != guarded_handle
         {
             return Err(TapeError::ReadIntegrity("延迟正文恢复屏障后介质或许可改变"));
+        }
+        if let Some(witness) = &paged {
+            witness.check_original(self.device)?;
         }
         self.working = working;
         self.writable = true;

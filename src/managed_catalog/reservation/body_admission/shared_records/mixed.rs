@@ -3,8 +3,9 @@
 //! required before mutating the shared tail.
 mod checkpoint;
 use super::*;
+pub(super) use checkpoint::require_no_target_history_at;
 pub(in crate::managed_catalog) use checkpoint::{
-    mixed_history_description_at, require_mixed_history_plan_at,
+    confirmed_historical_ordinary_at, mixed_history_description_at,
 };
 use durable::MixedOrdinary;
 
@@ -438,6 +439,7 @@ async fn require_unissued_at(tr: &Transaction, shared: &DeferredSharedReservatio
     require_unpublished_at(tr, shared).await
 }
 
+#[cfg(test)]
 impl ManagedCatalog {
     pub(crate) async fn reserve_mixed_shared_records(
         &self,
@@ -660,12 +662,14 @@ impl ManagedCatalog {
 
 /// The separate mixed issue token can only be minted after the exact SDI2
 /// transaction commits. It carries the original published ordinary prefix.
+#[cfg(test)]
 pub(crate) struct IssuedMixedSharedRecords<'a> {
     prior: &'a PublishedDeferredGroup,
     packed: &'a PackedSharedRecords,
     time: &'a str,
 }
 
+#[cfg(test)]
 impl<'a> IssuedMixedSharedRecords<'a> {
     pub(crate) fn parts(self) -> (&'a PublishedDeferredGroup, &'a PackedSharedRecords, &'a str) {
         (self.prior, self.packed, self.time)
@@ -756,6 +760,7 @@ async fn require_sealed_mixed_issue_at(
     Ok(issued.to_vec())
 }
 
+#[cfg(test)]
 impl ManagedCatalog {
     pub(crate) async fn append_mixed_shared_body(
         &self,
@@ -1047,6 +1052,30 @@ async fn discover_inner(
     Ok(Some(reservation))
 }
 
+/// Discovery authenticates the original mixed envelope/claim union before
+/// reporting a pending phase. It cannot grant permission to continue WRITE.
+pub(super) async fn require_pending_at(
+    tr: &Transaction,
+    pending: &DeferredSharedReservation,
+    issue: Option<&[u8]>,
+) -> Result<()> {
+    let first = pending.plan().members()[0].intent();
+    let mixed = discover_at(tr, first.namespace, first.volume_id, false)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    if mixed.shared.fingerprint() != pending.fingerprint() {
+        return Err(CatalogError::Corrupt("混合共享原预约不同"));
+    }
+    if let Some(issue) = issue {
+        if require_sealed_mixed_issue_at(tr, &mixed).await? != issue {
+            return Err(CatalogError::Corrupt("混合共享原发令不同"));
+        }
+    } else {
+        require_unissued_at(tr, pending).await?;
+    }
+    Ok(())
+}
+
 pub(in crate::managed_catalog) async fn confirmed_mixed_ordinary_receipt_at(
     tr: &Transaction,
     request: &ActiveFileRequest,
@@ -1054,7 +1083,7 @@ pub(in crate::managed_catalog) async fn confirmed_mixed_ordinary_receipt_at(
     attempt: Option<&ActiveFileIntent>,
 ) -> Result<bool> {
     if attempt.is_none() {
-        return checkpoint::confirmed_historical_ordinary_at(tr, request, receipt).await;
+        return Err(CatalogError::Incomplete);
     }
     let Some(mixed) = discover_at(tr, receipt.namespace, receipt.volume_id, false).await? else {
         return Ok(false);
@@ -1151,6 +1180,7 @@ pub(super) async fn require_publication_writer_at(
 
 // Cold recovery and checkpoint authority share the same exact current
 // writer, volume baseline, and exclusion of alternate recovery paths.
+#[cfg(test)]
 async fn require_cold_scope_at(
     tr: &Transaction,
     original: &DeferredSharedReservation,
@@ -1197,6 +1227,7 @@ async fn require_cold_scope_at(
 
 // A mixed checkpoint is a single compound proof over the authenticated
 // ordinary frontier and the independent physical shared tail.
+#[cfg(test)]
 async fn checkpoint_source_at(
     tr: &Transaction,
     packed: &PackedSharedRecords,
@@ -1237,6 +1268,7 @@ fn checkpoint_root(
         .into()
 }
 
+#[cfg(test)]
 impl ManagedCatalog {
     pub(crate) async fn prepare_mixed_checkpoint(
         &self,
@@ -1313,6 +1345,7 @@ impl ManagedCatalog {
     }
 }
 
+#[cfg(test)]
 async fn unpublished_source_at(
     tr: &Transaction,
     namespace: Uuid,
@@ -1350,6 +1383,7 @@ async fn unpublished_source_at(
     Ok((mixed, issue))
 }
 
+#[cfg(test)]
 async fn registered_source_at(
     tr: &Transaction,
     namespace: Uuid,
@@ -1373,6 +1407,7 @@ async fn registered_source_at(
 /// Only the cold reader can construct this witness. Publication revalidates
 /// the complete immutable original and current writer in its committing
 /// transaction, while this pinned transport remains unable to write tape.
+#[cfg(test)]
 pub(super) struct RecoveredMixedPublication<'a, 'device> {
     route: ActiveLibraryRoute,
     epoch: u64,
@@ -1382,6 +1417,7 @@ pub(super) struct RecoveredMixedPublication<'a, 'device> {
     transport: &'a super::deferred_checkpoint::SharedCheckpointTransport<'device>,
 }
 
+#[cfg(test)]
 impl RecoveredMixedPublication<'_, '_> {
     pub(super) fn check(&self) -> Result<()> {
         self.transport
@@ -1416,6 +1452,7 @@ impl RecoveredMixedPublication<'_, '_> {
     }
 }
 
+#[cfg(test)]
 impl ManagedCatalog {
     pub(crate) async fn recover_registered_mixed_shared_group(
         &self,
@@ -1539,6 +1576,7 @@ impl ManagedCatalog {
     }
 }
 
+#[cfg(test)]
 async fn unregistered_source_at(
     tr: &Transaction,
     namespace: Uuid,
@@ -1589,6 +1627,7 @@ async fn unregistered_source_at(
     Ok((mixed, issue))
 }
 
+#[cfg(test)]
 impl ManagedCatalog {
     pub(crate) async fn recover_unregistered_mixed_shared_group(
         &self,
@@ -1851,6 +1890,7 @@ fn suffix_issue_decode(
     Ok((epoch, key, end))
 }
 
+#[cfg(test)]
 impl ManagedCatalog {
     /// Resume only an exact original physical record suffix. The caller
     /// retains the bounded missing record bytes; no server-side durable

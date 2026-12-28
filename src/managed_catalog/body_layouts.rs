@@ -287,7 +287,6 @@ impl<'layout> BodyLayout<'layout> {
     }
 }
 
-#[cfg(test)]
 pub(in crate::managed_catalog) fn shared_deferred_layout_digest(
     volume: Uuid,
     node: &crate::ltfs::index::FileNode,
@@ -483,7 +482,6 @@ enum LayoutProvenance {
 /// A staged binding is private until the original catalog copy becomes visible.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CopyLayoutBinding {
-    #[cfg(test)]
     shared_deferred: bool,
     namespace: Uuid,
     file: Uuid,
@@ -541,7 +539,6 @@ impl CopyLayoutBinding {
     fn from_verified(batch: Uuid, verified: &VerifiedCommittedBodyLayout<'_>) -> Result<Self> {
         let receipt = &verified.receipt;
         let binding = Self {
-            #[cfg(test)]
             shared_deferred: false,
             namespace: receipt.namespace,
             file: receipt.file_id,
@@ -591,7 +588,6 @@ impl CopyLayoutBinding {
             .inherited_copy
             .unwrap_or((receipt.copy_id, source.copy()?.version));
         let binding = Self {
-            #[cfg(test)]
             shared_deferred: source.shared_deferred,
             namespace: receipt.namespace,
             file: receipt.file_id,
@@ -649,7 +645,6 @@ impl CopyLayoutBinding {
                 digest_pages,
             } => {
                 let extent_count_valid = self.manifest.extents == u32::from(self.length != 0);
-                #[cfg(test)]
                 let extent_count_valid = if self.shared_deferred {
                     self.length <= 1 << 20
                         && if self.length == 0 {
@@ -729,7 +724,6 @@ impl CopyLayoutBinding {
                 } else {
                     b"LB3"
                 };
-                #[cfg(test)]
                 let format = if self.shared_deferred { b"LB5" } else { format };
                 format.to_vec()
             }
@@ -803,7 +797,6 @@ impl CopyLayoutBinding {
         let format = reader.take(3)?;
         let lb2 = match format {
             b"LB1" | b"LB3" | b"LB4" => false,
-            #[cfg(test)]
             b"LB5" => false,
             b"LB2" => true,
             _ => return Err(CatalogError::Corrupt("正文布局绑定版本")),
@@ -846,7 +839,7 @@ impl CopyLayoutBinding {
                 source_identity_sha,
                 source_identity,
             }
-        } else if format == b"LB3" || format == b"LB4" || (cfg!(test) && format == b"LB5") {
+        } else if format == b"LB3" || format == b"LB4" || format == b"LB5" {
             if (format == b"LB4") != (length > MAX_UPLOAD_DIGEST_BYTES) {
                 return Err(CatalogError::Corrupt("延迟正文布局摘要版本"));
             }
@@ -883,7 +876,6 @@ impl CopyLayoutBinding {
             return Err(CatalogError::Corrupt("正文布局绑定含多余尾部"));
         }
         let binding = Self {
-            #[cfg(test)]
             shared_deferred: format == b"LB5",
             namespace,
             file,

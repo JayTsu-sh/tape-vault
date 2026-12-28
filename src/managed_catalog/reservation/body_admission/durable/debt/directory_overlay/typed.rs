@@ -206,7 +206,6 @@ impl References {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(super) fn publish_at(&self, tr: &Transaction, leader: &ActiveFileIntent) {
         tr.set(
             &state_key(leader),
@@ -215,8 +214,91 @@ impl References {
     }
 }
 
-#[cfg(test)]
-pub(super) async fn require_untyped_at(tr: &Transaction, leader: &ActiveFileIntent) -> Result<()> {
+/// Authenticate original marker replay at one read version. After physical
+/// settlement use immutable original history instead of current path rows.
+pub(super) async fn published_outcomes_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+    members: &[(DurableBodyEvidence, IndexDebt)],
+) -> Result<Option<Vec<PublishOutcome>>> {
+    if tr.get(&marker_key(leader), false).await?.is_none() {
+        return Ok(None);
+    }
+    let first = members.first().ok_or(CatalogError::Incomplete)?;
+    let plan = Plan::staged_at(tr, leader)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    if tr.get(&state_key(leader), false).await?.as_deref()
+        == Some(state_value(leader, &plan.root, Phase::Migrated).as_slice())
+    {
+        let confirmed = confirmed_group_at(
+            tr,
+            &first.0.admission.original.request(),
+            &first.0.receipt,
+            None,
+        )
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+        require_same_group(members, &confirmed)?;
+        require_historical_publications_at(tr, &confirmed).await?;
+        for (proof, _) in members {
+            let (key, expected) = proof.deferred_terminal(1);
+            if tr.get(&key, false).await?.as_deref() != Some(expected.as_slice()) {
+                return Err(CatalogError::Corrupt("分页原成功回执不同"));
+            }
+        }
+        return Ok(Some(
+            members
+                .iter()
+                .map(|_| PublishOutcome::AlreadyApplied(1))
+                .collect(),
+        ));
+    }
+    let reference = member_reference(leader, &plan, 0, &first.0, &first.1)?;
+    let group = read_group_at(tr, reference).await?;
+    if !group.published {
+        return Err(CatalogError::Corrupt("分页原可见标记不同"));
+    }
+    Ok(Some(
+        group
+            .members
+            .iter()
+            .map(|_| PublishOutcome::AlreadyApplied(1))
+            .collect(),
+    ))
+}
+
+/// Stage only an unoccupied complete original locator set. Existing missing
+/// or conflicting peers are never repaired or overwritten.
+pub(super) async fn prepare_stage_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+    members: &[(DurableBodyEvidence, IndexDebt)],
+    plan: &Plan,
+) -> Result<Rows> {
+    let rows = expected_rows(leader, members, plan)?;
+    let peers = rows.iter().flatten().collect::<Vec<_>>();
+    for chunk in peers.chunks(8) {
+        let mut pending = Vec::with_capacity(chunk.len());
+        for (key, _) in chunk.iter().copied() {
+            pending.push(async move {
+                if tr.get(key, false).await?.is_some() {
+                    return Err(CatalogError::Corrupt("分页目标定位记录已被占用"));
+                }
+                Ok(())
+            });
+        }
+        futures_util::future::try_join_all(pending).await?;
+    }
+    let mut staged = rows.into_iter().flatten().collect::<Rows>();
+    staged.push((
+        state_key(leader),
+        state_value(leader, &plan.root, Phase::Staged),
+    ));
+    Ok(staged)
+}
+
+pub(super) async fn require_no_state_at(tr: &Transaction, leader: &ActiveFileIntent) -> Result<()> {
     if tr.get(&state_key(leader), false).await?.is_some()
         || !read_page(tr, &layout_prefix(leader), None, 1, false)
             .await?
@@ -226,6 +308,11 @@ pub(super) async fn require_untyped_at(tr: &Transaction, leader: &ActiveFileInte
         return Err(CatalogError::Incomplete);
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) async fn require_untyped_at(tr: &Transaction, leader: &ActiveFileIntent) -> Result<()> {
+    require_no_state_at(tr, leader).await
 }
 
 #[cfg(test)]

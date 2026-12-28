@@ -20,8 +20,9 @@ pub(crate) use body_admission::shared_records;
 pub(in crate::managed_catalog) use body_admission::with_typed_history_read_scope;
 #[cfg(feature = "fdb")]
 pub(crate) use body_admission::{
-    DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember, PublishedDeferredGroup,
-    RecordedDeferredCheckpoint, SealedDeferredCheckpoint, SettledDeferredCheckpoint,
+    DeferredBodyRecovery, DeferredManifestFormat, PendingWriterBody, PreparedDeferredMember,
+    PublishedDeferredGroup, RecordedDeferredCheckpoint, SealedDeferredCheckpoint,
+    SettledDeferredCheckpoint,
 };
 #[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use body_admission::{
@@ -876,7 +877,7 @@ impl ManagedCatalog {
         let expected = members.iter().collect::<Vec<_>>();
         body_admission::validate_ordered_group(&expected)?;
         #[cfg(not(test))]
-        if members[0].is_paged_registration() {
+        if members[0].is_paged_registration() && !members[0].is_paged_visibility() {
             return Err(CatalogError::Invalid("分页正文登记尚未启用"));
         }
         let mut tr = self.db.create_trx()?;
@@ -1125,6 +1126,13 @@ impl ManagedCatalog {
                 .await?;
                 #[cfg(not(feature = "fdb"))]
                 let replica = false;
+                if body.is_paged_visibility()
+                    && (replica || pending_parents.is_some() || sealed_reclaim.is_some())
+                {
+                    return Err(CatalogError::Invalid(
+                        "分页正文须为现有父目录下的独立新文件",
+                    ));
+                }
                 if replica {
                     control::tape_import::require_pool_readable(tr, intent.namespace, pool).await?;
                     control::fs_node_tasks::require_pool_mutation_barriers_in(

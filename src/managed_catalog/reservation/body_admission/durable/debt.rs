@@ -618,7 +618,7 @@ impl IndexDebt {
     // volume-range claim remain held until a future checkpoint settles them;
     // no second append or ordinary S4 recovery is authorized by this method.
     // The caller must discard the entire transaction on any domain error.
-    async fn publish_single_at(
+    async fn publish_single_at<const CAPTURE: bool>(
         &self,
         evidence: &DurableBodyEvidence,
         tr: &Transaction,
@@ -628,8 +628,8 @@ impl IndexDebt {
             u64,
             crate::scsi::reservation::ReservationKey,
         )>,
-        #[cfg(test)] capture: Option<&mut Vec<(Vec<u8>, Vec<u8>)>>,
-        #[cfg(test)] expected_references: Option<&[(Vec<u8>, Vec<u8>)]>,
+        capture: Option<&mut Vec<(Vec<u8>, Vec<u8>)>>,
+        expected_references: Option<&[(Vec<u8>, Vec<u8>)]>,
     ) -> Result<PublishOutcome> {
         let source = DeferredBodySource::from_evidence(evidence, self)?;
         let (initial_binding, _) = body_layouts::CopyLayoutBinding::from_deferred(&source)?;
@@ -638,8 +638,7 @@ impl IndexDebt {
         let receipt = &source.receipt;
         let intent = &evidence.admission.original;
         let namespace = receipt.namespace;
-        #[cfg(test)]
-        if capture.is_some() != evidence.admission.paged_visibility {
+        if CAPTURE != evidence.admission.paged_visibility {
             return Err(CatalogError::Invalid("实验分页目录准入与发布方式不同"));
         }
         let copy = source.copy()?;
@@ -694,8 +693,7 @@ impl IndexDebt {
             published.is_some(),
         )
         .await?;
-        #[cfg(test)]
-        if capture.is_some() && replica {
+        if CAPTURE && replica {
             return Err(CatalogError::Invalid("实验分页目录不支持副本成员"));
         }
         if replica {
@@ -743,9 +741,6 @@ impl IndexDebt {
             return Err(CatalogError::Invalid("实验延迟正文发布不支持回收成员"));
         }
         if let Some((route, epoch, reservation)) = takeover {
-            #[cfg(not(test))]
-            let expected_terminal = None;
-            #[cfg(test)]
             let expected_terminal = expected_references.and_then(|rows| {
                 rows.iter()
                     .find(|(key, _)| *key == op)
@@ -780,14 +775,11 @@ impl IndexDebt {
             op.clone(),
         ] {
             let saved = tr.get(&key, false).await?;
-            #[cfg(test)]
             let expected = expected_references.and_then(|rows| {
                 rows.iter()
                     .find(|(k, _)| *k == key)
                     .map(|(_, v)| v.as_slice())
             });
-            #[cfg(not(test))]
-            let expected: Option<&[u8]> = None;
             if saved.as_deref() != expected {
                 return Ok(PublishOutcome::OperationConflict);
             }
@@ -797,8 +789,8 @@ impl IndexDebt {
             upload_receipts::prepare_at(tr, receipt, permit, &placement.barcode, attributes, false)
                 .await?
                 .ok_or(CatalogError::Incomplete)?;
-        #[cfg(test)]
-        if let Some(rows) = capture {
+        if CAPTURE {
+            let rows = capture.ok_or(CatalogError::Incomplete)?;
             if published.is_some()
                 || receipt.expected_version.is_some()
                 || s3_upload::parents::for_receipt(tr, receipt)
@@ -1549,7 +1541,6 @@ impl PublishedDeferredGroup {
 /// singleton original live value is reconstructed from published member
 /// proofs and the original history; the caller verifies the actual mixed
 /// envelope and complete admission/claim union separately.
-#[cfg(test)]
 pub(in crate::managed_catalog::reservation::body_admission) struct MixedOrdinary {
     pub(crate) published: PublishedDeferredGroup,
     pub(crate) admissions: Vec<BodyAppendAdmission>,
@@ -1557,7 +1548,6 @@ pub(in crate::managed_catalog::reservation::body_admission) struct MixedOrdinary
     pub(crate) receipts: Vec<CommitReceipt>,
 }
 
-#[cfg(test)]
 impl PublishedDeferredGroup {
     pub(in crate::managed_catalog::reservation::body_admission) fn leader(
         &self,
@@ -1566,10 +1556,10 @@ impl PublishedDeferredGroup {
     }
 }
 
-#[cfg(test)]
 impl MixedOrdinary {
     /// Replay the original ordinary debt and recover its exclusive record
     /// spans without interpreting the separately packed shared tail.
+    #[cfg(test)]
     pub(in crate::managed_catalog::reservation::body_admission) async fn recovery_prefix_at(
         &self,
         tr: &Transaction,
@@ -1648,6 +1638,7 @@ impl MixedOrdinary {
         .await
     }
 
+    #[cfg(test)]
     pub(in crate::managed_catalog::reservation::body_admission) async fn bodies_at(
         &self,
         tr: &Transaction,
@@ -2083,6 +2074,24 @@ impl ManagedCatalog {
             members,
             DeferredManifestFormat::PagedRegistration,
             Some(stop_after),
+            None,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(in crate::managed_catalog) async fn fixture_register_paged_group_after_stage(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        members: &[PreparedDeferredMember],
+        hook: &(dyn Fn() -> crate::error::Result<()> + Sync),
+    ) -> crate::error::Result<()> {
+        self.register_deferred_group_inner(
+            volume,
+            members,
+            DeferredManifestFormat::PagedRegistration,
+            None,
+            Some(hook),
         )
         .await
     }
@@ -2117,6 +2126,8 @@ impl ManagedCatalog {
             format,
             #[cfg(test)]
             None,
+            #[cfg(test)]
+            None,
         )
         .await
     }
@@ -2127,30 +2138,26 @@ impl ManagedCatalog {
         members: &[PreparedDeferredMember],
         format: DeferredManifestFormat,
         #[cfg(test)] stop_after: Option<usize>,
+        #[cfg(test)] after_stage: Option<&(dyn Fn() -> crate::error::Result<()> + Sync)>,
     ) -> crate::error::Result<()> {
         let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
         let first = members
             .first()
             .ok_or_else(|| catalog(CatalogError::Incomplete))?;
         #[cfg(not(test))]
-        if format == DeferredManifestFormat::PagedRegistration
-            || members
-                .iter()
-                .any(|member| member.evidence.admission.paged_registration)
-        {
+        if members.iter().any(|member| {
+            member.evidence.admission.paged_registration
+                && !member.evidence.admission.paged_visibility
+        }) {
             return Err(catalog(CatalogError::Invalid("分页正文登记尚未启用")));
         }
         let reservation = first.evidence.admission.reservation;
         let result = async {
-            #[cfg(not(test))]
-            let paged = format == DeferredManifestFormat::AuthoritativePages;
-            #[cfg(test)]
             let paged = matches!(
                 format,
                 DeferredManifestFormat::AuthoritativePages
                     | DeferredManifestFormat::PagedRegistration
             );
-            #[cfg(test)]
             if first.evidence.admission.paged_registration
                 != (format == DeferredManifestFormat::PagedRegistration)
             {
@@ -2192,6 +2199,12 @@ impl ManagedCatalog {
                 .iter()
                 .map(|(evidence, _)| &evidence.admission)
                 .collect::<Vec<_>>();
+            let mut witness = first
+                .evidence
+                .admission
+                .paged_visibility
+                .then(|| volume.paged_body_end_witness(reservation, end))
+                .transpose()?;
             for member in members {
                 if member.evidence.receipt.size > MAX_UPLOAD_DIGEST_BYTES {
                     let source = DeferredBodySource::from_evidence(&member.evidence, &member.debt)
@@ -2259,7 +2272,6 @@ impl ManagedCatalog {
                     .await
                     .map_err(catalog)?;
             }
-            #[cfg(test)]
             let registration_plan = if format == DeferredManifestFormat::PagedRegistration {
                 Some(
                     paged_registration::stage(self, members, &manifest, &pages)
@@ -2269,7 +2281,13 @@ impl ManagedCatalog {
             } else {
                 None
             };
-            if admissions
+            #[cfg(test)]
+            if let Some(hook) = after_stage {
+                hook()?;
+            }
+            if let Some(witness) = &mut witness {
+                volume.persist_paged_body_append(witness)?;
+            } else if admissions
                 .iter()
                 .all(|admission| admission.original.expected_size == 0)
             {
@@ -2278,22 +2296,32 @@ impl ManagedCatalog {
                 volume.persist_original_body_append(reservation, end)?;
             }
             volume.retain_deferred_body_attempt(reservation);
-            #[cfg(test)]
             if let Some(plan) = &registration_plan {
-                paged_registration::observe_barrier(self, members, &pages, plan)
-                    .await
-                    .map_err(catalog)?;
+                paged_registration::observe_barrier(
+                    self,
+                    members,
+                    &pages,
+                    plan,
+                    volume,
+                    witness.as_ref(),
+                )
+                .await
+                .map_err(catalog)?;
                 paged_registration::resume(
                     self,
                     &first.evidence.admission.original,
                     first.evidence.admission.route,
                     first.evidence.admission.original.owner_epoch,
                     reservation,
+                    #[cfg(test)]
                     stop_after,
                 )
                 .await
                 .map_err(catalog)?;
-                return volume.activate_registered_deferred_body(
+                if let Some(witness) = &witness {
+                    volume.require_paged_registration_witness(witness)?;
+                }
+                volume.activate_registered_deferred_body(
                     reservation,
                     crate::ltfs::volume::CommittedIndexConstruct {
                         volume_uuid: base.volume_uuid,
@@ -2305,7 +2333,11 @@ impl ManagedCatalog {
                     end,
                     proof,
                     last.debt.after_view,
-                );
+                )?;
+                if let Some(witness) = &witness {
+                    volume.require_paged_registration_witness(witness)?;
+                }
+                return Ok(());
             }
             for member in members {
                 if member.evidence.receipt.size > MAX_UPLOAD_DIGEST_BYTES {
@@ -2463,7 +2495,9 @@ impl ManagedCatalog {
                 let request = leader.request();
                 let attempt = active_file_attempt_at(&tr, &request).await?;
                 let mut confirmed =
-                    confirmed_group_at(&tr, &request, &first.receipt, attempt.as_ref()).await?;
+                    confirmed_group_at(&tr, &request, &first.receipt, attempt.as_ref())
+                        .await?
+                        .ok_or(CatalogError::PoolBusy)?;
                 // A completed common checkpoint proves both original groups.
                 // The original publication response still covers only its own
                 // immutable members, even when the physical history is shared.
@@ -2491,16 +2525,7 @@ impl ManagedCatalog {
             let mut outcomes = Vec::with_capacity(members.len());
             for ((evidence, debt), attributes) in members.iter().zip(&attrs) {
                 let outcome = debt
-                    .publish_single_at(
-                        evidence,
-                        &tr,
-                        attributes,
-                        takeover,
-                        #[cfg(test)]
-                        None,
-                        #[cfg(test)]
-                        None,
-                    )
+                    .publish_single_at::<false>(evidence, &tr, attributes, takeover, None, None)
                     .await?;
                 if !matches!(
                     outcome,

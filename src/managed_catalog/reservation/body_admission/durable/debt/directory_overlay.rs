@@ -2,9 +2,70 @@
 //! Typed readers authenticate the complete group through its original locators.
 //! The isolated discarded projection and its mutation hooks are test-only.
 use super::*;
+use crate::scsi::transport::{GuardedLaneScope, ScsiTransport};
 mod materialization;
 pub(in crate::managed_catalog) mod typed;
 type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Keep the verified original append lane pinned across directory staging
+/// and activation. Capture only after the original registered body has been
+/// physically established under the current writer.
+pub(in crate::managed_catalog) struct TypedPublicationLane<'a> {
+    device: &'a dyn ScsiTransport,
+    _pin: GuardedLaneScope<'a>,
+    handle: Uuid,
+    execution: (u64, usize),
+    session: u64,
+    medium: Option<[u8; 32]>,
+    source: [u8; 32],
+}
+
+impl<'a> TypedPublicationLane<'a> {
+    pub(in crate::managed_catalog) fn capture(
+        device: &'a dyn ScsiTransport,
+        source: [u8; 32],
+    ) -> Result<Self> {
+        let handle = device
+            .guarded_handle_id()
+            .ok_or(CatalogError::OwnerFenced)?;
+        let pin = device
+            .pin_guarded_lane(Some(handle))
+            .map_err(|_| CatalogError::OwnerFenced)?;
+        let lane = Self {
+            device,
+            _pin: pin,
+            handle,
+            execution: device.execution_guard().ok_or(CatalogError::OwnerFenced)?,
+            session: device.session_epoch().ok_or(CatalogError::OwnerFenced)?,
+            medium: device.medium_change_token(),
+            source,
+        };
+        lane.check()?;
+        Ok(lane)
+    }
+
+    fn require_members(&self, members: &[(DurableBodyEvidence, IndexDebt)]) -> Result<()> {
+        let refs = members
+            .iter()
+            .map(|(proof, debt)| (proof, debt))
+            .collect::<Vec<_>>();
+        if ordered_source_proof(&refs)? != self.source {
+            return Err(CatalogError::Corrupt("分页发布原正文证明不同"));
+        }
+        self.check()
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.device.guarded_handle_id() != Some(self.handle)
+            || self.device.execution_guard() != Some(self.execution)
+            || self.device.session_epoch() != Some(self.session)
+            || self.device.medium_change_token() != self.medium
+        {
+            return Err(CatalogError::OwnerFenced);
+        }
+        Ok(())
+    }
+}
 
 /// An untyped RYW fixture puts ordinary rows in a transaction that it never
 /// commits. No actual canonical source may use that live-original exception.
@@ -238,9 +299,8 @@ impl Plan {
     }
 }
 
-/// Use the existing publication checks, including original claims, target
-/// baseline, current writer and immutable proof/digest/layout checks. Captured
-/// mutations are never applied to the transaction that validates the marker.
+/// Prepare original directory pages without logical writes. Every bounded
+/// batch shares a read version; activation revalidates the complete group.
 #[cfg(test)]
 async fn prepare_at(
     tr: &Transaction,
@@ -252,11 +312,26 @@ async fn prepare_at(
     let members = load_ordered_group(tr, leader)
         .await?
         .ok_or(CatalogError::Incomplete)?;
-    if members
-        .iter()
-        .any(|(proof, _)| !proof.admission.paged_visibility)
+    prepare_members_at(tr, leader, &members, route, epoch, reservation).await
+}
+
+async fn prepare_members_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+    members: &[(DurableBodyEvidence, IndexDebt)],
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    reservation: crate::scsi::reservation::ReservationKey,
+) -> Result<Plan> {
+    if members.is_empty()
+        || members[0].0.admission.original != *leader
+        || members.iter().any(|(proof, _)| {
+            !proof.admission.paged_visibility
+                || !proof.admission.paged_registration
+                || proof.admission.route != route
+        })
     {
-        return Err(CatalogError::Invalid("实验分页目录需要原 v9 准入"));
+        return Err(CatalogError::Invalid("分页目录需要原 v9 准入"));
     }
     let admissions = members
         .iter()
@@ -268,33 +343,43 @@ async fn prepare_at(
         .map(|(proof, debt)| (proof, debt))
         .collect::<Vec<_>>();
     let source = ordered_source_proof(&refs)?;
-    let references = typed::existing_at(tr, leader, &members).await?;
+    let references = typed::existing_at(tr, leader, members).await?;
     let mut pages = Vec::with_capacity(members.len());
     let mut keys = std::collections::HashSet::new();
-    for (ordinal, (proof, debt)) in members.iter().enumerate() {
-        let attributes = NodeAttributes::from_file(&debt.file)?;
-        let mut rows = Rows::new();
-        if debt
-            .publish_single_at(
-                proof,
-                tr,
-                &attributes,
-                Some((route, epoch, reservation)),
-                Some(&mut rows),
-                references
-                    .as_ref()
-                    .map(|refs| refs.rows[ordinal].as_slice()),
-            )
-            .await?
-            != PublishOutcome::Applied(1)
-        {
-            return Err(CatalogError::Incomplete);
+    for (batch, chunk) in members.chunks(4).enumerate() {
+        let mut pending = Vec::with_capacity(chunk.len());
+        for (offset, (proof, debt)) in chunk.iter().enumerate() {
+            let ordinal = batch * 4 + offset;
+            let expected = references
+                .as_ref()
+                .map(|refs| refs.rows[ordinal].as_slice());
+            pending.push(async move {
+                let attributes = NodeAttributes::from_file(&debt.file)?;
+                let mut rows = Rows::new();
+                if debt
+                    .publish_single_at::<true>(
+                        proof,
+                        tr,
+                        &attributes,
+                        Some((route, epoch, reservation)),
+                        Some(&mut rows),
+                        expected,
+                    )
+                    .await?
+                    != PublishOutcome::Applied(1)
+                {
+                    return Err(CatalogError::Incomplete);
+                }
+                rows.sort_by(|a, b| a.0.cmp(&b.0));
+                Ok(rows)
+            });
         }
-        rows.sort_by(|a, b| a.0.cmp(&b.0));
-        if rows.iter().any(|(key, _)| !keys.insert(key.clone())) {
-            return Err(CatalogError::Invalid("实验分页目录成员变更键冲突"));
+        for rows in futures_util::future::try_join_all(pending).await? {
+            if rows.iter().any(|(key, _)| !keys.insert(key.clone())) {
+                return Err(CatalogError::Invalid("分页目录成员变更键冲突"));
+            }
+            pages.push(encode_page(leader, pages.len(), &rows)?);
         }
-        pages.push(encode_page(leader, ordinal, &rows)?);
     }
     let plan = Plan::build(leader, source, pages)?;
     if let Some(references) = references {
@@ -303,8 +388,326 @@ async fn prepare_at(
     Ok(plan)
 }
 
+/// Validate the registered original together with any exact pending locator
+/// set. This requires no uploaded object attributes and makes no mutations.
+pub(in crate::managed_catalog::reservation::body_admission::durable) async fn require_pending_typed_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+    members: &[(DurableBodyEvidence, IndexDebt)],
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    reservation: crate::scsi::reservation::ReservationKey,
+) -> Result<()> {
+    if members
+        .first()
+        .is_none_or(|(proof, _)| proof.admission.original != *leader)
+        || members
+            .iter()
+            .any(|(proof, _)| !proof.admission.paged_visibility || proof.admission.route != route)
+        || tr.get(&marker_key(leader), false).await?.is_some()
+    {
+        return Err(CatalogError::Incomplete);
+    }
+    super::super::checkpoint::require_no_unregistered_checkpoint_at(tr, leader).await?;
+    let admissions = members
+        .iter()
+        .map(|(proof, _)| &proof.admission)
+        .collect::<Vec<_>>();
+    super::super::super::require_exact_group_at(tr, &admissions).await?;
+    volume_write_binding::require_execution_at(tr, leader.namespace, leader.volume_id, epoch)
+        .await?;
+    let references = typed::existing_at(tr, leader, members).await?;
+    for (ordinal, (proof, _)) in members.iter().enumerate() {
+        let op = op_key(
+            proof.receipt.namespace,
+            proof.receipt.request_epoch,
+            proof.receipt.operation_id,
+        );
+        let expected = references.as_ref().and_then(|refs| {
+            refs.rows[ordinal]
+                .iter()
+                .find(|(key, _)| *key == op)
+                .map(|(_, value)| value.as_slice())
+        });
+        proof
+            .require_recovered_registration_with_terminal_at(
+                tr,
+                route,
+                epoch,
+                reservation,
+                expected,
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+pub(in crate::managed_catalog::reservation::body_admission::durable) async fn typed_marker_absent_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+) -> Result<bool> {
+    Ok(tr.get(&marker_key(leader), false).await?.is_none())
+}
+
+/// Registration recovery cannot consume a directory overlay left by an
+/// unrelated or contradictory later phase.
+pub(super) async fn require_no_directory_overlay_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+) -> Result<()> {
+    if Plan::staged_at(tr, leader).await?.is_some() || !typed_marker_absent_at(tr, leader).await? {
+        return Err(CatalogError::Corrupt("未登记正文存在分页目录"));
+    }
+    materialization::require_no_orphan_at(tr, leader).await?;
+    typed::require_no_state_at(tr, leader).await
+}
+
+impl ManagedCatalog {
+    /// Complete bounded page and locator staging in one transaction. The
+    /// marker remains absent until independent activation validation.
+    pub(in crate::managed_catalog) async fn stage_typed_directory(
+        &self,
+        leader: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: crate::scsi::reservation::ReservationKey,
+        lane: &TypedPublicationLane<'_>,
+    ) -> Result<()> {
+        self.stage_typed_directory_inner(
+            leader,
+            route,
+            epoch,
+            reservation,
+            lane,
+            #[cfg(test)]
+            || {},
+        )
+        .await
+    }
+
+    async fn stage_typed_directory_inner(
+        &self,
+        leader: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: crate::scsi::reservation::ReservationKey,
+        lane: &TypedPublicationLane<'_>,
+        #[cfg(test)] before_apply: impl Fn(),
+    ) -> Result<()> {
+        let tr = self.db.create_trx()?;
+        let members = load_ordered_group(&tr, leader)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        if members
+            .iter()
+            .any(|(proof, _)| !proof.admission.paged_visibility || proof.admission.route != route)
+        {
+            return Err(CatalogError::Invalid("分页目录需要原 v9 准入"));
+        }
+        if typed::published_outcomes_at(&tr, leader, &members)
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+        require_pending_typed_at(&tr, leader, &members, route, epoch, reservation).await?;
+        lane.require_members(&members)?;
+        drop(tr);
+        for (_, debt) in &members {
+            self.upload_attributes(leader.namespace, &NodeAttributes::from_file(&debt.file)?)
+                .await?;
+        }
+        let original = &members;
+        #[cfg(test)]
+        let before_apply = &before_apply;
+        self.db
+            .run(|tr, _| async move {
+                tr.set_option(foundationdb::options::TransactionOption::Timeout(4000))?;
+                tr.set_option(foundationdb::options::TransactionOption::RetryLimit(3))?;
+                let result = async {
+                    let members = load_ordered_group(&tr, leader)
+                        .await?
+                        .ok_or(CatalogError::Incomplete)?;
+                    require_same_group(original, &members)?;
+                    if typed::published_outcomes_at(&tr, leader, &members)
+                        .await?
+                        .is_some()
+                    {
+                        return Ok(());
+                    }
+                    super::super::checkpoint::require_no_unregistered_checkpoint_at(&tr, leader)
+                        .await?;
+                    volume_write_binding::require_execution_at(
+                        &tr,
+                        leader.namespace,
+                        leader.volume_id,
+                        epoch,
+                    )
+                    .await?;
+                    let plan = prepare_members_at(&tr, leader, &members, route, epoch, reservation)
+                        .await?;
+                    materialization::require_no_orphan_at(&tr, leader).await?;
+                    if let Some(staged) = Plan::staged_at(&tr, leader).await? {
+                        if staged.root != plan.root
+                            || staged.pages.is_empty()
+                            || staged.pages.len() > plan.pages.len()
+                            || staged.pages != plan.pages[..staged.pages.len()]
+                        {
+                            return Err(CatalogError::Corrupt("分页目录原暂存前缀不同"));
+                        }
+                    }
+                    let existing = typed::existing_at(&tr, leader, &members).await?;
+                    if let Some(existing) = &existing {
+                        existing.require_plan(&plan)?;
+                    }
+                    let locator_rows = if existing.is_none() {
+                        typed::prepare_stage_at(&tr, leader, &members, &plan).await?
+                    } else {
+                        Vec::new()
+                    };
+                    // Database::run treats a wrapped domain result as a
+                    // completed transaction. Finish all fallible checks
+                    // before placing any writes in this transaction.
+                    #[cfg(test)]
+                    before_apply();
+                    lane.require_members(&members)?;
+                    tr.set(&root_key(leader), &plan.root);
+                    for (ordinal, page) in plan.pages.iter().enumerate() {
+                        tr.set(&page_key(leader, ordinal), page);
+                    }
+                    for (key, value) in locator_rows {
+                        tr.set(&key, &value);
+                    }
+                    Ok(())
+                }
+                .await;
+                requests::retry_result(result)
+            })
+            .await??;
+        Ok(())
+    }
+
+    /// Activate an exact staged group under the current writer. A committed
+    /// marker replay authenticates the original result without republishing.
+    pub(in crate::managed_catalog) async fn activate_typed_directory(
+        &self,
+        leader: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: crate::scsi::reservation::ReservationKey,
+        lane: &TypedPublicationLane<'_>,
+    ) -> Result<Vec<PublishOutcome>> {
+        self.db
+            .run(|tr, _| async move {
+                tr.set_option(foundationdb::options::TransactionOption::Timeout(4000))?;
+                tr.set_option(foundationdb::options::TransactionOption::RetryLimit(3))?;
+                let result = async {
+                    let members = load_ordered_group(&tr, leader)
+                        .await?
+                        .ok_or(CatalogError::Incomplete)?;
+                    if members
+                        .iter()
+                        .any(|(proof, _)| proof.admission.route != route)
+                    {
+                        return Err(CatalogError::OwnerFenced);
+                    }
+                    if let Some(outcomes) =
+                        typed::published_outcomes_at(&tr, leader, &members).await?
+                    {
+                        return Ok(outcomes);
+                    }
+                    super::super::checkpoint::require_no_unregistered_checkpoint_at(&tr, leader)
+                        .await?;
+                    volume_write_binding::require_execution_at(
+                        &tr,
+                        leader.namespace,
+                        leader.volume_id,
+                        epoch,
+                    )
+                    .await?;
+                    let plan = prepare_members_at(&tr, leader, &members, route, epoch, reservation)
+                        .await?;
+                    let references = typed::existing_at(&tr, leader, &members)
+                        .await?
+                        .ok_or(CatalogError::Incomplete)?;
+                    references.require_plan(&plan)?;
+                    lane.require_members(&members)?;
+                    references.publish_at(&tr, leader);
+                    tr.set(&marker_key(leader), &plan.marker(leader));
+                    namespace_visibility::publish(&tr, leader.namespace);
+                    Ok(members.iter().map(|_| PublishOutcome::Applied(1)).collect())
+                }
+                .await;
+                requests::retry_result(result)
+            })
+            .await?
+    }
+
+    pub(crate) async fn publish_typed_deferred_group(
+        &self,
+        leader: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: crate::scsi::reservation::ReservationKey,
+        lane: &TypedPublicationLane<'_>,
+    ) -> Result<Vec<PublishOutcome>> {
+        self.stage_typed_directory(leader, route, epoch, reservation, lane)
+            .await?;
+        self.activate_typed_directory(leader, route, epoch, reservation, lane)
+            .await
+    }
+}
+
 #[cfg(test)]
 impl ManagedCatalog {
+    pub(in crate::managed_catalog) async fn fixture_stage_typed_before_apply(
+        &self,
+        leader: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: crate::scsi::reservation::ReservationKey,
+        lane: &TypedPublicationLane<'_>,
+        before_apply: impl Fn(),
+    ) -> Result<()> {
+        self.stage_typed_directory_inner(leader, route, epoch, reservation, lane, before_apply)
+            .await
+    }
+
+    pub(in crate::managed_catalog) async fn fixture_directory_stage_snapshot(
+        &self,
+        leader: &ActiveFileIntent,
+    ) -> Result<Rows> {
+        let tr = self.db.create_trx()?;
+        let rows = read_page(
+            &tr,
+            &prefix(leader),
+            None,
+            super::super::super::MAX_PAGED_GROUP_FILES + 4,
+            false,
+        )
+        .await?;
+        if rows.next.is_some() {
+            return Err(CatalogError::Incomplete);
+        }
+        Ok(rows.items)
+    }
+
+    pub(in crate::managed_catalog) async fn fixture_capture_typed_publication_lane<'a>(
+        &self,
+        leader: &ActiveFileIntent,
+        device: &'a dyn ScsiTransport,
+    ) -> Result<TypedPublicationLane<'a>> {
+        let tr = self.db.create_trx()?;
+        let members = load_ordered_group(&tr, leader)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let refs = members
+            .iter()
+            .map(|(proof, debt)| (proof, debt))
+            .collect::<Vec<_>>();
+        TypedPublicationLane::capture(device, ordered_source_proof(&refs)?)
+    }
+
     pub(in crate::managed_catalog) fn fixture_directory_original_claim_keys(
         &self,
         original: &ActiveFileIntent,

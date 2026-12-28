@@ -139,7 +139,6 @@ impl MaintenancePlan {
     }
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StrictOrigin {
     Shared,
@@ -151,7 +150,6 @@ struct MaintenanceOrigin {
     scan: Uuid,
     file_count: u64,
     plan_sha: [u8; 32],
-    #[cfg(test)]
     origin: Option<StrictOrigin>,
 }
 
@@ -162,19 +160,21 @@ async fn original_body_at(
     let history = active_volume::deferred_checkpoint_history_at(tr, base)
         .await?
         .ok_or(CatalogError::Incomplete)?;
-    #[cfg(test)]
-    if let Some((plan, origin)) = match Box::pin(
-        super::super::super::shared_records::mixed_history_description_at(tr, &history),
-    )
-    .await?
-    {
-        Some(plan) => Some((plan, StrictOrigin::Mixed)),
-        None => Box::pin(
-            super::super::super::shared_records::shared_history_description_at(tr, &history),
+    let raw = read_optional_history_plan_at(tr, &history).await?;
+    let Some(raw) = raw else {
+        let (plan, origin) = match Box::pin(
+            super::super::super::shared_records::mixed_history_description_at(tr, &history),
         )
         .await?
-        .map(|plan| (plan, StrictOrigin::Shared)),
-    } {
+        {
+            Some(plan) => Some((plan, StrictOrigin::Mixed)),
+            None => Box::pin(
+                super::super::super::shared_records::shared_history_description_at(tr, &history),
+            )
+            .await?
+            .map(|plan| (plan, StrictOrigin::Shared)),
+        }
+        .ok_or(CatalogError::Incomplete)?;
         let proof = plan.incremental_proof.ok_or(CatalogError::Incomplete)?;
         if history.ip_sha != [0; 32] || plan.dp.incremental {
             return Err(CatalogError::Corrupt("共享 DP Full 原 IP 欠账不同"));
@@ -189,8 +189,7 @@ async fn original_body_at(
             },
             proof,
         ));
-    }
-    let raw = read_history_plan_at(tr, &history).await?;
+    };
     typed_checkpoint::require_optional_history_at(tr, &raw, &history).await?;
     if !matches!(raw[32], 3 | 4 | 6 | 7 | typed_checkpoint::DP_ONLY_VERSION)
         || history.ip_sha != [0; 32]
@@ -213,7 +212,6 @@ async fn original_body_at(
             scan: history.scan,
             file_count: history.file_count,
             plan_sha: history.plan_sha,
-            #[cfg(test)]
             origin: None,
         },
         proof,
@@ -387,7 +385,6 @@ struct Context {
     source_proof: [u8; 32],
     original: DeferredIncrementalProof,
     stored: Option<MaintenancePlan>,
-    #[cfg(test)]
     origin: Option<StrictOrigin>,
 }
 
@@ -473,7 +470,6 @@ async fn context_at(
         source_proof: history.plan_sha,
         original,
         stored,
-        #[cfg(test)]
         origin: history.origin,
     }))
 }
@@ -524,29 +520,29 @@ async fn last_full_time_at(
 ) -> Result<Option<String>> {
     for _ in 0..=5 {
         if let Some(history) = active_volume::deferred_checkpoint_history_at(tr, index).await? {
-            #[cfg(test)]
-            if let Some(plan) = match Box::pin(
-                super::super::super::shared_records::mixed_history_description_at(tr, &history),
-            )
-            .await?
-            {
-                Some(plan) => Some(plan),
-                None => {
-                    Box::pin(
-                        super::super::super::shared_records::shared_history_description_at(
-                            tr, &history,
-                        ),
-                    )
-                    .await?
+            let Some(raw) = read_optional_history_plan_at(tr, &history).await? else {
+                let plan = match Box::pin(
+                    super::super::super::shared_records::mixed_history_description_at(tr, &history),
+                )
+                .await?
+                {
+                    Some(plan) => Some(plan),
+                    None => {
+                        Box::pin(
+                            super::super::super::shared_records::shared_history_description_at(
+                                tr, &history,
+                            ),
+                        )
+                        .await?
+                    }
                 }
-            } {
+                .ok_or(CatalogError::Incomplete)?;
                 if !index.incremental {
                     return Ok(Some(plan.update_time));
                 }
                 index = plan.base.into();
                 continue;
-            }
-            let raw = read_history_plan_at(tr, &history).await?;
+            };
             if !index.incremental {
                 return Ok(Some(
                     std::str::from_utf8(&raw[205..235])
@@ -618,7 +614,6 @@ impl ManagedCatalog {
             else {
                 return Ok(None);
             };
-            #[cfg(test)]
             if context.origin.is_some() {
                 return Ok(None);
             }
@@ -950,6 +945,12 @@ impl ManagedCatalog {
             require_quiet(&tr, &context).await.map_err(catalog)?;
             context
         };
+        #[cfg(not(test))]
+        if context.origin.is_some() {
+            return Err(crate::error::TapeError::ReadIntegrity(
+                "共享 IP 追平需要原同代计划及严格执行通道",
+            ));
+        }
         #[cfg(test)]
         match strict_shared {
             Some(scope)

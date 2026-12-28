@@ -92,6 +92,22 @@ fn key_for(intent: &ActiveFileIntent) -> Vec<u8> {
     record_key_for(intent, SUBTYPE)
 }
 
+/// No physical checkpoint phase may precede a complete original registration.
+pub(super) async fn require_no_unregistered_checkpoint_at(
+    tr: &Transaction,
+    intent: &ActiveFileIntent,
+) -> Result<()> {
+    let (plan, issue, settled) = futures_util::try_join!(
+        tr.get(&key_for(intent), false),
+        tr.get(&typed_checkpoint::issue_key(intent), false),
+        tr.get(&typed_checkpoint::settled_key(intent), false),
+    )?;
+    if plan.is_some() || issue.is_some() || settled.is_some() {
+        return Err(CatalogError::Corrupt("未登记分页正文出现原检查点证据"));
+    }
+    Ok(())
+}
+
 fn member_refs(
     members: &[(DurableBodyEvidence, IndexDebt)],
 ) -> Vec<(&DurableBodyEvidence, &IndexDebt)> {
@@ -561,10 +577,10 @@ impl ManagedCatalog {
     }
 }
 
-async fn read_history_plan_at(
+pub(super) async fn read_optional_history_plan_at(
     tr: &Transaction,
     history: &active_volume::DeferredCheckpointHistory,
-) -> Result<Vec<u8>> {
+) -> Result<Option<Vec<u8>>> {
     let key = record_key_for_identity(
         history.namespace,
         history.index.volume_uuid,
@@ -572,7 +588,9 @@ async fn read_history_plan_at(
         history.operation,
         SUBTYPE,
     );
-    let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
+    let Some(raw) = tr.get(&key, false).await? else {
+        return Ok(None);
+    };
     let full = raw.get(32).is_some_and(|version| matches!(version, 2 | 5));
     let full = full || raw.get(32) == Some(&typed_checkpoint::VERSION);
     if !valid_plan_encoding(&raw)
@@ -585,33 +603,39 @@ async fn read_history_plan_at(
     {
         return Err(CatalogError::Corrupt("延迟索引历史未绑定原封存检查点"));
     }
-    Ok(raw.to_vec())
+    Ok(Some(raw.to_vec()))
 }
 
 pub(in crate::managed_catalog) async fn require_history_plan_at(
     tr: &Transaction,
     history: &active_volume::DeferredCheckpointHistory,
 ) -> Result<()> {
-    #[cfg(test)]
-    if super::super::shared_records::require_mixed_history_plan_at(tr, history).await? {
+    if let Some(raw) = read_optional_history_plan_at(tr, history).await? {
+        typed_checkpoint::require_optional_history_at(tr, &raw, history).await?;
         return Ok(());
     }
-    #[cfg(test)]
-    if super::super::shared_records::require_shared_history_plan_at(tr, history).await? {
+    if Box::pin(super::super::shared_records::mixed_history_description_at(
+        tr, history,
+    ))
+    .await?
+    .is_some()
+        || Box::pin(super::super::shared_records::shared_history_description_at(
+            tr, history,
+        ))
+        .await?
+        .is_some()
+    {
         return Ok(());
     }
-    let raw = read_history_plan_at(tr, history).await?;
-    typed_checkpoint::require_optional_history_at(tr, &raw, history).await?;
-    let _ = raw;
-    Ok(())
+    Err(CatalogError::Incomplete)
 }
 
 pub(super) async fn require_history_group_at(
     tr: &Transaction,
     history: &active_volume::DeferredCheckpointHistory,
     members: &[(DurableBodyEvidence, IndexDebt)],
+    raw: &[u8],
 ) -> Result<()> {
-    let raw = read_history_plan_at(tr, history).await?;
     if members
         .first()
         .is_some_and(|(proof, _)| proof.admission.paged_visibility)
@@ -986,34 +1010,33 @@ impl ManagedCatalog {
                 .create_trx()
                 .map_err(CatalogError::from)
                 .map_err(catalog)?;
-            let loaded = checkpoint_common::load_at(&tr, intent).await;
-            #[cfg(test)]
-            let (tr, loaded) = if matches!(loaded, Err(CatalogError::Corrupt(_)))
-                && debt::paged_registration::has_guard_at(&tr, intent)
-                    .await
-                    .map_err(catalog)?
+            // Classify an explicit pending paged registration before
+            // loading a complete manifest. This is a cold checkpoint only.
+            // No generic catalog corruption grants recovery authority.
+            let tr = if debt::paged_registration::has_guard_at(&tr, intent)
+                .await
+                .map_err(catalog)?
             {
                 drop(tr);
-                debt::paged_registration::resume(
-                    self,
+                if !Box::pin(self.recover_pending_paged_registration(
                     intent,
                     route,
                     writer_epoch,
                     reservation,
-                    None,
-                )
-                .await
-                .map_err(catalog)?;
-                let tr = self
-                    .db
+                    device,
+                ))
+                .await?
+                {
+                    return Err(catalog(CatalogError::Incomplete));
+                }
+                self.db
                     .create_trx()
                     .map_err(CatalogError::from)
-                    .map_err(catalog)?;
-                let loaded = checkpoint_common::load_at(&tr, intent).await;
-                (tr, loaded)
+                    .map_err(catalog)?
             } else {
-                (tr, loaded)
+                tr
             };
+            let loaded = checkpoint_common::load_at(&tr, intent).await;
             let loaded = match loaded {
                 Ok(loaded) => loaded,
                 Err(error @ CatalogError::Corrupt(_)) => {

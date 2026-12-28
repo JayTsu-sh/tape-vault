@@ -2223,6 +2223,24 @@ fn paged_body_registration_never_reissues_unknown_original_barrier() {
 }
 
 #[test]
+#[ignore = "隔离 FDB；完整 v9 原正文未知屏障恢复"]
+fn paged_normal_registration_recovers_complete_original_before_visibility() {
+    run_body_fixture(BodyCase::PagedRegistrationNormal(true));
+}
+
+#[test]
+#[ignore = "隔离 FDB；v9 已观察原屏障分页登记恢复不重复发令"]
+fn paged_normal_registration_resumes_known_barrier_without_cdb() {
+    run_body_fixture(BodyCase::PagedRegistrationNormal(false));
+}
+
+#[test]
+#[ignore = "隔离 FDB；分页登记暂存期间设备代次改变禁止正文屏障"]
+fn paged_normal_registration_rejects_live_stage_session_change() {
+    run_body_fixture(BodyCase::PagedRegistrationLiveStageChange);
+}
+
+#[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；实验目录分页和单次可见切换"]
 fn paged_directory_overlay_is_invisible_until_original_marker() {
     run_body_fixture(BodyCase::PagedDirectoryVisibility);
@@ -2250,6 +2268,18 @@ fn paged_normal_checkpoint_without_global_medium_token() {
 #[ignore = "隔离 FDB；强制 Full 恢复已封存 DP-only 后必须追平原代 IP"]
 fn paged_normal_forced_checkpoint_catches_up_exact_dp_only() {
     run_body_fixture(BodyCase::PagedDirectoryNormalCheckpoint(true));
+}
+
+#[test]
+#[ignore = "隔离 FDB；已登记正文未发布时接管只核验原正文并发布"]
+fn paged_normal_recovery_publishes_unstaged_original() {
+    run_body_fixture(BodyCase::PagedDirectoryNormalPublishRecovery(false));
+}
+
+#[test]
+#[ignore = "隔离 FDB；已暂存分页目录未发布时接管核验及发布"]
+fn paged_normal_recovery_publishes_staged_original() {
+    run_body_fixture(BodyCase::PagedDirectoryNormalPublishRecovery(true));
 }
 
 #[test]
@@ -2800,10 +2830,13 @@ enum BodyCase {
     PagedRegistrationTakeover,
     PagedBarrierReply,
     PagedUnknownBarrier,
+    PagedRegistrationNormal(bool),
+    PagedRegistrationLiveStageChange,
     PagedDirectoryVisibility,
     PagedDirectoryPublicRefs,
     PagedDirectoryCheckpoint,
     PagedDirectoryNormalCheckpoint(bool),
+    PagedDirectoryNormalPublishRecovery(bool),
     PagedDirectoryColdRecall,
     PagedDirectoryMaterialization,
     LegacyCompanion,
@@ -2878,6 +2911,30 @@ impl std::io::Read for ProbeUpload<'_> {
         let n = buf.len().min(70_003);
         self.remaining.read(&mut buf[..n])
     }
+}
+
+fn run_normal_shared_reader(
+    members: &[(ActiveFileRequest, Vec<u8>, Vec<crate::ltfs::index::Extent>)],
+    phase: &str,
+) {
+    let Some(binary) = std::env::var_os("SHARED_NORMAL_READER_BINARY") else {
+        return;
+    };
+    let status = std::process::Command::new(binary)
+        .args([
+            "--ignored",
+            "--exact",
+            "normal_shared_isolated_reader",
+            "--nocapture",
+        ])
+        .env(
+            "SHARED_NORMAL_MEMBERS",
+            serde_json::to_string(members).unwrap(),
+        )
+        .env("SHARED_NORMAL_PHASE", phase)
+        .status()
+        .unwrap();
+    assert!(status.success(), "普通构建共享正文读取失败: {phase}");
 }
 
 fn run_body_fixture(case: BodyCase) {
@@ -3081,10 +3138,13 @@ async fn run_body_execution(case: BodyCase) {
                 | BodyCase::PagedRegistrationTakeover
                 | BodyCase::PagedBarrierReply
                 | BodyCase::PagedUnknownBarrier
+                | BodyCase::PagedRegistrationNormal(..)
+                | BodyCase::PagedRegistrationLiveStageChange
                 | BodyCase::PagedDirectoryVisibility
                 | BodyCase::PagedDirectoryPublicRefs
                 | BodyCase::PagedDirectoryCheckpoint
                 | BodyCase::PagedDirectoryNormalCheckpoint(..)
+                | BodyCase::PagedDirectoryNormalPublishRecovery(..)
                 | BodyCase::PagedDirectoryColdRecall
                 | BodyCase::PagedDirectoryMaterialization
                 | BodyCase::LegacyCompanion
@@ -3205,6 +3265,7 @@ async fn run_body_execution(case: BodyCase) {
             BodyCase::PagedDirectoryPublicRefs
                 | BodyCase::PagedDirectoryCheckpoint
                 | BodyCase::PagedDirectoryNormalCheckpoint(..)
+                | BodyCase::PagedDirectoryNormalPublishRecovery(..)
                 | BodyCase::PagedDirectoryColdRecall
         ) {
             assert!(paged_get_permission.renew(
@@ -4560,6 +4621,20 @@ async fn run_body_execution(case: BodyCase) {
                         .await
                         .is_err()
                 );
+                let trace_before = device.command_log();
+                let recovery = crate::daemon::media_write::discover_writer_body_recovery(
+                    &c,
+                    &serial,
+                    route,
+                    epoch,
+                    volume_id,
+                    reservation,
+                )
+                .await;
+                assert!(
+                    matches!(recovery, Err(crate::error::TapeError::Refused { reason }) if reason.contains("延迟共享原组") && reason.contains("已预约"))
+                );
+                assert_eq!(device.command_log(), trace_before);
                 assert!(c.reserve_active_shared_records(&packed).await.is_err());
                 for intent in &intents {
                     assert!(c.reserve_active_file(intent).await.is_err());
@@ -4667,6 +4742,7 @@ async fn run_body_execution(case: BodyCase) {
                     } else {
                         c.append_deferred_shared_group(&mut volume, &packed).await
                     };
+                    let proof_good = proof.is_ok();
                     let trace = device.command_log();
                     if matches!(
                         case,
@@ -4793,6 +4869,17 @@ async fn run_body_execution(case: BodyCase) {
                                 .is_none()
                         );
                     }
+                    let pending_trace = device.command_log();
+                    if case == BodyCase::SharedDeferredFault(1) {
+                        assert!(
+                            matches!(c.pending_writer_body(&serial, route, epoch, volume_id, reservation).await.unwrap(), crate::managed_catalog::PendingWriterBody::DeferredShared(value) if value.group == packed.plan().group() && !value.mixed && value.phase == crate::managed_catalog::shared_records::SharedBodyPhase::IssuedUnconfirmed)
+                        );
+                    } else if proof_good {
+                        assert!(
+                            matches!(c.pending_writer_body(&serial, route, epoch, volume_id, reservation).await.unwrap(), crate::managed_catalog::PendingWriterBody::DeferredShared(value) if value.group == packed.plan().group() && !value.mixed && value.phase == crate::managed_catalog::shared_records::SharedBodyPhase::Registered)
+                        );
+                    }
+                    assert_eq!(device.command_log(), pending_trace);
                     if let BodyCase::SharedDeferredCheckpoint(fault) = case {
                         let dp_only = fault >= 9;
                         let catchup_fault = matches!(fault, 10 | 11);
@@ -4810,6 +4897,66 @@ async fn run_body_execution(case: BodyCase) {
                             c.publish_deferred_shared_group(&packed).await.unwrap(),
                             vec![PublishOutcome::Applied(1); intents.len()]
                         );
+                        let publication_trace = device.command_log();
+                        assert!(
+                            matches!(c.pending_writer_body(&serial, route, epoch, volume_id, reservation).await.unwrap(), crate::managed_catalog::PendingWriterBody::DeferredShared(value) if value.group == packed.plan().group() && !value.mixed && value.phase == crate::managed_catalog::shared_records::SharedBodyPhase::Published)
+                        );
+                        assert_eq!(device.command_log(), publication_trace);
+                        let normal_members: Vec<_> = packed
+                            .plan()
+                            .members()
+                            .iter()
+                            .map(|member| {
+                                (
+                                    member.intent().request(),
+                                    pool_catalog_path(
+                                        pool.id,
+                                        member.intent().ltfs_path().unwrap().as_bytes(),
+                                    )
+                                    .unwrap(),
+                                    member.extents().to_vec(),
+                                )
+                            })
+                            .collect();
+                        if fault == 0 && !dp_only {
+                            run_normal_shared_reader(&normal_members, "published");
+                            let neighbor = &intents[1];
+                            let locator = [
+                                PREFIX,
+                                b"shared-deferred-source/1/",
+                                namespace.as_bytes(),
+                                volume_id.as_bytes(),
+                                &neighbor.request_epoch.to_be_bytes(),
+                                neighbor.operation_id.as_bytes(),
+                            ]
+                            .concat();
+                            let tr = c.db.create_trx().unwrap();
+                            let original = tr.get(&locator, false).await.unwrap().unwrap().to_vec();
+                            let mut corrupt = original.clone();
+                            corrupt[20] ^= 1;
+                            tr.set(&locator, &corrupt);
+                            tr.commit().await.unwrap();
+                            run_normal_shared_reader(&normal_members, "damaged");
+                            let tr = c.db.create_trx().unwrap();
+                            tr.set(&locator, &original);
+                            tr.commit().await.unwrap();
+                            let contradictory = [
+                                PREFIX,
+                                b"shared-deferred/1/mixed-envelope/",
+                                namespace.as_bytes(),
+                                volume_id.as_bytes(),
+                                packed.plan().group().as_bytes(),
+                            ]
+                            .concat();
+                            let tr = c.db.create_trx().unwrap();
+                            assert!(tr.get(&contradictory, false).await.unwrap().is_none());
+                            tr.set(&contradictory, b"orphan mixed envelope");
+                            tr.commit().await.unwrap();
+                            run_normal_shared_reader(&normal_members, "damaged");
+                            let tr = c.db.create_trx().unwrap();
+                            tr.clear(&contradictory);
+                            tr.commit().await.unwrap();
+                        }
                         let mut originals = Vec::new();
                         for intent in &intents {
                             let crate::managed_catalog::UploadReceiptOutcome::Committed(receipt) =
@@ -5609,6 +5756,9 @@ async fn run_body_execution(case: BodyCase) {
                                 assert_eq!(receipt.receipt, *original);
                             }
                         }
+                        if catchup_fault && !catchup_extra {
+                            run_normal_shared_reader(&normal_members, "settled");
+                        }
                         let cartridge = library.cartridge(barcode).unwrap();
                         assert_eq!(
                             &cartridge.partitions[1].objects
@@ -5646,6 +5796,57 @@ async fn run_body_execution(case: BodyCase) {
                             assert_eq!(&actual, expected);
                         }
                         if fault == 0 {
+                            if !dp_only {
+                                run_normal_shared_reader(&normal_members, "settled");
+                                let settlement = [
+                                    PREFIX,
+                                    b"shared-deferred/1/settled/",
+                                    namespace.as_bytes(),
+                                    volume_id.as_bytes(),
+                                    packed.plan().group().as_bytes(),
+                                ]
+                                .concat();
+                                let tr = c.db.create_trx().unwrap();
+                                let original =
+                                    tr.get(&settlement, false).await.unwrap().unwrap().to_vec();
+                                let mut corrupt = original.clone();
+                                corrupt[40] ^= 1;
+                                tr.set(&settlement, &corrupt);
+                                tr.commit().await.unwrap();
+                                run_normal_shared_reader(&normal_members, "damaged");
+                                let tr = c.db.create_trx().unwrap();
+                                tr.set(&settlement, &original);
+                                tr.commit().await.unwrap();
+                                let intent = &intents[0];
+                                let admission = [
+                                    crate::managed_catalog::key(BODY_LAYOUT_KIND),
+                                    namespace.as_bytes().to_vec(),
+                                    vec![10],
+                                    volume_id.as_bytes().to_vec(),
+                                    intent.request_epoch.to_be_bytes().to_vec(),
+                                    intent.operation_id.as_bytes().to_vec(),
+                                ]
+                                .concat();
+                                for contradictory in [
+                                    admission,
+                                    crate::managed_catalog::requests::intent_key(&originals[0]),
+                                    crate::managed_catalog::reservation::path_key_for(
+                                        namespace,
+                                        intent.parent,
+                                        &intent.name,
+                                    ),
+                                ] {
+                                    let tr = c.db.create_trx().unwrap();
+                                    assert!(tr.get(&contradictory, false).await.unwrap().is_none());
+                                    tr.set(&contradictory, b"orphan retired original");
+                                    tr.commit().await.unwrap();
+                                    run_normal_shared_reader(&normal_members, "damaged");
+                                    let tr = c.db.create_trx().unwrap();
+                                    tr.clear(&contradictory);
+                                    tr.commit().await.unwrap();
+                                }
+                                run_normal_shared_reader(&normal_members, "settled");
+                            }
                             let first = &intents[0];
                             let tr = c.db.create_trx().unwrap();
                             assert!(
@@ -7659,6 +7860,7 @@ async fn run_body_execution(case: BodyCase) {
                 BodyCase::PagedDirectoryPublicRefs
                     | BodyCase::PagedDirectoryCheckpoint
                     | BodyCase::PagedDirectoryNormalCheckpoint(..)
+                    | BodyCase::PagedDirectoryNormalPublishRecovery(..)
                     | BodyCase::PagedDirectoryColdRecall
             ) {
                 assert!(paged_get_permission.renew(
@@ -7796,10 +7998,13 @@ async fn run_body_execution(case: BodyCase) {
                     | BodyCase::PagedRegistrationTakeover
                     | BodyCase::PagedBarrierReply
                     | BodyCase::PagedUnknownBarrier
+                    | BodyCase::PagedRegistrationNormal(..)
+                    | BodyCase::PagedRegistrationLiveStageChange
                     | BodyCase::PagedDirectoryVisibility
                     | BodyCase::PagedDirectoryPublicRefs
                     | BodyCase::PagedDirectoryCheckpoint
                     | BodyCase::PagedDirectoryNormalCheckpoint(..)
+                    | BodyCase::PagedDirectoryNormalPublishRecovery(..)
                     | BodyCase::PagedDirectoryColdRecall
                     | BodyCase::PagedDirectoryMaterialization
             );
@@ -7814,20 +8019,26 @@ async fn run_body_execution(case: BodyCase) {
                 BodyCase::PagedRegistrationTakeover
                     | BodyCase::PagedBarrierReply
                     | BodyCase::PagedUnknownBarrier
+                    | BodyCase::PagedRegistrationNormal(..)
+                    | BodyCase::PagedRegistrationLiveStageChange
                     | BodyCase::PagedDirectoryVisibility
                     | BodyCase::PagedDirectoryPublicRefs
                     | BodyCase::PagedDirectoryCheckpoint
                     | BodyCase::PagedDirectoryNormalCheckpoint(..)
+                    | BodyCase::PagedDirectoryNormalPublishRecovery(..)
                     | BodyCase::PagedDirectoryColdRecall
                     | BodyCase::PagedDirectoryMaterialization
             );
             let new_group = if matches!(
                 case,
-                BodyCase::PagedDirectoryVisibility
+                BodyCase::PagedRegistrationNormal(..)
+                    | BodyCase::PagedRegistrationLiveStageChange
+                    | BodyCase::PagedDirectoryVisibility
                     | BodyCase::PagedDirectoryMaterialization
                     | BodyCase::PagedDirectoryPublicRefs
                     | BodyCase::PagedDirectoryCheckpoint
                     | BodyCase::PagedDirectoryNormalCheckpoint(..)
+                    | BodyCase::PagedDirectoryNormalPublishRecovery(..)
                     | BodyCase::PagedDirectoryColdRecall
             ) {
                 crate::managed_catalog::BodyAppendAdmission::new_deferred_paged_visibility_group
@@ -8514,6 +8725,7 @@ async fn run_body_execution(case: BodyCase) {
                     | BodyCase::PagedDirectoryPublicRefs
                     | BodyCase::PagedDirectoryCheckpoint
                     | BodyCase::PagedDirectoryNormalCheckpoint(..)
+                    | BodyCase::PagedDirectoryNormalPublishRecovery(..)
                     | BodyCase::PagedDirectoryColdRecall
             ) {
                 c.register_deferred_group_with_manifest(
@@ -8531,6 +8743,255 @@ async fn run_body_execution(case: BodyCase) {
                     })
                     .collect::<Vec<_>>();
                 let root_path = pool_catalog_path(pool.id, b"/").unwrap();
+                if let BodyCase::PagedDirectoryNormalPublishRecovery(staged) = case {
+                    if staged {
+                        let lane = c
+                            .fixture_capture_typed_publication_lane(leader, &device)
+                            .await
+                            .unwrap();
+                        let initial = c.fixture_directory_stage_snapshot(leader).await.unwrap();
+                        let reverse = [
+                            active_batch::reverse_claim_prefix_for(volume_id).as_slice(),
+                            namespace.as_bytes(),
+                            leader.file_id.as_bytes(),
+                            reservation::receipt_stub(leader).copy_id.as_bytes(),
+                        ]
+                        .concat();
+                        let tr = c.db.create_trx().unwrap();
+                        tr.set(&reverse, b"occupied original locator");
+                        tr.commit().await.unwrap();
+                        assert!(matches!(
+                            c.stage_typed_directory(leader, route, epoch, reservation, &lane)
+                                .await,
+                            Err(CatalogError::Corrupt("分页目标定位记录已被占用"))
+                        ));
+                        assert_eq!(
+                            c.fixture_directory_stage_snapshot(leader).await.unwrap(),
+                            initial
+                        );
+                        let tr = c.db.create_trx().unwrap();
+                        assert_eq!(
+                            tr.get(&reverse, false).await.unwrap().unwrap().as_ref(),
+                            b"occupied original locator"
+                        );
+                        tr.clear(&reverse);
+                        tr.commit().await.unwrap();
+                        let execution =
+                            crate::scsi::transport::ScsiTransport::execution_guard(&device);
+                        assert!(matches!(
+                            c.fixture_stage_typed_before_apply(
+                                leader,
+                                route,
+                                epoch,
+                                reservation,
+                                &lane,
+                                || device.fixture_set_execution_guard(None)
+                            )
+                            .await,
+                            Err(CatalogError::OwnerFenced)
+                        ));
+                        device.fixture_set_execution_guard(execution);
+                        assert_eq!(
+                            c.fixture_directory_stage_snapshot(leader).await.unwrap(),
+                            initial
+                        );
+                        assert!(
+                            c.active_upload_result(&leader.request(), route)
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                        c.stage_typed_directory(leader, route, epoch, reservation, &lane)
+                            .await
+                            .unwrap();
+                    }
+                    assert!(
+                        c.active_upload_result(&leader.request(), route)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    drop(volume);
+                    library.reset_drive(0);
+                    owner.claim.round += 1;
+                    let tr = c.db.create_trx().unwrap();
+                    store(
+                        &tr,
+                        &owner_key(namespace, &serial, &drive),
+                        Record {
+                            claim: owner.claim,
+                            phase: Phase::Reading { volume: volume_id },
+                            densities: 1,
+                            write_densities: 1,
+                            write_after_unix_ms: None,
+                            recall_mount: None,
+                            identity_wait: false,
+                        },
+                    )
+                    .unwrap();
+                    tr.commit().await.unwrap();
+                    let takeover_key = owner.claim.reservation();
+                    device.fixture_set_execution_guard(Some((owner.claim.round, 43)));
+                    fence(&device, takeover_key).unwrap();
+                    let takeover = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
+                    let device = device.fixture_without_medium_token();
+                    let restarted =
+                        ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap()))
+                            .unwrap();
+                    // Registered barrier proof does not establish current
+                    // body identity after takeover. A bad byte must block
+                    // publication without any tape mutation.
+                    let flip = || {
+                        library.with_cartridge_mut(barcode, |tape| {
+                            let LogicalObject::Record(bytes) =
+                                &mut tape.partitions[1].objects[initial_body_start as usize]
+                            else {
+                                panic!("missing original body");
+                            };
+                            bytes[0] ^= 1;
+                        })
+                    };
+                    flip();
+                    let refused_start = device.command_log().len();
+                    assert!(
+                        Box::pin(restarted.checkpoint_published_deferred_body_with_admission(
+                            leader,
+                            route,
+                            takeover,
+                            takeover_key,
+                            &device,
+                            true,
+                            || false,
+                        ))
+                        .await
+                        .is_err()
+                    );
+                    assert!(
+                        device.command_log()[refused_start..]
+                            .iter()
+                            .all(|op| !matches!(
+                                *op,
+                                crate::scsi::cdb::opcode::WRITE_6
+                                    | crate::scsi::cdb::opcode::WRITE_FILEMARKS_6
+                                    | crate::scsi::cdb::opcode::WRITE_ATTRIBUTE
+                            ))
+                    );
+                    assert!(
+                        restarted
+                            .active_upload_result(&leader.request(), route)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    flip();
+                    // A successful positioning command after the original
+                    // readback cannot establish a new publication witness.
+                    let refused_start = device.command_log().len();
+                    let refused =
+                        Box::pin(restarted.fixture_recover_unpublished_typed_after_verified(
+                            leader,
+                            route,
+                            takeover,
+                            takeover_key,
+                            &device,
+                            || {
+                                crate::tape::commands::TapeDrive::new(&device)
+                                    .deferred_locate(1, Some(initial_body_start))
+                            },
+                        ))
+                        .await;
+                    assert!(
+                        matches!(
+                            refused,
+                            Err(crate::error::TapeError::ReadIntegrity(
+                                "连续原正文设备证据改变"
+                            ))
+                        ),
+                        "{refused:?}"
+                    );
+                    assert!(
+                        device.command_log()[refused_start..]
+                            .iter()
+                            .all(|op| !matches!(
+                                *op,
+                                crate::scsi::cdb::opcode::WRITE_6
+                                    | crate::scsi::cdb::opcode::WRITE_FILEMARKS_6
+                                    | crate::scsi::cdb::opcode::WRITE_ATTRIBUTE
+                            ))
+                    );
+                    assert!(
+                        restarted
+                            .active_upload_result(&leader.request(), route)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    let before = device.command_log().len();
+                    assert!(
+                        Box::pin(restarted.checkpoint_published_deferred_body_with_admission(
+                            leader,
+                            route,
+                            takeover,
+                            takeover_key,
+                            &device,
+                            true,
+                            || false,
+                        ))
+                        .await
+                        .unwrap()
+                        .is_none()
+                    );
+                    assert!(device.command_log()[before..].iter().all(|op| !matches!(
+                        *op,
+                        crate::scsi::cdb::opcode::WRITE_6
+                            | crate::scsi::cdb::opcode::WRITE_FILEMARKS_6
+                            | crate::scsi::cdb::opcode::WRITE_ATTRIBUTE
+                    )));
+                    for intent in &intents {
+                        assert_eq!(
+                            restarted
+                                .active_upload_result(&intent.request(), route)
+                                .await
+                                .unwrap(),
+                            Some(PublishOutcome::AlreadyApplied(1))
+                        );
+                    }
+                    assert_eq!(
+                        restarted
+                            .list_active_children_for_route(&serial, &root_path, None, 100, route)
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .items
+                            .len(),
+                        member_count
+                    );
+                    assert_eq!(
+                        restarted
+                            .observed_active_volume_index(&serial, volume_id)
+                            .await
+                            .unwrap(),
+                        head
+                    );
+                    let before = device.command_log();
+                    assert!(
+                        Box::pin(restarted.checkpoint_published_deferred_body_with_admission(
+                            leader,
+                            route,
+                            takeover,
+                            takeover_key,
+                            &device,
+                            true,
+                            || false,
+                        ))
+                        .await
+                        .unwrap()
+                        .is_none()
+                    );
+                    assert_eq!(device.command_log(), before);
+                    std::fs::remove_dir_all(root).unwrap();
+                    return;
+                }
                 let commands = device.command_log();
                 assert!(
                     matches!(c.fixture_stage_directory_overlay(leader, 1, true).await, Err(CatalogError::Client(error)) if error.code() == 1021)
@@ -8553,14 +9014,31 @@ async fn run_body_execution(case: BodyCase) {
                     [0; 4]
                 );
                 assert!(c.publish_deferred_group(leader).await.is_err());
-                c.fixture_stage_directory_overlay(leader, member_count, false)
-                    .await
-                    .unwrap();
+                let publication_lane =
+                    if matches!(case, BodyCase::PagedDirectoryNormalCheckpoint(..)) {
+                        Some(
+                            c.fixture_capture_typed_publication_lane(leader, &device)
+                                .await
+                                .unwrap(),
+                        )
+                    } else {
+                        None
+                    };
+                if let Some(lane) = &publication_lane {
+                    c.stage_typed_directory(leader, route, epoch, reservation, lane)
+                        .await
+                        .unwrap();
+                } else {
+                    c.fixture_stage_directory_overlay(leader, member_count, false)
+                        .await
+                        .unwrap();
+                }
                 if matches!(
                     case,
                     BodyCase::PagedDirectoryPublicRefs
                         | BodyCase::PagedDirectoryCheckpoint
                         | BodyCase::PagedDirectoryNormalCheckpoint(..)
+                        | BodyCase::PagedDirectoryNormalPublishRecovery(..)
                         | BodyCase::PagedDirectoryColdRecall
                 ) {
                     assert!(matches!(
@@ -8615,6 +9093,7 @@ async fn run_body_execution(case: BodyCase) {
                         BodyCase::PagedDirectoryPublicRefs
                             | BodyCase::PagedDirectoryCheckpoint
                             | BodyCase::PagedDirectoryNormalCheckpoint(..)
+                            | BodyCase::PagedDirectoryNormalPublishRecovery(..)
                     ) {
                         std::env::var_os("V9_NORMAL_READER_BINARY")
                     } else {
@@ -8671,6 +9150,13 @@ async fn run_body_execution(case: BodyCase) {
                         .to_vec();
                     tr.clear(&sibling_file);
                     tr.commit().await.unwrap();
+                    if let Some(lane) = &publication_lane {
+                        assert!(
+                            c.activate_typed_directory(leader, route, epoch, reservation, lane)
+                                .await
+                                .is_err()
+                        );
+                    }
                     assert!(
                         c.fixture_activate_directory_overlay(
                             leader,
@@ -8703,10 +9189,82 @@ async fn run_body_execution(case: BodyCase) {
                         .is_err()
                     );
                     let old_version = c.db.create_trx().unwrap().get_read_version().await.unwrap();
-                    assert!(matches!(
-                        c.fixture_activate_directory_overlay(leader, route, epoch, reservation, true).await,
-                        Err(CatalogError::Client(error)) if error.code() == 1021
-                    ));
+                    if let Some(lane) = &publication_lane {
+                        // A normal marker activation must refuse a stale
+                        // execution, and atomically publish all original
+                        // members even when the first response is discarded.
+                        assert!(
+                            c.activate_typed_directory(leader, route, epoch + 1, reservation, lane)
+                                .await
+                                .is_err()
+                        );
+                        let issue = c.fixture_typed_checkpoint_history_keys(leader)[2].clone();
+                        let tr = c.db.create_trx().unwrap();
+                        tr.set(&issue, b"orphan checkpoint issue");
+                        tr.commit().await.unwrap();
+                        assert!(matches!(
+                            c.stage_typed_directory(leader, route, epoch, reservation, lane)
+                                .await,
+                            Err(CatalogError::Corrupt(_))
+                        ));
+                        assert!(matches!(
+                            c.activate_typed_directory(leader, route, epoch, reservation, lane)
+                                .await,
+                            Err(CatalogError::Corrupt(_))
+                        ));
+                        assert!(
+                            c.active_upload_result(&leader.request(), route)
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                        let tr = c.db.create_trx().unwrap();
+                        tr.clear(&issue);
+                        tr.commit().await.unwrap();
+                        let unrelated =
+                            reservation::directory_overlay::TypedPublicationLane::capture(
+                                &device, [0; 32],
+                            )
+                            .unwrap();
+                        assert!(matches!(
+                            c.activate_typed_directory(
+                                leader,
+                                route,
+                                epoch,
+                                reservation,
+                                &unrelated
+                            )
+                            .await,
+                            Err(CatalogError::Corrupt("分页发布原正文证明不同"))
+                        ));
+                        drop(unrelated);
+                        let execution =
+                            crate::scsi::transport::ScsiTransport::execution_guard(&device);
+                        device.fixture_set_execution_guard(None);
+                        assert!(matches!(
+                            c.activate_typed_directory(leader, route, epoch, reservation, lane)
+                                .await,
+                            Err(CatalogError::OwnerFenced)
+                        ));
+                        device.fixture_set_execution_guard(execution);
+                        assert!(
+                            c.active_upload_result(&leader.request(), route)
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                        assert_eq!(
+                            c.activate_typed_directory(leader, route, epoch, reservation, lane)
+                                .await
+                                .unwrap(),
+                            vec![PublishOutcome::Applied(1); member_count]
+                        );
+                    } else {
+                        assert!(matches!(
+                            c.fixture_activate_directory_overlay(leader, route, epoch, reservation, true).await,
+                            Err(CatalogError::Client(error)) if error.code() == 1021
+                        ));
+                    }
                     let mut pinned = c.db.create_trx().unwrap();
                     pinned.set_read_version(old_version);
                     assert_eq!(
@@ -8727,9 +9285,25 @@ async fn run_body_execution(case: BodyCase) {
                         .is_none()
                     );
                     drop(pinned);
-                    c.fixture_activate_directory_overlay(leader, route, epoch, reservation, false)
+                    if let Some(lane) = &publication_lane {
+                        assert_eq!(
+                            c.publish_typed_deferred_group(leader, route, epoch, reservation, lane)
+                                .await
+                                .unwrap(),
+                            vec![PublishOutcome::AlreadyApplied(1); member_count]
+                        );
+                    } else {
+                        c.fixture_activate_directory_overlay(
+                            leader,
+                            route,
+                            epoch,
+                            reservation,
+                            false,
+                        )
                         .await
                         .unwrap();
+                    }
+                    drop(publication_lane);
                     if case == BodyCase::PagedDirectoryPublicRefs && reader_binary.is_some() {
                         child("published");
                         let tr = c.db.create_trx().unwrap();
@@ -8949,6 +9523,23 @@ async fn run_body_execution(case: BodyCase) {
                         }
                         drop(tr);
                         child("settled");
+                        let lane = c
+                            .fixture_capture_typed_publication_lane(leader, &device)
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            c.publish_typed_deferred_group(
+                                leader,
+                                route,
+                                epoch,
+                                reservation,
+                                &lane
+                            )
+                            .await
+                            .unwrap(),
+                            vec![PublishOutcome::AlreadyApplied(1); member_count]
+                        );
+                        drop(lane);
                         let dp = library.cartridge(barcode).unwrap().partitions[1]
                             .objects
                             .clone();
@@ -11048,9 +11639,56 @@ async fn run_body_execution(case: BodyCase) {
                 BodyCase::PagedRegistrationTakeover
                     | BodyCase::PagedBarrierReply
                     | BodyCase::PagedUnknownBarrier
+                    | BodyCase::PagedRegistrationNormal(..)
+                    | BodyCase::PagedRegistrationLiveStageChange
             ) {
-                let unknown_barrier = case == BodyCase::PagedUnknownBarrier;
-                let stop_after = usize::from(case == BodyCase::PagedRegistrationTakeover);
+                if case == BodyCase::PagedRegistrationLiveStageChange {
+                    let before = device.command_log().len();
+                    let error = c
+                        .fixture_register_paged_group_after_stage(&mut volume, &members, &|| {
+                            crate::tape::commands::TapeDrive::new(&device).deferred_locate(1, None)
+                        })
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        matches!(error, crate::error::TapeError::ReadIntegrity(_)),
+                        "{error:?}"
+                    );
+                    let commands = device.command_log();
+                    assert!(commands[before..].contains(&crate::scsi::cdb::opcode::LOCATE_16));
+                    assert!(
+                        !commands[before..].contains(&crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)
+                    );
+                    assert!(!commands[before..].contains(&crate::scsi::cdb::opcode::WRITE_6));
+                    let [barrier, member_page] = c.fixture_paged_registration_keys(&intents[0]);
+                    let tr = c.db.create_trx().unwrap();
+                    assert!(tr.get(&barrier, false).await.unwrap().is_none());
+                    assert!(tr.get(&member_page, false).await.unwrap().is_some());
+                    drop(tr);
+                    assert_eq!(
+                        c.fixture_paged_registration_progress(&intents)
+                            .await
+                            .unwrap(),
+                        0
+                    );
+                    for intent in &intents {
+                        assert!(
+                            c.active_upload_result(&intent.request(), route)
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                    }
+                    std::fs::remove_dir_all(root).unwrap();
+                    return;
+                }
+                let normal_registration = matches!(case, BodyCase::PagedRegistrationNormal(..));
+                let unknown_barrier = case == BodyCase::PagedRegistrationNormal(true)
+                    || case == BodyCase::PagedUnknownBarrier;
+                let stop_after = usize::from(
+                    case == BodyCase::PagedRegistrationTakeover
+                        || case == BodyCase::PagedRegistrationNormal(false),
+                );
                 if unknown_barrier {
                     use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
                     device.inject(Fault {
@@ -11194,6 +11832,178 @@ async fn run_body_execution(case: BodyCase) {
                     .is_err()
                 );
                 assert_eq!(device.command_log().len(), before);
+                if normal_registration {
+                    // No staged page can be reconstructed or silently ignored.
+                    let tr = c.db.create_trx().unwrap();
+                    let saved_page = tr.get(&member_page, false).await.unwrap().unwrap().to_vec();
+                    tr.clear(&member_page);
+                    tr.commit().await.unwrap();
+                    assert!(
+                        c.recover_pending_paged_registration(
+                            &intents[0],
+                            route,
+                            takeover,
+                            takeover_key,
+                            &device
+                        )
+                        .await
+                        .is_err()
+                    );
+                    assert_eq!(device.command_log().len(), before);
+                    let tr = c.db.create_trx().unwrap();
+                    tr.set(&member_page, &saved_page);
+                    tr.commit().await.unwrap();
+                    // Contradictory later phase rows can never authorize
+                    // re-establishing the original barrier.
+                    let issue = c.fixture_typed_checkpoint_history_keys(&intents[0])[2].clone();
+                    let overlay = c.fixture_directory_overlay_marker_key(&intents[0]);
+                    let mut extra_ordinal = member_page.clone();
+                    let suffix = extra_ordinal.len() - 4;
+                    extra_ordinal[suffix..suffix + 2]
+                        .copy_from_slice(&(u16::MAX - 1).to_be_bytes());
+                    let mut extra_seal = member_page.clone();
+                    extra_seal[suffix..suffix + 2].copy_from_slice(&u16::MAX.to_be_bytes());
+                    extra_seal[suffix + 2..].copy_from_slice(&(u16::MAX - 1).to_be_bytes());
+                    for key in [issue, overlay, extra_ordinal, extra_seal] {
+                        let tr = c.db.create_trx().unwrap();
+                        tr.set(&key, b"orphan");
+                        tr.commit().await.unwrap();
+                        assert!(
+                            c.recover_pending_paged_registration(
+                                &intents[0],
+                                route,
+                                takeover,
+                                takeover_key,
+                                &device
+                            )
+                            .await
+                            .is_err()
+                        );
+                        assert_eq!(device.command_log().len(), before);
+                        let tr = c.db.create_trx().unwrap();
+                        tr.clear(&key);
+                        tr.commit().await.unwrap();
+                    }
+                    if !unknown_barrier {
+                        // A partial member registration without the original
+                        // barrier observation is corruption, not an unknown
+                        // unissued attempt.
+                        let tr = c.db.create_trx().unwrap();
+                        let saved_barrier =
+                            tr.get(&barrier, false).await.unwrap().unwrap().to_vec();
+                        tr.clear(&barrier);
+                        tr.commit().await.unwrap();
+                        assert!(
+                            c.recover_pending_paged_registration(
+                                &intents[0],
+                                route,
+                                takeover,
+                                takeover_key,
+                                &device
+                            )
+                            .await
+                            .is_err()
+                        );
+                        assert_eq!(device.command_log().len(), before);
+                        let tr = c.db.create_trx().unwrap();
+                        tr.set(&barrier, &saved_barrier);
+                        tr.commit().await.unwrap();
+                    } else {
+                        // Complete staging without matching physical bytes is
+                        // also insufficient to authorize a persistence barrier.
+                        library.with_cartridge_mut(barcode, |tape| {
+                            let LogicalObject::Record(bytes) =
+                                &mut tape.partitions[1].objects[initial_body_start as usize]
+                            else {
+                                panic!("original body missing")
+                            };
+                            bytes[0] ^= 1;
+                        });
+                        assert!(matches!(
+                            c.recover_pending_paged_registration(
+                                &intents[0],
+                                route,
+                                takeover,
+                                takeover_key,
+                                &device
+                            )
+                            .await,
+                            Err(crate::error::TapeError::ReadIntegrity(
+                                "延迟正文恢复读回与原 SHA-256 不符"
+                            ))
+                        ));
+                        let commands = device.command_log();
+                        assert!(!commands[before..].contains(&crate::scsi::cdb::opcode::WRITE_6));
+                        assert!(
+                            !commands[before..]
+                                .contains(&crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)
+                        );
+                        library.with_cartridge_mut(barcode, |tape| {
+                            let LogicalObject::Record(bytes) =
+                                &mut tape.partitions[1].objects[initial_body_start as usize]
+                            else {
+                                panic!("original body missing")
+                            };
+                            bytes[0] ^= 1;
+                        });
+                    }
+                    // Restore the original staged registration only, leaving
+                    // logical publication to the typed directory protocol.
+                    assert!(
+                        c.recover_pending_paged_registration(
+                            &intents[0],
+                            route,
+                            takeover,
+                            takeover_key,
+                            &device
+                        )
+                        .await
+                        .unwrap()
+                    );
+                    assert_eq!(
+                        c.fixture_group_manifest_version(&intents[0]).await.unwrap(),
+                        5
+                    );
+                    let after = device.command_log();
+                    assert_eq!(
+                        after[before..]
+                            .iter()
+                            .filter(|&&op| op == crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)
+                            .count(),
+                        usize::from(unknown_barrier)
+                    );
+                    if !unknown_barrier {
+                        assert_eq!(after.len(), before);
+                    }
+                    assert!(!after[before..].contains(&crate::scsi::cdb::opcode::WRITE_6));
+                    assert_eq!(
+                        library.cartridge(barcode).unwrap().partitions[1].objects,
+                        original.partitions[1].objects
+                    );
+                    for intent in &intents {
+                        assert!(
+                            c.active_upload_result(&intent.request(), route)
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                    }
+                    let before = device.command_log();
+                    assert!(
+                        !c.recover_pending_paged_registration(
+                            &intents[0],
+                            route,
+                            takeover,
+                            takeover_key,
+                            &device
+                        )
+                        .await
+                        .unwrap()
+                    );
+                    assert_eq!(device.command_log(), before);
+                    std::fs::remove_dir_all(root).unwrap();
+                    return;
+                }
                 if unknown_barrier {
                     assert!(
                         Box::pin(c.checkpoint_published_deferred_body(
@@ -12576,6 +13386,31 @@ async fn run_body_execution(case: BodyCase) {
                                 assert!(c.resolve_active_read_source_for_drive(&serial, &path, route, &owner).await.unwrap().is_some());
                                 assert!(matches!(c.active_upload_receipt(&intent.request(), route, 1 << 20).await.unwrap(), crate::managed_catalog::UploadReceiptOutcome::Committed(original) if original.version == 1 && original.receipt.file_id == intent.file_id));
                             }
+                            let pending_trace = device.command_log();
+                            assert!(matches!(c.pending_writer_body(&serial, route, epoch, volume_id, reservation).await.unwrap(), crate::managed_catalog::PendingWriterBody::DeferredShared(value) if value.group == packed.plan().group() && value.mixed && value.phase == crate::managed_catalog::shared_records::SharedBodyPhase::Published));
+                            assert_eq!(device.command_log(), pending_trace);
+                            let shared_normal_members: Vec<_> = packed.plan().members().iter().map(|member| (
+                                member.intent().request(),
+                                pool_catalog_path(pool.id, member.intent().ltfs_path().unwrap().as_bytes()).unwrap(),
+                                member.extents().to_vec(),
+                            )).collect();
+                            let mut normal_members = shared_normal_members.clone();
+                            let mut block = initial_body_start;
+                            for intent in &intents {
+                                let extent = crate::ltfs::index::Extent {
+                                    partition: shared_normal_members[0].2[0].partition,
+                                    start_block: block,
+                                    byte_offset: 0,
+                                    byte_count: intent.expected_size,
+                                    file_offset: 0,
+                                };
+                                block += intent.expected_size / crate::tape::commands::BATCH_RECORD_BYTES as u64;
+                                normal_members.push((intent.request(), pool_catalog_path(pool.id,intent.ltfs_path().unwrap().as_bytes()).unwrap(), vec![extent]));
+                            }
+                            assert_eq!(block, packed.plan().start_block());
+                            if fault == 10 || fault == 20 {
+                                run_normal_shared_reader(&normal_members, "published");
+                            }
                             // Unsupported settlement/legacy-execution evidence must
                             // never authenticate a live mixed shared publication.
                             let member = &shared[1];
@@ -12802,6 +13637,7 @@ async fn run_body_execution(case: BodyCase) {
                                         assert_eq!(c.active_upload_result(&member.request(),route).await.unwrap(),Some(PublishOutcome::AlreadyApplied(1)));
                                     }
                                     if fault==20 {
+                                        run_normal_shared_reader(&normal_members, "settled");
                                         // Advance through a genuine ordinary deferred commit
                                         // while retaining IP debt at the newer generation.
                                         let eod=mounted.append_position();
@@ -12957,6 +13793,7 @@ async fn run_body_execution(case: BodyCase) {
                                         assert_eq!(&read, expected);
                                     }
                                     if fault == 10 {
+                                        run_normal_shared_reader(&normal_members, "settled");
                                         // Historical EOD, original envelope and any replayed
                                         // original claim must fail closed after settlement.
                                         for phase in [b"mixed-settled/".as_slice(),b"mixed-envelope/",b"mixed-plan/",b"mixed-issued/"] {
@@ -12967,6 +13804,9 @@ async fn run_body_execution(case: BodyCase) {
                                             corrupt[40]^=1;
                                             tr.set(&row,&corrupt);
                                             tr.commit().await.unwrap();
+                                            if phase == b"mixed-settled/" {
+                                                run_normal_shared_reader(&shared_normal_members, "damaged");
+                                            }
                                             assert!(c.active_upload_result(&intents[0].request(),route).await.is_err());
                                             assert!(c.active_upload_result(&shared[0].request(),route).await.is_err());
                                             let tr=c.db.create_trx().unwrap();
