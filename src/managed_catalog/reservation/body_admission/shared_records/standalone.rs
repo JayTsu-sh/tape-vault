@@ -126,8 +126,9 @@ async fn pending_at(
     {
         return Err(corrupt());
     }
-    mixed::require_cold_scope_at(tr, &pending, route, epoch, key).await?;
-    if !durable::debt::frontier::paged::require_current_shared_at(tr, &pending).await? {
+    let paged = paged::require_current_shared_at(tr, &pending).await?;
+    mixed::require_cold_scope_at(tr, &pending, route, epoch, key, paged).await?;
+    if !paged {
         pending.require_multiple_members()?;
         let rows = read_page(tr, &volume_prefix_for(namespace, volume), None, 2, false).await?;
         if rows.next.is_some()
@@ -215,7 +216,7 @@ async fn unissued_initial_at(
     {
         return Err(corrupt());
     }
-    mixed::require_cold_scope_at(tr, &pending, route, epoch, key).await?;
+    mixed::require_cold_scope_at(tr, &pending, route, epoch, key, true).await?;
     if tr
         .get(&pending.phase_key(b"issued/"), false)
         .await?
@@ -370,7 +371,7 @@ impl ManagedCatalog {
         }
         let current = async |tr: &Transaction| {
             require_paged_prefix_at(tr, prefix, pending).await?;
-            mixed::require_cold_scope_at(tr, pending, route, epoch, key).await?;
+            mixed::require_cold_scope_at(tr, pending, route, epoch, key, true).await?;
             Ok::<(), CatalogError>(())
         };
         let expected = prefix

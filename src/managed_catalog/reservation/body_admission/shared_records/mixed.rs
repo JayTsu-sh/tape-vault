@@ -583,7 +583,7 @@ impl ManagedCatalog {
                 member.intent(),
                 control::reclaim::ReclaimProtocolContext::Single,
                 None,
-                true,
+                GroupVerification::Verified,
             )
             .await?
                 != PublishOutcome::Registered
@@ -1354,6 +1354,7 @@ pub(super) async fn require_cold_scope_at(
     route: ActiveLibraryRoute,
     epoch: u64,
     key: crate::scsi::reservation::ReservationKey,
+    paged: bool,
 ) -> Result<Uuid> {
     let first = original.plan().members()[0].intent();
     let namespace = volume_write_binding::require_deferred_checkpoint_writer_at(
@@ -1375,7 +1376,7 @@ pub(super) async fn require_cold_scope_at(
         || active_volume::recovery_active(tr, first.volume_id).await?
         || active_volume::deferred_ip_debt_at(tr, first.volume_id)
             .await?
-            .is_some()
+            .is_some_and(|debt| !paged || debt != current)
     {
         return Err(CatalogError::PoolBusy);
     }
@@ -1402,7 +1403,7 @@ async fn checkpoint_source_at(
     key: crate::scsi::reservation::ReservationKey,
 ) -> Result<(MixedReservation, deferred_publish::Group, [u8; 32])> {
     let first = original.plan().members()[0].intent();
-    let namespace = require_cold_scope_at(tr, &original, route, epoch, key).await?;
+    let namespace = require_cold_scope_at(tr, &original, route, epoch, key, false).await?;
     let mixed = discover_at(tr, namespace, first.volume_id, false)
         .await?
         .ok_or(CatalogError::Incomplete)?;
@@ -1541,7 +1542,7 @@ async fn unpublished_source_at(
     {
         return Err(CatalogError::PoolBusy);
     }
-    require_cold_scope_at(tr, &mixed.shared, route, epoch, key).await?;
+    require_cold_scope_at(tr, &mixed.shared, route, epoch, key, false).await?;
     let issue = require_mixed_issued_at(tr, &mixed).await?;
     control::fs_node_tasks::require_pool_writable_in(
         tr,
@@ -1690,7 +1691,7 @@ impl ManagedCatalog {
             {
                 return loaded.replay_at(&tr).await.map_err(tape);
             }
-            require_cold_scope_at(&tr, &loaded.pending, route, epoch, key)
+            require_cold_scope_at(&tr, &loaded.pending, route, epoch, key, false)
                 .await
                 .map_err(tape)?;
         }

@@ -2465,6 +2465,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
     shared_recovery: bool,
     range_group: bool,
     route_qualified: bool,
+    prior_ip_debt: bool,
     automatic_members: Option<u8>,
     files: Arc<FileService>,
     library: crate::scsi::onboarding_test_fixture::SimLibrary,
@@ -2506,6 +2507,23 @@ pub(crate) async fn fixture_paged_worker_cohort(
         writable: true,
         shared_ie: None,
     };
+    if prior_ip_debt {
+        Box::pin(fixture_paged_shared_after_ip_debt(
+            &worker,
+            &mut active,
+            &permit,
+            &library,
+            &owner,
+            epoch,
+            pool,
+            barcode,
+            shared_recovery,
+        ))
+        .await;
+        if !shared_recovery {
+            return;
+        }
+    }
     let base = catalog
         .observed_active_volume_index(&serial, owner.volume)
         .await
@@ -4115,6 +4133,190 @@ pub(crate) async fn fixture_paged_worker_cohort(
             catalog.active_upload_result(&request, route).await.unwrap(),
             Some(PublishOutcome::AlreadyApplied(1))
         );
+    }
+}
+
+#[cfg(all(test, feature = "fdb"))]
+async fn fixture_paged_shared_after_ip_debt(
+    worker: &Worker,
+    active: &mut ActiveDrive,
+    permit: &Permission,
+    library: &crate::scsi::onboarding_test_fixture::SimLibrary,
+    owner: &DriveReadOwner,
+    epoch: u64,
+    pool: uuid::Uuid,
+    barcode: &str,
+    seed_only: bool,
+) {
+    use crate::daemon::executor::write_queue::{AdaptiveQueue, UploadWindow, WriteArrival};
+    use crate::managed_catalog::ContentDigest;
+    use sha2::{Digest, Sha256};
+    let catalog = &worker.control.catalog;
+    let serial = &worker.control.serial;
+    let route = worker.control.route;
+    let initial = catalog
+        .observed_active_volume_index(serial, owner.volume)
+        .await
+        .unwrap();
+    let ip = library.cartridge(barcode).unwrap().partitions[0]
+        .objects
+        .clone();
+    let mut base = initial;
+    for (ordinal, size, range) in [
+        (0, 8 << 20, false),
+        (1, 32 << 20, true),
+        (2, 412 << 10, false),
+        (3, 150 << 10, false),
+    ] {
+        let data = if range {
+            fixture_range_original_data(size, 0x55)
+        } else {
+            vec![0x71; size]
+        };
+        let digest: [u8; 32] = Sha256::digest(&data).into();
+        let request = catalog
+            .prepare_active_upload(
+                serial,
+                route,
+                epoch,
+                barcode,
+                &ActiveUploadSpec {
+                    pool_id: pool,
+                    path: format!("/paged-ip-debt-{ordinal}").into_bytes(),
+                    operation_id: uuid::Uuid::new_v4(),
+                    expected_version: None,
+                    size: size as u64,
+                    digest: ContentDigest::Sha256(digest),
+                },
+            )
+            .await
+            .unwrap()
+            .request();
+        let lanes = if range {
+            crate::managed_catalog::MAX_RANGE_PARTS
+        } else {
+            0
+        };
+        if range {
+            let parts = data
+                .chunks_exact(size / lanes)
+                .enumerate()
+                .map(|(n, part)| {
+                    let start = n * part.len();
+                    crate::managed_catalog::OriginalRangePart {
+                        start: start as u64,
+                        end: (start + part.len()) as u64,
+                        digest: Sha256::digest(part).into(),
+                    }
+                })
+                .collect::<Vec<_>>();
+            catalog
+                .remember_range_plan(route, &request, &parts)
+                .await
+                .unwrap();
+        }
+        let window = UploadWindow::acquire(lanes).unwrap();
+        let (body, sender) = WriteBody::stream_with_window(window.clone());
+        let producer = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let data = bytes::Bytes::from(data);
+                    let input = if range {
+                        crate::daemon::http::catalog::fixture_range_body_with_window(
+                            data, window, lanes,
+                        )
+                    } else {
+                        axum::body::Body::from(data)
+                    };
+                    crate::daemon::http::receive_stream(
+                        input,
+                        sender,
+                        size as u64,
+                        digest,
+                        Duration::from_secs(60),
+                    )
+                    .await
+                    .unwrap();
+                });
+        });
+        // A short shared member must have reached verified EOF before the
+        // queue chooses it. Larger direct bodies retain bounded backpressure.
+        let producer = if size < 512 << 10 {
+            producer.join().unwrap();
+            None
+        } else {
+            Some(producer)
+        };
+        body.prime_direct().unwrap();
+        let mut writes = vec![QueuedWrite {
+            request: request.clone(),
+            queue: WriteArrival {
+                independent: true,
+                parent_plan_free: true,
+                at: Instant::now(),
+            },
+            body,
+            reply: mpsc::channel().0,
+        }];
+        let (_send, receive) = mpsc::channel();
+        let mut state = AdaptiveQueue::default();
+        let mut queue = RollingWriteQueue::new(
+            &receive,
+            &mut state,
+            Default::default(),
+            (owner.claim.round, epoch),
+        );
+        let result =
+            Box::pin(worker.write_group(active, permit, &mut writes, Some(&mut queue))).await;
+        assert!(
+            matches!(result.as_deref(), Ok([Ok(1)])),
+            "original {ordinal}: {result:?}"
+        );
+        if let Some(producer) = producer {
+            producer.join().unwrap();
+        }
+        assert!(
+            active
+                .deferred_session
+                .as_ref()
+                .is_some_and(|session| session.is_paged())
+        );
+        assert_eq!(
+            catalog.active_upload_result(&request, route).await.unwrap(),
+            Some(PublishOutcome::AlreadyApplied(1))
+        );
+        if ordinal == 0 || ordinal == 2 {
+            assert!(
+                worker
+                    .checkpoint_pending_deferred_body(active, permit, || true)
+                    .await
+                    .unwrap()
+            );
+            let previous = base;
+            base = catalog
+                .observed_active_volume_index(serial, owner.volume)
+                .await
+                .unwrap();
+            assert_eq!(base.generation, previous.generation + 1);
+            assert_eq!(
+                library.cartridge(barcode).unwrap().partitions[0].objects,
+                ip
+            );
+            if seed_only {
+                return;
+            }
+        } else {
+            assert_eq!(
+                catalog
+                    .observed_active_volume_index(serial, owner.volume)
+                    .await
+                    .unwrap(),
+                base
+            );
+        }
     }
 }
 

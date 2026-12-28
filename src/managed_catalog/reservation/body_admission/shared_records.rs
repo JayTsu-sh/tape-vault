@@ -1733,7 +1733,7 @@ impl ManagedCatalog {
         .await?;
         if active_volume::deferred_ip_debt_at(&tr, first.volume_id)
             .await?
-            .is_some()
+            .is_some_and(|debt| !paged || debt != plan.index)
         {
             return Err(CatalogError::PoolBusy);
         }
@@ -1796,7 +1796,11 @@ impl ManagedCatalog {
                 intent,
                 control::reclaim::ReclaimProtocolContext::Single,
                 None,
-                true,
+                if paged {
+                    GroupVerification::PagedShared
+                } else {
+                    GroupVerification::Verified
+                },
             )
             .await?
                 != PublishOutcome::Registered

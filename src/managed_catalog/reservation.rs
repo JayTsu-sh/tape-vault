@@ -7,6 +7,13 @@ use super::*;
 use physical::{ActiveFileIntent, validate_active_file_intent};
 use sha2::{Digest, Sha256};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupVerification {
+    Unverified,
+    Verified,
+    PagedShared,
+}
+
 mod body_admission;
 pub(crate) use body_admission::BodyAppendAdmission;
 #[cfg(feature = "fdb")]
@@ -918,7 +925,7 @@ impl ManagedCatalog {
                         intent,
                         control::reclaim::ReclaimProtocolContext::Single,
                         Some(member),
-                        true,
+                        GroupVerification::Verified,
                     )
                     .await?
                         != PublishOutcome::Registered
@@ -986,7 +993,7 @@ impl ManagedCatalog {
                     intent,
                     control::reclaim::ReclaimProtocolContext::Single,
                     Some(member),
-                    true,
+                    GroupVerification::Verified,
                 )
                 .await?
                     != PublishOutcome::Registered
@@ -1053,7 +1060,7 @@ impl ManagedCatalog {
             intent,
             control::reclaim::ReclaimProtocolContext::Single,
             Some(next),
-            true,
+            GroupVerification::Verified,
         )
         .await
         {
@@ -1116,7 +1123,14 @@ impl ManagedCatalog {
                 let intent = intent.clone();
                 async move {
                     requests::retry_result(
-                        Self::reserve_active_file_at(&tr, &intent, context, body, false).await,
+                        Self::reserve_active_file_at(
+                            &tr,
+                            &intent,
+                            context,
+                            body,
+                            GroupVerification::Unverified,
+                        )
+                        .await,
                     )
                 }
             })
@@ -1128,7 +1142,7 @@ impl ManagedCatalog {
         intent: &ActiveFileIntent,
         context: control::reclaim::ReclaimProtocolContext<'_>,
         body: Option<&BodyAppendAdmission>,
-        group_verified: bool,
+        group: GroupVerification,
     ) -> Result<PublishOutcome> {
         if !volume_write_binding::require_volume_owner(
             tr,
@@ -1208,14 +1222,18 @@ impl ManagedCatalog {
         {
             return Ok(PublishOutcome::BatchClaimed);
         }
+        // Paged shared members have no per-member BodyAppendAdmission:
+        // their verified paged reservation owns the append baseline. Like
+        // typed deferred bodies, they may proceed with the exact current IP
+        // debt. Other protocols still require both index partitions settled.
         if !body.is_some_and(BodyAppendAdmission::is_deferred)
             && active_volume::deferred_ip_debt_at(tr, intent.volume_id)
                 .await?
-                .is_some()
+                .is_some_and(|debt| group != GroupVerification::PagedShared || debt != current)
         {
             return Ok(PublishOutcome::VolumeNotReady);
         }
-        if !group_verified {
+        if group == GroupVerification::Unverified {
             body_admission::require_available(tr, intent, body, existing.is_some()).await?;
         }
         if let Some(body) = body {
@@ -1283,7 +1301,7 @@ impl ManagedCatalog {
                 }
             }
 
-            if existing.is_none() && !group_verified {
+            if existing.is_none() && group == GroupVerification::Unverified {
                 #[cfg(feature = "fdb")]
                 let available = if body.is_grouped() {
                     body_admission::group_reservations_match(tr, intent).await?
