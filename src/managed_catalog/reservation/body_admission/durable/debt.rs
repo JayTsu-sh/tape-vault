@@ -1558,6 +1558,7 @@ pub(in crate::managed_catalog::reservation::body_admission) struct MixedOrdinary
     pub(crate) published: PublishedDeferredGroup,
     pub(crate) admissions: Vec<BodyAppendAdmission>,
     pub(crate) original_live: Vec<u8>,
+    pub(crate) receipts: Vec<CommitReceipt>,
 }
 
 #[cfg(test)]
@@ -1577,6 +1578,7 @@ impl MixedOrdinary {
         shared_files: usize,
         shared_bytes: u64,
         shared_debt_bytes: usize,
+        write: bool,
     ) -> Result<Self> {
         let Some((members, true)) = load_original_group_manifest_at::<false>(tr, leader).await?
         else {
@@ -1617,15 +1619,17 @@ impl MixedOrdinary {
             checkpoint::require_published_at(tr, proof, debt, leader.namespace, Some(window))
                 .await?;
         }
-        first
-            .require_current(
-                tr,
-                leader,
-                active_volume::observed_at(tr, &leader.library_serial, leader.volume_id)
-                    .await?
-                    .1,
-            )
-            .await?;
+        if write {
+            first
+                .require_current(
+                    tr,
+                    leader,
+                    active_volume::observed_at(tr, &leader.library_serial, leader.volume_id)
+                        .await?
+                        .1,
+                )
+                .await?;
+        }
         let index = first.index;
         Ok(Self {
             published: PublishedDeferredGroup {
@@ -1649,6 +1653,10 @@ impl MixedOrdinary {
                 after: members.last().unwrap().1.after_view,
                 reservation: first.reservation,
             },
+            receipts: members
+                .iter()
+                .map(|(proof, _)| proof.receipt.clone())
+                .collect(),
             admissions: members
                 .into_iter()
                 .map(|(proof, _)| proof.admission)

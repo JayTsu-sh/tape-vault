@@ -2523,6 +2523,12 @@ fn mixed_frontier_writes_exact_shared_records_without_checkpoint() {
 }
 
 #[test]
+#[ignore = "隔离 FDB；混合原组发布和独立原回执"]
+fn mixed_frontier_publishes_shared_and_prior_receipts() {
+    run_body_fixture(BodyCase::MixedWrite(8));
+}
+
+#[test]
 #[ignore = "隔离 FDB；混合发令回执丢失或设备资格改变"]
 fn mixed_frontier_unknown_issue_is_not_reissued() {
     run_body_fixture(BodyCase::MixedWrite(1));
@@ -8868,6 +8874,7 @@ async fn run_body_execution(case: BodyCase) {
                         library,
                         &sibling.ltfs_path().unwrap(),
                         sources.last().unwrap(),
+                        None,
                     ))
                     .await;
                     std::fs::remove_dir_all(root).unwrap();
@@ -10313,6 +10320,11 @@ async fn run_body_execution(case: BodyCase) {
                     let packed = PackedSharedRecords::fill(plan, bodies.iter().map(Vec::as_slice), budget).unwrap();
                     if let BodyCase::MixedWrite(fault) = case {
                         c.reserve_mixed_shared_records(&volume, &prior, &packed).await.unwrap();
+                        if fault == 8 {
+                            for intent in &intents {
+                                assert_eq!(c.active_upload_result(&intent.request(), route).await.unwrap(), Some(PublishOutcome::AlreadyApplied(1)));
+                            }
+                        }
                         let old_tape = library.cartridge(barcode).unwrap();
                         let before = device.command_log().len();
                         use crate::scsi::cdb::opcode;
@@ -10338,7 +10350,7 @@ async fn run_body_execution(case: BodyCase) {
                         let saved_writer = tr.get(&writer_key, false).await.unwrap().unwrap().to_vec();
                         drop(tr);
                         let catalog = |e: CatalogError| crate::error::TapeError::Catalog(e.to_string());
-                        let result = if fault == 0 {
+                        let result = if matches!(fault, 0 | 8) {
                             c.append_mixed_shared_body(&mut volume, &prior, &packed).await
                         } else {
                             c.fixture_append_mixed_with_hooks(&mut volume, &prior, &packed, async {
@@ -10385,7 +10397,7 @@ async fn run_body_execution(case: BodyCase) {
                             tr.set(&writer_key, &saved_writer);
                             tr.commit().await.unwrap();
                         }
-                        if fault != 0 && fault != 7 {
+                        if !matches!(fault, 0 | 7 | 8) {
                             device.fixture_set_execution_guard(original_guard);
                             assert!(result.is_err());
                             if fault == 6 {
@@ -10470,6 +10482,104 @@ async fn run_body_execution(case: BodyCase) {
                         for intent in &shared {
                             assert!(c.active_upload_result(&intent.request(), route).await.unwrap().is_none());
                             assert_eq!(c.active_file_attempt(&intent.request(), route).await.unwrap(), Some(intent.clone()));
+                        }
+                        if fault == 8 {
+                            // A failed sibling target prevents every member from becoming visible.
+                            let last = shared.last().unwrap();
+                            let child = child_key(last.namespace, last.parent, &last.name);
+                            let tr = c.db.create_trx().unwrap();
+                            tr.set(&child, Uuid::new_v4().as_bytes());
+                            tr.commit().await.unwrap();
+                            assert!(c.publish_mixed_shared_group(&packed).await.is_err());
+                            let first_path = pool_catalog_path(pool.id, shared[0].ltfs_path().unwrap().as_bytes()).unwrap();
+                            assert!(c.resolve_active_metadata_for_route(&serial, &first_path, route).await.unwrap().is_none());
+                            let tr = c.db.create_trx().unwrap();
+                            tr.clear(&child);
+                            tr.commit().await.unwrap();
+                            assert!(c.publish_deferred_shared_group(&packed).await.is_err());
+                            let tr = c.db.create_trx().unwrap();
+                            let original_writer = tr.get(&writer_key, false).await.unwrap().unwrap().to_vec();
+                            tr.clear(&writer_key);
+                            tr.commit().await.unwrap();
+                            assert!(c.publish_mixed_shared_group(&packed).await.is_err());
+                            assert_eq!(device.command_log(), commands);
+                            for member in &shared {
+                                let path = pool_catalog_path(pool.id, member.ltfs_path().unwrap().as_bytes()).unwrap();
+                                assert!(c.resolve_active_metadata_for_route(&serial, &path, route).await.unwrap().is_none());
+                                assert!(c.active_upload_result(&member.request(), route).await.unwrap().is_none());
+                            }
+                            let tr = c.db.create_trx().unwrap();
+                            tr.set(&writer_key, &original_writer);
+                            tr.commit().await.unwrap();
+                            assert_eq!(c.publish_mixed_shared_group(&packed).await.unwrap(), vec![PublishOutcome::Applied(1); shared.len()]);
+                            assert_eq!(c.publish_mixed_shared_group(&packed).await.unwrap(), vec![PublishOutcome::AlreadyApplied(1); shared.len()]);
+                            assert_eq!(device.command_log(), commands);
+                            for intent in intents.iter().chain(&shared) {
+                                assert_eq!(c.active_upload_result(&intent.request(), route).await.unwrap(), Some(PublishOutcome::AlreadyApplied(1)));
+                                let path = pool_catalog_path(pool.id, intent.ltfs_path().unwrap().as_bytes()).unwrap();
+                                assert!(c.resolve_active_read_source_for_drive(&serial, &path, route, &owner).await.unwrap().is_some());
+                                assert!(matches!(c.active_upload_receipt(&intent.request(), route, 1 << 20).await.unwrap(), crate::managed_catalog::UploadReceiptOutcome::Committed(original) if original.version == 1 && original.receipt.file_id == intent.file_id));
+                            }
+                            // Unsupported settlement/legacy-execution evidence must
+                            // never authenticate a live mixed shared publication.
+                            let member = &shared[1];
+                            let claim = [member.request_epoch.to_be_bytes().as_slice(), member.operation_id.as_bytes()].concat();
+                            let ordinary_row = |subtype: u8| [key(BODY_LAYOUT_KIND), namespace.as_bytes().to_vec(), vec![subtype], volume_id.as_bytes().to_vec(), claim.clone()].concat();
+                            for key in [
+                                [PREFIX, b"shared-deferred/1/settled-original/", namespace.as_bytes(), volume_id.as_bytes(), packed.plan().group().as_bytes()].concat(),
+                                [PREFIX, b"shared-deferred/1/settled/", namespace.as_bytes(), volume_id.as_bytes(), packed.plan().group().as_bytes()].concat(),
+                                [PREFIX, b"shared-deferred/1/checkpoint/", namespace.as_bytes(), volume_id.as_bytes(), packed.plan().group().as_bytes()].concat(),
+                                [PREFIX, b"shared-deferred/1/checkpoint-issued/", namespace.as_bytes(), volume_id.as_bytes(), packed.plan().group().as_bytes()].concat(),
+                                [PREFIX, b"shared-record-issued/1/", namespace.as_bytes(), volume_id.as_bytes(), packed.plan().group().as_bytes()].concat(),
+                                [key(b'I'), namespace.as_bytes().to_vec(), claim.clone()].concat(),
+                                ordinary_row(11),
+                                ordinary_row(12),
+                                ordinary_row(15),
+                            ] {
+                                let tr = c.db.create_trx().unwrap();
+                                tr.set(&key, b"conflicting phase");
+                                tr.commit().await.unwrap();
+                                assert!(c.active_upload_result(&shared[0].request(), route).await.is_err());
+                                assert!(c.publish_mixed_shared_group(&packed).await.is_err());
+                                assert_eq!(c.active_upload_result(&intents[0].request(), route).await.unwrap(), Some(PublishOutcome::AlreadyApplied(1)));
+                                let tr = c.db.create_trx().unwrap();
+                                tr.clear(&key);
+                                tr.commit().await.unwrap();
+                            }
+                            // Prior and shared receipts remain independently readable
+                            // when the original write binding disappears.
+                            let tr = c.db.create_trx().unwrap();
+                            let saved = tr.get(&writer_key, false).await.unwrap().unwrap().to_vec();
+                            tr.clear(&writer_key);
+                            tr.commit().await.unwrap();
+                            for intent in intents.iter().chain(&shared) {
+                                assert_eq!(c.active_upload_result(&intent.request(), route).await.unwrap(), Some(PublishOutcome::AlreadyApplied(1)));
+                            }
+                            assert_eq!(c.publish_mixed_shared_group(&packed).await.unwrap(), vec![PublishOutcome::AlreadyApplied(1); shared.len()]);
+                            let tr = c.db.create_trx().unwrap();
+                            tr.set(&writer_key, &saved);
+                            tr.commit().await.unwrap();
+                            assert_eq!(c.observed_active_volume_index(&serial, volume_id).await.unwrap(), base.into());
+                            assert!(c.cancel_mixed_shared_records(&intents[0], &packed).await.is_err());
+                            assert!(Box::pin(c.checkpoint_published_deferred_body(&intents[0], route, epoch, reservation, &device)).await.is_err());
+                            assert_eq!(device.command_log(), commands);
+                            drop(volume);
+                            Box::pin(crate::daemon::drive::fixture_http_paged_read(
+                                crate::daemon::executor::DeviceCatalog {
+                                    catalog: std::sync::Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap()),
+                                    serial: serial.clone(),
+                                    route,
+                                    storage: Default::default(),
+                                },
+                                owner,
+                                epoch,
+                                pool.id,
+                                crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
+                                library,
+                                &shared[1].ltfs_path().unwrap(),
+                                &bodies[1],
+                                Some((100 * 1024 - 1, 100 * 1024 + 1)),
+                            )).await;
                         }
                         std::fs::remove_dir_all(root).unwrap();
                         return;

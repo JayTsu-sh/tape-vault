@@ -2953,6 +2953,7 @@ pub(crate) async fn fixture_http_paged_read(
     library: crate::scsi::onboarding_test_fixture::SimLibrary,
     path: &str,
     expected: &[u8],
+    range: Option<(usize, usize)>,
 ) {
     use axum::body::Body;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -3062,12 +3063,26 @@ pub(crate) async fn fixture_http_paged_read(
         URL_SAFE_NO_PAD.encode(path)
     );
     let mut outcomes = Vec::new();
-    for (router, uri) in [(&native, native_url), (&s3, format!("/{bucket}/{key}"))] {
+    let s3_url = format!("/{bucket}/{key}");
+    for (router, uri) in [(&native, native_url), (&s3, s3_url.clone())] {
         let response = router.call(request(uri)).await.unwrap();
         let status = response.status();
         let body = axum::body::to_bytes(response.into_body(), expected.len() + 4096).await;
         outcomes.push((status, body));
     }
+    let range_outcome = if let Some((start, end)) = range {
+        let request = axum::http::Request::builder()
+            .uri(s3_url)
+            .header("range", format!("bytes={start}-{}", end - 1))
+            .body(Body::empty())
+            .unwrap();
+        let response = s3.call(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), expected.len() + 4096).await;
+        Some((status, body, start, end))
+    } else {
+        None
+    };
     let (done, stopped) = mpsc::channel();
     send.send(ExecRequest::Shutdown { done: Some(done) })
         .unwrap();
@@ -3077,6 +3092,11 @@ pub(crate) async fn fixture_http_paged_read(
         let body = body.unwrap();
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
         assert_eq!(body.as_ref(), expected);
+    }
+    if let Some((status, body, start, end)) = range_outcome {
+        let body = body.unwrap();
+        assert_eq!(status, 206, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(body.as_ref(), &expected[start..end]);
     }
     assert!(!trace.lock().unwrap().iter().any(|&op| matches!(
         op,

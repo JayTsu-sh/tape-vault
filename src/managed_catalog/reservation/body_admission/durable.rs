@@ -22,7 +22,7 @@ pub(in crate::managed_catalog) use checkpoint::{
 #[cfg(test)]
 pub(super) use debt::MixedOrdinary;
 #[cfg(test)]
-pub(super) use debt::frontier::{encode_mixed_live, mixed_live_shared_proof};
+pub(super) use debt::frontier::{encode_mixed_live, mixed_live_leader, mixed_live_shared_proof};
 pub(in crate::managed_catalog) use debt::occupied_file_count_at;
 pub(crate) use debt::{
     DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember, PublishedDeferredGroup,
@@ -468,6 +468,12 @@ pub(in crate::managed_catalog) async fn confirmed_deferred_member_at(
 ) -> Result<()> {
     #[cfg(test)]
     if super::shared_records::confirmed_shared_receipt_at(tr, request, receipt, attempt).await? {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if super::shared_records::confirmed_mixed_ordinary_receipt_at(tr, request, receipt, attempt)
+        .await?
+    {
         return Ok(());
     }
     let group = confirmed_group_at(tr, request, receipt, attempt).await?;

@@ -18,6 +18,8 @@ pub(in crate::managed_catalog) use deferred_checkpoint::{
 #[cfg(test)]
 pub(crate) use mixed::IssuedMixedSharedRecords;
 #[cfg(test)]
+pub(in crate::managed_catalog) use mixed::confirmed_mixed_ordinary_receipt_at;
+#[cfg(test)]
 mod deferred_publish;
 use super::*;
 use crate::error::{Result as TapeResult, TapeError};

@@ -15,6 +15,15 @@ impl MixedReservation {
         leader: &ActiveFileIntent,
         shared: DeferredSharedReservation,
     ) -> Result<Self> {
+        Self::load_mode(tr, leader, shared, true).await
+    }
+
+    async fn load_mode(
+        tr: &Transaction,
+        leader: &ActiveFileIntent,
+        shared: DeferredSharedReservation,
+        write: bool,
+    ) -> Result<Self> {
         let plan = shared.plan();
         // Reserve every maximum shared member debt value and one extra
         // value for the fixed-size manifest before any physical work.
@@ -25,6 +34,7 @@ impl MixedReservation {
             plan.members.len(),
             plan.valid_bytes as u64,
             shared_debt_bytes,
+            write,
         )
         .await?;
         let first = &ordinary.admissions[0];
@@ -57,6 +67,9 @@ impl MixedReservation {
             }) {
                 return Err(CatalogError::PoolBusy);
             }
+        }
+        if !write {
+            return Ok(Self { ordinary, shared });
         }
         let namespace = leader.namespace;
         let volume = leader.volume_id;
@@ -255,7 +268,9 @@ async fn require_independent_member_at(tr: &Transaction, intent: &ActiveFileInte
     Ok(())
 }
 
-async fn require_body_only_scope_at(
+/// These original rows are impossible in the mixed live protocol, regardless
+/// of whether the shared directory publication has already committed.
+async fn require_exclusive_mixed_scope_at(
     tr: &Transaction,
     shared: &DeferredSharedReservation,
 ) -> Result<()> {
@@ -263,8 +278,7 @@ async fn require_body_only_scope_at(
         return Err(CatalogError::PoolBusy);
     }
     for phase in [
-        b"published/".as_slice(),
-        b"checkpoint/",
+        b"checkpoint/".as_slice(),
         b"checkpoint-issued/",
         b"settled/",
         b"settled-original/",
@@ -276,7 +290,6 @@ async fn require_body_only_scope_at(
     for member in shared.plan().members() {
         let intent = member.intent();
         let stub = receipt_stub(intent);
-        durable::DeferredBodySource::require_ordinary_receipt_at(tr, &stub).await?;
         if tr.get(&requests::intent_key(&stub), false).await?.is_some()
             || tr.get(&record_key(intent), false).await?.is_some()
             || tr
@@ -284,16 +297,45 @@ async fn require_body_only_scope_at(
                 .await?
                 .is_some()
             || tr
-                .get(
-                    &upload_receipts::record_key(
-                        intent.namespace,
-                        intent.request_epoch,
-                        intent.operation_id,
-                    ),
-                    false,
-                )
+                .get(&active_batch::claim_key(&stub), false)
                 .await?
                 .is_some()
+            || durable::group_manifest_exists(tr, intent).await?
+            || durable::member_evidence_exists(tr, intent).await?
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+    }
+    Ok(())
+}
+
+async fn require_body_only_scope_at(
+    tr: &Transaction,
+    shared: &DeferredSharedReservation,
+) -> Result<()> {
+    require_exclusive_mixed_scope_at(tr, shared).await?;
+    if tr
+        .get(&shared.phase_key(b"published/"), false)
+        .await?
+        .is_some()
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    for member in shared.plan().members() {
+        let intent = member.intent();
+        let stub = receipt_stub(intent);
+        durable::DeferredBodySource::require_ordinary_receipt_at(tr, &stub).await?;
+        if tr
+            .get(
+                &upload_receipts::record_key(
+                    intent.namespace,
+                    intent.request_epoch,
+                    intent.operation_id,
+                ),
+                false,
+            )
+            .await?
+            .is_some()
             || tr
                 .get(
                     &deferred_publish::source_key(
@@ -306,12 +348,6 @@ async fn require_body_only_scope_at(
                 )
                 .await?
                 .is_some()
-            || tr
-                .get(&active_batch::claim_key(&stub), false)
-                .await?
-                .is_some()
-            || durable::group_manifest_exists(tr, intent).await?
-            || durable::member_evidence_exists(tr, intent).await?
         {
             return Err(CatalogError::PoolBusy);
         }
@@ -614,10 +650,18 @@ async fn require_mixed_issued_at(
     tr: &Transaction,
     reservation: &MixedReservation,
 ) -> Result<Vec<u8>> {
+    require_body_only_scope_at(tr, &reservation.shared).await?;
+    require_unpublished_at(tr, &reservation.shared).await?;
+    require_sealed_mixed_issue_at(tr, reservation).await
+}
+
+async fn require_sealed_mixed_issue_at(
+    tr: &Transaction,
+    reservation: &MixedReservation,
+) -> Result<Vec<u8>> {
     let envelope = reservation.require_exact_at(tr).await?;
     let shared = &reservation.shared;
-    require_body_only_scope_at(tr, shared).await?;
-    require_unpublished_at(tr, shared).await?;
+    require_exclusive_mixed_scope_at(tr, shared).await?;
     if tr
         .get(&shared.phase_key(b"cancelled/"), false)
         .await?
@@ -831,4 +875,181 @@ impl ManagedCatalog {
         debt.prepared_members(shared, &proof)?;
         Ok(Some(proof))
     }
+}
+
+/// Discover exactly the two original kinds from the sealed live envelope and
+/// bounded admission prefix. Never grant an ordinary append from this read.
+fn discover_at(
+    tr: &Transaction,
+    ns: Uuid,
+    volume: Uuid,
+    write: bool,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Option<MixedReservation>>> + Send + '_>,
+> {
+    Box::pin(discover_inner(tr, ns, volume, write))
+}
+
+async fn discover_inner(
+    tr: &Transaction,
+    ns: Uuid,
+    volume: Uuid,
+    write: bool,
+) -> Result<Option<MixedReservation>> {
+    let key = live_frontier_key(ns, volume);
+    let Some(raw) = tr.get(&key, false).await? else {
+        return Ok(None);
+    };
+    if raw.get(32..36) != Some(b"MFX1") {
+        return Ok(None);
+    }
+    let fingerprint =
+        durable::mixed_live_shared_proof(&raw, &key)?.ok_or(CatalogError::Incomplete)?;
+    let (leader_epoch, leader_operation) = durable::mixed_live_leader(&raw, &key)?;
+    let prefix = volume_prefix_for(ns, volume);
+    let rows = read_page(tr, &prefix, None, MAX_DEFERRED_GROUP_FILES, false).await?;
+    if rows.next.is_some() {
+        return Err(CatalogError::PoolBusy);
+    }
+    let mut leader = None;
+    let mut shared = None;
+    for (key, value) in rows.items {
+        let suffix = key
+            .strip_prefix(prefix.as_slice())
+            .ok_or(CatalogError::Incomplete)?;
+        match suffix.len() {
+            16 => {
+                let pending = DeferredSharedReservation::decode(&value)?;
+                if pending.0.key() != key
+                    || pending.fingerprint() != fingerprint
+                    || shared.replace(pending).is_some()
+                {
+                    return Err(CatalogError::Corrupt("混合共享原预约不同"));
+                }
+            }
+            24 => {
+                let admission = BodyAppendAdmission::decode(
+                    &value,
+                    ns,
+                    read_u64(suffix),
+                    uuid_from(&suffix[8..])?,
+                )?;
+                if admission.original.request_epoch == leader_epoch
+                    && admission.original.operation_id == leader_operation
+                    && leader.replace(admission.original).is_some()
+                {
+                    return Err(CatalogError::Corrupt("混合普通原组首成员重复"));
+                }
+            }
+            _ => return Err(CatalogError::Corrupt("混合前沿原预约键无效")),
+        }
+    }
+    let reservation = MixedReservation::load_mode(
+        tr,
+        &leader.ok_or(CatalogError::Incomplete)?,
+        shared.ok_or(CatalogError::Incomplete)?,
+        write,
+    )
+    .await?;
+    reservation.require_exact_at(tr).await?;
+    Ok(Some(reservation))
+}
+
+pub(in crate::managed_catalog) async fn confirmed_mixed_ordinary_receipt_at(
+    tr: &Transaction,
+    request: &ActiveFileRequest,
+    receipt: &CommitReceipt,
+    attempt: Option<&ActiveFileIntent>,
+) -> Result<bool> {
+    if attempt.is_none() {
+        return Ok(false);
+    }
+    let Some(mixed) = discover_at(tr, receipt.namespace, receipt.volume_id, false).await? else {
+        return Ok(false);
+    };
+    let Some(member) = mixed
+        .ordinary
+        .admissions
+        .iter()
+        .find(|member| member.original.request() == *request)
+    else {
+        return Err(CatalogError::Corrupt("混合普通原成员缺失"));
+    };
+    if attempt != Some(&member.original)
+        || !mixed.ordinary.receipts.contains(receipt)
+        || !matches_receipt(&member.original, receipt)
+    {
+        return Err(CatalogError::Corrupt("混合普通原回执不同"));
+    }
+    Ok(true)
+}
+
+pub(super) fn load_group_at(
+    tr: &Transaction,
+    ns: Uuid,
+    volume: Uuid,
+    group: Uuid,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Option<deferred_publish::Group>>> + Send + '_>,
+> {
+    Box::pin(load_group_inner(tr, ns, volume, group))
+}
+
+async fn load_group_inner(
+    tr: &Transaction,
+    ns: Uuid,
+    volume: Uuid,
+    group: Uuid,
+) -> Result<Option<deferred_publish::Group>> {
+    let mut key = volume_prefix_for(ns, volume);
+    key.extend_from_slice(group.as_bytes());
+    let Some(raw) = tr.get(&key, false).await? else {
+        return Ok(None);
+    };
+    let pending = DeferredSharedReservation::decode(&raw)?;
+    let Some(issue) = tr.get(&pending.phase_key(b"issued/"), false).await? else {
+        return Ok(None);
+    };
+    if !issue.starts_with(b"SDI2") {
+        return Ok(None);
+    }
+    let mixed = discover_at(tr, ns, volume, false)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let shared = &mixed.shared;
+    if shared.plan().group() != group {
+        return Err(CatalogError::Corrupt("混合共享原组不同"));
+    }
+    let issue = require_sealed_mixed_issue_at(tr, &mixed).await?;
+    let raw = tr
+        .get(&shared.phase_key(b"body/"), false)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let proof = DeferredSharedBodyProof::decode(shared, &issue, &raw)?;
+    let debt = deferred_debt::Debt::load_at(tr, shared, &proof).await?;
+    if debt.base_view()? != mixed.ordinary.published.after_view() {
+        return Err(CatalogError::Corrupt("混合共享目录原前沿不同"));
+    }
+    Ok(Some(deferred_publish::Group {
+        members: debt.prepared_members(shared, &proof)?,
+        after_view: debt.after_view()?,
+        pending: mixed.shared,
+        proof,
+        settled: false,
+    }))
+}
+
+pub(super) async fn require_publication_writer_at(
+    tr: &Transaction,
+    pending: &DeferredSharedReservation,
+) -> Result<()> {
+    let first = pending.plan().members()[0].intent();
+    let mixed = discover_at(tr, first.namespace, first.volume_id, true)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    if mixed.shared.fingerprint() != pending.fingerprint() {
+        return Err(CatalogError::PoolBusy);
+    }
+    require_mixed_issued_at(tr, &mixed).await?;
+    Ok(())
 }

@@ -284,7 +284,11 @@ async fn source_group_at(
         return Err(corrupt());
     }
     let group = uuid_from(&raw[4..20])?;
-    let loaded = Group::load_at(tr, namespace, volume, group).await?;
+    let loaded = if let Some(mixed) = mixed::load_group_at(tr, namespace, volume, group).await? {
+        mixed
+    } else {
+        Group::load_at(tr, namespace, volume, group).await?
+    };
     loaded.require_published(tr).await?;
     Ok(Some(loaded))
 }
@@ -365,16 +369,42 @@ impl ManagedCatalog {
         &self,
         packed: &PackedSharedRecords,
     ) -> Result<Vec<PublishOutcome>> {
+        self.publish_shared_group_protocol(packed, false).await
+    }
+
+    pub(crate) async fn publish_mixed_shared_group(
+        &self,
+        packed: &PackedSharedRecords,
+    ) -> Result<Vec<PublishOutcome>> {
+        self.publish_shared_group_protocol(packed, true).await
+    }
+
+    async fn publish_shared_group_protocol(
+        &self,
+        packed: &PackedSharedRecords,
+        mixed: bool,
+    ) -> Result<Vec<PublishOutcome>> {
         let requested = DeferredSharedReservation::new(packed)?;
         let first = requested.plan().members()[0].intent();
         let tr = self.db.create_trx()?;
-        let group = Group::load_at(
-            &tr,
-            first.namespace,
-            first.volume_id,
-            requested.plan().group(),
-        )
-        .await?;
+        let group = if mixed {
+            mixed::load_group_at(
+                &tr,
+                first.namespace,
+                first.volume_id,
+                requested.plan().group(),
+            )
+            .await?
+            .ok_or_else(corrupt)?
+        } else {
+            Group::load_at(
+                &tr,
+                first.namespace,
+                first.volume_id,
+                requested.plan().group(),
+            )
+            .await?
+        };
         if group.pending.fingerprint() != requested.fingerprint() {
             return Err(corrupt());
         }
@@ -384,13 +414,24 @@ impl ManagedCatalog {
                 .await?;
         }
         let tr = self.db.create_trx()?;
-        let group = Group::load_at(
-            &tr,
-            first.namespace,
-            first.volume_id,
-            requested.plan().group(),
-        )
-        .await?;
+        let group = if mixed {
+            mixed::load_group_at(
+                &tr,
+                first.namespace,
+                first.volume_id,
+                requested.plan().group(),
+            )
+            .await?
+            .ok_or_else(corrupt)?
+        } else {
+            Group::load_at(
+                &tr,
+                first.namespace,
+                first.volume_id,
+                requested.plan().group(),
+            )
+            .await?
+        };
         if group.pending.fingerprint() != requested.fingerprint() {
             return Err(corrupt());
         }
@@ -404,7 +445,11 @@ impl ManagedCatalog {
             }
             return Ok(vec![PublishOutcome::AlreadyApplied(1); group.members.len()]);
         }
-        Self::require_deferred_shared_attempt_at(&tr, &requested).await?;
+        if mixed {
+            mixed::require_publication_writer_at(&tr, &requested).await?;
+        } else {
+            Self::require_deferred_shared_attempt_at(&tr, &requested).await?;
+        }
         let placement = control::verified_placement(&tr, first.volume_id)
             .await?
             .ok_or_else(corrupt)?;

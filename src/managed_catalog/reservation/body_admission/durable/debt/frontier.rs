@@ -332,6 +332,18 @@ pub(in crate::managed_catalog::reservation::body_admission) fn mixed_live_shared
     Ok(Some(shared))
 }
 
+#[cfg(test)]
+pub(in crate::managed_catalog::reservation::body_admission) fn mixed_live_leader(
+    raw: &[u8],
+    key: &[u8],
+) -> Result<(u64, Uuid)> {
+    mixed_live_shared_proof(raw, key)?.ok_or(CatalogError::Incomplete)?;
+    let original = &raw[36..36 + 32 + 3 + GROUP_BYTES];
+    let groups = decode_live(original, key)?;
+    let first = &groups[0].0;
+    Ok((first.epoch, first.operation))
+}
+
 async fn live_at(tr: &Transaction, intent: &ActiveFileIntent) -> Result<Vec<(Group, bool)>> {
     let key = live_frontier_key(intent.namespace, intent.volume_id);
     tr.get(&key, false)
