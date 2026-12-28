@@ -489,6 +489,8 @@ impl SimLibrary {
             completed_mutation: Mutex::new(None),
             #[cfg(test)]
             expose_medium_token: true,
+            #[cfg(test)]
+            sg_epoch_evidence: false,
             execution_guard: Mutex::new(None),
             identity: "sim:changer".to_string(),
         }
@@ -516,6 +518,8 @@ impl SimLibrary {
             completed_mutation: Mutex::new(None),
             #[cfg(test)]
             expose_medium_token: true,
+            #[cfg(test)]
+            sg_epoch_evidence: false,
             execution_guard: Mutex::new(None),
             identity: format!("sim:drive{}@i{}", idx, initiator),
         }
@@ -658,6 +662,8 @@ pub struct SimTransport {
     completed_mutation: Mutex<Option<CompletedMediumMutation>>,
     #[cfg(test)]
     expose_medium_token: bool,
+    #[cfg(test)]
+    sg_epoch_evidence: bool,
     execution_guard: Mutex<Option<(u64, usize)>>,
     identity: String,
 }
@@ -691,6 +697,15 @@ impl SimTransport {
     #[cfg(test)]
     pub(crate) fn fixture_without_medium_token(mut self) -> Self {
         self.expose_medium_token = false;
+        self
+    }
+
+    /// Same actual simulator commands, restricted to observations available
+    /// from SG_IO. Different from the generic unsupported tokenless fixture.
+    #[cfg(test)]
+    pub(crate) fn fixture_sg_epoch(mut self) -> Self {
+        self.expose_medium_token = false;
+        self.sg_epoch_evidence = true;
         self
     }
 
@@ -972,6 +987,11 @@ impl SimTransport {
 }
 
 impl ScsiTransport for SimTransport {
+    #[cfg(test)]
+    fn has_sg_session_epoch(&self) -> bool {
+        self.sg_epoch_evidence
+    }
+
     fn pin_guarded_lane(
         &self,
         expected: Option<uuid::Uuid>,

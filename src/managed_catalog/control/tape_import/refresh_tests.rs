@@ -2529,6 +2529,18 @@ fn mixed_frontier_admission_restores_exact_original_on_cancel() {
 }
 
 #[test]
+#[ignore = "隔离 FDB；SG 观察合同下混合共享正文发布及共同 Full 检查点"]
+fn mixed_sg_epoch_lane_publishes_and_settles_original_groups() {
+    run_body_fixture(BodyCase::MixedWrite(30));
+}
+
+#[test]
+#[ignore = "隔离 FDB；SG 观察合同下混合共享部分正文不提前发布"]
+fn mixed_sg_epoch_unknown_partial_refuses_publication() {
+    run_body_fixture(BodyCase::MixedWrite(31));
+}
+
+#[test]
 #[ignore = "隔离 FDB；混合普通前沿后的共享正文持久化"]
 fn mixed_frontier_writes_exact_shared_records_without_checkpoint() {
     run_body_fixture(BodyCase::MixedWrite(0));
@@ -2936,6 +2948,13 @@ async fn reject_damaged_group_receipt(
 }
 
 async fn run_body_execution(case: BodyCase) {
+    // Reuse the exact physical/FDB scenario with only SG observations.
+    let sg_epoch = matches!(case, BodyCase::MixedWrite(30 | 31));
+    let case = match case {
+        BodyCase::MixedWrite(30) => BodyCase::MixedWrite(10),
+        BodyCase::MixedWrite(31) => BodyCase::MixedWrite(22),
+        other => other,
+    };
     use crate::ltfs::{
         mkltfs::{MkltfsOptions, mkltfs, reset_ltfs_at},
         volume::LtfsVolume,
@@ -3160,6 +3179,11 @@ async fn run_body_execution(case: BodyCase) {
             library.drive_as(0, 1)
         } else {
             library.drive(0)
+        };
+        let device = if sg_epoch {
+            device.fixture_sg_epoch()
+        } else {
+            device
         };
         let paged_get_permission = crate::daemon::permission::Permission::default();
         if matches!(
@@ -11611,10 +11635,14 @@ async fn run_body_execution(case: BodyCase) {
                         use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
                         let original_guard = volume.guarded_execution();
                         if matches!(fault,3|22|26) {
+                            // SG has no global medium token to invalidate. A
+                            // second WRITE with unknown host completion leaves
+                            // the same first physical record and no body proof.
+                            let unknown_sg_write = sg_epoch && fault == 22;
                             device.inject(Fault {
                                 opcode: opcode::WRITE_6,
-                                action: FaultAction::InvalidateMediumEvidence,
-                                after: 0,
+                                action: if unknown_sg_write { FaultAction::HostError(3) } else { FaultAction::InvalidateMediumEvidence },
+                                after: u32::from(unknown_sg_write),
                                 remaining: 1,
                             });
                         } else if fault == 4 {
@@ -11839,7 +11867,7 @@ async fn run_body_execution(case: BodyCase) {
                                 assert!(c.mixed_shared_body_proof(&intents[0], &packed).await.unwrap().is_none());
                             }
                             let commands = device.command_log();
-                            assert_eq!(commands[before..].iter().filter(|&&op| op == opcode::WRITE_6).count(), match fault { 3 | 22 | 26 => 1, 4 => 2, _ => 0 });
+                            assert_eq!(commands[before..].iter().filter(|&&op| op == opcode::WRITE_6).count(), match fault { 22 if sg_epoch => 2, 3 | 22 | 26 => 1, 4 => 2, _ => 0 });
                             assert_eq!(commands[before..].iter().filter(|&&op| op == opcode::WRITE_FILEMARKS_6).count(), usize::from(fault == 4));
                             if matches!(fault, 1 | 2 | 5 | 6) {
                                 assert_eq!(commands.len(), before);
@@ -11911,6 +11939,31 @@ async fn run_body_execution(case: BodyCase) {
                                 let prefix = reset.partitions[1].objects.len() - old_tape.partitions[1].objects.len();
                                 let suffix: Vec<_> = packed.records().skip(prefix).collect();
                                 let marker=[PREFIX,b"shared-deferred/1/suffix-issued/",namespace.as_bytes(),volume_id.as_bytes(),packed.plan().group().as_bytes()].concat();
+                                if sg_epoch {
+                                    // The same legal initiator possesses the original PR, but
+                                    // SG's local command epoch has not qualified suffix replay.
+                                    // Denial must occur before any device command or original
+                                    // issue or reservation change, even with the exact input.
+                                    use crate::scsi::transport::ScsiTransport;
+                                    let sg_successor = library.drive_as(0,22).fixture_sg_epoch();
+                                    sg_successor.fixture_set_execution_guard(Some((owner.claim.round,43)));
+                                    assert!(sg_successor.has_sg_session_epoch());
+                                    assert!(sg_successor.medium_change_token().is_none());
+                                    let commands = sg_successor.command_log();
+                                    assert!(matches!(Box::pin(c.resume_partial_mixed_shared_group(namespace,volume_id,packed.plan().group(),route,next,key,&sg_successor,&suffix)).await, Err(crate::error::TapeError::ReadIntegrity("混合后缀恢复缺少正向介质变化证明"))));
+                                    assert_eq!(sg_successor.command_log(),commands);
+                                    assert_eq!(library.cartridge(barcode).unwrap().partitions[1].objects,reset.partitions[1].objects);
+                                    assert!(c.db.create_trx().unwrap().get(&marker,false).await.unwrap().is_none());
+                                    for intent in intents.iter().chain(&shared) {
+                                        assert_eq!(c.active_file_attempt(&intent.request(),route).await.unwrap(),Some(intent.clone()));
+                                    }
+                                    for intent in &shared {
+                                        assert!(c.active_upload_result(&intent.request(),route).await.unwrap().is_none());
+                                    }
+                                    for intent in &intents {
+                                        assert_eq!(c.active_upload_result(&intent.request(),route).await.unwrap(),Some(PublishOutcome::AlreadyApplied(1)));
+                                    }
+                                }
                                 let tr=c.db.create_trx().unwrap();
                                 tr.set(&marker,b"invalid original suffix issue");
                                 tr.commit().await.unwrap();

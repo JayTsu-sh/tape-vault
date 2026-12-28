@@ -627,6 +627,10 @@ impl ScsiTransport for GuardedTransport {
         Dispatched(result)
     }
 
+    fn has_sg_session_epoch(&self) -> bool {
+        self.inner.has_sg_session_epoch()
+    }
+
     fn medium_change_token(&self) -> Option<[u8; 32]> {
         self.inner.medium_change_token()
     }
@@ -953,6 +957,98 @@ mod tests {
             current_session,
         ));
         checked.verify_proof().unwrap();
+    }
+
+    #[cfg(feature = "hardware-fault-tests")]
+    #[test]
+    fn sg_session_evidence_qualifies_only_pinned_managed_shared_lane() {
+        use crate::daemon::executor::{monitor::Tracked, operation_guard::Guard};
+        use crate::ltfs::{
+            mkltfs::{MkltfsOptions, mkltfs},
+            volume::LtfsVolume,
+        };
+        use crate::scsi::{
+            onboarding_test_fixture::{SimCartridge, SimLibrary, SimTransport},
+            reservation,
+        };
+        struct SgObservation {
+            device: SimTransport,
+            supported: bool,
+        }
+        impl ScsiTransport for SgObservation {
+            fn identity(&self) -> &str {
+                self.device.identity()
+            }
+            fn execute_read(
+                &self,
+                cdb: &[u8],
+                bytes: &mut [u8],
+                timeout: u32,
+            ) -> Result<ScsiResult> {
+                self.device.execute_read(cdb, bytes, timeout)
+            }
+            fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
+                self.device.execute_no_data(cdb, timeout)
+            }
+            fn execute_write(&self, cdb: &[u8], bytes: &[u8], timeout: u32) -> Result<ScsiResult> {
+                self.device.execute_write(cdb, bytes, timeout)
+            }
+            fn session_epoch(&self) -> Option<u64> {
+                self.device.session_epoch()
+            }
+            fn has_sg_session_epoch(&self) -> bool {
+                self.supported
+            }
+        }
+        let library = SimLibrary::new(1, 1, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("T00001L8", 8 << 30), 0)
+            .unwrap();
+        library.load_into_drive("T00001L8", 0).unwrap();
+        let device = library.drive(0);
+        mkltfs(&device, &MkltfsOptions::default()).unwrap();
+        let key = reservation::ReservationKey(42);
+        reservation::fence(&device, key).unwrap();
+        let permit = Arc::new(Permission::default());
+        assert!(permit.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(30)));
+        let guarded = GuardedTransport::new(
+            Box::new(SgObservation {
+                device,
+                supported: true,
+            }),
+            permit,
+            1,
+        );
+        let tracked = Tracked::new(&guarded, "shared-sg-observation");
+        let checked = Guard::new_bracketed_read(&tracked, || {
+            reservation::verify_holder_without_ua_retry(&guarded, key)
+        });
+        assert!(checked.medium_change_token().is_none());
+        let mut volume = LtfsVolume::mount(&checked).unwrap();
+        volume.set_reservation_guard(Some(key));
+        let lane = volume.deferred_shared_issue_guard().unwrap();
+        lane.check().unwrap();
+        let sibling = guarded.for_same_device(Box::new(SgObservation {
+            device: library.drive(0),
+            supported: true,
+        }));
+        assert!(
+            sibling
+                .execute_no_data(&crate::scsi::cdb::test_unit_ready(), 1000)
+                .is_err()
+        );
+        lane.check().unwrap();
+        drop(lane);
+        let unsupported = SgObservation {
+            device: library.drive(0),
+            supported: false,
+        };
+        let unsupported = guarded.for_same_device(Box::new(unsupported));
+        let tracked = Tracked::new(&unsupported, "unsupported-shared-observation");
+        let checked = Guard::new_bracketed_read(&tracked, || Ok(()));
+        let mut volume = LtfsVolume::mount(&checked).unwrap();
+        volume.set_reservation_guard(Some(key));
+        assert!(volume.deferred_shared_issue_guard().is_err());
     }
 
     #[cfg(feature = "hardware-fault-tests")]

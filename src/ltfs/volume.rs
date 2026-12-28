@@ -244,27 +244,32 @@ pub(crate) struct BodyBatchStart {
 /// Pinned original execution identity and exact read-side session transitions
 /// for the isolated deferred shared producer. A new witness may never be
 /// synthesized from a changed handle after the durable issue transaction.
-#[cfg(all(feature = "fdb", test))]
+#[cfg(feature = "fdb")]
 pub(crate) struct DeferredSharedIssueGuard<'a> {
     device: &'a dyn crate::scsi::transport::ScsiTransport,
     _lane: crate::scsi::transport::GuardedLaneScope<'a>,
     handle: uuid::Uuid,
     execution: (u64, usize),
-    medium: [u8; 32],
+    medium: Option<[u8; 32]>,
     session: std::cell::Cell<u64>,
     original_session: u64,
 }
 
-#[cfg(all(feature = "fdb", test))]
+#[cfg(feature = "fdb")]
 impl DeferredSharedIssueGuard<'_> {
     pub(crate) fn fingerprint(&self) -> [u8; 32] {
+        let domain = if self.medium.is_some() {
+            b"tape-rs/deferred-shared-issue-guard/1".as_slice()
+        } else {
+            b"tape-rs/deferred-shared-issue-guard-sg/1".as_slice()
+        };
         Sha256::new()
-            .chain_update(b"tape-rs/deferred-shared-issue-guard/1")
+            .chain_update(domain)
             .chain_update(self.execution.0.to_be_bytes())
             .chain_update((self.execution.1 as u64).to_be_bytes())
             .chain_update(self.handle.as_bytes())
             .chain_update(self.original_session.to_be_bytes())
-            .chain_update(self.medium)
+            .chain_update(self.medium.as_ref().map_or(&[][..], |m| m.as_slice()))
             .finalize()
             .into()
     }
@@ -272,7 +277,7 @@ impl DeferredSharedIssueGuard<'_> {
     pub(crate) fn check(&self) -> Result<()> {
         if self.device.execution_guard() != Some(self.execution)
             || self.device.guarded_handle_id() != Some(self.handle)
-            || self.device.medium_change_token() != Some(self.medium)
+            || crate::scsi::transport::shared_medium_evidence(self.device)? != self.medium
             || self.device.session_epoch() != Some(self.session.get())
         {
             return Err(TapeError::ReadIntegrity("延迟共享原发令执行通道或代次改变"));
@@ -293,6 +298,11 @@ impl DeferredSharedIssueGuard<'_> {
             return Err(TapeError::ReadIntegrity("延迟共享索引预核验命令不允许"));
         }
         let result = run()?;
+        if result.status == 0 {
+            crate::tape::commands::require_strict_deferred_response(&result, result.transferred)?;
+        } else if !result.valid_transfer_count() {
+            return Err(TapeError::ReadIntegrity("延迟共享预核验传输残差无效"));
+        }
         // READ's expected FILEMARK/ILI completion may advance the session.
         // Every other non-GOOD result fails closed and cannot be retried.
         if result.status != 0
@@ -316,7 +326,7 @@ impl DeferredSharedIssueGuard<'_> {
     }
 }
 
-#[cfg(all(feature = "fdb", test))]
+#[cfg(feature = "fdb")]
 impl crate::scsi::transport::ScsiTransport for DeferredSharedIssueGuard<'_> {
     crate::scsi::transport::forward_fc_path!(device);
     fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<crate::scsi::device::ScsiResult> {
@@ -372,6 +382,7 @@ impl crate::scsi::transport::ScsiTransport for SharedBarrierReadGuard<'_> {
             return Err(TapeError::ReadIntegrity("共享屏障只允许原预留和带位查询"));
         }
         let result = self.device.execute_read(cdb, bytes, timeout)?;
+        crate::tape::commands::require_strict_deferred_response(&result, result.transferred)?;
         self.witness.check(self.device)?;
         Ok(result)
     }
@@ -396,11 +407,10 @@ impl SharedBodyEnd {
     pub(crate) fn check(&self, device: &dyn crate::scsi::transport::ScsiTransport) -> Result<()> {
         if self.execution.is_none()
             || self.guarded_handle.is_none()
-            || self.medium.is_none()
             || self.session.is_none()
             || device.execution_guard() != self.execution
             || device.guarded_handle_id() != self.guarded_handle
-            || device.medium_change_token() != self.medium
+            || crate::scsi::transport::shared_medium_evidence(device)? != self.medium
             || device.session_epoch() != self.session
         {
             return Err(TapeError::ReadIntegrity("共享记录 S4 连续性证据改变"));
@@ -414,28 +424,31 @@ impl SharedBodyEnd {
         device: &dyn crate::scsi::transport::ScsiTransport,
     ) -> Result<()> {
         self.session = device.session_epoch();
-        self.check(device)
+        self.check_original(device)
     }
 
     // Ordinary records have independent strict byte-count/position proof.
     // A guarded SG handle supplies a session epoch but no cartridge mutation
     // token. Preserve that exact handle/permission and check its epoch after
-    // every successful mutating CDB; shared records still require the token.
+    // every successful mutating CDB. Shared records additionally require an
+    // explicitly qualified SG-epoch or attested-token execution contract.
     #[cfg(feature = "fdb")]
     fn check_original(&self, device: &dyn crate::scsi::transport::ScsiTransport) -> Result<()> {
-        if self.medium.is_some() {
-            return self.check(device);
-        }
-        if device.supports_single_medium_mutation()
+        // Preserve ordinary evidence independent of the new shared capability.
+        if (self.medium.is_none() && device.supports_single_medium_mutation())
             || self.execution.is_none()
             || self.guarded_handle.is_none()
             || self.session.is_none()
             || device.execution_guard() != self.execution
             || device.guarded_handle_id() != self.guarded_handle
-            || device.medium_change_token().is_some()
+            || device.medium_change_token() != self.medium
             || device.session_epoch() != self.session
         {
-            return Err(TapeError::ReadIntegrity("连续原正文设备证据改变"));
+            return Err(TapeError::ReadIntegrity(if self.medium.is_some() {
+                "共享记录 S4 连续性证据改变"
+            } else {
+                "连续原正文设备证据改变"
+            }));
         }
         Ok(())
     }
@@ -447,7 +460,19 @@ impl SharedBodyEnd {
         opcode: u8,
     ) -> Result<()> {
         if self.medium.is_some() {
-            return self.advance(device, opcode);
+            let medium = device.medium_change_token();
+            let session = device.session_epoch();
+            if !matches!((self.medium, self.session, medium, session),
+                (Some(before), Some(before_session), Some(after), Some(after_session))
+                    if device.verify_single_medium_mutation(opcode, before, before_session, after, after_session))
+            {
+                return Err(TapeError::ReadIntegrity(
+                    "共享记录物理命令介质状态变化无法证明",
+                ));
+            }
+            self.medium = medium;
+            self.session = session;
+            return self.check_original(device);
         }
         self.session = Some(
             self.session
@@ -487,18 +512,20 @@ impl SharedBodyEnd {
         device: &dyn crate::scsi::transport::ScsiTransport,
         opcode: u8,
     ) -> Result<()> {
-        let medium = device.medium_change_token();
-        let session = device.session_epoch();
-        if !matches!((self.medium, self.session, medium, session),
-            (Some(before), Some(before_session), Some(after), Some(after_session))
-                if device.verify_single_medium_mutation(opcode, before, before_session, after, after_session))
-        {
-            return Err(TapeError::ReadIntegrity(
-                "共享记录物理命令介质状态变化无法证明",
-            ));
-        }
-        self.medium = medium;
-        self.session = session;
+        let session = device
+            .session_epoch()
+            .ok_or(TapeError::ReadIntegrity("缺少共享原命令代次"))?;
+        let before = self
+            .session
+            .ok_or(TapeError::ReadIntegrity("缺少共享原命令代次"))?;
+        self.medium = crate::scsi::transport::shared_medium_transition(
+            device,
+            opcode,
+            self.medium,
+            before,
+            session,
+        )?;
+        self.session = Some(session);
         self.check(device)
     }
 }
@@ -2424,7 +2451,9 @@ impl<'a> LtfsVolume<'a> {
             witness.check(device)
         };
         exact_position(witness)?;
-        self.issue_original_body_barrier()?;
+        // The shared proof accepts only a strict SG result, including the raw
+        // residual. Keep the ordinary body barrier implementation unchanged.
+        self.drive.deferred_body_barrier()?;
         witness.advance(device, crate::scsi::cdb::opcode::WRITE_FILEMARKS_6)?;
         exact_position(witness)
     }
@@ -5642,9 +5671,21 @@ impl<'a> LtfsVolume<'a> {
         Ok(witness)
     }
 
-    #[cfg(all(feature = "fdb", test))]
+    #[cfg(feature = "fdb")]
+    pub(crate) fn require_deferred_shared_execution_capability(&self) -> Result<()> {
+        if self.device.execution_guard().is_none()
+            || self.device.guarded_handle_id().is_none()
+            || self.device.session_epoch().is_none()
+        {
+            return Err(TapeError::ReadIntegrity("共享记录缺少可验证设备执行通道"));
+        }
+        crate::scsi::transport::shared_medium_evidence(self.device)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "fdb")]
     pub(crate) fn deferred_shared_issue_guard(&self) -> Result<DeferredSharedIssueGuard<'a>> {
-        self.require_shared_execution_capability()?;
+        self.require_deferred_shared_execution_capability()?;
         let device = self.device;
         let handle = device
             .guarded_handle_id()
@@ -5652,9 +5693,7 @@ impl<'a> LtfsVolume<'a> {
         let execution = device
             .execution_guard()
             .ok_or(TapeError::ReadIntegrity("缺少共享发令许可"))?;
-        let medium = device
-            .medium_change_token()
-            .ok_or(TapeError::ReadIntegrity("缺少共享发令介质证据"))?;
+        let medium = crate::scsi::transport::shared_medium_evidence(device)?;
         let session = device
             .session_epoch()
             .ok_or(TapeError::ReadIntegrity("缺少共享发令代次"))?;
@@ -5732,7 +5771,7 @@ impl<'a> LtfsVolume<'a> {
                 reservation: plan.reservation(),
                 end_block: plan.end_block(),
                 session: Some(guard.session.get()),
-                medium: Some(guard.medium),
+                medium: guard.medium,
                 execution: Some(guard.execution),
                 guarded_handle: Some(guard.handle),
             };
@@ -5789,7 +5828,7 @@ impl<'a> LtfsVolume<'a> {
             reservation: plan.reservation(),
             end_block: plan.end_block(),
             session: Some(guard.session.get()),
-            medium: Some(guard.medium),
+            medium: guard.medium,
             execution: Some(guard.execution),
             guarded_handle: Some(guard.handle),
         };
@@ -5844,7 +5883,7 @@ impl<'a> LtfsVolume<'a> {
             != Some((
                 reservation,
                 Some(guard.original_session),
-                Some(guard.medium),
+                guard.medium,
                 Some(guard.handle),
             ))
             || self.label.volume_uuid != plan.index().volume_uuid
@@ -5980,7 +6019,7 @@ impl<'a> LtfsVolume<'a> {
             reservation,
             end_block: eod,
             session: Some(guard.session.get()),
-            medium: Some(guard.medium),
+            medium: guard.medium,
             execution: Some(guard.execution),
             guarded_handle: Some(guard.handle),
         })
@@ -6316,7 +6355,7 @@ impl<'a> LtfsVolume<'a> {
             || state.reservation != prepared.reservation()
             || state.execution_guard != Some(guard.execution)
             || state.guarded_handle != Some(guard.handle)
-            || state.medium_token != Some(guard.medium)
+            || state.medium_token != guard.medium
             || state.device_epoch != Some(guard.original_session)
         {
             return Err(TapeError::ReadIntegrity("共享检查点发令来源改变"));
@@ -6388,7 +6427,7 @@ impl<'a> LtfsVolume<'a> {
             || witness.end_block != dp_eod
             || witness.execution != Some(guard.execution)
             || witness.guarded_handle != Some(guard.handle)
-            || witness.medium != Some(guard.medium)
+            || witness.medium != guard.medium
             || witness.session != Some(guard.original_session)
         {
             return Err(TapeError::ReadIntegrity("共享结清原物理核验通道改变"));
@@ -6475,13 +6514,16 @@ impl<'a> LtfsVolume<'a> {
     #[cfg(all(feature = "fdb", test))]
     pub(crate) fn verify_deferred_shared_body_end(
         &self,
-        mut end: SharedBodyEnd,
+        end: &mut SharedBodyEnd,
     ) -> Result<[u8; 32]> {
-        self.verify_mixed_shared_body_end(&mut end)
+        self.verify_mixed_shared_body_end(end)
     }
 
     #[cfg(all(feature = "fdb", test))]
     pub(crate) fn require_mixed_shared_body_witness(&self, end: &SharedBodyEnd) -> Result<()> {
+        // At registration boundaries, recheck the live grant without sending
+        // PR or any other CDB. The original lane remains pinned by the caller.
+        let _lane = self.device.pin_guarded_lane(end.guarded_handle)?;
         end.check(self.device)
     }
 
@@ -6504,12 +6546,17 @@ impl<'a> LtfsVolume<'a> {
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, end.reservation)?;
         end.check(self.device)?;
         let (round, node) = end.execution.expect("checked execution");
+        let domain = if end.medium.is_some() {
+            b"tape-rs/deferred-shared-body-end/1".as_slice()
+        } else {
+            b"tape-rs/deferred-shared-body-end-sg/1".as_slice()
+        };
         Ok(Sha256::new()
-            .chain_update(b"tape-rs/deferred-shared-body-end/1")
+            .chain_update(domain)
             .chain_update(end.reservation.0.to_be_bytes())
             .chain_update(end.end_block.to_be_bytes())
             .chain_update(end.session.expect("checked session").to_be_bytes())
-            .chain_update(end.medium.expect("checked medium"))
+            .chain_update(end.medium.as_ref().map_or(&[][..], |m| m.as_slice()))
             .chain_update(round.to_be_bytes())
             .chain_update((node as u64).to_be_bytes())
             .chain_update(end.guarded_handle.expect("checked handle").as_bytes())

@@ -15,7 +15,7 @@ pub(in crate::managed_catalog) struct SharedCheckpointTransport<'a> {
     _lane: crate::scsi::transport::GuardedLaneScope<'a>,
     execution: (u64, usize),
     handle: uuid::Uuid,
-    medium: std::cell::Cell<[u8; 32]>,
+    medium: std::cell::Cell<Option<[u8; 32]>>,
     session: std::cell::Cell<u64>,
     mutations_allowed: std::cell::Cell<bool>,
     recovery_barrier_allowed: std::cell::Cell<bool>,
@@ -29,11 +29,8 @@ impl<'a> SharedCheckpointTransport<'a> {
     ) -> TapeResult<Self> {
         let execution = device.execution_guard().ok_or_else(Self::lost)?;
         let handle = device.guarded_handle_id().ok_or_else(Self::lost)?;
-        let medium = device.medium_change_token().ok_or_else(Self::lost)?;
+        let medium = crate::scsi::transport::shared_medium_evidence(device)?;
         let session = device.session_epoch().ok_or_else(Self::lost)?;
-        if !device.supports_single_medium_mutation() {
-            return Err(Self::lost());
-        }
         let lane = device.pin_guarded_lane(Some(handle))?;
         let transport = Self {
             device,
@@ -59,7 +56,8 @@ impl<'a> SharedCheckpointTransport<'a> {
         if self.failed.get()
             || self.device.execution_guard() != Some(self.execution)
             || self.device.guarded_handle_id() != Some(self.handle)
-            || self.device.medium_change_token() != Some(self.medium.get())
+            || crate::scsi::transport::shared_medium_evidence(self.device).ok()
+                != Some(self.medium.get())
             || self.device.session_epoch() != Some(self.session.get())
         {
             self.failed.set(true);
@@ -106,6 +104,7 @@ impl<'a> SharedCheckpointTransport<'a> {
     fn invoke(
         &self,
         cdb: &[u8],
+        requested_bytes: usize,
         command: impl FnOnce() -> TapeResult<crate::scsi::device::ScsiResult>,
     ) -> TapeResult<crate::scsi::device::ScsiResult> {
         use crate::scsi::cdb::opcode::*;
@@ -170,23 +169,28 @@ impl<'a> SharedCheckpointTransport<'a> {
             && result.status == 2
             && (result.sense.is_ok() && (result.sense.filemark || result.sense.ili)
                 || (op == SPACE_6 && result.sense.current_condition() == Some((0, 0, 4))));
-        if result.status != 0 && !known_boundary {
+        if result.status == 0 {
+            let expected = if mutation {
+                requested_bytes
+            } else {
+                result.transferred
+            };
+            crate::tape::commands::require_strict_deferred_response(&result, expected)
+                .inspect_err(|_| self.failed.set(true))?;
+        } else if !known_boundary || !result.valid_transfer_count() {
             self.failed.set(true);
             return Err(Self::lost());
         }
         if mutation {
-            let medium = self.device.medium_change_token().ok_or_else(Self::lost)?;
             let session = self.device.session_epoch().ok_or_else(Self::lost)?;
-            if !self.device.verify_single_medium_mutation(
+            let medium = crate::scsi::transport::shared_medium_transition(
+                self.device,
                 op,
                 self.medium.get(),
                 self.session.get(),
-                medium,
                 session,
-            ) {
-                self.failed.set(true);
-                return Err(Self::lost());
-            }
+            )
+            .inspect_err(|_| self.failed.set(true))?;
             self.medium.set(medium);
             self.session.set(session);
         } else if crate::scsi::transport::changes_session(cdb) || result.status != 0 {
@@ -211,7 +215,7 @@ impl crate::scsi::transport::ScsiTransport for SharedCheckpointTransport<'_> {
             self.failed.set(true);
             return Err(Self::lost());
         }
-        self.invoke(cdb, || self.device.execute_no_data(cdb, timeout))
+        self.invoke(cdb, 0, || self.device.execute_no_data(cdb, timeout))
     }
     fn execute_read(
         &self,
@@ -225,7 +229,9 @@ impl crate::scsi::transport::ScsiTransport for SharedCheckpointTransport<'_> {
             self.failed.set(true);
             return Err(Self::lost());
         }
-        self.invoke(cdb, || self.device.execute_read(cdb, bytes, timeout))
+        self.invoke(cdb, bytes.len(), || {
+            self.device.execute_read(cdb, bytes, timeout)
+        })
     }
     fn execute_write(
         &self,
@@ -243,7 +249,9 @@ impl crate::scsi::transport::ScsiTransport for SharedCheckpointTransport<'_> {
                 return Err(Self::lost());
             }
         }
-        let result = self.invoke(cdb, || self.device.execute_write(cdb, bytes, timeout));
+        let result = self.invoke(cdb, bytes.len(), || {
+            self.device.execute_write(cdb, bytes, timeout)
+        });
         self.recovery_record_allowed.set(None);
         result
     }

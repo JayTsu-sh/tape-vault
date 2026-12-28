@@ -908,7 +908,7 @@ impl ManagedCatalog {
         volume: &mut LtfsVolume<'_>,
         packed: &PackedSharedRecords,
     ) -> TapeResult<()> {
-        volume.require_shared_execution_capability()?;
+        volume.require_deferred_shared_execution_capability()?;
         let pending = DeferredSharedReservation::new(packed)
             .map_err(|error| TapeError::Catalog(error.to_string()))?;
         let start = volume.body_append_start()?;
@@ -1162,7 +1162,7 @@ impl ManagedCatalog {
         after_issue: impl FnOnce(),
     ) -> TapeResult<DeferredSharedBodyProof> {
         let catalog = |error: CatalogError| TapeError::Catalog(error.to_string());
-        volume.require_shared_execution_capability()?;
+        volume.require_deferred_shared_execution_capability()?;
         let pending = DeferredSharedReservation::new(packed).map_err(catalog)?;
         let result = async {
             let guard = volume.deferred_shared_issue_guard()?;
@@ -1173,7 +1173,8 @@ impl ManagedCatalog {
             after_issue();
             let issued = pending.phase_key(b"issued/");
             let body = pending.phase_key(b"body/");
-            let end = volume.append_deferred_shared_records(IssuedSharedRecords(packed), &guard)?;
+            let mut end =
+                volume.append_deferred_shared_records(IssuedSharedRecords(packed), &guard)?;
             let tr = self
                 .db
                 .create_trx()
@@ -1201,7 +1202,7 @@ impl ManagedCatalog {
             let mut proof = DeferredSharedBodyProof {
                 original: pending.fingerprint(),
                 issued: Sha256::digest(&value).into(),
-                device: volume.verify_deferred_shared_body_end(end)?,
+                device: volume.verify_deferred_shared_body_end(&mut end)?,
                 debt: [0; 32],
             };
             let debt = deferred_debt::Debt::capture(
@@ -1214,11 +1215,13 @@ impl ManagedCatalog {
             proof.debt = debt.fingerprint();
             debt.store_at(&tr, &pending).await.map_err(catalog)?;
             tr.set(&body, &proof.encode());
+            volume.require_mixed_shared_body_witness(&end)?;
             tr.commit()
                 .await
                 .map_err(foundationdb::FdbError::from)
                 .map_err(CatalogError::from)
                 .map_err(catalog)?;
+            volume.require_mixed_shared_body_witness(&end)?;
             Ok(proof)
         }
         .await;
