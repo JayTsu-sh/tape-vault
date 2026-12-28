@@ -1921,6 +1921,7 @@ impl Worker {
                 }
                 #[cfg(feature = "fdb")]
                 ExecRequest::ResumeRange {
+                    mut admission,
                     target,
                     body,
                     reply,
@@ -1939,6 +1940,7 @@ impl Worker {
                         continue;
                     };
                     let round = drive.claim.round;
+                    admission.set_commands_confirmed(false);
                     let result = runtime.block_on(Box::pin(
                         self.resume_original_range(drive, permit, &target, body),
                     ));
@@ -1957,6 +1959,7 @@ impl Worker {
                     } else {
                         lost
                     };
+                    admission.set_commands_confirmed(drive.device.commands_confirmed());
                     if let Some(reason) = closure {
                         permit.close(round);
                         runtime.block_on(self.clear_onboard_proof(drive));

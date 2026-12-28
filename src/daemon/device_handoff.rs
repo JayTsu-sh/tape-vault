@@ -1022,7 +1022,16 @@ pub(super) async fn poll_release(
             active.map(|(claim, _)| claim),
         )
         .await
-        .map_err(catalog)?
+        .map_err(|error| {
+            if matches!(
+                error.domain(),
+                crate::managed_catalog::CatalogError::ReleaseProofAttemptUnresolved(_)
+            ) {
+                release_round_uncertain(serial, error.to_string())
+            } else {
+                catalog(error)
+            }
+        })?
     else {
         return Ok(false);
     };
@@ -1068,7 +1077,12 @@ pub(super) async fn poll_release(
                         attempt,
                     )
                     .await
-                    .map_err(catalog)?;
+                    .map_err(|error| {
+                        release_round_uncertain(
+                            serial,
+                            format!("交还库存核验记录结清未确认：{error}"),
+                        )
+                    })?;
             }
             if let Err(error) = result {
                 record_release_proof_error(
@@ -1148,7 +1162,12 @@ pub(super) async fn poll_release(
                         attempt,
                     )
                     .await
-                    .map_err(catalog)?;
+                    .map_err(|error| {
+                        release_round_uncertain(
+                            serial,
+                            format!("交还介质核验记录结清未确认：{error}"),
+                        )
+                    })?;
             }
             if let Err(error) = proof {
                 record_release_proof_error(
@@ -1185,7 +1204,10 @@ pub(super) async fn poll_release(
                     format!("设备 {serial} 等待确认预留释放：{error}"),
                 )
                 .await;
-                return Err(error);
+                return Err(release_round_uncertain(
+                    serial,
+                    format!("原预留释放未确认，等待受控离线核验：{error}"),
+                ));
             }
         }
         DeviceReleaseWork::Observe => {
@@ -1214,9 +1236,13 @@ fn proof_error(serial: &str, error: TapeError, resolved: bool) -> TapeError {
     if resolved {
         return error;
     }
+    release_round_uncertain(serial, format!("交还核验存在结果未明的设备命令：{error}"))
+}
+
+fn release_round_uncertain(serial: &str, detail: String) -> TapeError {
     TapeError::OwnershipLost {
         device: serial.to_owned(),
-        detail: format!("交还核验存在结果未明的设备命令：{error}"),
+        detail,
     }
 }
 

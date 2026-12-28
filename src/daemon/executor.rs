@@ -237,6 +237,7 @@ pub enum ExecRequest {
     },
     #[cfg(feature = "fdb")]
     ResumeRange {
+        admission: DeviceActivityAdmission,
         target: Box<crate::managed_catalog::RangeResumeTarget>,
         body: write_queue::WriteBody,
         reply: Sender<std::result::Result<u64, ReadError>>,

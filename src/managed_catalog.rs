@@ -294,6 +294,8 @@ pub enum CatalogError {
     LibraryHandoffBusy(Vec<Uuid>),
     #[error("交还目标或多副本影响已改变，请重新预览")]
     ReleasePreviewChanged,
+    #[error("交还核验尝试 {0} 尚未结清")]
+    ReleaseProofAttemptUnresolved(Uuid),
     #[error("管理任务队列已满，请稍后重试")]
     ManagementQueueFull,
     #[error("池正在接入介质，目录暂不可用")]

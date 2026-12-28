@@ -51,7 +51,7 @@ async fn begin_proof_at(tr: &Transaction, key: &[u8], attempt: ProofAttempt) -> 
         && original.claim == attempt.claim
         && original.id != attempt.id
     {
-        return Err(CatalogError::LibraryHandoffBusy(vec![original.id]));
+        return Err(CatalogError::ReleaseProofAttemptUnresolved(original.id));
     }
     // The caller already checked the settled device claim. A newer settled
     // claim can replace the old attempt after the normal ownership fence.

@@ -2420,20 +2420,10 @@ mod onboard_tests {
             .unwrap();
         assert!(super::super::executor::require_handoff_released(&data_lun).is_err());
         if !register_took_effect && !lost_after_reserve {
-            use crate::managed_catalog::DeviceReleaseWork;
             use crate::scsi::{
                 cdb::opcode,
                 onboarding_test_fixture::{Fault, FaultAction},
             };
-            let issued = catalog
-                .drive_release_work(&serial, route, &drive, Some(claim))
-                .await
-                .unwrap();
-            assert!(matches!(
-                issued,
-                Some((id, DeviceReleaseWork::Release(key)))
-                    if id == release && key == claim.reservation()
-            ));
             data_lun.inject(Fault {
                 opcode: opcode::PERSISTENT_RESERVE_OUT,
                 action: FaultAction::HostError(0x03),
@@ -2441,22 +2431,24 @@ mod onboard_tests {
                 remaining: 1,
             });
             assert!(
-                reservation::clear_reload_registration(&data_lun, claim.reservation()).is_err()
+                poll_release(
+                    &worker.control,
+                    &drive,
+                    Some((claim, &data_lun)),
+                    None,
+                    &open_drive
+                )
+                .await
+                .is_err_and(|error| reservation::ownership_lost(&error))
             );
             let partial = reservation::read_handoff_status(&data_lun).unwrap();
             assert!(partial.holder.is_none());
             assert!(partial.keys.contains(&claim.reservation().0));
             let before = data_lun.command_log().len();
             assert!(
-                poll_release(
-                    &worker.control,
-                    &drive,
-                    Some((claim, &data_lun)),
-                    None,
-                    &open_drive,
-                )
-                .await
-                .is_err()
+                !poll_release(&worker.control, &drive, None, None, &open_drive)
+                    .await
+                    .unwrap()
             );
             assert!(!data_lun.command_log()[before..].contains(&opcode::PERSISTENT_RESERVE_OUT));
             // Supply the device outcome independently of the release actor.
@@ -2477,23 +2469,36 @@ mod onboard_tests {
                     .phase,
                 LibraryHandoffPhase::Releasing
             );
-        }
-        let before_observation = data_lun.command_log().len();
-        assert!(
-            poll_release(
-                &worker.control,
-                &drive,
-                Some((claim, &data_lun)),
-                Some(std::env::temp_dir().as_path()),
-                &open_drive
-            )
-            .await
-            .unwrap()
-        );
-        if !register_took_effect && !lost_after_reserve {
+            let original = catalog
+                .library_handoff(&serial, route, Some(release))
+                .await
+                .unwrap()
+                .unwrap();
+            let before_observation = data_lun.command_log().len();
+            let proof = reservation::read_handoff_status(&data_lun).unwrap();
+            assert!(proof.keys.is_empty() && proof.holder.is_none());
+            let proof = reservation::read_handoff_status(&successor.device).unwrap();
+            assert!(proof.keys.is_empty() && proof.holder.is_none());
+            let completed = catalog
+                .complete_offline_drive_release(route, &original, &original.devices)
+                .await
+                .unwrap();
+            assert_eq!(completed.operation, release);
             assert!(
                 !data_lun.command_log()[before_observation..]
-                    .contains(&crate::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT)
+                    .contains(&opcode::PERSISTENT_RESERVE_OUT)
+            );
+        } else {
+            assert!(
+                poll_release(
+                    &worker.control,
+                    &drive,
+                    Some((claim, &data_lun)),
+                    Some(std::env::temp_dir().as_path()),
+                    &open_drive
+                )
+                .await
+                .unwrap()
             );
         }
         assert_eq!(

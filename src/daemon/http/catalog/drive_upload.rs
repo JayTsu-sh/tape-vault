@@ -107,9 +107,9 @@ async fn write_resumed_range(
             }
         };
         let mut writer = tokio::task::spawn_blocking(move || {
-            admission.run(|| context.execute(|reply| ExecRequest::ResumeRange {
-                target: Box::new(target), body, reply,
-            }))
+            context.execute(|reply| ExecRequest::ResumeRange {
+                admission, target: Box::new(target), body, reply,
+            })
         });
         if !input_done {
             tokio::select! {
