@@ -5969,12 +5969,19 @@ async fn onboarding_preserves_tapes_in_drives_and_storage_slots() {
                                 })
                         })
                 });
-                if recovered && holder != Some(original_holder) {
+                let changer_ready = restarted.nodes.iter().any(|node| {
+                    node.attached_statuses
+                        .lock()
+                        .unwrap()
+                        .get(&serial)
+                        .is_some_and(|status| status.lock().unwrap().executor_ready)
+                });
+                if recovered && holder != Some(original_holder) && changer_ready {
                     break;
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "已装带驱动器恢复超时，当前 PR：{holder:?}"
+                    "驱动器或机械手恢复超时，驱动器 PR：{holder:?}，机械手就绪：{changer_ready}"
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
