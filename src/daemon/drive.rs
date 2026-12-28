@@ -2986,6 +2986,7 @@ pub(crate) async fn fixture_http_deferred_singleton(
     range_mode: bool,
     rename_mode: bool,
     recreate: bool,
+    copy_frame_bytes: Option<usize>,
 ) {
     use axum::body::Body;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -3107,7 +3108,18 @@ pub(crate) async fn fixture_http_deferred_singleton(
 
     // Repeated immutable records exercise the existing bounded 8 MiB batching
     // over 256 MiB without allocating a separate entire HTTP request body.
-    let record = bytes::Bytes::from(vec![0x6b; crate::tape::commands::BATCH_RECORD_BYTES]);
+    let record_bytes = crate::tape::commands::BATCH_RECORD_BYTES;
+    let record = if copy_frame_bytes.is_some() {
+        // Two distinguishable physical records and non-uniform content catch
+        // both within-record corruption and a skipped/repeated primed record.
+        bytes::Bytes::from(
+            (0..2 * record_bytes)
+                .map(|i| ((i % 251) ^ (i / record_bytes)) as u8)
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        bytes::Bytes::from(vec![0x6b; record_bytes])
+    };
     let records = size / record.len();
     let tail = size % record.len();
     let mut sha = Sha256::new();
@@ -3116,13 +3128,36 @@ pub(crate) async fn fixture_http_deferred_singleton(
     }
     sha.update(&record[..tail]);
     let digest = format!("{:x}", sha.finalize());
+    let frame_bytes = copy_frame_bytes.unwrap_or(record.len());
+    // Keep frames borrowing the original test allocation, including frames
+    // that cross a physical-record (or repeated-pattern) boundary.
+    let frames = if copy_frame_bytes.is_some() {
+        bytes::Bytes::from([record.as_ref(), record.as_ref()].concat())
+    } else {
+        record.clone()
+    };
     let body = || {
-        let record = record.clone();
+        let frames = frames.clone();
+        let pattern = record.len();
         Body::from_stream(futures_util::stream::iter(
-            (0..records)
-                .map(move |_| Ok::<_, std::io::Error>(record.clone()))
-                .chain((tail != 0).then(|| Ok(bytes::Bytes::from(vec![0x6b; tail])))),
+            (0..size).step_by(frame_bytes).map(move |offset| {
+                let start = offset % pattern;
+                Ok::<_, std::io::Error>(frames.slice(start..start + frame_bytes.min(size - offset)))
+            }),
         ))
+    };
+    #[cfg(feature = "hardware-fault-tests")]
+    let assert_copy_budget = |label: &str| {
+        if copy_frame_bytes.is_some() {
+            let counts = crate::daemon::write_perf_fixture::finish();
+            println!("COPY_AUDIT {label} frames={frame_bytes} size={size} {counts}");
+            assert_eq!(
+                counts["receive_overflow_copy"]["bytes"].as_u64().unwrap()
+                    + counts["direct_reader_copy"]["bytes"].as_u64().unwrap(),
+                size as u64,
+                "one application payload copy for {label}"
+            );
+        }
     };
     let prepare = |sha: Option<&str>| {
         let mut value = serde_json::json!({
@@ -3420,6 +3455,10 @@ pub(crate) async fn fixture_http_deferred_singleton(
         .await
         .unwrap();
     } else {
+        #[cfg(feature = "hardware-fault-tests")]
+        if copy_frame_bytes.is_some() {
+            crate::daemon::write_perf_fixture::start();
+        }
         let response = native.call(put_native()).await.unwrap();
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), 8192)
@@ -3430,6 +3469,8 @@ pub(crate) async fn fixture_http_deferred_singleton(
             "{status} {}",
             String::from_utf8_lossy(&bytes)
         );
+        #[cfg(feature = "hardware-fault-tests")]
+        assert_copy_budget("native");
     }
     if !range_mode {
         assert_body_commands(native_start);
@@ -3635,6 +3676,10 @@ pub(crate) async fn fixture_http_deferred_singleton(
         );
     }
     let s3_start = trace_start();
+    #[cfg(feature = "hardware-fault-tests")]
+    if copy_frame_bytes.is_some() {
+        crate::daemon::write_perf_fixture::start();
+    }
     let response = s3.call(put_s3(Some(&digest))).await.unwrap();
     let original_etag = response.headers()["etag"].clone();
     let original_identity = response.headers()["x-tapers-fdb-write"].clone();
@@ -3645,6 +3690,8 @@ pub(crate) async fn fixture_http_deferred_singleton(
         .await
         .unwrap();
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    #[cfg(feature = "hardware-fault-tests")]
+    assert_copy_budget("s3");
 
     assert_body_commands(s3_start);
     // The retry knows only the client-generated operation. It uses the

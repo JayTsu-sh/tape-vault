@@ -1616,6 +1616,41 @@ fn ordinary_http_and_s3_32mib_publish_deferred_original_versions() {
     run_body_fixture(BodyCase::WorkerSingleton(32 << 20));
 }
 
+#[cfg(feature = "hardware-fault-tests")]
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn ordinary_http_and_s3_tiny_frames_have_one_application_copy() {
+    run_body_fixture(BodyCase::WorkerCopy(32 << 20, 19));
+}
+
+#[cfg(feature = "hardware-fault-tests")]
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn ordinary_http_and_s3_tiny_frames_with_short_tail_have_one_application_copy() {
+    run_body_fixture(BodyCase::WorkerCopy((8 << 20) + 1, 19));
+}
+
+#[cfg(feature = "hardware-fault-tests")]
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn ordinary_http_and_s3_tiny_frames_short_file_have_one_application_copy() {
+    run_body_fixture(BodyCase::WorkerCopy(150 << 10, 19));
+}
+
+#[cfg(feature = "hardware-fault-tests")]
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn ordinary_http_and_s3_tiny_frames_variable_records_have_one_application_copy() {
+    run_body_fixture(BodyCase::WorkerCopy((1 << 20) + 3073, 19));
+}
+
+#[cfg(feature = "hardware-fault-tests")]
+#[test]
+#[ignore = "isolated FDB and simulated tape"]
+fn ordinary_http_and_s3_regular_frames_have_one_application_copy() {
+    run_body_fixture(BodyCase::WorkerCopy(32 << 20, 65539));
+}
+
 #[test]
 #[ignore = "isolated FDB and simulated tape"]
 fn ordinary_http_and_s3_2gib_publish_deferred_original_versions() {
@@ -2053,6 +2088,7 @@ enum BodyCase {
     Frontier,
     FrontierUnpublished,
     WorkerSingleton(usize),
+    WorkerCopy(usize, usize),
     WorkerLabel(usize, u32),
     CapacitySelection,
     CapacitySwap(Option<u8>, bool),
@@ -2223,6 +2259,7 @@ async fn run_body_execution(case: BodyCase) {
     let common = matches!(
         case,
         BodyCase::WorkerSingleton(_)
+            | BodyCase::WorkerCopy(..)
             | BodyCase::WorkerLabel(..)
             | BodyCase::CapacitySelection
             | BodyCase::CapacitySwap(..)
@@ -2389,6 +2426,7 @@ async fn run_body_execution(case: BodyCase) {
         let device = if matches!(
             case,
             BodyCase::WorkerSingleton(_)
+                | BodyCase::WorkerCopy(..)
                 | BodyCase::WorkerLabel(..)
                 | BodyCase::WorkerConditions
                 | BodyCase::WorkerRename
@@ -2530,6 +2568,7 @@ async fn run_body_execution(case: BodyCase) {
                 densities: if matches!(
                     case,
                     BodyCase::WorkerSingleton(_)
+                        | BodyCase::WorkerCopy(..)
                         | BodyCase::WorkerLabel(..)
                         | BodyCase::WorkerConditions
                         | BodyCase::WorkerRename
@@ -2544,6 +2583,7 @@ async fn run_body_execution(case: BodyCase) {
                 write_densities: if matches!(
                     case,
                     BodyCase::WorkerSingleton(_)
+                        | BodyCase::WorkerCopy(..)
                         | BodyCase::WorkerLabel(..)
                         | BodyCase::WorkerConditions
                         | BodyCase::WorkerRename
@@ -3565,7 +3605,9 @@ async fn run_body_execution(case: BodyCase) {
             return;
         }
         if let Some(size) = match case {
-            BodyCase::WorkerSingleton(size) | BodyCase::WorkerLabel(size, _) => Some(size),
+            BodyCase::WorkerSingleton(size)
+            | BodyCase::WorkerCopy(size, _)
+            | BodyCase::WorkerLabel(size, _) => Some(size),
             BodyCase::WorkerConditions => Some(8 << 20),
             BodyCase::WorkerRename => Some(150 << 10),
             BodyCase::WorkerDeleteRecreate => Some(150 << 10),
@@ -3590,6 +3632,10 @@ async fn run_body_execution(case: BodyCase) {
                 case == BodyCase::WorkerRange,
                 case == BodyCase::WorkerRename,
                 case == BodyCase::WorkerDeleteRecreate,
+                match case {
+                    BodyCase::WorkerCopy(_, frame) => Some(frame),
+                    _ => None,
+                },
             ))
             .await;
             std::fs::remove_dir_all(root).unwrap();

@@ -196,11 +196,11 @@ fn produce_batches<R: Read + ?Sized>(
         let mut filled = 0;
         let mut bytes = match credit {
             Credit::Primed(buffer) => {
-                if allocated != 0 || buffer.as_slice().len() != batch || remaining < record as u64 {
+                if allocated != 0 || buffer.as_slice().len() != batch {
                     return Err(TapeError::ReadIntegrity("直传首记录与预读批次不符"));
                 }
                 allocated += 1;
-                filled = record;
+                filled = remaining.min(record as u64) as usize;
                 observe_primed(source, &buffer.as_slice()[..filled])?;
                 buffer
             }
@@ -292,15 +292,16 @@ pub(super) fn append_deferred(
     length: u64,
     direct: &DirectBody,
     record: usize,
-    fixed: usize,
+    fixed: Option<usize>,
+    first: Option<TransferBuffer>,
     write: impl FnOnce(&mut PrefetchedReader) -> Result<u64>,
 ) -> Result<()> {
     append_producer(
         length,
         Some(direct),
         record,
-        Some(fixed),
-        None,
+        fixed,
+        first,
         move |sender, available, batch, record| {
             produce_batches(
                 source,
@@ -310,7 +311,9 @@ pub(super) fn append_deferred(
                 batch,
                 record,
                 |len| TransferBuffer::try_new(len).ok(),
-                |_, _| Err(io::Error::other("延迟预读未接受首记录缓冲")),
+                // The original RecordingReader observed the primed record
+                // before giving this allocation to its producer.
+                |_, _| Ok(()),
             )?;
             sender
                 .send(None)

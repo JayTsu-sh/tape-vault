@@ -65,7 +65,9 @@ ltfsctl -e NODE:7401 task show TASK_ID
 
 `library onboard` 和 `library onboard-status` 使用位置参数指定机械手序列号。状态查询只读 FDB。遇到未挂载纳管接口的端点时，客户端会尝试其他已配置端点。提交结果未定时，可以换节点查询或按原序列号重试。只有 `onboard_not_found` 表示该序列号没有当前纳管记录。
 
-`task list -l SERIAL` 同时列出普通管理任务和当前登记范围内的首次纳管、交还及接回回执。用返回的 `task_id` 执行 `task show TASK_ID` 查询原操作。首次纳管任务号为 `onboard:SERIAL:NAMESPACE`，交还或接回任务号为 `handoff:SERIAL:NAMESPACE:OPERATION`。可通过稳定的 FDB 管理节点查询，查询无需本地设备执行权。旧查询命令参数和输出保持兼容。生命周期任务暂不接受 `task cancel`。目录切换后，交还及接回的原任务号在回执仍保留时可继续查询。
+`task list -l SERIAL` 按机械手序列号分页列出首次纳管、交还和接回的当前及历史回执，并查询当前活动目录的普通管理任务。用返回的 `task_id` 执行 `task show TASK_ID` 查询原操作。首次纳管任务号为 `onboard:SERIAL:NAMESPACE`，交还或接回任务号为 `handoff:SERIAL:NAMESPACE:OPERATION`。集群范围的 FDB 管理入口无需本地设备执行权，可在活动目录撤下或换代后查询旧回执。仅挂接本地带库的节点仍按原目录授权查询。生命周期任务暂不接受 `task cancel`。
+
+新记录的生命周期回执保存在目录命名空间之外，从同一事务更新阶段和可查询回执。永久解管清理普通目录和数据索引时保留这些任务键。开发阶段沿用新写入格式，无需回填旧目录。
 
 选定的控制路径须返回可核验的完整 DVCID 驱动器序列号和可持久化的库存。存储槽、I/E 槽和驱动器合计最多 4,096 项，完整库存记录编码后最多 90,000 字节。预检和正式采集均校验这些条件。
 

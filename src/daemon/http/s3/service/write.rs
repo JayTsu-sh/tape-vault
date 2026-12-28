@@ -849,6 +849,9 @@ pub(super) async fn put(
     let mut input = stream_request(req, s.storage.download_bytes)?;
     let (body, sender) = WriteBody::try_stream().map_err(|error| unavailable(error.to_string()))?;
     let length = input.headers.length;
+    // Only this ordinary drive path uses owned prefetch buffers. Replica
+    // fanout continues using the destination selected by direct_request.
+    input.destination = crate::daemon::executor::write_queue::RecordDestination::Drive(length);
     let digest = input.digest;
     let md5 = input.headers.md5.as_ref().map(|bytes| {
         bytes

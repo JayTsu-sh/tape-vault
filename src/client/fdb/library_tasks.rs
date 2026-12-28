@@ -63,33 +63,74 @@ impl FdbClient {
     }
 
     pub fn library_task_libraries(&self) -> Result<Option<Vec<String>>> {
-        let response = self.read_library_tasks("/admin/library-tasks")?;
-        if unavailable(&response) {
-            return Ok(None);
-        }
-        let value = management::parsed(response, &[200])?;
-        value["libraries"]
-            .as_array()
-            .ok_or_else(|| invalid("生命周期带库清单无效"))?
-            .iter()
-            .map(|row| {
+        let mut serials: Vec<String> = Vec::new();
+        let mut after = None::<String>;
+        loop {
+            let suffix = after
+                .as_ref()
+                .map(|serial| format!("?after={}", encode_query(serial)))
+                .unwrap_or_default();
+            let response = self.read_library_tasks(&format!("/admin/library-tasks{suffix}"))?;
+            if unavailable(&response) && after.is_none() {
+                return Ok(None);
+            }
+            let value = management::parsed(response, &[200])?;
+            if value["version"] != 1 {
+                return Err(invalid("生命周期带库清单版本无效"));
+            }
+            for row in value["libraries"]
+                .as_array()
+                .ok_or_else(|| invalid("生命周期带库清单无效"))?
+            {
                 let serial = row.as_str().ok_or_else(|| invalid("带库序列号缺失"))?;
                 crate::library::validate_physical_serial(serial).map_err(invalid)?;
-                Ok(serial.to_owned())
-            })
-            .collect::<Result<Vec<_>>>()
-            .map(Some)
+                if serials
+                    .last()
+                    .is_some_and(|previous| previous.as_str() >= serial)
+                {
+                    return Err(invalid("生命周期带库清单游标未推进"));
+                }
+                serials.push(serial.to_owned());
+            }
+            match value.get("next") {
+                None | Some(Value::Null) => return Ok(Some(serials)),
+                Some(Value::String(next))
+                    if serials.last() == Some(next) && after.as_ref() != Some(next) =>
+                {
+                    after = Some(next.clone());
+                }
+                _ => return Err(invalid("生命周期带库清单游标无效")),
+            }
+        }
     }
 
-    pub fn library_task_page(&self, serial: &str, after: Option<&str>) -> Result<Option<Value>> {
+    pub fn library_task_page(
+        &self,
+        serial: &str,
+        after: Option<&str>,
+        require_global: bool,
+    ) -> Result<Option<Value>> {
         crate::library::validate_physical_serial(serial).map_err(invalid)?;
-        let mut route = format!("/admin/libraries/{serial}/lifecycle-tasks");
-        if let Some(after) = after {
-            route.push_str("?after=");
-            route.push_str(&encode_query(after));
-        }
-        let response = self.read_library_tasks(&route)?;
+        let route = format!("/admin/libraries/{serial}/lifecycle-tasks");
+        let response = match after {
+            Some(after) => {
+                self.read_library_tasks(&format!("{route}?after={}", encode_query(after)))?
+            }
+            None => {
+                let global = self.read_library_tasks(&format!("{route}?scope=global"))?;
+                if unavailable(&global) && !require_global {
+                    self.read_library_tasks(&route)?
+                } else {
+                    global
+                }
+            }
+        };
         if unavailable(&response) || missing(&response) {
+            if require_global {
+                return Err(ClientError::Verification(
+                    "无法继续读取全局带库生命周期任务".into(),
+                ));
+            }
             return Ok(None);
         }
         let value = management::parsed(response, &[200])?;
@@ -101,6 +142,20 @@ impl FdbClient {
             return Err(ClientError::Verification(
                 "带库生命周期任务分页回执无效".into(),
             ));
+        }
+        let namespace = match value.get("management_namespace") {
+            Some(Value::Null) => None,
+            Some(Value::String(text)) => {
+                let ns = Uuid::parse_str(text).map_err(|_| invalid("管理目录 UUID 无效"))?;
+                if ns.is_nil() || ns.to_string() != *text {
+                    return Err(invalid("管理目录 UUID 无效"));
+                }
+                Some(ns)
+            }
+            _ => return Err(invalid("生命周期分页缺少管理目录")),
+        };
+        if value["active_management"] != namespace.is_some() {
+            return Err(invalid("生命周期分页的管理目录与活动状态冲突"));
         }
         for row in value["items"]
             .as_array()

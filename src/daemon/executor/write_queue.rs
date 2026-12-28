@@ -494,6 +494,37 @@ impl DirectBody {
         Ok((Box::new(reader), first))
     }
 
+    /// The first fragmented record may already own its final aligned batch.
+    /// Only detach it when the consumer expects that exact allocation and
+    /// the complete record (or verified final short record) is present.
+    pub(in crate::daemon) fn open_deferred_transfer(
+        &self,
+        size: u64,
+        batch: usize,
+        fixed: bool,
+    ) -> std::io::Result<(Box<dyn std::io::Read + Send>, Option<TransferBuffer>)> {
+        let mut reader = self.take_reader()?;
+        let record = size.min(RECORD as u64) as usize;
+        let first = if record != 0
+            && reader.block.len == record
+            && reader
+                .block
+                .aligned
+                .as_ref()
+                .is_some_and(|buffer| buffer.as_slice().len() == batch)
+        {
+            reader.block.len = 0;
+            reader.block.aligned.take()
+        } else {
+            reader.block.freeze();
+            None
+        };
+        // Only a known complete-record destination can consume the bounded
+        // continuation pieces without assembling a separate private record.
+        reader.transfer = fixed || first.is_some();
+        Ok((Box::new(reader), first))
+    }
+
     pub(in crate::daemon) fn open(&self) -> std::io::Result<Box<dyn std::io::Read + Send>> {
         let mut reader = self.take_reader()?;
         reader.block.freeze();
@@ -584,7 +615,7 @@ impl std::io::Read for DirectReader {
             require_live(&self.cancelled)?;
         }
         if self.block.continues {
-            if self.transfer {
+            if self.transfer || buffer.len() >= RECORD {
                 return self.fill_record(buffer);
             }
             // Legacy Read callers may offer sub-record destinations. Keep

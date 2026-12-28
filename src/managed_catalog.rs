@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 mod attribute_objects;
 mod body_layouts;
+pub(crate) mod library_task_history;
 #[cfg(feature = "fdb")]
 pub(crate) use body_layouts::DeferredUploadDigests;
 pub(crate) use body_layouts::{

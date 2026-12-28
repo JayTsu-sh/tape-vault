@@ -408,12 +408,12 @@ fn filtered_task_list_includes_lifecycle_tasks_without_an_active_route() {
     let (address, requests, server) = serve_sequence(vec![
         (
             200,
-            json!({"version":1,"library_serial":"IBM-01","active_management":false,"items":[],"next":"next-page"})
+            json!({"version":1,"library_serial":"IBM-01","active_management":false,"management_namespace":null,"items":[],"next":"next-page"})
                 .to_string(),
         ),
         (
             200,
-            json!({"version":1,"library_serial":"IBM-01","active_management":false,"items":[task],"next":null}).to_string(),
+            json!({"version":1,"library_serial":"IBM-01","active_management":false,"management_namespace":null,"items":[task],"next":null}).to_string(),
         ),
     ]);
     let out = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
@@ -429,7 +429,10 @@ fn filtered_task_list_includes_lifecycle_tasks_without_an_active_route() {
     let shown: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(shown, json!({"version":1,"items":[task]}));
     let requests = requests.lock().unwrap();
-    assert_eq!(requests[0].path, "/admin/libraries/IBM-01/lifecycle-tasks");
+    assert_eq!(
+        requests[0].path,
+        "/admin/libraries/IBM-01/lifecycle-tasks?scope=global"
+    );
     assert_eq!(
         requests[1].path,
         "/admin/libraries/IBM-01/lifecycle-tasks?after=next-page"
@@ -501,7 +504,7 @@ fn task_list_does_not_report_success_for_a_missing_continuation_page() {
     let (endpoint, _, server) = serve_sequence(vec![
         (
             200,
-            json!({"version":1,"library_serial":"IBM-01","active_management":false,"items":[],"next":"next"}).to_string(),
+            json!({"version":1,"library_serial":"IBM-01","active_management":false,"management_namespace":null,"items":[],"next":"next"}).to_string(),
         ),
         (404, json!({"error":"library_task_not_found"}).to_string()),
     ]);
@@ -618,4 +621,73 @@ fn release_force_still_displays_replica_impact_and_preserves_busy_rejection() {
         basis
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn task_list_retries_ordinary_queries_on_the_node_that_serves_the_library() {
+    let namespace = Uuid::new_v4();
+    let missing = json!({"error":"library_not_found"}).to_string();
+    let (scoped, scoped_requests, scoped_server) = serve_sequence(vec![
+        (
+            404,
+            json!({"error":"library_task_scope_unavailable"}).to_string(),
+        ),
+        (
+            404,
+            json!({"error":"library_task_scope_unavailable"}).to_string(),
+        ),
+        (404, missing.clone()),
+        (404, missing),
+    ]);
+    let (global, global_requests, global_server) = serve_sequence(vec![
+        (200, json!({"version":1,"libraries":["IBM-01"],"next":null}).to_string()),
+        (200, json!({"version":1,"library_serial":"IBM-01","active_management":true,"management_namespace":namespace,"items":[],"next":null}).to_string()),
+        (200, json!({"version":1,"library_serial":"IBM-01","namespace":namespace,"window":{"accepting":1}}).to_string()),
+        (200, json!({"library_serial":"IBM-01","namespace":namespace,"items":[],"next":null}).to_string()),
+    ]);
+    let output = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+        .args(["-e", &scoped, "-e", &global, "task", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let scoped_log = scoped_requests.lock().unwrap();
+    assert_eq!(scoped_log.len(), 4);
+    assert_eq!(
+        scoped_log[1].path,
+        "/admin/libraries/IBM-01/lifecycle-tasks?scope=global"
+    );
+    assert_eq!(
+        global_requests.lock().unwrap()[3].path,
+        "/libraries/IBM-01/admin/tasks?limit=100"
+    );
+    scoped_server.join().unwrap();
+    global_server.join().unwrap();
+}
+
+#[test]
+fn task_list_reads_every_library_discovery_page() {
+    let (endpoint, requests, server) = serve_sequence(vec![
+        (200, json!({"version":1,"libraries":["IBM-01"],"next":"IBM-01"}).to_string()),
+        (200, json!({"version":1,"libraries":["IBM-02"],"next":null}).to_string()),
+        (200, json!({"version":1,"library_serial":"IBM-01","active_management":false,"management_namespace":null,"items":[],"next":null}).to_string()),
+        (200, json!({"version":1,"library_serial":"IBM-02","active_management":false,"management_namespace":null,"items":[],"next":null}).to_string()),
+    ]);
+    let output = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+        .args(["-e", &endpoint, "task", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        requests.lock().unwrap()[1].path,
+        "/admin/library-tasks?after=IBM-01"
+    );
+    server.join().unwrap();
 }
