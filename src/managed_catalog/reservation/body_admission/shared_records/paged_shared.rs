@@ -336,7 +336,7 @@ impl ManagedCatalog {
                 member.intent(),
                 control::reclaim::ReclaimProtocolContext::Single,
                 None,
-                true,
+                GroupVerification::PagedShared,
             )
             .await
             .map_err(catalog)?

@@ -2463,6 +2463,18 @@ fn paged_shared_range_ordinary_worker_retains_common_prefix() {
 }
 
 #[test]
+#[ignore = "isolated FDB and guarded worker; Range then short shared original after DP-only checkpoint"]
+fn paged_range_shared_worker_after_ip_debt() {
+    run_body_fixture(BodyCase::PagedSharedAfterIpDebt);
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded worker; shared original unknown barrier and registration recovery after DP-only checkpoint"]
+fn paged_shared_recovery_after_ip_debt() {
+    run_body_fixture(BodyCase::PagedSharedRecoveryAfterIpDebt);
+}
+
+#[test]
 #[ignore = "isolated FDB and guarded worker, shared original lost barrier after typed prefix"]
 fn paged_shared_pending_barrier_recovers_original_prefix() {
     run_body_fixture(BodyCase::PagedSharedPending);
@@ -3180,6 +3192,8 @@ enum BodyCase {
     PagedWorkerCohort(bool, bool, bool, bool, usize, bool, bool),
     PagedSharedFault,
     PagedSharedRange,
+    PagedSharedAfterIpDebt,
+    PagedSharedRecoveryAfterIpDebt,
     PagedSharedTypedRecovery,
     PagedSharedRangeRecovery,
     PagedSharedPending,
@@ -3387,11 +3401,20 @@ async fn run_body_execution(case: BodyCase) {
         case,
         BodyCase::PagedSharedFault
             | BodyCase::PagedSharedRange
+            | BodyCase::PagedSharedAfterIpDebt
+            | BodyCase::PagedSharedRecoveryAfterIpDebt
             | BodyCase::PagedSharedTypedRecovery
             | BodyCase::PagedSharedRangeRecovery
             | BodyCase::PagedSharedPending
     );
-    let shared_recovery = matches!(case, BodyCase::PagedSharedPending);
+    let prior_ip_debt = matches!(
+        case,
+        BodyCase::PagedSharedAfterIpDebt | BodyCase::PagedSharedRecoveryAfterIpDebt
+    );
+    let shared_recovery = matches!(
+        case,
+        BodyCase::PagedSharedPending | BodyCase::PagedSharedRecoveryAfterIpDebt
+    );
     let route_qualified = matches!(case, BodyCase::PagedQualifiedRoute);
     let automatic_members = if let BodyCase::PagedAutomaticFixed(count) = case {
         Some(count)
@@ -3399,13 +3422,13 @@ async fn run_body_execution(case: BodyCase) {
         None
     };
     let case = match case {
-        BodyCase::PagedSharedPending => {
+        BodyCase::PagedSharedPending | BodyCase::PagedSharedRecoveryAfterIpDebt => {
             BodyCase::PagedWorkerCohort(true, true, false, false, 0, true, false)
         }
         BodyCase::PagedSharedFault => {
             BodyCase::PagedWorkerCohort(true, true, true, false, 0, true, false)
         }
-        BodyCase::PagedSharedRange => {
+        BodyCase::PagedSharedRange | BodyCase::PagedSharedAfterIpDebt => {
             BodyCase::PagedWorkerCohort(true, true, false, false, 1, true, true)
         }
         BodyCase::PagedSharedTypedRecovery => {
@@ -5003,6 +5026,7 @@ async fn run_body_execution(case: BodyCase) {
                 shared_recovery,
                 range_group,
                 route_qualified,
+                prior_ip_debt,
                 automatic_members,
                 crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
                 library,
