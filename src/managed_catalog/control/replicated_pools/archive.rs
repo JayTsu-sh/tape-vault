@@ -44,6 +44,8 @@ struct Child {
     drive_volume: Option<Uuid>,
     permit: Option<u16>,
     commit: Option<CommittedMember>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    large_binding: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -56,6 +58,50 @@ struct Job {
     object: Option<ReplicaObjectMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     modified: Option<i64>,
+}
+
+// The paged digest tree can exceed a single FDB transaction. Verify all
+// immutable leaves before parent publication and recheck the precise binding
+// in the final transaction, following the deferred checkpoint protocol.
+#[cfg(feature = "fdb")]
+async fn large_member_binding_at(
+    tr: &Transaction,
+    request: &ActiveFileRequest,
+    file: Uuid,
+    copy: Uuid,
+) -> Result<Option<body_layouts::CopyLayoutBinding>> {
+    let namespace = request.namespace;
+    let raw = tr
+        .get(&copy_key(namespace, file, copy), false)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let record = decode_copy(&raw)?;
+    if record.size != request.expected_size
+        || record.content_digest != request.expected_digest
+        || record.version != 1
+        || file != request.file_id
+    {
+        return Err(CatalogError::Corrupt(
+            "大对象副本与原成员身份、长度或摘要不同",
+        ));
+    }
+    match record.origin {
+        CopyOrigin::DeferredBody {
+            request_epoch,
+            operation,
+            ..
+        } if request_epoch == request.request_epoch && operation == request.operation_id => {}
+        CopyOrigin::FileRequest { request_epoch } if request_epoch == request.request_epoch => {
+            // Retain previously committed ordinary member copies.
+            return Ok(None);
+        }
+        _ => return Err(CatalogError::Corrupt("大对象副本与原成员来源不同")),
+    }
+    let source = reservation::deferred_body_source_at(tr, namespace, file, copy, &record).await?;
+    Ok(Some(
+        body_layouts::deferred_layout_at(tr, &source, body_layouts::DeferredLayoutAction::Require)
+            .await?,
+    ))
 }
 
 impl Job {
@@ -230,15 +276,27 @@ pub(in crate::managed_catalog) async fn authorize_spec(
     Ok(true)
 }
 
-pub(in crate::managed_catalog) async fn authorize_child_epoch(
+pub(in crate::managed_catalog) struct ChildEpochAuthorization {
+    pub is_archive: bool,
+    pub original_matches: bool,
+}
+
+/// Share the exact archive lookup between epoch and request checks in the
+/// same read-only guard transaction. The caller checks the request match
+/// after the pool barriers, preserving their existing error precedence.
+pub(in crate::managed_catalog) async fn authorize_child_epoch_with_request(
     tr: &Transaction,
     ns: Uuid,
     pool: Uuid,
     epoch: u64,
     operation: Uuid,
-) -> Result<bool> {
+    original: Option<&ActiveFileRequest>,
+) -> Result<ChildEpochAuthorization> {
     let Some((_, job)) = lookup_child(tr, ns, pool, operation).await? else {
-        return Ok(false);
+        return Ok(ChildEpochAuthorization {
+            is_archive: false,
+            original_matches: true,
+        });
     };
     let request = job
         .children
@@ -248,16 +306,18 @@ pub(in crate::managed_catalog) async fn authorize_child_epoch(
         .filter(|request| request.request_epoch == epoch)
         .ok_or(CatalogError::IdempotencyMismatch)?;
     match job.state {
-        ArchivePhase::Waiting => Ok(true),
+        ArchivePhase::Waiting => {}
         ArchivePhase::Cancelling
             if reservation::active_file_attempt_at(tr, request)
                 .await?
-                .is_some() =>
-        {
-            Ok(true)
-        }
-        _ => Err(CatalogError::Invalid("原归档任务已结束或取消")),
+                .is_some() => {}
+        _ => return Err(CatalogError::Invalid("原归档任务已结束或取消")),
     }
+    let exact = original.is_none_or(|original| request == original);
+    Ok(ChildEpochAuthorization {
+        is_archive: true,
+        original_matches: exact,
+    })
 }
 
 pub(in crate::managed_catalog) async fn authorize_request(
@@ -288,6 +348,39 @@ pub(in crate::managed_catalog) async fn authorize_request(
     } else {
         Err(CatalogError::Invalid("原归档任务已结束或取消"))
     }
+}
+
+/// Exact original member identity for the deferred body admission/publication.
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) async fn authorize_deferred_member(
+    tr: &Transaction,
+    intent: &ActiveFileIntent,
+    published: bool,
+) -> Result<bool> {
+    let request = intent.request();
+    let pool = request.pool_id.ok_or(CatalogError::Incomplete)?;
+    let Some((_, job)) = lookup_child(tr, request.namespace, pool, request.operation_id).await?
+    else {
+        return Ok(false);
+    };
+    let child = job
+        .children
+        .iter()
+        .find(|child| child.pool == pool && child.request.as_ref() == Some(&request))
+        .ok_or(CatalogError::IdempotencyMismatch)?;
+    if child.drive_volume != Some(intent.volume_id) || request.barcode.is_none() {
+        return Err(CatalogError::OwnerFenced);
+    }
+    if !published
+        && job.state != ArchivePhase::Waiting
+        && !(job.state == ArchivePhase::Cancelling
+            && reservation::active_file_attempt_at(tr, &request)
+                .await?
+                .is_some())
+    {
+        return Err(CatalogError::Invalid("原归档任务禁止发起延迟正文写入"));
+    }
+    Ok(true)
 }
 
 fn history_pin(request: &ActiveFileRequest) -> Vec<u8> {
@@ -409,6 +502,8 @@ impl ManagedCatalog {
             || input.path == "/"
             || input.previous == Some(0)
             || input.previous == Some(u64::MAX)
+            || input.size > MAX_DEFERRED_UPLOAD_BYTES
+            || (input.size == 0 && input.sha256 != <[u8; 32]>::from(Sha256::digest([])))
             || !crate::ltfs::xml_text_valid(&input.path)
         {
             return Err(CatalogError::Invalid("多副本归档 UUID、路径或版本无效"));
@@ -417,16 +512,33 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let creation = require_published(&tr, parent, routes).await?;
-                        if let Some(old) = job_at(&tr, parent, input.operation).await? {
-                            return if old.input == *input
-                                && object.is_none_or(|object| old.object.as_ref() == Some(object))
-                            {
-                                Ok(view(parent, &creation, &old))
-                            } else {
-                                Err(CatalogError::IdempotencyMismatch)
-                            };
+                        // Recover a lost response from the durable original operation
+                        // before requiring local executors. No child is admitted on replay.
+                        let creation = read_at(&tr, parent)
+                            .await?
+                            .ok_or(CatalogError::Invalid("多副本池或成员不存在"))?;
+                        if !creation.published {
+                            return Err(CatalogError::PoolImporting);
                         }
+                        for member in &creation.input.members {
+                            require_catalog_member(&tr, member, Some(routes)).await?;
+                        }
+                        let local = require_replica_routes(&creation.input, routes);
+                        if let Some(old) = job_at(&tr, parent, input.operation).await? {
+                            old.require_original_members(&creation.input.members)?;
+                            if old.input != *input || old.object.as_ref() != object {
+                                return Err(CatalogError::IdempotencyMismatch);
+                            }
+                            if !matches!(
+                                old.state,
+                                ArchivePhase::Cancelled | ArchivePhase::Committed
+                            ) || !matches!(local, Err(CatalogError::ReplicaRouteUnavailable))
+                            {
+                                local?;
+                            }
+                            return Ok(view(parent, &creation, &old));
+                        }
+                        local?;
                         files::require_write_path(&tr, parent, &input.path, input.previous).await?;
                         let claim = pending_key(parent, &input.path);
                         if tr.get(&claim, false).await?.is_some() {
@@ -460,6 +572,7 @@ impl ManagedCatalog {
                                 drive_volume: None,
                                 permit: None,
                                 commit: None,
+                                large_binding: None,
                             });
                         }
                         let job = Job {
@@ -653,30 +766,166 @@ impl ManagedCatalog {
         cancel: bool,
         routes: &BTreeMap<String, ActiveLibraryRoute>,
     ) -> Result<Option<Value>> {
+        self.replica_archive_status_in(parent, operation, cancel, routes, false)
+            .await
+    }
+
+    pub(crate) async fn owner_archive_status(
+        &self,
+        parent: Uuid,
+        operation: Uuid,
+        routes: &BTreeMap<String, ActiveLibraryRoute>,
+    ) -> Result<Option<Value>> {
+        self.replica_archive_status_in(parent, operation, false, routes, true)
+            .await
+    }
+
+    async fn replica_archive_status_in(
+        &self,
+        parent: Uuid,
+        operation: Uuid,
+        cancel: bool,
+        routes: &BTreeMap<String, ActiveLibraryRoute>,
+        owner_query: bool,
+    ) -> Result<Option<Value>> {
+        #[cfg(feature = "fdb")]
+        let verified = {
+            let mut verified = BTreeMap::new();
+            let tr = self.db.create_trx()?;
+            if let Some(job) = job_at(&tr, parent, operation).await? {
+                if job.input.size > MAX_UPLOAD_DIGEST_BYTES
+                    && !matches!(job.state, ArchivePhase::Cancelled | ArchivePhase::Committed)
+                {
+                    let creation = require_published_query(&tr, parent, Some(routes)).await?;
+                    job.require_original_members(&creation.input.members)?;
+                    for child in job.children {
+                        let Some(request) = child.request else {
+                            continue;
+                        };
+                        let tr = self.db.create_trx()?;
+                        let identity = if let Some(commit) = child.commit {
+                            Some((commit.file_id, commit.copy_id))
+                        } else {
+                            upload_receipts::replica_commit_at(&tr, &request)
+                                .await?
+                                .map(|(receipt, _)| (receipt.file_id, receipt.copy_id))
+                        };
+                        if let Some((file, copy)) = identity {
+                            if let Some(binding) =
+                                large_member_binding_at(&tr, &request, file, copy).await?
+                            {
+                                body_layouts::paged_digests::verify(self, &binding).await?;
+                                verified.insert(copy, binding.fingerprint()?);
+                            }
+                        }
+                    }
+                }
+            }
+            verified
+        };
+        #[cfg(feature = "fdb")]
+        let verified = &verified;
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let creation = require_published(&tr, parent, routes).await?;
+                        let creation = if owner_query {
+                            // Terminal owner queries can discover registered remote
+                            // members. An explicitly configured legacy route is
+                            // also valid when the library has no registry row.
+                            let creation = read_at(&tr, parent)
+                                .await?
+                                .ok_or(CatalogError::Invalid("多副本池或成员不存在"))?;
+                            for member in &creation.input.members {
+                                let legacy = if member.logical_library.is_none()
+                                    && !logical_libraries::logical_business_enabled_at(
+                                        &tr,
+                                        &member.library_serial,
+                                    )
+                                    .await?
+                                {
+                                    Some(routes)
+                                } else {
+                                    None
+                                };
+                                require_catalog_member(&tr, member, legacy).await?;
+                            }
+                            if !creation.published {
+                                return Err(CatalogError::PoolImporting);
+                            }
+                            creation
+                        } else {
+                            require_published_query(&tr, parent, Some(routes)).await?
+                        };
                         let Some(mut job) = job_at(&tr, parent, operation).await? else {
                             return Ok(None);
                         };
+                        job.require_original_members(&creation.input.members)?;
                         if matches!(job.state, ArchivePhase::Cancelled | ArchivePhase::Committed) {
                             return Ok(Some(view(parent, &creation, &job)));
                         }
-                        job.require_original_members(&creation.input.members)?;
+                        // Polling a nonterminal job can publish a version or
+                        // release permits. Keep the full local admission gate.
+                        if owner_query {
+                            require_replica_routes(&creation.input, routes)?;
+                        }
                         let mut progressed = cancel && job.state.request_cancellation();
                         let mut active = false;
                         for child in &mut job.children {
                             let Some(request) = &child.request else {
                                 continue;
                             };
-                            if child.commit.is_some() {
+                            if let Some(commit) = &child.commit {
+                                #[cfg(feature = "fdb")]
+                                if job.input.size > MAX_UPLOAD_DIGEST_BYTES {
+                                    let binding = large_member_binding_at(
+                                        &tr,
+                                        request,
+                                        commit.file_id,
+                                        commit.copy_id,
+                                    )
+                                    .await?
+                                    .map(|binding| binding.fingerprint())
+                                    .transpose()?;
+                                    if child.large_binding.is_some()
+                                        && child.large_binding != binding
+                                    {
+                                        return Err(CatalogError::Corrupt(
+                                            "原大对象成员布局证明已改变",
+                                        ));
+                                    }
+                                    if let Some(binding) = binding {
+                                        if verified.get(&commit.copy_id) != Some(&binding) {
+                                            active = true;
+                                        } else if child.large_binding.is_none() {
+                                            child.large_binding = Some(binding);
+                                            progressed = true;
+                                        }
+                                    }
+                                }
                                 continue;
                             }
                             if let Some((receipt, barcode)) =
                                 upload_receipts::replica_commit_at(&tr, request).await?
                             {
+                                #[cfg(feature = "fdb")]
+                                if receipt.size > MAX_UPLOAD_DIGEST_BYTES {
+                                    if let Some(binding) = large_member_binding_at(
+                                        &tr,
+                                        request,
+                                        receipt.file_id,
+                                        receipt.copy_id,
+                                    )
+                                    .await?
+                                    {
+                                        let fingerprint = binding.fingerprint()?;
+                                        if verified.get(&receipt.copy_id) != Some(&fingerprint) {
+                                            active = true;
+                                            continue;
+                                        }
+                                        child.large_binding = Some(fingerprint);
+                                    }
+                                }
                                 if child
                                     .drive_volume
                                     .is_some_and(|volume| volume != receipt.volume_id)
@@ -790,10 +1039,32 @@ pub(super) async fn require_published(
     id: Uuid,
     routes: &BTreeMap<String, ActiveLibraryRoute>,
 ) -> Result<Creation> {
+    require_published_query(tr, id, Some(routes)).await
+}
+
+pub(super) async fn require_published_query(
+    tr: &Transaction,
+    id: Uuid,
+    configured: Option<&BTreeMap<String, ActiveLibraryRoute>>,
+) -> Result<Creation> {
     let pool = read_at(tr, id)
         .await?
         .ok_or(CatalogError::Invalid("多副本池或成员不存在"))?;
-    require_configured(&pool.input, routes)?;
+    if let Some(routes) = configured {
+        if pool
+            .input
+            .members
+            .iter()
+            .any(|m| !routes.contains_key(&m.library_serial))
+        {
+            for member in &pool.input.members {
+                require_catalog_member(tr, member, Some(routes)).await?;
+            }
+        }
+        require_replica_routes(&pool.input, routes)?;
+    } else {
+        super::require_query_members(tr, &pool.input, None).await?;
+    }
     if !pool.published {
         return Err(CatalogError::PoolImporting);
     }
@@ -879,6 +1150,7 @@ mod tests {
                     drive_volume: None,
                     permit: None,
                     commit: None,
+                    large_binding: None,
                 })
                 .collect(),
             object: None,
@@ -897,4 +1169,35 @@ mod tests {
             Err(CatalogError::Corrupt(_))
         ));
     }
+}
+
+// Simulate durable member receipts or cancellation in flight. The actual
+// endpoint must still settle the parent in its normal FDB transaction.
+#[cfg(test)]
+pub(super) async fn stage_job(
+    catalog: &ManagedCatalog,
+    pool: Uuid,
+    operation: Uuid,
+    cancelling: bool,
+) {
+    let tr = catalog.db.create_trx().unwrap();
+    let mut job = job_at(&tr, pool, operation).await.unwrap().unwrap();
+    if cancelling {
+        assert!(job.state.request_cancellation());
+    } else {
+        for child in &mut job.children {
+            child.commit = Some(CommittedMember {
+                pool_id: child.pool,
+                file_id: Uuid::new_v4(),
+                copy_id: Uuid::new_v4(),
+                volume: Uuid::new_v4(),
+                generation: 1,
+                scan: Uuid::new_v4(),
+                file_uid: 1,
+                barcode: "SIM001L8".into(),
+            });
+        }
+    }
+    tr.set(&job_key(pool, operation), &encode(&job).unwrap());
+    tr.commit().await.unwrap();
 }

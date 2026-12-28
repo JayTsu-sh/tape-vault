@@ -421,7 +421,9 @@ pub(super) fn walk<'a>(
                 })?;
             uploads.push(ActiveMediaUpload {
                 intent,
-                spool: format!("/proc/self/fd/{}", spool.as_raw_fd()).into(),
+                source: crate::daemon::media_write::UploadSource::Spool(
+                    format!("/proc/self/fd/{}", spool.as_raw_fd()).into(),
+                ),
             });
             held.push(spool);
         }

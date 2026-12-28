@@ -26,8 +26,9 @@ pub(super) async fn list(
     let Ok(_permit) = OBJECT_REQUESTS.try_acquire() else {
         return unavailable("object_list_busy");
     };
-    let Some(&route) = ctx.routes.get(&serial) else {
-        return reply(StatusCode::NOT_FOUND, json!({"error":"带库未配置"}));
+    let route = match queries::file_route(&ctx, &serial, "带库未配置").await {
+        Ok(route) => route,
+        Err(error) => return error,
     };
     let parsed = (|| -> Result<_, &'static str> {
         let pool = query_value(&request, "pool")?

@@ -130,6 +130,16 @@ impl ScsiTransport for PairTransport {
         &self.identity
     }
 
+    fn pin_guarded_lane(
+        &self,
+        _: Option<uuid::Uuid>,
+    ) -> Result<crate::scsi::transport::GuardedLaneScope<'_>> {
+        Err(TapeError::ReadIntegrity("回收代理不支持连续写入通道固定"))
+    }
+    fn guarded_handle_id(&self) -> Option<uuid::Uuid> {
+        self.selected().guarded_handle_id()
+    }
+
     fn execution_guard(&self) -> Option<(u64, usize)> {
         self.selected().execution_guard()
     }

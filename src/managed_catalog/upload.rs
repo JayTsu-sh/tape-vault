@@ -90,11 +90,23 @@ impl ManagedCatalog {
         let namespace =
             volume_write_binding::require_for_barcode(&tr, serial, route, owner_epoch, barcode)
                 .await?;
-        logical_libraries::require_business_pool_at(&tr, namespace, serial, spec.pool_id).await?;
-        require_upload_pool_at(&tr, namespace, owner_epoch, spec).await?;
-        logical_libraries::require_pool_inventory_ready_at(&tr, namespace, serial, spec.pool_id)
-            .await?;
-        prepare_upload_at(&tr, namespace, serial, owner_epoch, barcode, spec).await
+        // The intent and every admission gate are read at a single FDB
+        // version. Nothing is returned until all gates have passed.
+        let (business, pool, inventory, intent) = tokio::join!(
+            logical_libraries::require_business_pool_at(&tr, namespace, serial, spec.pool_id),
+            require_upload_pool_at(&tr, namespace, owner_epoch, spec),
+            logical_libraries::require_pool_inventory_ready_at(
+                &tr,
+                namespace,
+                serial,
+                spec.pool_id
+            ),
+            prepare_upload_at(&tr, namespace, serial, owner_epoch, barcode, spec),
+        );
+        business?;
+        pool?;
+        inventory?;
+        intent
     }
 }
 
@@ -140,13 +152,19 @@ pub(super) async fn prepare_upload_at(
     }
     tape_monitor::require_data_writable(tr, namespace, serial, barcode).await?;
     let volume = assignment.volume_id.ok_or(CatalogError::Incomplete)?;
-    let (scan, index) = active_volume::observed_at(tr, serial, volume).await?;
-    let pool_raw = tr
-        .get(&control::pool_key(namespace, spec.pool_id), false)
-        .await?
-        .ok_or(CatalogError::Incomplete)?;
+    let pool_key = control::pool_key(namespace, spec.pool_id);
+    let (execution, observed, pool_raw, file_count, recovering) = tokio::join!(
+        volume_write_binding::require_execution_at(tr, namespace, volume, owner_epoch),
+        active_volume::observed_at(tr, serial, volume),
+        tr.get(&pool_key, false),
+        active_volume::file_count_at(tr, serial, volume),
+        active_volume::recovery_active(tr, volume),
+    );
+    execution?;
+    let (scan, index) = observed?;
+    let pool_raw = pool_raw?.ok_or(CatalogError::Incomplete)?;
     let pool = control::decode_pool(spec.pool_id, &pool_raw)?;
-    if active_volume::file_count_at(tr, serial, volume).await? >= pool.file_limit {
+    if file_count? >= pool.file_limit {
         return Err(CatalogError::Incomplete);
     }
 
@@ -154,7 +172,7 @@ pub(super) async fn prepare_upload_at(
         .generation
         .checked_add(1)
         .ok_or(CatalogError::Invalid("卷代数溢出"))?;
-    if active_volume::recovery_active(tr, volume).await? {
+    if recovering? {
         return Err(CatalogError::Incomplete);
     }
     // Drive-scoped preflight can queue a complete request behind the current

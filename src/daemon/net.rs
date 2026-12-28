@@ -33,6 +33,8 @@ pub enum NodeInput {
     },
     Raft(Box<Message>),
     Exec(ExecEvent),
+    /// Local hint: a device activity transition awaits normal Raft processing.
+    ActivityReady,
     /// 本机 VIP 网络线程的幂等预约/撤址确认；经 Raft 转交 Leader，不走 HTTP 管理入口。
     Vip(super::state::Command),
     /// 管理命令：由 Leader 提交到日志，应用后经 `reply` 回结论。
@@ -42,6 +44,13 @@ pub enum NodeInput {
     },
     /// 目录库拉取的结果：`Ok((覆盖到的索引, 落地的文件))`。在别的线程上拉，不挡住 Raft 循环。
     Directory(std::result::Result<(u64, PathBuf), String>),
+    /// 动态注册新的物理带库机械手与驱动器执行器；不允许从网络反序列化。
+    AttachRuntimes {
+        library: super::multilib::LibraryConfig,
+        fc_revision: u64,
+        runtimes: Vec<super::multilib::LibraryRuntime>,
+        reply: std::sync::mpsc::Sender<Result<()>>,
+    },
     Shutdown,
 }
 

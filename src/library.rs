@@ -30,6 +30,52 @@ pub(crate) fn drive_id_matches(id: &str, serial: &str) -> bool {
     !serial.is_empty() && (id == serial || id.split_ascii_whitespace().any(|part| part == serial))
 }
 
+pub(crate) fn validate_physical_serial(serial: &str) -> std::result::Result<(), &'static str> {
+    if serial.is_empty() || serial.len() > 128 || serial.as_bytes().contains(&0) {
+        return Err("带库序列号为空、过长或包含 NUL");
+    }
+    if serial.len() > 64
+        || !serial
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("带库序列号不符合集群配置格式");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_onboard_name(name: &str) -> std::result::Result<(), &'static str> {
+    if name.is_empty()
+        || name.trim() != name
+        || name.len() > 128
+        || name.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err("带库名称不能为空、含首尾空白、控制字符或超过 128 字节");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_onboard_scope(
+    changer: &str,
+    drives: &[String],
+) -> std::result::Result<(), &'static str> {
+    validate_physical_serial(changer)?;
+    if drives.is_empty() || drives.len() > 64 {
+        return Err("纳管物理带库必须包含 1..=64 台驱动器");
+    }
+    let mut seen = BTreeSet::new();
+    for drive in drives {
+        validate_physical_serial(drive)?;
+        if drive == changer {
+            return Err("驱动器序列号不能与机械手序列号相同");
+        }
+        if !seen.insert(drive) {
+            return Err("纳管请求的驱动器序列号重复");
+        }
+    }
+    Ok(())
+}
+
 type VolumeStatusRow = (
     String,
     u16,

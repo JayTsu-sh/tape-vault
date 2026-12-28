@@ -5,7 +5,7 @@ use crate::logical_library::{
     ChangeLogicalLibrary, CreateLogicalLibrary, LogicalLibraryResources, MAX_REQUEST_BYTES,
     MAX_RESOURCES, valid_name,
 };
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::DateTime;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,6 +55,9 @@ pub(super) async fn logical_business_enabled_at(tr: &Transaction, serial: &str) 
     match route[0] {
         routing::LOGICAL_ROUTE_VERSION => Ok(true),
         mode if routing::is_drive_route(mode) => {
+            if library_registry::has_managed_library_at(tr, serial).await? {
+                return Ok(true);
+            }
             requests::prefix_has_rows(tr, &at(active.route.namespace, serial, b'E')).await
         }
         _ => Ok(false),
@@ -304,40 +307,59 @@ pub(in crate::managed_catalog) async fn transfer_ie_slots_to_shared(
     addresses: impl Iterator<Item = u16>,
 ) -> Result<()> {
     let prefix = at(ns, serial, b'r');
-    let mut released = BTreeMap::<Uuid, BTreeSet<u16>>::new();
-    for address in addresses {
+    // The shared layout is bounded at 256 addresses. Keep the point reads
+    // conflict-protected in one transaction, but fetch them concurrently.
+    let rows = futures_util::future::try_join_all(addresses.map(|address| {
         let key = slot_key(&prefix, b'i', address);
-        if let Some(raw) = tr.get(&key, false).await? {
+        async move {
+            let raw = tr.get(&key, false).await?;
+            Ok::<_, CatalogError>((address, key, raw))
+        }
+    }))
+    .await?;
+    let mut released = BTreeMap::<Uuid, BTreeSet<u16>>::new();
+    let mut cleared = Vec::new();
+    for (address, key, raw) in rows {
+        if let Some(raw) = raw {
             released
                 .entry(uuid_from(&raw)?)
                 .or_default()
                 .insert(address);
-            tr.clear(&key);
+            cleared.push(key);
         }
     }
-    for (library, slots) in released {
-        let key = by_id(at(ns, serial, b'l'), library);
-        let raw = tr
-            .get(&key, false)
-            .await?
-            .ok_or(CatalogError::Corrupt("共享 I/E 原独占库不存在"))?;
-        let mut record = decode(library, &raw)?;
-        if slots
-            .iter()
-            .any(|address| !record.resources.ie_slots.contains(address))
-        {
-            return Err(CatalogError::Corrupt("共享 I/E 原独占索引不符"));
-        }
-        record
-            .resources
-            .ie_slots
-            .retain(|address| !slots.contains(address));
-        record.normalize_stored().map_err(CatalogError::Invalid)?;
-        let revision = revision_at(tr, ns, serial, library)
-            .await?
-            .checked_add(1)
-            .ok_or(CatalogError::Invalid("逻辑带库修订号超限"))?;
-        let encoded = serde_json::to_vec(&record).expect("logical library serializes");
+    let changes = futures_util::future::try_join_all(released.into_iter().map(
+        |(library, slots)| async move {
+            let key = by_id(at(ns, serial, b'l'), library);
+            let raw = tr
+                .get(&key, false)
+                .await?
+                .ok_or(CatalogError::Corrupt("共享 I/E 原独占库不存在"))?;
+            let mut record = decode(library, &raw)?;
+            if slots
+                .iter()
+                .any(|address| !record.resources.ie_slots.contains(address))
+            {
+                return Err(CatalogError::Corrupt("共享 I/E 原独占索引不符"));
+            }
+            record
+                .resources
+                .ie_slots
+                .retain(|address| !slots.contains(address));
+            record.normalize_stored().map_err(CatalogError::Invalid)?;
+            let revision = revision_at(tr, ns, serial, library)
+                .await?
+                .checked_add(1)
+                .ok_or(CatalogError::Invalid("逻辑带库修订号超限"))?;
+            let encoded = serde_json::to_vec(&record).expect("logical library serializes");
+            Ok::<_, CatalogError>((key, encoded, library, revision))
+        },
+    ))
+    .await?;
+    for key in cleared {
+        tr.clear(&key);
+    }
+    for (key, encoded, library, revision) in changes {
         tr.set(&key, &encoded);
         tr.set(
             &by_id(at(ns, serial, b'v'), library),
@@ -458,7 +480,32 @@ pub(super) async fn recheck_mechanical_locations(
     locations: &[&management::moves::MoveLocation],
     home: Option<u16>,
 ) -> Result<()> {
+    mechanical_resources_at(tr, ns, serial, request).await?;
     check_locations_for(tr, ns, serial, request, locations, home, None).await
+}
+
+// The physical-library recovery path expects both endpoints to be unclaimed.
+// Read their claim keys in the same transaction as the original move guard.
+pub(super) async fn recheck_unclaimed_drive_return_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    request: &ManagementRequest,
+    plan: &management::moves::MovePlan,
+) -> Result<()> {
+    if request.logical_library().is_some() {
+        return Err(CatalogError::Invalid("未划分资源归槽必须使用物理库范围"));
+    }
+    check_locations_for(
+        tr,
+        ns,
+        serial,
+        request,
+        &[&plan.source, &plan.destination],
+        plan.home_address,
+        None,
+    )
+    .await
 }
 
 pub(super) async fn recheck_eviction(
@@ -470,6 +517,7 @@ pub(super) async fn recheck_eviction(
     home: u16,
 ) -> Result<()> {
     let ns = request.namespace();
+    mechanical_resources_at(tr, ns, serial, request).await?;
     check_locations_for(tr, ns, serial, request, &[drive], Some(home), Some(barcode)).await
 }
 
@@ -483,7 +531,6 @@ async fn check_locations_for(
     victim: Option<&str>,
 ) -> Result<()> {
     use management::moves::MoveLocationKind;
-    mechanical_resources_at(tr, ns, serial, request).await?;
     let expected = request.logical_library();
     let prefix = at(ns, serial, b'r');
     let mut keys = Vec::with_capacity(locations.len() + 1);
@@ -501,6 +548,7 @@ async fn check_locations_for(
     let barcode = victim.or_else(|| request.value()["change"]["barcode"].as_str());
     if let Some(home) = home {
         tokio::try_join!(
+            management::moves::onboard_homes::require_slot_available(tr, ns, serial, home, barcode),
             management::shared_ie::require_unreserved_storage_at(tr, serial, home),
             management::shared_ie::history::require_home_for_barcode(tr, serial, home, barcode),
             selected_pool::require_home_available(tr, ns, serial, home, own_pool),
@@ -513,6 +561,13 @@ async fn check_locations_for(
         }
         if location.kind == MoveLocationKind::Storage && Some(location.address) != home {
             tokio::try_join!(
+                management::moves::onboard_homes::require_slot_available(
+                    tr,
+                    ns,
+                    serial,
+                    location.address,
+                    barcode
+                ),
                 management::shared_ie::require_unreserved_storage_at(tr, serial, location.address),
                 management::shared_ie::history::require_home_for_barcode(
                     tr,
@@ -563,6 +618,8 @@ pub(in crate::managed_catalog) async fn require_automatic_resource_claims(
     storage: Option<u16>,
 ) -> Result<()> {
     if let Some(storage) = storage {
+        management::moves::onboard_homes::require_slot_available(tr, ns, serial, storage, None)
+            .await?;
         selected_pool::require_home_available(tr, ns, serial, storage, None).await?;
     }
     let expected = pool_library_at(tr, ns, serial, pool).await?;
@@ -640,13 +697,30 @@ pub(in crate::managed_catalog) async fn pool_resources_at(
         require_explicit_scope_at(tr, serial).await?;
         return Ok(None);
     };
-    reconciliation::require_ready(tr, ns, serial, id).await?;
-    let raw = tr
-        .get(&by_id(at(ns, serial, b'l'), id), false)
-        .await?
-        .ok_or(CatalogError::Corrupt("池引用的逻辑带库缺少配置"))?;
-    revision_at(tr, ns, serial, id).await?;
+    let key = by_id(at(ns, serial, b'l'), id);
+    let (ready, raw, revision) = tokio::join!(
+        reconciliation::require_ready(tr, ns, serial, id),
+        tr.get(&key, false),
+        revision_at(tr, ns, serial, id),
+    );
+    ready?;
+    let raw = raw?.ok_or(CatalogError::Corrupt("池引用的逻辑带库缺少配置"))?;
+    revision?;
     Ok(Some(decode(id, &raw)?.resources))
+}
+
+pub(in crate::managed_catalog) async fn require_business_pool_scope_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    pool: Uuid,
+    logical: Option<Uuid>,
+) -> Result<()> {
+    require_business_scope_at(tr, ns, serial, logical).await?;
+    if pool_library_at(tr, ns, serial, pool).await? != logical {
+        return Err(CatalogError::Invalid("池不属于请求的逻辑带库范围"));
+    }
+    Ok(())
 }
 
 pub(in crate::managed_catalog) fn note_mechanical_observation_stale(
@@ -659,6 +733,22 @@ pub(in crate::managed_catalog) fn note_mechanical_observation_stale(
         &at(ns, serial, b't'),
         crate::ltfs::label::ltfs_time_now().as_bytes(),
     );
+}
+
+pub(in crate::managed_catalog) async fn inventory_mechanically_stale_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    observed_at: DateTime<chrono::FixedOffset>,
+) -> Result<bool> {
+    let Some(raw) = tr.get(&at(ns, serial, b't'), false).await? else {
+        return Ok(false);
+    };
+    let changed_at = std::str::from_utf8(&raw)
+        .ok()
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .ok_or(CatalogError::Corrupt("逻辑带库库存变更时间无效"))?;
+    Ok(changed_at >= observed_at)
 }
 
 struct Inventory {
@@ -681,18 +771,9 @@ impl Inventory {
             .as_str()
             .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
             .ok_or(CatalogError::Corrupt("逻辑带库库存观测时间无效"))?;
-        let age = Utc::now().signed_duration_since(timestamp);
         let changed_after_observation =
-            if let Some(value) = tr.get(&at(ns, serial, b't'), false).await? {
-                let changed = std::str::from_utf8(&value)
-                    .ok()
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .ok_or(CatalogError::Corrupt("逻辑带库库存变更时间无效"))?;
-                changed >= timestamp
-            } else {
-                false
-            };
-        let fresh = age >= TimeDelta::seconds(-5) && age <= TimeDelta::seconds(90);
+            inventory_mechanically_stale_at(tr, ns, serial, timestamp).await?;
+        let fresh = inventory_observation_is_fresh(timestamp);
         let owner_current = if routing::drive_mode_at(tr, serial).await? {
             let claim =
                 crate::managed_catalog::drive_ownership::recall::ready_changer_at(tr, ns, serial)
@@ -706,13 +787,8 @@ impl Inventory {
             observation["round"].as_u64() == Some(epoch)
                 && management::handoff::allows_owner(tr, ns, serial, epoch).await?
         };
-        let recent_failure = monitor.is_some_and(|monitor| {
-            monitor["owner_epoch"].as_u64() == Some(epoch)
-                && !monitor["error"].is_null()
-                && monitor["last_attempt"]
-                    .as_str()
-                    .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
-                    .is_some_and(|attempt| attempt >= timestamp)
+        let recent_failure = monitor.as_ref().is_some_and(|monitor| {
+            library_observations::inventory_monitor_failed(monitor, epoch, timestamp)
         });
         let mut resources = None;
         let status = if !fresh || !owner_current || changed_after_observation {
@@ -929,6 +1005,12 @@ pub(super) async fn pool_selection_at(
         let status = match location {
             Err(reason) => reason,
             Ok(_)
+                if management::moves::onboard_homes::pending_return_at(tr, ns, serial, barcode)
+                    .await? =>
+            {
+                "reserved"
+            }
+            Ok(_)
                 if ManagedCatalog::verified_assignment(tr, serial, barcode)
                     .await?
                     .is_some() =>
@@ -1096,11 +1178,7 @@ impl ManagedCatalog {
         let tr = self.db.create_trx()?;
         let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
         let mut scopes = Vec::with_capacity(pools.len());
-        let raw = tr
-            .get(&routing::active_key(serial), false)
-            .await?
-            .ok_or(CatalogError::Incomplete)?;
-        routing::decode_active(&raw)?;
+        let logical_business = logical_business_enabled_at(&tr, serial).await?;
         let mut verified = BTreeSet::new();
         for pool in pools {
             if super::replicated_pools::parent_at(&tr, ns, pool.id)
@@ -1109,7 +1187,7 @@ impl ManagedCatalog {
             {
                 continue;
             }
-            if raw[0] != routing::LOGICAL_ROUTE_VERSION {
+            if !logical_business {
                 scopes.push((pool, None));
                 continue;
             }
@@ -1133,10 +1211,7 @@ impl ManagedCatalog {
     ) -> Result<()> {
         let tr = self.db.create_trx()?;
         let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
-        require_business_scope_at(&tr, ns, serial, logical).await?;
-        if pool_library_at(&tr, ns, serial, pool).await? != logical {
-            return Err(CatalogError::Invalid("池不属于请求的逻辑带库范围"));
-        }
+        require_business_pool_scope_at(&tr, ns, serial, pool, logical).await?;
         require_pool_library(&tr, ns, pool, serial).await
     }
     pub(crate) async fn create_logical_library(
@@ -1175,6 +1250,12 @@ impl ManagedCatalog {
                                     "物理带库尚未启用逻辑带库，请先离线启用并保留原池",
                                 ));
                             }
+                            if library_registry::pending_onboard_at(&tr, serial)
+                                .await?
+                                .is_some()
+                            {
+                                return Ok(Creation::Conflict("物理带库尚未完成首次在线纳管"));
+                            }
                             let primary = by_id(at(ns, serial, b'l'), request.id);
                             if tr.get(&primary, false).await?.is_some() {
                                 return Err(CatalogError::Corrupt("逻辑带库存在但缺少原创建回执"));
@@ -1200,11 +1281,17 @@ impl ManagedCatalog {
                                 &[&request.resources],
                             )
                             .await?;
-                            if !resources_idle(&tr, ns, serial, &inventory, &request.resources)
-                                .await?
+                            if !resources_reassignable(
+                                &tr,
+                                ns,
+                                serial,
+                                &inventory,
+                                &request.resources,
+                            )
+                            .await?
                             {
                                 return Ok(Creation::Conflict(
-                                    "待划分资源仍有介质占用或 home 引用",
+                                    "待划分资源存在不可划入的介质或 home 引用",
                                 ));
                             }
                             let resources: Vec<_> =
@@ -1254,13 +1341,21 @@ impl ManagedCatalog {
     ) -> Result<Option<Value>> {
         let tr = self.db.create_trx()?;
         let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
-        let epoch = tr
-            .get(&owner_key(serial), false)
-            .await?
-            .ok_or(CatalogError::Incomplete)?;
-        if epoch.len() != 8 {
-            return Err(CatalogError::Corrupt("活动 owner epoch 长度"));
-        }
+        let epoch = if routing::drive_mode_at(&tr, serial).await? {
+            crate::managed_catalog::drive_ownership::recall::ready_changer_at(&tr, ns, serial)
+                .await?
+                .map(|claim| claim.round)
+                .unwrap_or(0)
+        } else {
+            let epoch = tr
+                .get(&owner_key(serial), false)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            if epoch.len() != 8 {
+                return Err(CatalogError::Corrupt("活动 owner epoch 长度"));
+            }
+            read_u64(&epoch)
+        };
         let prefix = at(ns, serial, b'l');
         if let Some(selector) = selector {
             let id = if let Ok(id) = Uuid::parse_str(selector) {
@@ -1288,7 +1383,7 @@ impl ManagedCatalog {
             if selector != record.name && selector != id.to_string() {
                 return Err(CatalogError::Corrupt("逻辑带库名称索引与主记录不符"));
             }
-            let inventory = Inventory::read(&tr, ns, serial, read_u64(&epoch)).await?;
+            let inventory = Inventory::read(&tr, ns, serial, epoch).await?;
             let revision = revision_at(&tr, ns, serial, id).await?;
             let reconciliation = reconciliation::conflict_at(&tr, ns, serial, id).await?;
             let mut result = json!({"logical_library":definition(&record, revision),
@@ -1314,7 +1409,7 @@ impl ManagedCatalog {
                 decode(id, &raw)
             })
             .collect::<Result<Vec<_>>>()?;
-        let inventory = Inventory::read(&tr, ns, serial, read_u64(&epoch)).await?;
+        let inventory = Inventory::read(&tr, ns, serial, epoch).await?;
         let resource_prefix = at(ns, serial, b'r');
         let allocated = records
             .iter()
@@ -1348,23 +1443,74 @@ impl ManagedCatalog {
     }
 }
 
-async fn resources_idle(
+// Storage ownership may change with data media that have no catalog ownership or active claim.
+async fn resources_reassignable(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     inventory: &Inventory,
     resources: &LogicalLibraryResources,
 ) -> Result<bool> {
+    let Some(observation) = inventory.observation.as_ref() else {
+        return Ok(false);
+    };
+    let mut allowed = BTreeSet::new();
+    let mut barcodes = Vec::new();
+    for medium in observation["volumes"]
+        .as_array()
+        .expect("validated volumes")
+    {
+        if medium["element_type"] != 2 {
+            continue;
+        }
+        let slot = medium["address"].as_u64().expect("validated address") as u16;
+        if !resources.storage_slots.contains(&slot) {
+            continue;
+        }
+        let Some(barcode) = medium["barcode"].as_str().filter(|label| !label.is_empty()) else {
+            return Ok(false);
+        };
+        if !matches!(medium["medium_type"].as_u64(), Some(1 | 4))
+            || preview_tape_location(medium, observation, resources).is_err()
+            || ManagedCatalog::verified_assignment(tr, serial, barcode)
+                .await?
+                .is_some()
+            || tr
+                .get(&native_device::home_key(ns, serial, barcode), false)
+                .await?
+                .is_some()
+            || management::moves::home_at(tr, ns, serial, barcode)
+                .await?
+                .is_some()
+            || selected_pool::reserved_at(tr, ns, serial, barcode, slot).await?
+            || !management::shared_ie::history::unclaimed_for_logical_change(tr, serial, barcode)
+                .await?
+        {
+            return Ok(false);
+        }
+        management::shared_ie::require_unreserved_barcode_at(tr, serial, barcode).await?;
+        allowed.insert(slot);
+        barcodes.push(barcode.to_owned());
+    }
+    if !barcodes.is_empty() {
+        management::require_selected_tapes_idle(tr, ns, serial, &barcodes).await?;
+    }
     let released = management::shared_ie::released_sources_at(tr, ns, serial).await?;
-    Ok(!inventory.has_occupied_resource(resources, &released)
-        && !management::shared_ie::history::uses_storage_at(tr, serial, &resources.storage_slots)
+    Ok(
+        !inventory.has_occupied_resource(resources, &released, &allowed)
+            && !management::shared_ie::history::uses_storage_at(
+                tr,
+                serial,
+                &resources.storage_slots,
+            )
             .await?
-        && native_device::home_claims_in(tr, ns, serial, &resources.storage_slots)
-            .await?
-            .is_empty()
-        && management::moves::home_claims_in(tr, ns, serial, &resources.storage_slots)
-            .await?
-            .is_empty())
+            && native_device::home_claims_in(tr, ns, serial, &resources.storage_slots)
+                .await?
+                .is_empty()
+            && management::moves::home_claims_in(tr, ns, serial, &resources.storage_slots)
+                .await?
+                .is_empty(),
+    )
 }
 
 async fn require_resources_available(
@@ -1411,11 +1557,19 @@ impl Inventory {
         &self,
         removed: &LogicalLibraryResources,
         released: &BTreeSet<(u16, u16, String)>,
+        allowed_storage: &BTreeSet<u16>,
     ) -> bool {
         let view = self.view(Some(removed));
         view["observation"]["volumes"]
             .as_array()
-            .is_none_or(|volumes| !volumes.is_empty())
+            .is_none_or(|volumes| {
+                volumes.iter().any(|medium| {
+                    medium["element_type"] != 2
+                        || !allowed_storage.contains(
+                            &(medium["address"].as_u64().expect("validated address") as u16),
+                        )
+                })
+            })
             || self.observation.as_ref().is_some_and(|current| {
                 current["volumes"]
                     .as_array()
@@ -1549,6 +1703,9 @@ impl ManagedCatalog {
                 let deleting = replacement.is_none();
                 let resource_change = deleting || result_record.resources != old.resources;
                 if resource_change {
+                    if library_registry::pending_onboard_at(&tr, serial).await?.is_some() {
+                        return Ok(Change::Conflict("物理带库尚未完成首次在线纳管"));
+                    }
                     let inventory = Inventory::read(&tr, ns, serial, epoch).await?;
                     let Some(physical) = inventory.resources.as_ref() else { return Ok(Change::InventoryUnavailable) };
                     ensure_subset(&old.resources, physical)?;
@@ -1562,11 +1719,11 @@ impl ManagedCatalog {
                     }
                     management::shared_ie::require_return_capacity(&tr,ns,serial,Some(id),&removed.storage_slots).await?;
                     require_resources_available(&tr, ns, serial, id, &[&removed, &added]).await?;
-                    if !resources_idle(&tr, ns, serial, &inventory, &removed).await? {
-                        return Ok(Change::Conflict("待释放资源仍有介质占用或 home 引用"));
+                    if !resources_reassignable(&tr, ns, serial, &inventory, &removed).await? {
+                        return Ok(Change::Conflict("待释放资源存在不可释放的介质或 home 引用"));
                     }
-                    if !resources_idle(&tr, ns, serial, &inventory, &added).await? {
-                        return Ok(Change::Conflict("待加入资源仍有介质占用或 home 引用"));
+                    if !resources_reassignable(&tr, ns, serial, &inventory, &added).await? {
+                        return Ok(Change::Conflict("待加入资源存在不可划入的介质或 home 引用"));
                     }
                 }
 
@@ -1631,20 +1788,363 @@ mod tests {
             resources: None,
             status: "current",
         };
-        assert!(!inventory.has_occupied_resource(&removed, &BTreeSet::new()));
+        assert!(!inventory.has_occupied_resource(&removed, &BTreeSet::new(), &BTreeSet::new()));
 
         let volume = &mut inventory.observation.as_mut().unwrap()["volumes"][0];
         volume["element_type"] = json!(3);
         volume["address"] = json!(102);
-        assert!(inventory.has_occupied_resource(&removed, &BTreeSet::new()));
+        assert!(inventory.has_occupied_resource(&removed, &BTreeSet::new(), &BTreeSet::new()));
         let released = BTreeSet::from([(102, 1008, "L00284L8".to_string())]);
-        assert!(!inventory.has_occupied_resource(&removed, &released));
+        assert!(!inventory.has_occupied_resource(&removed, &released, &BTreeSet::new()));
         inventory.observation.as_mut().unwrap()["volumes"][0]["element_type"] = json!(4);
-        assert!(inventory.has_occupied_resource(&removed, &released));
+        assert!(inventory.has_occupied_resource(&removed, &released, &BTreeSet::new()));
 
         let volume = &mut inventory.observation.as_mut().unwrap()["volumes"][0];
         volume["element_type"] = json!(2);
         volume["address"] = json!(1008);
-        assert!(inventory.has_occupied_resource(&removed, &BTreeSet::new()));
+        assert!(inventory.has_occupied_resource(&removed, &BTreeSet::new(), &BTreeSet::new()));
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+    async fn unassigned_occupied_storage_can_be_created_added_and_released() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let ns = Uuid::new_v4();
+        let serial = format!("LOGICAL-{}", ns);
+        let route = catalog
+            .init_test_whole_library_route(&serial, ns)
+            .await
+            .unwrap();
+        let owner = route.initial_owner_epoch;
+        catalog
+            .enable_logical_business_fixture(&serial)
+            .await
+            .unwrap();
+        let mut volumes = Vec::new();
+        for n in 1..=5 {
+            volumes.push(
+                json!({"barcode":format!("T00{n}L8"),"element_type":2,"address":1000+n,
+                "source_address":1000+n,"home_slot":n,"medium_type":1}),
+            );
+        }
+        volumes.push(json!({"barcode":"DRVL8","element_type":4,"address":2,"source_address":null,"home_slot":null,"medium_type":1}));
+        volumes.push(json!({"barcode":"IEL8","element_type":3,"address":101,"source_address":null,"home_slot":null,"medium_type":1}));
+        let observation = json!({"library_serial":serial,"owner":2,"round":owner,
+            "observed_at":crate::ltfs::label::ltfs_time_now(),"volumes":volumes,
+            "drives":[{"serial":"DRVA","address":1,"barcode":null},{"serial":"DRVB","address":2,"barcode":"DRVL8"}],
+            "num_of_slots":6,"num_of_ieslots":1,"slot_layout":{"storage_start":1001,"ie_start":101},
+            "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001"});
+        catalog
+            .record_active_library_inventory(&serial, route, owner, &observation)
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        let resources = |slots: Vec<u16>| LogicalLibraryResources {
+            drives: vec!["DRVA".into()],
+            storage_slots: slots,
+            ie_slots: vec![],
+        };
+        let request = CreateLogicalLibrary {
+            version: 1,
+            id,
+            name: "allowed".into(),
+            resources: resources(vec![1001]),
+        };
+        let created = catalog
+            .create_logical_library(&serial, route, Some(owner), request.clone())
+            .await
+            .unwrap();
+        assert!(matches!(created, Creation::Created(_)), "{created:?}");
+        assert!(matches!(
+            catalog
+                .create_logical_library(&serial, route, Some(owner), request)
+                .await
+                .unwrap(),
+            Creation::Replayed(_)
+        ));
+        let change = |revision, slots| {
+            serde_json::from_value::<ChangeLogicalLibrary>(
+                json!({"version":1,"operation":Uuid::new_v4(),"revision":revision,
+            "replacement":{"name":"allowed","resources":resources(slots)}}),
+            )
+            .unwrap()
+        };
+        let result = catalog
+            .change_logical_library(&serial, route, Some(owner), id, change(1, vec![1001, 1002]))
+            .await
+            .unwrap();
+        assert!(matches!(result, Change::Applied(_)));
+        // The same physical resources cannot be granted to another logical library.
+        let conflicting = CreateLogicalLibrary {
+            version: 1,
+            id: Uuid::new_v4(),
+            name: "other".into(),
+            resources: LogicalLibraryResources {
+                drives: vec![],
+                storage_slots: vec![1001],
+                ie_slots: vec![],
+            },
+        };
+        assert!(matches!(
+            catalog
+                .create_logical_library(&serial, route, Some(owner), conflicting)
+                .await
+                .unwrap(),
+            Creation::Conflict(_)
+        ));
+        // A barcode with a pool assignment or a durable home elsewhere is not unowned.
+        let pool = PoolRecord {
+            id: Uuid::new_v4(),
+            library_serial: serial.clone(),
+            name: "test-pool".into(),
+            file_limit: 100,
+            created_at_millis: management::now(),
+            policy: PoolPolicy::default(),
+            revision: 1,
+        };
+        catalog
+            .create_admin_pool(&serial, route, owner, Some(id), &pool)
+            .await
+            .unwrap();
+        // Seed the existing assignment and its index, modeling media left by an
+        // earlier ownership layout. Active namespaces accept assignments through tasks.
+        let tr = catalog.db.create_trx().unwrap();
+        tr.set(
+            &assignment_key(&serial, "T003L8"),
+            &encode_assignment(ns, pool.id, None),
+        );
+        tr.set(
+            &namespace_assignment_key(ns, pool.id, &serial, "T003L8"),
+            &encode_namespace_assignment(&serial, "T003L8"),
+        );
+        let home = json!({"version":1,"namespace":ns,"library":serial,"barcode":"T004L8","pool":null,"volume":null,"home":1006,"epoch":owner,"operation":Uuid::new_v4(),"fingerprint":"0".repeat(64)});
+        tr.set(
+            &native_device::home_key(ns, &serial, "T004L8"),
+            &serde_json::to_vec(&home).unwrap(),
+        );
+        selected_pool::set_barcode_reservation_fixture(&tr, ns, &serial, "T005L8", true);
+        tr.commit().await.unwrap();
+        for slot in [1003, 1004, 1005] {
+            let result = catalog
+                .change_logical_library(
+                    &serial,
+                    route,
+                    Some(owner),
+                    id,
+                    change(2, vec![1001, 1002, slot]),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(result, Change::Conflict(_)), "slot {slot}");
+        }
+        // Release and reallocate an unassigned occupied slot without changing its tape.
+        let removal = change(2, vec![1002]);
+        let result = catalog
+            .change_logical_library(&serial, route, Some(owner), id, removal.clone())
+            .await
+            .unwrap();
+        assert!(matches!(result, Change::Applied(_)));
+        assert!(matches!(
+            catalog
+                .change_logical_library(&serial, route, Some(owner), id, removal)
+                .await
+                .unwrap(),
+            Change::Applied(_)
+        ));
+        let other = Uuid::new_v4();
+        let request = CreateLogicalLibrary {
+            version: 1,
+            id: other,
+            name: "reallocated".into(),
+            resources: LogicalLibraryResources {
+                drives: vec![],
+                storage_slots: vec![1001],
+                ie_slots: vec![],
+            },
+        };
+        assert!(matches!(
+            catalog
+                .create_logical_library(&serial, route, Some(owner), request)
+                .await
+                .unwrap(),
+            Creation::Created(_)
+        ));
+        let deletion = ChangeLogicalLibrary {
+            version: 1,
+            operation: Uuid::new_v4(),
+            revision: 1,
+            replacement: None,
+        };
+        assert!(matches!(
+            catalog
+                .change_logical_library(&serial, route, Some(owner), other, deletion)
+                .await
+                .unwrap(),
+            Change::Applied(_)
+        ));
+
+        // A reservation or pool assignment prevents release of a currently assigned slot.
+        let tr = catalog.db.create_trx().unwrap();
+        selected_pool::set_barcode_reservation_fixture(&tr, ns, &serial, "T002L8", true);
+        tr.commit().await.unwrap();
+        assert!(matches!(
+            catalog
+                .change_logical_library(&serial, route, Some(owner), id, change(3, vec![]))
+                .await
+                .unwrap(),
+            Change::Conflict(_)
+        ));
+        let tr = catalog.db.create_trx().unwrap();
+        selected_pool::set_barcode_reservation_fixture(&tr, ns, &serial, "T002L8", false);
+        tr.set(
+            &assignment_key(&serial, "T002L8"),
+            &encode_assignment(ns, pool.id, None),
+        );
+        tr.set(
+            &namespace_assignment_key(ns, pool.id, &serial, "T002L8"),
+            &encode_namespace_assignment(&serial, "T002L8"),
+        );
+        tr.commit().await.unwrap();
+        assert!(matches!(
+            catalog
+                .change_logical_library(&serial, route, Some(owner), id, change(3, vec![]))
+                .await
+                .unwrap(),
+            Change::Conflict(_)
+        ));
+        for resources in [
+            LogicalLibraryResources {
+                drives: vec!["DRVB".into()],
+                storage_slots: vec![],
+                ie_slots: vec![],
+            },
+            LogicalLibraryResources {
+                drives: vec![],
+                storage_slots: vec![],
+                ie_slots: vec![101],
+            },
+        ] {
+            let request = CreateLogicalLibrary {
+                version: 1,
+                id: Uuid::new_v4(),
+                name: "occupied".into(),
+                resources,
+            };
+            assert!(matches!(
+                catalog
+                    .create_logical_library(&serial, route, Some(owner), request)
+                    .await
+                    .unwrap(),
+                Creation::Conflict(_)
+            ));
+        }
+        let tr = catalog.db.create_trx().unwrap();
+        assert_eq!(revision_at(&tr, ns, &serial, id).await.unwrap(), 3);
+        assert!(
+            ManagedCatalog::verified_assignment(&tr, &serial, "T001L8")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            ManagedCatalog::verified_assignment(&tr, &serial, "T002L8")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER"]
+    async fn shared_ie_transfer_preserves_other_resources_and_all_revisions() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let ns = Uuid::new_v4();
+        let serial = format!("LOGICAL-{ns}");
+        let prefix = at(ns, &serial, b'r');
+        let tr = catalog.db.create_trx().unwrap();
+        let mut owners = Vec::new();
+        for address in 101..=356 {
+            let id = Uuid::new_v4();
+            let mut ie_slots = vec![address];
+            if address == 101 {
+                ie_slots.push(400);
+            }
+            seed_logical_definition_fixture(
+                &tr,
+                ns,
+                &serial,
+                CreateLogicalLibrary {
+                    version: 1,
+                    id,
+                    name: format!("library-{address}"),
+                    resources: LogicalLibraryResources {
+                        drives: Vec::new(),
+                        storage_slots: vec![1000 + address],
+                        ie_slots,
+                    },
+                },
+            );
+            owners.push(id);
+        }
+        tr.commit().await.unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        // A corrupt reverse index must be rejected before any resource or
+        // revision is changed, even when the caller retains this transaction.
+        let last = slot_key(&prefix, b'i', 356);
+        tr.set(&last, owners[0].as_bytes());
+        let error = transfer_ie_slots_to_shared(&tr, ns, &serial, 101..=356)
+            .await
+            .unwrap_err();
+        assert!(matches!(error.domain(), CatalogError::Corrupt(_)));
+        let rows = definitions_at(&tr, ns, &serial).await.unwrap();
+        assert_eq!(rows.len(), 256);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.resources.ie_slots.len())
+                .sum::<usize>(),
+            257
+        );
+        let first = slot_key(&prefix, b'i', 101);
+        assert_eq!(
+            tr.get(&first, false).await.unwrap().as_deref(),
+            Some(owners[0].as_bytes().as_slice())
+        );
+        assert_eq!(revision_at(&tr, ns, &serial, owners[0]).await.unwrap(), 1);
+        tr.set(&last, owners[255].as_bytes());
+        transfer_ie_slots_to_shared(&tr, ns, &serial, 101..=356)
+            .await
+            .unwrap();
+        tr.commit().await.unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        let rows = definitions_at(&tr, ns, &serial).await.unwrap();
+        for row in rows {
+            let address = row.resources.storage_slots[0] - 1000;
+            assert_eq!(row.id, owners[usize::from(address - 101)]);
+            assert_eq!(
+                row.resources.ie_slots,
+                if address == 101 { vec![400] } else { vec![] }
+            );
+        }
+        let revisions = read_page(&tr, &at(ns, &serial, b'v'), None, 256, false)
+            .await
+            .unwrap();
+        assert_eq!(revisions.items.len(), 256);
+        assert!(
+            revisions
+                .items
+                .iter()
+                .all(|(_, value)| value == &2u64.to_be_bytes())
+        );
+        let mut ie_prefix = prefix.clone();
+        ie_prefix.push(b'i');
+        let remaining = read_page(&tr, &ie_prefix, None, 256, false).await.unwrap();
+        assert_eq!(
+            remaining.items,
+            vec![(slot_key(&prefix, b'i', 400), owners[0].as_bytes().to_vec())]
+        );
     }
 }

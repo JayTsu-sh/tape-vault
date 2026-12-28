@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 mod drive;
+pub(super) use drive::next_parallel_task_at;
 pub(in crate::managed_catalog) mod load;
 mod refresh;
 mod target;
@@ -45,6 +46,43 @@ impl TapeImportSource {
     pub fn index(&self) -> ExpectedIndex {
         index_evidence::expected_index(&self.identity)
     }
+}
+
+/// A fully loaded import no longer needs mechanical-handling exclusivity for
+/// inventory observation. The original task and all data reservations remain.
+pub(super) async fn loaded_for_inventory_at(
+    tr: &Transaction,
+    route: ActiveLibraryRoute,
+    task: &Value,
+) -> Result<bool> {
+    if task["request"]["change"]["kind"] != "media-import" {
+        return Ok(false);
+    }
+    let import = TapeImport {
+        request: ManagementRequest::parse(task["request"].clone())?,
+        route,
+        refresh: None,
+        actor: MediaActor::Library,
+    };
+    native_device::require_import_gate_at(tr, &import).await?;
+    load::loaded_for_inventory_at(tr, &import).await
+}
+
+pub(super) async fn loaded_import_drive_at(
+    tr: &Transaction,
+    route: ActiveLibraryRoute,
+    task: &Value,
+) -> Result<Option<String>> {
+    if task["request"]["change"]["kind"] != "media-import" {
+        return Ok(None);
+    }
+    let import = TapeImport {
+        request: ManagementRequest::parse(task["request"].clone())?,
+        route,
+        refresh: None,
+        actor: MediaActor::Library,
+    };
+    load::loaded_drive_at(tr, &import).await
 }
 
 impl TapeImport {
@@ -128,6 +166,10 @@ impl TapeImport {
             .map(refresh::Refresh::volume)
             .transpose()
     }
+    pub(super) fn changer_actor(&self) -> bool {
+        matches!(self.actor, MediaActor::Changer(_))
+    }
+
     pub fn request(&self) -> &ManagementRequest {
         &self.request
     }
@@ -239,11 +281,17 @@ fn pool_gate(ns: Uuid, pool: Uuid) -> Vec<u8> {
     k
 }
 pub(crate) async fn require_pool_readable(tr: &Transaction, ns: Uuid, pool: Uuid) -> Result<()> {
-    selected_pool::require_published_at(tr, ns, pool).await?;
-    if tr.get(&pool_gate(ns, pool), false).await?.is_some() {
+    let gate = pool_gate(ns, pool);
+    let (published, importing, native) = tokio::join!(
+        selected_pool::require_published_at(tr, ns, pool),
+        tr.get(&gate, false),
+        native_device::require_pool_available(tr, ns, pool),
+    );
+    published?;
+    if importing?.is_some() {
         return Err(CatalogError::PoolImporting);
     }
-    native_device::require_pool_available(tr, ns, pool).await?;
+    native?;
     Ok(())
 }
 pub(crate) async fn require_app_pool_readable(
@@ -251,8 +299,12 @@ pub(crate) async fn require_app_pool_readable(
     ns: Uuid,
     pool: Uuid,
 ) -> Result<()> {
-    require_pool_readable(tr, ns, pool).await?;
-    replicated_pools::require_independent_at(tr, ns, pool).await
+    let (readable, independent) = tokio::join!(
+        require_pool_readable(tr, ns, pool),
+        replicated_pools::require_independent_at(tr, ns, pool),
+    );
+    readable?;
+    independent
 }
 pub(super) async fn replica_origin_target_at(
     tr: &Transaction,
@@ -997,6 +1049,7 @@ impl ManagedCatalog {
             let placement=VolumePlacement{volume_id:volume,namespace:ns,pool_id:import.pool(),library_serial:import.serial().into(),barcode:import.barcode().into()};
             let mut task=management::read_task(&tr,import.serial(),&import.request).await?;
             task["status"]=json!("succeeded");task["result"]=json!({"pool":import.pool().to_string(),"barcode":import.barcode(),"source":source_value(&proof)});task["completed_at_millis"]=json!(management::now().max(task["created_at_millis"].as_u64().expect("validated time")));
+            native_device::clear_import_gate_at(&tr,import).await?;
             native_device::publish_intake_home_at(&tr,import,volume).await?;
             tr.set(&placement_key(volume),&encode_placement(&placement));tr.set(&barcode_key(import.serial(),import.barcode()),volume.as_bytes());
             tr.set(&assignment_key(import.serial(),import.barcode()),&encode_assignment(ns,import.pool(),Some(volume)));
@@ -1004,7 +1057,7 @@ impl ManagedCatalog {
             tr.set(&source_key(volume,scan.id),&index_evidence::encode_source(&proof.identity,proof.files));tr.set(&source_revision_key(ns),&revision.to_be_bytes());
             tr.set(&refresh::base_key(ns,volume),target::base(import)?.as_bytes());
             management::write_task(&tr,&import.request,&task).await?;management::clear_queued(&tr,&import.request);
-            tr.clear(&volume_claim_key(volume));tr.clear(&import.gate());native_device::clear_import_gate_at(&tr,import);
+            tr.clear(&volume_claim_key(volume));tr.clear(&import.gate());
             let journal=import.journal();tr.clear_range(&journal,&prefix_end(&journal));
             let mapping=target::prefix(import);tr.clear_range(&mapping,&prefix_end(&mapping));
             notifications::tape_changed_at(&tr, ns, import.serial(), import.barcode(), "import_completed").await?;
@@ -1075,6 +1128,7 @@ impl ManagedCatalog {
             }
             let mut import=TapeImport{request,route,refresh:None,actor:actor.clone()};
             if task["status"]=="queued" {
+                management::moves::onboard_homes::require_returned_at(&tr, ns, serial, import.barcode()).await?;
                 let pool=decode_pool(import.pool(),&tr.get(&pool_key(route.route.namespace,import.pool()),false).await?.ok_or(CatalogError::Invalid("目标池不存在"))?)?;
                 require_pool_library(&tr,route.route.namespace,import.pool(),serial).await?;
                 reclaim::require_pool_write_at(&tr,route.route.namespace,import.pool()).await?;
@@ -1692,7 +1746,7 @@ impl ManagedCatalog {
                         ));
                         clear_import_layouts_at(&tr, import);
                         tr.clear(&import.gate());
-                        native_device::clear_import_gate_at(&tr, import);
+                        native_device::clear_import_gate_at(&tr, import).await?;
                         native_device::clear_intake_home_at(&tr, import);
                         let mapping = target::prefix(import);
                         tr.clear_range(&mapping, &prefix_end(&mapping));
@@ -1838,15 +1892,17 @@ mod tests {
     pub(super) async fn fixture(
         catalog: &ManagedCatalog,
     ) -> (String, ActiveLibraryRoute, PoolRecord) {
+        fixture_with_file_limit(catalog, 200_000).await
+    }
+
+    pub(super) async fn fixture_with_file_limit(
+        catalog: &ManagedCatalog,
+        file_limit: u64,
+    ) -> (String, ActiveLibraryRoute, PoolRecord) {
         let ns = Uuid::new_v4();
         let serial = format!("SIM-INTAKE-{ns}");
-        let challenge = Uuid::new_v4();
-        let replies=(1..=3).map(|node|json!({"version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":node,"term":7,"leader":2,"role":if node==2 {"Leader"}else{"Follower"},"members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,"applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect::<Vec<_>>();
         let route = catalog
-            .initialize_native_library(
-                ns,
-                &verify_native_barriers(&serial, challenge, &replies).unwrap(),
-            )
+            .init_test_whole_library_route(&serial, ns)
             .await
             .unwrap();
         catalog
@@ -1857,7 +1913,7 @@ mod tests {
             id: Uuid::new_v4(),
             library_serial: serial.clone(),
             name: "intake".into(),
-            file_limit: 200_000,
+            file_limit,
             created_at_millis: management::now(),
             policy: PoolPolicy::default(),
             revision: 1,
@@ -1887,6 +1943,218 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+    async fn inventory_observation_requires_original_loaded_import() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let (serial, route, pool) = fixture(&catalog).await;
+        let import = start(&catalog, &serial, route, pool.id, 100, "RESCANL8").await;
+        let task =
+            management::read_task(&catalog.db.create_trx().unwrap(), &serial, import.request())
+                .await
+                .unwrap();
+        assert!(
+            !loaded_for_inventory_at(&catalog.db.create_trx().unwrap(), route, &task)
+                .await
+                .unwrap()
+        );
+        let plan = TapeImportLoadPlan {
+            source: 1,
+            destination: 1,
+            drive_serial: "SIMDRV0000".into(),
+            home: Some(1001),
+            eviction: None,
+        };
+        catalog
+            .prepare_tape_import_load(&import, 100, &plan)
+            .await
+            .unwrap();
+        assert!(
+            !loaded_for_inventory_at(&catalog.db.create_trx().unwrap(), route, &task)
+                .await
+                .unwrap()
+        );
+        catalog
+            .confirm_tape_import_moved(&import, 100)
+            .await
+            .unwrap();
+        assert!(
+            !loaded_for_inventory_at(&catalog.db.create_trx().unwrap(), route, &task)
+                .await
+                .unwrap()
+        );
+        catalog
+            .confirm_tape_import_loaded(&import, 100)
+            .await
+            .unwrap();
+        assert!(
+            loaded_for_inventory_at(&catalog.db.create_trx().unwrap(), route, &task)
+                .await
+                .unwrap()
+        );
+        let scan = ManagementRequest::parse(json!({"version":1,"library":serial,
+            "namespace":route.route.namespace,"epoch":1,"operation":Uuid::new_v4(),
+            "change":{"kind":"library-rescan"}}))
+        .unwrap();
+        catalog
+            .admit_management(&serial, route, 100, &scan)
+            .await
+            .unwrap();
+        assert!(matches!(
+            catalog
+                .begin_library_rescan(&serial, route, 100, &scan)
+                .await,
+            Err(CatalogError::PoolBusy)
+        ));
+        let tr = catalog.db.create_trx().unwrap();
+        tr.clear(&native_device::library_gate(route.route.namespace, &serial));
+        tr.commit().await.unwrap();
+        assert!(
+            loaded_for_inventory_at(&catalog.db.create_trx().unwrap(), route, &task)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+    async fn loaded_import_keeps_its_drive_claim_when_changer_moves_to_next_import() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let (serial, route, pool) = fixture(&catalog).await;
+        let ns = route.route.namespace;
+        let other = PoolRecord {
+            id: Uuid::new_v4(),
+            name: "other".into(),
+            ..pool.clone()
+        };
+        catalog
+            .create_active_pool(&serial, route, 100, &other)
+            .await
+            .unwrap();
+        let original = start(&catalog, &serial, route, pool.id, 100, "FIRST0L8").await;
+        let plan = TapeImportLoadPlan {
+            source: 1,
+            destination: 1,
+            drive_serial: "SIMDRV0000".into(),
+            home: Some(1001),
+            eviction: None,
+        };
+        catalog
+            .prepare_tape_import_load(&original, 100, &plan)
+            .await
+            .unwrap();
+        catalog
+            .confirm_tape_import_moved(&original, 100)
+            .await
+            .unwrap();
+        catalog
+            .confirm_tape_import_loaded(&original, 100)
+            .await
+            .unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        native_device::register_loaded_import_at(&tr, &original, &plan.drive_serial)
+            .await
+            .unwrap();
+        tr.commit().await.unwrap();
+
+        let task = ManagementRequest::parse(json!({"version":1,"library":serial,"namespace":ns,"epoch":1,
+            "operation":Uuid::new_v4(),"change":{"kind":"media-import","pool":other.id,"barcode":"SECOND0L8",
+                "volume":null,"path":"/","merge_tapes":true}})).unwrap();
+        catalog
+            .admit_management(&serial, route, 100, &task)
+            .await
+            .unwrap();
+        // Model the lower-level drive-HA admission transaction on the legacy FDB
+        // fixture. The production actor's route/claim check precedes this step.
+        let next = TapeImport {
+            request: task,
+            route,
+            refresh: None,
+            actor: MediaActor::Changer(DeviceClaim {
+                node: 1,
+                round: 100,
+            }),
+        };
+        let tr = catalog.db.create_trx().unwrap();
+        native_device::acquire_import_gate_at(&tr, &next)
+            .await
+            .unwrap();
+        let mut task = management::read_task(&tr, &serial, next.request())
+            .await
+            .unwrap();
+        task["status"] = json!("running");
+        task["owner_epoch"] = json!(100);
+        management::write_task(&tr, next.request(), &task)
+            .await
+            .unwrap();
+        tr.set(
+            &next.gate(),
+            &encode(&json!({"version":1,"namespace":ns,"pool":other.id,
+            "epoch":1,"operation":next.request().operation(),"source":null,"phase":"preflight",
+            "after":null,"rows":0,"abort":false,"error":null})),
+        );
+        tr.commit().await.unwrap();
+
+        let tr = catalog.db.create_trx().unwrap();
+        native_device::require_import_gate_at(&tr, &original)
+            .await
+            .unwrap();
+        native_device::require_import_gate_at(&tr, &next)
+            .await
+            .unwrap();
+        let retained =
+            native_device::loaded_device_task_at(&tr, route, &serial, &plan.drive_serial)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            retained["operation"],
+            original.request().operation().to_string()
+        );
+        assert!(matches!(
+            native_device::require_library_available(&tr, ns, &serial).await,
+            Err(CatalogError::PoolBusy)
+        ));
+        drop(tr);
+        let root = std::env::temp_dir().join(format!("parallel-import-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let (spool, proof) = target_source(&root, 0);
+        catalog
+            .bind_tape_import_source(&original, 100, &proof)
+            .await
+            .unwrap();
+        catalog
+            .begin_tape_import_projection(&original, 100)
+            .await
+            .unwrap();
+        let completed = catalog
+            .finish_tape_import(&original, 100, &proof)
+            .await
+            .unwrap();
+        assert_eq!(completed["status"], "succeeded");
+        drop(spool);
+        std::fs::remove_dir_all(root).unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        assert!(
+            native_device::loaded_device_task_at(&tr, route, &serial, &plan.drive_serial)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        native_device::require_import_gate_at(&tr, &next)
+            .await
+            .unwrap();
+        assert!(
+            native_device::require_import_gate_at(&tr, &original)
+                .await
+                .is_err()
+        );
     }
 
     pub(super) async fn start_target(
@@ -1972,6 +2240,158 @@ mod tests {
             }
         }
         entries
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；卷故障、原预约及独立请求，不访问设备"]
+    async fn isolated_volume_blocks_original_group_and_leaves_independent_volume_writable() {
+        use crate::managed_catalog::drive_ownership::{Phase, Record, owner_key, store};
+        use crate::managed_catalog::{DriveReadOwner, TapeMonitorError, WriteFault};
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let c = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let (serial, route, pool) = fixture(&c).await;
+        let ns = route.route.namespace;
+        let root = std::env::temp_dir().join(format!("write-isolation-{ns}"));
+        std::fs::create_dir(&root).unwrap();
+        for barcode in ["FAULT1L8", "OTHER1L8"] {
+            let (spool, proof) = target_source(&root, 0);
+            let intake = start(&c, &serial, route, pool.id, 100, barcode).await;
+            c.bind_tape_import_source(&intake, 100, &proof)
+                .await
+                .unwrap();
+            c.begin_tape_import_projection(&intake, 100).await.unwrap();
+            c.finish_tape_import(&intake, 100, &proof).await.unwrap();
+            drop(spool);
+        }
+        let prepare = |n: u8, barcode: &str| {
+            let spec = ActiveUploadSpec {
+                pool_id: pool.id,
+                path: format!("/file-{n}").into_bytes(),
+                operation_id: Uuid::new_v4(),
+                expected_version: None,
+                size: 3,
+                digest: ContentDigest::Sha256(Sha256::digest(b"one").into()),
+            };
+            let barcode = barcode.to_owned();
+            let c = &c;
+            let serial = &serial;
+            async move {
+                c.prepare_active_upload(serial, route, 100, &barcode, &spec)
+                    .await
+            }
+        };
+        let first = prepare(1, "FAULT1L8").await.unwrap();
+        let second = prepare(2, "FAULT1L8").await.unwrap();
+        let third = prepare(3, "FAULT1L8").await.unwrap();
+        let fourth = prepare(4, "OTHER1L8").await.unwrap();
+        let fifth = prepare(5, "FAULT1L8").await.unwrap();
+        let racing = prepare(7, "FAULT1L8").await.unwrap();
+        let owner = DriveReadOwner {
+            drive: format!("DRV-{ns}"),
+            claim: DeviceClaim { node: 1, round: 10 },
+            volume: first.volume_id,
+        };
+        let tr = c.db.create_trx().unwrap();
+        store(
+            &tr,
+            &owner_key(ns, &serial, &owner.drive),
+            Record {
+                claim: owner.claim,
+                phase: Phase::Reading {
+                    volume: owner.volume,
+                },
+                densities: 1,
+                write_densities: 1,
+                write_after_unix_ms: None,
+                recall_mount: None,
+                identity_wait: false,
+            },
+        )
+        .unwrap();
+        tr.commit().await.unwrap();
+        for member in [&first, &second, &third] {
+            assert_eq!(
+                c.reserve_active_file(member).await.unwrap(),
+                PublishOutcome::Registered
+            );
+        }
+        let group = [first, second, third];
+        assert_eq!(
+            c.check_active_write_group(&serial, route, 100, &group)
+                .await
+                .unwrap(),
+            vec![true; 3]
+        );
+        let error = TapeMonitorError {
+            operation: "write".into(),
+            cdb: vec![10, 0, 0, 0, 0, 0],
+            observed_at: crate::ltfs::label::ltfs_time_now(),
+            status: Some(2),
+            sense_key: Some(3),
+            asc: Some(12),
+            ascq: Some(0),
+            raw_sense: vec![0x72, 3, 12, 0, 0, 0, 0, 0],
+            received_sense_len: 8,
+            message: "模拟介质错误".into(),
+        };
+        // Race the real reservation transaction against the isolation. An
+        // admission ordered first must retain its original attempt; otherwise
+        // the reservation must be rejected. Neither ordering allows WRITE.
+        let (reserved, isolated) = tokio::join!(
+            c.reserve_active_file(&racing),
+            c.record_write_isolation(
+                &serial,
+                route,
+                &owner,
+                None,
+                Uuid::new_v4(),
+                WriteFault::Volume,
+                &error,
+                None,
+            ),
+        );
+        isolated.unwrap();
+        let saved = c
+            .active_file_attempt(&racing.request(), route)
+            .await
+            .unwrap();
+        match reserved {
+            Ok(PublishOutcome::Registered) => assert_eq!(saved.as_ref(), Some(&racing)),
+            Err(_) => assert!(saved.is_none()),
+            other => panic!("unexpected racing reservation result: {other:?}"),
+        }
+        assert!(
+            c.check_active_write_group(&serial, route, 100, &[racing])
+                .await
+                .is_err()
+        );
+        assert!(
+            c.check_active_write_group(&serial, route, 100, &group)
+                .await
+                .is_err()
+        );
+        for member in group {
+            assert_eq!(
+                c.active_file_attempt(&member.request(), route)
+                    .await
+                    .unwrap(),
+                Some(member)
+            );
+        }
+        assert!(c.reserve_active_file(&fifth).await.is_err());
+        assert!(prepare(6, "FAULT1L8").await.is_err());
+        assert_eq!(
+            c.reserve_active_file(&fourth).await.unwrap(),
+            PublishOutcome::Registered
+        );
+        assert_eq!(
+            c.check_active_write_group(&serial, route, 100, &[fourth])
+                .await
+                .unwrap(),
+            vec![true]
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -2086,11 +2506,12 @@ mod tests {
                 .await
                 .is_err()
         );
-        // Neither a malformed explicit nor an automatic mechanical checkpoint
-        // can disappear behind the new shared read transaction.
+        // Neither a malformed mechanical checkpoint nor a malformed pool
+        // reclaim gate may disappear behind a shared read transaction.
         for gate in [
             native_device::library_gate(route.route.namespace, &serial),
             super::super::automatic_media::gate(route.route.namespace, &serial),
+            reclaim::gate_key(route.route.namespace, pool.id),
         ] {
             let tr = c.db.create_trx().unwrap();
             assert!(tr.get(&gate, false).await.unwrap().is_none());
@@ -2111,6 +2532,29 @@ mod tests {
                 expected
             );
         }
+        // A shared ordinary-pool proof must still check each member's
+        // individual reclaim identity, including an unadmitted last member.
+        let mut orphan = management::prefix(route.route.namespace, b'R');
+        orphan.push(b'i');
+        orphan.extend_from_slice(intents[7].operation_id.as_bytes());
+        let tr = c.db.create_trx().unwrap();
+        assert!(tr.get(&orphan, false).await.unwrap().is_none());
+        tr.set(&orphan, b"orphaned-original-reclaim-identity");
+        tr.commit().await.unwrap();
+        assert!(
+            c.check_active_write_group(&serial, route, 100, &intents)
+                .await
+                .is_err()
+        );
+        let tr = c.db.create_trx().unwrap();
+        tr.clear(&orphan);
+        tr.commit().await.unwrap();
+        assert_eq!(
+            c.check_active_write_group(&serial, route, 100, &intents)
+                .await
+                .unwrap(),
+            expected
+        );
         assert!(c.claim_active_owner_epoch(&serial, 101).await.is_ok());
         assert!(matches!(
             c.check_active_write_group(&serial, route, 100, &intents)
@@ -2931,11 +3375,25 @@ mod tests {
                 .unwrap()
         };
         let map = catalog
-            .mounted_home_fixture(ns, &serial, "READY0L8", pending.volume_id, false)
+            .mounted_home_fixture(
+                ns,
+                &serial,
+                "SIMDRV0000",
+                "READY0L8",
+                pending.volume_id,
+                false,
+            )
             .await;
         assert!(candidate(&map).await.is_none());
         catalog
-            .mounted_home_fixture(ns, &serial, "READY0L8", pending.volume_id, true)
+            .mounted_home_fixture(
+                ns,
+                &serial,
+                "SIMDRV0000",
+                "READY0L8",
+                pending.volume_id,
+                true,
+            )
             .await;
         let victim = candidate(&map).await.unwrap();
         assert_eq!(victim.home, 1001);

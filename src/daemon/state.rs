@@ -45,6 +45,19 @@ pub enum Command {
         generation: Option<u64>,
         reason: String,
     },
+    /// 在线纳管后经共享 Raft 复制新物理带库设备范围，驱动全集群在线节点动态挂载执行器与路由。
+    RegisterLibrary {
+        changer_serial: String,
+        changer_target_port: Option<String>,
+        drive_serials: Vec<String>,
+    },
+    /// 复制作业已验证的 FC 控制绑定，并隔离旧轮次。
+    OnboardFcBinding {
+        changer_serial: String,
+        changer_target_port: String,
+        drive_serials: Vec<String>,
+        revision: u64,
+    },
     /// 仅预约 VIP；只有当前设备 owner 可申请，地址发布还须本地服务许可。
     VipAcquire {
         address: Ipv4Addr,
@@ -224,6 +237,30 @@ impl Command {
             } => {
                 json!({"op":"file_task","task":task,"round":round,"pool":pool,"path":path,"status":status,"generation":generation,"reason":reason})
             }
+            Command::RegisterLibrary {
+                changer_serial,
+                changer_target_port,
+                drive_serials,
+            } => {
+                json!({
+                    "op": "register_library",
+                    "changer_serial": changer_serial,
+                    "changer_target_port": changer_target_port,
+                    "drive_serials": drive_serials,
+                })
+            }
+            Command::OnboardFcBinding {
+                changer_serial,
+                changer_target_port,
+                drive_serials,
+                revision,
+            } => json!({
+                "op": "onboard_fc_binding",
+                "changer_serial": changer_serial,
+                "changer_target_port": changer_target_port,
+                "drive_serials": drive_serials,
+                "revision": revision,
+            }),
             Command::VipAcquire {
                 address,
                 node,
@@ -388,6 +425,38 @@ impl Command {
                     status: text("status")?,
                     generation: v.get("generation").and_then(Value::as_u64),
                     reason: text("reason")?,
+                });
+            }
+            "onboard_fc_binding" => {
+                return Some(Command::OnboardFcBinding {
+                    changer_serial: text("changer_serial")?,
+                    changer_target_port: text("changer_target_port")?,
+                    drive_serials: v
+                        .get("drive_serials")?
+                        .as_array()?
+                        .iter()
+                        .map(|item| item.as_str().map(str::to_owned))
+                        .collect::<Option<Vec<_>>>()?,
+                    revision: v.get("revision")?.as_u64()?,
+                });
+            }
+            "register_library" => {
+                let changer_serial = text("changer_serial")?;
+                let changer_target_port = match v.get("changer_target_port") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s.clone()),
+                    Some(_) => return None,
+                };
+                let drive_serials = v
+                    .get("drive_serials")?
+                    .as_array()?
+                    .iter()
+                    .map(|item| item.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()?;
+                return Some(Command::RegisterLibrary {
+                    changer_serial,
+                    changer_target_port,
+                    drive_serials,
                 });
             }
             "vip_acquire" => {
@@ -1012,6 +1081,7 @@ impl ControlState {
                     Applied::Nothing
                 }
             }
+            Command::RegisterLibrary { .. } | Command::OnboardFcBinding { .. } => Applied::Nothing,
             Command::VipAcquire {
                 address,
                 node,

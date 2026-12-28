@@ -61,7 +61,125 @@ impl DriveMountGeneration {
     }
 }
 
+/// A transport may attest that a local guard refused a write before dispatch.
+/// Once handed to a transport, an error alone does not prove non-execution.
+pub enum ScsiWriteDispatch {
+    NotDispatched(TapeError),
+    Dispatched(Result<ScsiResult>),
+}
+
+impl ScsiWriteDispatch {
+    pub(crate) fn into_result(self) -> Result<ScsiResult> {
+        match self {
+            Self::NotDispatched(error) => Err(error),
+            Self::Dispatched(result) => result,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct FcTargetPort {
+    pub wwpn: u64,
+    /// Set when the transport can supply the relative identifier of this path.
+    pub relative_id: Option<u16>,
+}
+
+// Wrappers must not downgrade a fenced handle to key-only verification.
+// Forward identity evidence only, never expose the underlying transport.
+#[cfg(feature = "fdb")]
+macro_rules! forward_fc_path {
+    ($($field:tt)+) => {
+        fn fenced_fc_path(&self)->Option<(u64,u64,u16)> {self.$($field)+.fenced_fc_path()}
+        fn verified_non_fc(&self)->bool {self.$($field)+.verified_non_fc()}
+        fn opened_fc_target(&self)->Option<u64>{self.$($field)+.opened_fc_target()}
+        fn pr_initiator_port(&self)->Option<u64>{self.$($field)+.pr_initiator_port()}
+        fn pr_target_port(&self)->Option<$crate::scsi::transport::FcTargetPort>{self.$($field)+.pr_target_port()}
+        fn prepare_write_buffer(&self, bytes: usize) {self.$($field)+.prepare_write_buffer(bytes)}
+        fn guarded_handle_id(&self)->Option<uuid::Uuid>{self.$($field)+.guarded_handle_id()}
+        fn qualify_guarded_lane(&self)->$crate::error::Result<Option<uuid::Uuid>>{self.$($field)+.qualify_guarded_lane()}
+        fn pin_guarded_lane(&self, expected: Option<uuid::Uuid>)->$crate::error::Result<$crate::scsi::transport::GuardedLaneScope<'_>>{self.$($field)+.pin_guarded_lane(expected)}
+    };
+}
+#[cfg(feature = "fdb")]
+pub(crate) use forward_fc_path;
+
+/// Scoped local dispatch restriction. Does not attest physical continuity.
+pub struct GuardedLaneScope<'a> {
+    active: Option<&'a std::sync::atomic::AtomicUsize>,
+    release: Option<Box<dyn FnOnce() + Send + Sync + 'a>>,
+}
+impl<'a> GuardedLaneScope<'a> {
+    pub(crate) fn new(active: &'a std::sync::atomic::AtomicUsize) -> Self {
+        active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self {
+            active: Some(active),
+            release: None,
+        }
+    }
+
+    pub(crate) fn with_release(
+        active: &'a std::sync::atomic::AtomicUsize,
+        release: impl FnOnce() + Send + Sync + 'a,
+    ) -> Self {
+        let mut scope = Self::new(active);
+        scope.release = Some(Box::new(release));
+        scope
+    }
+}
+impl Drop for GuardedLaneScope<'_> {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+        if let Some(active) = self.active {
+            active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
 pub trait ScsiTransport {
+    /// Optional host-buffer preparation, before the next guarded CDB.
+    #[cfg(feature = "fdb")]
+    fn prepare_write_buffer(&self, _bytes: usize) {}
+
+    /// 等待已绑定设备的路径核验。返回 true 时，调用方须重新核验执行许可。
+    fn wait_for_device_path(&self, _permit_deadline: std::time::Instant) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// WWPN verified at open. A later sysfs failure cannot convert this path to non-FC.
+    fn opened_fc_target(&self) -> Option<u64> {
+        None
+    }
+
+    /// Positive evidence from the verified open. Unknown paths fail closed.
+    fn verified_non_fc(&self) -> bool {
+        false
+    }
+
+    fn has_fc_path(&self) -> bool {
+        self.opened_fc_target().is_some()
+            || self.pr_target_port().is_some()
+            || self.pr_initiator_port().is_some()
+    }
+
+    /// Initiator WWPN, target WWPN and RTPI pinned by a successful FC fence.
+    /// Unfenced probes cannot supply a binding.
+    #[cfg(feature = "fdb")]
+    fn fenced_fc_path(&self) -> Option<(u64, u64, u16)> {
+        None
+    }
+
+    /// FC initiator port of this specific device path, if known.
+    fn pr_initiator_port(&self) -> Option<u64> {
+        None
+    }
+
+    /// FC target port of this specific device path, if known.
+    fn pr_target_port(&self) -> Option<FcTargetPort> {
+        None
+    }
+
     /// 无数据传输的命令。
     fn execute_no_data(&self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult>;
 
@@ -70,6 +188,15 @@ pub trait ScsiTransport {
 
     /// 把 `buf` 写入设备。
     fn execute_write(&self, cdb: &[u8], buf: &[u8], timeout_ms: u32) -> Result<ScsiResult>;
+
+    fn execute_write_with_dispatch(
+        &self,
+        cdb: &[u8],
+        buf: &[u8],
+        timeout_ms: u32,
+    ) -> ScsiWriteDispatch {
+        ScsiWriteDispatch::Dispatched(self.execute_write(cdb, buf, timeout_ms))
+    }
 
     /// 本句柄观察到的状态变化代数；未实现的transport不允许复用可写卷会话。
     /// 必须在错误/UA被重试层消费前更新；修改或定位命令也使旧快照失效。
@@ -87,6 +214,28 @@ pub trait ScsiTransport {
     /// Real SG_IO devices currently provide no such guarantee and keep None.
     fn medium_change_token(&self) -> Option<[u8; 32]> {
         None
+    }
+
+    /// Certify the expected transition of one successfully completed, strictly
+    /// checked medium-mutating CDB, with no extra mutation or session change.
+    /// An implementation must account for the exact command's own mutation;
+    /// opaque token arithmetic outside the transport cannot establish this.
+    /// Unsupported transports return false, including real SG_IO today.
+    fn verify_single_medium_mutation(
+        &self,
+        _opcode: u8,
+        _previous: [u8; 32],
+        _previous_session: u64,
+        _current: [u8; 32],
+        _current_session: u64,
+    ) -> bool {
+        false
+    }
+
+    /// Whether the transport can certify the above transition before issuing
+    /// a shared-record WRITE. Unsupported transports must fail before I/O.
+    fn supports_single_medium_mutation(&self) -> bool {
+        false
     }
 
     /// Opaque evidence for the station containing this I/E element. Equal
@@ -194,6 +343,35 @@ pub trait ScsiTransport {
         None
     }
 
+    /// Identity of the live process-local command lane. Different device
+    /// opens under the same permission must not share this identity. This
+    /// is not an attestation of physical medium or target continuity.
+    fn guarded_handle_id(&self) -> Option<uuid::Uuid> {
+        None
+    }
+
+    /// Establish a new local proof identity before independently checking a
+    /// fresh physical baseline. Never use it to renew previously captured
+    /// evidence. A genuine transport failure or an active invalid lane must
+    /// fail closed; implementations may require a clean new device open.
+    fn qualify_guarded_lane(&self) -> Result<Option<uuid::Uuid>> {
+        let id = self.guarded_handle_id();
+        if self.execution_guard().is_some() && id.is_none() {
+            return Err(TapeError::ReadIntegrity("设备传输不能重新核验执行通道"));
+        }
+        Ok(id)
+    }
+
+    fn pin_guarded_lane(&self, expected: Option<uuid::Uuid>) -> Result<GuardedLaneScope<'_>> {
+        if expected.is_some() || self.guarded_handle_id().is_some() {
+            return Err(TapeError::ReadIntegrity("设备传输不支持固定执行通道"));
+        }
+        Ok(GuardedLaneScope {
+            active: None,
+            release: None,
+        })
+    }
+
     /// Raft round and opaque permission-object identity checked for every CDB.
     /// The identity is compared only while both borrowed objects are alive.
     fn execution_guard(&self) -> Option<(u64, usize)> {
@@ -214,6 +392,44 @@ pub(crate) fn changes_session(cdb: &[u8]) -> bool {
 }
 
 impl ScsiTransport for ScsiDevice {
+    #[cfg(feature = "fdb")]
+    fn prepare_write_buffer(&self, bytes: usize) {
+        ScsiDevice::prepare_write_buffer(self, bytes)
+    }
+
+    fn verified_non_fc(&self) -> bool {
+        self.opened_non_fc
+    }
+    fn opened_fc_target(&self) -> Option<u64> {
+        self.opened_fc_target
+    }
+    fn pr_initiator_port(&self) -> Option<u64> {
+        // Read the SCSI host from the open fd, rather than trusting an sg number.
+        let address = self.scsi_address().ok()?;
+        let (host, _) = address.split_once(':')?;
+        let host: u32 = host.parse().ok()?;
+        let port =
+            std::fs::read_to_string(format!("/sys/class/fc_host/host{host}/port_name")).ok()?;
+        let port = super::inquiry::normalize_fc_target_port(port.trim()).ok()?;
+        u64::from_str_radix(port.strip_prefix("0x")?, 16)
+            .ok()
+            .filter(|port| *port != 0)
+    }
+
+    fn pr_target_port(&self) -> Option<FcTargetPort> {
+        let address = self.scsi_address().ok()?;
+        let root = std::path::Path::new("/sys");
+        let device =
+            std::fs::canonicalize(root.join("class/scsi_device").join(address).join("device"))
+                .ok()?;
+        let port = super::inquiry::fc_target_port_for_device(root, &device).ok()??;
+        let wwpn = u64::from_str_radix(port.strip_prefix("0x")?, 16).ok()?;
+        Some(FcTargetPort {
+            wwpn,
+            relative_id: None,
+        })
+    }
+
     fn session_epoch(&self) -> Option<u64> {
         Some(self.session_epoch_value())
     }

@@ -12,15 +12,15 @@ async fn action(
     if ctx.upload_budget.is_none() {
         return reply(StatusCode::METHOD_NOT_ALLOWED, json!({"error":"read_only"}));
     }
-    if !ctx.routes.contains_key(&serial) {
-        return reply(StatusCode::NOT_FOUND, json!({"error":"带库未配置"}));
-    }
     let pool = if let Some(pool) = pool {
         match inventory::pool_scope(&ctx, &serial, &pool).await {
             Ok(id) => Some(id),
             Err(e) => return *e,
         }
     } else {
+        if let Err(error) = nodes::local_writer_route(&ctx, &serial).await {
+            return error;
+        }
         None
     };
     let (parts, body) = request.into_parts();
@@ -29,6 +29,14 @@ async fn action(
         Err(e) => return e,
     };
     let value = prepared.value();
+    let kind = if kind == "offline" {
+        if value["change"]["patch"]["online"] != false {
+            return invalid("offline 入口必须固定 online=false");
+        }
+        "tape"
+    } else {
+        kind
+    };
     if value["library"] != serial
         || value["change"]["kind"] != kind
         || barcode
@@ -78,23 +86,7 @@ pub(super) async fn offline(
     Path((serial, pool, barcode)): Path<(String, String, String)>,
     request: Request,
 ) -> Response {
-    let (parts, body) = request.into_parts();
-    let prepared = match management::body(Request::new(body)).await {
-        Ok(value) => value,
-        Err(error) => return error,
-    };
-    if prepared.value()["change"]["patch"]["online"] != false {
-        return invalid("offline 入口必须固定 online=false");
-    }
-    action(
-        ctx,
-        serial,
-        Some(pool),
-        Some(barcode),
-        "tape",
-        Request::from_parts(parts, Body::from(prepared.value().to_string())),
-    )
-    .await
+    action(ctx, serial, Some(pool), Some(barcode), "offline", request).await
 }
 
 pub(super) async fn assign(

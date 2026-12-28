@@ -1625,6 +1625,7 @@ dependencies = [
  "env_logger",
  "foundationdb",
  "futures-executor",
+ "futures-util",
  "http-body-util",
  "httpdate",
  "hyper",
@@ -1673,6 +1674,7 @@ dependencies = [
  "sha2",
  "tape-rs",
  "tokio",
+ "toml_edit",
  "uuid",
 ]
 

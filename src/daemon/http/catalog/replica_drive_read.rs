@@ -51,7 +51,7 @@ pub(super) async fn read(
         if !drives.iter().any(|drive| drive.library == selection.serial) {
             continue;
         }
-        let Some(&route) = ctx.routes.get(&selection.serial) else {
+        let Some(route) = ctx.route(&selection.serial) else {
             continue;
         };
         if ctx
@@ -180,6 +180,7 @@ impl<F: Fn(Uuid) -> String> ReadRequest<'_, F> {
             }
             let response = read_loaded_content(
                 drive.context.clone(),
+                drive.read_control.as_ref(),
                 owner,
                 LoadedRead::Replica(Box::new(selection)),
                 self.range.map(str::to_owned),

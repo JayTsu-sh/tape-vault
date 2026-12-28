@@ -17,6 +17,17 @@ pub enum TapeError {
         sense: Option<Box<crate::scsi::sense::SenseInfo>>,
     },
 
+    /// An invalid signed SG residual must never become a successful WRITE.
+    #[error(
+        "SCSI write returned invalid residual: status={status:#04x}, requested={requested}, resid={residual}, sense={sense:?}"
+    )]
+    ScsiWriteResidual {
+        status: u8,
+        requested: u32,
+        residual: i32,
+        sense: Box<crate::scsi::sense::SenseInfo>,
+    },
+
     /// SCSI status 0x18: 另一个 initiator 持有 Persistent Reservation。
     /// 排查：`sg_persist --in -r /dev/sgX` 看 reservation holder key。
     #[error(
@@ -24,6 +35,15 @@ pub enum TapeError {
              (run `sg_persist --in -r {device}` to see holder key, then coordinate release)"
     )]
     ReservationConflict { device: String },
+
+    /// A read failed while rechecking an already scoped and unambiguous FC path.
+    #[error("设备 {device} {command} 暂不可用：{source}")]
+    ScopedInquiryUnavailable {
+        device: String,
+        command: &'static str,
+        #[source]
+        source: Box<TapeError>,
+    },
 
     /// 持有者自检失败：设备报告的预留持有者不是本轮的键。必须停止，不得自动恢复预留。
     #[error("执行资格已失去 ({device}): {detail}")]
@@ -111,6 +131,9 @@ pub enum TapeError {
     #[error("Catalog error: {0}")]
     Catalog(String),
 
+    #[error("带库纳管正在等待续跑")]
+    OnboardPaused,
+
     /// A clean, same-UUID medium changed outside the catalog, without owned
     /// work that could explain it. Keep management reachable; do not adopt it.
     #[error(
@@ -147,6 +170,7 @@ impl TapeError {
     pub fn sense_info(&self) -> Option<&crate::scsi::sense::SenseInfo> {
         match self {
             Self::ScsiCommand { sense, .. } => sense.as_deref(),
+            Self::ScsiWriteResidual { sense, .. } => Some(sense.as_ref()),
             Self::CommitFailed { source, .. } => source.sense_info(),
             _ => None,
         }

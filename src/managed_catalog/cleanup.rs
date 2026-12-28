@@ -506,11 +506,11 @@ pub(super) mod tests {
             }
         );
         let reopened = ManagedCatalog::open(Some(cluster_file)).unwrap();
-        // 103 copy/head/op/file node/child groups, 1001 directories, root,
-        // request windows and the explicitly inserted proof/progress rows.
+        // PurgeProgress counts the same namespace rows counted and checked
+        // above; removal of reverse volume indexes is outside this count.
         assert_eq!(
             first_page.removed + finish(&reopened, namespace).await,
-            103 * 5 + 1001 * 2 + 3 + 4 + quota_rows
+            observed_rows
         );
         assert_eq!(finish(&reopened, namespace).await, 0);
         assert_eq!(

@@ -40,13 +40,106 @@ pub struct ElementAddressMap {
 }
 
 impl ElementAddressMap {
-    pub(crate) fn shared_ie_addresses(&self) -> Option<std::collections::BTreeSet<u16>> {
-        if self.ie_count > 256 {
+    pub(crate) const MAX_SHARED_IE_SLOTS: usize = 256;
+
+    pub(crate) fn validate_ranges(&self) -> Result<(), &'static str> {
+        let mut ranges = [
+            (self.transport_start, self.transport_count),
+            (self.storage_start, self.storage_count),
+            (self.ie_start, self.ie_count),
+            (self.dt_start, self.dt_count),
+        ];
+        ranges.sort_unstable();
+        let mut end = 0;
+        for (start, count) in ranges {
+            if count == 0 {
+                continue;
+            }
+            let start = u32::from(start);
+            let next = start + u32::from(count);
+            if next > u32::from(u16::MAX) + 1 {
+                return Err("搬带地址map超过16位地址空间");
+            }
+            if start < end {
+                return Err("搬带地址map元素空间重叠");
+            }
+            end = next;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn contains(&self, kind: ElementType, address: u16) -> bool {
+        let (start, count) = match kind {
+            ElementType::Transport => (self.transport_start, self.transport_count),
+            ElementType::Storage => (self.storage_start, self.storage_count),
+            ElementType::ImportExport => (self.ie_start, self.ie_count),
+            ElementType::DataTransfer => (self.dt_start, self.dt_count),
+        };
+        address
+            .checked_sub(start)
+            .is_some_and(|offset| offset < count)
+    }
+
+    pub(crate) fn resource_count(&self) -> usize {
+        usize::from(self.storage_count) + usize::from(self.ie_count) + usize::from(self.dt_count)
+    }
+
+    pub(crate) fn shared_ie_addresses(
+        &self,
+    ) -> Result<std::collections::BTreeSet<u16>, &'static str> {
+        if usize::from(self.ie_count) > Self::MAX_SHARED_IE_SLOTS {
+            return Err("共享 I/E 每个物理库最多支持 256 个槽，无法登记完整布局");
+        }
+        self.validate_ranges()
+            .map_err(|_| "共享 I/E 地址范围无效")?;
+        (0..self.ie_count)
+            .map(|offset| {
+                self.ie_start
+                    .checked_add(offset)
+                    .ok_or("共享 I/E 地址范围无效")
+            })
+            .collect()
+    }
+}
+
+/// DTE 的 DVCID 扩展，保留编码、标识类型和完整原始标识。
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct DriveIdentifier {
+    pub code_set: u8,
+    pub identifier_type: u8,
+    pub raw: Vec<u8>,
+}
+
+impl DriveIdentifier {
+    pub(crate) fn t10_model(&self) -> Option<(&str, &str)> {
+        self.serial()?;
+        if self.identifier_type != 1 {
             return None;
         }
-        (0..self.ie_count)
-            .map(|offset| self.ie_start.checked_add(offset))
-            .collect()
+        let raw = std::str::from_utf8(&self.raw).ok()?;
+        Some((raw.get(..8)?.trim(), raw.get(8..24)?.trim()))
+    }
+
+    fn serial(&self) -> Option<&str> {
+        if !matches!(self.code_set, 2 | 3) {
+            return None;
+        }
+        let raw = std::str::from_utf8(&self.raw).ok()?;
+        let serial = match self.identifier_type {
+            // 设备定义的 VTL 标识直接返回完整序列号。
+            0 => raw,
+            // IBM SC27-4641 的 DTE T10 ID 是 8 字节厂商、16 字节型号及序列号。
+            1 if raw.get(..8) == Some("IBM     ") => {
+                let product = raw.get(8..24)?.trim_end_matches(' ');
+                if product.is_empty() || !product.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+                    return None;
+                }
+                raw.get(24..)?
+            }
+            _ => return None,
+        }
+        .trim_matches(['\0', ' ']);
+        (!serial.is_empty() && serial.bytes().all(|b| (0x20..=0x7e).contains(&b))).then_some(serial)
     }
 }
 
@@ -78,16 +171,19 @@ pub struct ElementStatus {
     pub volume_tag: Option<String>,
     /// 源 element 地址（如果介质被移入）
     pub source_address: Option<u16>,
-    /// DTE 元素返回的 device identifier（DVCID 位启用时），通常是驱动器序列号。
+    /// DVCID 的原始文本展示值。
     pub drive_id: Option<String>,
+    pub drive_identifier: Option<DriveIdentifier>,
 }
 
 impl ElementStatus {
-    /// DVCID may contain fixed vendor/model fields before the VPD 0x80 serial.
-    /// Compare the complete final token, never a substring of another serial.
+    pub(crate) fn confirmed_empty(&self) -> bool {
+        !self.full && !self.exception && !self.disabled
+    }
+    /// 提取可核验的完整 VPD 0x80 序列号。
     pub fn drive_serial(&self) -> Option<&str> {
         (self.element_type == ElementType::DataTransfer)
-            .then(|| self.drive_id.as_deref()?.split_whitespace().last())
+            .then(|| self.drive_identifier.as_ref()?.serial())
             .flatten()
     }
 
@@ -132,7 +228,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dvcid_serial_is_the_complete_last_token_of_a_drive() {
+    fn dvcid_serial_uses_the_complete_identifier_or_ibm_serial_field() {
         let mut row = ElementStatus {
             address: 1,
             element_type: ElementType::DataTransfer,
@@ -149,19 +245,26 @@ mod tests {
             volume_tag: None,
             source_address: None,
             drive_id: None,
+            drive_identifier: None,
         };
-        for (id, expected) in [
-            (None, None),
-            (Some(""), None),
-            (Some("   "), None),
-            (Some("117018605B"), Some("117018605B")),
+        for (identifier_type, raw, expected) in [
+            (0, "", None),
+            (0, "   ", None),
+            (0, "117018605B", Some("117018605B")),
+            (0, "RACK 001", Some("RACK 001")),
             (
-                Some("IBM     ULT3580-TD8     117018605B  "),
+                1,
+                "IBM     ULT3580-TD8     117018605B  ",
                 Some("117018605B"),
             ),
-            (Some("IBM 117018605B 117018605BX"), Some("117018605BX")),
+            (1, "IBM ULT3580-TD8 117018605B", None),
+            (3, "117018605B", None),
         ] {
-            row.drive_id = id.map(str::to_owned);
+            row.drive_identifier = Some(DriveIdentifier {
+                code_set: 2,
+                identifier_type,
+                raw: raw.as_bytes().into(),
+            });
             assert_eq!(row.drive_serial(), expected);
         }
         row.element_type = ElementType::Storage;

@@ -335,6 +335,7 @@ async fn resolve_move_source(
     barcode: &str,
     requested: &PrepareMoveBatch,
     logical_filter: Option<Uuid>,
+    history_check: history::CheckMode,
 ) -> Result<Option<ResolvedSource>> {
     let (tr, ns, serial) = inventory.scope();
     let layout = layout_at(tr, serial).await?;
@@ -448,15 +449,24 @@ async fn resolve_move_source(
     let Some(layout) = layout else {
         return Ok(Some(reject("no_authorized_shared_slot")));
     };
-    if original.is_none()
-        && requested.location == "ieslot"
-        && !history::export_source_matches(tr, ns, serial, barcode, logical, placement.address)
-            .await?
-    {
-        return Ok(Some(reject("home_conflict")));
+    if original.is_none() && requested.location == "ieslot" {
+        match history::export_source_matches(tr, ns, serial, barcode, logical, placement.address)
+            .await
+            .map_err(|error| history_check.classify(error))
+        {
+            Ok(true) => {}
+            Ok(false) => return Ok(Some(reject("home_conflict"))),
+            Err(error) if matches!(error.domain(), CatalogError::DamagedHistory(_)) => {
+                return Ok(Some(reject("damaged_history")));
+            }
+            Err(error) => return Err(error),
+        }
     }
     let identity_revision = if robot_only || placement.identity.is_some() {
-        match history::check_robot_identity(tr, serial, barcode, placement.identity, false).await {
+        match history::check_robot_identity(tr, serial, barcode, placement.identity, false)
+            .await
+            .map_err(|error| history_check.classify(error))
+        {
             Ok(revision) => revision,
             Err(error)
                 if matches!(
@@ -465,6 +475,9 @@ async fn resolve_move_source(
                 ) =>
             {
                 return Ok(Some(reject("identity_unverified")));
+            }
+            Err(error) if matches!(error.domain(), CatalogError::DamagedHistory(_)) => {
+                return Ok(Some(reject("damaged_history")));
             }
             Err(error) => return Err(error),
         }
@@ -482,7 +495,10 @@ async fn resolve_move_source(
         {
             return Ok(Some(reject("original_handoff_unavailable")));
         }
-        match history::intake_home(tr, ns, serial, barcode, logical).await {
+        match history::intake_home(tr, ns, serial, barcode, logical)
+            .await
+            .map_err(|error| history_check.classify(error))
+        {
             Ok(Some((address, map))) if address == home && map == plan.map => {}
             Ok(_) => return Ok(Some(reject("original_handoff_unavailable"))),
             Err(err)
@@ -492,6 +508,9 @@ async fn resolve_move_source(
                 ) =>
             {
                 return Ok(Some(reject("home_conflict")));
+            }
+            Err(err) if matches!(err.domain(), CatalogError::DamagedHistory(_)) => {
+                return Ok(Some(reject("damaged_history")));
             }
             Err(err) => return Err(err),
         }
@@ -510,11 +529,15 @@ async fn resolve_move_source(
             assignment.as_ref(),
         )
         .await
+        .map_err(|error| history_check.classify(error))
         {
             Ok(Some(_)) => {}
             Ok(None) => return Ok(Some(reject("home_unverified"))),
             Err(error) if matches!(error.domain(), CatalogError::HomeConflict) => {
                 return Ok(Some(reject("home_conflict")));
+            }
+            Err(error) if matches!(error.domain(), CatalogError::DamagedHistory(_)) => {
+                return Ok(Some(reject("damaged_history")));
             }
             Err(error) => return Err(error),
         }
@@ -582,7 +605,14 @@ async fn resolve_return(
         )));
     }
     if layout_at(tr, serial).await?.is_some_and(|l| l.robot_only) {
-        return resolve_move_source(inventory, barcode, request, logical_filter).await;
+        return resolve_move_source(
+            inventory,
+            barcode,
+            request,
+            logical_filter,
+            history::CheckMode::Admission,
+        )
+        .await;
     }
     if let Err(error) =
         intake::waiting::require_free(tr, serial, record.binding.plan.destination.address).await
@@ -611,7 +641,7 @@ async fn resolve_return(
         request.management_domain,
         principal,
         barcode,
-        intake::SourceRequest::Batch(&original),
+        intake::SourceRequest::Batch(&original, history::CheckMode::Admission),
     )
     .await
     {
@@ -619,7 +649,9 @@ async fn resolve_return(
         Err(error)
             if matches!(
                 error.domain(),
-                CatalogError::IntakeLibraryMismatch | CatalogError::HomeConflict
+                CatalogError::IntakeLibraryMismatch
+                    | CatalogError::HomeConflict
+                    | CatalogError::DamagedHistory(_)
             ) =>
         {
             let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
@@ -628,9 +660,14 @@ async fn resolve_return(
             {
                 return Ok(Some(rejection));
             }
+            let reason = if matches!(error.domain(), CatalogError::DamagedHistory(_)) {
+                "damaged_history"
+            } else {
+                "home_conflict"
+            };
             return Ok(Some(ResolvedSource::rejected_with_pool(
                 Some(scope),
-                "home_conflict",
+                reason,
                 assignment.map(|a| a.pool_id),
             )));
         }
@@ -704,6 +741,9 @@ async fn resolve(
     if request.library.is_some() && explicit_serial.is_none() && logical_filter.is_none() {
         return Err(CatalogError::Invalid("带库范围无效"));
     }
+    if explicit_serial.is_none() || uuid.is_some() {
+        ManagedCatalog::require_complete_managed_routes_at(tr, routes).await?;
+    }
     let mut candidates = Vec::new();
     for (serial, &route) in routes {
         if uuid.is_none() && explicit_serial.is_some_and(|target| target != serial) {
@@ -738,11 +778,25 @@ async fn resolve(
             let mut found =
                 resolve_return(inventory, barcode, principal, request, logical_filter).await?;
             if found.is_none() {
-                found = drive_return::resolve(inventory, barcode, request, logical_filter, None)
-                    .await?;
+                found = drive_return::resolve(
+                    inventory,
+                    barcode,
+                    request,
+                    logical_filter,
+                    None,
+                    history::CheckMode::Admission,
+                )
+                .await?;
             }
             if found.is_none() {
-                found = resolve_move_source(inventory, barcode, request, logical_filter).await?;
+                found = resolve_move_source(
+                    inventory,
+                    barcode,
+                    request,
+                    logical_filter,
+                    history::CheckMode::Admission,
+                )
+                .await?;
             }
             if let Some(item) = found {
                 matches.push(item);
@@ -961,6 +1015,7 @@ fn queued_drive_failure_preserves_rejection_reason() {
     for reason in [
         "identity_unverified",
         "identity_revision_changed",
+        "queue_deadline_exceeded",
         "home_unverified",
         "home_conflict",
         "tape_blacklisted",
@@ -1009,8 +1064,10 @@ fn project_drive_return(item: &mut Value, task: &Value) {
             item["reason"] = if task["execution"]["cancel_requested"] == true {
                 json!("original_drive_mount_ended")
             } else if let Some(reason) = task["result"]["reason"].as_str().filter(|reason| {
-                matches!(*reason, "identity_unverified" | "identity_revision_changed")
-                    || moves::home_hold(reason)
+                matches!(
+                    *reason,
+                    "identity_unverified" | "identity_revision_changed" | "queue_deadline_exceeded"
+                ) || moves::home_hold(reason)
             }) {
                 json!(reason)
             } else {
@@ -1389,10 +1446,11 @@ pub(super) async fn queued_returns(
 ) -> Result<BTreeMap<(u16, Uuid), Uuid>> {
     let mut returns = BTreeMap::new();
     let prefix = physical_key(serial, b'q', &[]);
-    for (_, raw) in read_page(tr, &prefix, None, MAX_WAITING_ITEMS, false)
-        .await?
-        .items
-    {
+    let page = read_page(tr, &prefix, None, MAX_WAITING_ITEMS, false).await?;
+    if page.next.is_some() {
+        return Err(CatalogError::Corrupt("共享 MOVE 等待队列超过上限"));
+    }
+    for (_, raw) in page.items {
         let queued: QueuedItem =
             serde_json::from_slice(&raw).map_err(|_| CatalogError::Corrupt("MOVE 等待索引无效"))?;
         if let Some(key) = queued.handoff {
@@ -1400,6 +1458,87 @@ pub(super) async fn queued_returns(
         }
     }
     Ok(returns)
+}
+
+// Admission needs complete, validated conflict evidence. Unlike the
+// scheduler, it cannot skip an unprovable record in the same physical library.
+async fn strict_return_sources(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    domain: Uuid,
+) -> Result<BTreeSet<u16>> {
+    let page = read_page(
+        tr,
+        &physical_key(serial, b'q', &[]),
+        None,
+        MAX_WAITING_ITEMS,
+        false,
+    )
+    .await?;
+    if page.next.is_some() {
+        return Err(CatalogError::Corrupt("共享 MOVE 等待队列超过上限"));
+    }
+    prove_return_sources(tr, ns, serial, domain, &page.items).await
+}
+
+async fn prove_return_sources(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    domain: Uuid,
+    rows: &[(Vec<u8>, Vec<u8>)],
+) -> Result<BTreeSet<u16>> {
+    let checks = futures_util::future::join_all(rows.iter().map(|(key, raw)| async {
+        let (item, _, _) = dispatch::validated_waiter(tr, ns, serial, domain, key, raw).await?;
+        Ok::<_, CatalogError>(item.handoff.map(|(address, _)| address))
+    }))
+    .await;
+    let mut sources = BTreeSet::new();
+    let mut unprovable = None;
+    for check in checks {
+        match check {
+            Ok(Some(address)) => {
+                sources.insert(address);
+            }
+            Ok(None) => {}
+            Err(error)
+                if matches!(
+                    error.domain(),
+                    CatalogError::Corrupt(_) | CatalogError::Incomplete
+                ) =>
+            {
+                unprovable.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    match unprovable {
+        Some(error) => Err(error),
+        None => Ok(sources),
+    }
+}
+
+pub(super) async fn require_batch_return_source_free(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    domain: Uuid,
+    address: u16,
+) -> Result<()> {
+    match strict_return_sources(tr, ns, serial, domain).await {
+        Ok(sources) if !sources.contains(&address) => Ok(()),
+        Ok(_) => Err(CatalogError::PoolBusy),
+        Err(error)
+            if matches!(
+                error.domain(),
+                CatalogError::Corrupt(_) | CatalogError::Incomplete
+            ) =>
+        {
+            Err(CatalogError::PoolBusy)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn queue_key(serial: &str, order: u64) -> Vec<u8> {
@@ -1438,16 +1577,109 @@ pub(super) fn batch_operation_key(serial: &str, operation: Uuid) -> Vec<u8> {
     physical_key(serial, 0x1b, operation.as_bytes())
 }
 
-async fn queue_item(
+struct Submission<'a> {
+    return_libraries: BTreeSet<&'a str>,
+    // None means that this library cannot prove its waiting source claims.
+    claimed: BTreeMap<&'a str, Option<BTreeSet<u16>>>,
+}
+
+impl<'a> Submission<'a> {
+    fn new(prepared: &'a PreparedBatch) -> Self {
+        let return_libraries = prepared
+            .items
+            .iter()
+            .filter(|item| {
+                let resolution = &item.resolution;
+                resolution.inbound.is_some()
+                    || resolution
+                        .source
+                        .as_ref()
+                        .is_some_and(|source| source.returning.is_some())
+            })
+            .filter_map(|item| {
+                item.resolution
+                    .scope
+                    .as_ref()
+                    .map(|scope| scope.library_serial.as_str())
+            })
+            .collect();
+        Self {
+            return_libraries,
+            claimed: BTreeMap::new(),
+        }
+    }
+
+    // Initialize before the first queue mutation for this library, so that
+    // every row being validated has a durable parent from an earlier batch.
+    async fn initialize(
+        &mut self,
+        tr: &Transaction,
+        ns: Uuid,
+        serial: &'a str,
+        domain: Uuid,
+        rows: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<()> {
+        if self.return_libraries.contains(serial) && !self.claimed.contains_key(serial) {
+            let sources = match prove_return_sources(tr, ns, serial, domain, rows).await {
+                Ok(sources) => Some(sources),
+                Err(error)
+                    if matches!(
+                        error.domain(),
+                        CatalogError::Corrupt(_) | CatalogError::Incomplete
+                    ) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            self.claimed.insert(serial, sources);
+        }
+        Ok(())
+    }
+}
+
+async fn queue_item<'a>(
     tr: &Transaction,
-    serial: &str,
+    ns: Uuid,
+    serial: &'a str,
     item: &QueuedItem,
     target: Option<u16>,
+    submission: &mut Submission<'a>,
 ) -> Result<BatchItemResult> {
     let prefix = physical_key(serial, b'q', &[]);
     let current = read_page(tr, &prefix, None, MAX_WAITING_ITEMS, false).await?;
     if current.items.len() >= MAX_WAITING_ITEMS {
         return Ok(BatchItemResult::reject("waiting_queue_full"));
+    }
+    submission
+        .initialize(tr, ns, serial, item.domain, &current.items)
+        .await?;
+    if let Some((address, _)) = item.handoff {
+        if submission
+            .claimed
+            .get(serial)
+            .and_then(Option::as_ref)
+            .is_none_or(|sources| sources.contains(&address))
+        {
+            return Ok(BatchItemResult::reject("source_busy"));
+        }
+        if let Err(error) = intake::waiting::require_free(tr, serial, address).await {
+            if matches!(error.domain(), CatalogError::PoolBusy) {
+                return Ok(BatchItemResult::reject("source_busy"));
+            }
+            return Err(error);
+        }
+        if intake::pending_at(tr, ns, serial)
+            .await?
+            .is_some_and(|task| task.plan.source.address == address)
+            || dispatch::dispatch_at(tr, ns, serial)
+                .await?
+                .is_some_and(|gate| {
+                    gate.returning.is_some() && gate.binding.plan.destination.address == address
+                })
+        {
+            return Ok(BatchItemResult::reject("source_busy"));
+        }
     }
     let operation = batch_operation_key(serial, item.item);
     if tr.get(&operation, false).await?.is_some()
@@ -1468,6 +1700,14 @@ async fn queue_item(
         .ok_or(CatalogError::Corrupt("共享出库等槽顺序超限"))?;
     tr.set(&sequence, &order.to_be_bytes());
     write(tr, &queue_key(serial, order), item)?;
+    if let Some((address, _)) = item.handoff {
+        submission
+            .claimed
+            .get_mut(serial)
+            .and_then(Option::as_mut)
+            .ok_or(CatalogError::Corrupt("共享收回来源证明缺失"))?
+            .insert(address);
+    }
     Ok(BatchItemResult {
         state: BatchItemState::WaitingResource,
         reason: None,
@@ -1501,13 +1741,14 @@ async fn already_there(
     })
 }
 
-async fn accept_item(
+async fn accept_item<'a>(
     tr: &Transaction,
     routes: &BTreeMap<String, ActiveLibraryRoute>,
-    prepared: &PreparedBatch,
+    prepared: &'a PreparedBatch,
     index: usize,
     proofs: &BTreeMap<String, Uuid>,
     now: i64,
+    submission: &mut Submission<'a>,
 ) -> Result<BatchItemResult> {
     let original = &prepared.items[index];
     let barcode = &prepared.request.barcodes[index];
@@ -1541,7 +1782,8 @@ async fn accept_item(
         {
             return Ok(BatchItemResult::reject("original_handoff_unavailable"));
         }
-        let reason = match inbound_change_reason(tr, ns, task).await {
+        let reason = match inbound_change_reason(tr, ns, task, history::CheckMode::Admission).await
+        {
             Err(error) if matches!(error.domain(), CatalogError::LogicalInventoryBlocked(_)) => {
                 Some("logical_inventory_blocked")
             }
@@ -1562,9 +1804,11 @@ async fn accept_item(
         };
         return queue_item(
             tr,
+            ns,
             serial,
             &queued,
             (!task.select_on_dispatch).then_some(task.plan.destination.address),
+            submission,
         )
         .await;
     }
@@ -1583,7 +1827,16 @@ async fn accept_item(
             .copied()
             .ok_or(CatalogError::Incomplete)?;
         let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
-        match drive_return::check_binding(tr, ns, serial, &prepared.request, path).await? {
+        match drive_return::check_binding(
+            tr,
+            ns,
+            serial,
+            &prepared.request,
+            path,
+            history::CheckMode::Admission,
+        )
+        .await?
+        {
             drive_return::BindingCheck::Current => {}
             drive_return::BindingCheck::Missing => {
                 return Ok(BatchItemResult::reject("source_unverified"));
@@ -1599,7 +1852,15 @@ async fn accept_item(
             batch: prepared.batch_id,
             item: original.item_id,
         };
-        let result = queue_item(tr, serial, &queued, Some(path.plan.destination.address)).await?;
+        let result = queue_item(
+            tr,
+            ns,
+            serial,
+            &queued,
+            Some(path.plan.destination.address),
+            submission,
+        )
+        .await?;
         if result.state == BatchItemState::WaitingResource {
             path.bind_mount(tr, serial).await?;
         }
@@ -1632,10 +1893,13 @@ async fn accept_item(
         barcode,
         &prepared.request,
         scope.logical_library,
+        history::CheckMode::Admission,
     )
     .await?;
-    if fresh.as_ref().and_then(|item| item.reason.as_deref()) == Some("home_unverified") {
-        return Ok(BatchItemResult::reject("home_unverified"));
+    if let Some(reason @ ("home_unverified" | "damaged_history")) =
+        fresh.as_ref().and_then(|item| item.reason.as_deref())
+    {
+        return Ok(BatchItemResult::reject(reason));
     }
     if let Some(reason) = source_change_reason(fresh.as_ref(), source) {
         return Ok(BatchItemResult::reject(reason.code()));
@@ -1655,7 +1919,7 @@ async fn accept_item(
         batch: prepared.batch_id,
         item: original.item_id,
     };
-    queue_item(tr, serial, &queued, None).await
+    queue_item(tr, ns, serial, &queued, None, submission).await
 }
 
 impl ManagedCatalog {
@@ -1700,9 +1964,19 @@ impl ManagedCatalog {
                             }
                             let now = chrono::Utc::now().timestamp();
                             let mut items = Vec::with_capacity(prepared.items.len());
+                            let mut submission = Submission::new(&prepared);
                             for index in 0..prepared.items.len() {
                                 items.push(
-                                    accept_item(&tr, routes, &prepared, index, proofs, now).await?,
+                                    accept_item(
+                                        &tr,
+                                        routes,
+                                        &prepared,
+                                        index,
+                                        proofs,
+                                        now,
+                                        &mut submission,
+                                    )
+                                    .await?,
                                 );
                             }
                             let batch = AcceptedBatch {
@@ -1826,13 +2100,14 @@ impl ManagedCatalog {
                                         result.reason = Some("cancel_requested".into());
                                     } else if let (Some(path), Some(scope)) =
                                         (&original.resolution.drive, &original.resolution.scope)
-                                        && drive_return::cancel(
+                                        && let Some(settled) = drive_return::cancel(
                                             &tr,
                                             &scope.library_serial,
                                             path,
                                             original.item_id,
                                         )
                                         .await?
+                                        && settled["status"] == "cancelled"
                                     {
                                         result.state = BatchItemState::Cancelled;
                                     }
@@ -1886,6 +2161,7 @@ async fn inbound_change_reason(
     tr: &Transaction,
     ns: Uuid,
     task: &intake::IntakeTask,
+    history_check: history::CheckMode,
 ) -> Result<Option<&'static str>> {
     if intake::waiting::snapshot(tr, ns, &task.scope.library_serial, task.plan.source.address)
         .await?
@@ -1900,7 +2176,7 @@ async fn inbound_change_reason(
         task.domain,
         task.principal,
         &task.plan.barcode,
-        intake::SourceRequest::Batch(&task.request),
+        intake::SourceRequest::Batch(&task.request, history_check),
     )
     .await
     {
@@ -1912,6 +2188,9 @@ async fn inbound_change_reason(
             ) =>
         {
             Ok(Some("home_conflict"))
+        }
+        Err(error) if matches!(error.domain(), CatalogError::DamagedHistory(_)) => {
+            Ok(Some("damaged_history"))
         }
         Err(error) if matches!(error.domain(), CatalogError::Invalid(_)) => {
             Ok(Some("original_handoff_ended"))
@@ -1979,6 +2258,48 @@ enum WaiterCheck {
 
 // Live and published source conflicts settle the same original queued
 // child, both indexes and the parent. A running child has no queue index.
+fn validate_waiter_binding(
+    ns: Uuid,
+    serial: &str,
+    queue: &[u8],
+    idx: &QueuedItem,
+    batch: &AcceptedBatch,
+    pos: usize,
+) -> Result<()> {
+    let item = &batch.items[pos];
+    let resolution = &batch.prepared.items[pos].resolution;
+    let bound = match (&resolution.source, &resolution.inbound, &resolution.drive) {
+        (Some(source), None, None) => {
+            source.namespace == ns
+                && idx.handoff
+                    == source
+                        .returning
+                        .map(|(id, _)| (source.placement.address, id))
+        }
+        (None, Some(task), None) => {
+            task.namespace == ns && idx.handoff == Some((task.plan.source.address, task.deposit))
+        }
+        (None, None, Some(path)) => path.namespace == ns && idx.handoff.is_none(),
+        _ => false,
+    };
+    if !bound
+        || batch.prepared.request.barcodes.len() != batch.prepared.items.len()
+        || batch.items.len() != batch.prepared.items.len()
+        || item
+            .queue_order
+            .is_none_or(|n| queue_key(serial, n) != queue)
+        || resolution
+            .scope
+            .as_ref()
+            .is_none_or(|s| s.library_serial != serial)
+        || !(item.state == BatchItemState::WaitingResource
+            || (item.state == BatchItemState::Dispatching && resolution.drive.is_some()))
+    {
+        return Err(CatalogError::Corrupt("等待队列与原任务不符"));
+    }
+    Ok(())
+}
+
 async fn reconcile_waiter(
     tr: &Transaction,
     ns: Uuid,
@@ -1989,11 +2310,12 @@ async fn reconcile_waiter(
     check: WaiterCheck,
 ) -> Result<()> {
     let (key, mut batch, pos) = dispatch::indexed(tr, idx).await?;
+    validate_waiter_binding(ns, serial, &queue, idx, &batch, pos)?;
     let item = &mut batch.items[pos];
     // A second return may have finished this mount while
     // the first child was backing off. The physical index
     // exists only until the child acquires the gate.
-    let reason = if now >= batch.queue_deadline {
+    let mut reason = if now >= batch.queue_deadline {
         "queue_deadline_exceeded"
     } else if item.state == BatchItemState::Dispatching
         && let Some(path) = &batch.prepared.items[pos].resolution.drive
@@ -2006,17 +2328,6 @@ async fn reconcile_waiter(
     } else {
         return Ok(());
     };
-    if item
-        .queue_order
-        .is_none_or(|n| queue_key(serial, n) != queue)
-        || batch.prepared.items[pos]
-            .resolution
-            .scope
-            .as_ref()
-            .is_none_or(|s| s.library_serial != serial)
-    {
-        return Err(CatalogError::Corrupt("等待队列与原任务不符"));
-    }
     require_management_domain(tr, idx.domain).await?;
     if item.state == BatchItemState::Dispatching {
         let path = batch.prepared.items[pos]
@@ -2024,11 +2335,12 @@ async fn reconcile_waiter(
             .drive
             .as_ref()
             .ok_or(CatalogError::Corrupt("排队归槽缺少原驱动器路径"))?;
-        if !drive_return::cancel(tr, serial, path, idx.item).await? {
-            return Err(CatalogError::Corrupt("排队归槽子任务不在等待队列"));
+        let settled = drive_return::cancel(tr, serial, path, idx.item)
+            .await?
+            .ok_or(CatalogError::Corrupt("排队归槽子任务不在等待队列"))?;
+        if settled["result"]["reason"] == "queue_deadline_exceeded" {
+            reason = "queue_deadline_exceeded";
         }
-    } else if item.state != BatchItemState::WaitingResource {
-        return Err(CatalogError::Corrupt("等待队列与原任务状态不符"));
     }
     *item = BatchItemResult::reject(reason);
     write(tr, &key, &batch)?;
@@ -2036,66 +2348,172 @@ async fn reconcile_waiter(
     Ok(())
 }
 
+async fn require_expiry_admission(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    claim: DeviceClaim,
+    domain: Uuid,
+) -> Result<bool> {
+    require_management_domain(tr, domain).await?;
+    if let Err(error) = handoff::drive::require_admitting(tr, ns, serial).await {
+        return if matches!(error.domain(), CatalogError::OwnerFenced) {
+            Ok(false)
+        } else {
+            Err(error)
+        };
+    }
+    rescan::require_changer_inflight_at(tr, ns, serial, claim).await?;
+    Ok(true)
+}
+
+async fn expire_waiter_row(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    domain: Uuid,
+    intake: bool,
+    now: i64,
+    (key, raw): (Vec<u8>, &[u8]),
+) -> Result<()> {
+    if intake {
+        return intake::waiting::expire_row(tr, ns, serial, domain, now, &key, raw).await;
+    }
+    let idx: QueuedItem =
+        serde_json::from_slice(raw).map_err(|_| CatalogError::Corrupt("归槽队列索引无效"))?;
+    if idx.domain != domain {
+        return Err(CatalogError::Corrupt("批次等待项的管理域不符"));
+    }
+    reconcile_waiter(tr, ns, serial, key, &idx, now, WaiterCheck::Inventory).await
+}
+
+// Only row-level errors are wrapped for rollback. A failed owner/domain check
+// or a transient database error must stop the sweep, not advance its cursor.
+fn corrupt_expiry_row(error: &CatalogError) -> bool {
+    matches!(error, CatalogError::Fdb(FdbBindingError::CustomError(_)))
+        && matches!(
+            error.domain(),
+            CatalogError::Corrupt(_) | CatalogError::Incomplete
+        )
+}
+
 impl ManagedCatalog {
-    // No admission or gate transfer here. A stuck device command must not
-    // extend a waiting claim or cause a queued return to start.
+    // Separate transactions and cursors per waiting index. In the normal case
+    // commit the bounded page together. If a corrupt row aborts that page,
+    // retry each current row in its own transaction, never commit partial
+    // mutations from a failed row, and leave its original bytes untouched.
     pub(crate) async fn expire_ie_waiters(
         &self,
         route: ActiveLibraryRoute,
         serial: &str,
         claim: DeviceClaim,
-    ) -> Result<()> {
+        domain: Uuid,
+        intake: bool,
+        after: Option<&[u8]>,
+    ) -> Result<(Option<Vec<u8>>, usize)> {
+        const LIMIT: usize = 16;
         let now = chrono::Utc::now().timestamp();
-        self.db
-            .run(|tr, _| async move {
-                requests::retry_result(
-                    async {
-                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
-                        let prefix = physical_key(serial, b'q', &[]);
-                        let mut waiting = intake::waiting::ordered(&tr, ns, serial).await?;
-                        let page = read_page(&tr, &prefix, None, MAX_WAITING_ITEMS, false).await?;
-                        if waiting.is_empty() && page.items.is_empty() {
-                            return Ok(());
+        let prefix = physical_key(serial, if intake { 0x04 } else { b'q' }, &[]);
+        let page_result = self
+            .db
+            .run(|tr, _| {
+                let prefix = &prefix;
+                async move {
+                    requests::retry_result(
+                        async {
+                            let ns =
+                                routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                            let page = read_page(&tr, prefix, after, LIMIT, false).await?;
+                            if page.items.is_empty()
+                                || !require_expiry_admission(&tr, ns, serial, claim, domain).await?
+                            {
+                                return Ok(None);
+                            }
+                            for (key, raw) in page.items {
+                                expire_waiter_row(
+                                    &tr,
+                                    ns,
+                                    serial,
+                                    domain,
+                                    intake,
+                                    now,
+                                    (key, &raw),
+                                )
+                                .await
+                                .map_err(notifications::atomic_error)?;
+                            }
+                            Ok(page.next)
                         }
-                        if let Err(error) = handoff::drive::require_admitting(&tr, ns, serial).await
-                        {
-                            return if matches!(error.domain(), CatalogError::OwnerFenced) {
-                                Ok(())
-                            } else {
-                                Err(error)
-                            };
-                        }
-                        rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
-                        for wait in waiting.iter_mut().filter(|w| now >= w.deadline) {
-                            require_management_domain(&tr, wait.domain).await?;
-                            intake::waiting::finish(
-                                &tr,
-                                wait,
-                                intake::waiting::ClaimPhase::Expired,
-                            )
-                            .await?;
-                        }
-                        for (queue, raw) in page.items {
-                            let idx: QueuedItem = serde_json::from_slice(&raw)
-                                .map_err(|_| CatalogError::Corrupt("归槽队列索引无效"))?;
-                            reconcile_waiter(
-                                &tr,
-                                ns,
-                                serial,
-                                queue,
-                                &idx,
-                                now,
-                                WaiterCheck::Inventory,
-                            )
-                            .await?;
-                        }
-                        Ok(())
-                    }
-                    .await
-                    .map_err(notifications::atomic_error),
-                )
+                        .await,
+                    )
+                }
             })
-            .await?
+            .await
+            .map_err(CatalogError::from)
+            .and_then(|result| result);
+        match page_result {
+            Ok(next) => return Ok((next, 0)),
+            Err(error) if corrupt_expiry_row(&error) => (),
+            Err(error) => return Err(error),
+        }
+
+        let tr = self.db.create_trx()?;
+        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+        let page = read_page(&tr, &prefix, after, LIMIT, false).await?;
+        if page.items.is_empty()
+            || !require_expiry_admission(&tr, ns, serial, claim, domain).await?
+        {
+            return Ok((None, 0));
+        }
+        drop(tr);
+        let mut skipped = 0;
+        for (key, _) in page.items {
+            let row_result = self
+                .db
+                .run(|tr, _| {
+                    let key = &key;
+                    async move {
+                        requests::retry_result(
+                            async {
+                                let ns =
+                                    routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                                if !require_expiry_admission(&tr, ns, serial, claim, domain).await?
+                                {
+                                    return Ok(false);
+                                }
+                                if let Some(raw) = tr.get(key, false).await? {
+                                    expire_waiter_row(
+                                        &tr,
+                                        ns,
+                                        serial,
+                                        domain,
+                                        intake,
+                                        now,
+                                        (key.clone(), &raw),
+                                    )
+                                    .await
+                                    .map_err(notifications::atomic_error)?;
+                                }
+                                Ok(true)
+                            }
+                            .await,
+                        )
+                    }
+                })
+                .await
+                .map_err(CatalogError::from)
+                .and_then(|result| result);
+            match row_result {
+                Ok(true) => (),
+                Ok(false) => return Ok((None, skipped)),
+                Err(error) if corrupt_expiry_row(&error) => {
+                    skipped += 1;
+                    log::warn!("带库 {serial} 保留异常共享 I/E 等待记录：{error}");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((page.next, skipped))
     }
 
     pub(crate) async fn try_arm_queued_return(
@@ -2161,7 +2579,14 @@ impl ManagedCatalog {
                                 saved.wait_reason(&tr, &key, pos, "source_unavailable")?;
                                 return Ok(None);
                             }
-                            match inbound_change_reason(&tr, ns, task).await {
+                            match inbound_change_reason(
+                                &tr,
+                                ns,
+                                task,
+                                history::CheckMode::Execution,
+                            )
+                            .await
+                            {
                                 Err(e) if intake::keep_waiting(&e) => {
                                     if matches!(
                                         e.domain(),
@@ -2288,6 +2713,7 @@ async fn move_resolution_keeps_scope_without_motion_proof() {
         barcode,
         &request,
         None,
+        history::CheckMode::Admission,
     )
     .await
     .unwrap()
@@ -2300,7 +2726,8 @@ async fn move_resolution_keeps_scope_without_motion_proof() {
             &MoveInventory::new(&tr, ns, &serial),
             barcode,
             &request,
-            Some(Uuid::new_v4())
+            Some(Uuid::new_v4()),
+            history::CheckMode::Admission,
         )
         .await
         .unwrap()
@@ -2406,9 +2833,9 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
         transport_start: 0,
         transport_count: 1,
         storage_start: 1001,
-        storage_count: 5,
+        storage_count: 7,
         ie_start: 101,
-        ie_count: 1,
+        ie_count: 256,
         dt_start: 1,
         dt_count: 1,
     };
@@ -2420,7 +2847,7 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
         &SharedIeLayout {
             robot_only: false,
             generation: layout,
-            slots: BTreeSet::from([101]),
+            slots: map.shared_ie_addresses().unwrap(),
         },
     )
     .unwrap();
@@ -2459,8 +2886,10 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
             .await
             .unwrap();
     }
+    let bad_history = physical_key(&serial, b'H', b"BADL8");
+    tr.set(&bad_history, b"invalid history");
     tr.commit().await.unwrap();
-    let barcodes = ["OUTL8", "WRONGL8", "MATCHL8", "NEWL8"];
+    let barcodes = ["OUTL8", "WRONGL8", "MATCHL8", "NEWL8", "BADL8", "LATEL8"];
     let volumes = barcodes
         .iter()
         .enumerate()
@@ -2474,7 +2903,7 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
     let inventory = json!({
         "library_serial":serial,"owner":claim.node,"round":claim.round,"observed_at":at,
         "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
-        "num_of_slots":5,"num_of_ieslots":1,"slot_layout":{"storage_start":1001,"ie_start":101},
+        "num_of_slots":7,"num_of_ieslots":256,"slot_layout":{"storage_start":1001,"ie_start":101},
         "move_map":map,"volumes":volumes,"drives":[{"serial":"SIMDRV0000","address":1,"barcode":null}]
     });
     catalog
@@ -2488,6 +2917,8 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
                 (1002, [2; 24]),
                 (1003, [3; 24]),
                 (1004, [4; 24]),
+                (1005, [5; 24]),
+                (1006, [6; 24]),
             ])),
         )
         .await
@@ -2506,16 +2937,19 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
         .await
         .unwrap();
     let items = preview.resolutions(&BTreeSet::new());
-    assert_eq!(items.len(), 4);
+    assert_eq!(items.len(), 6);
     for item in &items[..2] {
         assert_eq!(item.reason.as_deref(), Some("home_conflict"));
         assert!(item.source.is_none());
         assert_eq!(item.scope.as_ref().unwrap().library_serial, serial);
     }
-    for item in &items[2..] {
+    for item in [&items[2], &items[3], &items[5]] {
         assert!(item.reason.is_none(), "{:?}", item.reason);
         assert!(item.source.is_some());
     }
+    assert_eq!(items[4].reason.as_deref(), Some("damaged_history"));
+    assert!(items[4].source.is_none());
+    assert_eq!(items[4].scope.as_ref().unwrap().library_serial, serial);
     let prepared = catalog
         .prepare_move_batch(&routes, principal, &request, &preview, &BTreeSet::new())
         .await
@@ -2538,6 +2972,8 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
     )
     .await
     .unwrap();
+    let late_history = physical_key(&serial, b'H', b"LATEL8");
+    tr.set(&late_history, b"invalid later history");
     tr.commit().await.unwrap();
     let preview = catalog
         .preview_prepared_move_batch(principal, &request)
@@ -2556,6 +2992,173 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
         accepted["items"][3]["state"], "waiting_resource",
         "{accepted}"
     );
+    for item in &accepted["items"].as_array().unwrap()[4..] {
+        assert_eq!(item["state"], "rejected", "{accepted}");
+        assert_eq!(item["reason"], "damaged_history", "{accepted}");
+    }
+    let tr = catalog.db.create_trx().unwrap();
+    assert_eq!(
+        tr.get(&bad_history, false).await.unwrap().as_deref(),
+        Some(b"invalid history".as_slice())
+    );
+    assert_eq!(
+        tr.get(&late_history, false).await.unwrap().as_deref(),
+        Some(b"invalid later history".as_slice())
+    );
+    let bad = queue_key(&serial, 0);
+    tr.set(&bad, b"invalid waiting index");
+    let foreign = queue_key(&serial, 2);
+    write(
+        &tr,
+        &foreign,
+        &QueuedItem {
+            domain: Uuid::new_v4(),
+            principal,
+            batch: Uuid::new_v4(),
+            item: Uuid::new_v4(),
+            handoff: None,
+        },
+    )
+    .unwrap();
+    let missing = queue_key(&serial, 3);
+    write(
+        &tr,
+        &missing,
+        &QueuedItem {
+            domain,
+            principal,
+            batch: Uuid::new_v4(),
+            item: Uuid::new_v4(),
+            handoff: None,
+        },
+    )
+    .unwrap();
+    // Test the full supported I/E layout, including blocked slots at opposite
+    // ends and across the polling page boundary.
+    let reserved = physical_key(&serial, b's', &101u16.to_be_bytes());
+    let reservation = Uuid::new_v4();
+    tr.set(&reserved, reservation.as_bytes());
+    let deposit_key = door::deposit_key(&serial, 132);
+    write(
+        &tr,
+        &deposit_key,
+        &door::Deposit {
+            generation: Uuid::new_v4(),
+            layout,
+            barcode: "DEPOSITL8".into(),
+            placement: [9; 24],
+            quarantined: false,
+            media_identity: Some(Uuid::new_v4()),
+        },
+    )
+    .unwrap();
+    let quarantine = door::isolate(&tr, &serial, 133, layout).await.unwrap();
+    let last = physical_key(&serial, b's', &356u16.to_be_bytes());
+    tr.set(&last, reservation.as_bytes());
+    tr.commit().await.unwrap();
+    let started = std::time::Instant::now();
+    let work = catalog
+        .shared_export_work(&serial, route, claim, domain)
+        .await;
+    eprintln!("full I/E layout poll elapsed={:?}", started.elapsed());
+    let jobs = match work.unwrap() {
+        dispatch::ExportWork::Waiting(jobs) => jobs,
+        _ => panic!("waiting export must not acquire a mechanical gate"),
+    };
+    assert_eq!(jobs.len(), 1);
+    let dispatch::QueuedMove::Export(job) = &jobs[0] else {
+        panic!("expected export")
+    };
+    assert_eq!(job.barcode, "NEWL8");
+    assert_eq!(
+        job.targets,
+        (101..=356)
+            .filter(|address| ![101, 132, 133, 356].contains(address))
+            .collect::<Vec<_>>()
+    );
+    let tr = catalog.db.create_trx().unwrap();
+    assert_eq!(
+        tr.get(&reserved, false).await.unwrap().as_deref(),
+        Some(reservation.as_bytes().as_slice())
+    );
+    assert!(door::deposit_at(&tr, &serial, 132).await.unwrap().is_some());
+    assert_eq!(
+        door::quarantine_case_at(&tr, &serial, 133).await.unwrap(),
+        Some(quarantine)
+    );
+    assert_eq!(
+        tr.get(&last, false).await.unwrap().as_deref(),
+        Some(reservation.as_bytes().as_slice())
+    );
+    assert_eq!(
+        tr.get(&bad, false).await.unwrap().as_deref(),
+        Some(b"invalid waiting index".as_slice())
+    );
+    assert!(tr.get(&foreign, false).await.unwrap().is_some());
+    assert!(tr.get(&missing, false).await.unwrap().is_some());
+    assert!(
+        tr.get(&native_device::library_gate(ns, &serial), false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(tr);
+    let tr = catalog.db.create_trx().unwrap();
+    let corrupt_deposit = door::deposit_key(&serial, 354);
+    tr.set(&corrupt_deposit, b"invalid deposit");
+    tr.commit().await.unwrap();
+    assert!(
+        matches!(catalog.shared_export_work(&serial, route, claim, domain).await, Err(error) if matches!(error.domain(), CatalogError::Corrupt(_)))
+    );
+    let tr = catalog.db.create_trx().unwrap();
+    assert_eq!(
+        tr.get(&corrupt_deposit, false).await.unwrap().as_deref(),
+        Some(b"invalid deposit".as_slice())
+    );
+    let batch_id = Uuid::parse_str(
+        prepared["batch_id"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("batch-")
+            .unwrap(),
+    )
+    .unwrap();
+    let key = accepted_key(domain, principal, batch_id);
+    let mut saved: AcceptedBatch = read(&tr, &key).await.unwrap().unwrap();
+    let deadline = saved.queue_deadline;
+    saved.queue_deadline = chrono::Utc::now().timestamp() - 1;
+    write(&tr, &key, &saved).unwrap();
+    tr.commit().await.unwrap();
+    // An expired task must remain visible for settlement even if an
+    // unrelated target proof cannot be decoded.
+    let work = catalog
+        .shared_export_work(&serial, route, claim, domain)
+        .await
+        .unwrap();
+    assert!(matches!(work, dispatch::ExportWork::Waiting(jobs)
+        if matches!(jobs.as_slice(), [dispatch::QueuedMove::Export(job)] if job.targets.is_empty() && job.return_home.is_none())));
+    let tr = catalog.db.create_trx().unwrap();
+    saved.queue_deadline = deadline;
+    write(&tr, &key, &saved).unwrap();
+    tr.clear(&corrupt_deposit);
+    for order in 4..=200 {
+        tr.set(&queue_key(&serial, order), b"invalid");
+    }
+    tr.commit().await.unwrap();
+    assert!(
+        matches!(catalog.shared_export_work(&serial,route,claim,domain).await.unwrap(),
+        dispatch::ExportWork::Waiting(jobs) if jobs.is_empty())
+    );
+    let tr = catalog.db.create_trx().unwrap();
+    assert_eq!(
+        read_page(&tr, &physical_key(&serial, b'q', &[]), None, 202, false)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        201
+    );
+    assert!(queued_returns(&tr, &serial).await.is_err());
 }
 
 #[tokio::test]
@@ -2786,4 +3389,668 @@ async fn unknown_inventory_is_authorized_before_reporting_rejection() {
     assert_eq!(prepared["items"][0]["reason"], "source_unverified");
     assert_eq!(prepared["items"][0]["state"], "rejected");
     assert!(prepared["items"][0].get("scope").is_none());
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn expiry_pages_advance_past_live_waits_while_mechanical_gate_is_busy() {
+    use super::tests::new_physical_library;
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (serial, domain, ns, route, claim) = new_physical_library(&catalog).await;
+    let principal = Uuid::new_v4();
+    let map = ElementAddressMap {
+        transport_start: 0,
+        transport_count: 1,
+        storage_start: 1001,
+        storage_count: 100,
+        ie_start: 101,
+        ie_count: 1,
+        dt_start: 1,
+        dt_count: 1,
+    };
+    let layout = SharedIeLayout {
+        robot_only: false,
+        generation: Uuid::new_v4(),
+        slots: BTreeSet::from([101]),
+    };
+    let tr = catalog.db.create_trx().unwrap();
+    write(&tr, &physical_key(&serial, b'l', &[]), &layout).unwrap();
+    tr.commit().await.unwrap();
+    let volumes: Vec<_> = (0..100)
+        .map(|i| {
+            json!({
+                "barcode":format!("T{i:03}L8"),"address":1001+i,"element_type":2,"medium_type":1,
+                "source_address":null,"home_slot":i+1,"media_identity":Uuid::new_v4()
+            })
+        })
+        .collect();
+    let inventory = json!({
+        "library_serial":serial,"owner":claim.node,"round":claim.round,
+        "observed_at":chrono::Utc::now().to_rfc3339(),
+        "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
+        "num_of_slots":100,"num_of_ieslots":1,"slot_layout":{"storage_start":1001,"ie_start":101},
+        "move_map":map,"volumes":volumes,"drives":[{"serial":format!("DRV-{serial}"),"address":1,"barcode":null}]
+    });
+    catalog
+        .record_changer_inventory_sample(
+            &serial,
+            route,
+            claim,
+            &inventory,
+            Some(&(0..100).map(|i| (1001 + i, [i as u8 + 1; 24])).collect()),
+        )
+        .await
+        .unwrap();
+    let routes = BTreeMap::from([(serial.clone(), route)]);
+    let mut keys = Vec::new();
+    for start in (0..100).step_by(16) {
+        let request = PrepareMoveBatch {
+            management_domain: domain,
+            request_id: Uuid::new_v4(),
+            barcodes: (start..100.min(start + 16))
+                .map(|i| format!("T{i:03}L8"))
+                .collect(),
+            location: "ieslot".into(),
+            library: Some(serial.clone()),
+            pool: None,
+        };
+        let preview = catalog
+            .preview_move_batch(&routes, principal, &request)
+            .await
+            .unwrap();
+        let prepared = catalog
+            .prepare_move_batch(&routes, principal, &request, &preview, &BTreeSet::new())
+            .await
+            .unwrap();
+        let proofs = serde_json::from_value(prepared["source_proofs"].clone()).unwrap();
+        let preview = catalog
+            .preview_prepared_move_batch(principal, &request)
+            .await
+            .unwrap();
+        let (accepted, _) = catalog
+            .submit_move_batch(&routes, principal, &request, &preview, &proofs)
+            .await
+            .unwrap();
+        assert!(
+            accepted["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["state"] == "waiting_resource"),
+            "{accepted}"
+        );
+        let batch = Uuid::parse_str(
+            accepted["batch_id"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("batch-")
+                .unwrap(),
+        )
+        .unwrap();
+        keys.push(accepted_key(domain, principal, batch));
+    }
+    let started = std::time::Instant::now();
+    let work = catalog
+        .shared_export_work(&serial, route, claim, domain)
+        .await
+        .unwrap();
+    eprintln!(
+        "full 100-item scheduling poll elapsed={:?}",
+        started.elapsed()
+    );
+    let dispatch::ExportWork::Waiting(jobs) = work else {
+        panic!("unexpected mechanical gate")
+    };
+    assert_eq!(jobs.len(), 100);
+    for (index, job) in jobs.iter().enumerate() {
+        assert!(
+            matches!(job, dispatch::QueuedMove::Export(job) if job.barcode == format!("T{index:03}L8") && job.targets == [101])
+        );
+    }
+    let tr = catalog.db.create_trx().unwrap();
+    let started = std::time::Instant::now();
+    assert!(
+        strict_return_sources(&tr, ns, &serial, domain)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    eprintln!(
+        "full 100-item strict source proof elapsed={:?}",
+        started.elapsed()
+    );
+    drop(tr);
+    let gate = native_device::library_gate(ns, &serial);
+    let mechanical =
+        json!({"version":1,"epoch":1,"operation":Uuid::new_v4(),"fingerprint":"a".repeat(64)})
+            .to_string();
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(&gate, mechanical.as_bytes());
+    let mut expired: AcceptedBatch = read(&tr, keys.last().unwrap()).await.unwrap().unwrap();
+    expired.queue_deadline = chrono::Utc::now().timestamp() - 1;
+    write(&tr, keys.last().unwrap(), &expired).unwrap();
+    let bad_batch = queue_key(&serial, 101);
+    let bad_claim = physical_key(&serial, 0x04, &101u16.to_be_bytes());
+    tr.set(&bad_batch, b"invalid batch index");
+    tr.set(&bad_claim, b"invalid claim index");
+    tr.commit().await.unwrap();
+
+    assert!(matches!(
+        catalog.shared_export_work(&serial, route, claim, domain).await.unwrap(),
+        dispatch::ExportWork::Waiting(jobs) if jobs.is_empty()
+    ));
+    assert!(
+        catalog
+            .expire_ie_waiters(route, &serial, claim, Uuid::new_v4(), false, None)
+            .await
+            .is_err()
+    );
+    let (batch, intake) = tokio::join!(
+        catalog.expire_ie_waiters(route, &serial, claim, domain, false, None),
+        catalog.expire_ie_waiters(route, &serial, claim, domain, true, None),
+    );
+    let (next, skipped) = batch.unwrap();
+    assert!(next.is_some());
+    assert_eq!(skipped, 0);
+    let mut cursor = next;
+    assert_eq!(intake.unwrap(), (None, 1));
+    for _ in 1..6 {
+        let (next, skipped) = catalog
+            .expire_ie_waiters(route, &serial, claim, domain, false, cursor.as_deref())
+            .await
+            .unwrap();
+        assert!(next.is_some());
+        assert_eq!(skipped, 0);
+        cursor = next;
+    }
+    let tr = catalog.db.create_trx().unwrap();
+    let page = read_page(&tr, &physical_key(&serial, b'q', &[]), None, 102, false)
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 101);
+    assert_eq!(
+        tr.get(&gate, false).await.unwrap().as_deref(),
+        Some(mechanical.as_bytes())
+    );
+    drop(tr);
+    let (next, skipped) = catalog
+        .expire_ie_waiters(route, &serial, claim, domain, false, cursor.as_deref())
+        .await
+        .unwrap();
+    assert_eq!((next, skipped), (None, 1));
+    let tr = catalog.db.create_trx().unwrap();
+    let page = read_page(&tr, &physical_key(&serial, b'q', &[]), None, 102, false)
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 97);
+    let saved: AcceptedBatch = read(&tr, keys.last().unwrap()).await.unwrap().unwrap();
+    assert!(
+        saved
+            .items
+            .iter()
+            .all(|item| item.state == BatchItemState::Rejected
+                && item.reason.as_deref() == Some("queue_deadline_exceeded"))
+    );
+    for key in &keys[..6] {
+        let mut live: AcceptedBatch = read(&tr, key).await.unwrap().unwrap();
+        live.queue_deadline = chrono::Utc::now().timestamp() - 1;
+        write(&tr, key, &live).unwrap();
+    }
+    tr.commit().await.unwrap();
+    cursor = None;
+    for _ in 0..6 {
+        let (next, skipped) = catalog
+            .expire_ie_waiters(route, &serial, claim, domain, false, cursor.as_deref())
+            .await
+            .unwrap();
+        assert!(next.is_some());
+        assert_eq!(skipped, 0);
+        cursor = next;
+    }
+    assert_eq!(
+        catalog
+            .expire_ie_waiters(route, &serial, claim, domain, false, cursor.as_deref())
+            .await
+            .unwrap(),
+        (None, 1)
+    );
+    let tr = catalog.db.create_trx().unwrap();
+    let page = read_page(&tr, &physical_key(&serial, b'q', &[]), None, 2, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.items,
+        vec![(bad_batch, b"invalid batch index".to_vec())]
+    );
+    assert_eq!(
+        tr.get(&bad_claim, false).await.unwrap().as_deref(),
+        Some(b"invalid claim index".as_slice())
+    );
+    assert_eq!(
+        tr.get(&gate, false).await.unwrap().as_deref(),
+        Some(mechanical.as_bytes())
+    );
+    for key in keys {
+        let saved: AcceptedBatch = read(&tr, &key).await.unwrap().unwrap();
+        assert!(
+            saved
+                .items
+                .iter()
+                .all(|item| item.state == BatchItemState::Rejected
+                    && item.reason.as_deref() == Some("queue_deadline_exceeded"))
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn mixed_home_batch_isolates_damaged_drive_and_inbound_history() {
+    use super::tests::physical_library_in;
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let domain = Uuid::new_v4();
+    for damage_before_prepare in [true, false] {
+        let (serial, _, ns, route, claim) = physical_library_in(&catalog, domain).await;
+        let principal = Uuid::new_v4();
+        let drive = format!("DRV-{serial}");
+        let drive_barcode = "DRIVEL8";
+        let inbound_barcode = "INBOUNDL8";
+        let healthy_barcode = "HEALTHYL8";
+        let drive_identity = Uuid::new_v4();
+        let inbound_identity = Uuid::new_v4();
+        let layout = Uuid::new_v4();
+        let map = catalog
+            .mounted_home_fixture(ns, &serial, &drive, drive_barcode, Uuid::new_v4(), true)
+            .await;
+        let tr = catalog.db.create_trx().unwrap();
+        write(
+            &tr,
+            &physical_key(&serial, b'l', &[]),
+            &SharedIeLayout {
+                robot_only: false,
+                generation: layout,
+                slots: BTreeSet::from([map.ie_start]),
+            },
+        )
+        .unwrap();
+        let plan = |barcode: &str, home| MovePlan {
+            version: 1,
+            barcode: barcode.into(),
+            captured_at: chrono::Utc::now().to_rfc3339(),
+            map: map.clone(),
+            source: MoveLocation {
+                address: home,
+                kind: MoveLocationKind::Storage,
+                drive_serial: None,
+            },
+            destination: MoveLocation {
+                address: map.ie_start,
+                kind: MoveLocationKind::ImportExport,
+                drive_serial: None,
+            },
+            home_address: Some(home),
+        };
+        let binding = SharedExport {
+            namespace: ns,
+            operation: Uuid::new_v4(),
+            principal,
+            logical_library: None,
+            layout,
+            plan: plan(inbound_barcode, map.storage_start + 1),
+        };
+        history::record(&tr, &serial, &binding).await.unwrap();
+        for key in reservation_keys(&serial, &binding) {
+            tr.set(&key, binding.operation.as_bytes());
+        }
+        save_export(
+            &tr,
+            &serial,
+            &ExportRecord {
+                binding,
+                station_continuity: Some([8; 24]),
+                source_placement: Some([9; 24]),
+                phase: SharedExportPhase::AwaitingPickup {
+                    command: Uuid::new_v4(),
+                },
+                awaiting_pickup_since_millis: Some(chrono::Utc::now().timestamp_millis()),
+                target_placement: Some([2; 24]),
+                media_identity: Some(inbound_identity),
+            },
+        )
+        .unwrap();
+        let mut healthy = plan(healthy_barcode, map.storage_start + 2);
+        std::mem::swap(&mut healthy.source, &mut healthy.destination);
+        history::record_first_intake(&tr, ns, &serial, None, Uuid::new_v4(), &healthy)
+            .await
+            .unwrap();
+        tr.commit().await.unwrap();
+        let inventory = json!({
+            "library_serial":serial,"owner":claim.node,"round":claim.round,
+            "observed_at":chrono::Utc::now().to_rfc3339(),
+            "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
+            "num_of_slots":map.storage_count,"num_of_ieslots":map.ie_count,
+            "slot_layout":{"storage_start":map.storage_start,"ie_start":map.ie_start},
+            "move_map":map,
+            "volumes":[
+                {"barcode":drive_barcode,"address":map.dt_start,"element_type":4,"medium_type":1,
+                 "source_address":null,"home_slot":null,"media_identity":drive_identity},
+                {"barcode":inbound_barcode,"address":map.ie_start,"element_type":3,"medium_type":1,
+                 "source_address":null,"home_slot":null,"media_identity":inbound_identity},
+                {"barcode":healthy_barcode,"address":map.storage_start+2,"element_type":2,"medium_type":1,
+                 "source_address":null,"home_slot":3,"media_identity":Uuid::new_v4()}
+            ],
+            "drives":[{"serial":drive,"address":map.dt_start,"barcode":drive_barcode}]
+        });
+        catalog
+            .record_changer_inventory_sample(
+                &serial,
+                route,
+                claim,
+                &inventory,
+                Some(&BTreeMap::from([
+                    (map.dt_start, [1; 24]),
+                    (map.ie_start, [2; 24]),
+                    (map.storage_start + 2, [3; 24]),
+                ])),
+            )
+            .await
+            .unwrap();
+        let request = PrepareMoveBatch {
+            management_domain: domain,
+            request_id: Uuid::new_v4(),
+            library: Some(serial.clone()),
+            barcodes: [drive_barcode, inbound_barcode, healthy_barcode]
+                .map(str::to_owned)
+                .to_vec(),
+            location: "homeslot".into(),
+            pool: None,
+        };
+        let routes = BTreeMap::from([(serial.clone(), route)]);
+        let drive_history = physical_key(&serial, 0x01, drive_barcode.as_bytes());
+        let inbound_history = physical_key(&serial, b'H', inbound_barcode.as_bytes());
+        let damage = |tr: &Transaction| {
+            tr.set(&drive_history, b"invalid identity");
+            tr.set(&inbound_history, b"invalid history");
+        };
+        if damage_before_prepare {
+            let tr = catalog.db.create_trx().unwrap();
+            damage(&tr);
+            tr.commit().await.unwrap();
+        }
+        let preview = catalog
+            .preview_move_batch(&routes, principal, &request)
+            .await
+            .unwrap();
+        let items = preview.resolutions(&BTreeSet::new());
+        for item in &items[..2] {
+            assert_eq!(item.scope.as_ref().unwrap().library_serial, serial);
+            if damage_before_prepare {
+                assert_eq!(item.reason.as_deref(), Some("damaged_history"));
+                assert!(item.drive.is_none() && item.inbound.is_none());
+            } else {
+                assert!(item.reason.is_none(), "{:?}", item.reason);
+            }
+        }
+        assert!(items[2].source.is_some(), "{:?}", items[2].reason);
+        if !damage_before_prepare {
+            let mut first_batch = None;
+            for attempt in 0..2 {
+                let mut returning = request.clone();
+                returning.request_id = Uuid::new_v4();
+                returning.barcodes = vec![inbound_barcode.into()];
+                let preview = catalog
+                    .preview_move_batch(&routes, principal, &returning)
+                    .await
+                    .unwrap();
+                let prepared = catalog
+                    .prepare_move_batch(&routes, principal, &returning, &preview, &BTreeSet::new())
+                    .await
+                    .unwrap();
+                let proofs = serde_json::from_value(prepared["source_proofs"].clone()).unwrap();
+                let preview = catalog
+                    .preview_prepared_move_batch(principal, &returning)
+                    .await
+                    .unwrap();
+                let (result, _) = catalog
+                    .submit_move_batch(&routes, principal, &returning, &preview, &proofs)
+                    .await
+                    .unwrap();
+                if attempt == 0 {
+                    assert_eq!(result["items"][0]["state"], "waiting_resource", "{result}");
+                    first_batch = Some(
+                        Uuid::parse_str(
+                            result["batch_id"]
+                                .as_str()
+                                .unwrap()
+                                .strip_prefix("batch-")
+                                .unwrap(),
+                        )
+                        .unwrap(),
+                    );
+                } else {
+                    assert_eq!(result["items"][0]["state"], "rejected", "{result}");
+                    assert_eq!(result["items"][0]["reason"], "source_busy", "{result}");
+                }
+            }
+            let mut direct = items[1].inbound.as_ref().unwrap().request.clone();
+            direct.request_id = Uuid::new_v4();
+            let admission = catalog
+                .ie_intake_preview(&serial, route, domain, principal, inbound_barcode, &direct)
+                .await
+                .unwrap();
+            assert!(matches!(catalog.request_ie_intake(route, &admission).await,
+                Err(error) if matches!(error.domain(), CatalogError::PoolBusy)));
+            catalog
+                .cancel_move_batch(domain, principal, first_batch.unwrap(), None)
+                .await
+                .unwrap()
+                .unwrap();
+            let bad_queue = queue_key(&serial, 0);
+            let tr = catalog.db.create_trx().unwrap();
+            tr.set(&bad_queue, b"invalid waiting row");
+            tr.commit().await.unwrap();
+            let mut mixed = request.clone();
+            mixed.request_id = Uuid::new_v4();
+            mixed.barcodes = vec![inbound_barcode.into(), healthy_barcode.into()];
+            let preview = catalog
+                .preview_move_batch(&routes, principal, &mixed)
+                .await
+                .unwrap();
+            let prepared = catalog
+                .prepare_move_batch(&routes, principal, &mixed, &preview, &BTreeSet::new())
+                .await
+                .unwrap();
+            let proofs = serde_json::from_value(prepared["source_proofs"].clone()).unwrap();
+            let preview = catalog
+                .preview_prepared_move_batch(principal, &mixed)
+                .await
+                .unwrap();
+            let (accepted, _) = catalog
+                .submit_move_batch(&routes, principal, &mixed, &preview, &proofs)
+                .await
+                .unwrap();
+            assert_eq!(accepted["items"][0]["state"], "rejected", "{accepted}");
+            assert_eq!(accepted["items"][0]["reason"], "source_busy", "{accepted}");
+            assert_eq!(accepted["items"][1]["state"], "succeeded", "{accepted}");
+            let tr = catalog.db.create_trx().unwrap();
+            assert_eq!(
+                tr.get(&bad_queue, false).await.unwrap().as_deref(),
+                Some(b"invalid waiting row".as_slice())
+            );
+            tr.clear(&bad_queue);
+            tr.commit().await.unwrap();
+        }
+        let prepared = catalog
+            .prepare_move_batch(&routes, principal, &request, &preview, &BTreeSet::new())
+            .await
+            .unwrap();
+        let proofs = serde_json::from_value(prepared["source_proofs"].clone()).unwrap();
+        if !damage_before_prepare {
+            let tr = catalog.db.create_trx().unwrap();
+            damage(&tr);
+            tr.commit().await.unwrap();
+            let tr = catalog.db.create_trx().unwrap();
+            assert!(matches!(
+                drive_return::check_binding(&tr, ns, &serial, &request, items[0].drive.as_ref().unwrap(), history::CheckMode::Execution).await,
+                Err(error) if matches!(error.domain(), CatalogError::Corrupt(_))
+            ));
+            assert!(matches!(
+                inbound_change_reason(&tr, ns, items[1].inbound.as_ref().unwrap(), history::CheckMode::Execution).await,
+                Err(error) if matches!(error.domain(), CatalogError::Corrupt(_))
+            ));
+        }
+        let preview = catalog
+            .preview_prepared_move_batch(principal, &request)
+            .await
+            .unwrap();
+        let (accepted, replay) = catalog
+            .submit_move_batch(&routes, principal, &request, &preview, &proofs)
+            .await
+            .unwrap();
+        assert!(!replay);
+        for item in &accepted["items"].as_array().unwrap()[..2] {
+            assert_eq!(item["state"], "rejected", "{accepted}");
+            assert_eq!(item["reason"], "damaged_history", "{accepted}");
+        }
+        assert_eq!(accepted["items"][2]["state"], "succeeded", "{accepted}");
+        let tr = catalog.db.create_trx().unwrap();
+        assert_eq!(
+            tr.get(&drive_history, false).await.unwrap().as_deref(),
+            Some(b"invalid identity".as_slice())
+        );
+        assert_eq!(
+            tr.get(&inbound_history, false).await.unwrap().as_deref(),
+            Some(b"invalid history".as_slice())
+        );
+        assert!(
+            read_page(&tr, &physical_key(&serial, b'q', &[]), None, 101, false)
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        assert!(
+            tr.get(&native_device::library_gate(ns, &serial), false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(tr);
+        let tr = catalog.db.create_trx().unwrap();
+        tr.set(&physical_key(&serial, b'l', &[]), b"invalid layout");
+        tr.commit().await.unwrap();
+        let mut next = request.clone();
+        next.request_id = Uuid::new_v4();
+        assert!(
+            matches!(catalog.preview_move_batch(&routes, principal, &next).await, Err(error) if matches!(error.domain(), CatalogError::Corrupt(_)))
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn return_admission_isolates_unprovable_queue_by_physical_library() {
+    use super::tests::physical_library_in;
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let domain = Uuid::new_v4();
+    let (bad, _, bad_ns, _, _) = physical_library_in(&catalog, domain).await;
+    let (good, _, good_ns, _, _) = physical_library_in(&catalog, domain).await;
+    let principal = Uuid::new_v4();
+    let batch = Uuid::new_v4();
+    let item = |handoff| QueuedItem {
+        domain,
+        principal,
+        batch,
+        item: Uuid::new_v4(),
+        handoff,
+    };
+    let dangling = item(None);
+    let dangling_key = queue_key(&bad, 1);
+    let tr = catalog.db.create_trx().unwrap();
+    write(&tr, &dangling_key, &dangling).unwrap();
+    tr.commit().await.unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    let mut submission = Submission {
+        return_libraries: BTreeSet::from([bad.as_str(), good.as_str()]),
+        claimed: BTreeMap::new(),
+    };
+    let first = queue_item(
+        &tr,
+        bad_ns,
+        &bad,
+        &item(Some((101, Uuid::new_v4()))),
+        None,
+        &mut submission,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.reason.as_deref(), Some("source_busy"));
+    // The unaffected library can queue an ordinary export before its first return.
+    let ordinary = queue_item(&tr, good_ns, &good, &item(None), None, &mut submission)
+        .await
+        .unwrap();
+    assert!(ordinary.state == BatchItemState::WaitingResource);
+    let first = queue_item(
+        &tr,
+        good_ns,
+        &good,
+        &item(Some((101, Uuid::new_v4()))),
+        None,
+        &mut submission,
+    )
+    .await
+    .unwrap();
+    assert!(first.state == BatchItemState::WaitingResource);
+    let duplicate = queue_item(
+        &tr,
+        good_ns,
+        &good,
+        &item(Some((101, Uuid::new_v4()))),
+        None,
+        &mut submission,
+    )
+    .await
+    .unwrap();
+    assert_eq!(duplicate.reason.as_deref(), Some("source_busy"));
+    let independent = queue_item(
+        &tr,
+        good_ns,
+        &good,
+        &item(Some((102, Uuid::new_v4()))),
+        None,
+        &mut submission,
+    )
+    .await
+    .unwrap();
+    assert!(independent.state == BatchItemState::WaitingResource);
+    assert!(
+        read::<QueuedItem>(&tr, &dangling_key)
+            .await
+            .unwrap()
+            .as_ref()
+            == Some(&dangling)
+    );
+    assert_eq!(
+        read_page(&tr, &physical_key(&bad, b'q', &[]), None, 101, false)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+    assert_eq!(
+        read_page(&tr, &physical_key(&good, b'q', &[]), None, 101, false)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        3
+    );
+    // The public batch submit writes the parent before commit; this test
+    // leaves its internal queue-only transaction uncommitted.
 }

@@ -129,24 +129,6 @@ pub(crate) fn download_file(
     budget: ReadStorageBudget,
 ) -> Result<File> {
     let path = directory.join(format!("fdb-read-{}", Uuid::new_v4()));
-    reserved_file(&path, length, budget, false)
-}
-
-#[cfg(feature = "fdb")]
-pub(crate) fn retained_upload_file(
-    path: &Path,
-    length: u64,
-    budget: ReadStorageBudget,
-) -> Result<File> {
-    reserved_file(path, length, budget, true)
-}
-
-fn reserved_file(
-    path: &Path,
-    length: u64,
-    budget: ReadStorageBudget,
-    retained: bool,
-) -> Result<File> {
     if length > budget.download_bytes {
         return Err(capacity("文件超过本地暂存单次上限"));
     }
@@ -155,17 +137,60 @@ fn reserved_file(
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(path)?;
-    if !retained {
-        fs::remove_file(path)?;
-    }
-    if let Err(error) = reserve(&file, 0, length, budget.headroom_bytes) {
-        if retained {
-            let _ = fs::remove_file(path);
-        }
-        return Err(error);
-    }
+        .open(&path)?;
+    fs::remove_file(path)?;
+    reserve(&file, 0, length, budget.headroom_bytes)?;
     Ok(file)
+}
+
+/// Only used when an immutable, rewindable body is needed before admission.
+/// O_TMPFILE has no directory entry. Never use an ordinary disk as fallback.
+#[cfg(feature = "fdb")]
+pub(crate) fn volatile_upload_file(length: u64, budget: ReadStorageBudget) -> Result<File> {
+    use nix::sys::statfs::{TMPFS_MAGIC, fstatfs};
+    if length > budget.download_bytes {
+        return Err(capacity("上传超过单次容量上限"));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_TMPFILE | nix::libc::O_EXCL)
+        .open("/dev/shm")
+        .map_err(capacity)?;
+    if fstatfs(&file).map_err(capacity)?.filesystem_type() != TMPFS_MAGIC {
+        return Err(capacity("上传需要匿名 tmpfs 缓冲区"));
+    }
+    reserve(&file, 0, length, budget.headroom_bytes)?;
+    Ok(file)
+}
+
+#[cfg(all(test, feature = "fdb"))]
+#[test]
+fn volatile_put_has_no_link_and_respects_limits() {
+    let budget = ReadStorageBudget {
+        download_bytes: 4096,
+        headroom_bytes: 0,
+        ..Default::default()
+    };
+    for size in [0, 31, 4096] {
+        let mut f = volatile_upload_file(size, budget).unwrap();
+        assert_eq!(f.metadata().unwrap().nlink(), 0);
+        assert_eq!(f.metadata().unwrap().len(), 0);
+        std::io::Write::write_all(&mut f, &vec![11; size as usize]).unwrap();
+        assert_eq!(f.metadata().unwrap().len(), size);
+    }
+    assert!(volatile_upload_file(4097, budget).is_err());
+    assert!(
+        volatile_upload_file(
+            1,
+            ReadStorageBudget {
+                headroom_bytes: u64::MAX,
+                ..budget
+            }
+        )
+        .is_err()
+    );
 }
 
 pub(crate) struct CachePin {

@@ -87,14 +87,15 @@ impl FdbClient {
         let deleting = change.replacement.is_none();
         let method = if deleting { "DELETE" } else { "PATCH" };
         let response = self
-            .retry_request(
+            .catalog_write(
                 method,
                 &path,
-                Some(&body),
+                &body,
                 &[
                     ("Content-Type", "application/json"),
                     (NAMESPACE, &namespace.to_string()),
                 ],
+                &format!("{path}/changes/{}", change.operation),
             )
             .map_err(|error| match error {
                 ClientError::NoLeader(_) => ClientError::Indeterminate(format!(
@@ -154,14 +155,15 @@ impl FdbClient {
             return Err(invalid("逻辑带库请求超过大小上限"));
         }
         let response = self
-            .retry_request(
+            .catalog_write(
                 "POST",
                 &path,
-                Some(&body),
+                &body,
                 &[
                     ("Content-Type", "application/json"),
                     (NAMESPACE, &namespace.to_string()),
                 ],
+                &format!("{path}/{}", request.id),
             )
             .map_err(|error| match error {
                 ClientError::NoLeader(_) => ClientError::Indeterminate(format!(
@@ -193,7 +195,23 @@ impl FdbClient {
             .as_array()
             .ok_or_else(|| ClientError::Verification("逻辑带库清单应答无效".into()))?;
         for item in items {
-            verify_definition(item)?;
+            let mut definition = item.clone();
+            if let Some(metadata) = definition
+                .as_object_mut()
+                .and_then(|item| item.remove("reconciliation"))
+            {
+                if !metadata.is_null()
+                    && (!metadata.is_object()
+                        || metadata["detail"].as_str().is_none_or(str::is_empty)
+                        || !metadata["operation"]
+                            .as_str()
+                            .and_then(|value| Uuid::parse_str(value).ok())
+                            .is_some_and(|id| !id.is_nil()))
+                {
+                    return Err(ClientError::Verification("逻辑带库对账信息无效".into()));
+                }
+            }
+            verify_definition(&definition)?;
         }
         Ok(value)
     }
@@ -223,4 +241,110 @@ fn stored_empty_library_is_readable_but_cannot_be_created() {
     let value = serde_json::json!({"version":1,"id":Uuid::new_v4(),"name":"empty","revision":2,"resources":{"drives":[],"storage_slots":[],"ie_slots":[]}});
     let mut record = verify_definition(&value).unwrap();
     assert!(record.normalize().is_err());
+}
+
+#[test]
+fn logical_writes_preserve_method_only_after_explicit_refusal() {
+    use super::tests::{response, server};
+    use serde_json::json;
+    use std::time::Duration;
+    let namespace = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let operation = Uuid::new_v4();
+    let definition = json!({"version":1,"id":id,"name":"test","resources":{"drives":["D1"],"storage_slots":[],"ie_slots":[]}});
+    for method in ["POST", "PATCH", "DELETE"] {
+        for refused in [false, true] {
+            let mut value = json!({"version":1,"namespace":namespace,"library_serial":"LIB","operation":operation,"fingerprint":"a".repeat(64),"deleted":method=="DELETE","logical_library":definition});
+            value["logical_library"]["revision"] = json!(if method == "POST" { 1 } else { 2 });
+            let (a, ta) = server(
+                response(
+                    503,
+                    if refused {
+                        r#"{"error":"writer_route_unavailable","dispatched":false}"#
+                    } else {
+                        "{}"
+                    },
+                ),
+                Duration::ZERO,
+            );
+            let (b, tb) = server(response(200, &value.to_string()), Duration::ZERO);
+            let client = FdbClient::new([a, b])
+                .unwrap()
+                .with_timeouts(Duration::from_secs(3), Duration::from_secs(1));
+            let result = if method == "POST" {
+                client.create_logical_library(
+                    "LIB",
+                    namespace,
+                    &serde_json::from_value(definition.clone()).unwrap(),
+                )
+            } else {
+                let replacement = (method == "PATCH").then(|| {
+                    serde_json::from_value(
+                        json!({"name":"test","resources":definition["resources"]}),
+                    )
+                    .unwrap()
+                });
+                client.change_logical_library(
+                    "LIB",
+                    namespace,
+                    id,
+                    ChangeLogicalLibrary {
+                        version: 1,
+                        operation,
+                        revision: 1,
+                        replacement,
+                    },
+                )
+            };
+            let first = String::from_utf8(ta.join().unwrap()).unwrap();
+            let second = String::from_utf8(tb.join().unwrap()).unwrap();
+            assert!(first.starts_with(method));
+            if refused {
+                assert!(second.starts_with(method), "{second}");
+                assert_eq!(
+                    first.split_once("\r\n\r\n").unwrap().1,
+                    second.split_once("\r\n\r\n").unwrap().1
+                );
+            } else {
+                assert!(second.starts_with("GET "));
+                assert!(
+                    second.contains(&if method == "POST" { id } else { operation }.to_string())
+                );
+            }
+            assert_eq!(result.unwrap(), value);
+        }
+    }
+}
+
+#[test]
+fn list_logical_libraries_accepts_reconciliation_metadata() {
+    use crate::client::fdb::tests::{response, server};
+    use serde_json::json;
+    let namespace = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    for (metadata, valid) in [
+        (Value::Null, true),
+        (
+            json!({"operation":Uuid::new_v4(),"observed_at":"2026-12-22T09:00:00Z","detail":"inventory changed"}),
+            true,
+        ),
+        (
+            json!({"operation":"bad","detail":"inventory changed"}),
+            false,
+        ),
+    ] {
+        let body = json!({"version":1,"library_serial":"LIB","namespace":namespace,"items":[{
+            "version":1,"id":id,"name":"test","revision":1,"resources":{"drives":["DRV"],"storage_slots":[1001],"ie_slots":[]},"reconciliation":metadata
+        }]});
+        let (endpoint, worker) =
+            server(response(200, &body.to_string()), std::time::Duration::ZERO);
+        let client = FdbClient::new([endpoint]).unwrap();
+        let result = client.list_logical_libraries("LIB", namespace);
+        if valid {
+            assert_eq!(result.unwrap(), body);
+        } else {
+            assert!(matches!(result, Err(ClientError::Verification(_))));
+        }
+        worker.join().unwrap();
+    }
 }

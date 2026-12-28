@@ -111,6 +111,22 @@ pub(super) async fn name_available_at(tr: &Transaction, ns: Uuid, name: &str) ->
     Ok(tr.get(&name_key(ns, name), false).await?.is_none())
 }
 
+#[cfg(test)]
+pub(super) fn set_barcode_reservation_fixture(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    barcode: &str,
+    reserved: bool,
+) {
+    let key = barcode_key(ns, serial, barcode);
+    if reserved {
+        tr.set(&key, Uuid::new_v4().as_bytes());
+    } else {
+        tr.clear(&key);
+    }
+}
+
 pub(super) async fn reserved_at(
     tr: &Transaction,
     ns: Uuid,
@@ -213,12 +229,14 @@ fn receipt(ns: Uuid, pool: &PoolRecord, selection: &Selection) -> Result<Value> 
         tapes[index]["volume_uuid"] = json!(volume);
         tapes[index]["status"] = json!("succeeded");
     }
+    let descriptor = pool.to_json()?;
     Ok(json!({
+        "created_at_millis":pool.created_at_millis,"policy":descriptor["policy"],
         "version":1,"library_serial":selection.serial,"namespace":ns,"logical_library":selection.logical,
         "id":pool.id,"name":pool.name,"file_limit":pool.file_limit,"status":status,
         "confirm_format":selection.confirm_format,"owner_epoch":selection.owner_epoch,
         "inventory_observed_at":selection.inventory_observed_at,"tapes":tapes,"detail":selection.detail,
-        "pool":if status == "succeeded" { Some(pool.to_json()?) } else { None },
+        "pool":if status == "succeeded" { Some(descriptor) } else { None },
     }))
 }
 

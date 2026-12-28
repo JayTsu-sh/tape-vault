@@ -332,6 +332,7 @@ impl ActiveMediaReader<'_> {
                 ReadAuthority::Reclaim(parent, expected.volume_id),
                 || reclaim_cache_space(cache_dir, self.storage),
                 prior_label,
+                None,
             )
             .await?;
         if head != expected {

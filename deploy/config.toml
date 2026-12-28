@@ -1,0 +1,4 @@
+# ltfsd --config /etc/tape-rs/config.toml
+# 每个节点的 S3 入口独立计数。取值 1 到 256，默认 8。
+# 建议在同目录原子替换文件。服务每秒检查一次，已在途的请求可继续完成。
+s3-max-inflight = 8

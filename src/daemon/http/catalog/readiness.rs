@@ -1,11 +1,7 @@
 //! 检查活动目录路由、设备交还状态及逐驱许可。
 use super::*;
 
-pub(super) async fn ready(
-    State(ctx): State<Arc<Context>>,
-    loaded: Option<axum::Extension<Arc<Vec<crate::daemon::drive::DriveHandle>>>>,
-    request: Request,
-) -> Response {
+pub(super) async fn ready(State(ctx): State<Arc<Context>>, request: Request) -> Response {
     // 内部单库探测只检查该库，避免双库 owner 分散时互相探测整个集群。
     let scope = match request.uri().query() {
         None => None,
@@ -14,11 +10,43 @@ pub(super) async fn ready(
             _ => return invalid("readyz 查询只支持单个 library 序列号"),
         },
     };
-    if scope.is_some_and(|serial| !ctx.routes.contains_key(serial)) {
+    let routes = ctx.routes_snapshot();
+    let missing = match scope {
+        Some(serial) if routes.contains_key(serial) => Vec::new(),
+        Some(serial) if ctx.owner.is_some() => {
+            match ctx.catalog.get_managed_library(serial).await {
+                Ok(Some(_)) => vec![serial.to_owned()],
+                Ok(None) => Vec::new(),
+                Err(error) => return catalog_error(error),
+            }
+        }
+        None if ctx.owner.is_some() || routes.is_empty() => {
+            match ctx.catalog.list_managed_libraries().await {
+                Ok(managed) => managed
+                    .into_iter()
+                    .map(|lib| lib.changer_serial)
+                    .filter(|serial| !routes.contains_key(serial))
+                    .collect(),
+                Err(error) => return catalog_error(error),
+            }
+        }
+        _ => Vec::new(),
+    };
+    if !missing.is_empty() {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "ready": false,
+                "error": "libraries_unattached",
+                "detail": format!("本地尚未挂载 FDB 受管带库：{}", missing.join(", ")),
+                "missing_libraries": missing,
+            }),
+        );
+    }
+    if scope.is_some_and(|serial| !routes.contains_key(serial)) {
         return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
     }
-    for (serial, expected) in ctx
-        .routes
+    for (serial, expected) in routes
         .iter()
         .filter(|(serial, _)| scope.is_none_or(|id| id == serial.as_str()))
     {
@@ -30,8 +58,29 @@ pub(super) async fn ready(
         }
     }
     if let Some(owner) = &ctx.owner {
-        for (serial, route) in ctx
-            .routes
+        let serials: Vec<_> = routes
+            .keys()
+            .map(String::as_str)
+            .filter(|serial| scope.is_none_or(|id| id == *serial))
+            .collect();
+        match ctx.catalog.first_pending_library_onboard(&serials).await {
+            Ok(Some(record)) => {
+                return reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({
+                        "ready": false,
+                        "error": "library_onboard_pending",
+                        "detail": "带库尚未完成首次在线纳管",
+                        "library": record.changer_serial,
+                        "phase": record.phase,
+                    }),
+                );
+            }
+            Ok(None) => {}
+            Err(error) => return catalog_error(error),
+        }
+        let all_drives = ctx.drives_snapshot();
+        for (serial, route) in routes
             .iter()
             .filter(|(serial, _)| scope.is_none_or(|id| id == serial.as_str()))
         {
@@ -44,10 +93,8 @@ pub(super) async fn ready(
                 Ok(_) => {}
                 Err(error) => return catalog_error(error),
             }
-            if let Some(drives) = loaded
-                .as_ref()
-                .filter(|list| list.iter().any(|drive| drive.library == *serial))
-            {
+            if all_drives.iter().any(|drive| drive.library == *serial) {
+                let drives = &all_drives;
                 let mut available = false;
                 let mut remote = std::collections::BTreeSet::new();
                 for drive in drives.iter().filter(|drive| drive.library == *serial) {

@@ -399,8 +399,12 @@ pub(in crate::managed_catalog) async fn require_pool_without_reclaim_in(
     pool: Uuid,
     drive_scoped: bool,
 ) -> Result<()> {
-    tape_import::require_app_pool_readable(tr, namespace, pool).await?;
-    require_pool_mutation_barriers_in(tr, namespace, pool, drive_scoped).await
+    let (readable, barriers) = tokio::join!(
+        tape_import::require_app_pool_readable(tr, namespace, pool),
+        require_pool_mutation_barriers_in(tr, namespace, pool, drive_scoped),
+    );
+    readable?;
+    barriers
 }
 
 pub(in crate::managed_catalog) async fn require_pool_mutation_barriers_at(
@@ -417,18 +421,27 @@ pub(in crate::managed_catalog) async fn require_pool_mutation_barriers_in(
     pool: Uuid,
     drive_scoped: bool,
 ) -> Result<()> {
-    tape_import::require_pool_readable(tr, namespace, pool).await?;
-    if let Some(raw) = tr.get(&pool_key(namespace, pool), false).await? {
-        let record = decode_pool(pool, &raw)?;
-        native_device::require_library_available_in(
-            tr,
-            namespace,
-            &record.library_serial,
-            drive_scoped,
-        )
-        .await?;
-    }
-    if held_task_at(tr, namespace, pool).await?.is_some() {
+    let library = async {
+        if let Some(raw) = tr.get(&pool_key(namespace, pool), false).await? {
+            let record = decode_pool(pool, &raw)?;
+            native_device::require_library_available_in(
+                tr,
+                namespace,
+                &record.library_serial,
+                drive_scoped,
+            )
+            .await?;
+        }
+        Ok::<_, CatalogError>(())
+    };
+    let (readable, library, held) = tokio::join!(
+        tape_import::require_pool_readable(tr, namespace, pool),
+        library,
+        held_task_at(tr, namespace, pool),
+    );
+    readable?;
+    library?;
+    if held?.is_some() {
         return Err(CatalogError::PoolBusy);
     }
     Ok(())
@@ -1418,13 +1431,8 @@ mod tests {
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
         let ns = Uuid::new_v4();
         let serial = format!("SIM-NODE-TASK-{ns}");
-        let challenge = Uuid::new_v4();
-        let replies=(1..=3).map(|node|json!({"version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":node,"term":7,"leader":2,"role":if node==2 {"Leader"}else{"Follower"},"members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,"applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect::<Vec<_>>();
         let route = catalog
-            .initialize_native_library(
-                ns,
-                &verify_native_barriers(&serial, challenge, &replies).unwrap(),
-            )
+            .init_test_whole_library_route(&serial, ns)
             .await
             .unwrap();
         catalog
@@ -1940,13 +1948,8 @@ mod tests {
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
         let ns = Uuid::new_v4();
         let serial = format!("SIM-NODE-TASK-{ns}");
-        let challenge = Uuid::new_v4();
-        let replies=(1..=3).map(|node|json!({"version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":node,"term":7,"leader":2,"role":if node==2 {"Leader"}else{"Follower"},"members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,"applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect::<Vec<_>>();
         let route = catalog
-            .initialize_native_library(
-                ns,
-                &verify_native_barriers(&serial, challenge, &replies).unwrap(),
-            )
+            .init_test_whole_library_route(&serial, ns)
             .await
             .unwrap();
         catalog

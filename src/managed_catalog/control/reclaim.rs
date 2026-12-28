@@ -40,7 +40,10 @@ mod obsolete_copies;
 mod prepared_cancel;
 mod upload_retry;
 pub(crate) use children::RetainedLedgerAuthority;
-pub(super) use children::require_write_group_lane_at;
+pub(super) use children::{
+    ordinary_write_pool_at, require_write_group_lane_at, require_write_group_member_at,
+    write_group_member_has_reclaim_identity,
+};
 pub(in crate::managed_catalog) use children::{
     require_intent_at, require_intent_in, require_receipt_at, require_receipt_in,
     require_request_at, require_request_in,
@@ -127,7 +130,7 @@ fn domain(ns: Uuid, kind: u8) -> Vec<u8> {
     key.push(kind);
     key
 }
-fn gate_key(ns: Uuid, pool: Uuid) -> Vec<u8> {
+pub(super) fn gate_key(ns: Uuid, pool: Uuid) -> Vec<u8> {
     let mut key = domain(ns, b'p');
     key.extend_from_slice(pool.as_bytes());
     key
@@ -246,7 +249,11 @@ async fn pool_gate_at(tr: &Transaction, ns: Uuid, pool: Uuid) -> Result<Option<V
     Ok(Some(token))
 }
 
-async fn require_metadata_copy_idle_at(tr: &Transaction, ns: Uuid, pool: Uuid) -> Result<()> {
+pub(super) async fn require_metadata_copy_idle_at(
+    tr: &Transaction,
+    ns: Uuid,
+    pool: Uuid,
+) -> Result<()> {
     if let Some(token) = pool_gate_at(tr, ns, pool).await? {
         let mut key = domain(ns, b'A');
         key.extend_from_slice(

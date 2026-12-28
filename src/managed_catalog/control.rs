@@ -10,8 +10,9 @@ mod management_policy;
 mod management_request;
 pub use management_request::ManagementRequest;
 
-mod library_observations;
-pub(crate) use library_observations::ChangerRescanSample;
+pub(super) mod library_observations;
+pub(crate) use library_observations::{ChangerRescanSample, inventory_observation_is_fresh};
+pub(crate) use library_observations::{MAX_INVENTORY_OWNER_EPOCH, validate_changer_inventory};
 pub(super) mod logical_libraries;
 pub(crate) use logical_libraries::{
     Change as LogicalLibraryChange, Creation as LogicalLibraryCreation,
@@ -33,6 +34,8 @@ pub(super) mod replicated_pools;
 pub(crate) use replicated_pools::archive::{ReplicaObjectMetadata, ReplicaUpload};
 pub(crate) use replicated_pools::files::ReplicaFile;
 pub use replicated_pools::files::ReplicaRead;
+pub(super) mod s3_buckets;
+pub(crate) use s3_buckets::S3BucketLookup;
 mod scoped_pools;
 mod selected_pool;
 pub use active_pools::ActivePoolCreation;
@@ -397,15 +400,29 @@ fn decode_assignment(serial: &str, barcode: &str, bytes: &[u8]) -> Result<TapeAs
 }
 
 async fn require_assignment_index(tr: &Transaction, assignment: &TapeAssignment) -> Result<()> {
-    require_managed_layout(tr, assignment.namespace).await?;
-    let key = namespace_assignment_key(
+    require_assignment_index_at(
+        tr,
         assignment.namespace,
         assignment.pool_id,
         &assignment.library_serial,
         &assignment.barcode,
-    );
-    let expected = encode_namespace_assignment(&assignment.library_serial, &assignment.barcode);
-    match tr.get(&key, false).await? {
+    )
+    .await
+}
+
+async fn require_assignment_index_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    pool: Uuid,
+    serial: &str,
+    barcode: &str,
+) -> Result<()> {
+    let key = namespace_assignment_key(namespace, pool, serial, barcode);
+    let expected = encode_namespace_assignment(serial, barcode);
+    let (layout, indexed) =
+        tokio::join!(require_managed_layout(tr, namespace), tr.get(&key, false),);
+    layout?;
+    match indexed? {
         Some(value) if value.as_ref() == expected.as_slice() => Ok(()),
         _ => Err(CatalogError::Corrupt("磁带归属命名空间索引缺失或损坏")),
     }
@@ -424,15 +441,7 @@ pub(crate) fn validate_barcode(barcode: &str) -> Result<()> {
 }
 
 pub(crate) fn validate_physical_serial(serial: &str) -> Result<()> {
-    validate_serial(serial)?;
-    if serial.len() > 64
-        || !serial
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err(CatalogError::Invalid("带库序列号不符合集群配置格式"));
-    }
-    Ok(())
+    crate::library::validate_physical_serial(serial).map_err(CatalogError::Invalid)
 }
 
 fn validate_placement(p: &VolumePlacement) -> Result<()> {
@@ -620,37 +629,44 @@ async fn verified_placement_in_state(
         return Ok(None);
     };
     let p = decode_placement(volume_id, &bytes)?;
-    match required {
-        // This helper is read-only. Sealed and Active imports remain readable,
-        // while all mutation entry points still require exactly Ready.
-        NamespaceState::Ready => require_namespace_readable(tr, p.namespace).await?,
-        NamespaceState::Building | NamespaceState::Verified => {
-            if tr.get(&namespace_key(p.namespace), false).await?.as_deref()
-                != Some(&[required as u8][..])
-            {
-                return Err(CatalogError::Incomplete);
+    let namespace = async {
+        match required {
+            // This helper is read-only. Sealed and Active imports remain readable,
+            // while all mutation entry points still require exactly Ready.
+            NamespaceState::Ready => require_namespace_readable(tr, p.namespace).await?,
+            NamespaceState::Building | NamespaceState::Verified => {
+                if tr.get(&namespace_key(p.namespace), false).await?.as_deref()
+                    != Some(&[required as u8][..])
+                {
+                    return Err(CatalogError::Incomplete);
+                }
+            }
+            NamespaceState::Discarded
+            | NamespaceState::Rejected
+            | NamespaceState::Verifying
+            | NamespaceState::Sealed
+            | NamespaceState::Active => {
+                return Err(CatalogError::Invalid("卷放置校验状态无效"));
             }
         }
-        NamespaceState::Discarded
-        | NamespaceState::Rejected
-        | NamespaceState::Verifying
-        | NamespaceState::Sealed
-        | NamespaceState::Active => {
-            return Err(CatalogError::Invalid("卷放置校验状态无效"));
-        }
-    }
-    if tr
-        .get(&barcode_key(&p.library_serial, &p.barcode), false)
-        .await?
-        .as_deref()
-        != Some(volume_id.as_bytes())
-    {
+        Ok(())
+    };
+    let barcode = barcode_key(&p.library_serial, &p.barcode);
+    let assignment = assignment_key(&p.library_serial, &p.barcode);
+    // The decoded placement provides every key identity at the same read
+    // version. Use these observations only after matching the actual assignment.
+    let (namespace, reverse, assigned, index, pool) = tokio::join!(
+        namespace,
+        tr.get(&barcode, false),
+        tr.get(&assignment, false),
+        require_assignment_index_at(tr, p.namespace, p.pool_id, &p.library_serial, &p.barcode),
+        require_pool_library(tr, p.namespace, p.pool_id, &p.library_serial),
+    );
+    namespace?;
+    if reverse?.as_deref() != Some(volume_id.as_bytes()) {
         return Err(CatalogError::Corrupt("磁带条码反向索引"));
     }
-    let assigned = tr
-        .get(&assignment_key(&p.library_serial, &p.barcode), false)
-        .await?
-        .ok_or(CatalogError::Corrupt("卷放置缺少磁带分配"))?;
+    let assigned = assigned?.ok_or(CatalogError::Corrupt("卷放置缺少磁带分配"))?;
     let assigned = decode_assignment(&p.library_serial, &p.barcode, &assigned)?;
     if assigned.namespace != p.namespace
         || assigned.pool_id != p.pool_id
@@ -658,8 +674,8 @@ async fn verified_placement_in_state(
     {
         return Err(CatalogError::Corrupt("磁带分配与卷放置不一致"));
     }
-    require_assignment_index(tr, &assigned).await?;
-    require_pool_library(tr, p.namespace, p.pool_id, &p.library_serial).await?;
+    index?;
+    pool?;
     Ok(Some(p))
 }
 
@@ -886,10 +902,23 @@ pub(super) async fn require_pool_library(
         .await?
         .ok_or(CatalogError::Invalid("pool 不存在"))?;
     let pool = decode_pool(pool_id, &pool)?;
-    if retired_pool_revision_at(tr, namespace, pool_id)
-        .await?
-        .is_some()
-    {
+    require_pool_library_for_record(tr, namespace, &pool, serial).await
+}
+
+async fn require_pool_library_for_record(
+    tr: &Transaction,
+    namespace: Uuid,
+    pool: &PoolRecord,
+    serial: &str,
+) -> Result<()> {
+    let managed_key = managed_key(namespace);
+    let library_key = library_key(namespace, serial);
+    let (retired, managed, library) = tokio::join!(
+        retired_pool_revision_at(tr, namespace, pool.id),
+        tr.get(&managed_key, false),
+        tr.get(&library_key, false),
+    );
+    if retired?.is_some() {
         return Err(CatalogError::Corrupt("退役池仍存在主记录"));
     }
     if pool.library_serial != serial {
@@ -897,15 +926,12 @@ pub(super) async fn require_pool_library(
             "pool 不属于目标物理带库，跨库操作必须使用另一个池",
         ));
     }
-    match tr.get(&managed_key(namespace), false).await?.as_deref() {
+    match managed?.as_deref() {
         Some([]) => require_managed_layout(tr, namespace).await?,
         Some(_) => return Err(CatalogError::Corrupt("受管命名空间标记")),
         None => {}
     }
-    let library = tr
-        .get(&library_key(namespace, serial), false)
-        .await?
-        .ok_or(CatalogError::Invalid("带库不属于逻辑命名空间"))?;
+    let library = library?.ok_or(CatalogError::Invalid("带库不属于逻辑命名空间"))?;
     if !library.is_empty() {
         return Err(CatalogError::Corrupt("物理带库归属记录"));
     }
@@ -2318,16 +2344,15 @@ pub(super) mod tests {
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；验证布局版本拒绝与不回填，不操作设备"]
     async fn managed_layout_is_required_before_active_use_and_is_never_backfilled() {
-        use serde_json::json;
         let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
         let _network = unsafe { foundationdb::boot() };
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
         let ns = Uuid::new_v4();
         let serial = format!("SIM-LAYOUT-{ns}");
-        let challenge = Uuid::new_v4();
-        let replies=(1..=3).map(|node|json!({"version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":node,"term":7,"leader":2,"role":if node==2 {"Leader"}else{"Follower"},"members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,"applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect::<Vec<_>>();
-        let proof = verify_native_barriers(&serial, challenge, &replies).unwrap();
-        let route = catalog.initialize_native_library(ns, &proof).await.unwrap();
+        let route = catalog
+            .init_test_whole_library_route(&serial, ns)
+            .await
+            .unwrap();
         catalog
             .claim_active_owner_epoch(&serial, 100)
             .await
@@ -2342,11 +2367,11 @@ pub(super) mod tests {
         tr.clear(&layout_key);
         tr.commit().await.unwrap();
         assert!(matches!(
-            catalog.native_initialization_status(&serial, ns).await,
+            catalog.active_library_route(&serial).await,
             Err(CatalogError::Corrupt(_))
         ));
         assert!(matches!(
-            catalog.initialize_native_library(ns, &proof).await,
+            catalog.init_test_whole_library_route(&serial, ns).await,
             Err(CatalogError::Corrupt(_))
         ));
         assert!(matches!(
@@ -2371,7 +2396,7 @@ pub(super) mod tests {
             tr.set(&layout_key, &[unsupported]);
             tr.commit().await.unwrap();
             assert!(matches!(
-                catalog.native_initialization_status(&serial, ns).await,
+                catalog.active_library_route(&serial).await,
                 Err(CatalogError::Corrupt(_))
             ));
             assert!(matches!(
@@ -2388,10 +2413,7 @@ pub(super) mod tests {
         tr.set(&layout_key, &[MANAGED_LAYOUT_VERSION]);
         tr.commit().await.unwrap();
         assert_eq!(
-            catalog
-                .native_initialization_status(&serial, ns)
-                .await
-                .unwrap(),
+            catalog.active_library_route(&serial).await.unwrap(),
             Some(route)
         );
         let candidate = Uuid::new_v4();
@@ -2431,7 +2453,6 @@ pub(super) mod tests {
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；旧孤立索引不能获得新布局标记，不操作设备"]
     async fn orphan_namespace_rows_are_not_relabelled_as_current_data() {
-        use serde_json::json;
         let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
         let _network = unsafe { foundationdb::boot() };
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
@@ -2454,11 +2475,8 @@ pub(super) mod tests {
                 Err(CatalogError::Corrupt(_))
             ));
             let serial = format!("SIM-ORPHAN-{ns}");
-            let challenge = Uuid::new_v4();
-            let replies=(1..=3).map(|node|json!({"version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":node,"term":7,"leader":2,"role":if node==2 {"Leader"}else{"Follower"},"members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,"applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect::<Vec<_>>();
-            let proof = verify_native_barriers(&serial, challenge, &replies).unwrap();
             assert!(matches!(
-                catalog.initialize_native_library(ns, &proof).await,
+                catalog.init_test_whole_library_route(&serial, ns).await,
                 Err(CatalogError::Invalid(_))
             ));
             assert!(
@@ -3466,6 +3484,113 @@ pub(super) mod tests {
                 && copy.ltfs_file_uid == receipt.ltfs_file_uid
                 && found == placement
         ));
+        let pool_name = pool.id.to_string();
+        let components = vec![pool_name.as_bytes(), receipt.name.as_slice()];
+        let tr = catalog.db.create_trx().unwrap();
+        let expected =
+            lookup::resolve_active_path_at_mode(&tr, namespace, components.clone(), true)
+                .await
+                .unwrap();
+        assert!(matches!(expected, Some(ResolvedPath::File { .. })));
+        assert_eq!(
+            lookup::resolve_read_path_at(&tr, namespace, components.clone(), true)
+                .await
+                .unwrap(),
+            expected
+        );
+        drop(tr);
+
+        // A corrupted speculative leaf under an absent pool root cannot
+        // change the authoritative result for that path.
+        let tr = catalog.db.create_trx().unwrap();
+        tr.clear(&child_key(namespace, Uuid::nil(), pool_name.as_bytes()));
+        tr.set(&child_key(namespace, pool_root, &receipt.name), b"broken");
+        assert_eq!(
+            lookup::resolve_read_path_at(&tr, namespace, components.clone(), true)
+                .await
+                .unwrap(),
+            None
+        );
+        drop(tr);
+
+        // A valid noncanonical root must use its actual inode, even if
+        // the leaf under the deterministic hint is corrupt.
+        let tr = catalog.db.create_trx().unwrap();
+        let alternate = Uuid::new_v4();
+        let root_node = tr
+            .get(&node_key(namespace, pool_root), true)
+            .await
+            .unwrap()
+            .unwrap();
+        let body_node = tr
+            .get(&node_key(namespace, receipt.file_id), true)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut body_node = decode_node(&body_node).unwrap();
+        body_node.parent = alternate;
+        tr.set(&node_key(namespace, alternate), &root_node);
+        tr.set(
+            &child_key(namespace, Uuid::nil(), pool_name.as_bytes()),
+            alternate.as_bytes(),
+        );
+        tr.set(
+            &node_key(namespace, receipt.file_id),
+            &encode_node(&body_node),
+        );
+        tr.set(
+            &child_key(namespace, alternate, &receipt.name),
+            receipt.file_id.as_bytes(),
+        );
+        tr.set(&child_key(namespace, pool_root, &receipt.name), b"broken");
+        assert_eq!(
+            lookup::resolve_read_path_at(&tr, namespace, components, true)
+                .await
+                .unwrap(),
+            expected
+        );
+        drop(tr);
+
+        let Some(ResolvedPath::File { copy, .. }) =
+            catalog.resolve_path(namespace, &path).await.unwrap()
+        else {
+            panic!("expected an imported file");
+        };
+        // Each corruption is confined to an uncommitted transaction.
+        let tr = catalog.db.create_trx().unwrap();
+        tr.set(&reconcile_volume_key(volume), b"pending");
+        tr.set(&placement_key(volume), b"malformed");
+        assert!(matches!(
+            lookup::require_serving_copy_at(&tr, namespace, &copy).await,
+            Err(CatalogError::Incomplete)
+        ));
+        drop(tr);
+        let tr = catalog.db.create_trx().unwrap();
+        tr.set(
+            &ready_volume_key(volume),
+            &encode_ready_volume(scan, "UNRELATED"),
+        );
+        assert!(matches!(
+            lookup::require_serving_copy_at(&tr, namespace, &copy).await,
+            Err(CatalogError::Corrupt(_))
+        ));
+        drop(tr);
+        let tr = catalog.db.create_trx().unwrap();
+        let mut wrong_scan = copy.clone();
+        wrong_scan.volume_scan_id = Uuid::new_v4();
+        assert!(matches!(
+            lookup::require_serving_copy_at(&tr, namespace, &wrong_scan).await,
+            Err(CatalogError::Incomplete)
+        ));
+        drop(tr);
+        let tr = catalog.db.create_trx().unwrap();
+        tr.clear(&barcode_key(&serial, &placement.barcode));
+        tr.clear(&assignment_key(&serial, &placement.barcode));
+        assert!(matches!(
+            verified_placement(&tr, volume).await,
+            Err(CatalogError::Corrupt("磁带条码反向索引"))
+        ));
+        drop(tr);
         let read = catalog
             .resolve_read(namespace, &path, &source_cache)
             .await

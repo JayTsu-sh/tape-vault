@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use clap::Args;
 use serde_json::Value;
 use tape_rs::client::Client;
@@ -52,17 +54,339 @@ pub fn libraries(value: Value, output: ListOutput) -> Result<(), Box<dyn std::er
     }
     let rows: Vec<_> = items
         .iter()
-        .map(|row| ["name", "model", "library_serial", "active_node"].map(|key| text(&row[key])))
+        .map(|row| {
+            [
+                "name",
+                "model",
+                "library_serial",
+                "lifecycle_state",
+                "active_node",
+            ]
+            .map(|key| text(&row[key]))
+        })
         .collect();
     print!(
         "{}",
         super::table::render(
-            ["Library name", "Model", "Serial number", "Active node"],
+            [
+                "Library name",
+                "Model",
+                "Serial number",
+                "State",
+                "Active node"
+            ],
             &rows,
-            &[3],
+            &[4],
             !output.no_header
         )
     );
+    Ok(())
+}
+
+fn join_strings(value: &Value) -> String {
+    let items: Vec<&str> = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if items.is_empty() {
+        "-".into()
+    } else {
+        items.join(",")
+    }
+}
+
+fn format_nodes_summary(row: &Value) -> String {
+    let total_drives = row["drive_serials"].as_array().map(Vec::len).unwrap_or(0);
+    let parts: Vec<String> = row["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|node| {
+            let id = text(&node["node_id"]);
+            let ch = if node["changer_visible"].as_bool() == Some(true) {
+                "changer,"
+            } else {
+                ""
+            };
+            let visible = node["visible_drives"].as_array().map(Vec::len).unwrap_or(0);
+            format!("{id}({ch}{visible}/{total_drives})")
+        })
+        .collect();
+    if parts.is_empty() {
+        "-".into()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn format_pr_summary(row: &Value) -> String {
+    let items = row["pr_status"].as_array();
+    let Some(items) = items else {
+        return "-".into();
+    };
+    if items.is_empty() {
+        return "unknown".into();
+    }
+    let mut occupied = items
+        .iter()
+        .filter(|item| item["pr_occupied"].as_bool() == Some(true))
+        .peekable();
+    if occupied.peek().is_some() {
+        if occupied.clone().any(|item| {
+            item["holder_key"]
+                .as_str()
+                .is_some_and(|key| !key.is_empty())
+        }) {
+            return "reserved".into();
+        }
+        if occupied.all(|item| {
+            item["error"].is_null() && item["keys"].as_array().is_some_and(|keys| !keys.is_empty())
+        }) {
+            return "外部注册".into();
+        }
+        return "occupied".into();
+    }
+    if items.iter().any(|item| item["error"].is_string()) {
+        return "error".into();
+    }
+    if items
+        .iter()
+        .any(|item| item["pr_unsupported"].as_bool() == Some(true))
+    {
+        return "unsupported".into();
+    }
+    if items
+        .iter()
+        .any(|item| item["visible"].as_bool() != Some(true))
+    {
+        return "unknown".into();
+    }
+    if items.iter().all(|item| {
+        item["visible"].as_bool() == Some(true)
+            && item["pr_occupied"].as_bool() == Some(false)
+            && item["pr_unsupported"].as_bool() == Some(false)
+            && item["error"].is_null()
+    }) {
+        return "clear".into();
+    }
+    "unknown".into()
+}
+
+fn format_blocking_reasons(row: &Value) -> String {
+    let parts: Vec<String> = row["blocking_reasons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|reason| {
+            let code = text(&reason["code"]);
+            match reason["device_serial"].as_str() {
+                Some(serial) if !serial.is_empty() => format!("{code}({serial})"),
+                _ => code,
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        "-".into()
+    } else {
+        parts.join("; ")
+    }
+}
+
+fn warn_node_errors(node_errors: &[Value]) {
+    if node_errors.is_empty() {
+        return;
+    }
+    eprintln!("警告：以下节点发现失败或超时，当前结果可能不完整：");
+    for err in node_errors {
+        let node_id = text(&err["node_id"]);
+        let endpoint = err["endpoint"].as_str().unwrap_or("-");
+        let code = text(&err["code"]);
+        let message = text(&err["message"]);
+        eprintln!("  - 节点 {node_id} ({endpoint}) [{code}]: {message}");
+    }
+}
+
+pub fn discover(value: Value, output: ListOutput) -> Result<(), Box<dyn std::error::Error>> {
+    let candidates = value["candidates"]
+        .as_array()
+        .ok_or("带库发现响应缺少 candidates 数组")?;
+    let node_errors = value["node_errors"]
+        .as_array()
+        .ok_or("带库发现响应缺少 node_errors 数组")?;
+
+    if json(&value, output.json, output.jsonpp) {
+        warn_node_errors(node_errors);
+        return Ok(());
+    }
+
+    let by_serial: BTreeMap<_, _> = candidates
+        .iter()
+        .filter_map(|candidate| Some((candidate["changer_serial"].as_str()?, candidate)))
+        .collect();
+    let mut shown = BTreeSet::new();
+    let mut rows = Vec::new();
+    for visible in value["visible_changers"].as_array().into_iter().flatten() {
+        let serial = visible["changer_serial"].as_str();
+        shown.extend(serial);
+        let candidate = serial.and_then(|serial| by_serial.get(serial).copied());
+        rows.push(discovery_row(visible, candidate, Some(visible)));
+    }
+    rows.extend(
+        candidates
+            .iter()
+            .filter(|candidate| {
+                !candidate["changer_serial"]
+                    .as_str()
+                    .is_some_and(|serial| shown.contains(serial))
+            })
+            .map(|candidate| discovery_row(candidate, Some(candidate), None)),
+    );
+
+    print!(
+        "{}",
+        super::table::render(
+            [
+                "Changer serial",
+                "Vendor/Product",
+                "Drives",
+                "Nodes",
+                "Paths",
+                "FC target ports",
+                "PR_STATUS",
+                "Status",
+                "Blocking reasons",
+            ],
+            &rows,
+            &[],
+            !output.no_header
+        )
+    );
+    warn_node_errors(node_errors);
+    for warning in value["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        eprintln!("警告：{warning}");
+    }
+    Ok(())
+}
+
+fn discovery_row(
+    identity: &Value,
+    candidate: Option<&Value>,
+    visible: Option<&Value>,
+) -> [String; 9] {
+    let model_field = |key: &str| {
+        candidate
+            .and_then(|row| row[key].as_str())
+            .filter(|text| !text.trim().is_empty())
+            .or_else(|| identity[key].as_str())
+            .unwrap_or("")
+    };
+    let vendor_product = format!("{} {}", model_field("vendor"), model_field("product"));
+    let mut paths = Vec::new();
+    let mut ports: BTreeSet<_> = candidate
+        .and_then(|row| row["changer_target_ports"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if let Some(nodes) = visible.and_then(|visible| visible["paths"].as_object()) {
+        for (node, devices) in nodes {
+            for device in devices.as_array().into_iter().flatten() {
+                let port = device["fc_target_port"].as_str();
+                ports.extend(port);
+                let sg = text(&device["device_path"]);
+                let path = match (port, device["lun"].as_u64()) {
+                    (Some(port), Some(lun)) => format!("{node}:{sg} [{port}/{lun}]"),
+                    (_, Some(lun)) => format!("{node}:{sg} [LUN {lun}]"),
+                    _ => format!("{node}:{sg}"),
+                };
+                paths.push(path);
+            }
+        }
+    }
+    let managed = visible.and_then(|visible| visible["managed"].as_bool());
+    let status = match (
+        managed,
+        candidate.and_then(|candidate| candidate["eligible"].as_bool()),
+    ) {
+        (Some(true), _) => "已纳管",
+        (_, Some(true)) => "可纳管",
+        (_, Some(false)) => "纳管受阻",
+        (Some(false), None) => "未纳管，待验证",
+        (None, None) => "纳管状态未知，待验证",
+    };
+    let field = |format: fn(&Value) -> String| candidate.map(format).unwrap_or_else(|| "-".into());
+    [
+        identity["changer_serial"]
+            .as_str()
+            .map_or_else(|| "未知".into(), |_| text(&identity["changer_serial"])),
+        if vendor_product.trim().is_empty() {
+            "-".into()
+        } else {
+            text(&Value::String(vendor_product.trim().to_owned()))
+        },
+        field(|row| join_strings(&row["drive_serials"])),
+        field(format_nodes_summary),
+        if paths.is_empty() {
+            "-".into()
+        } else {
+            paths.join(" ")
+        },
+        if ports.is_empty() {
+            "-".into()
+        } else {
+            ports.into_iter().collect::<Vec<_>>().join(",")
+        },
+        match (managed, candidate) {
+            (Some(true), _) => "registered".into(),
+            (_, None) if visible.is_some() => "unknown".into(),
+            _ => field(format_pr_summary),
+        },
+        status.into(),
+        if visible.is_some_and(|visible| visible["serial_conflict"].as_bool() == Some(true)) {
+            "序列号观测冲突".into()
+        } else {
+            field(format_blocking_reasons)
+        },
+    ]
+}
+
+pub fn onboard_receipt(
+    value: Value,
+    compact_json: bool,
+    pretty_json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if json(&value, compact_json, pretty_json) {
+        return Ok(());
+    }
+    let phase = match value["phase"].as_str() {
+        Some("onboarding") => "onboarding (纳管中，等待带库初始化与首次库存同步)".to_owned(),
+        Some("blocked") => "blocked (已阻塞，修复原因后可按原机械手序列号重新提交)".to_owned(),
+        Some("online") => "online (已上线)".to_owned(),
+        _ => text(&value["phase"]),
+    };
+    let mut rows = vec![
+        ["Changer serial".into(), text(&value["changer_serial"])],
+        ["Name".into(), text(&value["name"])],
+        ["Namespace".into(), text(&value["namespace"])],
+        ["Phase".into(), phase],
+        ["Auto resume".into(), text(&value["auto_resume"])],
+        ["FC target port".into(), text(&value["changer_target_port"])],
+        ["Drives".into(), join_strings(&value["drive_serials"])],
+    ];
+    if value.get("reason").is_some_and(|v| !v.is_null())
+        || value["phase"].as_str() == Some("blocked")
+    {
+        rows.push(["Reason".into(), text(&value["reason"])]);
+    }
+    rows.push(["Updated at".into(), text(&value["updated_at_millis"])]);
+    print!("{}", super::table::render(["", ""], &rows, &[], false));
     Ok(())
 }
 
@@ -219,4 +543,72 @@ pub fn tape(
         None
     };
     show(fdb.tape_inventory_entry(&serial, pool, barcode)?, output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_pr_summary;
+    use serde_json::json;
+
+    #[test]
+    fn discover_pr_summary_distinguishes_reservation_from_external_registrations() {
+        let row = json!({
+            "pr_status": [
+                {"serial": "QUANTUMFQR2533001_LLA", "pr_occupied": true,
+                 "holder_key": "0x0000000000000001", "holder_type": 3,
+                 "keys": ["0x0000000000000001"]},
+                {"serial": "C4431F5000", "pr_occupied": true,
+                 "keys": ["0x0000000000000002"]}
+            ]
+        });
+        assert_eq!(format_pr_summary(&row), "reserved");
+        let registration_only = json!({"pr_status": [row["pr_status"][1]]});
+        assert_eq!(format_pr_summary(&registration_only), "外部注册");
+    }
+
+    #[test]
+    fn format_pr_summary_distinguishes_clear_occupied_error_unsupported_and_unknown() {
+        let clear = json!({
+            "pr_status": [
+                {"serial": "CH-1", "visible": true, "pr_occupied": false, "pr_unsupported": false},
+                {"serial": "DR-1", "visible": true, "pr_occupied": false, "pr_unsupported": false}
+            ]
+        });
+        assert_eq!(format_pr_summary(&clear), "clear");
+
+        let invisible = json!({
+            "pr_status": [
+                {"serial": "CH-1", "visible": true, "pr_occupied": false, "pr_unsupported": false},
+                {"serial": "DR-MISSING", "visible": false, "pr_occupied": false, "pr_unsupported": false}
+            ]
+        });
+        assert_eq!(format_pr_summary(&invisible), "unknown");
+
+        let unsupported = json!({
+            "pr_status": [
+                {"serial": "CH-1", "visible": true, "pr_occupied": false, "pr_unsupported": true},
+                {"serial": "DR-1", "visible": true, "pr_occupied": false, "pr_unsupported": false}
+            ]
+        });
+        assert_eq!(format_pr_summary(&unsupported), "unsupported");
+
+        let probe_err = json!({
+            "pr_status": [
+                {"serial": "CH-1", "visible": true, "pr_occupied": false, "pr_unsupported": false, "error": "SCSI error"},
+                {"serial": "DR-1", "visible": true, "pr_occupied": false, "pr_unsupported": true}
+            ]
+        });
+        assert_eq!(format_pr_summary(&probe_err), "error");
+
+        let occupied = json!({
+            "pr_status": [
+                {"serial": "CH-1", "visible": true, "pr_occupied": false, "pr_unsupported": true},
+                {"serial": "DR-1", "visible": true, "pr_occupied": true, "pr_unsupported": false}
+            ]
+        });
+        assert_eq!(format_pr_summary(&occupied), "occupied");
+
+        let empty = json!({"pr_status": []});
+        assert_eq!(format_pr_summary(&empty), "unknown");
+    }
 }

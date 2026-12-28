@@ -17,10 +17,20 @@ pub fn logical_bucket_name(library: &str, logical: uuid::Uuid, pool: uuid::Uuid)
 }
 
 #[cfg(feature = "fdb")]
+mod limit;
+#[cfg(feature = "fdb")]
+pub use limit::RequestLimit;
+/// Polled only by the inline HTTP/1 service while its connection owns the
+/// socket. Removed from the request before any forwarding or spawned task.
+#[cfg(feature = "fdb")]
+#[derive(Clone, Copy)]
+pub(super) struct PutPeer(pub(super) std::os::fd::RawFd);
+#[cfg(feature = "fdb")]
 mod service;
 #[cfg(feature = "fdb")]
 pub use service::{
-    drive_recall_router, drive_write_router, loaded_drive_router, serve_with_drive_ha,
+    drive_ha_router_with_registry, drive_recall_router, drive_write_router, loaded_drive_router,
+    serve_with_drive_ha, serve_with_drive_ha_registry, serve_with_drive_ha_registry_limited,
 };
 
 #[cfg(test)]

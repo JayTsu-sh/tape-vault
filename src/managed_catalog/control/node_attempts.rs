@@ -292,6 +292,19 @@ pub(in crate::managed_catalog) async fn require_no_pending_at(
     tr: &Transaction,
     volume: Uuid,
 ) -> Result<()> {
+    if active_volume::deferred_ip_debt_at(tr, volume)
+        .await?
+        .is_some()
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    require_no_node_pending_at(tr, volume).await
+}
+
+pub(in crate::managed_catalog) async fn require_no_node_pending_at(
+    tr: &Transaction,
+    volume: Uuid,
+) -> Result<()> {
     let Some(placement) = verified_placement(tr, volume).await? else {
         return if tr.get(&volume_key(volume), false).await?.is_some() {
             Err(CatalogError::PoolBusy)
@@ -319,7 +332,7 @@ pub(in crate::managed_catalog) async fn require_drive_eviction_at(
             .ok_or(CatalogError::Incomplete)?;
         return path_rename::require_prepared_volume_claim_at(tr, &placement, &value).await;
     }
-    require_no_pending_at(tr, volume).await
+    require_no_node_pending_at(tr, volume).await
 }
 
 async fn pending_at(

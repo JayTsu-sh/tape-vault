@@ -123,6 +123,11 @@ fn origin(raw: &[u8]) -> Result<CopyOrigin> {
         [1, epoch @ ..] if epoch.len() == 8 => Ok(CopyOrigin::FileRequest {
             request_epoch: u64::from_be_bytes(epoch.try_into().map_err(|_| corrupt())?),
         }),
+        [4, rest @ ..] if rest.len() == 56 => Ok(CopyOrigin::DeferredBody {
+            request_epoch: u64::from_be_bytes(rest[..8].try_into().map_err(|_| corrupt())?),
+            operation: Uuid::from_bytes(rest[8..24].try_into().map_err(|_| corrupt())?),
+            proof: rest[24..].try_into().map_err(|_| corrupt())?,
+        }),
         [3, rest @ ..] if rest.len() == 24 => Ok(CopyOrigin::NodeLink {
             management_epoch: u64::from_be_bytes(rest[..8].try_into().map_err(|_| corrupt())?),
             operation: Uuid::from_bytes(rest[8..].try_into().map_err(|_| corrupt())?),
@@ -148,7 +153,7 @@ fn copy(value: CopyWire) -> Result<PhysicalCopy> {
             native_symlink: media.native_symlink,
         }),
     };
-    // Reuse the current R1 invariants; do not add a permissive second decoder.
+    // Reuse the current copy record invariants; do not add a permissive second decoder.
     copy_records::encode_physical_copy(&copy)?;
     Ok(copy)
 }

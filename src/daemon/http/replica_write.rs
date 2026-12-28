@@ -5,7 +5,7 @@ use axum::{
 };
 use tokio::sync::OwnedSemaphorePermit;
 
-use super::upload::receive;
+use super::upload::receive_stream;
 use crate::daemon::application::replica_member::{Destination, Member, MemberError, MemberWriter};
 use crate::managed_catalog::ReplicaUpload;
 
@@ -55,8 +55,8 @@ pub(super) async fn write_member(
             member,
             destination,
             length,
-            move |file, size, digest, timeout| {
-                receive(request.into_body(), file, size, digest, timeout)
+            move |sender, size, digest, timeout| async move {
+                receive_stream(request.into_body(), sender, size, digest, timeout).await
             },
             permit,
         )

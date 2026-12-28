@@ -321,16 +321,42 @@ impl ManagedCatalog {
     ) -> Result<Option<(String, String)>> {
         let tr = self.db.create_trx()?;
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
-        let Some(raw) = tr.get(&gate(ns, serial), false).await? else {
+        drive_placement_at(&tr, ns, serial).await
+    }
+
+    /// Read shared placement without a local route, in one FDB read version.
+    pub(crate) async fn active_reclaim_drive_placement(
+        &self,
+        serial: &str,
+    ) -> Result<Option<(String, String)>> {
+        crate::managed_catalog::control::validate_physical_serial(serial)?;
+        let tr = self.db.create_trx()?;
+        let Some(raw) = tr.get(&routing::active_key(serial), false).await? else {
             return Ok(None);
         };
-        let layout = ReclaimLayout::decode(&raw)?;
-        let source = layout.source.drive_serial;
-        let destination = layout.destination.drive_serial;
-        management::handoff::drive::require_device_at(&tr, ns, serial, &source).await?;
-        management::handoff::drive::require_device_at(&tr, ns, serial, &destination).await?;
-        Ok(Some((source, destination)))
+        let route = routing::decode_active(&raw)?;
+        routing::active_context(&tr, serial, route).await?;
+        if !routing::is_drive_route(raw[0]) {
+            return Err(CatalogError::OwnerFenced);
+        }
+        drive_placement_at(&tr, route.route.namespace, serial).await
     }
+}
+
+async fn drive_placement_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<(String, String)>> {
+    let Some(raw) = tr.get(&gate(ns, serial), false).await? else {
+        return Ok(None);
+    };
+    let layout = ReclaimLayout::decode(&raw)?;
+    let source = layout.source.drive_serial;
+    let destination = layout.destination.drive_serial;
+    management::handoff::drive::require_device_at(tr, ns, serial, &source).await?;
+    management::handoff::drive::require_device_at(tr, ns, serial, &destination).await?;
+    Ok(Some((source, destination)))
 }
 pub(super) async fn at(
     tr: &Transaction,
@@ -621,4 +647,29 @@ pub(in crate::managed_catalog) async fn require_read_lane_at(
         active_volume::observed_at(tr, reservation.serial(), volume).await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无硬件操作"]
+async fn active_reclaim_placement_accepts_shared_ie_route() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let serial = format!("SHARED-RECLAIM-{}", Uuid::new_v4());
+    catalog
+        .onboard_test_library(&serial, Uuid::new_v4())
+        .await
+        .unwrap();
+
+    let tr = catalog.db.create_trx().unwrap();
+    routing::mark_shared_ie_route(&tr, &serial).await.unwrap();
+    tr.commit().await.unwrap();
+
+    assert_eq!(
+        catalog
+            .active_reclaim_drive_placement(&serial)
+            .await
+            .unwrap(),
+        None
+    );
 }

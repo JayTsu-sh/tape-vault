@@ -2,6 +2,31 @@
 use super::*;
 const MAX_PUBLICATION: usize = 64_000;
 
+#[cfg(test)]
+static LATE_PUBLICATION_FAILURES: std::sync::Mutex<
+    std::collections::BTreeMap<Uuid, Option<Vec<Vec<u8>>>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+impl ManagedCatalog {
+    pub(crate) fn fixture_arm_rename_publication_failure(namespace: Uuid) {
+        assert!(
+            LATE_PUBLICATION_FAILURES
+                .lock()
+                .unwrap()
+                .insert(namespace, None)
+                .is_none()
+        );
+    }
+
+    pub(crate) fn fixture_rename_publication_failure_fired(namespace: Uuid) -> bool {
+        !LATE_PUBLICATION_FAILURES
+            .lock()
+            .unwrap()
+            .contains_key(&namespace)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ReplacedNode {
     attributes: [u8; 32],
@@ -724,7 +749,7 @@ impl ManagedCatalog {
                                 }
                                 let original =
                                     value.before_copy.as_ref().ok_or_else(invalid_attempt)?;
-                                body_layouts::inherit_body_layout_at(
+                                let inherited = body_layouts::prepare_inherited_body_layout_at(
                                     &tr,
                                     namespace,
                                     spec.source.inode,
@@ -745,6 +770,7 @@ impl ManagedCatalog {
                                         size: copy.size,
                                         copy_id: *id,
                                     }),
+                                    inherited,
                                 ))
                             } else {
                                 None
@@ -789,6 +815,37 @@ impl ManagedCatalog {
                                 request.request_epoch(),
                                 spec.operation,
                             );
+                            #[cfg(test)]
+                            {
+                                let fault =
+                                    LATE_PUBLICATION_FAILURES.lock().unwrap().remove(&namespace);
+                                match fault {
+                                    Some(None) => {
+                                        let keys: Vec<_> = copy_rows
+                                            .as_ref()
+                                            .unwrap()
+                                            .5
+                                            .iter()
+                                            .map(|(key, _)| key.clone())
+                                            .collect();
+                                        assert!(!keys.is_empty());
+                                        LATE_PUBLICATION_FAILURES
+                                            .lock()
+                                            .unwrap()
+                                            .insert(namespace, Some(keys));
+                                        return Err(CatalogError::Incomplete);
+                                    }
+                                    Some(Some(keys)) => {
+                                        // The previous domain failure returned through
+                                        // retry_result; confirm that its committed transaction
+                                        // did not leave any inherited rows.
+                                        for key in keys {
+                                            assert!(tr.get(&key, false).await?.is_none());
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
                             // complete_rename_at encodes before its first set. Everything after it is infallible.
                             fs_node_tasks::complete_rename_at(
                                 &tr,
@@ -805,7 +862,12 @@ impl ManagedCatalog {
                             if let Some((key, raw)) = parent_destination {
                                 tr.set(&key, &raw);
                             }
-                            if let Some((key, raw, reverse, volume_value, head)) = copy_rows {
+                            if let Some((key, raw, reverse, volume_value, head, inherited)) =
+                                copy_rows
+                            {
+                                for (key, value) in inherited {
+                                    tr.set(&key, &value);
+                                }
                                 tr.set(&key, &raw);
                                 tr.set(&reverse, &volume_value);
                                 tr.set(&head_key(namespace, spec.source.inode), &head);

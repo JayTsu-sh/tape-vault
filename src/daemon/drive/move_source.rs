@@ -1,6 +1,10 @@
 //! The source drive unthreads a cartridge under its own permit and PR.
 use super::*;
-use crate::managed_catalog::{MovePhase, RejectedUnload, UnloadAdmission, UnloadHold};
+use crate::managed_catalog::{
+    MovePhase, RejectedUnload, UnloadAdmission, UnloadAdmissionOutcome, UnloadHold,
+};
+use crate::scsi::cdb;
+use crate::tape::commands::UNLOAD_TIMEOUT_MS;
 use uuid::Uuid;
 
 impl Worker {
@@ -90,27 +94,28 @@ impl Worker {
             self.suspend_mount(active, work.recall_mount).await;
             return Err(error);
         }
-        let tape = TapeDrive::new(&active.device);
 
-        let mount = || {
+        let mount = |active: &ActiveDrive| {
             work.drive_return
                 .as_ref()
                 .and_then(|binding| active.device.drive_mount_generation(binding.address()))
         };
-        let identity_matches = || {
+        let identity_matches = |active: &ActiveDrive| {
             work.drive_return.as_ref().is_none_or(|binding| {
                 active.device.element_media_identity(binding.address())
                     == Some(binding.media_identity())
             })
         };
-        let verify_original = || {
+        let verify_original = |active: &ActiveDrive| {
             work.drive_return
                 .as_ref()
                 .is_none_or(|binding| binding.confirms_original_mount(&active.device))
         };
-        let verify_after = || match &work.drive_return {
-            Some(binding) => mount()
-                .filter(|token| identity_matches() && token.after_unload(binding.generation()))
+        let verify_after = |active: &ActiveDrive| match &work.drive_return {
+            Some(binding) => mount(active)
+                .filter(|token| {
+                    identity_matches(active) && token.after_unload(binding.generation())
+                })
                 .map(Some)
                 .ok_or("卸载后无法证明原装载连续性"),
             None => Ok(None),
@@ -120,7 +125,7 @@ impl Worker {
             let Some(binding) = &work.drive_return else {
                 return Ok(true);
             };
-            if !verify_original() {
+            if !verify_original(active) {
                 self.suspend_mount(active, work.recall_mount).await;
                 return Err(unavailable("退带拒绝后原装载待核验"));
             }
@@ -131,8 +136,9 @@ impl Worker {
                     .is_some_and(|owner| owner.volume == volume && owner.claim == claim)
             }) && work.writer_epoch == active.writer
             {
-                tape.test_unit_ready_once()?;
-                if !verify_original() || verify_identity(&active.device, work.recall_mount).is_err()
+                TapeDrive::new(&active.device).test_unit_ready_once()?;
+                if !verify_original(active)
+                    || verify_identity(&active.device, work.recall_mount).is_err()
                 {
                     self.suspend_mount(active, work.recall_mount).await;
                     return Err(unavailable("退带拒绝后原装载待核验"));
@@ -155,8 +161,8 @@ impl Worker {
         if work.recheck_required {
             // Observation only. Never replay UNLOAD or replace its generation.
             active.move_command = None;
-            if observed_media_unthreaded(&tape)?
-                && let Ok(Some(generation)) = verify_after()
+            if observed_media_unthreaded(&TapeDrive::new(&active.device))?
+                && let Ok(Some(generation)) = verify_after(active)
             {
                 control
                     .catalog
@@ -176,7 +182,7 @@ impl Worker {
         if work.phase == MovePhase::Unloading && !owns_prepared_intent {
             if let (Some(command), Some(binding)) = (work.unissued, &work.drive_return) {
                 reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
-                if verify_original() {
+                if verify_original(active) {
                     control
                         .catalog
                         .reject_unissued_unload(
@@ -192,7 +198,7 @@ impl Worker {
                 }
                 return Ok(true);
             }
-            if observed_media_unthreaded(&tape)? {
+            if observed_media_unthreaded(&TapeDrive::new(&active.device))? {
                 control
                     .catalog
                     .record_drive_unload(
@@ -201,7 +207,7 @@ impl Worker {
                         &self.drive,
                         claim,
                         operation,
-                        verify_after(),
+                        verify_after(active),
                     )
                     .await
                     .map_err(catalog)?;
@@ -219,11 +225,11 @@ impl Worker {
                 return Ok(true);
             };
             if config.management_domain() != binding.domain
-                || !verify_original()
+                || !verify_original(active)
                 || !config
                     .authorize_move(binding.principal, &binding.scope)
                     .await?
-                || !verify_original()
+                || !verify_original(active)
             {
                 return Ok(true);
             }
@@ -231,7 +237,7 @@ impl Worker {
         // Nomination only binds the mount. Do not position or read tape
         // until the changer has confirmed this exact command.
         let nominating = work.phase == MovePhase::Prepared
-            && work.drive_return.is_some()
+            && work.requires_preflight
             && work.nominated != Some(command);
         if work.phase == MovePhase::Prepared && work.nominated == Some(command) {
             // Authorization can block. A cancellation now must stop here,
@@ -251,14 +257,14 @@ impl Worker {
                 return Ok(true);
             }
             reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
-            if !verify_original() {
+            if !verify_original(active) {
                 return Ok(true);
             }
         }
         let already_unthreaded = if nominating {
             false
-        } else if work.drive_return.is_some() {
-            observed_media_unthreaded(&tape)?
+        } else if work.requires_preflight {
+            observed_media_unthreaded(&TapeDrive::new(&active.device))?
         } else {
             no_medium(&active.device)?
         };
@@ -268,7 +274,7 @@ impl Worker {
             && let Some(volume) = work.volume
         {
             index = match self
-                .verify_unload_source(active, volume, work.writer_epoch, work.recall_mount)
+                .verify_unload_source(active, permit, volume, work.writer_epoch, work.recall_mount)
                 .await
             {
                 Ok(index) => index,
@@ -279,10 +285,14 @@ impl Worker {
             };
         }
         active.move_command = Some((operation, command));
-        if !(work.phase == MovePhase::Unloading
+        let unload_started = std::time::Instant::now();
+        let outcome = if work.phase == MovePhase::Unloading
             && owns_prepared_intent
-            && work.drive_return.is_some())
-            && !control
+            && work.drive_return.is_some()
+        {
+            UnloadAdmissionOutcome::Accepted
+        } else {
+            control
                 .catalog
                 .start_drive_unload(
                     serial,
@@ -294,14 +304,15 @@ impl Worker {
                     } else {
                         UnloadAdmission::Checked(index)
                     },
-                    mount(),
+                    mount(active),
                 )
                 .await
                 .map_err(catalog)?
-        {
+        };
+        if matches!(outcome, UnloadAdmissionOutcome::Pending) {
             // Keep the proposed command while the changer verifies this
             // exact request. A new owner must propose its own command.
-            if work.phase != MovePhase::Prepared || work.drive_return.is_none() {
+            if work.phase != MovePhase::Prepared || !work.requires_preflight {
                 active.move_command = None;
             }
             return Ok(true);
@@ -328,7 +339,7 @@ impl Worker {
             // staged intent and identity after it, before unthreading.
             let hold_unissued = async |reason: UnloadHold| -> Result<()> {
                 reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
-                if mount() == Some(binding.generation()) {
+                if mount(active) == Some(binding.generation()) {
                     control
                         .catalog
                         .reject_unissued_unload(
@@ -344,7 +355,7 @@ impl Worker {
                 }
                 Ok(())
             };
-            if !verify_original() {
+            if !verify_original(active) {
                 hold_unissued(UnloadHold::IdentityUnverified).await?;
                 return Ok(true);
             }
@@ -362,12 +373,12 @@ impl Worker {
                         } else {
                             UnloadAdmission::RequestDispatch
                         },
-                        mount(),
+                        mount(active),
                     )
                     .await
                 {
-                    Ok(true) => {}
-                    Ok(false) => return Ok(true),
+                    Ok(UnloadAdmissionOutcome::Accepted) => {}
+                    Ok(_) => return Ok(true),
                     Err(error)
                         if matches!(
                             error.domain(),
@@ -385,7 +396,7 @@ impl Worker {
             }
             if refused {
                 reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
-                if verify_original() {
+                if verify_original(active) {
                     control
                         .catalog
                         .reject_unissued_unload(
@@ -406,7 +417,7 @@ impl Worker {
                 return Ok(true);
             }
             reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
-            if !verify_original() {
+            if !verify_original(active) {
                 hold_unissued(UnloadHold::IdentityUnverified).await?;
                 return Ok(true);
             }
@@ -433,8 +444,41 @@ impl Worker {
         active.move_command = None;
         let submitted = if already_unthreaded {
             Ok(())
+        } else if let UnloadAdmissionOutcome::UnassignedFreshFor(remaining) = outcome {
+            // Charge everything since the first transaction attempt, including
+            // commit retries, the final PR check and any device-path wait.
+            match active.device.execute_no_data_before(
+                &cdb::load_unload(false),
+                UNLOAD_TIMEOUT_MS,
+                unload_started + remaining,
+            ) {
+                Ok(Some(response)) => response.require_good(),
+                Err(error) => Err(error),
+                Ok(None) => {
+                    // Only explicit pre-dispatch expiry proves there was no CDB.
+                    active.move_command = Some((operation, command));
+                    if matches!(
+                        control
+                            .catalog
+                            .start_drive_unload(
+                                serial,
+                                route,
+                                (&self.drive, claim),
+                                (operation, command),
+                                UnloadAdmission::RecheckUnassigned,
+                                None,
+                            )
+                            .await
+                            .map_err(catalog)?,
+                        UnloadAdmissionOutcome::Pending
+                    ) {
+                        active.move_command = None;
+                    }
+                    return Ok(true);
+                }
+            }
         } else {
-            tape.set_threaded_once(false)
+            TapeDrive::new(&active.device).set_threaded_once(false)
         };
         if work.drive_return.is_some()
             && let Err(error) = &submitted
@@ -466,7 +510,14 @@ impl Worker {
         }
         control
             .catalog
-            .record_drive_unload(serial, route, &self.drive, claim, operation, verify_after())
+            .record_drive_unload(
+                serial,
+                route,
+                &self.drive,
+                claim,
+                operation,
+                verify_after(active),
+            )
             .await
             .map_err(catalog)?;
         if !already_unthreaded {

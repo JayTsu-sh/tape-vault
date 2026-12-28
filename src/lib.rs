@@ -4,7 +4,10 @@ pub mod client;
 pub mod daemon;
 pub mod error;
 pub mod library;
+pub mod library_acquire;
 pub mod library_cli;
+pub mod library_release;
+pub mod library_task_id;
 #[cfg(feature = "fdb")]
 mod local_read_storage;
 pub mod logical_library;

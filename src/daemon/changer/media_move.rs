@@ -1,7 +1,7 @@
 //! Explicit slot moves use the changer's claim and the original mechanical gate.
 use super::*;
 use crate::daemon::executor::management::changer_snapshot::ElementPlacementSample;
-use crate::managed_catalog::{ChangerMove, MoveLocationKind, MovePhase};
+use crate::managed_catalog::{ChangerMove, MoveLocationKind, MovePhase, UnloadObservation};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -179,6 +179,59 @@ impl Worker {
                 .await
                 .map_err(super::catalog)?;
         }
+        if job.drive_return.is_none()
+            && let Some(execution) = &job.execution
+            && execution.phase == MovePhase::Prepared
+            && let Some(command) = execution.unload_check_command()
+        {
+            let plan = &execution.plan;
+            reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+            let current = catalog
+                .prepare_changer_move(serial, route, claim, request, plan)
+                .await
+                .map_err(super::catalog)?;
+            if current["status"] != "running"
+                || current["execution"]["phase"] != "prepared"
+                || catalog
+                    .reject_obsolete_prepared_move(serial, route, claim, request)
+                    .await
+                    .map_err(super::catalog)?
+            {
+                return Ok(true);
+            }
+            let sample = catalog
+                .begin_unassigned_unload_check()
+                .await
+                .map_err(super::catalog)?;
+            let revision = active.device.changer_inventory_revision();
+            let snapshot = self.capture_inventory(active, permit)?;
+            let ready = snapshot
+                .plan(
+                    request,
+                    Some(plan),
+                    job.onboard_home.as_ref(),
+                    None,
+                    &job.shared_ie_addresses,
+                )
+                .is_ok_and(|fresh| {
+                    fresh.source == plan.source && fresh.destination == plan.destination
+                });
+            reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+            if revision == active.device.changer_inventory_revision() {
+                catalog
+                    .record_unload_check(
+                        serial,
+                        route,
+                        claim,
+                        request,
+                        Some(UnloadObservation::UnassignedHome(command, sample)),
+                        (!ready).then_some("source_or_home_unavailable"),
+                    )
+                    .await
+                    .map_err(super::catalog)?;
+            }
+            return Ok(true);
+        }
         let snapshot = if let Some(binding) = before_unload {
             let plan = binding.plan();
             let prepared = job.execution.as_ref();
@@ -338,7 +391,7 @@ impl Worker {
                             request,
                             execution
                                 .unload_check_command()
-                                .map(|id| (execution.phase, id)),
+                                .map(|id| UnloadObservation::SharedIe(execution.phase, id)),
                             wait,
                         )
                         .await
@@ -373,6 +426,7 @@ impl Worker {
             match snapshot.plan(
                 request,
                 job.home.as_ref(),
+                job.onboard_home.as_ref(),
                 job.resources.as_ref(),
                 &job.shared_ie_addresses,
             ) {
@@ -422,6 +476,7 @@ impl Worker {
                         route,
                         claim,
                         &snapshot.observation,
+                        &snapshot.rows,
                         snapshot.element_placements.as_ref().map(|p| &p.slots),
                         None,
                     )
@@ -700,7 +755,15 @@ impl Worker {
                 return Err(unavailable("MOVE 前地址 map 已改变，保留原搬带计划"));
             }
             log::info!("机械手执行搬带任务 {operation}，条码 {}", plan.barcode);
-            robot.move_medium_once(plan.source.address, plan.destination.address)
+            active.device.with_move_intent(
+                crate::managed_catalog::ChangerMoveIntent {
+                    operation,
+                    command: Some(command),
+                    source: plan.source.address,
+                    destination: plan.destination.address,
+                },
+                || robot.move_medium_once(plan.source.address, plan.destination.address),
+            )
         };
         match issue() {
             Err(error) if submission.unissued(&error) && job.drive_return.is_some() => {
@@ -803,7 +866,7 @@ impl Worker {
                 control.route,
                 active.claim,
                 request,
-                Some((MovePhase::Unloading, command)),
+                Some(UnloadObservation::SharedIe(MovePhase::Unloading, command)),
                 Some("authorization_revoked"),
             )
             .await

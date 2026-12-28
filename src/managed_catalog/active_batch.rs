@@ -81,7 +81,8 @@ const MAX_BATCH_ITEMS: usize = 65_536;
 const HEADER_LEN: usize = 96;
 const PREPARED_LEN: usize = 87;
 const PREPARED_PAGE_LEN: usize = 49;
-const PREPARED_BATCH_LEN: usize = 113;
+const PREPARED_BATCH_INDEX_DIGEST_OFFSET: usize = 81;
+const PREPARED_BATCH_LEN: usize = PREPARED_BATCH_INDEX_DIGEST_OFFSET + 32;
 const TARGET_LOCATOR_LEN: usize = 81;
 
 #[cfg(test)]
@@ -451,14 +452,21 @@ fn materialized_value(batch_id: Uuid, fingerprint: &[u8], version: u64) -> [u8; 
     out
 }
 
-/// Readers use the marker as the single visibility barrier for an entire
-/// prepared batch. Terminal request rows and permits are projected later.
 pub(super) async fn published_at(tr: &Transaction, locator: TargetLocator) -> Result<bool> {
+    Ok(published_index_digest_at(tr, locator).await?.is_some())
+}
+
+/// The visibility marker and its matching prepared record prove the original
+/// index digest at this transaction's read version.
+pub(super) async fn published_index_digest_at(
+    tr: &Transaction,
+    locator: TargetLocator,
+) -> Result<Option<[u8; 32]>> {
     let Some(marker) = tr
         .get(&publication_key(locator.volume, locator.generation), true)
         .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let prepared = tr
         .get(
@@ -474,7 +482,11 @@ pub(super) async fn published_at(tr: &Transaction, locator: TargetLocator) -> Re
     {
         return Err(CatalogError::Corrupt("活动发布标记与整批准备证明不一致"));
     }
-    Ok(true)
+    Ok(Some(
+        marker[PREPARED_BATCH_INDEX_DIGEST_OFFSET..]
+            .try_into()
+            .expect("validated marker length"),
+    ))
 }
 
 fn prepared_value(batch_id: Uuid, fingerprint: &[u8], attributes: &NodeAttributes) -> Vec<u8> {
@@ -555,8 +567,8 @@ fn prepared_batch_value(
     value[0] = 1;
     value[1..17].copy_from_slice(header.batch_id.as_bytes());
     value[17..49].copy_from_slice(&header.digest);
-    value[49..81].copy_from_slice(&hash.finalize());
-    value[81..].copy_from_slice(&index.sha256);
+    value[49..PREPARED_BATCH_INDEX_DIGEST_OFFSET].copy_from_slice(&hash.finalize());
+    value[PREPARED_BATCH_INDEX_DIGEST_OFFSET..].copy_from_slice(&index.sha256);
     value
 }
 
@@ -1246,7 +1258,9 @@ pub(in crate::managed_catalog) async fn require_original_checkpoint_header_at(
     }
     let (header, phase) = if let Some(raw) = done {
         let (header, publication) = decode_compacted_batch(&raw)?;
-        if publication[17..49] != header.digest || publication[81..] != index.sha256 {
+        if publication[17..49] != header.digest
+            || publication[PREPARED_BATCH_INDEX_DIGEST_OFFSET..] != index.sha256
+        {
             return Err(CatalogError::Corrupt("原checkpoint归并观察改变"));
         }
         if tr
@@ -1281,7 +1295,7 @@ pub(in crate::managed_catalog) async fn require_original_checkpoint_header_at(
                 || publication[0] != 1
                 || publication[1..17] != batch.as_bytes()[..]
                 || publication[17..49] != manifest
-                || publication[81..] != index.sha256
+                || publication[PREPARED_BATCH_INDEX_DIGEST_OFFSET..] != index.sha256
                 || publication.as_ref() != prepared.as_ref()
             {
                 return Err(CatalogError::Corrupt("原checkpoint发布槽不一致"));
@@ -2117,7 +2131,8 @@ impl ManagedCatalog {
                                 if publication.len() != PREPARED_BATCH_LEN
                                     || publication[0] != 1
                                     || publication[1..17] != batch_id.as_bytes()[..]
-                                    || publication[81..] != index.sha256
+                                    || publication[PREPARED_BATCH_INDEX_DIGEST_OFFSET..]
+                                        != index.sha256
                                     || publication.as_ref() != prepared_batch.as_ref()
                                 {
                                     return Err(CatalogError::Corrupt(
@@ -4217,6 +4232,8 @@ impl ManagedCatalog {
                             if active_volume::recovery_active(&tr, volume).await? {
                                 return Ok(ActiveBatchOutcome::GenerationConflict);
                             }
+                            reservation::require_no_deferred_at(&tr, header.namespace, volume)
+                                .await?;
                             if let Some(value) = tr.get(&header_key, false).await? {
                                 let saved = Header::decode(&value)?;
                                 if saved.same_manifest(header) {
@@ -4369,6 +4386,8 @@ impl ManagedCatalog {
                                         ));
                                     }
                                 }
+                                reservation::require_no_deferred_at(&tr, header.namespace, volume)
+                                    .await?;
                                 let mut pending_claims = Vec::with_capacity(items.len() * 4);
                                 let mut completed_reservations = Vec::new();
                                 for receipt in &items {
@@ -4953,6 +4972,173 @@ impl ManagedCatalog {
     ) -> GroupStageRouteFault {
         group_route_test_hook::arm(parent, which)
     }
+}
+
+/// Hand off one physically confirmed shared group to a sealed S4 batch.
+/// Its caller retains the original physical reservation until S4 succeeds.
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(super) async fn stage_shared_batch_at(
+    tr: &Transaction,
+    batch_id: Uuid,
+    files: &[PreparedActiveFile],
+) -> Result<()> {
+    let mut receipts = files
+        .iter()
+        .map(|file| file.receipt.clone())
+        .collect::<Vec<_>>();
+    receipts.sort_by_key(|receipt| (receipt.request_epoch, receipt.operation_id));
+    let first = receipts.first().ok_or(CatalogError::Incomplete)?;
+    let volume = first.volume_id;
+    let generation = first.volume_generation;
+    let header_key = batch_key(volume, generation);
+    let page_key = page_key(volume, generation, 0);
+    let digest_key = page_digest_key(volume, generation, 0);
+    let value = page_value(&receipts)?;
+    let digest = page_digest(&value);
+    let header = Header {
+        protocol: Protocol::Single,
+        batch_id,
+        namespace: first.namespace,
+        owner_epoch: first.owner_epoch,
+        scan_id: first.volume_scan_id,
+        items: receipts.len() as u32,
+        pages: 1,
+        digest: manifest_digest(&[digest]),
+        phase: ActiveBatchPhase::Sealed,
+    };
+    for key in [&header_key, &page_key, &digest_key] {
+        if tr.get(key, false).await?.is_some() {
+            return Err(CatalogError::PoolBusy);
+        }
+    }
+    for receipt in &receipts {
+        validate_receipt(receipt)?;
+        let (reserved, permit) = reservation::matching_at(tr, receipt)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let raw = tr
+            .get(&requests::intent_key(receipt), false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        if requests::matching_permit(&raw, receipt)? != Some(permit)
+            || !reservation::claims_match(tr, &reserved).await?
+            || !reservation::parent_matches_at(tr, &reserved).await?
+            || !target_matches_baseline(tr, receipt).await?
+            || receipt.namespace != first.namespace
+            || receipt.volume_id != volume
+            || receipt.volume_generation != generation
+            || receipt.owner_epoch != first.owner_epoch
+            || receipt.volume_scan_id != first.volume_scan_id
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        let locator = TargetLocator::from_receipt(batch_id, receipt);
+        for (claim, expected) in [
+            (claim_key(receipt), batch_id.as_bytes().to_vec()),
+            (path_claim_key(receipt), locator.encode().to_vec()),
+            (file_claim_key(receipt), locator.encode().to_vec()),
+            (
+                reverse_claim_key(receipt),
+                locator.encode_reverse().to_vec(),
+            ),
+        ] {
+            if tr.get(&claim, false).await?.is_some() {
+                return Err(CatalogError::PoolBusy);
+            }
+            tr.set(&claim, &expected);
+        }
+        reservation::clear(tr, &reserved);
+    }
+    tr.set(&header_key, &header.encode());
+    tr.set(&page_key, &value);
+    tr.set(&digest_key, &digest);
+    Ok(())
+}
+
+/// Recheck the original sealed member page and claims before permitting
+/// ordinary S4 publication to see the newly committed shared group.
+#[cfg(feature = "fdb")]
+pub(super) async fn require_shared_batch_at(
+    tr: &Transaction,
+    batch_id: Uuid,
+    mut receipts: Vec<CommitReceipt>,
+) -> Result<()> {
+    receipts.sort_by_key(|receipt| (receipt.request_epoch, receipt.operation_id));
+    let first = receipts.first().ok_or(CatalogError::Incomplete)?;
+    let volume = first.volume_id;
+    let generation = first.volume_generation;
+    let page = page_value(&receipts)?;
+    let digest = page_digest(&page);
+    let raw = tr
+        .get(&batch_key(volume, generation), false)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let header = Header::decode(&raw)?;
+    if header.protocol != Protocol::Single
+        || header.phase != ActiveBatchPhase::Sealed
+        || header.batch_id != batch_id
+        || header.namespace != first.namespace
+        || header.owner_epoch != first.owner_epoch
+        || header.scan_id != first.volume_scan_id
+        || header.items != receipts.len() as u32
+        || header.pages != 1
+        || header.digest != manifest_digest(&[digest])
+        || tr
+            .get(&page_key(volume, generation, 0), false)
+            .await?
+            .as_deref()
+            != Some(page.as_slice())
+        || tr
+            .get(&page_digest_key(volume, generation, 0), false)
+            .await?
+            .as_deref()
+            != Some(digest.as_slice())
+    {
+        return Err(CatalogError::Corrupt("共享记录原 S4 批次改变"));
+    }
+    for receipt in &receipts {
+        let raw = tr
+            .get(&requests::intent_key(receipt), false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        if requests::matching_permit(&raw, receipt)?.is_none()
+            || !target_claims_match(tr, receipt, batch_id).await?
+            || tr.get(&claim_key(receipt), false).await?.as_deref() != Some(batch_id.as_bytes())
+        {
+            return Err(CatalogError::Corrupt("共享记录原 S4 批次成员改变"));
+        }
+    }
+    Ok(())
+}
+
+/// After the atomic handoff the original logical claims are represented by
+/// sealed batch claims and the upgraded receipts. Recovery may inspect them
+/// together with SRR1, while ordinary execution remains blocked.
+#[cfg(feature = "fdb")]
+pub(super) async fn require_shared_handoff_at(
+    tr: &Transaction,
+    batch_id: Uuid,
+    intents: &[&ActiveFileIntent],
+) -> Result<()> {
+    let mut receipts = Vec::with_capacity(intents.len());
+    for intent in intents {
+        let key = requests::intent_key(&reservation::receipt_stub(intent));
+        let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
+        let receipt = requests::decode_intent(
+            &raw,
+            intent.namespace,
+            intent.request_epoch,
+            intent.operation_id,
+        )?;
+        let permit = requests::matching_permit(&raw, &receipt)?.ok_or(CatalogError::Incomplete)?;
+        if reservation::intent_for_upgraded_at(tr, &receipt, permit).await? != **intent
+            || !reservation::matches_receipt(intent, &receipt)
+        {
+            return Err(CatalogError::Corrupt("共享记录原交接成员不完整"));
+        }
+        receipts.push(receipt);
+    }
+    require_shared_batch_at(tr, batch_id, receipts).await
 }
 
 /// Narrow, transaction-checked publisher for one immutable original group.

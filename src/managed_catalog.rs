@@ -9,9 +9,13 @@ use uuid::Uuid;
 
 mod attribute_objects;
 mod body_layouts;
+pub(crate) mod library_task_history;
+#[cfg(feature = "fdb")]
+pub(crate) use body_layouts::DeferredUploadDigests;
 pub(crate) use body_layouts::{
-    BodyLayout, CommittedLayoutSource, CopyLayoutBinding, RANGE_CHUNK_BYTES, RangeChecksumBuilder,
-    RangeChecksums, UploadChunkDigests, VerifiedExistingCopyLayout,
+    BodyLayout, CommittedLayoutSource, CopyLayoutBinding, MAX_DEFERRED_UPLOAD_BYTES,
+    MAX_UPLOAD_DIGEST_BYTES, RANGE_CHUNK_BYTES, RangeChecksumBuilder, RangeChecksums,
+    UploadChunkDigests, VerifiedExistingCopyLayout,
 };
 mod upload_receipts;
 pub use upload_receipts::{ActiveUploadReceipt, UploadReceiptOutcome};
@@ -41,7 +45,6 @@ use copy_records::{
     StoredCopy, decode_copy, decode_stored_copy, encode_physical_copy, encode_reclaimed_copy,
 };
 mod control;
-pub(crate) use control::ChangerRescanSample;
 pub use control::management::handoff::{LibraryHandoff, LibraryHandoffPhase};
 pub use control::notifications::tape_inventory_state;
 pub(crate) use control::reclaim::{
@@ -56,6 +59,8 @@ pub(crate) use control::reclaim::{
 use control::tape_monitor;
 pub(crate) use control::validate_barcode;
 pub(crate) use control::validate_physical_serial;
+pub(crate) use control::{ChangerRescanSample, inventory_observation_is_fresh};
+pub(crate) use control::{MAX_INVENTORY_OWNER_EPOCH, validate_changer_inventory};
 pub use tape_monitor::{
     TapeCapacity, TapeMediaFault, TapeMonitorError, TapeMonitorRecord, TapeMonitorSample,
 };
@@ -64,12 +69,13 @@ mod device_claim;
 pub(crate) use device_claim::DeviceClaim;
 mod drive_ownership;
 mod volume_write_binding;
+mod write_isolation;
 pub(crate) use control::management::handoff::drive::{
     DeviceAcquireEvidence, DeviceAcquireWork, DeviceReleaseWork,
 };
 pub(crate) use control::management::moves::{
-    ChangerMove, DriveMoveRecovery, LegacyMoveReconciliation, RejectedUnload, UnloadAdmission,
-    UnloadHold,
+    ChangerMove, DriveMoveRecovery, LegacyMoveReconciliation, OnboardHome, RejectedUnload,
+    UnloadAdmission, UnloadAdmissionOutcome, UnloadHold, UnloadObservation,
 };
 pub(crate) use control::management::shared_ie::{
     CleanupReason, DispatchPhase, DoorDecision, DoorPhase, DoorRequest, DoorScope,
@@ -80,10 +86,15 @@ pub(crate) use control::management::shared_ie::{
     SharedIeLayoutIntent, SharedIeObservation, StationTask,
 };
 pub(crate) use drive_ownership::recall::{
-    DriveRecall, RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan, RecallRequest,
-    WriteRecall,
+    ChangerMoveIntent, DriveRecall, RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan,
+    RecallRequest, WriteRecall,
 };
-pub(crate) use drive_ownership::{DriveReadOwner, ReadCatalogFence, RecallMount};
+pub(crate) use drive_ownership::{
+    DeviceFencePlan, DriveReadOwner, InitialPrMutation, InitialRegistrationUpdate,
+    ReadCatalogFence, RecallMount,
+};
+pub(crate) use volume_write_binding::DriveAppendBoundary;
+pub(crate) use write_isolation::{WriteFault, WriteTransferEvidence};
 mod ee_internal;
 mod history;
 mod import_materialize;
@@ -111,9 +122,30 @@ pub use node_mutation::{
 pub use physical::{
     ActiveFileIntent, PreparedActiveFile, prepare_active_file, prepare_committed_active_file,
 };
+mod library_registry;
+pub(crate) use library_registry::{
+    ONBOARD_CHECK_WINDOW, ONBOARD_PROOF_TIMEOUT, OnboardCheck, OnboardCheckStart,
+    validate_onboard_scope, validate_onboard_serial,
+};
 mod native_init;
+pub use library_registry::{
+    LibraryOnboardInput, LibraryOnboardOutcome, LibraryOnboardPhase, LibraryOnboardRecord,
+    ManagedPhysicalLibrary,
+};
 mod requests;
 mod reservation;
+#[cfg(feature = "fdb")]
+pub(crate) use reservation::shared_records;
+pub(crate) use reservation::{ActiveUploadProgress, BodyAppendAdmission};
+#[cfg(feature = "fdb")]
+pub(crate) use reservation::{
+    DeferredBodyRecovery, DeferredManifestFormat, PreparedDeferredMember, PublishedDeferredGroup,
+    RecordedDeferredCheckpoint, SealedDeferredCheckpoint, SettledDeferredCheckpoint,
+};
+#[cfg(feature = "fdb")]
+pub(crate) use reservation::{MAX_DEFERRED_GROUP_BYTES, MAX_DEFERRED_GROUP_FILES};
+#[cfg(feature = "fdb")]
+pub(crate) use reservation::{MAX_RANGE_PARTS, OriginalRangePart, RangeResumeTarget};
 mod retired_nodes;
 mod upload;
 pub use upload::ActiveUploadSpec;
@@ -123,13 +155,13 @@ mod s3_upload;
 #[cfg(test)]
 pub(crate) use native_init::archived_reclaim_fixture_rows;
 pub(crate) use native_init::{ArchivedNativeExpectation, verify_archived_native_source};
-pub use native_init::{VerifiedNativeBarrier, verify_native_barriers};
 pub use s3_rename::S3RenameInput;
 mod staged_import;
 mod staged_sources;
 pub use body_layouts::{PhysicalPlanProvenance, PlanExtents, VerifiedPhysicalPlan};
 pub use cleanup::PurgeProgress;
 pub use control::ReplicaRead;
+pub(crate) use control::S3BucketLookup;
 pub use control::{
     ActivePoolCreation, AssignExecution, AssignPhase, AssignPlan, AutomaticMediaAction,
     AutomaticMediaCommand, AutomaticMediaPlan, ControlOutcome, FilesystemNodeTask,
@@ -188,6 +220,8 @@ pub use import_spool::{
 };
 pub use index_evidence::{ImportSourceBinding, LocalVolumeSources, SourceOutcome};
 pub use lookup::{ActiveReadSource, ReadMetadata, ResolvedActiveRead, ResolvedPath, ResolvedRead};
+pub(crate) const DEFAULT_QUEUED_READ_WINDOW: usize = 8;
+pub(crate) const QUEUED_READ_WINDOW: usize = 16;
 pub use maintenance::{
     HistoryReference, MaintenanceBlocker, MaintenanceDiagnosis, MaintenanceStatus, PendingRequestId,
 };
@@ -212,6 +246,10 @@ const FULL_HISTORY_HINT_KIND: u8 = 0x81;
 pub(super) const RECLAIM_COPY_GROUP_DOMAIN: u8 = 0x82;
 // Explicit group-only qualification; disjoint from group operation history.
 pub(super) const RECLAIM_GROUP_ONLY_DOMAIN: u8 = 0x83;
+// Authoritative physical library registry and device ownership index.
+const LIBRARY_REGISTRY_KIND: u8 = 0x84;
+// Current physical library onboarding records and temporary readiness proofs.
+const LIBRARY_ONBOARD_KIND: u8 = 0x85;
 const MAX_PAGE: usize = 1000;
 const MAX_NAME: usize = 255;
 const MAX_POOL_PATH_BYTES: usize = 2048;
@@ -234,6 +272,8 @@ pub enum CatalogError {
     Invalid(&'static str),
     #[error("FDB 目录记录损坏: {0}")]
     Corrupt(&'static str),
+    #[error("介质历史记录损坏: {0}")]
+    DamagedHistory(&'static str),
     #[error("卷索引缓存校验失败: {0}")]
     Cache(String),
     #[error("节点计划 {phase} 失败: {source}")]
@@ -252,16 +292,26 @@ pub enum CatalogError {
     LogicalInventoryBlocked(String),
     #[error("带库存在未结清操作: {0:?}")]
     LibraryHandoffBusy(Vec<Uuid>),
+    #[error("交还目标或多副本影响已改变，请重新预览")]
+    ReleasePreviewChanged,
+    #[error("交还核验尝试 {0} 尚未结清")]
+    ReleaseProofAttemptUnresolved(Uuid),
     #[error("管理任务队列已满，请稍后重试")]
     ManagementQueueFull,
     #[error("池正在接入介质，目录暂不可用")]
     PoolImporting,
+    #[error("本节点未挂载多副本池的全部成员带库")]
+    ReplicaRouteUnavailable,
     #[error("磁带离线或在黑名单中，暂不能执行数据读写")]
     MediaUnavailable,
     #[error("目录维护任务已被新的执行者接管")]
     MaintenanceFenced,
     #[error("带库 owner 已由新的执行轮次接管")]
     OwnerFenced,
+    #[error("带库纳管正在等待续跑")]
+    OnboardPaused,
+    #[error("原纳管设备隔离命令结果尚未确认")]
+    OnboardFenceUnconfirmed,
 }
 
 impl CatalogError {
@@ -280,15 +330,22 @@ impl CatalogError {
 
 pub type Result<T> = std::result::Result<T, CatalogError>;
 
-/// Public paths are relative to a pool's virtual root. Pool IDs are never
-/// written as physical LTFS directory components.
-pub fn pool_catalog_path(pool: Uuid, path: &[u8]) -> Result<Vec<u8>> {
-    if pool.is_nil()
-        || path.len() > MAX_POOL_PATH_BYTES
+pub(crate) fn validate_pool_relative_path(path: &[u8]) -> Result<()> {
+    if path.len() > MAX_POOL_PATH_BYTES
         || lookup::path_components(path)?.len() >= usize::from(MAX_DEPTH)
     {
         return Err(CatalogError::Invalid("池或池内路径无效"));
     }
+    Ok(())
+}
+
+/// Public paths are relative to a pool's virtual root. Pool IDs are never
+/// written as physical LTFS directory components.
+pub fn pool_catalog_path(pool: Uuid, path: &[u8]) -> Result<Vec<u8>> {
+    if pool.is_nil() {
+        return Err(CatalogError::Invalid("池或池内路径无效"));
+    }
+    validate_pool_relative_path(path)?;
     let mut full = format!("/{pool}").into_bytes();
     if path != b"/" {
         full.extend_from_slice(path);
@@ -552,6 +609,7 @@ pub struct PhysicalCopy {
     /// The original content source; metadata management preserves it.
     pub origin: CopyOrigin,
     pub volume_id: Uuid,
+    /// Physical source generation; zero for an explicitly deferred body proof.
     pub volume_generation: u64,
     pub volume_scan_id: Uuid,
     pub ltfs_file_uid: u64,
@@ -2230,21 +2288,33 @@ async fn require_volume_ready(
     volume: Uuid,
     expected: Option<VolumeScan>,
 ) -> Result<VolumeScan> {
-    if tr.get(&reconcile_volume_key(volume), true).await?.is_some() {
+    Ok(require_ready_volume_with_serial(tr, volume, expected)
+        .await?
+        .0)
+}
+
+async fn require_ready_volume_with_serial(
+    tr: &Transaction,
+    volume: Uuid,
+    expected: Option<VolumeScan>,
+) -> Result<(VolumeScan, String)> {
+    let reconcile = reconcile_volume_key(volume);
+    let ready = ready_volume_key(volume);
+    let (reconciling, ready) = tokio::join!(tr.get(&reconcile, true), tr.get(&ready, true));
+    if reconciling?.is_some() {
         return Err(CatalogError::Incomplete);
     }
-    let ready = tr.get(&ready_volume_key(volume), true).await?;
-    let Some(ready) = ready else {
+    let Some(ready) = ready? else {
         return Err(CatalogError::Incomplete);
     };
-    let (scan, _) = decode_ready_volume(&ready)?;
+    let (scan, serial) = decode_ready_volume(&ready)?;
     if expected.is_some_and(|expected| expected != scan) {
         return Err(CatalogError::Incomplete);
     }
     if !index_evidence::managed_source_ready(tr, volume, scan).await? {
         return Err(CatalogError::Incomplete);
     }
-    Ok(scan)
+    Ok((scan, serial))
 }
 
 fn encode_ready_volume(scan: VolumeScan, serial: &str) -> Vec<u8> {
@@ -4865,3 +4935,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+pub(crate) use reservation::{Segment, SegmentedUpload};

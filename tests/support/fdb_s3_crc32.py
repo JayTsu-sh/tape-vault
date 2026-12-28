@@ -1,5 +1,6 @@
-"""Opt-in modern Boto3 default-checksum interoperability; no checksum overrides."""
+"""Opt-in modern Boto3 default-checksum interoperability; with declared payload SHA-256."""
 import base64
+import hashlib
 import sys
 import zlib
 
@@ -15,9 +16,21 @@ client = boto3.client(
                   proxies={}, connect_timeout=3, read_timeout=30,
                   retries={"max_attempts": 0}),
 )
+# The SDK still produces its default CRC32 checksum. Bind the independent
+# complete payload SHA-256 in a regular header before sending each PUT.
+def put_object(**params):
+    digest = hashlib.sha256(params["Body"]).hexdigest()
+    def add_header(request, **kwargs):
+        request.headers["x-amz-content-sha256"] = digest
+    client.meta.events.register("before-send.s3.PutObject", add_header)
+    try:
+        return client.put_object(**params)
+    finally:
+        client.meta.events.unregister("before-send.s3.PutObject", add_header)
+
 data = b"123456789"
 expected = base64.b64encode(zlib.crc32(data).to_bytes(4, "big")).decode()
-result = client.put_object(Bucket=bucket, Key="sdk-crc32", Body=data, IfNoneMatch="*")
+result = put_object(Bucket=bucket, Key="sdk-crc32", Body=data, IfNoneMatch="*")
 assert result["ChecksumCRC32"] == expected, (boto3.__version__, result)
 for method in [client.get_object, client.head_object]:
     result = method(Bucket=bucket, Key="sdk-crc32", ChecksumMode="ENABLED")
@@ -29,7 +42,7 @@ for parameters, status, code in [
     (dict(Key="sdk-crc32-bad", Body=data, ChecksumCRC32="AAAAAA=="), 400, "BadDigest"),
 ]:
     try:
-        client.put_object(Bucket=bucket, **parameters)
+        put_object(Bucket=bucket, **parameters)
     except ClientError as error:
         assert error.response["ResponseMetadata"]["HTTPStatusCode"] == status
         assert error.response["Error"]["Code"] == code
