@@ -2868,25 +2868,49 @@ fn managed_write_software_acceptance() {
 #[test]
 #[ignore = "isolated FDB and simulated guarded worker, predeclared paged cohort"]
 fn paged_worker_cohort_publishes_seventeen_then_yields_to_idle() {
-    run_body_fixture(BodyCase::PagedWorkerCohort(true, false, false));
+    run_body_fixture(BodyCase::PagedWorkerCohort(true, false, false, false, 0));
 }
 
 #[test]
 #[ignore = "isolated FDB and simulated guarded worker, existing ordinary bound"]
 fn ordinary_worker_predeclared_sixteen_fixed_members() {
-    run_body_fixture(BodyCase::PagedWorkerCohort(false, false, false));
+    run_body_fixture(BodyCase::PagedWorkerCohort(false, false, false, false, 0));
 }
 
 #[test]
 #[ignore = "isolated FDB + guarded worker; two original typed groups retain one physical append session"]
 fn common_typed_two_group_worker_cohort() {
-    run_body_fixture(BodyCase::PagedWorkerCohort(true, true, false));
+    run_body_fixture(BodyCase::PagedWorkerCohort(true, true, false, false, 0));
 }
 
 #[test]
 #[ignore = "isolated FDB/simulator common typed physical and publication faults"]
 fn common_typed_two_group_worker_recovers_unknown_vci_and_lost_reply() {
-    run_body_fixture(BodyCase::PagedWorkerCohort(true, true, true));
+    run_body_fixture(BodyCase::PagedWorkerCohort(true, true, true, false, 0));
+}
+
+#[test]
+#[ignore = "isolated FDB/simulator later typed original unknown WFM and publication recovery"]
+fn common_typed_later_group_recovers_unknown_original_wfm() {
+    run_body_fixture(BodyCase::PagedWorkerCohort(true, true, false, true, 0));
+}
+
+#[test]
+#[ignore = "isolated FDB/simulator registered later original without publication, then takeover"]
+fn common_typed_later_group_recovers_registered_original() {
+    run_body_fixture(BodyCase::PagedWorkerCohort(true, true, true, true, 0));
+}
+
+#[test]
+#[ignore = "isolated FDB + actual guarded worker, growing typed predecessor"]
+fn common_typed_many_group_worker_cohort() {
+    run_body_fixture(BodyCase::PagedWorkerCohort(true, true, false, false, 2));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded worker, common DP and bounded partial retirement"]
+fn common_typed_many_group_worker_recovers_partial_retirement() {
+    run_body_fixture(BodyCase::PagedWorkerCohort(true, true, true, false, 2));
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2951,7 +2975,7 @@ enum BodyCase {
     Frontier,
     FrontierUnpublished,
     WorkerSingleton(usize),
-    PagedWorkerCohort(bool, bool, bool),
+    PagedWorkerCohort(bool, bool, bool, bool, usize),
     WorkerCopy(usize, usize),
     WorkerLabel(usize, u32),
     CapacitySelection,
@@ -3298,7 +3322,7 @@ async fn run_body_execution(case: BodyCase) {
                 .await;
         let namespace = route.route.namespace;
         let drive = format!("DRV-{namespace}");
-        let routing_alternate = case == BodyCase::PagedWorkerCohort(true, false, false);
+        let routing_alternate = case == BodyCase::PagedWorkerCohort(true, false, false, false, 0);
         let alternate_drive = format!("DRV-ALT-{namespace}");
         let alternate_claim = DeviceClaim {
             node: 1,
@@ -4660,7 +4684,14 @@ async fn run_body_execution(case: BodyCase) {
             std::fs::remove_dir_all(root).unwrap();
             return;
         }
-        if let BodyCase::PagedWorkerCohort(paged, continuing, common_fault) = case {
+        if let BodyCase::PagedWorkerCohort(
+            paged,
+            continuing,
+            common_fault,
+            later_registration_fault,
+            additional_groups,
+        ) = case
+        {
             let alternate_writer = if let Some(other) = alternate_owner {
                 let other_device = library.drive_as(1, 1);
                 let mut other_volume = LtfsVolume::mount(&other_device).unwrap();
@@ -4708,6 +4739,8 @@ async fn run_body_execution(case: BodyCase) {
                 paged,
                 continuing,
                 common_fault,
+                later_registration_fault,
+                additional_groups,
                 crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
                 library,
                 alternate_writer,

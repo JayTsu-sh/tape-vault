@@ -224,7 +224,7 @@ struct DeferredRecoveryState {
     medium_token: Option<[u8; 32]>,
     physical_done: bool,
     continuous: bool,
-    group_count: u8,
+    group_count: u64,
     next_group: Option<u64>,
     execution_guard: Option<(u64, usize)>,
     guarded_handle: Option<uuid::Uuid>,
@@ -733,7 +733,7 @@ impl DeferredVolumeSession {
         self.paged
     }
     pub(crate) fn paged_next_ready(&self) -> bool {
-        self.paged && self.state.group_count == 1
+        self.paged && self.state.group_count > 0
     }
     pub(crate) fn staged_file_count(&self) -> u64 {
         let mut count = 0;
@@ -2381,7 +2381,7 @@ impl<'a> LtfsVolume<'a> {
     pub(crate) fn registered_paged_publication_device(
         &self,
         source: [u8; 32],
-        groups: u8,
+        groups: u64,
         reservation: crate::scsi::reservation::ReservationKey,
     ) -> Result<(&'a dyn crate::scsi::transport::ScsiTransport, SharedBodyEnd)> {
         self.require_deferred_pending()?;

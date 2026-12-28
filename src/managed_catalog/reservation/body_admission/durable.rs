@@ -599,6 +599,10 @@ async fn confirmed_group_at(
                 .await?
                 .ok_or(CatalogError::Incomplete)?
         }
+    } else if evidence.admission.paged_visibility
+        && let Some(group) = checkpoint::retired_original_typed_group_at(tr, original).await?
+    {
+        group
     } else {
         // Settlement atomically removes the live original Q and records the
         // corresponding exact DP history and immutable sealed plan.

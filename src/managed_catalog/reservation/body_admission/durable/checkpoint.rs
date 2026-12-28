@@ -138,6 +138,10 @@ pub(super) async fn require_no_unregistered_checkpoint_at(
             .get(&typed_checkpoint::common_settlement_key(intent), false)
             .await?
             .is_some()
+        || tr
+            .get(&typed_checkpoint::scalable::cursor_key(intent), false)
+            .await?
+            .is_some()
     {
         return Err(CatalogError::Corrupt("未登记分页正文出现原检查点证据"));
     }
@@ -237,6 +241,14 @@ fn encode(
     } else {
         ordinary_version + if group_count == 2 { 3 } else { 0 }
     };
+    Ok(encode_raw_plan(&evidence.admission.original, version, plan))
+}
+
+fn encode_raw_plan(
+    leader: &ActiveFileIntent,
+    version: u8,
+    plan: &DeferredCheckpointDescription,
+) -> Vec<u8> {
     let mut payload = vec![version];
     payload.extend_from_slice(&plan.source_proof);
     active_volume::encode_index(&mut payload, plan.base.into());
@@ -252,11 +264,11 @@ fn encode(
     }
     let mut hash = Sha256::new();
     hash.update(DOMAIN);
-    hash.update(key_for(&evidence.admission.original));
+    hash.update(key_for(leader));
     hash.update(&payload);
     let mut raw = hash.finalize().to_vec();
     raw.extend_from_slice(&payload);
-    Ok(raw)
+    raw
 }
 
 fn committed(identity: ActiveIndexIdentity) -> CommittedIndexConstruct {
@@ -293,13 +305,21 @@ fn decode(
     raw: &[u8],
 ) -> Result<DeferredCheckpointDescription> {
     let evidence = &members.first().ok_or(CatalogError::Incomplete)?.0;
+    let plan = parse_raw_plan(&evidence.admission.original, raw)?;
+    if encode(members, &plan)? != raw {
+        return Err(CatalogError::Corrupt("原延迟索引检查点计划无效"));
+    }
+    Ok(plan)
+}
+
+fn parse_raw_plan(leader: &ActiveFileIntent, raw: &[u8]) -> Result<DeferredCheckpointDescription> {
     let corrupt = || CatalogError::Corrupt("原延迟索引检查点计划无效");
     // 32-byte digest + version + source proof + two 50-byte identities +
     // IP digest + ending block + canonical 30-byte LTFS UTC timestamp.
     if !valid_plan_encoding(raw) {
         return Err(corrupt());
     }
-    let volume = evidence.receipt.volume_id;
+    let volume = leader.volume_id;
     let plan = DeferredCheckpointDescription {
         base: committed(active_volume::decode_index(volume, &raw[65..115])?),
         dp: committed(active_volume::decode_index(volume, &raw[115..165])?),
@@ -329,9 +349,6 @@ fn decode(
         source_proof: raw[33..65].try_into().expect("fixed source proof"),
         after_view: raw[235..267].try_into().expect("fixed recovered view"),
     };
-    if encode(members, &plan)? != raw {
-        return Err(corrupt());
-    }
     Ok(plan)
 }
 
@@ -689,6 +706,13 @@ pub(in crate::managed_catalog) async fn require_history_plan_at(
         return Ok(());
     }
     Err(CatalogError::Incomplete)
+}
+
+pub(super) async fn retired_original_typed_group_at(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+) -> Result<Option<Vec<(DurableBodyEvidence, IndexDebt)>>> {
+    Box::pin(typed_checkpoint::scalable::retired_group_at(tr, original)).await
 }
 
 pub(super) async fn require_history_group_at(
@@ -1066,6 +1090,16 @@ impl ManagedCatalog {
             });
         }
         let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
+        // Resolve a later original before selecting any physical index plan.
+        // Incomplete evidence never makes the earlier prefix checkpointable.
+        Box::pin(self.recover_later_typed_original(
+            intent,
+            route,
+            writer_epoch,
+            reservation,
+            device,
+        ))
+        .await?;
         // Read records at one version, then drop the transaction before any
         // device side effect. Seal and settlement independently recheck FDB.
         let (members, plan, published) = {
@@ -1100,39 +1134,28 @@ impl ManagedCatalog {
             } else {
                 tr
             };
-            let loaded = checkpoint_common::load_at(&tr, intent).await;
-            let loaded = match loaded {
-                Ok(loaded) => loaded,
-                Err(error @ CatalogError::Corrupt(_)) => {
-                    // A v4 manifest prefix can survive the original writer,
-                    // but is not itself evidence of a successful barrier.
-                    if let Some(pending) =
-                        interrupted::load_staged_at(&tr, intent, route, writer_epoch, reservation)
-                            .await
-                            .map_err(catalog)?
-                    {
-                        drop(tr);
-                        return Err(crate::error::TapeError::RecoveryRestricted {
-                            reason: interrupted::inspect(self, &pending, reservation, device)?,
-                        });
-                    }
-                    return Err(catalog(error));
-                }
-                Err(error) => return Err(catalog(error)),
-            };
-            let Some((members, _)) = loaded else {
-                let pending = interrupted::load_at(&tr, intent, route, writer_epoch, reservation)
-                    .await
-                    .map_err(catalog)?;
-                drop(tr);
-                return Err(crate::error::TapeError::RecoveryRestricted {
-                    reason: interrupted::inspect(self, &pending, reservation, device)?,
-                });
-            };
-            if members
-                .first()
-                .is_some_and(|(proof, _)| proof.admission.paged_visibility)
+            let typed = if let Some(raw) = tr
+                .get(&record_key_for(intent, super::SUBTYPE), false)
+                .await
+                .map_err(CatalogError::from)
+                .map_err(catalog)?
             {
+                let proof = DurableBodyEvidence::decode_for_key(
+                    intent.namespace,
+                    intent.volume_id,
+                    intent.request_epoch,
+                    intent.operation_id,
+                    &raw,
+                )
+                .map_err(catalog)?;
+                if proof.admission.original != *intent {
+                    return Err(catalog(CatalogError::Corrupt("原检查点准入不同")));
+                }
+                proof.admission.paged_visibility
+            } else {
+                false
+            };
+            if typed {
                 drop(tr);
                 let settled = Box::pin(self.run_typed_checkpoint(
                     intent,
@@ -1142,6 +1165,8 @@ impl ManagedCatalog {
                     device,
                     dp_only,
                     admit,
+                    #[cfg(test)]
+                    false,
                     #[cfg(test)]
                     false,
                     #[cfg(test)]
@@ -1186,6 +1211,35 @@ impl ManagedCatalog {
                 }
                 return Ok(settled);
             }
+            let loaded = checkpoint_common::load_at(&tr, intent).await;
+            let loaded = match loaded {
+                Ok(loaded) => loaded,
+                Err(error @ CatalogError::Corrupt(_)) => {
+                    // A v4 manifest prefix can survive the original writer,
+                    // but is not itself evidence of a successful barrier.
+                    if let Some(pending) =
+                        interrupted::load_staged_at(&tr, intent, route, writer_epoch, reservation)
+                            .await
+                            .map_err(catalog)?
+                    {
+                        drop(tr);
+                        return Err(crate::error::TapeError::RecoveryRestricted {
+                            reason: interrupted::inspect(self, &pending, reservation, device)?,
+                        });
+                    }
+                    return Err(catalog(error));
+                }
+                Err(error) => return Err(catalog(error)),
+            };
+            let Some((members, _)) = loaded else {
+                let pending = interrupted::load_at(&tr, intent, route, writer_epoch, reservation)
+                    .await
+                    .map_err(catalog)?;
+                drop(tr);
+                return Err(crate::error::TapeError::RecoveryRestricted {
+                    reason: interrupted::inspect(self, &pending, reservation, device)?,
+                });
+            };
             #[cfg(not(test))]
             if members
                 .iter()
@@ -1548,4 +1602,5 @@ impl ManagedCatalog {
     }
 }
 
+mod later_typed;
 mod typed_checkpoint;

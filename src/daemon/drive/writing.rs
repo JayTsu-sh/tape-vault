@@ -1492,11 +1492,21 @@ impl Worker {
                 .await
                 .map_err(catalog_guard)?
                 .ok_or_else(|| ReadError::Lost("缺少原已发布延迟正文组".into()))?;
-            let proof = control
-                .catalog
-                .published_deferred_group(&original, control.route, epoch, key)
+            let proof = if session.is_paged() {
+                Box::pin(control.catalog.published_paged_deferred_group(
+                    &original,
+                    control.route,
+                    epoch,
+                    key,
+                ))
                 .await
-                .map_err(catalog_guard)?;
+            } else {
+                control
+                    .catalog
+                    .published_deferred_group(&original, control.route, epoch, key)
+                    .await
+            }
+            .map_err(catalog_guard)?;
             (Some(session), Some(proof))
         } else {
             (None, None)
@@ -2007,6 +2017,8 @@ pub(crate) async fn fixture_paged_worker_cohort(
     paged: bool,
     continuing: bool,
     common_fault: bool,
+    later_registration_fault: bool,
+    additional_groups: usize,
     files: Arc<FileService>,
     library: crate::scsi::onboarding_test_fixture::SimLibrary,
     alternate: Option<(DriveReadOwner, u64)>,
@@ -2277,6 +2289,323 @@ pub(crate) async fn fixture_paged_worker_cohort(
             body,
             reply: mpsc::channel().0,
         }];
+        if later_registration_fault {
+            let session = active.deferred_session.take().unwrap();
+            let key = owner.claim.reservation();
+            let original = catalog
+                .pending_deferred_body(&serial, route, epoch, owner.volume, key)
+                .await
+                .unwrap()
+                .unwrap();
+            let prior = catalog
+                .published_deferred_group(&original, route, epoch, key)
+                .await
+                .unwrap();
+            let tracked = crate::daemon::executor::monitor::Tracked::new(
+                &active.device,
+                "later-paged-unknown",
+            );
+            let seen = std::cell::RefCell::new([false]);
+            let intents = [later_intent.clone()];
+            let task_authority = || {
+                let observed = futures_executor::block_on(tokio::task::unconstrained(
+                    catalog.check_active_write_group(&serial, route, epoch, &intents),
+                ))
+                .map_err(|e| TapeError::Catalog(e.to_string()))?;
+                observe_original_reservations(&mut *seen.borrow_mut(), observed)
+            };
+            let checked = Guard::new_bracketed_read(&tracked, || {
+                task_authority()?;
+                reservation::verify_holder_without_ua_retry(&active.device, key)
+            })
+            .with_fixed_body_authority(&task_authority);
+            let volume = session.resume(&checked, key).unwrap();
+            let uploads = [crate::daemon::media_write::ActiveMediaUpload {
+                intent: later_intent.clone(),
+                source: next[0].body.media_source(),
+            }];
+            use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+            faults.lock().unwrap().push(Fault {
+                opcode: opcode::WRITE_FILEMARKS_6,
+                action: FaultAction::HostError(0x03),
+                after: 0,
+                remaining: 1,
+            });
+            let error = Box::pin(crate::daemon::media_write::append_deferred_active_group(
+                &catalog,
+                volume,
+                route,
+                &uploads,
+                2 << 20,
+                None,
+                Some(&prior),
+                || {},
+            ))
+            .await
+            .err()
+            .expect("injected WFM must not publish");
+            producer.join().unwrap();
+            assert!(
+                matches!(&error, TapeError::CommitFailed { stage, .. } if stage == "body_barrier"),
+                "{error:?}"
+            );
+            for (request, _, _) in &originals {
+                assert_eq!(
+                    catalog.active_upload_result(request, route).await.unwrap(),
+                    Some(PublishOutcome::AlreadyApplied(1))
+                );
+            }
+            assert!(
+                catalog
+                    .active_upload_result(&later, route)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            // Model the uncertain WFM reply with all original body records
+            // physically surviving the reset. Recovery must still prove them.
+            assert!(library.with_cartridge_mut(barcode, |tape| {
+                let dp = &mut tape.partitions[1];
+                dp.flushed = dp.objects.len();
+            }));
+            let original_tape = library.cartridge(barcode).unwrap();
+            library.reset_drive(0);
+            let successor_owner = catalog
+                .fixture_later_paged_drive_owner(&serial, route, &owner)
+                .await
+                .unwrap();
+            let successor_key = successor_owner.claim.reservation();
+            let raw = library.drive_as(0, u32::from(successor_owner.claim.node));
+            raw.fixture_set_execution_guard(Some((successor_owner.claim.round, 43)));
+            reservation::fence(&raw, successor_key).unwrap();
+            let writer = catalog
+                .bind_volume_writer(&serial, route, &successor_owner)
+                .await
+                .unwrap();
+            let before = raw.command_log().len();
+            let pending = catalog
+                .pending_deferred_body(&serial, route, writer, owner.volume, successor_key)
+                .await
+                .unwrap()
+                .expect("first leader still protects later attempt");
+            assert_eq!(pending, original);
+            // A shorter physical tail or changed already-published body can
+            // never authorize WFM, publication, or an earlier checkpoint.
+            let old_block = prior.body_end() as usize - 1;
+            let last_record = original_tape.partitions[1].objects.last().unwrap().clone();
+            for partial in [true, false] {
+                use crate::scsi::onboarding_test_fixture::LogicalObject;
+                assert!(library.with_cartridge_mut(barcode, |tape| {
+                    let dp = &mut tape.partitions[1];
+                    if partial {
+                        assert_eq!(dp.objects.pop(), Some(last_record.clone()));
+                        dp.flushed = dp.objects.len();
+                    } else {
+                        let LogicalObject::Record(bytes) = &mut dp.objects[old_block] else {
+                            panic!("expected an earlier original body record");
+                        };
+                        bytes[0] ^= 1;
+                    }
+                }));
+                let rejected_at = raw.command_log().len();
+                assert!(
+                    catalog
+                        .checkpoint_published_deferred_body_with_admission(
+                            &pending,
+                            route,
+                            writer,
+                            successor_key,
+                            &raw,
+                            true,
+                            || true,
+                        )
+                        .await
+                        .is_err()
+                );
+                let rejected = raw.command_log();
+                assert!(!rejected[rejected_at..].iter().any(|op| matches!(
+                    *op,
+                    opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
+                )));
+                assert_eq!(
+                    catalog
+                        .observed_active_volume_index(&serial, owner.volume)
+                        .await
+                        .unwrap(),
+                    base
+                );
+                assert_eq!(
+                    catalog
+                        .active_upload_result(&originals[0].0, route)
+                        .await
+                        .unwrap(),
+                    Some(PublishOutcome::AlreadyApplied(1))
+                );
+                assert!(
+                    catalog
+                        .active_upload_result(&later, route)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(library.with_cartridge_mut(barcode, |tape| {
+                    let dp = &mut tape.partitions[1];
+                    if partial {
+                        dp.objects.push(last_record.clone());
+                        dp.flushed = dp.objects.len();
+                    } else {
+                        dp.objects[old_block] =
+                            original_tape.partitions[1].objects[old_block].clone();
+                    }
+                }));
+            }
+            // The second fault fixture stops at successful original registration
+            // before the typed marker. A second successor must publish that
+            // known registered original without issuing another WFM.
+            let (raw, writer, successor_key, before) = if common_fault {
+                catalog
+                    .fixture_later_registration_before_marker(
+                        &pending,
+                        route,
+                        writer,
+                        successor_key,
+                        &raw,
+                    )
+                    .await
+                    .unwrap();
+                let commands = raw.command_log();
+                assert_eq!(
+                    commands[before..]
+                        .iter()
+                        .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
+                        .count(),
+                    1
+                );
+                assert!(!commands[before..].contains(&opcode::WRITE_6));
+                assert!(!commands[before..].contains(&opcode::WRITE_ATTRIBUTE));
+                assert!(
+                    catalog
+                        .active_upload_result(&later, route)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(
+                    catalog
+                        .active_upload_result(&originals[0].0, route)
+                        .await
+                        .unwrap(),
+                    Some(PublishOutcome::AlreadyApplied(1))
+                );
+                assert_eq!(
+                    catalog
+                        .observed_active_volume_index(&serial, owner.volume)
+                        .await
+                        .unwrap(),
+                    base
+                );
+                library.reset_drive(0);
+                let successor = catalog
+                    .fixture_later_paged_drive_owner(&serial, route, &successor_owner)
+                    .await
+                    .unwrap();
+                let key = successor.claim.reservation();
+                let device = library.drive_as(0, u32::from(successor.claim.node));
+                device.fixture_set_execution_guard(Some((successor.claim.round, 44)));
+                reservation::fence(&device, key).unwrap();
+                let writer = catalog
+                    .bind_volume_writer(&serial, route, &successor)
+                    .await
+                    .unwrap();
+                let before = device.command_log().len();
+                assert_eq!(
+                    catalog
+                        .pending_deferred_body(&serial, route, writer, owner.volume, key)
+                        .await
+                        .unwrap(),
+                    Some(pending.clone())
+                );
+                (device, writer, key, before)
+            } else {
+                (raw, writer, successor_key, before)
+            };
+            // Recover the original later group without admitting an index checkpoint.
+            assert_eq!(
+                catalog
+                    .checkpoint_published_deferred_body_with_admission(
+                        &pending,
+                        route,
+                        writer,
+                        successor_key,
+                        &raw,
+                        true,
+                        || false,
+                    )
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                catalog
+                    .observed_active_volume_index(&serial, owner.volume)
+                    .await
+                    .unwrap(),
+                base
+            );
+            assert_eq!(
+                catalog.active_upload_result(&later, route).await.unwrap(),
+                Some(PublishOutcome::AlreadyApplied(1))
+            );
+            let commands = raw.command_log();
+            assert!(!commands[before..].contains(&opcode::WRITE_6));
+            assert_eq!(
+                commands[before..]
+                    .iter()
+                    .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
+                    .count(),
+                usize::from(!common_fault)
+            );
+            assert!(!commands[before..].contains(&opcode::WRITE_ATTRIBUTE));
+            assert_eq!(
+                library.cartridge(barcode).unwrap().partitions[1].objects,
+                original_tape.partitions[1].objects
+            );
+            for (request, _, _) in &originals {
+                assert_eq!(
+                    catalog.active_upload_result(request, route).await.unwrap(),
+                    Some(PublishOutcome::AlreadyApplied(1))
+                );
+            }
+            // Both original groups now form one complete physical prefix.
+            let settled = Box::pin(catalog.checkpoint_published_deferred_body_with_admission(
+                &pending,
+                route,
+                writer,
+                successor_key,
+                &raw,
+                true,
+                || true,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(settled.generation, base.generation + 1);
+            assert_eq!(
+                catalog
+                    .observed_active_volume_index(&serial, owner.volume)
+                    .await
+                    .unwrap(),
+                settled
+            );
+            let mounted = LtfsVolume::mount(&raw).unwrap();
+            assert!(mounted.index().find_file("/paged-worker-later").is_some());
+            assert!(mounted.index().find_file("/paged-worker-00").is_some());
+            assert_eq!(
+                catalog.active_upload_result(&later, route).await.unwrap(),
+                Some(PublishOutcome::AlreadyApplied(1))
+            );
+            return;
+        }
         let start = trace.lock().unwrap().len();
         let result = Box::pin(worker.write_group(&mut active, &permit, &mut next, None))
             .await
@@ -2309,6 +2638,129 @@ pub(crate) async fn fixture_paged_worker_cohort(
         );
         originals.push((later.clone(), later_size, later_byte));
         assert!(active.deferred_session.as_ref().unwrap().is_paged());
+        // Select several independent originals on the exact retained lane;
+        // each original must publish before the next begins. No index or
+        // MAM may be written between their body barriers.
+        for ordinal in 0..additional_groups {
+            let data_byte = 0x61u8 + ordinal as u8;
+            let data = bytes::Bytes::from(vec![data_byte; later_size]);
+            let digest: [u8; 32] = Sha256::digest(&data).into();
+            let intent = catalog
+                .prepare_active_upload(
+                    &serial,
+                    route,
+                    epoch,
+                    barcode,
+                    &ActiveUploadSpec {
+                        pool_id: pool,
+                        path: format!("/paged-worker-continued-{ordinal}").into_bytes(),
+                        operation_id: uuid::Uuid::new_v4(),
+                        expected_version: None,
+                        size: later_size as u64,
+                        digest: ContentDigest::Sha256(digest),
+                    },
+                )
+                .await
+                .unwrap();
+            let predecessor = catalog
+                .paged_append_predecessor(&intent, route, epoch, owner.claim.reservation())
+                .await
+                .unwrap()
+                .expect("exact growing published prefix");
+            assert_eq!(predecessor.files, originals.len() as u64);
+            assert_eq!(
+                predecessor.bytes,
+                originals
+                    .iter()
+                    .map(|(_, size, _)| *size as u64)
+                    .sum::<u64>()
+            );
+            assert_eq!(predecessor.base, base);
+            let request = intent.request();
+            let (body, sender) = WriteBody::stream_with_window(UploadWindow::acquire(0).unwrap());
+            let producer = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap()
+                    .block_on(async move {
+                        crate::daemon::http::receive_stream(
+                            axum::body::Body::from(data),
+                            sender,
+                            later_size as u64,
+                            digest,
+                            Duration::from_secs(60),
+                        )
+                        .await
+                        .unwrap();
+                    });
+            });
+            body.prime_direct().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !body.ready_for(later_size as u64) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let mut next = vec![QueuedWrite {
+                request: request.clone(),
+                queue: WriteArrival {
+                    independent: true,
+                    parent_plan_free: false,
+                    at: Instant::now(),
+                },
+                body,
+                reply: mpsc::channel().0,
+            }];
+            let start = trace.lock().unwrap().len();
+            let result = Box::pin(worker.write_group(&mut active, &permit, &mut next, None))
+                .await
+                .unwrap();
+            assert_eq!(result[0].as_ref().unwrap(), &1);
+            producer.join().unwrap();
+            let commands = trace.lock().unwrap()[start..].to_vec();
+            assert_eq!(
+                commands.iter().filter(|&&op| op == opcode::WRITE_6).count(),
+                4
+            );
+            assert_eq!(
+                commands
+                    .iter()
+                    .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
+                    .count(),
+                1
+            );
+            assert!(!commands.contains(&opcode::WRITE_ATTRIBUTE));
+            assert_eq!(
+                catalog
+                    .observed_active_volume_index(&serial, owner.volume)
+                    .await
+                    .unwrap(),
+                base
+            );
+            originals.push((request, later_size, data_byte));
+            for (request, _, _) in &originals {
+                assert_eq!(
+                    catalog.active_upload_result(request, route).await.unwrap(),
+                    Some(PublishOutcome::AlreadyApplied(1))
+                );
+            }
+        }
+        if additional_groups >= 2 {
+            let leader = catalog
+                .pending_deferred_body(
+                    &serial,
+                    route,
+                    epoch,
+                    owner.volume,
+                    owner.claim.reservation(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            catalog
+                .fixture_paged_old_membership_damage(&leader, route)
+                .await;
+        }
     } else {
         // The predeclared later request cannot be consumed or reserved while
         // the original remains unsettled. No input has been supplied.
@@ -2469,6 +2921,88 @@ pub(crate) async fn fixture_paged_worker_cohort(
                 catalog.active_upload_result(request, route).await.unwrap(),
                 Some(PublishOutcome::AlreadyApplied(1))
             );
+        }
+        if additional_groups > 0 {
+            // Stop after the first bounded retirement transaction. Canonical
+            // rows and the other live typed overlays coexist under the
+            // authenticated common DP plan.
+            let before = trace.lock().unwrap().len();
+            let checked = Guard::new_bracketed_read(&active.device, || {
+                futures_executor::block_on(tokio::task::unconstrained(
+                    catalog.require_volume_writer(&serial, route, epoch, owner.volume),
+                ))
+                .map_err(|error| TapeError::Catalog(error.to_string()))?;
+                reservation::verify_holder_without_ua_retry(&active.device, key)
+            });
+            let lost = catalog
+                .fixture_checkpoint_common_typed_retire_once(&leader, route, epoch, key, &checked)
+                .await
+                .unwrap_err();
+            let expected =
+                CatalogError::Client(foundationdb::FdbError::from_code(1021)).to_string();
+            assert!(
+                matches!(lost, TapeError::Catalog(ref reason) if reason == &expected),
+                "{lost}"
+            );
+            drop(checked);
+            assert!(!trace.lock().unwrap()[before..].contains(&opcode::WRITE_6));
+            assert_eq!(
+                catalog
+                    .observed_active_volume_index(&serial, owner.volume)
+                    .await
+                    .unwrap(),
+                base
+            );
+            assert_eq!(
+                catalog
+                    .pending_deferred_body(&serial, route, epoch, owner.volume, key,)
+                    .await
+                    .unwrap(),
+                Some(leader.clone())
+            );
+            for (request, _, _) in &originals {
+                assert_eq!(
+                    catalog.active_upload_result(request, route).await.unwrap(),
+                    Some(PublishOutcome::AlreadyApplied(1))
+                );
+            }
+            // Exercise the real loaded-reader for a canonical and a live file.
+            use std::io::Read;
+            let before = trace.lock().unwrap().len();
+            for member in [0, originals.len() - 1] {
+                let (request, size, byte) = &originals[member];
+                let path = crate::managed_catalog::pool_catalog_path(
+                    pool,
+                    request.ltfs_path().unwrap().as_bytes(),
+                )
+                .unwrap();
+                let mut saved = None;
+                let tracked =
+                    crate::daemon::executor::monitor::Tracked::new(&active.device, "read");
+                let reader = worker.reader_on(&tracked, active.claim, &permit);
+                let mut file = reader
+                    .read_loaded_with_session(
+                        &owner,
+                        &path,
+                        pool,
+                        worker.files.spool_dir(),
+                        (&mut saved, None),
+                        Some((request.file_id, 1)),
+                    )
+                    .await
+                    .unwrap()
+                    .expect("partially retired original must be readable");
+                let mut data = Vec::new();
+                file.read_to_end(&mut data).unwrap();
+                assert_eq!(data, vec![*byte; *size]);
+                worker
+                    .note_catalog_read(&owner, &permit, &tracked, true)
+                    .await;
+            }
+            assert!(!trace.lock().unwrap()[before..].iter().any(|op| matches!(
+                *op,
+                opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
+            )));
         }
         let before = trace.lock().unwrap().len();
         let before_timing = timing.lock().unwrap().as_ref().unwrap().1.len();

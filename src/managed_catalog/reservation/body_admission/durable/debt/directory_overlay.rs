@@ -18,6 +18,7 @@ pub(in crate::managed_catalog) struct TypedPublicationLane<'a> {
     session: u64,
     medium: Option<[u8; 32]>,
     source: [u8; 32],
+    later_prefix: Option<&'a super::later_recovery::LaterRecoveryPrefix>,
 }
 
 impl<'a> TypedPublicationLane<'a> {
@@ -39,9 +40,25 @@ impl<'a> TypedPublicationLane<'a> {
             session: device.session_epoch().ok_or(CatalogError::OwnerFenced)?,
             medium: device.medium_change_token(),
             source,
+            later_prefix: None,
         };
         lane.check()?;
         Ok(lane)
+    }
+
+    pub(in crate::managed_catalog::reservation::body_admission::durable) fn with_later_prefix(
+        mut self,
+        prefix: &'a super::later_recovery::LaterRecoveryPrefix,
+    ) -> Self {
+        self.later_prefix = Some(prefix);
+        self
+    }
+
+    async fn require_later_prefix_at(&self, tr: &Transaction) -> Result<()> {
+        if let Some(prefix) = self.later_prefix {
+            prefix.require_current_at(tr).await?;
+        }
+        Ok(())
     }
 
     fn require_members(&self, members: &[(DurableBodyEvidence, IndexDebt)]) -> Result<()> {
@@ -561,6 +578,7 @@ impl ManagedCatalog {
             return Ok(());
         }
         require_pending_typed_at(&tr, leader, &members, route, epoch, reservation).await?;
+        lane.require_later_prefix_at(&tr).await?;
         lane.require_members(&members)?;
         drop(tr);
         for (_, debt) in &members {
@@ -620,6 +638,7 @@ impl ManagedCatalog {
                     // before placing any writes in this transaction.
                     #[cfg(test)]
                     before_apply();
+                    lane.require_later_prefix_at(&tr).await?;
                     lane.require_members(&members)?;
                     tr.set(&root_key(leader), &plan.root);
                     for (ordinal, page) in plan.pages.iter().enumerate() {
@@ -688,6 +707,7 @@ impl ManagedCatalog {
                     let marker = plan.marker(leader);
                     let frontier =
                         frontier::paged::prepare_publication_at(&tr, &refs, &marker).await?;
+                    lane.require_later_prefix_at(&tr).await?;
                     lane.require_members(&members)?;
                     for (key, value) in frontier {
                         tr.set(&key, &value);

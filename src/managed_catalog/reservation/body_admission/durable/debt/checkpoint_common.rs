@@ -132,3 +132,49 @@ pub(in super::super) fn recover_members(
         after_view: debt.after_view,
     })
 }
+
+/// Reconstruct one immutable original group into the physical base's
+/// in-memory directory. Only this group's FDB debt and digest rows need
+/// to be resident; the resulting index and extent proofs are the actual
+/// bounded-by-media recovery material.
+pub(in super::super) fn replay_paged_group(
+    members: &[(DurableBodyEvidence, IndexDebt)],
+    physical_base: ActiveIndexIdentity,
+    mut working: LtfsIndex,
+    bodies: &mut Vec<(Extent, [u8; 32])>,
+) -> Result<LtfsIndex> {
+    for (evidence, debt) in members {
+        if !evidence.admission.paged_visibility {
+            return Err(CatalogError::Corrupt("分页检查点原组准入不同"));
+        }
+        working = debt.replay(evidence, physical_base, &working)?;
+        let ContentDigest::Sha256(digest) = evidence.receipt.content_digest else {
+            return Err(CatalogError::Corrupt("分页检查点原正文缺少 SHA-256"));
+        };
+        if let Some(extent) = debt.file.extents.first() {
+            bodies.push((extent.clone(), digest));
+        }
+    }
+    Ok(working)
+}
+
+pub(in super::super) fn finish_paged_recovery(
+    physical_base: ActiveIndexIdentity,
+    working: LtfsIndex,
+    bodies: Vec<(Extent, [u8; 32])>,
+    end_block: u64,
+    source_proof: [u8; 32],
+    after_view: [u8; 32],
+) -> Result<DeferredBodyRecovery> {
+    if view_fingerprint(&working)? != after_view {
+        return Err(CatalogError::Corrupt("分页检查点原累计目录不同"));
+    }
+    Ok(DeferredBodyRecovery {
+        physical_base,
+        working,
+        bodies,
+        end_block,
+        source_proof,
+        after_view,
+    })
+}

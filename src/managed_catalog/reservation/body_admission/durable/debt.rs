@@ -12,6 +12,7 @@ const MAX_GROUP_DEBT_BYTES: usize = 4 << 20;
 pub(super) mod checkpoint_common;
 pub(in crate::managed_catalog) mod directory_overlay;
 pub(super) mod frontier;
+pub(super) mod later_recovery;
 mod paged_manifest;
 pub(super) mod paged_registration;
 
@@ -1533,14 +1534,14 @@ pub(crate) struct PublishedDeferredGroup {
     source: [u8; 32],
     after: [u8; 32],
     paged: bool,
-    group_count: u8,
+    group_count: u64,
     reservation: crate::scsi::reservation::ReservationKey,
 }
 impl PublishedDeferredGroup {
     pub(crate) fn is_paged(&self) -> bool {
         self.paged
     }
-    pub(crate) fn group_count(&self) -> u8 {
+    pub(crate) fn group_count(&self) -> u64 {
         self.group_count
     }
     pub(crate) fn base(&self) -> crate::ltfs::volume::CommittedIndexConstruct {
@@ -1820,6 +1821,61 @@ impl ManagedCatalog {
         Self::published_deferred_group_at(&tr, leader, route, epoch, reservation).await
     }
 
+    /// Selected typed continuation proves only its exact published head and
+    /// final original, never reconstructing all prior bodies at reservation.
+    pub(crate) async fn published_paged_deferred_group(
+        &self,
+        leader: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) -> Result<PublishedDeferredGroup> {
+        let tr = self.db.create_trx()?;
+        let namespace = volume_write_binding::require_deferred_checkpoint_writer_at(
+            &tr,
+            &leader.library_serial,
+            route,
+            epoch,
+            leader.volume_id,
+            reservation,
+        )
+        .await?;
+        if namespace != leader.namespace || leader.owner_epoch != epoch {
+            return Err(CatalogError::OwnerFenced);
+        }
+        let proof = frontier::paged::checkpoint_head_at(&tr, leader).await?;
+        let latest =
+            frontier::paged::checkpoint_group_at(&tr, leader, proof.group_count - 1, &proof, false)
+                .await?;
+        let current = &latest.first().ok_or(CatalogError::Incomplete)?.0.admission;
+        if proof.first_leader != *leader
+            || current.route != route
+            || current.reservation != reservation
+            || current.original.owner_epoch != epoch
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        checkpoint::require_no_unregistered_checkpoint_at(&tr, leader).await?;
+        Ok(PublishedDeferredGroup {
+            leader: leader.clone(),
+            base: crate::ltfs::volume::CommittedIndexConstruct {
+                volume_uuid: proof.base.volume_uuid,
+                generation: proof.base.generation,
+                location: proof.base.location,
+                sha256: proof.base.sha256,
+                incremental: proof.base.incremental,
+            },
+            end: proof.end,
+            files: usize::try_from(proof.files).map_err(|_| CatalogError::PoolBusy)?,
+            bytes: proof.bytes,
+            source: proof.source_proof,
+            after: proof.after,
+            paged: true,
+            group_count: proof.group_count,
+            reservation,
+        })
+    }
+
     async fn published_deferred_group_at(
         tr: &Transaction,
         leader: &ActiveFileIntent,
@@ -1866,7 +1922,7 @@ impl ManagedCatalog {
                 source: proof.source_proof,
                 after: proof.after,
                 paged: true,
-                group_count: u8::try_from(proof.group_count).map_err(|_| CatalogError::PoolBusy)?,
+                group_count: proof.group_count,
                 reservation,
             });
         }

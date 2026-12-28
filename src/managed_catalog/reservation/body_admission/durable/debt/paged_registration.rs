@@ -901,6 +901,26 @@ impl ManagedCatalog {
         reservation: crate::scsi::reservation::ReservationKey,
         device: &dyn crate::scsi::transport::ScsiTransport,
     ) -> crate::error::Result<bool> {
+        self.recover_pending_paged_registration_with_prefix(
+            leader,
+            route,
+            epoch,
+            reservation,
+            device,
+            None,
+        )
+        .await
+    }
+
+    pub(in crate::managed_catalog::reservation::body_admission::durable) async fn recover_pending_paged_registration_with_prefix(
+        &self,
+        leader: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: crate::scsi::reservation::ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        prefix: Option<&super::later_recovery::LaterRecoveryPrefix>,
+    ) -> crate::error::Result<bool> {
         use crate::error::TapeError;
         let map = |error: CatalogError| TapeError::Catalog(error.to_string());
         let tr = self
@@ -910,6 +930,12 @@ impl ManagedCatalog {
             .map_err(map)?;
         if !has_guard_at(&tr, leader).await.map_err(map)? {
             return Ok(false);
+        }
+        if let Some(prefix) = prefix {
+            if prefix.leader != *leader {
+                return Err(map(CatalogError::OwnerFenced));
+            }
+            prefix.require_current_at(&tr).await.map_err(map)?;
         }
         let group = deferred_group_rows(&tr, leader).await.map_err(map)?;
         let first = group.first().ok_or_else(|| map(CatalogError::Incomplete))?;
@@ -941,22 +967,30 @@ impl ManagedCatalog {
                 .ok_or(TapeError::ReadIntegrity("分页正文恢复缺少固定设备通道"))?;
             let _lane = device.pin_guarded_lane(Some(handle))?;
             let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
-            let refs = members
-                .iter()
-                .map(|member| (&member.evidence, &member.debt))
+            let refs = prefix
+                .into_iter()
+                .flat_map(|prefix| prefix.members.iter().map(|(proof, debt)| (proof, debt)))
+                .chain(
+                    members
+                        .iter()
+                        .map(|member| (&member.evidence, &member.debt)),
+                )
                 .collect::<Vec<_>>();
             let recovery = checkpoint_common::recover_members(&refs, &mut volume)?;
             let mut authorized = Ok(());
             let restored = volume.restore_unobserved_paged_body_with_admission(recovery, || {
-                authorized = futures_executor::block_on(async {
+                authorized = futures_executor::block_on(tokio::task::unconstrained(async {
                     let tr = self.db.create_trx()?;
+                    if let Some(prefix) = prefix {
+                        prefix.require_current_at(&tr).await?;
+                    }
                     let (fresh, _) =
                         complete_unobserved_at(&tr, leader, route, epoch, reservation).await?;
                     if fresh.raw != plan.raw {
                         return Err(CatalogError::Corrupt("分页正文恢复原计划改变"));
                     }
                     Ok(())
-                });
+                }));
                 authorized.is_ok()
             })?;
             authorized.map_err(map)?;
@@ -972,6 +1006,9 @@ impl ManagedCatalog {
                     async move {
                         set_retry_budget(&tr)?;
                         let outcome = async {
+                            if let Some(prefix) = prefix {
+                                prefix.require_current_at(&tr).await?;
+                            }
                             let key = barrier_key(leader);
                             let value = plan.barrier(leader);
                             if let Some(saved) = tr.get(&key, false).await? {

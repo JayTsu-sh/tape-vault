@@ -26,7 +26,22 @@ struct OriginalGroup {
     start: u64,
     end: u64,
     bytes: u64,
+    prior_files: u64,
+    prior_bytes: u64,
     members: Vec<Member>,
+}
+
+impl OriginalGroup {
+    fn totals(&self) -> Result<(u64, u64)> {
+        Ok((
+            self.prior_files
+                .checked_add(self.members.len() as u64)
+                .ok_or_else(corrupt)?,
+            self.prior_bytes
+                .checked_add(self.bytes)
+                .ok_or_else(corrupt)?,
+        ))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -60,6 +75,7 @@ struct Head {
     ordinal: u64,
     seed: [u8; 32],
     phase: Phase,
+    peaks: Vec<[u8; 32]>,
 }
 
 fn corrupt() -> CatalogError {
@@ -132,6 +148,8 @@ fn new_seed(
     ordinal: u64,
     predecessor: [u8; 32],
     predecessor_source: [u8; 32],
+    prior_files: u64,
+    prior_bytes: u64,
 ) -> Result<OriginalGroup> {
     validate_ordered_group(admissions)?;
     if admissions
@@ -167,15 +185,202 @@ fn new_seed(
         start: first.start_block,
         end: admissions.last().unwrap().end_block,
         bytes,
+        prior_files,
+        prior_bytes,
         members,
     })
 }
+// A carry frontier of immutable perfect-subtree roots authenticates every
+// published ordinal with at most 64 point reads, independent of session
+// length. Its shape is fixed by the published group count, not input size.
+fn published_count(head: &Head) -> Result<u64> {
+    if matches!(head.phase, Phase::Published { .. }) {
+        head.ordinal.checked_add(1).ok_or_else(corrupt)
+    } else {
+        Ok(head.ordinal)
+    }
+}
+
+fn require_peaks(head: &Head) -> Result<()> {
+    let count = published_count(head)?;
+    let len = (u64::BITS - count.leading_zeros()) as usize;
+    if head.peaks.len() != len
+        || head
+            .peaks
+            .iter()
+            .enumerate()
+            .any(|(height, peak)| (count & (1u64 << height) == 0) != (*peak == [0; 32]))
+    {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
+fn membership_root(head: &Head) -> Result<[u8; 32]> {
+    require_peaks(head)?;
+    let mut hash = Sha256::new()
+        .chain_update(b"tape-rs/paged-membership/1")
+        .chain_update(head.session.as_bytes())
+        .chain_update(published_count(head)?.to_be_bytes());
+    for peak in &head.peaks {
+        hash.update(peak);
+    }
+    Ok(hash.finalize().into())
+}
+
+fn node_key(original: &ActiveFileIntent, session: Uuid, height: u8, start: u64) -> Vec<u8> {
+    [
+        prefix(original).as_slice(),
+        b"n",
+        session.as_bytes(),
+        &[height],
+        &start.to_be_bytes(),
+    ]
+    .concat()
+}
+
+fn leaf(original: &ActiveFileIntent, head: &Head) -> Result<[u8; 32]> {
+    if !matches!(head.phase, Phase::Published { .. }) {
+        return Err(corrupt());
+    }
+    Ok(Sha256::new()
+        .chain_update(b"tape-rs/paged-member-leaf/1")
+        .chain_update(head.session.as_bytes())
+        .chain_update(head.ordinal.to_be_bytes())
+        .chain_update(head.seed)
+        .chain_update(encode(&phase_key(original, head, b'p'), &head.phase)?)
+        .finalize()
+        .into())
+}
+
+fn parent_node(session: Uuid, height: u8, start: u64, left: [u8; 32], right: [u8; 32]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"tape-rs/paged-member-node/1")
+        .chain_update(session.as_bytes())
+        .chain_update([height])
+        .chain_update(start.to_be_bytes())
+        .chain_update(left)
+        .chain_update(right)
+        .finalize()
+        .into()
+}
+
+async fn append_member_rows(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+    head: &mut Head,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    // head.phase already contains the prospective publication; its peaks
+    // still represent exactly the predecessor count.
+    let ordinal = head.ordinal;
+    let count = ordinal.checked_add(1).ok_or_else(corrupt)?;
+    let old_len = (u64::BITS - ordinal.leading_zeros()) as usize;
+    if head.peaks.len() != old_len {
+        return Err(corrupt());
+    }
+    let mut root = leaf(original, head)?;
+    let mut start = ordinal;
+    let mut rows = vec![(node_key(original, head.session, 0, start), root.to_vec())];
+    let mut height = 0usize;
+    while ordinal & (1u64 << height) != 0 {
+        let left = *head.peaks.get(height).ok_or_else(corrupt)?;
+        let width = 1u64 << height;
+        let left_start = start.checked_sub(width).ok_or_else(corrupt)?;
+        let key = node_key(original, head.session, height as u8, left_start);
+        if left == [0; 32] || tr.get(&key, false).await?.as_deref() != Some(left.as_slice()) {
+            return Err(corrupt());
+        }
+        start = left_start;
+        head.peaks[height] = [0; 32];
+        height += 1;
+        root = parent_node(head.session, height as u8, start, left, root);
+        rows.push((
+            node_key(original, head.session, height as u8, start),
+            root.to_vec(),
+        ));
+    }
+    head.peaks
+        .resize((u64::BITS - count.leading_zeros()) as usize, [0; 32]);
+    head.peaks[height] = root;
+    require_peaks(head)?;
+    for (key, _) in &rows {
+        if tr.get(key, false).await?.is_some() {
+            return Err(corrupt());
+        }
+    }
+    Ok(rows)
+}
+
+async fn require_membership_at(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+    latest: &Head,
+    group: &Head,
+) -> Result<()> {
+    require_peaks(latest)?;
+    let count = published_count(latest)?;
+    if group.session != latest.session || group.ordinal >= count {
+        return Err(corrupt());
+    }
+    let mut offset = 0u64;
+    let mut peak_height = None;
+    for (height, peak) in latest.peaks.iter().enumerate().rev() {
+        if *peak == [0; 32] {
+            continue;
+        }
+        let end = offset.checked_add(1u64 << height).ok_or_else(corrupt)?;
+        if group.ordinal < end {
+            peak_height = Some(height);
+            break;
+        }
+        offset = end;
+    }
+    let peak_height = peak_height.ok_or_else(corrupt)?;
+    let expected = latest.peaks[peak_height];
+    let mut root = leaf(original, group)?;
+    let leaf_key = node_key(original, group.session, 0, group.ordinal);
+    if tr.get(&leaf_key, false).await?.as_deref() != Some(root.as_slice()) {
+        return Err(corrupt());
+    }
+    let siblings = futures_util::future::try_join_all((0..peak_height).map(|height| async move {
+        let width = 1u64 << height;
+        let start = group.ordinal & !(width - 1);
+        let key = node_key(original, group.session, height as u8, start ^ width);
+        let raw = tr.get(&key, false).await?.ok_or_else(corrupt)?;
+        let digest: [u8; 32] = raw.as_ref().try_into().map_err(|_| corrupt())?;
+        if digest == [0; 32] {
+            return Err(corrupt());
+        }
+        Ok::<_, CatalogError>(digest)
+    }))
+    .await?;
+    for (height, sibling) in siblings.into_iter().enumerate() {
+        let width = 1u64 << height;
+        let start = group.ordinal & !(width - 1);
+        let (left, right) = if start & width == 0 {
+            (root, sibling)
+        } else {
+            (sibling, root)
+        };
+        root = parent_node(group.session, height as u8 + 1, start & !width, left, right);
+    }
+    if root != expected {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
 async fn load_head(tr: &Transaction, original: &ActiveFileIntent) -> Result<Option<Head>> {
     let key = head_key(original);
-    tr.get(&key, false)
+    let head = tr
+        .get(&key, false)
         .await?
-        .map(|raw| decode(&key, &raw))
-        .transpose()
+        .map(|raw| decode::<Head>(&key, &raw))
+        .transpose()?;
+    if let Some(head) = &head {
+        require_peaks(head)?;
+    }
+    Ok(head)
 }
 fn point(head: &Head, position: usize, member: &Member) -> MemberPoint {
     MemberPoint {
@@ -203,6 +408,13 @@ async fn load_seed(
         || seed.bytes == 0
         || (seed.ordinal == 0) != (seed.predecessor == [0; 32])
         || (seed.ordinal == 0) != (seed.predecessor_source == [0; 32])
+        || (seed.ordinal == 0) != (seed.prior_files == 0)
+        || (seed.ordinal == 0) != (seed.prior_bytes == 0)
+        || seed
+            .prior_files
+            .checked_add(seed.members.len() as u64)
+            .is_none()
+        || seed.prior_bytes.checked_add(seed.bytes).is_none()
     {
         return Err(corrupt());
     }
@@ -235,6 +447,8 @@ async fn current(
             head.ordinal,
             seed.predecessor,
             seed.predecessor_source,
+            seed.prior_files,
+            seed.prior_bytes,
         )?
     {
         return Err(corrupt());
@@ -311,20 +525,26 @@ pub(in crate::managed_catalog) async fn reserve_first_at(
         require_reserved_at(tr, admissions).await?;
         return Ok(());
     }
-    let seed = new_seed(admissions, first.batch, 0, [0; 32], [0; 32])?;
-    install_seed(tr, original, seed).await
+    let seed = new_seed(admissions, first.batch, 0, [0; 32], [0; 32], 0, 0)?;
+    install_seed(tr, original, seed, Vec::new()).await
 }
 
 async fn install_seed(
     tr: &Transaction,
     original: &ActiveFileIntent,
     seed: OriginalGroup,
+    peaks: Vec<[u8; 32]>,
 ) -> Result<()> {
+    // Counter or capacity overflow is a real admission boundary. It must be
+    // rejected before committing any original Q or issuing body WRITE.
+    seed.totals()?;
+    seed.ordinal.checked_add(1).ok_or_else(corrupt)?;
     let mut head = Head {
         session: seed.session,
         ordinal: seed.ordinal,
         seed: [0; 32],
         phase: Phase::Reserved,
+        peaks,
     };
     let seed_key = phase_key(original, &head, b'r');
     let seed_value = encode(&seed_key, &seed)?;
@@ -515,9 +735,11 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn prepare_pub
     }
     head.phase = published_phase(&seed, &head, body, ordered_source_proof(members)?, marker);
     let value = encode(&key, &head.phase)?;
+    let mut rows = append_member_rows(tr, original, &mut head).await?;
     let hkey = head_key(original);
     let hvalue = encode(&hkey, &head)?;
-    Ok(vec![(key, value), (hkey, hvalue)])
+    rows.extend([(key, value), (hkey, hvalue)]);
+    Ok(rows)
 }
 pub(in crate::managed_catalog::reservation::body_admission) async fn require_registered_at(
     tr: &Transaction,
@@ -611,6 +833,7 @@ async fn predecessor_at(
     if !matches!(head.phase, Phase::Published { .. }) {
         return Err(CatalogError::PoolBusy);
     }
+    let proof = snapshot_with_head(tr, next, &head).await?;
     let seed = load_seed(tr, next, &head).await?;
     let admission = read_admission(tr, next, &seed.members[0]).await?;
     let leader = &admission.original;
@@ -624,66 +847,20 @@ async fn predecessor_at(
     {
         return Err(CatalogError::OwnerFenced);
     }
-    checkpoint::require_no_unregistered_checkpoint_at(tr, leader).await?;
+    checkpoint::require_no_unregistered_checkpoint_at(tr, &proof.first_leader).await?;
     volume_write_binding::require_execution_at(tr, namespace, next.volume_id, epoch).await?;
     ManagedCatalog::verify_reserved_append_tail_at(
         tr,
         &leader.library_serial,
         route,
         epoch,
-        admission.index,
-        seed.start,
+        proof.base,
+        proof.start,
     )
     .await?;
-    let members = load_ordered_group(tr, leader).await?.ok_or_else(corrupt)?;
-    let refs = members
-        .iter()
-        .map(|(proof, debt)| (proof, debt))
-        .collect::<Vec<_>>();
-    let admissions = refs
-        .iter()
-        .map(|(proof, _)| &proof.admission)
-        .collect::<Vec<_>>();
-    if seed
-        != new_seed(
-            &admissions,
-            head.session,
-            head.ordinal,
-            seed.predecessor,
-            seed.predecessor_source,
-        )?
-    {
-        return Err(corrupt());
-    }
-    for (member, expected) in seed.members.iter().zip(&admissions) {
-        let admission = read_admission(tr, next, member).await?;
-        let original = &admission.original;
-        if admission.encode() != expected.encode()
-            || tr
-                .get(
-                    &super::super::super::super::super::volume_key(original),
-                    false,
-                )
-                .await?
-                .as_deref()
-                != Some(original.namespace.as_bytes())
-            || tr
-                .get(
-                    &super::super::super::super::super::upgraded_key(original),
-                    false,
-                )
-                .await?
-                .is_some()
-            || !claims_match(tr, original).await?
-            || matching_at(tr, &receipt_stub(original))
-                .await?
-                .is_none_or(|(saved, _)| saved != *original)
-        {
-            return Err(corrupt());
-        }
-    }
-    let marker = directory_overlay::require_frontier_marker_at(tr, leader, &members).await?;
-    require_publication(tr, leader, &head, &seed, &refs, &marker).await?;
+    // Only the current final original is re-proved at append admission.
+    // Older original membership is retained by the immutable tree root.
+    group_with_head(tr, next, &head, head.ordinal, false).await?;
     let next_member = Member {
         epoch: next.request_epoch,
         operation: next.operation_id,
@@ -698,19 +875,15 @@ async fn predecessor_at(
     {
         return Err(CatalogError::PoolBusy);
     }
-    let group = Group::capture(&refs)?;
-    let Phase::Published { prefix, .. } = head.phase else {
-        return Err(corrupt());
-    };
     Ok(Some(PagedAppendPredecessor {
-        files: seed.members.len() as u64,
-        bytes: seed.bytes,
-        end_block: seed.end,
-        base: admission.index,
-        source_proof: group.proof,
-        after_view: group.after,
-        after_uid: group.after_uid,
-        prefix,
+        files: proof.files,
+        bytes: proof.bytes,
+        end_block: proof.end,
+        base: proof.base,
+        source_proof: proof.source_proof,
+        after_view: proof.after,
+        after_uid: proof.after_uid,
+        prefix: proof.prefix,
     }))
 }
 
@@ -731,6 +904,36 @@ async fn read_admission(
 
 #[cfg(test)]
 impl ManagedCatalog {
+    pub(crate) async fn fixture_paged_old_membership_damage(
+        &self,
+        first: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        let head = load_head(&tr, first).await.unwrap().unwrap();
+        assert!(published_count(&head).unwrap() >= 4);
+        // The first original now has a membership path through a subtree of
+        // two later groups. Changing this edge must fail its original receipt.
+        let key = node_key(first, head.session, 1, 2);
+        let raw = tr.get(&key, false).await.unwrap().unwrap().to_vec();
+        tr.set(&key, &[0x7a; 32]);
+        tr.commit().await.unwrap();
+        assert!(
+            self.active_upload_result(&first.request(), route)
+                .await
+                .is_err()
+        );
+        let tr = self.db.create_trx().unwrap();
+        tr.set(&key, &raw);
+        tr.commit().await.unwrap();
+        assert_eq!(
+            self.active_upload_result(&first.request(), route)
+                .await
+                .unwrap(),
+            Some(PublishOutcome::AlreadyApplied(1))
+        );
+    }
+
     pub(in crate::managed_catalog) async fn fixture_paged_reserved_orphan_refuses_replay(
         &self,
         admissions: &[BodyAppendAdmission],
@@ -816,7 +1019,12 @@ impl ManagedCatalog {
 
 /// Exact prefix identity; marker root authenticates publication while source
 /// proof matches the physical continuation hash in the local volume session.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::managed_catalog::reservation::body_admission) struct PagedPrefixProof {
+    pub session: Uuid,
+    pub membership_root: [u8; 32],
+    pub start: u64,
+    pub scope: [u8; 32],
     pub first_leader: ActiveFileIntent,
     pub group_count: u64,
     pub files: u64,
@@ -862,6 +1070,7 @@ async fn group_head_at(
         ordinal,
         seed: [0; 32],
         phase: Phase::Reserved,
+        peaks: Vec::new(),
     };
     let key = phase_key(original, &head, b'r');
     let raw = tr.get(&key, false).await?.ok_or_else(corrupt)?;
@@ -871,6 +1080,7 @@ async fn group_head_at(
     if !matches!(head.phase, Phase::Published { .. }) {
         return Err(corrupt());
     }
+    require_membership_at(tr, original, latest, &head).await?;
     Ok(head)
 }
 async fn historical_admission(
@@ -944,20 +1154,8 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn live_group_
     {
         return Err(corrupt());
     }
-    // The first two-group tracer proves the predecessor link directly. Long
-    // prefixes need a paged authenticated membership path before activation.
-    if point.ordinal != latest.ordinal {
-        let tail_seed = load_seed(tr, original, &latest).await?;
-        let Phase::Published { prefix, source, .. } = head.phase else {
-            return Err(corrupt());
-        };
-        if latest.ordinal != point.ordinal + 1
-            || tail_seed.predecessor != prefix
-            || tail_seed.predecessor_source != source
-        {
-            return Err(corrupt());
-        }
-    }
+    // group_head_at authenticates older ordinals through the sealed peaks.
+    // Current WRITE authority stays group-local and never loads that path.
     let members =
         futures_util::future::try_join_all(seed.members.iter().map(|member| async move {
             let admission = read_admission(tr, original, member).await?;
@@ -973,11 +1171,277 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn live_group_
             head.ordinal,
             seed.predecessor,
             seed.predecessor_source,
+            seed.prior_files,
+            seed.prior_bytes,
         )?
     {
         return Err(corrupt());
     }
     Ok(members)
+}
+
+/// Authenticate the first original and the exact final published phase.
+/// This is bounded regardless of the number of groups in the session.
+async fn snapshot_with_head(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+    latest: &Head,
+) -> Result<PagedPrefixProof> {
+    let Phase::Published { prefix, source, .. } = latest.phase else {
+        return Err(CatalogError::PoolBusy);
+    };
+    require_membership_at(tr, original, latest, latest).await?;
+    let first = group_head_at(tr, original, latest, 0).await?;
+    let (first_seed, last_seed) = futures_util::try_join!(
+        load_seed(tr, original, &first),
+        load_seed(tr, original, latest)
+    )?;
+    let first_admission = historical_admission(tr, original, &first_seed.members[0]).await?;
+    let last = archived_group_phase_at(tr, original, latest, &last_seed).await?;
+    if first.ordinal != latest.ordinal {
+        let first_group = archived_group_phase_at(tr, original, &first, &first_seed).await?;
+        require_paged_chain(&[first_group])?;
+    }
+    require_paged_chain(std::slice::from_ref(&last))?;
+    let (files, bytes) = last_seed.totals()?;
+    if first_seed.scope != last_seed.scope
+        || first_seed.scope != scope_for(&first_admission)
+        || first_seed.batch != first_admission.batch
+        || first_seed.prior_files != 0
+        || first_seed.prior_bytes != 0
+    {
+        return Err(corrupt());
+    }
+    Ok(PagedPrefixProof {
+        session: latest.session,
+        membership_root: membership_root(latest)?,
+        start: first_seed.start,
+        scope: first_seed.scope,
+        first_leader: first_admission.original,
+        group_count: published_count(latest)?,
+        files,
+        bytes,
+        source_proof: source,
+        prefix,
+        base: first_admission.index,
+        end: last.end,
+        after: last.after,
+        after_uid: last.after_uid,
+    })
+}
+
+async fn group_with_head(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+    latest: &Head,
+    ordinal: u64,
+    historical: bool,
+) -> Result<Vec<(DurableBodyEvidence, IndexDebt)>> {
+    let head = group_head_at(tr, original, latest, ordinal).await?;
+    let seed = load_seed(tr, original, &head).await?;
+    let leader = historical_admission(tr, original, &seed.members[0])
+        .await?
+        .original;
+    let this = load_ordered_group(tr, &leader).await?.ok_or_else(corrupt)?;
+    let refs = this
+        .iter()
+        .map(|(proof, debt)| (proof, debt))
+        .collect::<Vec<_>>();
+    let admissions = refs
+        .iter()
+        .map(|(proof, _)| &proof.admission)
+        .collect::<Vec<_>>();
+    if seed
+        != new_seed(
+            &admissions,
+            head.session,
+            head.ordinal,
+            seed.predecessor,
+            seed.predecessor_source,
+            seed.prior_files,
+            seed.prior_bytes,
+        )?
+    {
+        return Err(corrupt());
+    }
+    if !historical {
+        let live = live_group_at(tr, &leader).await?;
+        if !admission_group_matches(&live, &admissions) {
+            return Err(corrupt());
+        }
+    }
+    let marker = if historical {
+        directory_overlay::require_archived_frontier_marker_at(tr, &leader, &this).await?
+    } else {
+        directory_overlay::require_frontier_marker_at(tr, &leader, &this).await?
+    };
+    require_publication(tr, &leader, &head, &seed, &refs, &marker).await?;
+    if ordinal > 0 {
+        let previous = group_head_at(tr, original, latest, ordinal - 1).await?;
+        let prior_seed = load_seed(tr, original, &previous).await?;
+        let Phase::Published { prefix, source, .. } = previous.phase else {
+            return Err(corrupt());
+        };
+        if (seed.predecessor, seed.predecessor_source) != (prefix, source)
+            || seed.prior_files
+                != prior_seed
+                    .prior_files
+                    .checked_add(prior_seed.members.len() as u64)
+                    .ok_or_else(corrupt)?
+            || seed.prior_bytes
+                != prior_seed
+                    .prior_bytes
+                    .checked_add(prior_seed.bytes)
+                    .ok_or_else(corrupt)?
+        {
+            return Err(corrupt());
+        }
+        let prior = archived_group_phase_at(tr, original, &previous, &prior_seed).await?;
+        require_paged_chain(&[prior, Group::capture(&refs)?])?;
+    }
+    Ok(this)
+}
+
+async fn head_for_member(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+) -> Result<(Head, MemberPoint)> {
+    let point = load_point(tr, original).await?.ok_or_else(corrupt)?;
+    let (active, archived) = futures_util::try_join!(load_head(tr, original), async {
+        Ok::<_, CatalogError>(tr.get(&archive_key(original, point.session), false).await?)
+    })?;
+    let head = if let Some(active) = active.filter(|head| head.session == point.session) {
+        if archived.is_some() {
+            return Err(corrupt());
+        }
+        active
+    } else {
+        decode::<Head>(
+            &archive_key(original, point.session),
+            &archived.ok_or_else(corrupt)?,
+        )?
+    };
+    if head.session != point.session {
+        return Err(corrupt());
+    }
+    let group = group_head_at(tr, original, &head, point.ordinal).await?;
+    let seed = load_seed(tr, original, &group).await?;
+    if point.seed != group.seed
+        || seed
+            .members
+            .get(point.position as usize)
+            .is_none_or(|member| {
+                member.epoch != original.request_epoch
+                    || member.operation != original.operation_id
+                    || member.admission != point.admission
+            })
+    {
+        return Err(corrupt());
+    }
+    Ok((head, point))
+}
+
+/// Active, wholly published prefix. No earlier original is retired merely
+/// because a later group has published.
+pub(in crate::managed_catalog::reservation::body_admission) async fn checkpoint_head_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+) -> Result<PagedPrefixProof> {
+    let head = load_head(tr, leader).await?.ok_or_else(corrupt)?;
+    if tr
+        .get(&archive_key(leader, head.session), false)
+        .await?
+        .is_some()
+    {
+        return Err(corrupt());
+    }
+    let proof = snapshot_with_head(tr, leader, &head).await?;
+    if proof.first_leader != *leader {
+        return Err(corrupt());
+    }
+    Ok(proof)
+}
+
+pub(in crate::managed_catalog::reservation::body_admission) async fn checkpoint_prefix_for_member_at(
+    tr: &Transaction,
+    member: &ActiveFileIntent,
+) -> Result<(PagedPrefixProof, u64)> {
+    let (head, point) = head_for_member(tr, member).await?;
+    Ok((snapshot_with_head(tr, member, &head).await?, point.ordinal))
+}
+
+/// Each caller uses one bounded group read/transaction. During phased
+/// retirement the explicit historical flag is authorized by the exact cursor.
+pub(in crate::managed_catalog::reservation::body_admission) async fn checkpoint_group_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+    ordinal: u64,
+    expected: &PagedPrefixProof,
+    historical: bool,
+) -> Result<Vec<(DurableBodyEvidence, IndexDebt)>> {
+    let (head, point) = head_for_member(tr, leader).await?;
+    if point.ordinal != 0
+        || point.position != 0
+        || snapshot_with_head(tr, leader, &head).await? != *expected
+        || expected.first_leader != *leader
+    {
+        return Err(corrupt());
+    }
+    group_with_head(tr, leader, &head, ordinal, historical).await
+}
+
+pub(in crate::managed_catalog::reservation::body_admission) async fn checkpoint_group_for_member_at(
+    tr: &Transaction,
+    member: &ActiveFileIntent,
+    historical: bool,
+) -> Result<(Vec<(DurableBodyEvidence, IndexDebt)>, PagedPrefixProof, u64)> {
+    let (head, point) = head_for_member(tr, member).await?;
+    let proof = snapshot_with_head(tr, member, &head).await?;
+    let group = group_with_head(tr, member, &head, point.ordinal, historical).await?;
+    let saved = group.get(point.position as usize).ok_or_else(corrupt)?;
+    if saved.0.admission.original != *member
+        || digest(&saved.0.admission.encode()) != point.admission
+    {
+        return Err(corrupt());
+    }
+    Ok((group, proof, point.ordinal))
+}
+
+pub(in crate::managed_catalog::reservation::body_admission) async fn archive_confirmed_prefix_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+    expected: &PagedPrefixProof,
+) -> Result<()> {
+    let proof = checkpoint_head_at(tr, leader).await?;
+    if proof != *expected {
+        return Err(corrupt());
+    }
+    let head = load_head(tr, leader).await?.ok_or_else(corrupt)?;
+    let key = archive_key(leader, head.session);
+    let value = encode(&key, &head)?;
+    tr.set(&key, &value);
+    tr.clear(&head_key(leader));
+    Ok(())
+}
+
+/// A finalized cursor is valid only with the corresponding exact archived
+/// root, never a live head which happens to have the same published prefix.
+pub(in crate::managed_catalog::reservation::body_admission) async fn require_confirmed_archive_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+    expected: &PagedPrefixProof,
+) -> Result<()> {
+    let active = load_head(tr, leader).await?;
+    if active.is_some_and(|head| head.session == expected.session) {
+        return Err(corrupt());
+    }
+    let key = archive_key(leader, expected.session);
+    let head: Head = decode(&key, &tr.get(&key, false).await?.ok_or_else(corrupt)?)?;
+    if snapshot_with_head(tr, leader, &head).await? != *expected || expected.first_leader != *leader
+    {
+        return Err(corrupt());
+    }
+    Ok(())
 }
 
 async fn prefix_with_head(
@@ -986,87 +1450,16 @@ async fn prefix_with_head(
     latest: &Head,
     historical: bool,
 ) -> Result<(Vec<(DurableBodyEvidence, IndexDebt)>, PagedPrefixProof)> {
-    let Phase::Published { prefix, source, .. } = latest.phase else {
-        return Err(CatalogError::PoolBusy);
-    };
-    // Controlled exact checkpoint prefix. No production auto-selection while
-    // the unbounded paged retirement protocol is unavailable.
+    // Legacy single-transaction callers stay deliberately bounded until
+    // replaced by the page-oriented checkpoint/retirement boundary.
     if latest.ordinal > 1 {
         return Err(CatalogError::PoolBusy);
     }
+    let proof = snapshot_with_head(tr, original, latest).await?;
     let mut members = Vec::new();
-    let mut groups = Vec::new();
-    let mut previous = ([0; 32], [0; 32]);
-    for ordinal in 0..=latest.ordinal {
-        let head = group_head_at(tr, original, latest, ordinal).await?;
-        let seed = load_seed(tr, original, &head).await?;
-        if (seed.predecessor, seed.predecessor_source) != previous {
-            return Err(corrupt());
-        }
-        let leader = historical_admission(tr, original, &seed.members[0])
-            .await?
-            .original;
-        let this = load_ordered_group(tr, &leader).await?.ok_or_else(corrupt)?;
-        let refs = this
-            .iter()
-            .map(|(proof, debt)| (proof, debt))
-            .collect::<Vec<_>>();
-        let admissions = refs
-            .iter()
-            .map(|(proof, _)| &proof.admission)
-            .collect::<Vec<_>>();
-        if seed
-            != new_seed(
-                &admissions,
-                head.session,
-                head.ordinal,
-                seed.predecessor,
-                seed.predecessor_source,
-            )?
-        {
-            return Err(corrupt());
-        }
-        if !historical {
-            let live = live_group_at(tr, &leader).await?;
-            if !admission_group_matches(&live, &admissions) {
-                return Err(corrupt());
-            }
-        }
-        let marker = if historical {
-            directory_overlay::require_archived_frontier_marker_at(tr, &leader, &this).await?
-        } else {
-            directory_overlay::require_frontier_marker_at(tr, &leader, &this).await?
-        };
-        require_publication(tr, &leader, &head, &seed, &refs, &marker).await?;
-        let Phase::Published { prefix, source, .. } = head.phase else {
-            return Err(corrupt());
-        };
-        previous = (prefix, source);
-        groups.push(Group::capture(&refs)?);
-        members.extend(this);
+    for ordinal in 0..proof.group_count {
+        members.extend(group_with_head(tr, original, latest, ordinal, historical).await?);
     }
-    require_paged_chain(&groups)?;
-    if previous != (prefix, source) {
-        return Err(corrupt());
-    }
-    let first = &members[0].0.admission;
-    let last = groups.last().ok_or_else(corrupt)?;
-    let bytes = groups
-        .iter()
-        .try_fold(0u64, |total, group| total.checked_add(group.bytes))
-        .ok_or_else(corrupt)?;
-    let proof = PagedPrefixProof {
-        first_leader: first.original.clone(),
-        group_count: groups.len() as u64,
-        files: groups.iter().map(|group| group.files as u64).sum(),
-        bytes,
-        source_proof: source,
-        prefix,
-        base: first.index,
-        end: last.end,
-        after: last.after,
-        after_uid: last.after_uid,
-    };
     Ok((members, proof))
 }
 
@@ -1100,93 +1493,20 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn require_arc
     groups: u64,
 ) -> Result<()> {
     let original = &first_leader.original;
-    let member = Member {
-        epoch: original.request_epoch,
-        operation: original.operation_id,
-        admission: digest(&first_leader.encode()),
-    };
-    let (point, active) =
-        futures_util::try_join!(load_point(tr, original), load_head(tr, original))?;
-    let point = point.ok_or_else(corrupt)?;
+    let (head, point) = head_for_member(tr, original).await?;
+    let active = load_head(tr, original).await?;
+    let proof = snapshot_with_head(tr, original, &head).await?;
     if !first_leader.paged_visibility
         || point.ordinal != 0
         || point.position != 0
-        || point.admission != member.admission
+        || point.admission != digest(&first_leader.encode())
         || active.is_some_and(|head| head.session == point.session)
+        || proof.first_leader != *original
+        || proof.group_count != groups
+        || proof.source_proof != expected_source
+        || expected_prefix.is_some_and(|prefix| prefix != proof.prefix)
     {
         return Err(corrupt());
-    }
-    let archive = archive_key(original, point.session);
-    let head: Head = decode(
-        &archive,
-        &tr.get(&archive, false).await?.ok_or_else(corrupt)?,
-    )?;
-    let Phase::Published { prefix, source, .. } = head.phase else {
-        return Err(corrupt());
-    };
-    if head.session != point.session
-        || head.ordinal.checked_add(1) != Some(groups)
-        || !(1..=2).contains(&groups)
-        || source != expected_source
-        || expected_prefix.is_some_and(|expected| expected != prefix)
-    {
-        return Err(corrupt());
-    }
-    let mut first = Head {
-        session: point.session,
-        ordinal: 0,
-        seed: point.seed,
-        phase: Phase::Reserved,
-    };
-    let first_key = phase_key(original, &first, b'r');
-    let final_key = phase_key(original, &head, b'p');
-    let final_seed_key = phase_key(original, &head, b'r');
-    let (first_raw, final_phase, final_seed_raw) = futures_util::try_join!(
-        tr.get(&first_key, false),
-        tr.get(&final_key, false),
-        tr.get(&final_seed_key, false)
-    )?;
-    let first_raw = first_raw.ok_or_else(corrupt)?;
-    let seed: OriginalGroup = decode(&first_key, &first_raw)?;
-    if digest(&first_raw) != point.seed
-        || seed.session != point.session
-        || seed.ordinal != 0
-        || seed.batch != first_leader.batch
-        || seed.scope != scope_for(first_leader)
-        || seed.start != first_leader.start_block
-        || seed.predecessor != [0; 32]
-        || seed.predecessor_source != [0; 32]
-        || seed.members.first() != Some(&member)
-        || final_phase.as_deref() != Some(encode(&final_key, &head.phase)?.as_slice())
-    {
-        return Err(corrupt());
-    }
-    let final_seed_raw = final_seed_raw.ok_or_else(corrupt)?;
-    let final_seed: OriginalGroup = decode(&final_seed_key, &final_seed_raw)?;
-    if digest(&final_seed_raw) != head.seed
-        || final_seed.session != head.session
-        || final_seed.ordinal != head.ordinal
-    {
-        return Err(corrupt());
-    }
-    let last_group = archived_group_phase_at(tr, original, &head, &final_seed).await?;
-    if groups == 2 {
-        let first_phase_key = phase_key(original, &first, b'p');
-        let first_phase: Phase = decode(
-            &first_phase_key,
-            &tr.get(&first_phase_key, false).await?.ok_or_else(corrupt)?,
-        )?;
-        let Phase::Published { prefix, source, .. } = first_phase else {
-            return Err(corrupt());
-        };
-        if final_seed.predecessor != prefix || final_seed.predecessor_source != source {
-            return Err(corrupt());
-        }
-        first.phase = first_phase;
-        let first_group = archived_group_phase_at(tr, original, &first, &seed).await?;
-        require_paged_chain(&[first_group, last_group])?;
-    } else {
-        require_paged_chain(&[last_group])?;
     }
     Ok(())
 }
@@ -1356,6 +1676,10 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn require_che
     tr: &Transaction,
     expected: &[Vec<&BodyAppendAdmission>],
 ) -> Result<()> {
+    // This is the legacy all-at-once checker, never the scalable page path.
+    if expected.len() > 2 {
+        return Err(CatalogError::PoolBusy);
+    }
     let first = expected
         .first()
         .and_then(|group| group.first())
@@ -1374,6 +1698,8 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn require_che
                 descriptor.ordinal,
                 seed.predecessor,
                 seed.predecessor_source,
+                seed.prior_files,
+                seed.prior_bytes,
             )?
         {
             return Err(corrupt());
@@ -1394,7 +1720,9 @@ pub(in crate::managed_catalog) async fn reserve_next_at(
     prior: &PublishedDeferredGroup,
 ) -> Result<()> {
     let first = admissions.first().ok_or_else(corrupt)?;
-    let (members, proof) = load_published_prefix_at(tr, &prior.leader).await?;
+    let head = load_head(tr, &prior.leader).await?.ok_or_else(corrupt)?;
+    let proof = snapshot_with_head(tr, &prior.leader, &head).await?;
+    group_with_head(tr, &prior.leader, &head, head.ordinal, false).await?;
     let namespace = volume_write_binding::require_deferred_checkpoint_writer_at(
         tr,
         &first.original.library_serial,
@@ -1421,34 +1749,37 @@ pub(in crate::managed_catalog) async fn reserve_next_at(
         first.route,
         first.original.owner_epoch,
         proof.base,
-        members[0].0.admission.start_block,
+        proof.start,
     )
     .await?;
-    if proof.group_count != 1
-        || prior.leader != proof.first_leader
+    if prior.leader != proof.first_leader
         || prior.base != committed(proof.base)
         || prior.end != proof.end
         || prior.source != proof.source_proof
         || prior.after != proof.after
         || prior.reservation != first.reservation
+        || prior.group_count != proof.group_count
+        || prior.files as u64 != proof.files
+        || prior.bytes != proof.bytes
         || first.start_block != proof.end
         || first.index != proof.base
     {
         return Err(CatalogError::PoolBusy);
     }
-    let head = load_head(tr, &prior.leader).await?.ok_or_else(corrupt)?;
     let prior_seed = load_seed(tr, &prior.leader, &head).await?;
     let seed = new_seed(
         admissions,
         head.session,
-        1,
+        proof.group_count,
         proof.prefix,
         proof.source_proof,
+        proof.files,
+        proof.bytes,
     )?;
     if seed.scope != prior_seed.scope || seed.batch == prior_seed.batch {
         return Err(corrupt());
     }
-    install_seed(tr, &first.original, seed).await
+    install_seed(tr, &first.original, seed, head.peaks).await
 }
 
 fn committed(base: ActiveIndexIdentity) -> crate::ltfs::volume::CommittedIndexConstruct {
@@ -1466,15 +1797,19 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn pending_fir
     original: &ActiveFileIntent,
 ) -> Result<ActiveFileIntent> {
     let head = load_head(tr, original).await?.ok_or_else(corrupt)?;
-    if head.ordinal > 0 && !matches!(head.phase, Phase::Published { .. }) {
-        return Err(CatalogError::PoolBusy);
+    let latest = load_seed(tr, original, &head).await?;
+    let latest_leader = read_admission(tr, original, &latest.members[0])
+        .await?
+        .original;
+    live_group_at(tr, &latest_leader).await?;
+    if head.ordinal == 0 {
+        return Ok(latest_leader);
     }
     let first = group_head_at(tr, original, &head, 0).await?;
     let seed = load_seed(tr, original, &first).await?;
-    let leader = read_admission(tr, original, &seed.members[0])
+    let leader = historical_admission(tr, original, &seed.members[0])
         .await?
         .original;
-    live_group_at(tr, &leader).await?;
     Ok(leader)
 }
 
@@ -1483,18 +1818,244 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn occupied_at
     original: &ActiveFileIntent,
 ) -> Result<u64> {
     let head = load_head(tr, original).await?.ok_or_else(corrupt)?;
-    if head.ordinal > 1 {
-        return Err(CatalogError::PoolBusy);
+    let seed = load_seed(tr, original, &head).await?;
+    let leader = read_admission(tr, original, &seed.members[0])
+        .await?
+        .original;
+    let live = live_group_at(tr, &leader).await?;
+    seed.prior_files
+        .checked_add(live.len() as u64)
+        .ok_or_else(corrupt)
+}
+
+async fn pending_with_head(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+    active: &Head,
+) -> Result<Option<(ActiveFileIntent, Head, PagedPrefixProof)>> {
+    if active.ordinal == 0 || matches!(active.phase, Phase::Published { .. }) {
+        return Ok(None);
     }
-    let mut count = 0u64;
-    for ordinal in 0..=head.ordinal {
-        let group = group_head_at(tr, original, &head, ordinal).await?;
-        let seed = load_seed(tr, original, &group).await?;
-        let leader = read_admission(tr, original, &seed.members[0])
+    let seed = load_seed(tr, original, active).await?;
+    let latest = read_admission(tr, original, &seed.members[0])
+        .await?
+        .original;
+    live_group_at(tr, &latest).await?;
+    let mut preceding = group_head_at(tr, original, active, active.ordinal - 1).await?;
+    preceding.peaks = active.peaks.clone();
+    let proof = snapshot_with_head(tr, original, &preceding).await?;
+    if proof.group_count != active.ordinal
+        || seed.predecessor != proof.prefix
+        || seed.predecessor_source != proof.source_proof
+        || seed.prior_files != proof.files
+        || seed.prior_bytes != proof.bytes
+        || seed.start != proof.end
+        || seed.scope != proof.scope
+    {
+        return Err(corrupt());
+    }
+    Ok(Some((latest, preceding, proof)))
+}
+
+pub(in crate::managed_catalog::reservation::body_admission) async fn pending_recovery_at(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+) -> Result<Option<(ActiveFileIntent, PagedPrefixProof)>> {
+    let Some(point) = load_point(tr, original).await? else {
+        return Ok(None);
+    };
+    let Some(head) = load_head(tr, original).await? else {
+        return Ok(None);
+    };
+    if point.session != head.session {
+        if tr
+            .get(&archive_key(original, point.session), false)
             .await?
-            .original;
-        let live = live_group_at(tr, &leader).await?;
-        count = count.checked_add(live.len() as u64).ok_or_else(corrupt)?;
+            .is_none()
+        {
+            return Err(corrupt());
+        }
+        return Ok(None);
     }
-    Ok(count)
+    if tr
+        .get(&archive_key(original, point.session), false)
+        .await?
+        .is_some()
+    {
+        return Err(corrupt());
+    }
+    Ok(pending_with_head(tr, original, &head)
+        .await?
+        .map(|(latest, _, proof)| (latest, proof)))
+}
+
+pub(in crate::managed_catalog::reservation::body_admission) async fn pending_predecessor_group_at(
+    tr: &Transaction,
+    pending_leader: &ActiveFileIntent,
+    ordinal: u64,
+    expected: &PagedPrefixProof,
+) -> Result<Vec<(DurableBodyEvidence, IndexDebt)>> {
+    let head = load_head(tr, pending_leader).await?.ok_or_else(corrupt)?;
+    let (latest, preceding, proof) = pending_with_head(tr, pending_leader, &head)
+        .await?
+        .ok_or_else(corrupt)?;
+    if latest != *pending_leader || proof != *expected || ordinal >= proof.group_count {
+        return Err(corrupt());
+    }
+    group_with_head(tr, pending_leader, &preceding, ordinal, false).await
+}
+
+/// Validate one bounded range page of the exact original admission or reverse
+/// Q union against the immutable published root before physical issue. The
+/// caller advances the exclusive raw key and checks the total count, separately
+/// for both keyspaces. Every page reauthenticates the same active head.
+pub(in crate::managed_catalog::reservation::body_admission) async fn validate_checkpoint_claim_page_at(
+    tr: &Transaction,
+    expected: &PagedPrefixProof,
+    reverse: bool,
+    after: Option<&[u8]>,
+) -> Result<(Option<Vec<u8>>, u64)> {
+    let original = &expected.first_leader;
+    let head = load_head(tr, original).await?.ok_or_else(corrupt)?;
+    if snapshot_with_head(tr, original, &head).await? != *expected {
+        return Err(corrupt());
+    }
+    let key_prefix = if reverse {
+        super::super::super::super::super::volume_prefix(
+            original.volume_id,
+            original.volume_generation,
+        )
+    } else {
+        volume_prefix(original)
+    };
+    if after.is_some_and(|key| key.len() != key_prefix.len() + 24 || !key.starts_with(&key_prefix))
+    {
+        return Err(corrupt());
+    }
+    let upgrades = super::super::super::super::super::upgraded_prefix(
+        original.volume_id,
+        original.volume_generation,
+    );
+    if !read_page(tr, &upgrades, None, 1, false)
+        .await?
+        .items
+        .is_empty()
+    {
+        return Err(corrupt());
+    }
+    let page = read_page(tr, &key_prefix, after, 8, false).await?;
+    let count = page.items.len() as u64;
+    futures_util::future::try_join_all(page.items.iter().map(|(key, raw)| async {
+        if key.len() != key_prefix.len() + 24 {
+            return Err(corrupt());
+        }
+        let tail = &key[key_prefix.len()..];
+        let epoch = u64::from_be_bytes(tail[..8].try_into().map_err(|_| corrupt())?);
+        let operation = Uuid::from_slice(&tail[8..]).map_err(|_| corrupt())?;
+        let admission = if reverse {
+            if raw.as_slice() != original.namespace.as_bytes() {
+                return Err(corrupt());
+            }
+            let admission_key = [volume_prefix(original).as_slice(), tail].concat();
+            let admission_raw = tr.get(&admission_key, false).await?.ok_or_else(corrupt)?;
+            BodyAppendAdmission::decode(&admission_raw, original.namespace, epoch, operation)?
+        } else {
+            BodyAppendAdmission::decode(raw, original.namespace, epoch, operation)?
+        };
+        let member = &admission.original;
+        if member.volume_id != original.volume_id
+            || member.volume_generation != original.volume_generation
+            || admission.index != expected.base
+            || scope_for(&admission) != expected.scope
+            || !admission.paged_visibility
+        {
+            return Err(corrupt());
+        }
+        let point = load_point(tr, member).await?.ok_or_else(corrupt)?;
+        if point.session != expected.session {
+            return Err(corrupt());
+        }
+        let group = group_head_at(tr, original, &head, point.ordinal).await?;
+        let seed = load_seed(tr, original, &group).await?;
+        if point.seed != group.seed
+            || point.admission != digest(&admission.encode())
+            || seed
+                .members
+                .get(point.position as usize)
+                .is_none_or(|saved| {
+                    saved.epoch != epoch
+                        || saved.operation != operation
+                        || saved.admission != point.admission
+                })
+        {
+            return Err(corrupt());
+        }
+        require_claims_at(tr, member).await
+    }))
+    .await?;
+    Ok((page.next, count))
+}
+
+#[cfg(test)]
+mod growing_membership_tests {
+    use super::*;
+
+    #[test]
+    fn published_prefix_high_ordinal_keeps_membership_metadata_bounded() {
+        let ordinal = (1u64 << 40) + 257;
+        let count = ordinal + 1;
+        let len = (u64::BITS - count.leading_zeros()) as usize;
+        let peaks = (0..len)
+            .map(|height| {
+                if count & (1u64 << height) == 0 {
+                    [0; 32]
+                } else {
+                    [height as u8 + 1; 32]
+                }
+            })
+            .collect::<Vec<_>>();
+        let head = Head {
+            session: Uuid::from_u128(1),
+            ordinal,
+            seed: [1; 32],
+            phase: Phase::Published {
+                body: [2; 32],
+                marker: [3; 32],
+                prefix: [4; 32],
+                source: [5; 32],
+            },
+            peaks,
+        };
+        assert_eq!(published_count(&head).unwrap(), count);
+        assert!(require_peaks(&head).is_ok());
+        assert_ne!(membership_root(&head).unwrap(), [0; 32]);
+        assert!(encode(b"head-budget", &head).unwrap().len() <= MAX_RECORD + 32);
+    }
+    #[test]
+    fn per_group_budget_does_not_cap_prefix_capacity() {
+        let mut seed = OriginalGroup {
+            session: Uuid::from_u128(1),
+            ordinal: 1024,
+            batch: Uuid::from_u128(2),
+            predecessor: [1; 32],
+            predecessor_source: [2; 32],
+            scope: [3; 32],
+            start: 512,
+            end: 528,
+            bytes: 8 << 20,
+            prior_files: 1 << 40,
+            prior_bytes: (64u64 << 30) + 17,
+            members: vec![Member {
+                epoch: 1,
+                operation: Uuid::from_u128(3),
+                admission: [4; 32],
+            }],
+        };
+        assert_eq!(
+            seed.totals().unwrap(),
+            ((1u64 << 40) + 1, (64u64 << 30) + 17 + (8 << 20))
+        );
+        seed.prior_bytes = u64::MAX;
+        assert!(seed.totals().is_err());
+    }
 }

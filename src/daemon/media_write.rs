@@ -1870,7 +1870,11 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     let cap = write_batch_cap_mib();
     if paged
         && (prior.is_some_and(|proof| {
-            !proof.is_paged() || proof.group_count() != 1 || uploads.len() != 1
+            !proof.is_paged()
+                || proof.group_count() == 0
+                || uploads.len()
+                    > crate::managed_catalog::DeferredManifestFormat::PagedRegistration
+                        .group_file_limit()
         }) || rolling.is_some()
             || volume.block_size() as usize != crate::tape::commands::BATCH_RECORD_BYTES
             || uploads.iter().any(|upload| {
