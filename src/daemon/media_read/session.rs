@@ -210,6 +210,7 @@ pub(crate) struct MountedReadLabel {
     device: String,
     epoch: u64,
     guard: (u64, usize),
+    guarded_handle: Option<uuid::Uuid>,
 }
 
 impl MountedReadLabel {
@@ -219,6 +220,7 @@ impl MountedReadLabel {
             device: device.identity().into(),
             epoch: device.session_epoch()?,
             guard: device.execution_guard()?,
+            guarded_handle: device.guarded_handle_id(),
         })
     }
 
@@ -227,7 +229,10 @@ impl MountedReadLabel {
         device: &dyn ScsiTransport,
         volume: Uuid,
     ) -> Option<&LtfsLabel> {
-        self.matches(device, volume).then_some(&self.label)
+        (self.guarded_handle.is_some()
+            && self.guarded_handle == device.guarded_handle_id()
+            && self.matches(device, volume))
+        .then_some(&self.label)
     }
 
     fn matches(&self, device: &dyn ScsiTransport, volume: Uuid) -> bool {

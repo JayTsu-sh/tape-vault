@@ -958,6 +958,8 @@ impl Worker {
             return Ok(DriveRecovery::LoadedWithoutOwner);
         }
         let label = read_label_only(&checked)?;
+        #[cfg(feature = "fdb")]
+        let label_handle = active.device.guarded_handle_id();
         verify_recall_mount()?;
         if prior_volume.is_some_and(|v| v != label.volume_uuid)
             || recall_mount.is_some_and(|mount| mount.volume != label.volume_uuid)
@@ -1112,8 +1114,13 @@ impl Worker {
         #[cfg(feature = "fdb")]
         if let Some(epoch) = active.writer {
             drop(checked);
-            self.refresh_write_qualification(active, &owner, epoch, Some((&label, recall_mount)))
-                .await?;
+            self.refresh_write_qualification(
+                active,
+                &owner,
+                epoch,
+                Some((&label, recall_mount, label_handle)),
+            )
+            .await?;
         }
         Ok(DriveRecovery::Volume(owner))
     }
