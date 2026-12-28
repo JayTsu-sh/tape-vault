@@ -890,19 +890,81 @@ async fn checkpoint_plan_at(
     Ok((references.plan, typed_rows))
 }
 
-pub(in crate::managed_catalog) async fn checkpoint_capture_at(
+/// Materialize the exact authenticated pages only inside the transaction
+/// that also records the original physical history and retires reservations.
+#[derive(PartialEq, Eq)]
+pub(in crate::managed_catalog) struct PreparedCheckpointMigration {
+    pub(in crate::managed_catalog) root: [u8; 32],
+    clears: Vec<Vec<u8>>,
+    writes: Rows,
+}
+
+impl PreparedCheckpointMigration {
+    /// Detect cross-group canonical/locator overlap before any physical
+    /// checkpoint or transaction write. Bound the exact encoded directory
+    /// mutations, independently of the original body length.
+    pub(in crate::managed_catalog) fn mutation_keys_and_bytes(
+        &self,
+        keys: &mut std::collections::HashSet<Vec<u8>>,
+    ) -> Result<usize> {
+        let mut bytes = 0usize;
+        let mut original_keys = std::collections::HashSet::new();
+        for (key, value_len) in self
+            .clears
+            .iter()
+            .map(|key| (key, 0))
+            .chain(self.writes.iter().map(|(key, value)| (key, value.len())))
+        {
+            // A typed locator may occupy the same key as its canonical
+            // replacement. Only another original group's claim conflicts.
+            original_keys.insert(key.clone());
+            bytes = bytes
+                .checked_add(key.len() + value_len + 64)
+                .ok_or(CatalogError::Invalid("分页结清目录预算溢出"))?;
+        }
+        if original_keys.into_iter().any(|key| !keys.insert(key)) {
+            return Err(CatalogError::Corrupt("分页结清目录跨组记录重叠"));
+        }
+        Ok(bytes)
+    }
+
+    pub(in crate::managed_catalog) fn apply(self, tr: &Transaction) {
+        for key in self.clears {
+            tr.clear(&key);
+        }
+        for (key, value) in self.writes {
+            tr.set(&key, &value);
+        }
+    }
+}
+
+pub(in crate::managed_catalog) async fn prepare_checkpoint_migration_at(
     tr: &Transaction,
     leader: &ActiveFileIntent,
     route: ActiveLibraryRoute,
     epoch: u64,
     reservation: crate::scsi::reservation::ReservationKey,
-) -> Result<[u8; 32]> {
-    let (plan, _) = checkpoint_plan_at(tr, leader, route, epoch, reservation).await?;
-    Ok(Sha256::digest(&plan.root).into())
+) -> Result<PreparedCheckpointMigration> {
+    let (plan, typed_rows) = checkpoint_plan_at(tr, leader, route, epoch, reservation).await?;
+    let mut clears = Vec::new();
+    let mut writes = Vec::new();
+    for (ordinal, page) in plan.pages.iter().enumerate() {
+        let rows = decode_page(leader, ordinal, page)?;
+        clears.extend(typed_rows[ordinal].iter().map(|(key, _)| key.clone()));
+        writes.extend(rows);
+    }
+    writes.push((
+        state_key(leader),
+        state_value(leader, &plan.root, Phase::Migrated),
+    ));
+    Ok(PreparedCheckpointMigration {
+        root: Sha256::digest(&plan.root).into(),
+        clears,
+        writes,
+    })
 }
 
-/// Materialize the exact authenticated pages only inside the transaction
-/// that also records the original physical history and retires reservations.
+#[cfg(test)]
 pub(in crate::managed_catalog) async fn checkpoint_migrate_at(
     tr: &Transaction,
     leader: &ActiveFileIntent,
@@ -911,23 +973,11 @@ pub(in crate::managed_catalog) async fn checkpoint_migrate_at(
     reservation: crate::scsi::reservation::ReservationKey,
     root: [u8; 32],
 ) -> Result<()> {
-    let (plan, typed_rows) = checkpoint_plan_at(tr, leader, route, epoch, reservation).await?;
-    if <[u8; 32]>::from(Sha256::digest(&plan.root)) != root {
+    let prepared = prepare_checkpoint_migration_at(tr, leader, route, epoch, reservation).await?;
+    if prepared.root != root {
         return Err(CatalogError::Corrupt("分页原结清目录根不同"));
     }
-    for (ordinal, page) in plan.pages.iter().enumerate() {
-        let rows = decode_page(leader, ordinal, page)?;
-        for (key, _) in &typed_rows[ordinal] {
-            tr.clear(key);
-        }
-        for (key, value) in rows {
-            tr.set(&key, &value);
-        }
-    }
-    tr.set(
-        &state_key(leader),
-        &state_value(leader, &plan.root, Phase::Migrated),
-    );
+    prepared.apply(tr);
     Ok(())
 }
 

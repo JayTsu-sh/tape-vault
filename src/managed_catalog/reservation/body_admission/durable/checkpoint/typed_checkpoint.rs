@@ -10,8 +10,15 @@ use crate::tape::commands::TapeDrive;
 
 pub(super) const VERSION: u8 = 8;
 pub(super) const DP_ONLY_VERSION: u8 = 9;
+pub(super) const COMMON_VERSION: u8 = 10;
+pub(super) const COMMON_DP_ONLY_VERSION: u8 = 11;
 const ISSUE_SUBTYPE: u8 = 26;
 const SETTLED_SUBTYPE: u8 = 27;
+const COMMON_SETTLEMENT_SUBTYPE: u8 = 29;
+// Leave space in the bounded settlement transaction for the exact original
+// reservation releases, physical history and append tail. Larger prefixes
+// need a durable retirement cursor rather than a larger FDB transaction.
+const MAX_ATOMIC_TYPED_MIGRATION_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) fn issue_key(intent: &ActiveFileIntent) -> Vec<u8> {
     record_key_for(intent, ISSUE_SUBTYPE)
@@ -75,6 +82,123 @@ fn settled_value(leader: &ActiveFileIntent, issue: &[u8], eod: u64, files: u64) 
     )
 }
 
+pub(super) fn common_settlement_key(leader: &ActiveFileIntent) -> Vec<u8> {
+    record_key_for(leader, COMMON_SETTLEMENT_SUBTYPE)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OriginalDirectoryRoot {
+    epoch: u64,
+    operation: Uuid,
+    source: [u8; 32],
+    root: [u8; 32],
+}
+
+/// Compact immutable certificate for the actual physical settlement. Its
+/// ordered typed roots reproduce the original issue hash and its local body
+/// proofs reproduce the exact cumulative physical source. IP maintenance
+/// need not repeatedly reload every individual debt and retired claim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CommonSettlement {
+    prefix: [u8; 32],
+    groups: [OriginalDirectoryRoot; 2],
+}
+
+impl CommonSettlement {
+    fn from_groups(
+        members: &[(DurableBodyEvidence, IndexDebt)],
+        prefix: [u8; 32],
+        roots: &[[u8; 32]],
+    ) -> Result<Self> {
+        let mut groups = Vec::with_capacity(2);
+        for (group, root) in checkpoint_common::groups(members).zip(roots) {
+            let original = &group[0].0.admission.original;
+            groups.push(OriginalDirectoryRoot {
+                epoch: original.request_epoch,
+                operation: original.operation_id,
+                source: debt::ordered_source_proof(&member_refs(group))?,
+                root: *root,
+            });
+        }
+        if roots.len() != 2 || checkpoint_common::groups(members).count() != 2 {
+            return Err(bad());
+        }
+        Ok(Self {
+            prefix,
+            groups: groups.try_into().map_err(|_| bad())?,
+        })
+    }
+
+    fn source(&self) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(b"tape-rs/deferred-common-checkpoint/1")
+            .chain_update(self.groups[0].source)
+            .chain_update(self.groups[1].source)
+            .finalize()
+            .into()
+    }
+
+    fn root(&self) -> Result<[u8; 32]> {
+        prefix_root(self.prefix, &[self.groups[0].root, self.groups[1].root])
+    }
+
+    fn encode(&self, leader: &ActiveFileIntent) -> Result<Vec<u8>> {
+        if self.prefix == [0; 32]
+            || (self.groups[0].epoch, self.groups[0].operation)
+                != (leader.request_epoch, leader.operation_id)
+            || (self.groups[0].epoch, self.groups[0].operation)
+                == (self.groups[1].epoch, self.groups[1].operation)
+            || self.groups.iter().any(|group| {
+                group.epoch == 0
+                    || group.operation.is_nil()
+                    || group.source == [0; 32]
+                    || group.root == [0; 32]
+            })
+        {
+            return Err(bad());
+        }
+        let mut payload = self.prefix.to_vec();
+        for group in &self.groups {
+            payload.extend_from_slice(&group.epoch.to_be_bytes());
+            payload.extend_from_slice(group.operation.as_bytes());
+            payload.extend_from_slice(&group.source);
+            payload.extend_from_slice(&group.root);
+        }
+        Ok(keyed(
+            b"tape-rs/typed-common-settlement/1",
+            &common_settlement_key(leader),
+            &payload,
+        ))
+    }
+
+    async fn load_at(tr: &Transaction, leader: &ActiveFileIntent) -> Result<Self> {
+        let raw = tr
+            .get(&common_settlement_key(leader), false)
+            .await?
+            .ok_or_else(bad)?;
+        // Checksum, prefix and two fixed-size ordered original root records.
+        if raw.len() != 240 {
+            return Err(bad());
+        }
+        let group = |part: &[u8]| -> Result<OriginalDirectoryRoot> {
+            Ok(OriginalDirectoryRoot {
+                epoch: read_u64(&part[..8]),
+                operation: uuid_from(&part[8..24])?,
+                source: part[24..56].try_into().unwrap(),
+                root: part[56..88].try_into().unwrap(),
+            })
+        };
+        let seal = Self {
+            prefix: raw[32..64].try_into().unwrap(),
+            groups: [group(&raw[64..152])?, group(&raw[152..240])?],
+        };
+        if seal.encode(leader)?.as_slice() != raw.as_ref() {
+            return Err(bad());
+        }
+        Ok(seal)
+    }
+}
+
 async fn authority_at(
     tr: &Transaction,
     members: &[(DurableBodyEvidence, IndexDebt)],
@@ -117,32 +241,127 @@ async fn authority_at(
         }
     }
     control::node_attempts::require_no_node_pending_at(tr, intent.volume_id).await?;
-    let admissions = members
-        .iter()
-        .map(|(proof, _)| &proof.admission)
-        .collect::<Vec<_>>();
-    super::super::super::require_checkpoint_groups_at(tr, &[admissions]).await?;
     active_volume::file_count_at(tr, &intent.library_serial, intent.volume_id)
         .await?
         .checked_add(members.iter().map(|(_, debt)| debt.added_files()).sum())
         .ok_or_else(bad)
 }
 
-/// Physical checkpoints require a published frontier; original cold publication
-/// instead validates the Registered phase before authenticating body bytes.
+#[derive(PartialEq, Eq)]
+struct PublishedAuthority {
+    files: u64,
+    prefix: [u8; 32],
+    root: [u8; 32],
+    migrations: Vec<typed::PreparedCheckpointMigration>,
+    common: Option<CommonSettlement>,
+}
+
+fn prefix_root(prefix: [u8; 32], roots: &[[u8; 32]]) -> Result<[u8; 32]> {
+    match roots {
+        [single] => Ok(*single),
+        [_, _] => {
+            let mut hash = Sha256::new()
+                .chain_update(b"tape-rs/typed-common-checkpoint-root/1")
+                .chain_update(prefix)
+                .chain_update((roots.len() as u64).to_be_bytes());
+            for root in roots {
+                hash.update(root);
+            }
+            Ok(hash.finalize().into())
+        }
+        _ => Err(CatalogError::Invalid("分页原检查点前缀超出已验证结清范围")),
+    }
+}
+
+/// Authenticate every group in the exact active prefix before physical
+/// checkpointing. Canonical mutations are prepared, verified as disjoint and
+/// bounded, but never applied until an exact physical receipt exists.
 async fn published_authority_at(
     tr: &Transaction,
     members: &[(DurableBodyEvidence, IndexDebt)],
     route: ActiveLibraryRoute,
     epoch: u64,
     reservation: ReservationKey,
-) -> Result<u64> {
-    let count = authority_at(tr, members, route, epoch, reservation).await?;
+) -> Result<PublishedAuthority> {
+    let files = authority_at(tr, members, route, epoch, reservation).await?;
     let leader = &members[0].0.admission.original;
-    let marker =
-        super::debt::directory_overlay::require_frontier_marker_at(tr, leader, members).await?;
-    super::debt::frontier::paged::require_published_at(tr, &member_refs(members), &marker).await?;
-    Ok(count)
+    let (fresh, proof) = Box::pin(super::debt::frontier::paged::load_published_prefix_at(
+        tr, leader,
+    ))
+    .await?;
+    require_same_group(members, &fresh)?;
+    if proof.source_proof != checkpoint_common::source_proof(&member_refs(members))? {
+        return Err(bad());
+    }
+    let mut migrations = Vec::new();
+    let mut roots = Vec::new();
+    let mut keys = std::collections::HashSet::new();
+    let mut bytes = 0usize;
+    if !matches!(checkpoint_common::groups(members).count(), 1 | 2) {
+        return Err(CatalogError::Invalid("分页原检查点前缀超出已验证结清范围"));
+    }
+    for group in checkpoint_common::groups(members) {
+        let original = &group[0].0.admission.original;
+        if tr
+            .get(&common_settlement_key(original), false)
+            .await?
+            .is_some()
+        {
+            return Err(bad());
+        }
+        // The checkpoint is owned by the first leader only. A separately
+        // sealed plan for a later original would conflict with this prefix.
+        if original != leader {
+            for key in [
+                key_for(original),
+                issue_key(original),
+                settled_key(original),
+            ] {
+                if tr.get(&key, false).await?.is_some() {
+                    return Err(bad());
+                }
+            }
+        }
+        let migration = Box::pin(typed::prepare_checkpoint_migration_at(
+            tr,
+            original,
+            route,
+            epoch,
+            reservation,
+        ))
+        .await?;
+        bytes = bytes
+            .checked_add(migration.mutation_keys_and_bytes(&mut keys)?)
+            .ok_or(CatalogError::Invalid("分页结清目录预算溢出"))?;
+        if bytes > MAX_ATOMIC_TYPED_MIGRATION_BYTES {
+            return Err(CatalogError::Invalid("分页结清目录预算超限"));
+        }
+        roots.push(migration.root);
+        migrations.push(migration);
+    }
+    let common = if roots.len() == 2 {
+        Some(CommonSettlement::from_groups(
+            members,
+            proof.prefix,
+            &roots,
+        )?)
+    } else {
+        None
+    };
+    let root = prefix_root(proof.prefix, &roots)?;
+    if let Some(seal) = &common {
+        if seal.source() != proof.source_proof || seal.root()? != root {
+            return Err(bad());
+        }
+        seal.encode(leader)?;
+    }
+    Ok(PublishedAuthority {
+        files,
+        prefix: proof.prefix,
+        root,
+        migrations,
+        common,
+    })
 }
 
 async fn require_unpublished_at(
@@ -153,7 +372,20 @@ async fn require_unpublished_at(
     epoch: u64,
     reservation: ReservationKey,
 ) -> Result<()> {
-    for key in [key_for(leader), issue_key(leader), settled_key(leader)] {
+    // Only the first registered-but-unpublished group can be recovered by
+    // this route. A later interrupted group may not shorten the prefix to
+    // issue an index or release any claim.
+    let admissions = members
+        .iter()
+        .map(|(proof, _)| &proof.admission)
+        .collect::<Vec<_>>();
+    super::super::super::require_checkpoint_groups_at(tr, &[admissions]).await?;
+    for key in [
+        key_for(leader),
+        issue_key(leader),
+        settled_key(leader),
+        common_settlement_key(leader),
+    ] {
         if tr.get(&key, false).await?.is_some() {
             return Err(bad());
         }
@@ -268,17 +500,52 @@ pub(super) async fn require_history_at(
         .0
         .admission
         .original;
-    require_history_for_leader_at(tr, leader, raw, history).await?;
+    let (archived, proof) = Box::pin(super::debt::frontier::paged::load_checkpoint_prefix_at(
+        tr, leader,
+    ))
+    .await?
+    .ok_or_else(bad)?;
+    require_same_group(members, &archived)?;
+    if proof.source_proof != history.source_proof
+        || checkpoint_common::source_proof(&member_refs(members))? != history.source_proof
+    {
+        return Err(bad());
+    }
+    let mut roots = Vec::new();
+    for group in checkpoint_common::groups(members) {
+        let source = debt::ordered_source_proof(&member_refs(group))?;
+        roots.push(
+            typed::checkpoint_history_root_at(tr, &group[0].0.admission.original, source).await?,
+        );
+    }
+    let root = prefix_root(proof.prefix, &roots)?;
+    if roots.len() == 2 {
+        let expected = CommonSettlement::from_groups(members, proof.prefix, &roots)?;
+        if CommonSettlement::load_at(tr, leader).await? != expected {
+            return Err(bad());
+        }
+    } else if tr
+        .get(&common_settlement_key(leader), false)
+        .await?
+        .is_some()
+    {
+        return Err(bad());
+    }
+    let plan = decode(members, raw)?;
+    if completion_history(members, &plan, raw, history.file_count)? != *history {
+        return Err(bad());
+    }
+    require_history_for_leader_at(tr, leader, root, raw, history).await?;
     require_retired_members_at(tr, members).await
 }
 
 pub(super) async fn require_history_for_leader_at(
     tr: &Transaction,
     leader: &ActiveFileIntent,
+    root: [u8; 32],
     raw: &[u8],
     history: &active_volume::DeferredCheckpointHistory,
 ) -> Result<()> {
-    let root = typed::checkpoint_history_root_at(tr, leader, history.source_proof).await?;
     let issue = tr.get(&issue_key(leader), false).await?.ok_or_else(bad)?;
     require_issue(leader, root, raw, &issue)?;
     let settled = tr.get(&settled_key(leader), false).await?.ok_or_else(bad)?;
@@ -304,7 +571,7 @@ pub(super) async fn require_optional_history_at(
     raw: &[u8],
     history: &active_volume::DeferredCheckpointHistory,
 ) -> Result<()> {
-    if !matches!(raw.get(32), Some(&VERSION) | Some(&DP_ONLY_VERSION)) {
+    if !is_typed_plan(raw) {
         return Ok(());
     }
     let key = record_key_for_identity(
@@ -322,11 +589,97 @@ pub(super) async fn require_optional_history_at(
         history.operation,
         &proof,
     )?;
-    if !original.admission.paged_visibility {
+    if !original.admission.paged_visibility
+        || !valid_plan_encoding(raw)
+        || original.receipt.volume_scan_id != history.scan
+        || original.receipt.volume_generation != history.index.generation
+        || active_volume::decode_index(history.index.volume_uuid, &raw[65..115])?
+            != original.admission.index
+    {
         return Err(bad());
     }
-    require_history_for_leader_at(tr, &original.admission.original, raw, history).await?;
-    Ok(())
+    let leader = &original.admission.original;
+    // An observed index or an IP maintenance transaction only needs its
+    // exact issued and settled physical origin. Member reads still use the
+    // full archived prefix and retired claims in require_history_at.
+    let root = if matches!(raw.get(32), Some(&COMMON_VERSION | &COMMON_DP_ONLY_VERSION)) {
+        let started = std::time::Instant::now();
+        let seal = CommonSettlement::load_at(tr, leader).await?;
+        if seal.source() != history.source_proof {
+            return Err(bad());
+        }
+        super::debt::frontier::paged::require_archived_prefix_identity_at(
+            tr,
+            &original.admission,
+            Some(seal.prefix),
+            seal.source(),
+            seal.groups.len() as u64,
+        )
+        .await?;
+        for group in &seal.groups {
+            let key = record_key_for_identity(
+                history.namespace,
+                history.index.volume_uuid,
+                group.epoch,
+                group.operation,
+                super::super::SUBTYPE,
+            );
+            let raw = tr.get(&key, false).await?.ok_or_else(bad)?;
+            let member = DurableBodyEvidence::decode_for_key(
+                history.namespace,
+                history.index.volume_uuid,
+                group.epoch,
+                group.operation,
+                &raw,
+            )?;
+            if !member.admission.paged_visibility
+                || member.admission.index != original.admission.index
+                || member.receipt.volume_scan_id != history.scan
+                || member.receipt.volume_generation != history.index.generation
+                || member.admission.original.owner_epoch != leader.owner_epoch
+            {
+                return Err(bad());
+            }
+            if typed::checkpoint_history_root_at(tr, &member.admission.original, group.source)
+                .await?
+                != group.root
+            {
+                return Err(bad());
+            }
+        }
+        log::debug!(
+            "分页共同检查点历史核验 volume={} groups={} elapsed_us={}",
+            leader.volume_id,
+            seal.groups.len(),
+            started.elapsed().as_micros()
+        );
+        seal.root()?
+    } else {
+        if tr
+            .get(&common_settlement_key(leader), false)
+            .await?
+            .is_some()
+        {
+            return Err(bad());
+        }
+        super::debt::frontier::paged::require_archived_prefix_identity_at(
+            tr,
+            &original.admission,
+            None,
+            history.source_proof,
+            1,
+        )
+        .await?;
+        typed::checkpoint_history_root_at(tr, leader, history.source_proof).await?
+    };
+    require_history_for_leader_at(tr, leader, root, raw, history).await
+}
+
+pub(super) fn is_typed_plan(raw: &[u8]) -> bool {
+    matches!(
+        raw.get(32),
+        Some(&VERSION | &DP_ONLY_VERSION | &COMMON_VERSION | &COMMON_DP_ONLY_VERSION)
+    )
 }
 
 async fn require_completed_typed_at(
@@ -477,6 +830,103 @@ fn verify_body_after_checkpoint(
 }
 
 impl ManagedCatalog {
+    #[cfg(test)]
+    pub(crate) async fn fixture_checkpoint_common_typed_dp(
+        &self,
+        leader: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: ReservationKey,
+        device: &dyn ScsiTransport,
+        lose_reply: bool,
+    ) -> TapeResult<Option<ActiveIndexIdentity>> {
+        self.run_typed_checkpoint(
+            leader,
+            route,
+            epoch,
+            reservation,
+            device,
+            true,
+            || true,
+            false,
+            lose_reply,
+            &mut 0,
+            || Ok(()),
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fixture_common_settlement_corruption_refuses_ip(
+        &self,
+        leader: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: ReservationKey,
+    ) {
+        let index = self
+            .observed_active_volume_index(&leader.library_serial, leader.volume_id)
+            .await
+            .unwrap();
+        let tr = self.db.create_trx().unwrap();
+        let mut history = active_volume::deferred_checkpoint_history_at(&tr, index)
+            .await
+            .unwrap()
+            .unwrap();
+        let plan = read_optional_history_plan_at(&tr, &history)
+            .await
+            .unwrap()
+            .unwrap();
+        require_optional_history_at(&tr, &plan, &history)
+            .await
+            .unwrap();
+        history.scan = Uuid::new_v4();
+        assert!(
+            require_optional_history_at(&tr, &plan, &history)
+                .await
+                .is_err()
+        );
+        drop(tr);
+        let key = common_settlement_key(leader);
+        let tr = self.db.create_trx().unwrap();
+        let original = tr.get(&key, false).await.unwrap().unwrap().to_vec();
+        let mut damaged = original.clone();
+        damaged[64] ^= 1;
+        tr.set(&key, &damaged);
+        tr.commit().await.unwrap();
+        assert!(
+            self.deferred_ip_maintenance_due(
+                &leader.library_serial,
+                route,
+                epoch,
+                leader.volume_id,
+                reservation,
+                true,
+            )
+            .await
+            .is_err()
+        );
+        let tr = self.db.create_trx().unwrap();
+        assert_eq!(
+            tr.get(&key, false).await.unwrap().unwrap().as_ref(),
+            damaged.as_slice()
+        );
+        tr.set(&key, &original);
+        tr.commit().await.unwrap();
+        assert!(
+            self.deferred_ip_maintenance_due(
+                &leader.library_serial,
+                route,
+                epoch,
+                leader.volume_id,
+                reservation,
+                true,
+            )
+            .await
+            .unwrap()
+        );
+    }
+
     #[cfg(test)]
     pub(in crate::managed_catalog) fn fixture_typed_checkpoint_history_keys(
         &self,
@@ -643,7 +1093,7 @@ impl ManagedCatalog {
         let mut admission = Ok(());
         let restored =
             volume.restore_previously_persisted_deferred_body_with_admission(recovery, || {
-                admission = futures_executor::block_on(async {
+                admission = futures_executor::block_on(tokio::task::unconstrained(async {
                     let tr = self
                         .db
                         .create_trx()
@@ -661,7 +1111,7 @@ impl ManagedCatalog {
                     require_unpublished_at(&tr, leader, &members, route, epoch, reservation)
                         .await
                         .map_err(catalog)
-                });
+                }));
                 admission.is_ok()
             })?;
         admission?;
@@ -728,7 +1178,7 @@ impl ManagedCatalog {
             || Ok(()),
         )
         .await?;
-        let (members, root, plan, expected_files) = {
+        let (members, authority, plan) = {
             let tr = self
                 .db
                 .create_trx()
@@ -781,10 +1231,7 @@ impl ManagedCatalog {
             {
                 return Err(catalog(bad()));
             }
-            let expected_files = published_authority_at(&tr, &members, route, epoch, reservation)
-                .await
-                .map_err(catalog)?;
-            let root = typed::checkpoint_capture_at(&tr, leader, route, epoch, reservation)
+            let authority = published_authority_at(&tr, &members, route, epoch, reservation)
                 .await
                 .map_err(catalog)?;
             let issue = tr
@@ -795,12 +1242,14 @@ impl ManagedCatalog {
             match (&raw, issue.as_deref()) {
                 (None, None) => {}
                 (Some(raw), Some(issue)) => {
-                    require_issue(leader, root, raw, issue).map_err(catalog)?
+                    require_issue(leader, authority.root, raw, issue).map_err(catalog)?
                 }
                 _ => return Err(catalog(bad())),
             }
-            (members, root, plan, expected_files)
+            (members, authority, plan)
         };
+        let expected_files = authority.files;
+        let root = authority.root;
         if plan.is_none() && !admit() {
             return Ok(None);
         }
@@ -849,14 +1298,7 @@ impl ManagedCatalog {
                 if published_authority_at(&tr, &members, route, epoch, reservation)
                     .await
                     .map_err(catalog)?
-                    != expected_files
-                {
-                    return Err(catalog(bad()));
-                }
-                if typed::checkpoint_capture_at(&tr, leader, route, epoch, reservation)
-                    .await
-                    .map_err(catalog)?
-                    != root
+                    != authority
                 {
                     return Err(catalog(bad()));
                 }
@@ -903,7 +1345,10 @@ impl ManagedCatalog {
                 #[cfg(not(test))]
                 let hook = Ok(());
                 admission = hook.and_then(|()| {
-                    futures_executor::block_on(async {
+                    // A synchronous device callback cannot yield to Tokio to
+                    // replenish its cooperative budget. Limit unconstrained
+                    // execution to this original bounded FDB recheck.
+                    futures_executor::block_on(tokio::task::unconstrained(async {
                         let tr = self
                             .db
                             .create_trx()
@@ -912,20 +1357,16 @@ impl ManagedCatalog {
                         if published_authority_at(&tr, &members, route, epoch, reservation)
                             .await
                             .map_err(catalog)?
-                            != expected_files
+                            != authority
                         {
                             return Err(catalog(bad()));
                         }
-                        if typed::checkpoint_capture_at(&tr, leader, route, epoch, reservation)
+                        if tr
+                            .get(&key_for(leader), false)
                             .await
+                            .map_err(CatalogError::from)
                             .map_err(catalog)?
-                            != root
-                            || tr
-                                .get(&key_for(leader), false)
-                                .await
-                                .map_err(CatalogError::from)
-                                .map_err(catalog)?
-                                .is_some()
+                            .is_some()
                             || tr
                                 .get(&issue_key(leader), false)
                                 .await
@@ -940,7 +1381,7 @@ impl ManagedCatalog {
                             transport.permit_recovery_body_barrier()?;
                         }
                         Ok(())
-                    })
+                    }))
                 });
                 admission.is_ok()
             })?;
@@ -983,20 +1424,16 @@ impl ManagedCatalog {
             if published_authority_at(&tr, &fresh, route, epoch, reservation)
                 .await
                 .map_err(catalog)?
-                != expected_files
+                != authority
             {
                 return Err(catalog(bad()));
             }
-            if typed::checkpoint_capture_at(&tr, leader, route, epoch, reservation)
+            if tr
+                .get(&key_for(leader), false)
                 .await
+                .map_err(CatalogError::from)
                 .map_err(catalog)?
-                != root
-                || tr
-                    .get(&key_for(leader), false)
-                    .await
-                    .map_err(CatalogError::from)
-                    .map_err(catalog)?
-                    .is_some()
+                .is_some()
                 || tr
                     .get(&issue_key(leader), false)
                     .await
@@ -1039,21 +1476,17 @@ impl ManagedCatalog {
                 if published_authority_at(&tr, &members, route, epoch, reservation)
                     .await
                     .map_err(catalog)?
-                    != expected_files
+                    != authority
                 {
                     return Err(catalog(bad()));
                 }
-                if typed::checkpoint_capture_at(&tr, leader, route, epoch, reservation)
+                if tr
+                    .get(&key_for(leader), false)
                     .await
+                    .map_err(CatalogError::from)
                     .map_err(catalog)?
-                    != root
-                    || tr
-                        .get(&key_for(leader), false)
-                        .await
-                        .map_err(CatalogError::from)
-                        .map_err(catalog)?
-                        .as_deref()
-                        != Some(raw.as_slice())
+                    .as_deref()
+                    != Some(raw.as_slice())
                     || tr
                         .get(&issue_key(leader), false)
                         .await
@@ -1100,11 +1533,10 @@ impl ManagedCatalog {
             .map_err(catalog)?;
         let fresh = original_at(&tr, leader).await.map_err(catalog)?;
         require_same_group(&members, &fresh).map_err(catalog)?;
-        if published_authority_at(&tr, &fresh, route, epoch, reservation)
+        let fresh_authority = published_authority_at(&tr, &fresh, route, epoch, reservation)
             .await
-            .map_err(catalog)?
-            != expected_files
-        {
+            .map_err(catalog)?;
+        if fresh_authority != authority {
             return Err(catalog(bad()));
         }
         let raw = encode(&members, receipt.description()).map_err(catalog)?;
@@ -1124,22 +1556,19 @@ impl ManagedCatalog {
             return Err(catalog(bad()));
         }
         require_issue(leader, root, &raw, &issue).map_err(catalog)?;
-        let marker =
-            super::debt::directory_overlay::require_frontier_marker_at(&tr, leader, &members)
-                .await
-                .map_err(catalog)?;
-        let refs = members
-            .iter()
-            .map(|(proof, debt)| (proof, debt))
-            .collect::<Vec<_>>();
-        super::debt::frontier::paged::retire_at(&tr, &refs, &marker)
-            .await
-            .map_err(catalog)?;
-        // Publish every captured canonical member and retire typed active
-        // locators inside this same exact history/reservation transaction.
-        typed::checkpoint_migrate_at(&tr, leader, route, epoch, reservation, root)
-            .await
-            .map_err(catalog)?;
+        Box::pin(super::debt::frontier::paged::retire_prefix_at(
+            &tr,
+            &members,
+            authority.prefix,
+        ))
+        .await
+        .map_err(catalog)?;
+        // All original groups' canonical rows were prepared and checked
+        // against the same read version before retiring the active head.
+        // Apply them only in the exact physical history/Q transaction.
+        for migration in fresh_authority.migrations {
+            migration.apply(&tr);
+        }
         if receipt.file_count() != expected_files {
             return Err(catalog(bad()));
         }
@@ -1183,6 +1612,12 @@ impl ManagedCatalog {
             &settled_key(leader),
             &settled_value(leader, &issue, receipt.dp_eod(), receipt.file_count()),
         );
+        if let Some(seal) = fresh_authority.common {
+            tr.set(
+                &common_settlement_key(leader),
+                &seal.encode(leader).map_err(catalog)?,
+            );
+        }
         // Capture a fresh read version immediately before the final atomic
         // switch (no longer pin a version across mechanical recovery).
         #[cfg(test)]

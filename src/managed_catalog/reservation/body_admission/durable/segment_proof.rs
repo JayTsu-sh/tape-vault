@@ -265,6 +265,26 @@ async fn require_page_writer(tr: &Transaction, group: &[&BodyAppendAdmission]) -
         return Err(CatalogError::OwnerFenced);
     }
     member.require_current(tr, intent, index).await?;
+    if member.paged_visibility {
+        let admitted = Box::pin(super::debt::frontier::paged::live_group_at(tr, intent)).await?;
+        if admitted.len() < group.len() || !admission_group_matches(&admitted[..group.len()], group)
+        {
+            return Err(invalid());
+        }
+        Box::pin(super::debt::frontier::paged::require_reserved_at(
+            tr,
+            &admitted.iter().collect::<Vec<_>>(),
+        ))
+        .await?;
+        for original in &admitted {
+            if member_evidence_exists(tr, &original.original).await?
+                || group_manifest_exists(tr, &original.original).await?
+            {
+                return Err(invalid());
+            }
+        }
+        return Ok(());
+    }
     let admitted = deferred_group_rows(tr, intent).await?;
     if admitted.len() < group.len() || !admission_group_matches(&admitted[..group.len()], group) {
         return Err(invalid());

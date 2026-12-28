@@ -2868,13 +2868,25 @@ fn managed_write_software_acceptance() {
 #[test]
 #[ignore = "isolated FDB and simulated guarded worker, predeclared paged cohort"]
 fn paged_worker_cohort_publishes_seventeen_then_yields_to_idle() {
-    run_body_fixture(BodyCase::PagedWorkerCohort(true));
+    run_body_fixture(BodyCase::PagedWorkerCohort(true, false, false));
 }
 
 #[test]
 #[ignore = "isolated FDB and simulated guarded worker, existing ordinary bound"]
 fn ordinary_worker_predeclared_sixteen_fixed_members() {
-    run_body_fixture(BodyCase::PagedWorkerCohort(false));
+    run_body_fixture(BodyCase::PagedWorkerCohort(false, false, false));
+}
+
+#[test]
+#[ignore = "isolated FDB + guarded worker; two original typed groups retain one physical append session"]
+fn common_typed_two_group_worker_cohort() {
+    run_body_fixture(BodyCase::PagedWorkerCohort(true, true, false));
+}
+
+#[test]
+#[ignore = "isolated FDB/simulator common typed physical and publication faults"]
+fn common_typed_two_group_worker_recovers_unknown_vci_and_lost_reply() {
+    run_body_fixture(BodyCase::PagedWorkerCohort(true, true, true));
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2939,7 +2951,7 @@ enum BodyCase {
     Frontier,
     FrontierUnpublished,
     WorkerSingleton(usize),
-    PagedWorkerCohort(bool),
+    PagedWorkerCohort(bool, bool, bool),
     WorkerCopy(usize, usize),
     WorkerLabel(usize, u32),
     CapacitySelection,
@@ -3286,7 +3298,7 @@ async fn run_body_execution(case: BodyCase) {
                 .await;
         let namespace = route.route.namespace;
         let drive = format!("DRV-{namespace}");
-        let routing_alternate = case == BodyCase::PagedWorkerCohort(true);
+        let routing_alternate = case == BodyCase::PagedWorkerCohort(true, false, false);
         let alternate_drive = format!("DRV-ALT-{namespace}");
         let alternate_claim = DeviceClaim {
             node: 1,
@@ -4648,7 +4660,7 @@ async fn run_body_execution(case: BodyCase) {
             std::fs::remove_dir_all(root).unwrap();
             return;
         }
-        if let BodyCase::PagedWorkerCohort(paged) = case {
+        if let BodyCase::PagedWorkerCohort(paged, continuing, common_fault) = case {
             let alternate_writer = if let Some(other) = alternate_owner {
                 let other_device = library.drive_as(1, 1);
                 let mut other_volume = LtfsVolume::mount(&other_device).unwrap();
@@ -4694,6 +4706,8 @@ async fn run_body_execution(case: BodyCase) {
                 pool.id,
                 barcode,
                 paged,
+                continuing,
+                common_fault,
                 crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
                 library,
                 alternate_writer,

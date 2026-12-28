@@ -705,6 +705,21 @@ impl ManagedCatalog {
         .await?;
         let prefix = volume_prefix_for(namespace, volume);
         let rows = read_page(&tr, &prefix, None, MAX_PAGED_GROUP_FILES, false).await?;
+        if let Some((key, raw)) = rows
+            .items
+            .iter()
+            .find(|(key, raw)| key.len() == prefix.len() + 24 && raw.first() == Some(&9))
+        {
+            let admission = BodyAppendAdmission::decode(
+                raw,
+                namespace,
+                read_u64(&key[prefix.len()..]),
+                uuid_from(&key[prefix.len() + 8..])?,
+            )?;
+            return Box::pin(paged_frontier::pending_first_at(&tr, &admission.original))
+                .await
+                .map(PendingWriterBody::Deferred);
+        }
         if rows.next.is_some() {
             return Err(CatalogError::Corrupt("原延迟正文组超过范围预算"));
         }
@@ -894,6 +909,16 @@ async fn live_receipt_has_mixed_group_at(
     candidate: &BodyAppendAdmission,
 ) -> Result<bool> {
     let intent = &candidate.original;
+    if candidate.paged_visibility {
+        let group = Box::pin(paged_frontier::live_group_at(tr, intent)).await?;
+        if !group
+            .iter()
+            .any(|member| member.encode() == candidate.encode())
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        return Ok(false);
+    }
     let prefix = volume_prefix(intent);
     let rows = read_page(tr, &prefix, None, MAX_PAGED_GROUP_FILES, false).await?;
     if rows.next.is_some() {
@@ -991,7 +1016,16 @@ async fn deferred_group_rows(
     tr: &Transaction,
     intent: &ActiveFileIntent,
 ) -> Result<Vec<BodyAppendAdmission>> {
-    let mut all = deferred_volume_rows(tr, intent).await?;
+    let prefix = volume_prefix(intent);
+    let rows = read_page(tr, &prefix, None, MAX_PAGED_GROUP_FILES, false).await?;
+    if rows
+        .items
+        .iter()
+        .any(|(key, raw)| key.len() == prefix.len() + 24 && raw.first() == Some(&9))
+    {
+        return Box::pin(paged_frontier::live_group_at(tr, intent)).await;
+    }
+    let mut all = decode_deferred_volume_rows(intent, &prefix, rows)?;
     if let Some(batch) = all
         .iter()
         .find(|member| member.original == *intent)
@@ -1027,6 +1061,14 @@ pub(super) async fn require_exact_group_at(
 ) -> Result<()> {
     validate_ordered_group(expected)?;
     let leader = &expected[0].original;
+    if expected[0].paged_visibility {
+        let actual = Box::pin(paged_frontier::live_group_at(tr, leader)).await?;
+        return if admission_group_matches(&actual, expected) {
+            Ok(())
+        } else {
+            Err(CatalogError::Corrupt("分页原正文组预约成员不同"))
+        };
+    }
     let actual = deferred_group_rows(tr, leader).await?;
     if !admission_group_matches(&actual, expected) || !group_reservations_match(tr, leader).await? {
         return Err(CatalogError::Corrupt("原延迟正文组预约成员不同"));
@@ -1064,6 +1106,9 @@ pub(super) async fn require_checkpoint_groups_at(
         .first()
         .and_then(|group| group.first())
         .ok_or(CatalogError::Incomplete)?;
+    if first.paged_visibility {
+        return Box::pin(paged_frontier::require_checkpoint_groups_at(tr, expected)).await;
+    }
     let actual = deferred_volume_rows(tr, &first.original).await?;
     let flattened = expected.iter().flatten().copied().collect::<Vec<_>>();
     if !admission_group_matches(&actual, &flattened)

@@ -478,7 +478,7 @@ impl SimLibrary {
             lib: Arc::clone(&self.state),
             target: Target::Changer,
             initiator,
-            faults: Mutex::new(Vec::new()),
+            faults: Arc::new(Mutex::new(Vec::new())),
             log: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
             timing: Arc::new(Mutex::new(None)),
@@ -507,7 +507,7 @@ impl SimLibrary {
             lib: Arc::clone(&self.state),
             target: Target::Drive(idx),
             initiator,
-            faults: Mutex::new(Vec::new()),
+            faults: Arc::new(Mutex::new(Vec::new())),
             log: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
             timing: Arc::new(Mutex::new(None)),
@@ -651,7 +651,7 @@ pub struct SimTransport {
     lib: Arc<Mutex<LibState>>,
     target: Target,
     initiator: u32,
-    faults: Mutex<Vec<Fault>>,
+    faults: Arc<Mutex<Vec<Fault>>>,
     log: Arc<Mutex<Vec<u8>>>,
     #[cfg(test)]
     timing: SimTimingHandle,
@@ -748,6 +748,11 @@ impl SimTransport {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(fault);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_fault_handle(&self) -> Arc<Mutex<Vec<Fault>>> {
+        self.faults.clone()
     }
 
     pub fn clear_faults(&self) {

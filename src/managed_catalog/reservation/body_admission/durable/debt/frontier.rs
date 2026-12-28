@@ -127,6 +127,42 @@ impl Group {
     }
 }
 
+/// Typed prefixes retain per-group bounds, not an aggregate session limit.
+pub(super) fn require_paged_chain(groups: &[Group]) -> Result<()> {
+    let invalid = || CatalogError::Invalid("分页正文前沿组不连续");
+    if groups.is_empty() {
+        return Err(invalid());
+    }
+    let mut batches = std::collections::HashSet::new();
+    let mut originals = std::collections::HashSet::new();
+    for group in groups {
+        if group.start >= group.end
+            || group.bytes == 0
+            || group.bytes > MAX_DEFERRED_GROUP_BYTES
+            || group.files == 0
+            || group.files > MAX_PAGED_GROUP_FILES
+            || group.before_uid >= group.after_uid
+            || group.debt_bytes == 0
+            || group.debt_bytes > MAX_GROUP_DEBT_BYTES
+            || !batches.insert(group.batch)
+            || !originals.insert((group.epoch, group.operation))
+        {
+            return Err(invalid());
+        }
+    }
+    for pair in groups.windows(2) {
+        let (prior, next) = (&pair[0], &pair[1]);
+        if prior.scope != next.scope
+            || prior.end != next.start
+            || prior.after != next.before
+            || prior.after_uid != next.before_uid
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn require_chain(groups: &[Group]) -> Result<()> {
     let invalid = || CatalogError::Invalid("正文前沿组数、卷尾、目录或容量预算不符");
     if groups.is_empty() || groups.len() > MAX_GROUPS {

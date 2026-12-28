@@ -21,6 +21,7 @@ struct OriginalGroup {
     ordinal: u64,
     batch: Uuid,
     predecessor: [u8; 32],
+    predecessor_source: [u8; 32],
     scope: [u8; 32],
     start: u64,
     end: u64,
@@ -48,6 +49,7 @@ enum Phase {
         body: [u8; 32],
         marker: [u8; 32],
         prefix: [u8; 32],
+        source: [u8; 32],
     },
 }
 
@@ -129,6 +131,7 @@ fn new_seed(
     session: Uuid,
     ordinal: u64,
     predecessor: [u8; 32],
+    predecessor_source: [u8; 32],
 ) -> Result<OriginalGroup> {
     validate_ordered_group(admissions)?;
     if admissions
@@ -159,6 +162,7 @@ fn new_seed(
         ordinal,
         batch: first.batch,
         predecessor,
+        predecessor_source,
         scope,
         start: first.start_block,
         end: admissions.last().unwrap().end_block,
@@ -198,18 +202,23 @@ async fn load_seed(
         || seed.start >= seed.end
         || seed.bytes == 0
         || (seed.ordinal == 0) != (seed.predecessor == [0; 32])
+        || (seed.ordinal == 0) != (seed.predecessor_source == [0; 32])
     {
         return Err(corrupt());
     }
     // Bounded members of this group; operation keys cannot alias another group.
-    for (position, member) in seed.members.iter().enumerate() {
-        let key = point_key(original, member);
-        if tr.get(&key, false).await?.as_deref()
-            != Some(encode(&key, &point(head, position, member))?.as_slice())
-        {
-            return Err(corrupt());
-        }
-    }
+    futures_util::future::try_join_all(seed.members.iter().enumerate().map(
+        |(position, member)| async move {
+            let key = point_key(original, member);
+            if tr.get(&key, false).await?.as_deref()
+                != Some(encode(&key, &point(head, position, member))?.as_slice())
+            {
+                return Err(corrupt());
+            }
+            Ok(())
+        },
+    ))
+    .await?;
     Ok(seed)
 }
 async fn current(
@@ -219,7 +228,15 @@ async fn current(
     let first = admissions.first().ok_or_else(corrupt)?;
     let head = load_head(tr, &first.original).await?.ok_or_else(corrupt)?;
     let seed = load_seed(tr, &first.original, &head).await?;
-    if seed != new_seed(admissions, head.session, head.ordinal, seed.predecessor)? {
+    if seed
+        != new_seed(
+            admissions,
+            head.session,
+            head.ordinal,
+            seed.predecessor,
+            seed.predecessor_source,
+        )?
+    {
         return Err(corrupt());
     }
     Ok((head, seed))
@@ -294,10 +311,18 @@ pub(in crate::managed_catalog) async fn reserve_first_at(
         require_reserved_at(tr, admissions).await?;
         return Ok(());
     }
-    let seed = new_seed(admissions, first.batch, 0, [0; 32])?;
+    let seed = new_seed(admissions, first.batch, 0, [0; 32], [0; 32])?;
+    install_seed(tr, original, seed).await
+}
+
+async fn install_seed(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+    seed: OriginalGroup,
+) -> Result<()> {
     let mut head = Head {
         session: seed.session,
-        ordinal: 0,
+        ordinal: seed.ordinal,
         seed: [0; 32],
         phase: Phase::Reserved,
     };
@@ -350,6 +375,29 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn register_at
     let original = &admissions[0].original;
     let (mut head, seed) = current(tr, &admissions).await?;
     let group = Group::capture(members)?;
+    if head.ordinal != 0 {
+        let prior = group_head_at(tr, original, &head, head.ordinal - 1).await?;
+        let key = phase_key(original, &prior, b'b');
+        let raw = tr.get(&key, false).await?.ok_or_else(corrupt)?;
+        let Phase::Published {
+            body,
+            prefix,
+            source,
+            ..
+        } = prior.phase
+        else {
+            return Err(corrupt());
+        };
+        if digest(&raw) != body
+            || raw.len() != GROUP_BYTES + 32
+            || seal(&key, &raw[32..]).as_slice() != raw.as_ref()
+            || prefix != seed.predecessor
+            || source != seed.predecessor_source
+        {
+            return Err(corrupt());
+        }
+        require_paged_chain(&[decode_group(&raw[32..])?, group.clone()])?;
+    }
     if group.scope != seed.scope
         || group.batch != seed.batch
         || group.start != seed.start
@@ -402,20 +450,48 @@ async fn require_body(
     }
     Ok(digest(&value))
 }
-fn published_phase(seed: &OriginalGroup, head: &Head, body: [u8; 32], marker: &[u8]) -> Phase {
+fn published_phase(
+    seed: &OriginalGroup,
+    head: &Head,
+    body: [u8; 32],
+    group_source: [u8; 32],
+    marker: &[u8],
+) -> Phase {
     let marker = digest(marker);
-    let prefix = Sha256::new()
+    Phase::Published {
+        body,
+        marker,
+        prefix: published_prefix(seed, head, body, marker),
+        source: cumulative_source(seed, group_source),
+    }
+}
+
+fn published_prefix(
+    seed: &OriginalGroup,
+    head: &Head,
+    body: [u8; 32],
+    marker: [u8; 32],
+) -> [u8; 32] {
+    Sha256::new()
         .chain_update(b"tape-rs/paged-append-prefix/1")
         .chain_update(seed.predecessor)
         .chain_update(head.seed)
         .chain_update(body)
         .chain_update(marker)
         .finalize()
-        .into();
-    Phase::Published {
-        body,
-        marker,
-        prefix,
+        .into()
+}
+
+fn cumulative_source(seed: &OriginalGroup, group_source: [u8; 32]) -> [u8; 32] {
+    if seed.ordinal == 0 {
+        group_source
+    } else {
+        Sha256::new()
+            .chain_update(b"tape-rs/deferred-common-checkpoint/1")
+            .chain_update(seed.predecessor_source)
+            .chain_update(group_source)
+            .finalize()
+            .into()
     }
 }
 
@@ -437,7 +513,7 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn prepare_pub
     if head.phase != (Phase::Registered { body }) || tr.get(&key, false).await?.is_some() {
         return Err(corrupt());
     }
-    head.phase = published_phase(&seed, &head, body, marker);
+    head.phase = published_phase(&seed, &head, body, ordered_source_proof(members)?, marker);
     let value = encode(&key, &head.phase)?;
     let hkey = head_key(original);
     let hvalue = encode(&hkey, &head)?;
@@ -474,48 +550,13 @@ async fn require_publication(
     marker: &[u8],
 ) -> Result<()> {
     let body = require_body(tr, original, head, members).await?;
-    let phase = published_phase(seed, head, body, marker);
+    let phase = published_phase(seed, head, body, ordered_source_proof(members)?, marker);
     let key = phase_key(original, head, b'p');
     if head.phase != phase
         || tr.get(&key, false).await?.as_deref() != Some(encode(&key, &phase)?.as_slice())
     {
         return Err(corrupt());
     }
-    Ok(())
-}
-
-pub(in crate::managed_catalog::reservation::body_admission) async fn require_published_at(
-    tr: &Transaction,
-    members: &[(&DurableBodyEvidence, &IndexDebt)],
-    marker: &[u8],
-) -> Result<()> {
-    let admissions = members
-        .iter()
-        .map(|(proof, _)| &proof.admission)
-        .collect::<Vec<_>>();
-    let leader = &admissions[0].original;
-    let (head, seed) = current(tr, &admissions).await?;
-    require_publication(tr, leader, &head, &seed, members, marker).await
-}
-
-/// Only the verified physical settlement transaction may clear this head.
-/// Longer chains will require a sealed checkpoint prefix before retirement.
-pub(in crate::managed_catalog::reservation::body_admission) async fn retire_at(
-    tr: &Transaction,
-    members: &[(&DurableBodyEvidence, &IndexDebt)],
-    marker: &[u8],
-) -> Result<()> {
-    let admissions = members
-        .iter()
-        .map(|(proof, _)| &proof.admission)
-        .collect::<Vec<_>>();
-    let leader = &admissions[0].original;
-    let (head, seed) = current(tr, &admissions).await?;
-    if head.ordinal != 0 {
-        return Err(corrupt());
-    }
-    require_publication(tr, leader, &head, &seed, members, marker).await?;
-    tr.clear(&head_key(leader));
     Ok(())
 }
 
@@ -603,7 +644,15 @@ async fn predecessor_at(
         .iter()
         .map(|(proof, _)| &proof.admission)
         .collect::<Vec<_>>();
-    if seed != new_seed(&admissions, head.session, head.ordinal, seed.predecessor)? {
+    if seed
+        != new_seed(
+            &admissions,
+            head.session,
+            head.ordinal,
+            seed.predecessor,
+            seed.predecessor_source,
+        )?
+    {
         return Err(corrupt());
     }
     for (member, expected) in seed.members.iter().zip(&admissions) {
@@ -763,4 +812,689 @@ impl ManagedCatalog {
                 .is_some()
         );
     }
+}
+
+/// Exact prefix identity; marker root authenticates publication while source
+/// proof matches the physical continuation hash in the local volume session.
+pub(in crate::managed_catalog::reservation::body_admission) struct PagedPrefixProof {
+    pub first_leader: ActiveFileIntent,
+    pub group_count: u64,
+    pub files: u64,
+    pub bytes: u64,
+    pub source_proof: [u8; 32],
+    pub prefix: [u8; 32],
+    pub base: ActiveIndexIdentity,
+    pub end: u64,
+    pub after: [u8; 32],
+    pub after_uid: u64,
+}
+fn member_for(original: &ActiveFileIntent) -> Member {
+    Member {
+        epoch: original.request_epoch,
+        operation: original.operation_id,
+        admission: [0; 32],
+    }
+}
+async fn load_point(tr: &Transaction, original: &ActiveFileIntent) -> Result<Option<MemberPoint>> {
+    let key = point_key(original, &member_for(original));
+    tr.get(&key, false)
+        .await?
+        .map(|raw| decode(&key, &raw))
+        .transpose()
+}
+fn archive_key(original: &ActiveFileIntent, session: Uuid) -> Vec<u8> {
+    [prefix(original).as_slice(), b"a", session.as_bytes()].concat()
+}
+async fn group_head_at(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+    latest: &Head,
+    ordinal: u64,
+) -> Result<Head> {
+    if ordinal > latest.ordinal {
+        return Err(corrupt());
+    }
+    if ordinal == latest.ordinal {
+        return Ok(latest.clone());
+    }
+    let mut head = Head {
+        session: latest.session,
+        ordinal,
+        seed: [0; 32],
+        phase: Phase::Reserved,
+    };
+    let key = phase_key(original, &head, b'r');
+    let raw = tr.get(&key, false).await?.ok_or_else(corrupt)?;
+    head.seed = digest(&raw);
+    let key = phase_key(original, &head, b'p');
+    head.phase = decode(&key, &tr.get(&key, false).await?.ok_or_else(corrupt)?)?;
+    if !matches!(head.phase, Phase::Published { .. }) {
+        return Err(corrupt());
+    }
+    Ok(head)
+}
+async fn historical_admission(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+    member: &Member,
+) -> Result<BodyAppendAdmission> {
+    let key = record_key_for_identity(
+        original.namespace,
+        original.volume_id,
+        member.epoch,
+        member.operation,
+        super::super::super::SUBTYPE,
+    );
+    let raw = tr.get(&key, false).await?.ok_or_else(corrupt)?;
+    let proof = DurableBodyEvidence::decode_for_key(
+        original.namespace,
+        original.volume_id,
+        member.epoch,
+        member.operation,
+        &raw,
+    )?;
+    if digest(&proof.admission.encode()) != member.admission {
+        return Err(corrupt());
+    }
+    Ok(proof.admission)
+}
+async fn require_claims_at(tr: &Transaction, member: &ActiveFileIntent) -> Result<()> {
+    let receipt = receipt_stub(member);
+    let reverse = super::super::super::super::super::volume_key(member);
+    let upgraded = super::super::super::super::super::upgraded_key(member);
+    let (claims, saved, reverse, upgraded) = futures_util::try_join!(
+        claims_match(tr, member),
+        matching_at(tr, &receipt),
+        async { Ok::<_, CatalogError>(tr.get(&reverse, false).await?) },
+        async { Ok::<_, CatalogError>(tr.get(&upgraded, false).await?) }
+    )?;
+    if !claims
+        || saved.is_none_or(|(saved, _)| saved != *member)
+        || reverse.as_deref() != Some(member.namespace.as_bytes())
+        || upgraded.is_some()
+    {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
+/// Current original group proof independent of whole-volume range scans.
+pub(in crate::managed_catalog::reservation::body_admission) async fn live_group_at(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+) -> Result<Vec<BodyAppendAdmission>> {
+    let (point, latest) =
+        futures_util::try_join!(load_point(tr, original), load_head(tr, original))?;
+    let point = point.ok_or_else(corrupt)?;
+    let latest = latest.ok_or_else(corrupt)?;
+    if point.session != latest.session {
+        return Err(corrupt());
+    }
+    let head = group_head_at(tr, original, &latest, point.ordinal).await?;
+    let seed = load_seed(tr, original, &head).await?;
+    if point.seed != head.seed
+        || seed
+            .members
+            .get(point.position as usize)
+            .is_none_or(|member| {
+                member.epoch != original.request_epoch
+                    || member.operation != original.operation_id
+                    || member.admission != point.admission
+            })
+    {
+        return Err(corrupt());
+    }
+    // The first two-group tracer proves the predecessor link directly. Long
+    // prefixes need a paged authenticated membership path before activation.
+    if point.ordinal != latest.ordinal {
+        let tail_seed = load_seed(tr, original, &latest).await?;
+        let Phase::Published { prefix, source, .. } = head.phase else {
+            return Err(corrupt());
+        };
+        if latest.ordinal != point.ordinal + 1
+            || tail_seed.predecessor != prefix
+            || tail_seed.predecessor_source != source
+        {
+            return Err(corrupt());
+        }
+    }
+    let members =
+        futures_util::future::try_join_all(seed.members.iter().map(|member| async move {
+            let admission = read_admission(tr, original, member).await?;
+            require_claims_at(tr, &admission.original).await?;
+            Ok::<_, CatalogError>(admission)
+        }))
+        .await?;
+    let refs = members.iter().collect::<Vec<_>>();
+    if seed
+        != new_seed(
+            &refs,
+            head.session,
+            head.ordinal,
+            seed.predecessor,
+            seed.predecessor_source,
+        )?
+    {
+        return Err(corrupt());
+    }
+    Ok(members)
+}
+
+async fn prefix_with_head(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+    latest: &Head,
+    historical: bool,
+) -> Result<(Vec<(DurableBodyEvidence, IndexDebt)>, PagedPrefixProof)> {
+    let Phase::Published { prefix, source, .. } = latest.phase else {
+        return Err(CatalogError::PoolBusy);
+    };
+    // Controlled exact checkpoint prefix. No production auto-selection while
+    // the unbounded paged retirement protocol is unavailable.
+    if latest.ordinal > 1 {
+        return Err(CatalogError::PoolBusy);
+    }
+    let mut members = Vec::new();
+    let mut groups = Vec::new();
+    let mut previous = ([0; 32], [0; 32]);
+    for ordinal in 0..=latest.ordinal {
+        let head = group_head_at(tr, original, latest, ordinal).await?;
+        let seed = load_seed(tr, original, &head).await?;
+        if (seed.predecessor, seed.predecessor_source) != previous {
+            return Err(corrupt());
+        }
+        let leader = historical_admission(tr, original, &seed.members[0])
+            .await?
+            .original;
+        let this = load_ordered_group(tr, &leader).await?.ok_or_else(corrupt)?;
+        let refs = this
+            .iter()
+            .map(|(proof, debt)| (proof, debt))
+            .collect::<Vec<_>>();
+        let admissions = refs
+            .iter()
+            .map(|(proof, _)| &proof.admission)
+            .collect::<Vec<_>>();
+        if seed
+            != new_seed(
+                &admissions,
+                head.session,
+                head.ordinal,
+                seed.predecessor,
+                seed.predecessor_source,
+            )?
+        {
+            return Err(corrupt());
+        }
+        if !historical {
+            let live = live_group_at(tr, &leader).await?;
+            if !admission_group_matches(&live, &admissions) {
+                return Err(corrupt());
+            }
+        }
+        let marker = if historical {
+            directory_overlay::require_archived_frontier_marker_at(tr, &leader, &this).await?
+        } else {
+            directory_overlay::require_frontier_marker_at(tr, &leader, &this).await?
+        };
+        require_publication(tr, &leader, &head, &seed, &refs, &marker).await?;
+        let Phase::Published { prefix, source, .. } = head.phase else {
+            return Err(corrupt());
+        };
+        previous = (prefix, source);
+        groups.push(Group::capture(&refs)?);
+        members.extend(this);
+    }
+    require_paged_chain(&groups)?;
+    if previous != (prefix, source) {
+        return Err(corrupt());
+    }
+    let first = &members[0].0.admission;
+    let last = groups.last().ok_or_else(corrupt)?;
+    let bytes = groups
+        .iter()
+        .try_fold(0u64, |total, group| total.checked_add(group.bytes))
+        .ok_or_else(corrupt)?;
+    let proof = PagedPrefixProof {
+        first_leader: first.original.clone(),
+        group_count: groups.len() as u64,
+        files: groups.iter().map(|group| group.files as u64).sum(),
+        bytes,
+        source_proof: source,
+        prefix,
+        base: first.index,
+        end: last.end,
+        after: last.after,
+        after_uid: last.after_uid,
+    };
+    Ok((members, proof))
+}
+
+pub(in crate::managed_catalog::reservation::body_admission) async fn load_published_prefix_at(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+) -> Result<(Vec<(DurableBodyEvidence, IndexDebt)>, PagedPrefixProof)> {
+    let head = load_head(tr, original).await?.ok_or_else(corrupt)?;
+    let point = load_point(tr, original).await?.ok_or_else(corrupt)?;
+    if point.session != head.session
+        || tr
+            .get(&archive_key(original, head.session), false)
+            .await?
+            .is_some()
+    {
+        return Err(corrupt());
+    }
+    let result = prefix_with_head(tr, original, &head, false).await?;
+    require_requested_member(&result.0, original, &point)?;
+    require_exact_prefix_claims(tr, original, &result.0).await?;
+    Ok(result)
+}
+
+/// Authenticate the retired prefix identity captured by a settled checkpoint.
+/// Individual object history still verifies its original members separately.
+pub(in crate::managed_catalog::reservation::body_admission) async fn require_archived_prefix_identity_at(
+    tr: &Transaction,
+    first_leader: &BodyAppendAdmission,
+    expected_prefix: Option<[u8; 32]>,
+    expected_source: [u8; 32],
+    groups: u64,
+) -> Result<()> {
+    let original = &first_leader.original;
+    let member = Member {
+        epoch: original.request_epoch,
+        operation: original.operation_id,
+        admission: digest(&first_leader.encode()),
+    };
+    let (point, active) =
+        futures_util::try_join!(load_point(tr, original), load_head(tr, original))?;
+    let point = point.ok_or_else(corrupt)?;
+    if !first_leader.paged_visibility
+        || point.ordinal != 0
+        || point.position != 0
+        || point.admission != member.admission
+        || active.is_some_and(|head| head.session == point.session)
+    {
+        return Err(corrupt());
+    }
+    let archive = archive_key(original, point.session);
+    let head: Head = decode(
+        &archive,
+        &tr.get(&archive, false).await?.ok_or_else(corrupt)?,
+    )?;
+    let Phase::Published { prefix, source, .. } = head.phase else {
+        return Err(corrupt());
+    };
+    if head.session != point.session
+        || head.ordinal.checked_add(1) != Some(groups)
+        || !(1..=2).contains(&groups)
+        || source != expected_source
+        || expected_prefix.is_some_and(|expected| expected != prefix)
+    {
+        return Err(corrupt());
+    }
+    let mut first = Head {
+        session: point.session,
+        ordinal: 0,
+        seed: point.seed,
+        phase: Phase::Reserved,
+    };
+    let first_key = phase_key(original, &first, b'r');
+    let final_key = phase_key(original, &head, b'p');
+    let final_seed_key = phase_key(original, &head, b'r');
+    let (first_raw, final_phase, final_seed_raw) = futures_util::try_join!(
+        tr.get(&first_key, false),
+        tr.get(&final_key, false),
+        tr.get(&final_seed_key, false)
+    )?;
+    let first_raw = first_raw.ok_or_else(corrupt)?;
+    let seed: OriginalGroup = decode(&first_key, &first_raw)?;
+    if digest(&first_raw) != point.seed
+        || seed.session != point.session
+        || seed.ordinal != 0
+        || seed.batch != first_leader.batch
+        || seed.scope != scope_for(first_leader)
+        || seed.start != first_leader.start_block
+        || seed.predecessor != [0; 32]
+        || seed.predecessor_source != [0; 32]
+        || seed.members.first() != Some(&member)
+        || final_phase.as_deref() != Some(encode(&final_key, &head.phase)?.as_slice())
+    {
+        return Err(corrupt());
+    }
+    let final_seed_raw = final_seed_raw.ok_or_else(corrupt)?;
+    let final_seed: OriginalGroup = decode(&final_seed_key, &final_seed_raw)?;
+    if digest(&final_seed_raw) != head.seed
+        || final_seed.session != head.session
+        || final_seed.ordinal != head.ordinal
+    {
+        return Err(corrupt());
+    }
+    let last_group = archived_group_phase_at(tr, original, &head, &final_seed).await?;
+    if groups == 2 {
+        let first_phase_key = phase_key(original, &first, b'p');
+        let first_phase: Phase = decode(
+            &first_phase_key,
+            &tr.get(&first_phase_key, false).await?.ok_or_else(corrupt)?,
+        )?;
+        let Phase::Published { prefix, source, .. } = first_phase else {
+            return Err(corrupt());
+        };
+        if final_seed.predecessor != prefix || final_seed.predecessor_source != source {
+            return Err(corrupt());
+        }
+        first.phase = first_phase;
+        let first_group = archived_group_phase_at(tr, original, &first, &seed).await?;
+        require_paged_chain(&[first_group, last_group])?;
+    } else {
+        require_paged_chain(&[last_group])?;
+    }
+    Ok(())
+}
+
+/// Recompute the compact archived phase from its exact retained group
+/// record, without loading any individual original debt or live Q.
+async fn archived_group_phase_at(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+    head: &Head,
+    seed: &OriginalGroup,
+) -> Result<Group> {
+    let Phase::Published {
+        body,
+        marker,
+        prefix,
+        source,
+    } = head.phase
+    else {
+        return Err(corrupt());
+    };
+    let key = phase_key(original, head, b'b');
+    let raw = tr.get(&key, false).await?.ok_or_else(corrupt)?;
+    if raw.len() != 32 + GROUP_BYTES || digest(&raw) != body {
+        return Err(corrupt());
+    }
+    let group = decode_group(&raw[32..])?;
+    let first = seed.members.first().ok_or_else(corrupt)?;
+    if raw.as_ref() != body_value(&key, &group).as_slice()
+        || group.scope != seed.scope
+        || group.batch != seed.batch
+        || group.epoch != first.epoch
+        || group.operation != first.operation
+        || group.start != seed.start
+        || group.end != seed.end
+        || group.bytes != seed.bytes
+        || group.files != seed.members.len()
+        || published_prefix(seed, head, body, marker) != prefix
+        || cumulative_source(seed, group.proof) != source
+    {
+        return Err(corrupt());
+    }
+    Ok(group)
+}
+
+pub(in crate::managed_catalog::reservation::body_admission) async fn load_checkpoint_prefix_at(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+) -> Result<Option<(Vec<(DurableBodyEvidence, IndexDebt)>, PagedPrefixProof)>> {
+    let point = load_point(tr, original).await?.ok_or_else(corrupt)?;
+    let active = load_head(tr, original).await?;
+    let key = archive_key(original, point.session);
+    let archived = tr.get(&key, false).await?;
+    if let Some(head) = active.filter(|head| head.session == point.session) {
+        if archived.is_some() {
+            return Err(corrupt());
+        }
+        if !matches!(head.phase, Phase::Published { .. }) {
+            return if head.ordinal == 0 {
+                Ok(None)
+            } else {
+                Err(CatalogError::PoolBusy)
+            };
+        }
+        let result = prefix_with_head(tr, original, &head, false).await?;
+        require_requested_member(&result.0, original, &point)?;
+        return Ok(Some(result));
+    }
+    let head: Head = decode(&key, &archived.ok_or_else(corrupt)?)?;
+    if head.session != point.session {
+        return Err(corrupt());
+    }
+    let result = prefix_with_head(tr, original, &head, true).await?;
+    require_requested_member(&result.0, original, &point)?;
+    Ok(Some(result))
+}
+
+/// Controlled prefix boundary only; no such range read is on WRITE or
+/// segment proof admission. Reject unrepresented original Q/admission rows.
+async fn require_exact_prefix_claims(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+    members: &[(DurableBodyEvidence, IndexDebt)],
+) -> Result<()> {
+    let prefix = volume_prefix(original);
+    let claims = super::super::super::super::super::volume_prefix(
+        original.volume_id,
+        original.volume_generation,
+    );
+    let upgraded = super::super::super::super::super::upgraded_prefix(
+        original.volume_id,
+        original.volume_generation,
+    );
+    let count = members.len();
+    let (rows, claims, upgrades) = futures_util::try_join!(
+        read_page(tr, &prefix, None, count, false),
+        read_page(tr, &claims, None, count, false),
+        read_page(tr, &upgraded, None, 1, false)
+    )?;
+    if rows.next.is_some()
+        || claims.next.is_some()
+        || rows.items.len() != count
+        || claims.items.len() != count
+        || !upgrades.items.is_empty()
+    {
+        return Err(corrupt());
+    }
+    for (proof, _) in members {
+        let member = &proof.admission.original;
+        if !rows
+            .items
+            .iter()
+            .any(|(k, v)| *k == record_key(member) && *v == proof.admission.encode())
+            || !claims.items.iter().any(|(k, v)| {
+                *k == super::super::super::super::super::volume_key(member)
+                    && v.as_slice() == member.namespace.as_bytes()
+            })
+        {
+            return Err(corrupt());
+        }
+    }
+    Ok(())
+}
+
+fn require_requested_member(
+    members: &[(DurableBodyEvidence, IndexDebt)],
+    original: &ActiveFileIntent,
+    point: &MemberPoint,
+) -> Result<()> {
+    let mut groups = members.chunk_by(|a, b| a.0.admission.batch == b.0.admission.batch);
+    let group = groups.nth(point.ordinal as usize).ok_or_else(corrupt)?;
+    let member = group.get(point.position as usize).ok_or_else(corrupt)?;
+    if member.0.admission.original != *original
+        || digest(&member.0.admission.encode()) != point.admission
+    {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
+pub(in crate::managed_catalog::reservation::body_admission) async fn retire_prefix_at(
+    tr: &Transaction,
+    members: &[(DurableBodyEvidence, IndexDebt)],
+    root: [u8; 32],
+) -> Result<()> {
+    let original = &members.first().ok_or_else(corrupt)?.0.admission.original;
+    let (saved, proof) = load_published_prefix_at(tr, original).await?;
+    require_same_group(members, &saved)?;
+    if proof.prefix != root {
+        return Err(corrupt());
+    }
+    let head = load_head(tr, original).await?.ok_or_else(corrupt)?;
+    let key = archive_key(original, head.session);
+    if tr.get(&key, false).await?.is_some() {
+        return Err(corrupt());
+    }
+    let value = encode(&key, &head)?;
+    tr.set(&key, &value);
+    tr.clear(&head_key(original));
+    Ok(())
+}
+
+/// Verify that the exact active head covers all original groups of the
+/// controlled physical checkpoint. This also accepts a single not-yet-visible
+/// original during its own recovery; later incomplete originals stay fenced.
+pub(in crate::managed_catalog::reservation::body_admission) async fn require_checkpoint_groups_at(
+    tr: &Transaction,
+    expected: &[Vec<&BodyAppendAdmission>],
+) -> Result<()> {
+    let first = expected
+        .first()
+        .and_then(|group| group.first())
+        .ok_or_else(corrupt)?;
+    let head = load_head(tr, &first.original).await?.ok_or_else(corrupt)?;
+    if head.ordinal.checked_add(1) != Some(expected.len() as u64) {
+        return Err(corrupt());
+    }
+    for (ordinal, group) in expected.iter().enumerate() {
+        let descriptor = group_head_at(tr, &first.original, &head, ordinal as u64).await?;
+        let seed = load_seed(tr, &first.original, &descriptor).await?;
+        if seed
+            != new_seed(
+                group,
+                descriptor.session,
+                descriptor.ordinal,
+                seed.predecessor,
+                seed.predecessor_source,
+            )?
+        {
+            return Err(corrupt());
+        }
+        let live = live_group_at(tr, &group[0].original).await?;
+        if !admission_group_matches(&live, group) {
+            return Err(corrupt());
+        }
+    }
+    Ok(())
+}
+
+/// Explicit controlled second admission; do not enable the ordinary selector.
+/// The actor has independently checked its retained local physical witness.
+pub(in crate::managed_catalog) async fn reserve_next_at(
+    tr: &Transaction,
+    admissions: &[&BodyAppendAdmission],
+    prior: &PublishedDeferredGroup,
+) -> Result<()> {
+    let first = admissions.first().ok_or_else(corrupt)?;
+    let (members, proof) = load_published_prefix_at(tr, &prior.leader).await?;
+    let namespace = volume_write_binding::require_deferred_checkpoint_writer_at(
+        tr,
+        &first.original.library_serial,
+        first.route,
+        first.original.owner_epoch,
+        first.original.volume_id,
+        first.reservation,
+    )
+    .await?;
+    if namespace != first.original.namespace {
+        return Err(CatalogError::OwnerFenced);
+    }
+    volume_write_binding::require_execution_at(
+        tr,
+        namespace,
+        first.original.volume_id,
+        first.original.owner_epoch,
+    )
+    .await?;
+    checkpoint::require_no_unregistered_checkpoint_at(tr, &prior.leader).await?;
+    ManagedCatalog::verify_reserved_append_tail_at(
+        tr,
+        &first.original.library_serial,
+        first.route,
+        first.original.owner_epoch,
+        proof.base,
+        members[0].0.admission.start_block,
+    )
+    .await?;
+    if proof.group_count != 1
+        || prior.leader != proof.first_leader
+        || prior.base != committed(proof.base)
+        || prior.end != proof.end
+        || prior.source != proof.source_proof
+        || prior.after != proof.after
+        || prior.reservation != first.reservation
+        || first.start_block != proof.end
+        || first.index != proof.base
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    let head = load_head(tr, &prior.leader).await?.ok_or_else(corrupt)?;
+    let prior_seed = load_seed(tr, &prior.leader, &head).await?;
+    let seed = new_seed(
+        admissions,
+        head.session,
+        1,
+        proof.prefix,
+        proof.source_proof,
+    )?;
+    if seed.scope != prior_seed.scope || seed.batch == prior_seed.batch {
+        return Err(corrupt());
+    }
+    install_seed(tr, &first.original, seed).await
+}
+
+fn committed(base: ActiveIndexIdentity) -> crate::ltfs::volume::CommittedIndexConstruct {
+    crate::ltfs::volume::CommittedIndexConstruct {
+        volume_uuid: base.volume_uuid,
+        generation: base.generation,
+        location: base.location,
+        sha256: base.sha256,
+        incremental: base.incremental,
+    }
+}
+
+pub(in crate::managed_catalog::reservation::body_admission) async fn pending_first_at(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+) -> Result<ActiveFileIntent> {
+    let head = load_head(tr, original).await?.ok_or_else(corrupt)?;
+    if head.ordinal > 0 && !matches!(head.phase, Phase::Published { .. }) {
+        return Err(CatalogError::PoolBusy);
+    }
+    let first = group_head_at(tr, original, &head, 0).await?;
+    let seed = load_seed(tr, original, &first).await?;
+    let leader = read_admission(tr, original, &seed.members[0])
+        .await?
+        .original;
+    live_group_at(tr, &leader).await?;
+    Ok(leader)
+}
+
+pub(in crate::managed_catalog::reservation::body_admission) async fn occupied_at(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+) -> Result<u64> {
+    let head = load_head(tr, original).await?.ok_or_else(corrupt)?;
+    if head.ordinal > 1 {
+        return Err(CatalogError::PoolBusy);
+    }
+    let mut count = 0u64;
+    for ordinal in 0..=head.ordinal {
+        let group = group_head_at(tr, original, &head, ordinal).await?;
+        let seed = load_seed(tr, original, &group).await?;
+        let leader = read_admission(tr, original, &seed.members[0])
+            .await?
+            .original;
+        let live = live_group_at(tr, &leader).await?;
+        count = count.checked_add(live.len() as u64).ok_or_else(corrupt)?;
+    }
+    Ok(count)
 }

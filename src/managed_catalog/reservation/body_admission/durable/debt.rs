@@ -1228,6 +1228,21 @@ pub(in crate::managed_catalog) async fn occupied_file_count_at(
     );
     let count = count?;
     let rows = rows?;
+    if let Some((key, raw)) = rows
+        .items
+        .iter()
+        .find(|(key, raw)| key.len() == prefix.len() + 24 && raw.first() == Some(&9))
+    {
+        let admission = BodyAppendAdmission::decode(
+            raw,
+            namespace,
+            read_u64(&key[prefix.len()..]),
+            uuid_from(&key[prefix.len() + 8..])?,
+        )?;
+        return count
+            .checked_add(Box::pin(frontier::paged::occupied_at(tr, &admission.original)).await?)
+            .ok_or(CatalogError::Corrupt("分页正文占用数溢出"));
+    }
     if rows.next.is_some() {
         return Err(CatalogError::Corrupt("原正文占用超过范围预算"));
     }
@@ -1517,9 +1532,17 @@ pub(crate) struct PublishedDeferredGroup {
     bytes: u64,
     source: [u8; 32],
     after: [u8; 32],
+    paged: bool,
+    group_count: u8,
     reservation: crate::scsi::reservation::ReservationKey,
 }
 impl PublishedDeferredGroup {
+    pub(crate) fn is_paged(&self) -> bool {
+        self.paged
+    }
+    pub(crate) fn group_count(&self) -> u8 {
+        self.group_count
+    }
     pub(crate) fn base(&self) -> crate::ltfs::volume::CommittedIndexConstruct {
         self.base
     }
@@ -1768,6 +1791,8 @@ impl MixedOrdinary {
                     .ok_or(CatalogError::Invalid("混合前沿容量溢出"))?,
                 source: ordered_source_proof(&refs)?,
                 after: members.last().unwrap().1.after_view,
+                paged: false,
+                group_count: 1,
                 reservation: first.reservation,
             },
             receipts: members
@@ -1815,6 +1840,36 @@ impl ManagedCatalog {
             .await?
             .ok_or(CatalogError::Incomplete)?;
         let first = &members[0].0.admission;
+        if first.paged_visibility {
+            let (_, proof) =
+                Box::pin(frontier::paged::load_published_prefix_at(tr, leader)).await?;
+            if proof.first_leader != *leader
+                || first.route != route
+                || first.reservation != reservation
+                || leader.owner_epoch != epoch
+            {
+                return Err(CatalogError::PoolBusy);
+            }
+            checkpoint::require_no_unregistered_checkpoint_at(tr, leader).await?;
+            return Ok(PublishedDeferredGroup {
+                leader: leader.clone(),
+                base: crate::ltfs::volume::CommittedIndexConstruct {
+                    volume_uuid: proof.base.volume_uuid,
+                    generation: proof.base.generation,
+                    location: proof.base.location,
+                    sha256: proof.base.sha256,
+                    incremental: proof.base.incremental,
+                },
+                end: proof.end,
+                files: proof.files as usize,
+                bytes: proof.bytes,
+                source: proof.source_proof,
+                after: proof.after,
+                paged: true,
+                group_count: u8::try_from(proof.group_count).map_err(|_| CatalogError::PoolBusy)?,
+                reservation,
+            });
+        }
         if !has_frontier
             || !first.frontier_group
             || first.route != route
@@ -1876,6 +1931,8 @@ impl ManagedCatalog {
                 .ok_or(CatalogError::Invalid("原正文前沿容量溢出"))?,
             source: checkpoint_common::source_proof(&refs)?,
             after: members.last().unwrap().1.after_view,
+            paged: false,
+            group_count: 0,
             reservation,
         })
     }
@@ -2148,6 +2205,7 @@ impl ManagedCatalog {
         volume: &mut LtfsVolume<'_>,
         members: &[PreparedDeferredMember],
         witness: crate::ltfs::volume::SharedBodyEnd,
+        prior: Option<&PublishedDeferredGroup>,
     ) -> crate::error::Result<Vec<PublishOutcome>> {
         let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
         let first = members
@@ -2170,8 +2228,30 @@ impl ManagedCatalog {
             .collect::<Vec<_>>();
         let source = ordered_source_proof(&refs).map_err(catalog)?;
         let admission = &first.evidence.admission;
-        let (device, witness) =
-            volume.registered_paged_publication_device(source, admission.reservation)?;
+        let (physical_source, groups) = if let Some(prior) = prior {
+            if !prior.paged {
+                return Err(catalog(CatalogError::PoolBusy));
+            }
+            (
+                Sha256::new()
+                    .chain_update(b"tape-rs/deferred-common-checkpoint/1")
+                    .chain_update(prior.source)
+                    .chain_update(source)
+                    .finalize()
+                    .into(),
+                prior
+                    .group_count
+                    .checked_add(1)
+                    .ok_or_else(|| catalog(CatalogError::PoolBusy))?,
+            )
+        } else {
+            (source, 1)
+        };
+        let (device, witness) = volume.registered_paged_publication_device(
+            physical_source,
+            groups,
+            admission.reservation,
+        )?;
         let lane =
             directory_overlay::TypedPublicationLane::capture(device, source).map_err(catalog)?;
         volume.require_paged_registration_witness(&witness)?;

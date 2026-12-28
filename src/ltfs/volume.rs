@@ -721,10 +721,20 @@ pub(crate) struct DeferredVolumeSession {
     session: VolumeSession,
     state: DeferredRecoveryState,
     first_group_usage: Option<(usize, u64)>,
+    paged: bool,
 }
 
 #[cfg(feature = "fdb")]
 impl DeferredVolumeSession {
+    pub(crate) fn mark_paged(&mut self) {
+        self.paged = true;
+    }
+    pub(crate) fn is_paged(&self) -> bool {
+        self.paged
+    }
+    pub(crate) fn paged_next_ready(&self) -> bool {
+        self.paged && self.state.group_count == 1
+    }
     pub(crate) fn staged_file_count(&self) -> u64 {
         let mut count = 0;
         self.session.working.walk_files(|_, _| count += 1);
@@ -1513,6 +1523,7 @@ impl<'a> LtfsVolume<'a> {
             session: self.into_session_state()?,
             state,
             first_group_usage: None,
+            paged: false,
         })
     }
 
@@ -2075,7 +2086,19 @@ impl<'a> LtfsVolume<'a> {
     /// the first-group lane. Do not enable this scope for a second group.
     #[cfg(feature = "fdb")]
     pub(crate) fn begin_deferred_fixed_group(&mut self) -> Result<()> {
-        if self.deferred_recovery.is_some() || self.dirty || self.deferred_fixed_group.is_some() {
+        self.begin_deferred_fixed_group_inner(false)
+    }
+
+    #[cfg(feature = "fdb")]
+    fn begin_deferred_fixed_group_inner(&mut self, continuing: bool) -> Result<()> {
+        if self.deferred_fixed_group.is_some()
+            || (!continuing && (self.deferred_recovery.is_some() || self.dirty))
+            || (continuing
+                && !self
+                    .deferred_recovery
+                    .as_ref()
+                    .is_some_and(|state| state.next_group == Some(self.p1_write_head)))
+        {
             return Err(TapeError::ReadIntegrity("固定正文组原基线不同"));
         }
         let (Some(handle), Some(execution), Some(reservation)) = (
@@ -2096,8 +2119,12 @@ impl<'a> LtfsVolume<'a> {
         }
         self.require_deferred_append_writable(reservation)?;
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
-        self.drive.locate_if_needed(1, self.p1_write_head)?;
+        if !continuing {
+            self.drive.locate_if_needed(1, self.p1_write_head)?;
+        }
         self.drive.deferred_position(1, self.p1_write_head)?;
+        let before = self.device.session_epoch();
+        let medium = self.device.medium_change_token();
         let Some(header) = self.drive.begin_deferred_fixed_group()? else {
             return Ok(());
         };
@@ -2105,6 +2132,12 @@ impl<'a> LtfsVolume<'a> {
             .device
             .session_epoch()
             .ok_or(TapeError::ReadIntegrity("固定正文组缺少设备代次"))?;
+        if continuing
+            && (before.and_then(|epoch| epoch.checked_add(1)) != Some(epoch)
+                || medium != self.device.medium_change_token())
+        {
+            return Err(TapeError::ReadIntegrity("分页连续固定通道模式切换证据不同"));
+        }
         let group = DeferredFixedGroup {
             header,
             end: self.p1_write_head,
@@ -2115,6 +2148,14 @@ impl<'a> LtfsVolume<'a> {
             reservation,
         };
         group.check(self.device)?;
+        if continuing {
+            let state = self
+                .deferred_recovery
+                .as_mut()
+                .expect("verified continuation");
+            state.device_epoch = Some(group.epoch);
+            state.medium_token = group.medium;
+        }
         self.deferred_fixed_group = Some(group);
         Ok(())
     }
@@ -2123,7 +2164,7 @@ impl<'a> LtfsVolume<'a> {
     /// any constituent body can be issued.
     #[cfg(feature = "fdb")]
     pub(crate) fn begin_paged_fixed_group(&mut self) -> Result<()> {
-        self.begin_deferred_fixed_group()?;
+        self.begin_deferred_fixed_group_inner(self.deferred_recovery.is_some())?;
         if self.deferred_fixed_group.is_none() {
             return Err(TapeError::ReadIntegrity("分页正文组不能建立固定写入通道"));
         }
@@ -2164,6 +2205,14 @@ impl<'a> LtfsVolume<'a> {
             group.check(self.device)?;
             self.drive.deferred_position(1, group.end)?;
             group.check(self.device)?;
+            if let Some(state) = self
+                .deferred_recovery
+                .as_mut()
+                .filter(|state| state.next_group.is_some())
+            {
+                state.device_epoch = Some(group.epoch);
+                state.medium_token = group.medium;
+            }
             return Ok(Some(SharedBodyEnd {
                 reservation: group.reservation,
                 end_block: group.end,
@@ -2332,6 +2381,7 @@ impl<'a> LtfsVolume<'a> {
     pub(crate) fn registered_paged_publication_device(
         &self,
         source: [u8; 32],
+        groups: u8,
         reservation: crate::scsi::reservation::ReservationKey,
     ) -> Result<(&'a dyn crate::scsi::transport::ScsiTransport, SharedBodyEnd)> {
         self.require_deferred_pending()?;
@@ -2339,7 +2389,7 @@ impl<'a> LtfsVolume<'a> {
             .deferred_recovery
             .as_ref()
             .expect("verified pending state");
-        if state.group_count != 1 || !state.continuous || state.source_proof != source {
+        if state.group_count != groups || !state.continuous || state.source_proof != source {
             return Err(TapeError::ReadIntegrity("分页发布原正文组证明不同"));
         }
         Ok((self.device, self.paged_registration_witness(reservation)?))
@@ -2477,9 +2527,6 @@ impl<'a> LtfsVolume<'a> {
     #[cfg(feature = "fdb")]
     pub(crate) fn persist_paged_body_append(&mut self, witness: &mut SharedBodyEnd) -> Result<()> {
         self.require_paged_registration_witness(witness)?;
-        if self.deferred_recovery.is_some() {
-            return Err(TapeError::ReadIntegrity("分页正文不允许连续前沿屏障"));
-        }
         self.persist_original_body_append_inner(
             witness.reservation,
             witness.end_block,
@@ -2550,14 +2597,14 @@ impl<'a> LtfsVolume<'a> {
         self.finish_commit(result)?;
         if let Some(witness) = witness {
             witness.check_original(self.device)?;
-        }
-        if let Some(witness) = continuation {
-            let state = self
+            if let Some(state) = self
                 .deferred_recovery
                 .as_mut()
-                .expect("checked continuation");
-            state.medium_token = witness.medium;
-            state.device_epoch = witness.session;
+                .filter(|state| state.next_group.is_some())
+            {
+                state.medium_token = witness.medium;
+                state.device_epoch = witness.session;
+            }
         }
         Ok(())
     }
@@ -5399,7 +5446,7 @@ impl<'a> LtfsVolume<'a> {
         let mut continuation = self
             .deferred_recovery
             .as_ref()
-            .filter(|state| state.next_group.is_some())
+            .filter(|state| state.next_group.is_some() && !grouped_fixed)
             .map(|state| SharedBodyEnd {
                 reservation: state.reservation,
                 end_block: self.p1_write_head,
@@ -5734,6 +5781,18 @@ impl<'a> LtfsVolume<'a> {
                 .expect("checked continuation");
             state.medium_token = witness.medium;
             state.device_epoch = witness.session;
+        }
+        #[cfg(feature = "fdb")]
+        if let Some(group) = self.deferred_fixed_group.as_ref() {
+            if let Some(state) = self
+                .deferred_recovery
+                .as_mut()
+                .filter(|state| state.next_group.is_some())
+            {
+                group.check(self.device)?;
+                state.device_epoch = Some(group.epoch);
+                state.medium_token = group.medium;
+            }
         }
         Ok(result)
     }

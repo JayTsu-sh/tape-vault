@@ -260,6 +260,8 @@ struct ActiveDrive {
     #[cfg(feature = "fdb")]
     shared_records_qualified: bool,
     #[cfg(feature = "fdb")]
+    paged_continuation_qualified: bool,
+    #[cfg(feature = "fdb")]
     range_predecessor: Option<reservation::ReservationKey>,
     #[cfg(feature = "fdb")]
     range_resume: Option<crate::managed_catalog::RangeResumeTarget>,
@@ -611,6 +613,8 @@ impl Worker {
             pending_deferred_volume: None,
             #[cfg(feature = "fdb")]
             shared_records_qualified: false,
+            #[cfg(feature = "fdb")]
+            paged_continuation_qualified: false,
             #[cfg(feature = "fdb")]
             range_predecessor: None,
             #[cfg(feature = "fdb")]

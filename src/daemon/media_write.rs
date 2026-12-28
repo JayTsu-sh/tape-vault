@@ -1854,8 +1854,9 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         .first()
         .ok_or_else(|| TapeError::Catalog("延迟正文组为空".into()))?
         .intent;
-    let paged = uploads.len()
-        == crate::managed_catalog::DeferredManifestFormat::PagedRegistration.group_file_limit();
+    let paged = prior.is_some_and(|proof| proof.is_paged())
+        || uploads.len()
+            == crate::managed_catalog::DeferredManifestFormat::PagedRegistration.group_file_limit();
     if (uploads.len() > DEFERRED_GROUP_FILE_LIMIT && !paged)
         || uploads
             .iter()
@@ -1868,8 +1869,9 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     }
     let cap = write_batch_cap_mib();
     if paged
-        && (prior.is_some()
-            || rolling.is_some()
+        && (prior.is_some_and(|proof| {
+            !proof.is_paged() || proof.group_count() != 1 || uploads.len() != 1
+        }) || rolling.is_some()
             || volume.block_size() as usize != crate::tape::commands::BATCH_RECORD_BYTES
             || uploads.iter().any(|upload| {
                 let intent = &upload.intent;
@@ -2036,13 +2038,18 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     for upload in uploads {
         upload.source.require_live()?;
     }
-    catalog
-        .reserve_active_deferred_group(&admissions)
-        .await
-        .map_err(|e| pool_gate_error("延迟正文组原预约", pool, e))?;
+    let reserved = if let Some(prior) = prior.filter(|prior| prior.is_paged()) {
+        Box::pin(catalog.reserve_next_paged_deferred_group(&admissions, prior)).await
+    } else {
+        catalog.reserve_active_deferred_group(&admissions).await
+    };
+    reserved.map_err(|e| pool_gate_error("延迟正文组原预约", pool, e))?;
     armed();
     let result = async {
         if paged {
+            if let Some(prior) = prior {
+                volume.begin_next_deferred_group(prior)?;
+            }
             volume.begin_paged_fixed_group()?;
         } else if let Some(prior) = prior {
             volume.begin_next_deferred_group(prior)?;
@@ -2106,7 +2113,7 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         let outcomes = if paged {
             let witness = volume.finish_paged_fixed_group()?;
             catalog
-                .register_and_publish_finished_paged_group(&mut volume, &members, witness)
+                .register_and_publish_finished_paged_group(&mut volume, &members, witness, prior)
                 .await?
         } else {
             volume.finish_deferred_fixed_group()?;
@@ -2151,17 +2158,13 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         )
         .ok_or_else(|| TapeError::Catalog("延迟正文组字节数溢出".into()))?;
     let total_files = prior.map_or(0, |proof| proof.files()) + admissions.len();
-    // A paged group is durably published but is not an ordinary Frontier
-    // continuation. The actor retains its original pending-volume marker for
-    // idle/cold settlement; queued requests cannot append to this cohort.
-    let session = if paged {
-        None
-    } else {
-        volume.into_deferred_session().map(|mut session| {
-            session.record_first_group_usage(total_files, total_bytes);
-            Box::new(session)
-        })
-    };
+    let session = volume.into_deferred_session().map(|mut session| {
+        if paged {
+            session.mark_paged();
+        }
+        session.record_first_group_usage(total_files, total_bytes);
+        Box::new(session)
+    });
     Ok((previous, session, versions))
 }
 

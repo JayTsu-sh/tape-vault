@@ -326,6 +326,29 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn require_fro
     Ok(marker)
 }
 
+pub(super) async fn require_archived_frontier_marker_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+    members: &[(DurableBodyEvidence, IndexDebt)],
+) -> Result<Vec<u8>> {
+    let plan = Plan::staged_at(tr, leader)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let refs = members
+        .iter()
+        .map(|(proof, debt)| (proof, debt))
+        .collect::<Vec<_>>();
+    let expected = Plan::build(leader, ordered_source_proof(&refs)?, plan.pages)?;
+    if expected.root != plan.root {
+        return Err(CatalogError::Corrupt("分页历史目录根不同"));
+    }
+    let marker = expected.marker(leader);
+    if tr.get(&marker_key(leader), false).await?.as_deref() != Some(marker.as_slice()) {
+        return Err(CatalogError::Corrupt("分页历史前沿可见标记不同"));
+    }
+    Ok(marker)
+}
+
 /// Prepare original directory pages without logical writes. Every bounded
 /// batch shares a read version; activation revalidates the complete group.
 #[cfg(test)]

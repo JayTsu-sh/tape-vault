@@ -133,7 +133,12 @@ pub(super) async fn require_no_unregistered_checkpoint_at(
     tr: &Transaction,
     intent: &ActiveFileIntent,
 ) -> Result<()> {
-    if original_checkpoint_exists_at(tr, intent).await? {
+    if original_checkpoint_exists_at(tr, intent).await?
+        || tr
+            .get(&typed_checkpoint::common_settlement_key(intent), false)
+            .await?
+            .is_some()
+    {
         return Err(CatalogError::Corrupt("未登记分页正文出现原检查点证据"));
     }
     Ok(())
@@ -202,32 +207,35 @@ fn encode(
 ) -> Result<Vec<u8>> {
     validate_plan(members, plan)?;
     let evidence = &members[0].0;
-    let version = if plan.dp.incremental {
+    let ordinary_version = if plan.dp.incremental {
         3
     } else if plan.updates_ip() {
         2
     } else {
         4
-    } + if checkpoint_common::groups(members).count() == 2 {
-        3
-    } else {
-        0
     };
+    let group_count = checkpoint_common::groups(members).count();
     let version = if evidence.admission.paged_visibility {
-        if !matches!(version, 2 | 4)
+        if !matches!(ordinary_version, 2 | 4)
+            || !matches!(group_count, 1 | 2)
             || members
                 .iter()
                 .any(|(member, _)| !member.admission.paged_visibility)
         {
-            return Err(CatalogError::Invalid("分页原检查点仅限一个完整 DP 组"));
+            // The controlled common settlement verifies all rows and their
+            // original claims in one bounded transaction. Larger prefixes
+            // require the separately sealed, bounded retirement protocol.
+            return Err(CatalogError::Invalid("分页原检查点前缀超出已验证结清范围"));
         }
-        if version == 2 {
-            typed_checkpoint::VERSION
-        } else {
-            typed_checkpoint::DP_ONLY_VERSION
+        match (group_count, plan.updates_ip()) {
+            (1, true) => typed_checkpoint::VERSION,
+            (1, false) => typed_checkpoint::DP_ONLY_VERSION,
+            (2, true) => typed_checkpoint::COMMON_VERSION,
+            (2, false) => typed_checkpoint::COMMON_DP_ONLY_VERSION,
+            _ => unreachable!("validated typed prefix count"),
         }
     } else {
-        version
+        ordinary_version + if group_count == 2 { 3 } else { 0 }
     };
     let mut payload = vec![version];
     payload.extend_from_slice(&plan.source_proof);
@@ -264,7 +272,13 @@ fn committed(identity: ActiveIndexIdentity) -> CommittedIndexConstruct {
 fn valid_plan_encoding(raw: &[u8]) -> bool {
     if matches!(
         (raw.len(), raw.get(32)),
-        (267, Some(&typed_checkpoint::VERSION)) | (379, Some(&typed_checkpoint::DP_ONLY_VERSION))
+        (
+            267,
+            Some(&typed_checkpoint::VERSION | &typed_checkpoint::COMMON_VERSION)
+        ) | (
+            379,
+            Some(&typed_checkpoint::DP_ONLY_VERSION | &typed_checkpoint::COMMON_DP_ONLY_VERSION)
+        )
     ) {
         return true;
     }
@@ -290,7 +304,14 @@ fn decode(
         base: committed(active_volume::decode_index(volume, &raw[65..115])?),
         dp: committed(active_volume::decode_index(volume, &raw[115..165])?),
         ip_sha256: raw[165..197].try_into().expect("fixed IP digest"),
-        incremental_proof: if matches!(raw[32], 3 | 4 | 6 | 7 | typed_checkpoint::DP_ONLY_VERSION) {
+        incremental_proof: if matches!(
+            raw[32],
+            3 | 4
+                | 6
+                | 7
+                | typed_checkpoint::DP_ONLY_VERSION
+                | typed_checkpoint::COMMON_DP_ONLY_VERSION
+        ) {
             Some(DeferredIncrementalProof {
                 retained_ip: committed(active_volume::decode_index(volume, &raw[267..317])?),
                 materialized_sha256: raw[317..349].try_into().expect("fixed materialized digest"),
@@ -623,7 +644,11 @@ pub(super) async fn read_optional_history_plan_at(
         return Ok(None);
     };
     let full = raw.get(32).is_some_and(|version| matches!(version, 2 | 5));
-    let full = full || raw.get(32) == Some(&typed_checkpoint::VERSION);
+    let full = full
+        || matches!(
+            raw.get(32),
+            Some(&typed_checkpoint::VERSION | &typed_checkpoint::COMMON_VERSION)
+        );
     if !valid_plan_encoding(&raw)
         || history.index.incremental != matches!(raw[32], 3 | 6)
         || (history.ip_sha != [0; 32]) != full
@@ -642,7 +667,12 @@ pub(in crate::managed_catalog) async fn require_history_plan_at(
     history: &active_volume::DeferredCheckpointHistory,
 ) -> Result<()> {
     if let Some(raw) = read_optional_history_plan_at(tr, history).await? {
-        typed_checkpoint::require_optional_history_at(tr, &raw, history).await?;
+        if typed_checkpoint::is_typed_plan(&raw) {
+            Box::pin(typed_checkpoint::require_optional_history_at(
+                tr, &raw, history,
+            ))
+            .await?;
+        }
         return Ok(());
     }
     if Box::pin(super::super::shared_records::mixed_history_description_at(
@@ -671,7 +701,10 @@ pub(super) async fn require_history_group_at(
         .first()
         .is_some_and(|(proof, _)| proof.admission.paged_visibility)
     {
-        typed_checkpoint::require_history_at(tr, members, &raw, history).await?;
+        Box::pin(typed_checkpoint::require_history_at(
+            tr, members, raw, history,
+        ))
+        .await?;
     }
     let description = decode(members, &raw)?;
     if completion_history(members, &description, &raw, history.file_count)? != *history {

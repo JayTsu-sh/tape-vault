@@ -18,6 +18,28 @@ pub(in super::super) async fn load_at(
                 Err(CatalogError::Incomplete)
             };
         };
+        if group[0].0.admission.paged_visibility {
+            if leaders.len() != 1 || frontier {
+                return Err(CatalogError::Corrupt("分页检查点与普通前沿混用"));
+            }
+            // The same immutable original session survives physical
+            // retirement, so later receipt lookups recover the whole plan.
+            if let Some((prefix, proof)) =
+                Box::pin(frontier::paged::load_checkpoint_prefix_at(tr, leader)).await?
+            {
+                let refs = prefix
+                    .iter()
+                    .map(|(evidence, debt)| (evidence, debt))
+                    .collect::<Vec<_>>();
+                if source_proof(&refs)? != proof.source_proof {
+                    return Err(CatalogError::Corrupt("分页检查点累计物理证明不同"));
+                }
+                return Ok(Some((prefix, false)));
+            }
+            // A single registered group without a typed marker still needs
+            // cold publication. The loader must refuse an incomplete later
+            // group, never provide a shorter checkpointable prefix.
+        }
         has_frontier |= frontier;
         members.extend(group);
     }
@@ -50,7 +72,17 @@ pub(in super::super) fn source_proof(
         .iter()
         .map(|group| frontier::Group::capture(group))
         .collect::<Result<Vec<_>>>()?;
-    frontier::require_chain(&chain)?;
+    if members
+        .iter()
+        .any(|(proof, _)| proof.admission.paged_visibility != first[0].0.admission.paged_visibility)
+    {
+        return Err(CatalogError::Corrupt("分页检查点与普通前沿混用"));
+    }
+    if first[0].0.admission.paged_visibility {
+        frontier::require_paged_chain(&chain)?;
+    } else {
+        frontier::require_chain(&chain)?;
+    }
     let mut proof = ordered_source_proof(first)?;
     for group in &groups[1..] {
         proof = Sha256::new()

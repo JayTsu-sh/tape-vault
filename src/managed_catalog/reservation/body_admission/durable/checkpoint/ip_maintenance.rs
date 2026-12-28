@@ -190,9 +190,20 @@ async fn original_body_at(
             proof,
         ));
     };
-    typed_checkpoint::require_optional_history_at(tr, &raw, &history).await?;
-    if !matches!(raw[32], 3 | 4 | 6 | 7 | typed_checkpoint::DP_ONLY_VERSION)
-        || history.ip_sha != [0; 32]
+    if typed_checkpoint::is_typed_plan(&raw) {
+        Box::pin(typed_checkpoint::require_optional_history_at(
+            tr, &raw, &history,
+        ))
+        .await?;
+    }
+    if !matches!(
+        raw[32],
+        3 | 4
+            | 6
+            | 7
+            | typed_checkpoint::DP_ONLY_VERSION
+            | typed_checkpoint::COMMON_DP_ONLY_VERSION
+    ) || history.ip_sha != [0; 32]
     {
         return Err(CatalogError::Corrupt("周期 IP 欠账缺少原增量检查点证明"));
     }

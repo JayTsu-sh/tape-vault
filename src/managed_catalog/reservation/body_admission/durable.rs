@@ -548,7 +548,24 @@ async fn confirmed_group_at(
         {
             return Err(CatalogError::Corrupt("原副本延迟正文预约不同"));
         }
-        if evidence.admission.is_grouped() {
+        if evidence.admission.paged_visibility {
+            // One complete, exact group proof at the transaction's fixed read version.
+            // The typed descriptor also excludes shared/mixed original membership.
+            let admitted = Box::pin(paged_frontier::live_group_at(tr, original)).await?;
+            let leader = &admitted.first().ok_or(CatalogError::Incomplete)?.original;
+            let group = debt::load_ordered_group(tr, leader)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            let expected = group
+                .iter()
+                .map(|(proof, _)| &proof.admission)
+                .collect::<Vec<_>>();
+            validate_ordered_group(&expected)?;
+            if !admission_group_matches(&admitted, &expected) {
+                return Err(CatalogError::Corrupt("分页原正文组预约成员不同"));
+            }
+            group
+        } else if evidence.admission.is_grouped() {
             if live_receipt_has_mixed_group_at(tr, &evidence.admission).await? {
                 if Box::pin(super::shared_records::confirmed_mixed_ordinary_receipt_at(
                     tr,
