@@ -29,7 +29,6 @@ impl MixedReservation {
         shared: DeferredSharedReservation,
         write: bool,
     ) -> Result<Self> {
-        SharedMetadata::require_absent_at(tr, &shared).await?;
         let plan = shared.plan();
         // Reserve every maximum shared member debt value and one extra
         // value for the fixed-size manifest before any physical work.
@@ -98,12 +97,14 @@ impl MixedReservation {
     }
 
     fn require_pair(ordinary: &MixedOrdinary, shared: &DeferredSharedReservation) -> Result<()> {
+        Self::require_pair_plan(ordinary, shared.plan())
+    }
+
+    fn require_pair_plan(ordinary: &MixedOrdinary, plan: &SharedRecordPlan) -> Result<()> {
         let leader = ordinary.published.leader();
-        let plan = shared.plan();
         let first = &ordinary.admissions[0];
         let shared_first = plan.members[0].intent();
-        if shared.1 != SharedMetadata::defaults(plan).fingerprint()
-            || first.route != plan.route
+        if first.route != plan.route
             || first.index != plan.index
             || first.reservation != plan.reservation
             || first.partition != plan.partition
@@ -244,6 +245,7 @@ impl MixedReservation {
     }
 
     async fn require_exact_at(&self, tr: &Transaction) -> Result<Vec<u8>> {
+        SharedMetadata::load_at(tr, &self.shared).await?;
         let claims = self.claims_at(tr, true).await?;
         let expected = self.envelope(claims);
         if tr.get(&self.live_key(), false).await?.as_deref() != Some(expected.as_slice()) {
@@ -444,16 +446,52 @@ async fn require_unissued_at(tr: &Transaction, shared: &DeferredSharedReservatio
     require_unpublished_at(tr, shared).await
 }
 
-#[cfg(test)]
 impl ManagedCatalog {
+    pub(crate) async fn prepare_mixed_shared_metadata(
+        &self,
+        prior: &PublishedDeferredGroup,
+        plan: &SharedRecordPlan,
+    ) -> Result<SharedMetadata> {
+        let tr = self.db.create_trx()?;
+        let ordinary = MixedOrdinary::load_at(
+            &tr,
+            prior.leader(),
+            plan.members.len(),
+            plan.valid_bytes as u64,
+            (plan.members.len() + 1) * deferred_debt::MAX_MEMBER_BYTES,
+            true,
+        )
+        .await?;
+        if ordinary.published != *prior {
+            return Err(CatalogError::PoolBusy);
+        }
+        MixedReservation::require_pair_plan(&ordinary, plan)?;
+        let metadata = SharedMetadata::capture_at(&tr, plan).await?;
+        metadata.preflight(plan)?;
+        Ok(metadata)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn reserve_mixed_shared_records(
         &self,
         volume: &LtfsVolume<'_>,
         prior: &PublishedDeferredGroup,
         packed: &PackedSharedRecords,
     ) -> TapeResult<()> {
-        let catalog = |e: CatalogError| TapeError::Catalog(e.to_string());
         let guard = volume.deferred_shared_issue_guard()?;
+        self.reserve_mixed_shared_records_with_guard(volume, prior, packed, &guard)
+            .await
+    }
+
+    pub(crate) async fn reserve_mixed_shared_records_with_guard(
+        &self,
+        volume: &LtfsVolume<'_>,
+        prior: &PublishedDeferredGroup,
+        packed: &PackedSharedRecords,
+        guard: &crate::ltfs::volume::DeferredSharedIssueGuard<'_>,
+    ) -> TapeResult<()> {
+        let catalog = |e: CatalogError| TapeError::Catalog(e.to_string());
+        volume.require_shared_mixed_baseline(prior, guard)?;
         let start = volume.next_deferred_body_start(prior)?;
         let plan = packed.plan();
         if start.block_size as usize != BATCH_RECORD_BYTES
@@ -476,7 +514,7 @@ impl ManagedCatalog {
             }
         }
         guard.check()?;
-        self.reserve_mixed_shared_at(prior, packed, &guard)
+        self.reserve_mixed_shared_at(prior, packed, guard)
             .await
             .map_err(catalog)?;
         guard.check()
@@ -495,6 +533,10 @@ impl ManagedCatalog {
             return Err(CatalogError::PoolBusy);
         }
         let shared = &reservation.shared;
+        packed
+            .metadata
+            .require_source_at(&tr, shared.plan())
+            .await?;
         require_unissued_at(&tr, shared).await?;
         if tr
             .get(&shared.phase_key(b"cancelled/"), false)
@@ -506,6 +548,7 @@ impl ManagedCatalog {
         let key = reservation.live_key();
         let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
         if raw.as_ref() != reservation.ordinary.original_live {
+            SharedMetadata::load_at(&tr, shared).await?;
             let claims = reservation.claims_at(&tr, true).await?;
             if raw.as_ref() != reservation.envelope(claims) {
                 return Err(CatalogError::PoolBusy);
@@ -513,6 +556,7 @@ impl ManagedCatalog {
             return Ok(());
         }
         reservation.claims_at(&tr, false).await?;
+        SharedMetadata::require_absent_at(&tr, shared).await?;
         // Candidate preparation saw only the last committed physical file
         // count. Both independent new-file groups consume the same volume's
         // remaining file slots, even while its DP index is still old.
@@ -560,6 +604,7 @@ impl ManagedCatalog {
             .apply(&tr);
         }
         tr.set(&shared.0.key(), &shared.encode());
+        packed.metadata.store_at(&tr, shared);
         let claims = reservation.claims_at(&tr, true).await?;
         tr.set(&key, &reservation.envelope(claims));
         guard.check().map_err(|_| CatalogError::OwnerFenced)?;
@@ -579,6 +624,7 @@ impl ManagedCatalog {
         let value = MixedReservation::cancelled_value(leader, &shared);
         if tr.get(&cancelled, false).await?.as_deref() == Some(value.as_slice()) {
             require_no_execution_at(&tr, &shared).await?;
+            SharedMetadata::require_absent_at(&tr, &shared).await?;
             if tr.get(&shared.0.key(), false).await?.is_some() {
                 return Err(CatalogError::PoolBusy);
             }
@@ -657,6 +703,8 @@ impl ManagedCatalog {
             shared.plan().physical_bytes as u64,
         )
         .await?;
+        let metadata = SharedMetadata::load_at(&tr, shared).await?;
+        metadata.clear_at(&tr, shared);
         tr.clear(&shared.0.key());
         tr.set(&key, &reservation.ordinary.original_live);
         tr.set(&cancelled, &value);
@@ -667,17 +715,23 @@ impl ManagedCatalog {
 
 /// The separate mixed issue token can only be minted after the exact SDI2
 /// transaction commits. It carries the original published ordinary prefix.
-#[cfg(test)]
 pub(crate) struct IssuedMixedSharedRecords<'a> {
     prior: &'a PublishedDeferredGroup,
     packed: &'a PackedSharedRecords,
     time: &'a str,
+    attributes: &'a [Option<crate::ltfs::volume::FileMetadata>],
 }
 
-#[cfg(test)]
 impl<'a> IssuedMixedSharedRecords<'a> {
-    pub(crate) fn parts(self) -> (&'a PublishedDeferredGroup, &'a PackedSharedRecords, &'a str) {
-        (self.prior, self.packed, self.time)
+    pub(crate) fn parts(
+        self,
+    ) -> (
+        &'a PublishedDeferredGroup,
+        &'a PackedSharedRecords,
+        &'a str,
+        &'a [Option<crate::ltfs::volume::FileMetadata>],
+    ) {
+        (self.prior, self.packed, self.time, self.attributes)
     }
 }
 
@@ -740,6 +794,10 @@ async fn require_mixed_issued_at(
 ) -> Result<Vec<u8>> {
     require_body_only_scope_at(tr, &reservation.shared).await?;
     require_unpublished_at(tr, &reservation.shared).await?;
+    let metadata = SharedMetadata::load_at(tr, &reservation.shared).await?;
+    metadata
+        .require_source_at(tr, reservation.shared.plan())
+        .await?;
     require_sealed_mixed_issue_at(tr, reservation).await
 }
 
@@ -765,8 +823,8 @@ async fn require_sealed_mixed_issue_at(
     Ok(issued.to_vec())
 }
 
-#[cfg(test)]
 impl ManagedCatalog {
+    #[cfg(test)]
     pub(crate) async fn append_mixed_shared_body(
         &self,
         volume: &mut LtfsVolume<'_>,
@@ -784,6 +842,70 @@ impl ManagedCatalog {
         .await
     }
 
+    pub(crate) async fn append_publish_mixed_shared_group_on_lane(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        prior: &PublishedDeferredGroup,
+        packed: &PackedSharedRecords,
+        guard: &crate::ltfs::volume::DeferredSharedIssueGuard<'_>,
+    ) -> TapeResult<Vec<PublishOutcome>> {
+        let tape = |e: CatalogError| TapeError::Catalog(e.to_string());
+        let pending = DeferredSharedReservation::new(packed).map_err(tape)?;
+        let (proof, body) = self
+            .append_mixed_body_inner(
+                volume,
+                prior,
+                packed,
+                guard,
+                async { Ok(()) },
+                async { Ok(()) },
+                || Ok(()),
+            )
+            .await?;
+        let first = pending.plan().members()[0].intent();
+        let route = pending.plan().route;
+        let epoch = first.owner_epoch;
+        let key = pending.plan().reservation();
+        let root = {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+            let (_, loaded, root) = registered_source_at(
+                &tr,
+                first.namespace,
+                first.volume_id,
+                pending.plan().group(),
+                route,
+                epoch,
+                key,
+            )
+            .await
+            .map_err(tape)?;
+            if loaded.pending.fingerprint() != pending.fingerprint() || loaded.proof != proof {
+                return Err(TapeError::ReadIntegrity("混合共享登记原证明改变"));
+            }
+            root
+        };
+        let witness = RecoveredMixedPublication {
+            route,
+            epoch,
+            key,
+            root,
+            body,
+            lane: MixedPublicationLane::Mounted(volume),
+        };
+        witness.check().map_err(tape)?;
+        let result = self
+            .publish_recovered_mixed_shared_group(pending, &witness)
+            .await
+            .map_err(tape)?;
+        witness.check().map_err(tape)?;
+        Ok(result)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn fixture_append_mixed_with_hooks(
         &self,
         volume: &mut LtfsVolume<'_>,
@@ -793,10 +915,34 @@ impl ManagedCatalog {
         after_persist: impl std::future::Future<Output = TapeResult<()>>,
         after_registration: impl FnOnce() -> TapeResult<()>,
     ) -> TapeResult<DeferredSharedBodyProof> {
+        let guard = volume.deferred_shared_issue_guard()?;
+        self.append_mixed_body_inner(
+            volume,
+            prior,
+            packed,
+            &guard,
+            after_issue,
+            after_persist,
+            after_registration,
+        )
+        .await
+        .map(|(proof, _)| proof)
+    }
+
+    async fn append_mixed_body_inner(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        prior: &PublishedDeferredGroup,
+        packed: &PackedSharedRecords,
+        guard: &crate::ltfs::volume::DeferredSharedIssueGuard<'_>,
+        after_issue: impl std::future::Future<Output = TapeResult<()>>,
+        after_persist: impl std::future::Future<Output = TapeResult<()>>,
+        after_registration: impl FnOnce() -> TapeResult<()>,
+    ) -> TapeResult<(DeferredSharedBodyProof, crate::ltfs::volume::SharedBodyEnd)> {
         let catalog = |error: CatalogError| TapeError::Catalog(error.to_string());
         let pending = DeferredSharedReservation::new(packed).map_err(catalog)?;
         let result = async {
-            let guard = volume.deferred_shared_issue_guard()?;
+            guard.check()?;
             let start = volume.next_deferred_body_start(prior)?;
             let plan = packed.plan();
             if ActiveIndexIdentity::from(start.index) != plan.index()
@@ -827,6 +973,11 @@ impl ManagedCatalog {
                     return Err(catalog(CatalogError::PoolBusy));
                 }
                 let envelope = original.require_exact_at(&tr).await.map_err(catalog)?;
+                packed
+                    .metadata
+                    .require_source_at(&tr, pending.plan())
+                    .await
+                    .map_err(catalog)?;
                 require_unissued_at(&tr, &pending).await.map_err(catalog)?;
                 if tr
                     .get(&pending.phase_key(b"cancelled/"), false)
@@ -888,13 +1039,18 @@ impl ManagedCatalog {
                 guard.check()?;
             }
             let time = std::str::from_utf8(&issue[100..130]).expect("validated issue time");
+            let attributes = packed
+                .metadata
+                .attributes(pending.plan())
+                .map_err(catalog)?;
             let mut end = volume.append_mixed_shared_records(
                 IssuedMixedSharedRecords {
                     prior,
                     packed,
                     time,
+                    attributes: &attributes,
                 },
-                &guard,
+                guard,
             )?;
             after_persist.await?;
             let tr = self
@@ -931,7 +1087,7 @@ impl ManagedCatalog {
             };
             let debt = deferred_debt::Debt::capture(&pending, &proof, &base, volume.staged_index())
                 .map_err(catalog)?;
-            debt.require_mixed_issue_time(time).map_err(catalog)?;
+            debt.require_metadata(time, &attributes).map_err(catalog)?;
             proof.debt = debt.fingerprint();
             debt.store_at(&tr, &pending).await.map_err(catalog)?;
             tr.set(&body_key, &proof.encode());
@@ -943,7 +1099,7 @@ impl ManagedCatalog {
                 .map_err(catalog)?;
             after_registration()?;
             volume.require_mixed_shared_body_witness(&end)?;
-            Ok(proof)
+            Ok((proof, end))
         }
         .await;
         // Unknown issue, body response, or registration never opens a third
@@ -952,6 +1108,7 @@ impl ManagedCatalog {
         result
     }
 
+    #[cfg(test)]
     pub(crate) async fn mixed_shared_body_proof(
         &self,
         leader: &ActiveFileIntent,
@@ -968,8 +1125,10 @@ impl ManagedCatalog {
         };
         let proof = DeferredSharedBodyProof::decode(shared, &issue, &raw)?;
         let debt = deferred_debt::Debt::load_at(&tr, shared, &proof).await?;
-        debt.require_mixed_issue_time(
+        let metadata = SharedMetadata::load_at(&tr, shared).await?;
+        debt.require_metadata(
             std::str::from_utf8(&issue[100..130]).expect("validated issue time"),
+            &metadata.attributes(shared.plan())?,
         )?;
         if debt.base_view()? != original.ordinary.published.after_view() {
             return Err(CatalogError::Corrupt("混合共享目录原前沿不同"));
@@ -1153,8 +1312,10 @@ async fn load_group_inner(
         .ok_or(CatalogError::Incomplete)?;
     let proof = DeferredSharedBodyProof::decode(shared, &issue, &raw)?;
     let debt = deferred_debt::Debt::load_at(tr, shared, &proof).await?;
-    debt.require_mixed_issue_time(
+    let metadata = SharedMetadata::load_at(tr, shared).await?;
+    debt.require_metadata(
         std::str::from_utf8(&issue[100..130]).expect("validated issue time"),
+        &metadata.attributes(shared.plan())?,
     )?;
     if debt.base_view()? != mixed.ordinary.published.after_view() {
         return Err(CatalogError::Corrupt("混合共享目录原前沿不同"));
@@ -1231,15 +1392,13 @@ pub(super) async fn require_cold_scope_at(
 
 // A mixed checkpoint is a single compound proof over the authenticated
 // ordinary frontier and the independent physical shared tail.
-#[cfg(test)]
 async fn checkpoint_source_at(
     tr: &Transaction,
-    packed: &PackedSharedRecords,
+    original: &DeferredSharedReservation,
     route: ActiveLibraryRoute,
     epoch: u64,
     key: crate::scsi::reservation::ReservationKey,
 ) -> Result<(MixedReservation, deferred_publish::Group, [u8; 32])> {
-    let original = DeferredSharedReservation::new(packed)?;
     let first = original.plan().members()[0].intent();
     let namespace = require_cold_scope_at(tr, &original, route, epoch, key).await?;
     let mixed = discover_at(tr, namespace, first.volume_id, false)
@@ -1292,9 +1451,15 @@ impl ManagedCatalog {
                 .create_trx()
                 .map_err(CatalogError::from)
                 .map_err(tape)?;
-            let (mixed, group, root) = checkpoint_source_at(&tr, packed, route, epoch, key)
-                .await
-                .map_err(tape)?;
+            let (mixed, group, root) = checkpoint_source_at(
+                &tr,
+                &DeferredSharedReservation::new(packed).map_err(tape)?,
+                route,
+                epoch,
+                key,
+            )
+            .await
+            .map_err(tape)?;
             let (base, prior, bodies, end, source, view) = mixed
                 .ordinary
                 .recovery_prefix_at(&tr, &mut volume)
@@ -1338,9 +1503,15 @@ impl ManagedCatalog {
             .create_trx()
             .map_err(CatalogError::from)
             .map_err(tape)?;
-        let (_, _, fresh) = checkpoint_source_at(&tr, packed, route, epoch, key)
-            .await
-            .map_err(tape)?;
+        let (_, _, fresh) = checkpoint_source_at(
+            &tr,
+            &DeferredSharedReservation::new(packed).map_err(tape)?,
+            route,
+            epoch,
+            key,
+        )
+        .await
+        .map_err(tape)?;
         if fresh != root {
             return Err(tape(CatalogError::Corrupt("混合原检查点来源改变")));
         }
@@ -1349,7 +1520,6 @@ impl ManagedCatalog {
     }
 }
 
-#[cfg(test)]
 async fn unpublished_source_at(
     tr: &Transaction,
     namespace: Uuid,
@@ -1387,7 +1557,6 @@ async fn unpublished_source_at(
     Ok((mixed, issue))
 }
 
-#[cfg(test)]
 async fn registered_source_at(
     tr: &Transaction,
     namespace: Uuid,
@@ -1411,25 +1580,31 @@ async fn registered_source_at(
 /// Only the cold reader can construct this witness. Publication revalidates
 /// the complete immutable original and current writer in its committing
 /// transaction, while this pinned transport remains unable to write tape.
-#[cfg(test)]
 pub(super) struct RecoveredMixedPublication<'a, 'device> {
     route: ActiveLibraryRoute,
     epoch: u64,
     key: crate::scsi::reservation::ReservationKey,
     root: [u8; 32],
     body: crate::ltfs::volume::SharedBodyEnd,
-    transport: &'a super::deferred_checkpoint::SharedCheckpointTransport<'device>,
+    lane: MixedPublicationLane<'a, 'device>,
 }
 
-#[cfg(test)]
+enum MixedPublicationLane<'a, 'device> {
+    Mounted(&'a LtfsVolume<'device>),
+    Cold(&'a super::deferred_checkpoint::SharedCheckpointTransport<'device>),
+}
+
 impl RecoveredMixedPublication<'_, '_> {
     pub(super) fn check(&self) -> Result<()> {
-        self.transport
-            .check()
-            .map_err(|_| CatalogError::OwnerFenced)?;
-        self.body
-            .check(self.transport)
-            .map_err(|_| CatalogError::OwnerFenced)
+        match &self.lane {
+            MixedPublicationLane::Mounted(volume) => {
+                volume.require_mixed_shared_body_witness(&self.body)
+            }
+            MixedPublicationLane::Cold(transport) => {
+                transport.check().and_then(|()| self.body.check(*transport))
+            }
+        }
+        .map_err(|_| CatalogError::OwnerFenced)
     }
 
     pub(super) async fn require_at(
@@ -1456,7 +1631,6 @@ impl RecoveredMixedPublication<'_, '_> {
     }
 }
 
-#[cfg(test)]
 impl ManagedCatalog {
     pub(crate) async fn recover_registered_mixed_shared_group(
         &self,
@@ -1567,7 +1741,7 @@ impl ManagedCatalog {
             key,
             root,
             body,
-            transport: &transport,
+            lane: MixedPublicationLane::Cold(&transport),
         };
         witness.check().map_err(tape)?;
         after_body.await?;
@@ -1580,7 +1754,6 @@ impl ManagedCatalog {
     }
 }
 
-#[cfg(test)]
 async fn unregistered_source_at(
     tr: &Transaction,
     namespace: Uuid,
@@ -1631,8 +1804,23 @@ async fn unregistered_source_at(
     Ok((mixed, issue))
 }
 
-#[cfg(test)]
 impl ManagedCatalog {
+    pub(crate) async fn recover_original_mixed_shared_group(
+        &self,
+        namespace: Uuid,
+        volume: Uuid,
+        group: Uuid,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        key: crate::scsi::reservation::ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+    ) -> TapeResult<Vec<PublishOutcome>> {
+        Box::pin(self.recover_unregistered_mixed_shared_group(
+            namespace, volume, group, route, epoch, key, device,
+        ))
+        .await
+    }
+
     pub(crate) async fn recover_unregistered_mixed_shared_group(
         &self,
         namespace: Uuid,
@@ -1731,13 +1919,25 @@ impl ManagedCatalog {
             (prior, bodies, fresh.ordinary.admissions[0].start_block)
         };
         let time = std::str::from_utf8(&issue[100..130]).expect("validated issue time");
-        let mut body = mounted.restore_unregistered_mixed_body(
+        let attributes = {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+            let metadata = SharedMetadata::load_at(&tr, &original.shared)
+                .await
+                .map_err(tape)?;
+            metadata.attributes(original.shared.plan()).map_err(tape)?
+        };
+        let mut body = mounted.restore_unregistered_shared_body(
             original.shared.plan(),
             original.shared.proof(),
             &prior,
             time,
             start,
             &bodies,
+            &attributes,
         )?;
         after_reads.await?;
         // Acquire fresh exact source authority only after the full physical
@@ -1772,7 +1972,7 @@ impl ManagedCatalog {
         let debt =
             deferred_debt::Debt::capture(&original.shared, &proof, &prior, mounted.staged_index())
                 .map_err(tape)?;
-        debt.require_mixed_issue_time(time).map_err(tape)?;
+        debt.require_metadata(time, &attributes).map_err(tape)?;
         proof.debt = debt.fingerprint();
         {
             let tr = self
@@ -1825,7 +2025,7 @@ impl ManagedCatalog {
             key,
             root,
             body,
-            transport: &transport,
+            lane: MixedPublicationLane::Cold(&transport),
         };
         witness.check().map_err(tape)?;
         let result = self

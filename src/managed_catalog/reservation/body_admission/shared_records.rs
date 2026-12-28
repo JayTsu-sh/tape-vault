@@ -13,7 +13,6 @@ pub(crate) use metadata::SharedMetadata;
 mod standalone;
 pub(in crate::managed_catalog) use deferred_checkpoint::SharedCheckpointTransport;
 pub(in crate::managed_catalog) use deferred_checkpoint::shared_history_description_at;
-#[cfg(test)]
 pub(crate) use mixed::IssuedMixedSharedRecords;
 pub(in crate::managed_catalog) use mixed::{
     confirmed_historical_ordinary_at, confirmed_mixed_ordinary_receipt_at,
@@ -186,7 +185,6 @@ impl SharedRecordPlan {
         Ok(plan)
     }
 
-    #[cfg(test)]
     pub(crate) fn partition(&self) -> char {
         self.partition
     }

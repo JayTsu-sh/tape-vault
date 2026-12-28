@@ -462,9 +462,8 @@ pub(crate) async fn discover_writer_body_recovery(
             Ok(WriterBodyRecovery::Shared(index))
         }
         PendingWriterBody::DeferredShared(pending)
-            if !pending.mixed
-                && pending.phase
-                    != crate::managed_catalog::shared_records::SharedBodyPhase::Reserved =>
+            if pending.phase
+                != crate::managed_catalog::shared_records::SharedBodyPhase::Reserved =>
         {
             Ok(WriterBodyRecovery::StandaloneShared(pending))
         }

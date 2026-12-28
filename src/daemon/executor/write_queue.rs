@@ -1191,6 +1191,7 @@ impl<'a> RollingWriteQueue<'a> {
         &mut self,
         writes: &mut Vec<QueuedWrite>,
         slots: u64,
+        byte_limit: u64,
         eligible: impl Fn(&ActiveFileRequest) -> bool,
     ) -> Option<SharedInputGrant> {
         fn ready(request: &ActiveFileRequest, body: &WriteBody, arrival: WriteArrival) -> bool {
@@ -1220,6 +1221,9 @@ impl<'a> RollingWriteQueue<'a> {
         self.state.fill(self.receiver, self.drive);
         let mut seen = vec![&first.request];
         let mut total = first.request.expected_size;
+        if total > byte_limit {
+            return None;
+        }
         let mut oldest = first.queue.at;
         for message in self.state.prefix.iter().take(limit - 1) {
             let Some((request, body, arrival)) = as_candidate(message, self.drive) else {
@@ -1235,7 +1239,9 @@ impl<'a> RollingWriteQueue<'a> {
             }
             let bytes = total.checked_add(request.expected_size)?;
             let earliest = oldest.min(arrival.at);
-            if bytes > self.policy.max_bytes || !self.state.fits(earliest, bytes, true) {
+            if bytes > self.policy.max_bytes.min(byte_limit)
+                || !self.state.fits(earliest, bytes, true)
+            {
                 break;
             }
             seen.push(request);
@@ -1584,7 +1590,7 @@ mod tests {
         let mut writes = vec![first];
         let mut rolling = RollingWriteQueue::new(&rx, &mut state, BatchPolicy::default(), DRIVE);
         let grant = rolling
-            .take_ready_shared(&mut writes, 3, |_| true)
+            .take_ready_shared(&mut writes, 3, u64::MAX, |_| true)
             .expect("two ready short files save a record");
         assert_eq!(writes.len(), 2);
         assert_eq!(grant.credit.num_permits(), 1);

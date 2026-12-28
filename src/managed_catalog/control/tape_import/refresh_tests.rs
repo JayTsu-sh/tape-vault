@@ -2399,13 +2399,19 @@ fn deferred_shared_record_checkpoint_filemark_extra_mutation_freezes() {
 #[test]
 #[ignore = "隔离 FDB；实际驱动器队列共享准备好的小文件"]
 fn shared_ready_actor_packs_and_publishes_original_members() {
-    run_body_fixture(BodyCase::WorkerSharedPacked(false));
+    run_body_fixture(BodyCase::WorkerSharedPacked(false, false));
 }
 
 #[test]
 #[ignore = "隔离 FDB；共享实际 S3 原属性及操作"]
 fn shared_ready_actor_preserves_original_s3_metadata() {
-    run_body_fixture(BodyCase::WorkerSharedPacked(true));
+    run_body_fixture(BodyCase::WorkerSharedPacked(true, false));
+}
+
+#[test]
+#[ignore = "隔离 FDB；普通连续正文后实际共享 S3 原属性，不触发中途索引"]
+fn shared_ready_actor_appends_after_ordinary_frontier() {
+    run_body_fixture(BodyCase::WorkerSharedPacked(true, true));
 }
 
 #[test]
@@ -2652,6 +2658,24 @@ fn unpublished_frontier_recovers_original_after_writer_rebind() {
 #[ignore = "隔离 FDB；普通前沿和共享原组的原子准入与未发令取消"]
 fn mixed_frontier_admission_restores_exact_original_on_cancel() {
     run_body_fixture(BodyCase::MixedFrontier);
+}
+
+#[test]
+#[ignore = "隔离 FDB；SG 观察合同下混合共享正文发布及共同 Full 检查点"]
+fn mixed_s3_metadata_preserves_original_attributes() {
+    run_body_fixture(BodyCase::MixedWrite(32));
+}
+
+#[test]
+#[ignore = "隔离 FDB；混合共享完整未登记正文的 S3 原属性"]
+fn mixed_s3_metadata_recovers_complete_original() {
+    run_body_fixture(BodyCase::MixedWrite(33));
+}
+
+#[test]
+#[ignore = "隔离 FDB；混合共享已登记未发布正文的 S3 原属性"]
+fn mixed_s3_metadata_recovers_registered_original() {
+    run_body_fixture(BodyCase::MixedWrite(34));
 }
 
 #[test]
@@ -3027,7 +3051,7 @@ enum BodyCase {
     CapacitySelection,
     CapacitySwap(Option<u8>, bool),
     WorkerConditions,
-    WorkerSharedPacked(bool),
+    WorkerSharedPacked(bool, bool),
     WorkerRename,
     WorkerDeleteRecreate,
     WorkerRange,
@@ -3217,10 +3241,13 @@ async fn run_body_execution(case: BodyCase) {
     // Reuse the exact physical/FDB scenario with only SG observations.
     let sg_epoch = matches!(
         case,
-        BodyCase::MixedWrite(30 | 31) | BodyCase::SharedDeferredFault(8)
+        BodyCase::MixedWrite(30 | 31 | 32) | BodyCase::SharedDeferredFault(8)
     );
+    let mixed_metadata = matches!(case, BodyCase::MixedWrite(32..=34));
     let case = match case {
-        BodyCase::MixedWrite(30) => BodyCase::MixedWrite(10),
+        BodyCase::MixedWrite(30 | 32) => BodyCase::MixedWrite(10),
+        BodyCase::MixedWrite(33) => BodyCase::MixedWrite(24),
+        BodyCase::MixedWrite(34) => BodyCase::MixedWrite(21),
         BodyCase::MixedWrite(31) => BodyCase::MixedWrite(22),
         other => other,
     };
@@ -4710,7 +4737,7 @@ async fn run_body_execution(case: BodyCase) {
             std::fs::remove_dir_all(root).unwrap();
             return;
         }
-        if let BodyCase::WorkerSharedPacked(retain_metadata) = case {
+        if let BodyCase::WorkerSharedPacked(retain_metadata, mixed) = case {
             drop(volume);
             Box::pin(crate::daemon::drive::fixture_queued_shared_actor(
                 crate::daemon::executor::DeviceCatalog {
@@ -4726,6 +4753,7 @@ async fn run_body_execution(case: BodyCase) {
                 library,
                 barcode,
                 retain_metadata,
+                mixed,
             ))
             .await;
             std::fs::remove_dir_all(root).unwrap();
@@ -13747,8 +13775,22 @@ async fn run_body_execution(case: BodyCase) {
                         }).await.unwrap());
                     }
                     let plan = SharedRecordPlan::new(route, Uuid::new_v4(), &start, &shared, SharedTail::ZeroPadded).unwrap();
+                    let metadata = if mixed_metadata {
+                        let original = crate::ltfs::volume::FileMetadata::replacement(vec![crate::ltfs::index::Xattr {
+                            key: "user.mixed-original".into(),
+                            value: "retained S3 property".into(),
+                            base64: false,
+                        }]);
+                        c.remember_s3_upload_operation(route, epoch, &shared[0].request(), &original, [21; 32]).await.unwrap();
+                        Some(c.prepare_shared_metadata(&plan).await.unwrap())
+                    } else {
+                        None
+                    };
                     let budget = plan.storage_bytes();
-                    let packed = PackedSharedRecords::fill(plan, bodies.iter().map(Vec::as_slice), budget).unwrap();
+                    let mut packed = PackedSharedRecords::fill(plan, bodies.iter().map(Vec::as_slice), budget).unwrap();
+                    if let Some(metadata) = metadata {
+                        packed.bind_metadata(metadata).unwrap();
+                    }
                     if let BodyCase::MixedWrite(fault) = case {
                         c.reserve_mixed_shared_records(&volume, &prior, &packed).await.unwrap();
                         if fault == 17 {
@@ -13886,6 +13928,19 @@ async fn run_body_execution(case: BodyCase) {
                             assert!(matches!(crate::scsi::reservation::fence_expected(&successor,key,Some(reservation)).unwrap(),crate::scsi::reservation::FenceOutcome::Fenced {..}));
                             let next=c.bind_volume_writer(&serial,route,&owner).await.unwrap();
                             let reopened=ManagedCatalog::open(Some(&cluster)).unwrap();
+                            if mixed_metadata {
+                                let row = [phase(b"metadata-member/"), vec![0]].concat();
+                                let tr = c.db.create_trx().unwrap();
+                                let saved = tr.get(&row,false).await.unwrap().unwrap().to_vec();
+                                tr.clear(&row);
+                                tr.commit().await.unwrap();
+                                let commands = successor.command_log();
+                                assert!(Box::pin(reopened.recover_original_mixed_shared_group(namespace,volume_id,group,route,next,key,&successor)).await.is_err());
+                                assert_eq!(successor.command_log(),commands);
+                                let tr = c.db.create_trx().unwrap();
+                                tr.set(&row,&saved);
+                                tr.commit().await.unwrap();
+                            }
                             if fault==23 {
                                 let tr=c.db.create_trx().unwrap();
                                 tr.set(&phase(b"debt/"),b"orphan debt");
@@ -13969,7 +14024,7 @@ async fn run_body_execution(case: BodyCase) {
                                 assert!(tr.get(&phase(b"debt/"),false).await.unwrap().is_some());
                                 assert!(tr.get(&phase(b"published/"),false).await.unwrap().is_none());
                             }
-                            assert_eq!(Box::pin(reopened.recover_unregistered_mixed_shared_group(namespace,volume_id,group,route,next,key,&successor)).await.unwrap(),vec![PublishOutcome::Applied(1);shared.len()]);
+                            assert_eq!(Box::pin(reopened.recover_original_mixed_shared_group(namespace,volume_id,group,route,next,key,&successor)).await.unwrap(),vec![PublishOutcome::Applied(1);shared.len()]);
                             let commands=successor.command_log();
                             assert!(!commands[before_recovery..].iter().any(|op|matches!(*op,opcode::WRITE_6|opcode::WRITE_ATTRIBUTE)));
                             assert_eq!(commands[before_recovery..].iter().filter(|&&op|op==opcode::WRITE_FILEMARKS_6).count(),1);
@@ -14353,7 +14408,7 @@ async fn run_body_execution(case: BodyCase) {
                             for intent in &intents {
                                 assert_eq!(c.active_upload_result(&intent.request(),route).await.unwrap(),Some(PublishOutcome::AlreadyApplied(1)));
                             }
-                            assert_eq!(Box::pin(reopened.recover_registered_mixed_shared_group(namespace,volume_id,group,route,next,key,&device)).await.unwrap(),vec![PublishOutcome::Applied(1);shared.len()]);
+                            assert_eq!(Box::pin(reopened.recover_original_mixed_shared_group(namespace,volume_id,group,route,next,key,&device)).await.unwrap(),vec![PublishOutcome::Applied(1);shared.len()]);
                             assert!(!device.command_log()[command_start..].iter().any(|op|matches!(*op,opcode::WRITE_6|opcode::WRITE_FILEMARKS_6|opcode::WRITE_ATTRIBUTE)));
                             let after=library.cartridge(barcode).unwrap();
                             assert_eq!(after.partitions[0].objects,original.partitions[0].objects);
@@ -14371,6 +14426,9 @@ async fn run_body_execution(case: BodyCase) {
                             let settled=Box::pin(c.checkpoint_mixed_group(&packed,route,next,key,&device)).await.unwrap();
                             assert_eq!(settled.generation,base.generation+1);
                             let mounted=LtfsVolume::mount(&device).unwrap();
+                            if mixed_metadata {
+                                assert_eq!(mounted.index().find_file(&shared[0].ltfs_path().unwrap()).unwrap().xattr("user.mixed-original"), Some("retained S3 property"));
+                            }
                             for (member,expected) in intents.iter().zip(&sources).chain(shared.iter().zip(&bodies)) {
                                 let mut read=Vec::new();
                                 mounted.read_file_to_writer(&member.ltfs_path().unwrap(),&mut read).unwrap();
@@ -14539,7 +14597,7 @@ async fn run_body_execution(case: BodyCase) {
                                     assert!(Box::pin(c.checkpoint_mixed_group(&packed,route,next,key,&device)).await.is_err());
                                     assert_eq!(device.command_log(),commands);
                                     if fault==20 {
-                                        assert!(Box::pin(c.checkpoint_deferred_maintenance_with_policy(&serial,route,next,volume_id,key,&device,true,||true)).await.is_err());
+                                        assert_eq!(Box::pin(c.checkpoint_deferred_maintenance_with_policy(&serial,route,next,volume_id,key,&device,true,||false)).await.unwrap(),None);
                                         assert_eq!(device.command_log(),commands);
                                         // Missing debt alone is not proof of a completed catch-up.
                                         let debt_key=active_volume::fixture_deferred_ip_debt_key(volume_id);
@@ -14821,6 +14879,10 @@ async fn run_body_execution(case: BodyCase) {
                                         let mut read = Vec::new();
                                         mounted.read_file_to_writer(&member.ltfs_path().unwrap(), &mut read).unwrap();
                                         assert_eq!(&read, expected);
+                                    }
+                                    if mixed_metadata {
+                                        let file = mounted.index().find_file(&shared[0].ltfs_path().unwrap()).unwrap();
+                                        assert_eq!(file.xattr("user.mixed-original"), Some("retained S3 property"));
                                     }
                                     if fault == 10 {
                                         run_normal_shared_reader(&normal_members, "settled");

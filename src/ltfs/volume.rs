@@ -735,6 +735,10 @@ impl DeferredVolumeSession {
     pub(crate) fn paged_next_ready(&self) -> bool {
         self.paged && self.state.group_count > 0
     }
+
+    pub(crate) fn mixed_tail_ready(&self) -> bool {
+        !self.paged && self.state.group_count == 1 && self.first_group_pending()
+    }
     pub(crate) fn staged_file_count(&self) -> u64 {
         let mut count = 0;
         self.session.working.walk_files(|_, _| count += 1);
@@ -6120,13 +6124,27 @@ impl<'a> LtfsVolume<'a> {
 
     /// Append only the terminal mixed shared group after the exact ordinary
     /// published frontier and the separate durable mixed issue claim.
-    #[cfg(all(feature = "fdb", test))]
+    #[cfg(feature = "fdb")]
+    pub(crate) fn require_shared_mixed_baseline(
+        &self,
+        prior: &crate::managed_catalog::PublishedDeferredGroup,
+        guard: &DeferredSharedIssueGuard<'_>,
+    ) -> Result<()> {
+        guard.check()?;
+        if !std::ptr::eq(self.device, guard.device) {
+            return Err(TapeError::ReadIntegrity("混合共享原连续执行通道不同"));
+        }
+        self.next_deferred_body_start(prior)?;
+        guard.check()
+    }
+
+    #[cfg(feature = "fdb")]
     pub(crate) fn append_mixed_shared_records(
         &mut self,
         issued: crate::managed_catalog::shared_records::IssuedMixedSharedRecords<'_>,
         guard: &DeferredSharedIssueGuard<'_>,
     ) -> Result<SharedBodyEnd> {
-        let (prior, packed, time) = issued.parts();
+        let (prior, packed, time, attributes) = issued.parts();
         let plan = packed.plan();
         guard.check()?;
         let start = self.next_deferred_body_start(prior)?;
@@ -6155,7 +6173,6 @@ impl<'a> LtfsVolume<'a> {
         }
         crate::scsi::reservation::verify_holder_without_ua_retry(guard, plan.reservation())?;
         let drive = TapeDrive::new(guard);
-        drive.deferred_locate(1, None)?;
         drive.deferred_position(1, plan.start_block())?;
         crate::scsi::reservation::verify_holder_without_ua_retry(guard, plan.reservation())?;
         guard.check()?;
@@ -6174,7 +6191,7 @@ impl<'a> LtfsVolume<'a> {
             packed,
             witness,
             Some(&Self::mixed_issue_metadata(time)?),
-            &[],
+            attributes,
             Self::persist_verified_shared_body,
         )
     }
@@ -6191,7 +6208,7 @@ impl<'a> LtfsVolume<'a> {
         self.verify_combined_checkpoint_body(plan, proof, eod, None, None, None)
     }
 
-    #[cfg(all(feature = "fdb", test))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn verify_mixed_checkpoint_body(
         &self,
         plan: &crate::managed_catalog::shared_records::SharedRecordPlan,
@@ -6594,7 +6611,7 @@ impl<'a> LtfsVolume<'a> {
         )
     }
 
-    #[cfg(all(feature = "fdb", test))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn restore_verified_mixed_checkpoint(
         &mut self,
         plan: &crate::managed_catalog::shared_records::SharedRecordPlan,

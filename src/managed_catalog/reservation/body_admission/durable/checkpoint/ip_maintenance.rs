@@ -427,7 +427,6 @@ async fn context_at(
     control::management::handoff::drive::require_unsealed(tr, namespace, serial).await?;
     let (scan, observed) = active_volume::observed_at(tr, serial, volume).await?;
     let (history, original) = original_at(tr, base).await?;
-    #[cfg(test)]
     if history.origin == Some(StrictOrigin::Mixed) {
         for key in [
             active_volume::deferred_maintenance_history_key(base),
@@ -911,8 +910,7 @@ impl ManagedCatalog {
         .await
     }
 
-    #[cfg(test)]
-    pub(in crate::managed_catalog) async fn fixture_checkpoint_mixed_ip_maintenance(
+    pub(in crate::managed_catalog) async fn checkpoint_proven_mixed_ip_maintenance(
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
@@ -923,6 +921,7 @@ impl ManagedCatalog {
         base: ActiveIndexIdentity,
         plan_sha: [u8; 32],
         dp_eod: u64,
+        admit: &mut dyn FnMut() -> bool,
     ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
         self.checkpoint_deferred_maintenance_inner(
             serial,
@@ -932,7 +931,7 @@ impl ManagedCatalog {
             reservation,
             transport,
             true,
-            &mut || true,
+            admit,
             chrono::Utc::now(),
             Some(SharedIpCatchupScope {
                 origin: StrictOrigin::Mixed,
@@ -980,6 +979,21 @@ impl ManagedCatalog {
             require_quiet(&tr, &context).await.map_err(catalog)?;
             context
         };
+        if strict_shared.is_none() && context.origin == Some(StrictOrigin::Mixed) {
+            if !force_ip && context.stored.is_none() {
+                return Ok(None);
+            }
+            return Box::pin(self.checkpoint_original_mixed_shared_ip_debt(
+                context.namespace,
+                volume_id,
+                route,
+                epoch,
+                reservation,
+                device,
+                admit,
+            ))
+            .await;
+        }
         if strict_shared.is_none() && context.origin == Some(StrictOrigin::Shared) {
             // A sealed original IP operation can also resume during idle.
             // No new periodic DP Full is due for a shared DP Full.

@@ -1589,7 +1589,6 @@ impl PublishedDeferredGroup {
 impl MixedOrdinary {
     /// Replay the original ordinary debt and recover its exclusive record
     /// spans without interpreting the separately packed shared tail.
-    #[cfg(test)]
     pub(in crate::managed_catalog::reservation::body_admission) async fn recovery_prefix_at(
         &self,
         tr: &Transaction,
@@ -1668,7 +1667,6 @@ impl MixedOrdinary {
         .await
     }
 
-    #[cfg(test)]
     pub(in crate::managed_catalog::reservation::body_admission) async fn bodies_at(
         &self,
         tr: &Transaction,
@@ -1939,13 +1937,11 @@ impl ManagedCatalog {
             .iter()
             .map(|(proof, debt)| (proof, debt))
             .collect::<Vec<_>>();
-        require_checkpoint_groups_at(
-            tr,
-            &checkpoint_common::groups(&members)
-                .map(|members| members.iter().map(|(proof, _)| &proof.admission).collect())
-                .collect::<Vec<_>>(),
-        )
-        .await?;
+        let groups = checkpoint_common::groups(&members)
+            .map(|members| members.iter().map(|(proof, _)| &proof.admission).collect())
+            .collect::<Vec<_>>();
+        require_checkpoint_groups_at(tr, &groups).await?;
+        let group_count = groups.len() as u64;
         let window = requests::window(tr, leader.namespace).await?;
         for (proof, debt) in &refs {
             checkpoint::require_published_at(tr, proof, debt, leader.namespace, Some(window))
@@ -1988,7 +1984,7 @@ impl ManagedCatalog {
             source: checkpoint_common::source_proof(&refs)?,
             after: members.last().unwrap().1.after_view,
             paged: false,
-            group_count: 0,
+            group_count,
             reservation,
         })
     }

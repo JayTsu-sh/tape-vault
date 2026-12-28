@@ -1,6 +1,7 @@
 //! Drive actor exercise through the actual verified direct-input queue.
 use super::*;
 use crate::daemon::executor::write_queue::{UploadWindow, WriteArrival, WriteBody};
+use crate::ltfs::volume::LtfsVolume;
 use crate::managed_catalog::{ActiveUploadSpec, ContentDigest, PublishOutcome};
 use axum::body::Body;
 use hyper::service::Service;
@@ -16,6 +17,7 @@ pub(crate) async fn fixture_queued_shared_actor(
     library: crate::scsi::onboarding_test_fixture::SimLibrary,
     barcode: &str,
     retain_metadata: bool,
+    mixed: bool,
 ) {
     use crate::scsi::cdb::opcode;
     use crate::scsi::onboarding_test_fixture::LogicalObject;
@@ -58,15 +60,23 @@ pub(crate) async fn fixture_queued_shared_actor(
     let before_body = library.cartridge(barcode).unwrap().partitions[1]
         .objects
         .len();
-    let mut inputs = [vec![0x11; 412 << 10], vec![0x22; 150 << 10], vec![0x33; 99]];
-    inputs[1][100 << 10..].fill(0x44);
+    let mut shared = [vec![0x11; 412 << 10], vec![0x22; 150 << 10], vec![0x33; 99]];
+    shared[1][100 << 10..].fill(0x44);
+    let ordinary = vec![0x55; 512 << 10];
+    let inputs = mixed
+        .then_some(&ordinary)
+        .into_iter()
+        .chain(shared.iter())
+        .collect::<Vec<_>>();
+    let offset = usize::from(mixed);
     #[cfg(feature = "hardware-fault-tests")]
     crate::daemon::write_perf_fixture::start();
     let mut replies = Vec::new();
     let subsequent = vec![0x44; 512 << 10];
     for (ordinal, payload) in inputs
         .iter()
-        .chain((!retain_metadata).then_some(&subsequent))
+        .copied()
+        .chain((!retain_metadata || mixed).then_some(&subsequent))
         .enumerate()
     {
         let digest = Sha256::digest(payload).into();
@@ -88,9 +98,9 @@ pub(crate) async fn fixture_queued_shared_actor(
             .await
             .unwrap()
             .request();
-        if retain_metadata && ordinal != 2 {
+        if retain_metadata && (offset..offset + 2).contains(&ordinal) {
             use base64::{Engine as _, engine::general_purpose::STANDARD};
-            let metadata = crate::ltfs::volume::FileMetadata::replacement(if ordinal == 0 {
+            let metadata = crate::ltfs::volume::FileMetadata::replacement(if ordinal == offset {
                 vec![]
             } else {
                 vec![crate::ltfs::index::Xattr {
@@ -126,7 +136,7 @@ pub(crate) async fn fixture_queued_shared_actor(
             intent: Box::new(request.clone()),
             body,
             queue: WriteArrival {
-                independent: true,
+                independent: !mixed || ordinal != 0,
                 parent_plan_free: true,
                 at: Instant::now(),
             },
@@ -204,11 +214,14 @@ pub(crate) async fn fixture_queued_shared_actor(
         println!("SHARED_COPY_AUDIT {counts}");
         {
             assert_eq!(counts["receive_overflow_copy"]["bytes"], 0);
-            assert_eq!(
-                counts["direct_reader_copy"]["bytes"],
-                inputs.iter().map(Vec::len).sum::<usize>()
-            );
-            assert_eq!(counts["prefetch_swap"]["bytes"], 0);
+            let shared_bytes = shared.iter().map(Vec::len).sum::<usize>();
+            if mixed {
+                let copied = counts["direct_reader_copy"]["bytes"].as_u64().unwrap() as usize;
+                assert!((shared_bytes..=shared_bytes + ordinary.len()).contains(&copied));
+            } else {
+                assert_eq!(counts["direct_reader_copy"]["bytes"], shared_bytes);
+                assert_eq!(counts["prefetch_swap"]["bytes"], 0);
+            }
         }
     }
     assert_eq!(
@@ -222,32 +235,51 @@ pub(crate) async fn fixture_queued_shared_actor(
         let commands = trace.lock().unwrap();
         assert_eq!(
             commands.iter().filter(|&&op| op == opcode::WRITE_6).count(),
-            2
+            2 + offset
         );
         assert_eq!(
             commands
                 .iter()
                 .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
                 .count(),
-            1
+            1 + offset
         );
         assert!(!commands.contains(&opcode::WRITE_ATTRIBUTE));
+        if mixed {
+            let first_barrier = commands
+                .iter()
+                .position(|&op| op == opcode::WRITE_FILEMARKS_6)
+                .unwrap();
+            let shared_write = commands
+                .iter()
+                .enumerate()
+                .filter(|(_, op)| **op == opcode::WRITE_6)
+                .nth(1)
+                .unwrap()
+                .0;
+            assert!(first_barrier < shared_write);
+            assert!(!commands[first_barrier + 1..shared_write].contains(&opcode::READ_6));
+            assert!(!commands[first_barrier + 1..shared_write].contains(&opcode::LOCATE_16));
+        }
     }
     let cartridge = observed_library.cartridge(barcode).unwrap();
     let actual = &cartridge.partitions[1].objects[before_body..];
     {
-        assert_eq!(actual.len(), 2);
-        let LogicalObject::Record(first) = &actual[0] else {
+        assert_eq!(actual.len(), 2 + offset);
+        if mixed {
+            assert_eq!(actual[0], LogicalObject::Record(ordinary.clone()));
+        }
+        let LogicalObject::Record(first) = &actual[offset] else {
             panic!("first shared record")
         };
-        let LogicalObject::Record(second) = &actual[1] else {
+        let LogicalObject::Record(second) = &actual[offset + 1] else {
             panic!("second shared record")
         };
         assert_eq!(first.len(), 512 << 10);
-        assert_eq!(&first[..412 << 10], inputs[0]);
-        assert_eq!(&first[412 << 10..], &inputs[1][..100 << 10]);
-        assert_eq!(&second[..50 << 10], &inputs[1][100 << 10..]);
-        assert_eq!(&second[50 << 10..], inputs[2]);
+        assert_eq!(&first[..412 << 10], shared[0]);
+        assert_eq!(&first[412 << 10..], &shared[1][..100 << 10]);
+        assert_eq!(&second[..50 << 10], &shared[1][100 << 10..]);
+        assert_eq!(&second[50 << 10..], shared[2]);
     }
     let s3 = TowerToHyperService::new(super::super::http::s3::drive_write_router(
         catalog.clone(),
@@ -270,7 +302,7 @@ pub(crate) async fn fixture_queued_shared_actor(
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
-        if retain_metadata && ordinal == 1 {
+        if retain_metadata && ordinal == offset + 1 {
             assert_eq!(response.headers()["x-amz-meta-format"], "shared-original");
         }
         assert_eq!(
@@ -284,7 +316,7 @@ pub(crate) async fn fixture_queued_shared_actor(
         .call(
             axum::http::Request::builder()
                 .method("GET")
-                .uri(format!("/{bucket}/shared-packed-1"))
+                .uri(format!("/{bucket}/shared-packed-{}", offset + 1))
                 .header("range", "bytes=102399-102400")
                 .body(Body::empty())
                 .unwrap(),
@@ -294,7 +326,7 @@ pub(crate) async fn fixture_queued_shared_actor(
     assert_eq!(response.status(), 206);
     assert_eq!(
         axum::body::to_bytes(response.into_body(), 2).await.unwrap(),
-        &inputs[1][102399..102401]
+        &shared[1][102399..102401]
     );
     // Let the actual actor observe continuous inactivity after this last
     // foreground read. It may now settle the exact original DP-only Full.
@@ -330,7 +362,7 @@ pub(crate) async fn fixture_queued_shared_actor(
             .call(
                 axum::http::Request::builder()
                     .method("HEAD")
-                    .uri(format!("/{bucket}/shared-packed-1"))
+                    .uri(format!("/{bucket}/shared-packed-{}", offset + 1))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -342,7 +374,7 @@ pub(crate) async fn fixture_queued_shared_actor(
             .call(
                 axum::http::Request::builder()
                     .method("GET")
-                    .uri(format!("/{bucket}/shared-packed-1"))
+                    .uri(format!("/{bucket}/shared-packed-{}", offset + 1))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -351,10 +383,10 @@ pub(crate) async fn fixture_queued_shared_actor(
         assert_eq!(response.status(), 200);
         assert_eq!(response.headers()["x-amz-meta-format"], "shared-original");
         assert_eq!(
-            axum::body::to_bytes(response.into_body(), inputs[1].len())
+            axum::body::to_bytes(response.into_body(), shared[1].len())
                 .await
                 .unwrap(),
-            inputs[1]
+            shared[1]
         );
     }
     let (done, stopped) = mpsc::channel();
@@ -362,4 +394,48 @@ pub(crate) async fn fixture_queued_shared_actor(
         .unwrap();
     stopped.recv_timeout(Duration::from_secs(120)).unwrap();
     worker.join().unwrap();
+    if mixed {
+        let permit = Arc::new(Permission::default());
+        let deadline = Instant::now() + Duration::from_secs(120);
+        for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
+            assert!(permit.renew(owner.claim.round, phase, deadline));
+        }
+        let device = GuardedTransport::new(
+            Box::new(observed_library.drive_as(0, u32::from(owner.claim.node))),
+            permit,
+            owner.claim.round,
+        );
+        let key = owner.claim.reservation();
+        let checked =
+            crate::daemon::executor::operation_guard::Guard::new_bracketed_read(&device, || {
+                futures_executor::block_on(catalog.require_volume_writer(
+                    &serial,
+                    route,
+                    epoch,
+                    owner.volume,
+                ))
+                .map_err(super::catalog)?;
+                reservation::verify_holder_without_ua_retry(&device, key)
+            });
+        let settled_ip = catalog
+            .checkpoint_deferred_ip_maintenance(&serial, route, epoch, owner.volume, key, &checked)
+            .await
+            .unwrap();
+        assert_eq!(settled_ip, Some(settled));
+        let mounted = LtfsVolume::mount(&device).unwrap();
+        for (ordinal, payload) in inputs.iter().enumerate() {
+            let mut actual = Vec::new();
+            mounted
+                .read_file_to_writer(&format!("/shared-packed-{ordinal}"), &mut actual)
+                .unwrap();
+            assert_eq!(&actual, *payload);
+            assert_eq!(
+                catalog
+                    .active_upload_result(&originals[ordinal], route)
+                    .await
+                    .unwrap(),
+                Some(PublishOutcome::AlreadyApplied(1))
+            );
+        }
+    }
 }

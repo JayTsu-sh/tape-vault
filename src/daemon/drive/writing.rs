@@ -167,29 +167,55 @@ impl Worker {
             let result = async {
                 #[cfg(feature = "fdb")]
                 if let Some(pending) = standalone_shared {
-                    Box::pin(control.catalog.recover_original_standalone_shared_group(
-                        pending.namespace,
-                        owner.volume,
-                        pending.group,
-                        control.route,
-                        epoch,
-                        active.claim.reservation(),
-                        &checked,
-                    ))
-                    .await?;
-                    Box::pin(control.catalog.checkpoint_original_standalone_shared_group(
-                        pending.namespace,
-                        owner.volume,
-                        pending.group,
-                        control.route,
-                        epoch,
-                        active.claim.reservation(),
-                        &checked,
-                        true,
-                        || true,
-                    ))
-                    .await?
-                    .ok_or_else(|| unavailable("独立共享原检查点仍待结清"))?;
+                    if pending.mixed {
+                        Box::pin(control.catalog.recover_original_mixed_shared_group(
+                            pending.namespace,
+                            owner.volume,
+                            pending.group,
+                            control.route,
+                            epoch,
+                            active.claim.reservation(),
+                            &checked,
+                        ))
+                        .await?;
+                        Box::pin(control.catalog.checkpoint_original_mixed_shared_group(
+                            pending.namespace,
+                            owner.volume,
+                            pending.group,
+                            control.route,
+                            epoch,
+                            active.claim.reservation(),
+                            &checked,
+                            true,
+                            &mut || true,
+                        ))
+                        .await?
+                        .ok_or_else(|| unavailable("混合共享原检查点仍待结清"))?;
+                    } else {
+                        Box::pin(control.catalog.recover_original_standalone_shared_group(
+                            pending.namespace,
+                            owner.volume,
+                            pending.group,
+                            control.route,
+                            epoch,
+                            active.claim.reservation(),
+                            &checked,
+                        ))
+                        .await?;
+                        Box::pin(control.catalog.checkpoint_original_standalone_shared_group(
+                            pending.namespace,
+                            owner.volume,
+                            pending.group,
+                            control.route,
+                            epoch,
+                            active.claim.reservation(),
+                            &checked,
+                            true,
+                            || true,
+                        ))
+                        .await?
+                        .ok_or_else(|| unavailable("独立共享原检查点仍待结清"))?;
+                    }
                     checked.verify_proof()?;
                     let mut volume = LtfsVolume::mount(&checked)?;
                     volume.set_reservation_guard(Some(active.claim.reservation()));
@@ -945,9 +971,8 @@ impl Worker {
             }
             crate::managed_catalog::PendingWriterBody::Deferred(intent) => (Some(intent), None),
             crate::managed_catalog::PendingWriterBody::DeferredShared(pending)
-                if !pending.mixed
-                    && pending.phase
-                        != crate::managed_catalog::shared_records::SharedBodyPhase::Reserved =>
+                if pending.phase
+                    != crate::managed_catalog::shared_records::SharedBodyPhase::Reserved =>
             {
                 (None, Some(pending))
             }
@@ -988,6 +1013,32 @@ impl Worker {
             if let Some(pending) = shared {
                 if session.is_some() {
                     return Err(unavailable("独立共享原组不能继续普通延迟会话"));
+                }
+                if pending.mixed {
+                    Box::pin(control.catalog.recover_original_mixed_shared_group(
+                        pending.namespace,
+                        owner.volume,
+                        pending.group,
+                        control.route,
+                        epoch,
+                        key,
+                        &checked,
+                    ))
+                    .await?;
+                    let settled = Box::pin(control.catalog.checkpoint_original_mixed_shared_group(
+                        pending.namespace,
+                        owner.volume,
+                        pending.group,
+                        control.route,
+                        epoch,
+                        key,
+                        &checked,
+                        false,
+                        &mut admit,
+                    ))
+                    .await?;
+                    checked.verify_proof()?;
+                    return Ok(settled);
                 }
                 Box::pin(control.catalog.recover_original_standalone_shared_group(
                     pending.namespace,
@@ -1263,17 +1314,35 @@ impl Worker {
             }
         }
         #[cfg(feature = "fdb")]
-        let shared_grant = if active.shared_records_qualified
-            && active.deferred_session.is_none()
-            && active.pending_deferred_volume.is_none()
-        {
-            rolling.as_deref_mut().and_then(|queue| {
-                queue.take_ready_shared(writes, slots, |request| {
-                    request
-                        .barcode
-                        .as_deref()
-                        .is_none_or(|requested| requested == barcode)
-                        && deferred_request_selected(request)
+        let shared_grant = if active.shared_records_qualified {
+            let budget = match active.deferred_session.as_ref() {
+                None if active.pending_deferred_volume.is_none() => Some((slots, u64::MAX)),
+                Some(session)
+                    if active.pending_deferred_volume == Some(owner.volume)
+                        && session.mixed_tail_ready()
+                        && session.matches_device(&active.device, active.claim.reservation()) =>
+                {
+                    session.first_group_usage().map(|(files, bytes)| {
+                        (
+                            slots.min(
+                                crate::managed_catalog::MAX_DEFERRED_GROUP_FILES
+                                    .saturating_sub(files) as u64,
+                            ),
+                            crate::managed_catalog::MAX_DEFERRED_GROUP_BYTES.saturating_sub(bytes),
+                        )
+                    })
+                }
+                _ => None,
+            };
+            budget.and_then(|(files, bytes)| {
+                rolling.as_deref_mut().and_then(|queue| {
+                    queue.take_ready_shared(writes, files, bytes, |request| {
+                        request
+                            .barcode
+                            .as_deref()
+                            .is_none_or(|requested| requested == barcode)
+                            && deferred_request_selected(request)
+                    })
                 })
             })
         } else {
@@ -1663,8 +1732,11 @@ impl Worker {
                 }
                 return Err(ReadError::Busy("目标卷剩余容量不足".into()));
             }
+            let mixed_prior = prior
+                .as_ref()
+                .filter(|prior| !prior.is_paged() && prior.group_count() == 1);
             if let Some(grant) = shared_grant
-                && !continuation
+                && (!continuation || mixed_prior.is_some())
                 && uploads.len() == writes.len()
                 && uploads.len() >= 2
                 && volume
@@ -1699,8 +1771,15 @@ impl Worker {
                     if count != file_count {
                         return Err(ReadError::Lost("共享正文原卷目录数量不同".into()));
                     }
-                    let (start, _lane) = volume.first_deferred_body_start().map_err(lost)?;
-                    let issue_guard = volume.deferred_shared_issue_guard().map_err(lost)?;
+                    let issue_guard;
+                    let (start, _first_lane) = if let Some(prior) = mixed_prior {
+                        issue_guard = volume.deferred_shared_issue_guard().map_err(lost)?;
+                        (volume.next_deferred_body_start(prior).map_err(lost)?, None)
+                    } else {
+                        let (start, lane) = volume.first_deferred_body_start().map_err(lost)?;
+                        issue_guard = volume.deferred_shared_issue_guard().map_err(lost)?;
+                        (start, Some(lane))
+                    };
                     let original = intents.borrow().clone();
                     if let Ok(plan) = SharedRecordPlan::new(
                         control.route,
@@ -1708,13 +1787,19 @@ impl Worker {
                         &start,
                         &original,
                         SharedTail::Short,
-                    ) && let Some(metadata) =
-                        match control.catalog.prepare_shared_metadata(&plan).await {
-                            Ok(metadata) => Some(metadata),
-                            Err(CatalogError::Invalid(_)) => None,
-                            Err(error) => return Err(catalog_guard(error)),
+                    ) && let Some(metadata) = match if let Some(prior) = mixed_prior {
+                        Box::pin(control.catalog.prepare_mixed_shared_metadata(prior, &plan)).await
+                    } else {
+                        control.catalog.prepare_shared_metadata(&plan).await
+                    } {
+                        Ok(metadata) => Some(metadata),
+                        Err(CatalogError::Invalid(_)) => None,
+                        Err(CatalogError::PoolBusy) if mixed_prior.is_some() => None,
+                        Err(error) => return Err(catalog_guard(error)),
+                    } {
+                        if mixed_prior.is_some() {
+                            issue_guard.check().map_err(lost)?;
                         }
-                    {
                         // Grant and plan are fixed before opening any input.
                         // A failure after consumption is an unissued client
                         // retry, never a fallback that reuses the same body.
@@ -1728,27 +1813,49 @@ impl Worker {
                             .packed
                             .bind_metadata(metadata)
                             .map_err(catalog_guard)?;
-                        control
-                            .catalog
-                            .reserve_deferred_shared_records_with_guard(
-                                &mut volume,
+                        if let Some(prior) = mixed_prior {
+                            Box::pin(control.catalog.reserve_mixed_shared_records_with_guard(
+                                &volume,
+                                prior,
                                 &packed.packed,
                                 &issue_guard,
-                            )
+                            ))
                             .await
                             .map_err(lost)?;
+                        } else {
+                            control
+                                .catalog
+                                .reserve_deferred_shared_records_with_guard(
+                                    &mut volume,
+                                    &packed.packed,
+                                    &issue_guard,
+                                )
+                                .await
+                                .map_err(lost)?;
+                        }
                         seen.borrow_mut().fill(true);
                         #[cfg(test)]
                         let reads_before = tracked.fixture_read_count();
-                        let outcomes = control
-                            .catalog
-                            .append_publish_deferred_shared_group_on_lane(
+                        let outcomes = if let Some(prior) = mixed_prior {
+                            Box::pin(control.catalog.append_publish_mixed_shared_group_on_lane(
                                 &mut volume,
+                                prior,
                                 &packed.packed,
                                 &issue_guard,
-                            )
+                            ))
                             .await
-                            .map_err(lost)?;
+                            .map_err(lost)?
+                        } else {
+                            control
+                                .catalog
+                                .append_publish_deferred_shared_group_on_lane(
+                                    &mut volume,
+                                    &packed.packed,
+                                    &issue_guard,
+                                )
+                                .await
+                                .map_err(lost)?
+                        };
                         #[cfg(test)]
                         assert_eq!(
                             tracked.fixture_read_count(),

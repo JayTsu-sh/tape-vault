@@ -1,6 +1,5 @@
 //! Isolated two-kind common Full. The common issue and history are
 //! independent of the old homogeneous and singleton shared checkpoint codecs.
-#[cfg(test)]
 use super::super::deferred_checkpoint::SharedCheckpointTransport;
 use super::*;
 use crate::ltfs::volume::{
@@ -384,7 +383,7 @@ async fn historical_inner(
         return Err(corrupt());
     }
     MixedReservation::require_pair(&ordinary, &pending)?;
-    SharedMetadata::require_absent_at(tr, &pending).await?;
+    let metadata = SharedMetadata::load_at(tr, &pending).await?;
     require_no_standalone_mixed_scope_at(tr, &pending).await?;
     let mixed = MixedReservation {
         ordinary,
@@ -402,7 +401,7 @@ async fn historical_inner(
         .ok_or_else(corrupt)?;
     let proof = DeferredSharedBodyProof::decode(shared, &issue, &raw)?;
     let debt = deferred_debt::Debt::load_at(tr, shared, &proof).await?;
-    debt.require_mixed_issue_time(time)?;
+    debt.require_metadata(time, &metadata.attributes(shared.plan())?)?;
     if debt.base_view()? != mixed.ordinary.published.after_view() {
         return Err(corrupt());
     }
@@ -516,8 +515,8 @@ pub(in crate::managed_catalog) async fn confirmed_historical_ordinary_at(
     Ok(true)
 }
 
-#[cfg(test)]
 impl ManagedCatalog {
+    #[cfg(test)]
     pub(crate) async fn checkpoint_mixed_dp_only(
         &self,
         packed: &PackedSharedRecords,
@@ -527,7 +526,7 @@ impl ManagedCatalog {
         device: &dyn crate::scsi::transport::ScsiTransport,
     ) -> TapeResult<ActiveIndexIdentity> {
         self.checkpoint_mixed(
-            packed,
+            DeferredSharedReservation::new(packed).map_err(tape)?,
             route,
             epoch,
             key,
@@ -535,10 +534,13 @@ impl ManagedCatalog {
             false,
             async { Ok(()) },
             || Ok(()),
+            &mut || true,
         )
-        .await
+        .await?
+        .ok_or_else(|| tape(CatalogError::PoolBusy))
     }
 
+    #[cfg(test)]
     pub(crate) async fn checkpoint_mixed_group(
         &self,
         packed: &PackedSharedRecords,
@@ -559,6 +561,7 @@ impl ManagedCatalog {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn fixture_checkpoint_mixed_with_hooks(
         &self,
         packed: &PackedSharedRecords,
@@ -570,7 +573,7 @@ impl ManagedCatalog {
         after_settlement: impl FnOnce() -> TapeResult<()>,
     ) -> TapeResult<ActiveIndexIdentity> {
         self.checkpoint_mixed(
-            packed,
+            DeferredSharedReservation::new(packed).map_err(tape)?,
             route,
             epoch,
             key,
@@ -578,10 +581,13 @@ impl ManagedCatalog {
             true,
             after_issue,
             after_settlement,
+            &mut || true,
         )
-        .await
+        .await?
+        .ok_or_else(|| tape(CatalogError::PoolBusy))
     }
 
+    #[cfg(test)]
     pub(crate) async fn checkpoint_mixed_ip_catchup(
         &self,
         packed: &PackedSharedRecords,
@@ -601,6 +607,7 @@ impl ManagedCatalog {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn fixture_checkpoint_mixed_ip_after_body(
         &self,
         packed: &PackedSharedRecords,
@@ -610,7 +617,81 @@ impl ManagedCatalog {
         device: &dyn crate::scsi::transport::ScsiTransport,
         after_body: impl std::future::Future<Output = TapeResult<()>>,
     ) -> TapeResult<Option<ActiveIndexIdentity>> {
-        let original = DeferredSharedReservation::new(packed).map_err(tape)?;
+        self.checkpoint_mixed_ip_inner(
+            DeferredSharedReservation::new(packed).map_err(tape)?,
+            route,
+            epoch,
+            reservation,
+            device,
+            after_body,
+            &mut || true,
+        )
+        .await
+    }
+
+    pub(crate) async fn checkpoint_original_mixed_shared_ip_debt(
+        &self,
+        namespace: Uuid,
+        volume: Uuid,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        admit: &mut dyn FnMut() -> bool,
+    ) -> TapeResult<Option<ActiveIndexIdentity>> {
+        if !admit() {
+            return Ok(None);
+        }
+        let original = {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+            let Some(base) = active_volume::deferred_ip_debt_at(&tr, volume)
+                .await
+                .map_err(tape)?
+            else {
+                return Ok(None);
+            };
+            let raw = tr
+                .get(&history_key(namespace, base), false)
+                .await
+                .map_err(CatalogError::from)
+                .map_err(tape)?
+                .ok_or_else(|| tape(corrupt()))?;
+            historical_at(&tr, namespace, volume, uuid_from(&raw).map_err(tape)?)
+                .await
+                .map_err(tape)?
+                .ok_or_else(|| tape(corrupt()))?
+                .group
+                .pending
+        };
+        self.checkpoint_mixed_ip_inner(
+            original,
+            route,
+            epoch,
+            reservation,
+            device,
+            async { Ok(()) },
+            admit,
+        )
+        .await
+    }
+
+    async fn checkpoint_mixed_ip_inner(
+        &self,
+        original: DeferredSharedReservation,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        after_body: impl std::future::Future<Output = TapeResult<()>>,
+        admit: &mut dyn FnMut() -> bool,
+    ) -> TapeResult<Option<ActiveIndexIdentity>> {
+        if !admit() {
+            return Ok(None);
+        }
         let first = original.plan().members()[0].intent();
         let (description, dp_eod, plan_sha, start, bodies) = {
             let tr = self
@@ -708,11 +789,14 @@ impl ManagedCatalog {
             witness.check(&transport)?;
         }
         after_body.await?;
+        if !admit() {
+            return Ok(None);
+        }
         // The strict maintenance path rechecks the original history, writer,
         // debt and quiet state before any mutating commands.
         transport.permit_mutations()?;
         let result = self
-            .fixture_checkpoint_mixed_ip_maintenance(
+            .checkpoint_proven_mixed_ip_maintenance(
                 &first.library_serial,
                 route,
                 epoch,
@@ -722,15 +806,98 @@ impl ManagedCatalog {
                 description.dp.into(),
                 plan_sha,
                 dp_eod,
+                admit,
             )
             .await?;
         transport.check()?;
         Ok(result)
     }
 
+    pub(crate) async fn checkpoint_original_mixed_shared_group(
+        &self,
+        namespace: Uuid,
+        volume: Uuid,
+        group: Uuid,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        key: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        force_ip: bool,
+        admit: &mut dyn FnMut() -> bool,
+    ) -> TapeResult<Option<ActiveIndexIdentity>> {
+        if !admit() {
+            return Ok(None);
+        }
+        let (original, dp_only) = {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+            let loaded = load_group_at(&tr, namespace, volume, group)
+                .await
+                .map_err(tape)?
+                .ok_or_else(|| tape(corrupt()))?;
+            loaded.require_published(&tr).await.map_err(tape)?;
+            let raw = tr
+                .get(&loaded.pending.phase_key(b"mixed-plan/"), false)
+                .await
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+            (
+                loaded.pending,
+                raw.as_ref().is_some_and(|raw| raw.starts_with(b"MCP2")),
+            )
+        };
+        let catchup_original = (force_ip && dp_only).then(|| original.encode());
+        let result = self
+            .checkpoint_mixed(
+                original,
+                route,
+                epoch,
+                key,
+                device,
+                force_ip && !dp_only,
+                async { Ok(()) },
+                || Ok(()),
+                admit,
+            )
+            .await?;
+        if let (Some(encoded), Some(expected)) = (catchup_original, result) {
+            // A replay of an old original must never catch up a later
+            // volume's IP obligation merely because the volume is the same.
+            self.checkpoint_mixed_ip_inner(
+                DeferredSharedReservation::decode(&encoded).map_err(tape)?,
+                route,
+                epoch,
+                key,
+                device,
+                async { Ok(()) },
+                admit,
+            )
+            .await?;
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+            if active_volume::deferred_ip_debt_at(&tr, volume)
+                .await
+                .map_err(tape)?
+                == Some(expected)
+            {
+                return Ok(None);
+            }
+            require_mixed_ip_catchup_at(&tr, expected)
+                .await
+                .map_err(tape)?;
+        }
+        Ok(result)
+    }
+
     async fn checkpoint_mixed(
         &self,
-        packed: &PackedSharedRecords,
+        original: DeferredSharedReservation,
         route: ActiveLibraryRoute,
         epoch: u64,
         key: ReservationKey,
@@ -738,8 +905,11 @@ impl ManagedCatalog {
         force_ip: bool,
         after_issue: impl std::future::Future<Output = TapeResult<()>>,
         after_settlement: impl FnOnce() -> TapeResult<()>,
-    ) -> TapeResult<ActiveIndexIdentity> {
-        let original = DeferredSharedReservation::new(packed).map_err(tape)?;
+        admit: &mut dyn FnMut() -> bool,
+    ) -> TapeResult<Option<ActiveIndexIdentity>> {
+        if !admit() {
+            return Ok(None);
+        }
         let first = original.plan().members()[0].intent();
         // Settled retries return the exact published original history, even if
         // the volume has subsequently advanced to another generation.
@@ -766,7 +936,7 @@ impl ManagedCatalog {
                         .await
                         .map_err(tape)?;
                 }
-                return Ok(saved.history.index);
+                return Ok(Some(saved.history.index));
             }
         }
         let transport = SharedCheckpointTransport::new(device)?;
@@ -779,7 +949,7 @@ impl ManagedCatalog {
                 .create_trx()
                 .map_err(CatalogError::from)
                 .map_err(tape)?;
-            let (mixed, group, root) = checkpoint_source_at(&tr, packed, route, epoch, key)
+            let (mixed, group, root) = checkpoint_source_at(&tr, &original, route, epoch, key)
                 .await
                 .map_err(tape)?;
             let envelope = mixed.require_exact_at(&tr).await.map_err(tape)?;
@@ -839,9 +1009,10 @@ impl ManagedCatalog {
                 .create_trx()
                 .map_err(CatalogError::from)
                 .map_err(tape)?;
-            let (mixed, fresh, fresh_root) = checkpoint_source_at(&tr, packed, route, epoch, key)
-                .await
-                .map_err(tape)?;
+            let (mixed, fresh, fresh_root) =
+                checkpoint_source_at(&tr, &original, route, epoch, key)
+                    .await
+                    .map_err(tape)?;
             if fresh_root != root
                 || mixed.require_exact_at(&tr).await.map_err(tape)? != envelope
                 || sealed_at(&tr, &fresh, &envelope, root)
@@ -854,7 +1025,10 @@ impl ManagedCatalog {
             drop(tr);
             transport.permit_mutations()?;
             volume.recover_verified_shared_checkpoint(
-                &crate::managed_catalog::RecordedDeferredCheckpoint::fixture(sealed.plan, key),
+                &crate::managed_catalog::RecordedDeferredCheckpoint::from_shared_issue(
+                    sealed.plan,
+                    key,
+                ),
                 &witness,
             )?
         } else {
@@ -880,9 +1054,10 @@ impl ManagedCatalog {
                 .create_trx()
                 .map_err(CatalogError::from)
                 .map_err(tape)?;
-            let (mixed, fresh, fresh_root) = checkpoint_source_at(&tr, packed, route, epoch, key)
-                .await
-                .map_err(tape)?;
+            let (mixed, fresh, fresh_root) =
+                checkpoint_source_at(&tr, &original, route, epoch, key)
+                    .await
+                    .map_err(tape)?;
             if fresh_root != root
                 || mixed.require_exact_at(&tr).await.map_err(tape)? != envelope
                 || encode_plan(&fresh, root, prepared.description()).map_err(tape)? != raw
@@ -892,6 +1067,9 @@ impl ManagedCatalog {
                     .is_some()
             {
                 return Err(tape(corrupt()));
+            }
+            if !admit() {
+                return Ok(None);
             }
             guard.check()?;
             tr.set(&original.phase_key(b"mixed-envelope/"), &envelope);
@@ -908,9 +1086,10 @@ impl ManagedCatalog {
                 .create_trx()
                 .map_err(CatalogError::from)
                 .map_err(tape)?;
-            let (mixed, fresh, fresh_root) = checkpoint_source_at(&tr, packed, route, epoch, key)
-                .await
-                .map_err(tape)?;
+            let (mixed, fresh, fresh_root) =
+                checkpoint_source_at(&tr, &original, route, epoch, key)
+                    .await
+                    .map_err(tape)?;
             if fresh_root != root
                 || mixed.require_exact_at(&tr).await.map_err(tape)? != envelope
                 || sealed_at(&tr, &fresh, &envelope, root)
@@ -924,7 +1103,7 @@ impl ManagedCatalog {
             drop(tr);
             transport.permit_mutations()?;
             volume.commit_sealed_deferred_checkpoint(
-                &crate::managed_catalog::SealedDeferredCheckpoint::fixture(prepared),
+                &crate::managed_catalog::SealedDeferredCheckpoint::from_shared_issue(prepared),
             )?
         };
         let witness = volume.shared_verified_checkpoint_witness(&receipt)?;
@@ -935,7 +1114,7 @@ impl ManagedCatalog {
             .create_trx()
             .map_err(CatalogError::from)
             .map_err(tape)?;
-        let (mixed, fresh, fresh_root) = checkpoint_source_at(&tr, packed, route, epoch, key)
+        let (mixed, fresh, fresh_root) = checkpoint_source_at(&tr, &original, route, epoch, key)
             .await
             .map_err(tape)?;
         if fresh_root != root || mixed.require_exact_at(&tr).await.map_err(tape)? != envelope {
@@ -1032,8 +1211,11 @@ impl ManagedCatalog {
             .map_err(tape)?;
         after_settlement()?;
         transport.check()?;
-        let settled = crate::managed_catalog::SettledDeferredCheckpoint::fixture(sealed.plan, key);
+        let settled = crate::managed_catalog::SettledDeferredCheckpoint::from_shared_settlement(
+            sealed.plan,
+            key,
+        );
         volume.finish_deferred_checkpoint(&settled)?;
-        Ok(settled.description().dp.into())
+        Ok(Some(settled.description().dp.into()))
     }
 }

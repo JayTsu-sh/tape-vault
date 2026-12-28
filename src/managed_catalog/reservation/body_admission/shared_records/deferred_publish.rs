@@ -429,7 +429,6 @@ impl ManagedCatalog {
         .await
     }
 
-    #[cfg(test)]
     pub(super) async fn publish_recovered_mixed_shared_group(
         &self,
         requested: DeferredSharedReservation,
@@ -444,21 +443,15 @@ impl ManagedCatalog {
         requested: DeferredSharedReservation,
         witness: &standalone::PublicationWitness<'_, '_>,
     ) -> Result<Vec<PublishOutcome>> {
-        self.publish_shared_group_protocol(
-            requested,
-            false,
-            #[cfg(test)]
-            None,
-            Some(witness),
-        )
-        .await
+        self.publish_shared_group_protocol(requested, false, None, Some(witness))
+            .await
     }
 
     async fn publish_shared_group_protocol(
         &self,
         requested: DeferredSharedReservation,
         mixed: bool,
-        #[cfg(test)] recovered: Option<&mixed::RecoveredMixedPublication<'_, '_>>,
+        recovered: Option<&mixed::RecoveredMixedPublication<'_, '_>>,
         standalone: Option<&standalone::PublicationWitness<'_, '_>>,
     ) -> Result<Vec<PublishOutcome>> {
         let first = requested.plan().members()[0].intent();
@@ -518,15 +511,17 @@ impl ManagedCatalog {
         if let Some(witness) = standalone {
             witness.require_at(&tr, &requested, &group.proof).await?;
         } else {
-            #[cfg(not(test))]
-            return Err(corrupt());
-            #[cfg(test)]
             if let Some(witness) = recovered {
                 witness.require_at(&tr, &requested).await?;
-            } else if mixed {
-                mixed::require_publication_writer_at(&tr, &requested).await?;
             } else {
-                Self::require_deferred_shared_attempt_at(&tr, &requested).await?;
+                #[cfg(not(test))]
+                return Err(corrupt());
+                #[cfg(test)]
+                if mixed {
+                    mixed::require_publication_writer_at(&tr, &requested).await?;
+                } else {
+                    Self::require_deferred_shared_attempt_at(&tr, &requested).await?;
+                }
             }
         }
         let placement = control::verified_placement(&tr, first.volume_id)
@@ -628,7 +623,6 @@ impl ManagedCatalog {
         // Read-your-writes verifies the entire visible group, exact proof and
         // original receipts before the one atomic FDB commit.
         group.require_published(&tr).await?;
-        #[cfg(test)]
         if let Some(witness) = recovered {
             witness.check()?;
         }

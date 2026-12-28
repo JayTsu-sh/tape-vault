@@ -51,7 +51,7 @@ impl SharedMetadata {
             .collect()
     }
 
-    async fn capture_at(tr: &Transaction, plan: &SharedRecordPlan) -> Result<Self> {
+    pub(super) async fn capture_at(tr: &Transaction, plan: &SharedRecordPlan) -> Result<Self> {
         let mut pages = Vec::with_capacity(plan.members().len());
         for member in plan.members() {
             pages.push(s3_upload::shared_metadata_page_at(tr, &member.intent().request()).await?);
@@ -143,7 +143,7 @@ impl SharedMetadata {
     }
 
     /// Bounds and validates a projected node before consuming any body.
-    fn preflight(&self, plan: &SharedRecordPlan) -> Result<()> {
+    pub(super) fn preflight(&self, plan: &SharedRecordPlan) -> Result<()> {
         let metadata = self.attributes(plan)?;
         for (member, attributes) in plan.members().iter().zip(metadata) {
             let Some(attributes) = attributes else {
