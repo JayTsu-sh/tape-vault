@@ -10,9 +10,9 @@ const SUBTYPE: u8 = 10;
 const FRONTIER_SUBTYPE: u8 = 17;
 #[cfg(feature = "fdb")]
 mod durable;
-#[cfg(all(test, feature = "fdb"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use durable::directory_overlay;
-#[cfg(all(test, feature = "fdb"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use durable::with_typed_history_read_scope;
 #[cfg(feature = "fdb")]
 pub(crate) mod shared_records;
@@ -23,8 +23,8 @@ pub(crate) use durable::{
 };
 #[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use durable::{
-    DeferredBodySource, confirmed_deferred_member_at, confirmed_deferred_receipt_at,
-    deferred_body_source_at,
+    DeferredBodyResolution, DeferredBodySource, classify_deferred_body_source_at,
+    confirmed_deferred_member_at, confirmed_deferred_receipt_at, deferred_body_source_at,
 };
 #[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use durable::{
@@ -55,9 +55,7 @@ pub(crate) struct BodyAppendAdmission {
     deferred_index: bool,
     grouped: bool,
     paged_group: bool,
-    #[cfg(test)]
     paged_registration: bool,
-    #[cfg(test)]
     paged_visibility: bool,
     frontier_group: bool,
     sequence: Option<u8>,
@@ -151,9 +149,7 @@ impl BodyAppendAdmission {
             deferred_index: false,
             grouped: false,
             paged_group: false,
-            #[cfg(test)]
             paged_registration: false,
-            #[cfg(test)]
             paged_visibility: false,
             frontier_group: false,
             sequence: None,
@@ -208,9 +204,9 @@ impl BodyAppendAdmission {
         Ok(admission)
     }
 
-    /// Admission v8 explicitly binds the experimental paged-registration
-    /// format. Older and production decoders reject this original admission.
-    #[cfg(all(test, feature = "fdb"))]
+    /// Admission v8 explicitly binds the paged registration format.
+    /// The typed publication producer is enabled separately.
+    #[cfg(feature = "fdb")]
     pub(crate) fn new_deferred_paged_registration_group(
         route: ActiveLibraryRoute,
         batch: Uuid,
@@ -222,7 +218,7 @@ impl BodyAppendAdmission {
         Ok(admission)
     }
 
-    #[cfg(all(test, feature = "fdb"))]
+    #[cfg(feature = "fdb")]
     pub(crate) fn new_deferred_paged_visibility_group(
         route: ActiveLibraryRoute,
         batch: Uuid,
@@ -325,7 +321,6 @@ impl BodyAppendAdmission {
         } else {
             1
         };
-        #[cfg(test)]
         let version = if self.paged_visibility {
             9
         } else if self.paged_registration {
@@ -358,6 +353,11 @@ impl BodyAppendAdmission {
         value
     }
 
+    #[cfg(not(test))]
+    pub(super) fn is_paged_registration(&self) -> bool {
+        self.paged_registration
+    }
+
     /// Recover the exact original append range from its versioned row. The
     /// key supplies the request identity used to verify the reservation hash.
     fn decode(bytes: &[u8], namespace: Uuid, request_epoch: u64, operation: Uuid) -> Result<Self> {
@@ -372,7 +372,7 @@ impl BodyAppendAdmission {
         let payload_end = match bytes.first() {
             Some(1) => bytes.len(),
             Some(2 | 3 | 4 | 5 | 6 | 7) => bytes.len().checked_sub(32).ok_or_else(corrupt)?,
-            #[cfg(all(test, feature = "fdb"))]
+            #[cfg(feature = "fdb")]
             Some(8 | 9) => bytes.len().checked_sub(32).ok_or_else(corrupt)?,
             _ => return Err(corrupt()),
         };
@@ -414,9 +414,9 @@ impl BodyAppendAdmission {
             3 => Self::new_deferred_group(route, batch, &start, &original),
             #[cfg(feature = "fdb")]
             4 => Self::new_deferred_paged_group(route, batch, &start, &original),
-            #[cfg(all(test, feature = "fdb"))]
+            #[cfg(feature = "fdb")]
             8 => Self::new_deferred_paged_registration_group(route, batch, &start, &original),
-            #[cfg(all(test, feature = "fdb"))]
+            #[cfg(feature = "fdb")]
             9 => Self::new_deferred_paged_visibility_group(route, batch, &start, &original),
             #[cfg(feature = "fdb")]
             5 => Self::new_deferred_frontier_group(route, batch, &start, &original),
@@ -534,7 +534,6 @@ pub(super) fn validate_ordered_group(members: &[&BodyAppendAdmission]) -> Result
     let mut paths = std::collections::HashSet::new();
     let mut ltfs_paths = std::collections::HashSet::new();
     for (offset, member) in members.iter().enumerate() {
-        #[cfg(test)]
         if member.paged_registration != original.paged_registration
             || member.paged_visibility != original.paged_visibility
         {

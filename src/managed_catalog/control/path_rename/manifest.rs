@@ -802,7 +802,6 @@ impl ManagedCatalog {
         )?;
         let mut after = None;
         loop {
-            #[allow(unused_mut)]
             let mut tr = self.db.create_trx()?;
             fs_node_tasks::require_rename_held_at(
                 &tr,
@@ -887,14 +886,11 @@ impl ManagedCatalog {
                 }
                 Ok::<_, CatalogError>(files)
             };
-            #[cfg(test)]
             let files =
                 crate::managed_catalog::reservation::with_typed_history_read_scope(&mut tr, |tr| {
                     read_page(tr)
                 })
                 .await?;
-            #[cfg(not(test))]
-            let files = read_page(&tr).await?;
             drop(tr);
             guard.append(&files)?;
             after = page.next;

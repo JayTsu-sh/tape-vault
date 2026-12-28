@@ -530,8 +530,7 @@ impl CopyLayoutBinding {
         ]
     }
 
-    #[cfg(test)]
-    pub(super) fn fixture_chunk_key(&self, chunk: u32) -> Vec<u8> {
+    pub(super) fn layout_chunk_key(&self, chunk: u32) -> Vec<u8> {
         chunk_key(self.storage(), self.manifest, chunk)
     }
 
@@ -1261,7 +1260,6 @@ impl ManagedCatalog {
                             return Err(CatalogError::OwnerFenced);
                         }
                         let location = source.binding_location();
-                        #[cfg(test)]
                         if let Some(member) = location.paged_member_at(&tr, binding).await? {
                             let ResolvedPath::File {
                                 id,
@@ -1422,7 +1420,6 @@ async fn install_global_binding_at(
 pub(in crate::managed_catalog) enum DeferredLayoutAction {
     Stage,
     Require,
-    #[cfg(test)]
     CheckStage,
 }
 
@@ -1464,7 +1461,6 @@ pub(in crate::managed_catalog) async fn deferred_layout_at(
     match (saved_binding?.as_deref(), saved_required?.as_deref()) {
         (Some(raw), Some(mark))
             if !object.items.is_empty() && raw == binding_bytes && mark == required_bytes => {}
-        #[cfg(test)]
         (None, None) if matches!(action, DeferredLayoutAction::CheckStage) => {
             if !object.items.is_empty() {
                 return Err(CatalogError::Corrupt("实验分页目录要求原布局尚未物化"));
@@ -1484,8 +1480,8 @@ pub(in crate::managed_catalog) async fn deferred_layout_at(
     Ok(binding)
 }
 
-#[cfg(all(test, feature = "fdb"))]
-pub(in crate::managed_catalog) fn fixture_deferred_layout_rows(
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) fn deferred_layout_rows(
     source: &reservation::DeferredBodySource,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let (binding, layout) = CopyLayoutBinding::from_deferred(source)?;

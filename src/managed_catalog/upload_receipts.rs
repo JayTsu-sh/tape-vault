@@ -109,8 +109,7 @@ pub(super) struct Preparation {
 }
 
 impl Preparation {
-    #[cfg(test)]
-    pub(super) fn fixture_rows(self) -> Vec<(Vec<u8>, Vec<u8>)> {
+    pub(super) fn captured_rows(self) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut rows = Vec::new();
         if let Some(inline) = self.inline {
             rows.push((inline_key(&self.key), inline));
@@ -297,7 +296,6 @@ impl ManagedCatalog {
         let Some(terminal) = tr.get(&terminal_key, false).await? else {
             return Ok(UploadReceiptOutcome::Unconfirmed);
         };
-        #[cfg(test)]
         if let Some(reference) = target_reference::paged_result(&terminal_key, &terminal)? {
             let Some(member) =
                 reservation::directory_overlay::typed::read_member_at(&tr, reference).await?

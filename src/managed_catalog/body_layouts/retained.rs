@@ -4,7 +4,7 @@ use super::*;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::managed_catalog) enum BindingLocation {
     Ordinary,
-    #[cfg(test)]
+
     Paged(target_reference::PagedTargetReference),
     Retained {
         snapshot: Arc<CopyReadSnapshot>,
@@ -16,7 +16,7 @@ impl BindingLocation {
     pub(super) fn key(&self, binding: &CopyLayoutBinding) -> Result<Vec<u8>> {
         Ok(match self {
             Self::Ordinary => binding_key(binding.namespace, binding.file, binding.copy),
-            #[cfg(test)]
+
             Self::Paged(_) => {
                 return Err(CatalogError::Invalid("分页正文布局位置不允许现行键写入"));
             }
@@ -31,7 +31,7 @@ impl BindingLocation {
             }
         })
     }
-    #[cfg(test)]
+
     pub(super) async fn paged_member_at(
         &self,
         tr: &Transaction,
@@ -47,7 +47,6 @@ impl BindingLocation {
         Ok(None)
     }
     pub(super) async fn require_at(&self, tr: &Transaction) -> Result<()> {
-        #[cfg(test)]
         if let Self::Paged(reference) = self {
             reservation::directory_overlay::typed::read_member_at(tr, *reference)
                 .await?
@@ -74,7 +73,6 @@ impl BindingLocation {
         tr: &Transaction,
         binding: &CopyLayoutBinding,
     ) -> Result<Option<CopyLayoutBinding>> {
-        #[cfg(test)]
         if let Some(member) = self.paged_member_at(tr, binding).await? {
             return Ok(Some(member.binding));
         }
@@ -83,7 +81,7 @@ impl BindingLocation {
         let ordinary = binding_at(tr, binding.namespace, binding.file, binding.copy).await?;
         match self {
             Self::Ordinary | Self::Retained { scoped: false, .. } => Ok(ordinary),
-            #[cfg(test)]
+
             Self::Paged(_) => unreachable!("typed selection handled above"),
             Self::Retained {
                 authority,

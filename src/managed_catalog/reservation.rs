@@ -12,11 +12,11 @@ pub(crate) use body_admission::BodyAppendAdmission;
 #[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use body_admission::MAX_PAGED_GROUP_FILES;
 use body_admission::VerifiedBodyAppend;
-#[cfg(all(test, feature = "fdb"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use body_admission::directory_overlay;
 #[cfg(feature = "fdb")]
 pub(crate) use body_admission::shared_records;
-#[cfg(all(test, feature = "fdb"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use body_admission::with_typed_history_read_scope;
 #[cfg(feature = "fdb")]
 pub(crate) use body_admission::{
@@ -25,8 +25,8 @@ pub(crate) use body_admission::{
 };
 #[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use body_admission::{
-    DeferredBodySource, confirmed_deferred_member_at, confirmed_deferred_receipt_at,
-    deferred_body_source_at,
+    DeferredBodyResolution, DeferredBodySource, classify_deferred_body_source_at,
+    confirmed_deferred_member_at, confirmed_deferred_receipt_at, deferred_body_source_at,
 };
 #[cfg(feature = "fdb")]
 pub(crate) use body_admission::{MAX_DEFERRED_GROUP_BYTES, MAX_DEFERRED_GROUP_FILES};
@@ -777,7 +777,6 @@ impl ManagedCatalog {
         let key = op_key(namespace, intent.request_epoch, intent.operation_id);
         let terminal = tr.get(&key, false).await?;
         if let Some(raw) = terminal.as_deref() {
-            #[cfg(test)]
             if let Some(reference) = target_reference::paged_result(&key, raw)? {
                 let member = directory_overlay::typed::read_member_at(tr, reference).await?;
                 let result = member.map(|member| {
@@ -876,6 +875,10 @@ impl ManagedCatalog {
     ) -> Result<()> {
         let expected = members.iter().collect::<Vec<_>>();
         body_admission::validate_ordered_group(&expected)?;
+        #[cfg(not(test))]
+        if members[0].is_paged_registration() {
+            return Err(CatalogError::Invalid("分页正文登记尚未启用"));
+        }
         let mut tr = self.db.create_trx()?;
         let mut retries = 0;
         loop {
@@ -923,6 +926,10 @@ impl ManagedCatalog {
         previous: &[BodyAppendAdmission],
         next: &BodyAppendAdmission,
     ) -> Result<PublishOutcome> {
+        #[cfg(not(test))]
+        if next.is_paged_registration() {
+            return Err(CatalogError::Invalid("分页正文登记尚未启用"));
+        }
         let mut expected = previous.iter().collect::<Vec<_>>();
         let tr = self.db.create_trx()?;
         // Failure to prove the existing open original group is fatal to the

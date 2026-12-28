@@ -8,6 +8,7 @@ const PLAN_DOMAIN: &[u8] = b"tape-rs/paged-body-registration/1";
 const BARRIER_DOMAIN: &[u8] = b"tape-rs/paged-body-barrier/1";
 const PAGE_BYTES: usize = 64 * 1024;
 const MAX_MEMBER_BYTES: usize = (1 << 20) + 2 * PAGE_BYTES;
+#[cfg(test)]
 const MAX_MEMBER_PAGES: usize = MAX_MEMBER_BYTES.div_ceil(PAGE_BYTES);
 const MANIFEST_BYTES: usize = 99;
 const DESCRIPTOR_BYTES: usize = 36;
@@ -23,24 +24,28 @@ fn barrier_key(leader: &ActiveFileIntent) -> Vec<u8> {
     super::super::record_key_for(leader, SUBTYPE)
 }
 
+#[cfg(test)]
 fn stage_prefix(leader: &ActiveFileIntent) -> Vec<u8> {
     let mut key = barrier_key(leader);
     key.push(b'p');
     key
 }
 
+#[cfg(test)]
 fn member_prefix(leader: &ActiveFileIntent, ordinal: usize) -> Vec<u8> {
     let mut key = stage_prefix(leader);
     key.extend_from_slice(&(ordinal as u16).to_be_bytes());
     key
 }
 
+#[cfg(test)]
 fn member_page_key(prefix: &[u8], page: usize) -> Vec<u8> {
     let mut key = prefix.to_vec();
     key.extend_from_slice(&(page as u16).to_be_bytes());
     key
 }
 
+#[cfg(test)]
 fn member_seal_key(leader: &ActiveFileIntent, ordinal: usize) -> Vec<u8> {
     let mut key = stage_prefix(leader);
     key.extend_from_slice(&u16::MAX.to_be_bytes());
@@ -59,12 +64,14 @@ fn sealed(domain: &[u8], key: &[u8], payload: &[u8]) -> Vec<u8> {
     raw
 }
 
+#[cfg(test)]
 #[derive(Clone)]
 struct MemberDescriptor {
     bytes: usize,
     seal: [u8; 32],
 }
 
+#[cfg(test)]
 impl MemberDescriptor {
     fn new(bytes: &[u8]) -> Result<Self> {
         if bytes.is_empty() || bytes.len() > MAX_MEMBER_BYTES {
@@ -85,12 +92,15 @@ impl MemberDescriptor {
 }
 
 struct Plan {
+    #[cfg(test)]
     raw: Vec<u8>,
     manifest: Vec<u8>,
+    #[cfg(test)]
     members: Vec<MemberDescriptor>,
 }
 
 impl Plan {
+    #[cfg(test)]
     fn new(leader: &ActiveFileIntent, manifest: &[u8], payloads: &[Vec<u8>]) -> Result<Self> {
         let mut payload = vec![1];
         payload.extend_from_slice(manifest);
@@ -124,6 +134,7 @@ impl Plan {
             return Err(invalid());
         }
         let mut total = 0usize;
+        #[cfg(test)]
         let mut members = Vec::with_capacity(count);
         for member in raw[header..].chunks_exact(DESCRIPTOR_BYTES) {
             let bytes = u32::from_be_bytes(member[..4].try_into().expect("fixed length")) as usize;
@@ -131,6 +142,7 @@ impl Plan {
                 return Err(invalid());
             }
             total = total.checked_add(bytes).ok_or_else(invalid)?;
+            #[cfg(test)]
             members.push(MemberDescriptor {
                 bytes,
                 seal: member[4..].try_into().expect("fixed seal"),
@@ -140,16 +152,20 @@ impl Plan {
             return Err(invalid());
         }
         Ok(Self {
+            #[cfg(test)]
             raw: raw.to_vec(),
             manifest,
+            #[cfg(test)]
             members,
         })
     }
 
+    #[cfg(test)]
     fn barrier(&self, leader: &ActiveFileIntent) -> Vec<u8> {
         sealed(BARRIER_DOMAIN, &barrier_key(leader), &self.raw)
     }
 
+    #[cfg(test)]
     async fn require_barrier_at(&self, tr: &Transaction, leader: &ActiveFileIntent) -> Result<()> {
         if tr.get(&barrier_key(leader), false).await?.as_deref()
             != Some(self.barrier(leader).as_slice())
@@ -159,6 +175,7 @@ impl Plan {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn require_guard_at(&self, tr: &Transaction, leader: &ActiveFileIntent) -> Result<()> {
         if tr.get(&guard_key(leader), false).await?.as_deref() != Some(self.raw.as_slice()) {
             return Err(CatalogError::Corrupt("分页正文原登记计划不同"));
@@ -166,6 +183,7 @@ impl Plan {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn require_pages_at(
         &self,
         tr: &Transaction,
@@ -182,6 +200,7 @@ impl Plan {
     }
 }
 
+#[cfg(test)]
 struct Member {
     evidence: DurableBodyEvidence,
     debt: IndexDebt,
@@ -189,6 +208,7 @@ struct Member {
     segment_seal: Option<[u8; 32]>,
 }
 
+#[cfg(test)]
 impl Member {
     fn encode(member: &PreparedDeferredMember) -> Result<Vec<u8>> {
         let proof = member.evidence.encode();
@@ -305,6 +325,7 @@ pub(super) async fn require_sealed_barrier_at(
     Ok(())
 }
 
+#[cfg(test)]
 fn set_retry_budget(tr: &Transaction) -> std::result::Result<(), foundationdb::FdbError> {
     use foundationdb::options::TransactionOption;
     tr.set_option(TransactionOption::Timeout(4000))?;
@@ -312,6 +333,7 @@ fn set_retry_budget(tr: &Transaction) -> std::result::Result<(), foundationdb::F
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) async fn stage(
     catalog: &ManagedCatalog,
     members: &[PreparedDeferredMember],
@@ -413,6 +435,7 @@ pub(super) async fn stage(
 
 /// Only called immediately following successful original physical persistence.
 /// A retry can persist the exact same observation, but cannot issue a CDB.
+#[cfg(test)]
 pub(super) async fn observe_barrier(
     catalog: &ManagedCatalog,
     members: &[PreparedDeferredMember],
@@ -469,6 +492,7 @@ pub(super) async fn observe_barrier(
     Ok(())
 }
 
+#[cfg(test)]
 pub(in super::super) async fn resume(
     catalog: &ManagedCatalog,
     leader: &ActiveFileIntent,
@@ -649,6 +673,7 @@ pub(in super::super) async fn resume(
     Ok(())
 }
 
+#[cfg(test)]
 impl ManagedCatalog {
     /// Construct a canonical legacy manifest for the exact original evidence.
     /// A version mismatch must fail even when every page checksum agrees.

@@ -1,8 +1,6 @@
-//! Isolated experiment: immutable new-file mutations under one visibility marker.
-//! Projected rows only exist in an uncommitted reader transaction. Typed
-//! test readers also discover the original group through existing locators.
-//! Post-marker layout materialization can install exact canonical layout rows;
-//! other canonical rows remain confined to the separate shadow experiment.
+//! Immutable new-file directory pages under one original visibility marker.
+//! Typed readers authenticate the complete group through its original locators.
+//! The isolated discarded projection and its mutation hooks are test-only.
 use super::*;
 mod materialization;
 pub(in crate::managed_catalog) mod typed;
@@ -10,14 +8,17 @@ type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// An untyped RYW fixture puts ordinary rows in a transaction that it never
 /// commits. No actual canonical source may use that live-original exception.
+#[cfg(test)]
 struct ProjectionAuthority {
     transaction: usize,
     members: Vec<ActiveFileIntent>,
 }
+#[cfg(test)]
 tokio::task_local! {
     static PROJECTION: ProjectionAuthority;
 }
 
+#[cfg(test)]
 pub(in crate::managed_catalog) fn require_projected_member(
     tr: &Transaction,
     original: &ActiveFileIntent,
@@ -34,6 +35,7 @@ pub(in crate::managed_catalog) fn require_projected_member(
     Err(CatalogError::Incomplete)
 }
 
+#[cfg(test)]
 async fn projected_read<T>(
     tr: &Transaction,
     members: &[(DurableBodyEvidence, IndexDebt)],
@@ -51,10 +53,12 @@ async fn projected_read<T>(
 
 // Measure the actual proof entry points only in the scoped test snapshot.
 // Independent test tasks cannot contribute to another snapshot's counts.
+#[cfg(test)]
 tokio::task_local! {
     static VALIDATION_COUNTS: std::cell::Cell<[usize; 2]>;
 }
 
+#[cfg(test)]
 fn count_snapshot_validation(index: usize) {
     let _ = VALIDATION_COUNTS.try_with(|counts| {
         let mut value = counts.get();
@@ -63,14 +67,17 @@ fn count_snapshot_validation(index: usize) {
     });
 }
 
+#[cfg(test)]
 pub(super) fn count_group_load() {
     count_snapshot_validation(0);
 }
 
+#[cfg(test)]
 pub(in crate::managed_catalog) fn count_member_validation() {
     count_snapshot_validation(1);
 }
 
+#[cfg(test)]
 pub(in crate::managed_catalog) async fn measure_snapshot<T>(
     future: impl std::future::Future<Output = T>,
 ) -> (T, [usize; 2]) {
@@ -234,6 +241,7 @@ impl Plan {
 /// Use the existing publication checks, including original claims, target
 /// baseline, current writer and immutable proof/digest/layout checks. Captured
 /// mutations are never applied to the transaction that validates the marker.
+#[cfg(test)]
 async fn prepare_at(
     tr: &Transaction,
     leader: &ActiveFileIntent,
@@ -295,6 +303,7 @@ async fn prepare_at(
     Ok(plan)
 }
 
+#[cfg(test)]
 impl ManagedCatalog {
     pub(in crate::managed_catalog) fn fixture_directory_original_claim_keys(
         &self,
@@ -460,6 +469,7 @@ impl ManagedCatalog {
 /// Authenticated only after all original projected rows have been installed.
 /// It refers to one exact RYW transaction, never another transaction at the
 /// same numeric read version. Only the read-only fixture receives this token.
+#[cfg(test)]
 pub(in crate::managed_catalog) struct VerifiedReadGroup<'tx> {
     transaction: &'tx Transaction,
     route: ActiveLibraryRoute,
@@ -467,6 +477,7 @@ pub(in crate::managed_catalog) struct VerifiedReadGroup<'tx> {
     positions: std::collections::BTreeMap<(u64, Uuid), usize>,
 }
 
+#[cfg(test)]
 impl<'tx> VerifiedReadGroup<'tx> {
     async fn verify(
         transaction: &'tx Transaction,
@@ -565,11 +576,13 @@ impl<'tx> VerifiedReadGroup<'tx> {
 /// Keep an exclusive borrow of the original transaction for the entire
 /// read phase. Only read methods are exposed; no raw transaction or group
 /// proof escapes, and the caller cannot mutate/reset it until this is dropped.
+#[cfg(test)]
 pub(in crate::managed_catalog) struct ProjectedRead<'tx> {
     transaction: &'tx Transaction,
     group: Option<VerifiedReadGroup<'tx>>,
 }
 
+#[cfg(test)]
 impl ProjectedRead<'_> {
     async fn read<T>(&self, future: impl std::future::Future<Output = T>) -> T {
         if let Some(group) = &self.group {
@@ -654,6 +667,7 @@ impl ProjectedRead<'_> {
 /// Only the isolated snapshot resolver calls this. Its transaction is never
 /// committed. Both the marker and its entire immutable bounded page chain
 /// are selected at that transaction's read version.
+#[cfg(test)]
 pub(in crate::managed_catalog) async fn project_at<'tx>(
     tr: &'tx mut Transaction,
     leader: &ActiveFileIntent,

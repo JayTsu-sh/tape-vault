@@ -272,7 +272,6 @@ async fn require_read_plan_binding_at(
     location: &BindingLocation,
 ) -> Result<()> {
     require_namespace(tr, binding.namespace).await?;
-    #[cfg(test)]
     if let Some(_member) = location.paged_member_at(tr, binding).await? {
         return Ok(());
     }
@@ -305,7 +304,6 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        #[cfg(test)]
                         if let Some(member) = location.paged_member_at(&tr, binding).await? {
                             if manifest.chunks != 1 {
                                 return Err(CatalogError::Corrupt("分页正文布局不是单分片"));
@@ -402,10 +400,7 @@ impl ManagedCatalog {
                 "正文读取计划要求空的私有匿名文件".into(),
             ));
         }
-        #[cfg(test)]
         let paged = matches!(location, BindingLocation::Paged(_));
-        #[cfg(not(test))]
-        let paged = false;
         let inline_chunk = if (file.is_none()
             && manifest.chunks == 1
             && matches!(location, BindingLocation::Ordinary))

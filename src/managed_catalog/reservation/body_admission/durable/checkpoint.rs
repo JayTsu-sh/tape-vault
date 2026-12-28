@@ -166,7 +166,6 @@ fn encode(
     } else {
         0
     };
-    #[cfg(test)]
     let version = if evidence.admission.paged_visibility {
         if version != 2
             || members
@@ -213,7 +212,6 @@ fn committed(identity: ActiveIndexIdentity) -> CommittedIndexConstruct {
 }
 
 fn valid_plan_encoding(raw: &[u8]) -> bool {
-    #[cfg(test)]
     if raw.len() == 267 && raw.get(32) == Some(&typed_checkpoint::VERSION) {
         return true;
     }
@@ -542,6 +540,13 @@ impl ManagedCatalog {
         let (members, _) = checkpoint_common::load_at(&tr, intent)
             .await?
             .ok_or(CatalogError::Incomplete)?;
+        #[cfg(not(test))]
+        if members
+            .iter()
+            .any(|(proof, _)| proof.admission.paged_registration)
+        {
+            return Err(CatalogError::Incomplete);
+        }
         require_at(&tr, &members, route, writer_epoch, reservation).await?;
         tr.get(&key_for(&members[0].0.admission.original), false)
             .await?
@@ -563,7 +568,6 @@ async fn read_history_plan_at(
     );
     let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
     let full = raw.get(32).is_some_and(|version| matches!(version, 2 | 5));
-    #[cfg(test)]
     let full = full || raw.get(32) == Some(&typed_checkpoint::VERSION);
     if !valid_plan_encoding(&raw)
         || history.index.incremental != matches!(raw[32], 3 | 6)
@@ -591,7 +595,6 @@ pub(in crate::managed_catalog) async fn require_history_plan_at(
         return Ok(());
     }
     let raw = read_history_plan_at(tr, history).await?;
-    #[cfg(test)]
     typed_checkpoint::require_optional_history_at(tr, &raw, history).await?;
     let _ = raw;
     Ok(())
@@ -603,7 +606,6 @@ pub(super) async fn require_history_group_at(
     members: &[(DurableBodyEvidence, IndexDebt)],
 ) -> Result<()> {
     let raw = read_history_plan_at(tr, history).await?;
-    #[cfg(test)]
     if members
         .first()
         .is_some_and(|(proof, _)| proof.admission.paged_visibility)
@@ -1034,6 +1036,13 @@ impl ManagedCatalog {
                     reason: interrupted::inspect(self, &pending, reservation, device)?,
                 });
             };
+            #[cfg(not(test))]
+            if members
+                .iter()
+                .any(|(proof, _)| proof.admission.paged_registration)
+            {
+                return Err(catalog(CatalogError::Incomplete));
+            }
             if let Some(pending) =
                 interrupted::load_following_at(&tr, &members, route, writer_epoch, reservation)
                     .await
@@ -1389,5 +1398,4 @@ impl ManagedCatalog {
     }
 }
 
-#[cfg(test)]
 mod typed_checkpoint;

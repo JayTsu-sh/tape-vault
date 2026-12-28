@@ -4,15 +4,19 @@
 use super::*;
 
 const MATERIALIZED_SUBTYPE: u8 = 25;
+#[cfg(test)]
 const PROGRESS_DOMAIN: &[u8] = b"tape-rs/deferred-directory-materialized-member/1";
+#[cfg(test)]
 const COMPLETE_DOMAIN: &[u8] = b"tape-rs/deferred-directory-materialized-group/1";
 
 fn prefix(leader: &ActiveFileIntent) -> Vec<u8> {
     super::super::super::record_key_for(leader, MATERIALIZED_SUBTYPE)
 }
+#[cfg(test)]
 fn progress_prefix(leader: &ActiveFileIntent) -> Vec<u8> {
     [prefix(leader).as_slice(), b"p"].concat()
 }
+#[cfg(test)]
 fn progress_key(leader: &ActiveFileIntent, ordinal: usize) -> Vec<u8> {
     [
         progress_prefix(leader).as_slice(),
@@ -20,9 +24,11 @@ fn progress_key(leader: &ActiveFileIntent, ordinal: usize) -> Vec<u8> {
     ]
     .concat()
 }
+#[cfg(test)]
 fn rows_prefix(leader: &ActiveFileIntent) -> Vec<u8> {
     [prefix(leader).as_slice(), b"r"].concat()
 }
+#[cfg(test)]
 fn member_prefix(leader: &ActiveFileIntent, ordinal: usize) -> Vec<u8> {
     [
         rows_prefix(leader).as_slice(),
@@ -30,9 +36,11 @@ fn member_prefix(leader: &ActiveFileIntent, ordinal: usize) -> Vec<u8> {
     ]
     .concat()
 }
+#[cfg(test)]
 fn complete_key(leader: &ActiveFileIntent) -> Vec<u8> {
     [prefix(leader).as_slice(), b"m"].concat()
 }
+#[cfg(test)]
 fn progress_value(leader: &ActiveFileIntent, ordinal: usize, root: &[u8], page: &[u8]) -> Vec<u8> {
     let payload = [
         Sha256::digest(root).as_slice(),
@@ -41,10 +49,12 @@ fn progress_value(leader: &ActiveFileIntent, ordinal: usize, root: &[u8], page: 
     .concat();
     seal(PROGRESS_DOMAIN, &progress_key(leader, ordinal), &payload)
 }
+#[cfg(test)]
 fn complete_value(leader: &ActiveFileIntent, root: &[u8]) -> Vec<u8> {
     seal(COMPLETE_DOMAIN, &complete_key(leader), root)
 }
 
+#[cfg(test)]
 async fn require_marker_at(tr: &Transaction, leader: &ActiveFileIntent, plan: &Plan) -> Result<()> {
     if tr.get(&marker_key(leader), false).await?.as_deref() != Some(plan.marker(leader).as_slice())
     {
@@ -53,6 +63,7 @@ async fn require_marker_at(tr: &Transaction, leader: &ActiveFileIntent, plan: &P
     Ok(())
 }
 
+#[cfg(test)]
 async fn progress_at(tr: &Transaction, leader: &ActiveFileIntent, plan: &Plan) -> Result<usize> {
     let rows = read_page(
         tr,
@@ -78,6 +89,7 @@ async fn progress_at(tr: &Transaction, leader: &ActiveFileIntent, plan: &Plan) -
 /// Recheck every durable shadow member at the same read version as the
 /// next progress commit. A previous iteration's successful replay cannot
 /// authorize advancement after an intervening row change.
+#[cfg(test)]
 async fn require_shadow_prefix_at(
     tr: &Transaction,
     leader: &ActiveFileIntent,
@@ -100,6 +112,7 @@ async fn require_shadow_prefix_at(
 
 /// Recover complete canonical key/value copies and authenticate every original
 /// member page and progress row. The range is confined to this original group.
+#[cfg(test)]
 async fn materialized_plan_at(
     tr: &Transaction,
     leader: &ActiveFileIntent,
@@ -161,6 +174,7 @@ async fn materialized_plan_at(
 
 /// A completed marker is immutable. Until this exact state, readers select
 /// the staged pages regardless of how many shadow members are materialized.
+#[cfg(test)]
 pub(super) async fn completed_at(
     tr: &Transaction,
     leader: &ActiveFileIntent,
@@ -191,6 +205,7 @@ pub(super) async fn require_no_orphan_at(
     Ok(())
 }
 
+#[cfg(test)]
 async fn prepare_finish_at(
     tr: &Transaction,
     leader: &ActiveFileIntent,
@@ -228,6 +243,7 @@ async fn prepare_finish_at(
     Ok(())
 }
 
+#[cfg(test)]
 impl ManagedCatalog {
     pub(in crate::managed_catalog) async fn fixture_directory_materialization_state(
         &self,

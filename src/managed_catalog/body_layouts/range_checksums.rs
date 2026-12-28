@@ -526,31 +526,23 @@ pub(in crate::managed_catalog) fn range_key(
 
 async fn require_current(tr: &Transaction, binding: &CopyLayoutBinding) -> Result<bool> {
     require_namespace(tr, binding.namespace).await?;
-    let published = lookup::published_file_receipt_at(tr, binding.namespace, binding.file).await;
-    #[cfg(test)]
-    if matches!(&published, Err(CatalogError::Incomplete)) {
-        if let Some(reference) = reservation::directory_overlay::typed::file_reference_at(
-            tr,
-            binding.namespace,
-            binding.file,
-        )
-        .await?
-        {
-            reservation::directory_overlay::typed::require_binding_at(tr, reference, binding)
-                .await?;
+    let head = match lookup::published_file_at(tr, binding.namespace, binding.file).await? {
+        Some(lookup::PublishedFile::S4(_, receipt)) => lookup::candidate_head(&receipt)?,
+        Some(lookup::PublishedFile::Paged(member)) => {
+            if member.binding != *binding {
+                return Err(CatalogError::Corrupt("分页正文读取原绑定不同"));
+            }
             return Ok(true);
         }
-    }
-    let head = if let Some((_, receipt, _)) = published? {
-        lookup::candidate_head(&receipt)?
-    } else {
-        let Some(raw) = tr
-            .get(&head_key(binding.namespace, binding.file), false)
-            .await?
-        else {
-            return Ok(false);
-        };
-        decode_head(&raw)?
+        None => {
+            let Some(raw) = tr
+                .get(&head_key(binding.namespace, binding.file), false)
+                .await?
+            else {
+                return Ok(false);
+            };
+            decode_head(&raw)?
+        }
     };
     let current = head.version == binding.version
         && head.copy_id == binding.copy
@@ -668,7 +660,6 @@ impl ManagedCatalog {
     ) -> Result<()> {
         let tr = self.db.create_trx()?;
         let binding = binding_at(&tr, namespace, file, head.copy_id).await?;
-        #[cfg(test)]
         if binding.is_none() {
             if let Some(reference) =
                 reservation::directory_overlay::typed::file_reference_at(&tr, namespace, file)

@@ -315,7 +315,6 @@ impl ActiveReadSource {
         catalog: &ManagedCatalog,
         maximum_bytes: u64,
     ) -> Result<Option<BodyLayout<'static>>> {
-        #[cfg(test)]
         if let (body_layouts::BindingLocation::Paged(reference), Some(binding)) =
             (&self.location, &self.layout)
         {
@@ -572,7 +571,22 @@ pub(super) async fn deferred_serving_source_at(
     reservation::DeferredBodySource,
     Option<crate::ltfs::recovery::IndexSourceIdentity>,
 )> {
-    deferred_serving_source_with_scan_at(tr, namespace, file, copy_id, copy, None).await
+    match deferred_serving_source_with_scan_at(tr, namespace, file, copy_id, copy, None).await? {
+        DeferredServingSource::Canonical(source) => Ok(source),
+        DeferredServingSource::LivePaged => Err(CatalogError::Incomplete),
+    }
+}
+
+#[cfg(feature = "fdb")]
+enum DeferredServingSource {
+    Canonical(
+        (
+            VolumePlacement,
+            reservation::DeferredBodySource,
+            Option<crate::ltfs::recovery::IndexSourceIdentity>,
+        ),
+    ),
+    LivePaged,
 }
 
 #[cfg(feature = "fdb")]
@@ -583,19 +597,26 @@ async fn deferred_serving_source_with_scan_at(
     copy_id: Uuid,
     copy: &PhysicalCopy,
     queued: Option<&QueuedVolumeScan<'_>>,
-) -> Result<(
-    VolumePlacement,
-    reservation::DeferredBodySource,
-    Option<crate::ltfs::recovery::IndexSourceIdentity>,
-)> {
+) -> Result<DeferredServingSource> {
     let (ready, placement, deferred) = tokio::join!(
         ready_scan_for_copy_at(tr, copy, queued),
         control::verified_placement(tr, copy.volume_id),
-        reservation::deferred_body_source_at(tr, namespace, file, copy_id, copy),
+        reservation::classify_deferred_body_source_at(tr, namespace, file, copy_id, copy),
     );
     let (scan, serial) = ready?;
     let placement = placement?.ok_or(CatalogError::Incomplete)?;
-    let deferred = deferred?;
+    let deferred = match deferred? {
+        reservation::DeferredBodyResolution::Canonical(source) => source,
+        reservation::DeferredBodyResolution::LivePaged => {
+            if placement.namespace != namespace
+                || placement.library_serial != serial
+                || copy.volume_scan_id != scan.id
+            {
+                return Err(CatalogError::Corrupt("分页正文原卷与扫描不同"));
+            }
+            return Ok(DeferredServingSource::LivePaged);
+        }
+    };
     if placement.namespace != namespace
         || placement.library_serial != serial
         || deferred.receipt.library_serial != serial
@@ -657,14 +678,16 @@ async fn deferred_serving_source_with_scan_at(
     {
         return Err(CatalogError::Corrupt("延迟正文原发布 inode 或卷倒排不同"));
     }
-    Ok((placement, deferred, baseline))
+    Ok(DeferredServingSource::Canonical((
+        placement, deferred, baseline,
+    )))
 }
 
-/// The typed directory experiment proves canonical member bytes independently.
+/// The typed directory proves canonical member bytes independently.
 /// Verify the same physical baseline and placement as an ordinary deferred
 /// source without requiring unpublished canonical inode and reverse rows.
-#[cfg(all(test, feature = "fdb"))]
-pub(super) async fn fixture_verify_paged_body_source_at(
+#[cfg(feature = "fdb")]
+pub(super) async fn verify_deferred_body_baseline_at(
     tr: &Transaction,
     source: &reservation::DeferredBodySource,
 ) -> Result<(
@@ -1657,22 +1680,66 @@ pub(super) async fn published_receipt_at(
     Ok(Some((receipt, placement)))
 }
 
+/// A file locator selects either the existing S4 receipt or an exact typed
+/// original member. Never manufacture an S4 generation for a live v9 file.
+pub(super) enum PublishedFile {
+    S4(active_batch::TargetLocator, CommitReceipt),
+    Paged(Box<reservation::directory_overlay::typed::ReadMember>),
+}
+
+pub(super) async fn published_file_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    file_id: Uuid,
+) -> Result<Option<PublishedFile>> {
+    let Some(reference) = published_file_reference_at(tr, namespace, file_id).await? else {
+        return Ok(None);
+    };
+    match reference {
+        target_reference::TargetReference::S4(locator) => {
+            Ok(published_receipt_at(tr, namespace, locator)
+                .await?
+                .map(|(receipt, _)| PublishedFile::S4(locator, receipt)))
+        }
+        target_reference::TargetReference::Paged(reference) => Ok(
+            reservation::directory_overlay::typed::read_member_at(tr, reference)
+                .await?
+                .map(|member| PublishedFile::Paged(Box::new(member))),
+        ),
+    }
+}
+
+/// Operations that require the legacy S4 physical publication remain gated
+/// until a live typed original has completed its own canonical settlement.
 pub(super) async fn published_file_receipt_at(
     tr: &Transaction,
     namespace: Uuid,
     file_id: Uuid,
 ) -> Result<Option<(active_batch::TargetLocator, CommitReceipt, VolumePlacement)>> {
+    let Some(reference) = published_file_reference_at(tr, namespace, file_id).await? else {
+        return Ok(None);
+    };
+    let locator = reference.require_s4()?;
+    Ok(published_receipt_at(tr, namespace, locator)
+        .await?
+        .map(|(receipt, placement)| (locator, receipt, placement)))
+}
+
+async fn published_file_reference_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    file_id: Uuid,
+) -> Result<Option<target_reference::TargetReference>> {
     let key = active_batch::file_claim_key_for(namespace, file_id);
     let Some(raw) = tr.get(&key, true).await? else {
         return Ok(None);
     };
-    let locator = target_reference::TargetReference::file(&key, &raw)?.require_s4()?;
-    if locator.file_id != file_id {
+    let reference = target_reference::TargetReference::file(&key, &raw)?;
+    if matches!(reference, target_reference::TargetReference::S4(locator) if locator.file_id != file_id)
+    {
         return Err(CatalogError::Corrupt("活动 inode 定位记录不一致"));
     }
-    Ok(published_receipt_at(tr, namespace, locator)
-        .await?
-        .map(|(receipt, placement)| (locator, receipt, placement)))
+    Ok(Some(reference))
 }
 
 pub(super) fn candidate_head(receipt: &CommitReceipt) -> Result<FileHead> {
@@ -1715,7 +1782,6 @@ pub(super) async fn published_child_id_at(
         return Ok(None);
     };
     let reference = target_reference::TargetReference::path(&key, &raw)?;
-    #[cfg(test)]
     if let target_reference::TargetReference::Paged(reference) = reference {
         return Ok(
             reservation::directory_overlay::typed::read_member_at(tr, reference)
@@ -1745,7 +1811,6 @@ async fn published_target_at(
         return Ok(None);
     };
     let reference = target_reference::TargetReference::path(&key, &raw)?;
-    #[cfg(test)]
     if let target_reference::TargetReference::Paged(reference) = reference {
         return Ok(
             reservation::directory_overlay::typed::read_member_at(tr, reference)
@@ -1810,7 +1875,6 @@ pub(super) async fn list_active_children_at(
     let mut items = Vec::with_capacity(limit);
     let mut last_suffix = None;
     let mut published = HashMap::new();
-    #[cfg(test)]
     let mut paged = HashMap::new();
     while (base_pos < base.items.len() || target_pos < targets.items.len()) && processed < limit {
         let base_suffix = base
@@ -1843,7 +1907,6 @@ pub(super) async fn list_active_children_at(
             None
         };
         let mut id = base_id;
-        #[cfg(test)]
         let target = if let Some(target_reference::TargetReference::Paged(reference)) = target {
             let key = reference.leader();
             let group = match paged.entry(key) {
@@ -1941,6 +2004,7 @@ pub(super) async fn list_active_volume_copies_at(
     let mut processed = 0;
     let mut items = Vec::with_capacity(limit);
     let mut last_suffix = None;
+    let mut paged = HashMap::new();
     while (base_pos < base.items.len() || target_pos < targets.items.len()) && processed < limit {
         let base_suffix = base
             .items
@@ -1977,21 +2041,61 @@ pub(super) async fn list_active_volume_copies_at(
         }
         if target_suffix == Some(suffix) {
             let (key, raw) = &targets.items[target_pos];
-            let locator = target_reference::TargetReference::reverse(key, raw, volume, file_id)?
-                .require_s4()?;
-            if let Some((receipt, _)) = published_receipt_at(tr, namespace, locator).await? {
-                if receipt.copy_id != copy_id || receipt.namespace != namespace {
-                    return Err(CatalogError::Corrupt("已发布卷反向索引与请求不一致"));
+            let reference = target_reference::TargetReference::reverse(key, raw, volume, file_id)?;
+            match reference {
+                target_reference::TargetReference::S4(locator) => {
+                    if let Some((receipt, _)) = published_receipt_at(tr, namespace, locator).await?
+                    {
+                        if receipt.copy_id != copy_id || receipt.namespace != namespace {
+                            return Err(CatalogError::Corrupt("已发布卷反向索引与请求不一致"));
+                        }
+                        if base_suffix == Some(suffix) {
+                            return Err(CatalogError::Corrupt("已发布卷副本与导入基线重复"));
+                        }
+                        items.push(VolumeCopy {
+                            namespace,
+                            file_id,
+                            copy_id,
+                            version: candidate_head(&receipt)?.version,
+                        });
+                    }
                 }
-                if base_suffix == Some(suffix) {
-                    return Err(CatalogError::Corrupt("已发布卷副本与导入基线重复"));
+                target_reference::TargetReference::Paged(reference) => {
+                    let group = match paged.entry(reference.leader()) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+                            reservation::directory_overlay::typed::read_group_at(tr, reference)
+                                .await?,
+                        ),
+                    };
+                    if let Some(member) = group.member(tr, reference)? {
+                        let ResolvedPath::File {
+                            id,
+                            head,
+                            copy,
+                            placement,
+                            ..
+                        } = &member.metadata
+                        else {
+                            return Err(CatalogError::Corrupt("分页卷倒排成员不是文件"));
+                        };
+                        if *id != file_id
+                            || head.copy_id != copy_id
+                            || placement.namespace != namespace
+                            || copy.volume_id != volume
+                            || copy.volume_scan_id != scan.id
+                            || base_suffix == Some(suffix)
+                        {
+                            return Err(CatalogError::Corrupt("分页卷倒排与原成员不同或重复"));
+                        }
+                        items.push(VolumeCopy {
+                            namespace,
+                            file_id,
+                            copy_id,
+                            version: head.version,
+                        });
+                    }
                 }
-                items.push(VolumeCopy {
-                    namespace,
-                    file_id,
-                    copy_id,
-                    version: candidate_head(&receipt)?.version,
-                });
             }
             target_pos += 1;
         }
@@ -2146,9 +2250,12 @@ async fn resolve_node_at(
     }
     #[cfg(feature = "fdb")]
     let placement = if matches!(copy.origin, CopyOrigin::DeferredBody { .. }) {
-        deferred_serving_source_with_scan_at(tr, namespace, id, head.copy_id, &copy, queued)
+        match deferred_serving_source_with_scan_at(tr, namespace, id, head.copy_id, &copy, queued)
             .await?
-            .0
+        {
+            DeferredServingSource::Canonical((placement, _, _)) => placement,
+            DeferredServingSource::LivePaged => return Err(CatalogError::Incomplete),
+        }
     } else {
         require_serving_copy_with_scan_at(tr, namespace, &copy, queued).await?
     };
@@ -2229,7 +2336,7 @@ async fn read_source_core_at(
         if ledger.is_some() {
             return Err(CatalogError::Invalid("延迟正文欠账尚不支持保留账本读取"));
         }
-        let ordinary = deferred_serving_source_with_scan_at(
+        let source = deferred_serving_source_with_scan_at(
             tr,
             placement.namespace,
             id,
@@ -2237,37 +2344,40 @@ async fn read_source_core_at(
             copy,
             queued,
         )
-        .await;
-        #[cfg(test)]
-        if ordinary.is_err() {
-            if let Some(reference) = reservation::directory_overlay::typed::file_reference_at(
-                tr,
-                placement.namespace,
-                id,
-            )
-            .await?
-            {
-                let member = reservation::directory_overlay::typed::read_member_at(tr, reference)
-                    .await?
-                    .ok_or(CatalogError::Incomplete)?;
-                if member.metadata != resolved {
-                    return Err(CatalogError::Corrupt("分页正文读取与原选择不同"));
+        .await?;
+        let (actual_placement, deferred, baseline) = match source {
+            DeferredServingSource::Canonical(source) => source,
+            DeferredServingSource::LivePaged => {
+                if let Some(reference) = reservation::directory_overlay::typed::file_reference_at(
+                    tr,
+                    placement.namespace,
+                    id,
+                )
+                .await?
+                {
+                    let member =
+                        reservation::directory_overlay::typed::read_member_at(tr, reference)
+                            .await?
+                            .ok_or(CatalogError::Incomplete)?;
+                    if member.metadata != resolved {
+                        return Err(CatalogError::Corrupt("分页正文读取与原选择不同"));
+                    }
+                    let source = member.source_index();
+                    return Ok(ActiveReadSource {
+                        resolved,
+                        path: path.to_vec(),
+                        layout: Some(member.binding),
+                        marker_upgrade: false,
+                        snapshot: None,
+                        location: body_layouts::BindingLocation::Paged(reference),
+                        ledger: None,
+                        source,
+                        baseline: member.baseline,
+                    });
                 }
-                let source = member.source_index();
-                return Ok(ActiveReadSource {
-                    resolved,
-                    path: path.to_vec(),
-                    layout: Some(member.binding),
-                    marker_upgrade: false,
-                    snapshot: None,
-                    location: body_layouts::BindingLocation::Paged(reference),
-                    ledger: None,
-                    source,
-                    baseline: member.baseline,
-                });
+                return Err(CatalogError::Incomplete);
             }
-        }
-        let (actual_placement, deferred, baseline) = ordinary?;
+        };
         let binding = body_layouts::binding_at(tr, placement.namespace, id, head.copy_id)
             .await?
             .ok_or(CatalogError::Incomplete)?;

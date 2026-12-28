@@ -1,10 +1,14 @@
 //! Isolated v9 checkpoint: original typed visibility stays authoritative until
 //! one exact physical Full and bounded canonical settlement commit.
+#[cfg(test)]
 use super::super::super::shared_records::SharedCheckpointTransport;
 use super::debt::directory_overlay::typed;
 use super::*;
+#[cfg(test)]
 use crate::error::{Result as TapeResult, TapeError};
+#[cfg(test)]
 use crate::scsi::transport::ScsiTransport;
+#[cfg(test)]
 use crate::tape::commands::TapeDrive;
 
 pub(super) const VERSION: u8 = 8;
@@ -20,6 +24,7 @@ fn settled_key(intent: &ActiveFileIntent) -> Vec<u8> {
 fn bad() -> CatalogError {
     CatalogError::Corrupt("分页原检查点与目录封存不同")
 }
+#[cfg(test)]
 fn catalog(error: CatalogError) -> TapeError {
     TapeError::Catalog(error.to_string())
 }
@@ -73,6 +78,7 @@ fn settled_value(leader: &ActiveFileIntent, issue: &[u8], eod: u64, files: u64) 
     )
 }
 
+#[cfg(test)]
 async fn authority_at(
     tr: &Transaction,
     members: &[(DurableBodyEvidence, IndexDebt)],
@@ -126,6 +132,7 @@ async fn authority_at(
         .ok_or_else(bad)
 }
 
+#[cfg(test)]
 async fn original_at(
     tr: &Transaction,
     leader: &ActiveFileIntent,
@@ -285,6 +292,7 @@ pub(super) async fn require_optional_history_at(
     Ok(())
 }
 
+#[cfg(test)]
 async fn require_completed_typed_at(
     tr: &Transaction,
     members: &[(DurableBodyEvidence, IndexDebt)],
@@ -330,6 +338,7 @@ async fn require_completed_typed_at(
 
 /// Verify original physical body bytes after a sealed DP is already present.
 /// Never infer success from matching DP generation alone.
+#[cfg(test)]
 fn verify_body_after_checkpoint(
     members: &[(DurableBodyEvidence, IndexDebt)],
     volume: &LtfsVolume<'_>,
@@ -383,6 +392,7 @@ fn verify_body_after_checkpoint(
     device.check()
 }
 
+#[cfg(test)]
 impl ManagedCatalog {
     pub(in crate::managed_catalog) fn fixture_typed_checkpoint_history_keys(
         &self,

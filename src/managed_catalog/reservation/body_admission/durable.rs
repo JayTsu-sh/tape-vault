@@ -7,7 +7,7 @@ mod checkpoint;
 #[cfg(test)]
 pub(in crate::managed_catalog) use checkpoint::shared_ip_catchup_description_at;
 mod debt;
-#[cfg(all(test, feature = "fdb"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use debt::directory_overlay;
 mod range_resume;
 pub(in crate::managed_catalog) use range_resume::expired_range_record_keys_at;
@@ -665,18 +665,15 @@ async fn confirmed_group_at(
 // All members were checked at that transaction's fixed read version. Keep the
 // exact original evidence, including its receipt, to avoid accepting another
 // original group or an inherited copy on the strength of a cached identifier.
-#[cfg(test)]
 struct TypedHistoryReadScope {
     transaction: usize,
     verified: std::cell::RefCell<std::collections::BTreeSet<Vec<u8>>>,
 }
 
-#[cfg(test)]
 tokio::task_local! {
     static TYPED_HISTORY_READ_SCOPE: TypedHistoryReadScope;
 }
 
-#[cfg(test)]
 pub(in crate::managed_catalog) async fn with_typed_history_read_scope<'tx, T, F, Fut>(
     tr: &'tx mut Transaction,
     read: F,
@@ -692,7 +689,6 @@ where
     TYPED_HISTORY_READ_SCOPE.scope(scope, read(tr)).await
 }
 
-#[cfg(test)]
 async fn require_typed_history_source_at(
     tr: &Transaction,
     evidence: &DurableBodyEvidence,
@@ -724,6 +720,11 @@ async fn require_typed_history_source_at(
     Ok(())
 }
 
+pub(in crate::managed_catalog) enum DeferredBodyResolution {
+    Canonical(DeferredBodySource),
+    LivePaged,
+}
+
 pub(in crate::managed_catalog) async fn deferred_body_source_at(
     tr: &Transaction,
     namespace: Uuid,
@@ -731,6 +732,19 @@ pub(in crate::managed_catalog) async fn deferred_body_source_at(
     copy_id: Uuid,
     copy: &PhysicalCopy,
 ) -> Result<DeferredBodySource> {
+    match classify_deferred_body_source_at(tr, namespace, file, copy_id, copy).await? {
+        DeferredBodyResolution::Canonical(source) => Ok(source),
+        DeferredBodyResolution::LivePaged => Err(CatalogError::Incomplete),
+    }
+}
+
+pub(in crate::managed_catalog) async fn classify_deferred_body_source_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    file: Uuid,
+    copy_id: Uuid,
+    copy: &PhysicalCopy,
+) -> Result<DeferredBodyResolution> {
     let CopyOrigin::DeferredBody {
         request_epoch,
         operation,
@@ -745,7 +759,7 @@ pub(in crate::managed_catalog) async fn deferred_body_source_at(
     ))
     .await?
     {
-        return Ok(shared);
+        return Ok(DeferredBodyResolution::Canonical(shared));
     }
     let key = record_key_for_identity(namespace, copy.volume_id, request_epoch, operation, SUBTYPE);
     let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
@@ -771,20 +785,27 @@ pub(in crate::managed_catalog) async fn deferred_body_source_at(
     {
         return Err(CatalogError::Corrupt("延迟正文副本与原持久化证明不同"));
     }
-    source.require_publication_at(tr).await?;
-    #[cfg(test)]
-    if evidence.admission.paged_visibility {
-        // A typed v9 group cannot acquire an ordinary source through a
-        // prematurely installed DP1/copy. After atomic migration, authenticate
-        // its original historical group (including the bound directory root).
-        if matching_at(tr, &evidence.receipt).await?.is_some() {
-            // Only the explicitly scoped discarded RYW fixture can read
-            // live-original canonical rows. A public transaction cannot
-            // legitimize fabricated canonical records or missing locators.
-            debt::directory_overlay::require_projected_member(tr, &evidence.admission.original)?;
-        } else {
-            require_typed_history_source_at(tr, &evidence).await?;
+    let live_paged =
+        evidence.admission.paged_visibility && matching_at(tr, &evidence.receipt).await?.is_some();
+    if live_paged {
+        if copy_id != source.receipt.copy_id || copy.version != original.version {
+            return Err(CatalogError::Corrupt("未结清分页正文原副本身份不同"));
         }
+        // Ordinary DP1/copy rows cannot grant a live v9 source. Only the
+        // explicitly discarded RYW fixture may read those temporary rows.
+        #[cfg(test)]
+        let projected =
+            debt::directory_overlay::require_projected_member(tr, &evidence.admission.original)
+                .is_ok();
+        #[cfg(not(test))]
+        let projected = false;
+        if !projected {
+            return Ok(DeferredBodyResolution::LivePaged);
+        }
+    }
+    source.require_publication_at(tr).await?;
+    if evidence.admission.paged_visibility && !live_paged {
+        require_typed_history_source_at(tr, &evidence).await?;
     }
     if copy_id != source.receipt.copy_id {
         if copy.version <= original.version {
@@ -795,7 +816,7 @@ pub(in crate::managed_catalog) async fn deferred_body_source_at(
     } else if copy.version != original.version {
         return Err(CatalogError::Corrupt("延迟正文原副本版本不可变"));
     }
-    Ok(source)
+    Ok(DeferredBodyResolution::Canonical(source))
 }
 
 #[cfg(test)]

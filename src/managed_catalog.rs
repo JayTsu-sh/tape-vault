@@ -1136,7 +1136,7 @@ impl ManagedCatalog {
         let active = tr.get(&namespace_key(namespace), true).await?.as_deref()
             == Some(&[NamespaceState::Active as u8][..]);
         let published = if active {
-            lookup::published_file_receipt_at(&tr, namespace, id).await?
+            lookup::published_file_at(&tr, namespace, id).await?
         } else {
             None
         };
@@ -1151,16 +1151,32 @@ impl ManagedCatalog {
             }
             return Ok(None);
         }
-        if let Some((locator, receipt, _)) = published {
-            let attributes = active_batch::prepared_attributes_at(&tr, locator.batch_id, &receipt)
-                .await?
-                .ok_or(CatalogError::Corrupt("已发布活动 inode 缺少属性"))?;
+        if let Some(published) = published {
+            let (parent, name, attributes) = match published {
+                lookup::PublishedFile::S4(locator, receipt) => {
+                    let attributes =
+                        active_batch::prepared_attributes_at(&tr, locator.batch_id, &receipt)
+                            .await?
+                            .ok_or(CatalogError::Corrupt("已发布活动 inode 缺少属性"))?;
+                    (receipt.parent, receipt.name, attributes)
+                }
+                lookup::PublishedFile::Paged(member) => {
+                    let ResolvedPath::File {
+                        attributes: Some(attributes),
+                        ..
+                    } = member.metadata
+                    else {
+                        return Err(CatalogError::Corrupt("分页原 inode 缺少属性"));
+                    };
+                    (member.receipt.parent, member.receipt.name, attributes)
+                }
+            };
             drop(tr);
             return Ok(Some(Node {
                 kind: NodeKind::File,
                 directory_version: None,
-                parent: receipt.parent,
-                name: receipt.name,
+                parent,
+                name,
                 attributes: Some(self.hydrate_attributes(namespace, attributes).await?),
             }));
         }
@@ -1841,7 +1857,7 @@ impl ManagedCatalog {
         let active = tr.get(&namespace_key(namespace), true).await?.as_deref()
             == Some(&[NamespaceState::Active as u8][..]);
         let published = if active {
-            lookup::published_file_receipt_at(&tr, namespace, file_id).await?
+            lookup::published_file_at(&tr, namespace, file_id).await?
         } else {
             None
         };
@@ -1855,8 +1871,16 @@ impl ManagedCatalog {
             }
             return Ok(None);
         }
-        if let Some((_, receipt, _)) = published {
-            return lookup::candidate_head(&receipt).map(Some);
+        if let Some(published) = published {
+            return match published {
+                lookup::PublishedFile::S4(_, receipt) => lookup::candidate_head(&receipt).map(Some),
+                lookup::PublishedFile::Paged(member) => {
+                    let ResolvedPath::File { head, .. } = member.metadata else {
+                        return Err(CatalogError::Corrupt("分页原 inode 缺少文件 head"));
+                    };
+                    Ok(Some(head))
+                }
+            };
         }
         let value = tr.get(&head_key(namespace, file_id), true).await?;
         value.map(|bytes| decode_head(&bytes)).transpose()
@@ -1876,12 +1900,32 @@ impl ManagedCatalog {
         require_namespace_readable(&tr, namespace).await?;
         if tr.get(&namespace_key(namespace), true).await?.as_deref()
             == Some(&[NamespaceState::Active as u8][..])
-            && let Some((_, receipt, _)) =
-                lookup::published_file_receipt_at(&tr, namespace, file_id).await?
-            && receipt.copy_id == copy_id
+            && let Some(published) = lookup::published_file_at(&tr, namespace, file_id).await?
         {
-            let head = lookup::candidate_head(&receipt)?;
-            return Ok(Some(lookup::candidate_copy(&receipt, head.version)));
+            match published {
+                lookup::PublishedFile::S4(_, receipt) if receipt.copy_id == copy_id => {
+                    let head = lookup::candidate_head(&receipt)?;
+                    return Ok(Some(lookup::candidate_copy(&receipt, head.version)));
+                }
+                lookup::PublishedFile::Paged(member) => {
+                    let ResolvedPath::File { head, copy, .. } = member.metadata else {
+                        return Err(CatalogError::Corrupt("分页原 inode 缺少物理副本"));
+                    };
+                    if head.copy_id == copy_id {
+                        return Ok(Some(*copy));
+                    }
+                    // A live typed original admits only a new file.
+                    if tr
+                        .get(&copy_key(namespace, file_id, copy_id), true)
+                        .await?
+                        .is_some()
+                    {
+                        return Err(CatalogError::Corrupt("分页原新文件存在额外物理副本"));
+                    }
+                    return Ok(None);
+                }
+                _ => {}
+            }
         }
         let value = tr.get(&copy_key(namespace, file_id, copy_id), true).await?;
         let copy = match value.as_deref().map(decode_stored_copy).transpose()? {
@@ -1904,7 +1948,16 @@ impl ManagedCatalog {
             None => None,
         };
         if let Some(copy) = &copy {
-            lookup::require_serving_copy_at(&tr, namespace, copy).await?;
+            if matches!(copy.origin, CopyOrigin::DeferredBody { .. }) {
+                // This direct catalog reader must use the immutable original
+                // deferred source: its copy has no ordinary index generation.
+                let source =
+                    reservation::deferred_body_source_at(&tr, namespace, file_id, copy_id, copy)
+                        .await?;
+                lookup::verify_deferred_body_baseline_at(&tr, &source).await?;
+            } else {
+                lookup::require_serving_copy_at(&tr, namespace, copy).await?;
+            }
         }
         Ok(copy)
     }

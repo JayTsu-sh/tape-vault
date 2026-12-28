@@ -1,6 +1,6 @@
 //! Typed references in existing active target and original result indexes.
-//! Paged references are decoded but cannot authorize serving before the
-//! complete paged visibility and compatibility protocols are implemented.
+//! Paged references identify an exact original group and member. They
+//! authorize reads only after authenticating the original visibility marker.
 use super::*;
 
 const LOCATOR_VERSION: u8 = 2;
@@ -119,7 +119,6 @@ impl PagedTargetReference {
         Ok(reference)
     }
 
-    #[cfg(test)]
     pub(super) fn for_member(
         leader: &physical::ActiveFileIntent,
         original: &physical::ActiveFileIntent,
@@ -147,7 +146,6 @@ impl PagedTargetReference {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn leader(self) -> (Uuid, Uuid, u64, Uuid) {
         (
             self.namespace,
@@ -157,12 +155,10 @@ impl PagedTargetReference {
         )
     }
 
-    #[cfg(test)]
     pub(super) fn ordinal(self) -> usize {
         usize::from(self.ordinal)
     }
 
-    #[cfg(test)]
     pub(super) fn staged_rows(self, name: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         use sha2::{Digest, Sha256};
         let mut rows = Vec::new();
@@ -290,7 +286,6 @@ impl TargetReference {
     }
 }
 
-#[cfg(test)]
 pub(super) fn paged_result(key: &[u8], raw: &[u8]) -> Result<Option<PagedTargetReference>> {
     if raw.first() != Some(&TERMINAL_VERSION) {
         return Ok(None);
@@ -298,8 +293,8 @@ pub(super) fn paged_result(key: &[u8], raw: &[u8]) -> Result<Option<PagedTargetR
     PagedTargetReference::decode(key, raw, Purpose::Result).map(Some)
 }
 
-/// Existing legacy result parsers continue to reject new records. Public
-/// result retrieval recognizes a valid but unsupported reference explicitly.
+/// Legacy-only result parsers reject a typed reference. Typed consumers
+/// authenticate the complete original group before exposing its result.
 pub(super) fn require_legacy_result(key: &[u8], raw: &[u8]) -> Result<()> {
     if raw.first() == Some(&TERMINAL_VERSION) {
         PagedTargetReference::decode(key, raw, Purpose::Result)?;

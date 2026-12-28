@@ -10,11 +10,9 @@ const MAX_VALUE_BYTES: usize = 64 * 1024;
 const MAX_GROUP_DEBT_BYTES: usize = 4 << 20;
 
 pub(super) mod checkpoint_common;
-#[cfg(test)]
 pub(in crate::managed_catalog) mod directory_overlay;
 pub(super) mod frontier;
 mod paged_manifest;
-#[cfg(test)]
 pub(super) mod paged_registration;
 
 const LEGACY_GROUP_MANIFEST: u8 = 1;
@@ -185,7 +183,6 @@ impl DurableBodyEvidence {
 
 /// Build the same exact member page for experimental staging and public
 /// read verification. Ordinary publication keeps its existing row writes.
-#[cfg(test)]
 fn captured_member_rows(
     evidence: &DurableBodyEvidence,
     source: &DeferredBodySource,
@@ -209,8 +206,8 @@ fn captured_member_rows(
     };
     let mut reverse_value = copy.version.to_be_bytes().to_vec();
     reverse_value.extend_from_slice(&receipt_fingerprint(receipt));
-    let mut rows = body_layouts::fixture_deferred_layout_rows(source)?;
-    rows.extend(prepared.fixture_rows());
+    let mut rows = body_layouts::deferred_layout_rows(source)?;
+    rows.extend(prepared.captured_rows());
     rows.extend([
         (source.publication_key(), source.publication_value()?),
         (
@@ -1388,7 +1385,6 @@ async fn load_original_group_manifest_at<const CHECK_FRONTIER: bool>(
         AUTHORITATIVE_GROUP_MANIFEST => {
             manifest = paged_manifest::expand(&key, &manifest, &pages)?;
         }
-        #[cfg(test)]
         PAGED_REGISTRATION_MANIFEST => {
             paged_registration::require_sealed_barrier_at(tr, leader, &manifest).await?;
             manifest = paged_manifest::expand(&key, &manifest, &pages)?;
@@ -1464,7 +1460,6 @@ async fn load_original_group_manifest_at<const CHECK_FRONTIER: bool>(
         .iter()
         .map(|(evidence, debt)| (evidence, debt))
         .collect::<Vec<_>>();
-    #[cfg(test)]
     if group[0].0.admission.paged_registration != (version == PAGED_REGISTRATION_MANIFEST) {
         return Err(corrupt());
     }
@@ -2136,12 +2131,16 @@ impl ManagedCatalog {
         let first = members
             .first()
             .ok_or_else(|| catalog(CatalogError::Incomplete))?;
+        #[cfg(not(test))]
+        if format == DeferredManifestFormat::PagedRegistration
+            || members
+                .iter()
+                .any(|member| member.evidence.admission.paged_registration)
+        {
+            return Err(catalog(CatalogError::Invalid("分页正文登记尚未启用")));
+        }
         let reservation = first.evidence.admission.reservation;
         let result = async {
-            #[cfg(not(test))]
-            if format == DeferredManifestFormat::PagedRegistration {
-                return Err(catalog(CatalogError::Invalid("分页正文登记尚未启用")));
-            }
             #[cfg(not(test))]
             let paged = format == DeferredManifestFormat::AuthoritativePages;
             #[cfg(test)]
@@ -2422,6 +2421,14 @@ impl ManagedCatalog {
             crate::scsi::reservation::ReservationKey,
         )>,
     ) -> Result<Vec<PublishOutcome>> {
+        #[cfg(not(test))]
+        if members
+            .iter()
+            .any(|(proof, _)| proof.admission.paged_registration)
+        {
+            // Typed publication requires its own authenticated visibility marker.
+            return Err(CatalogError::Incomplete);
+        }
         let mut attrs = Vec::with_capacity(members.len());
         for (_, debt) in members {
             let value = NodeAttributes::from_file(&debt.file)?;

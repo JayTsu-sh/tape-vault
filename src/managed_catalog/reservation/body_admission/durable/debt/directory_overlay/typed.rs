@@ -1,4 +1,4 @@
-//! Test-only typed discovery and immutable layout materialization for a sealed group.
+//! Typed discovery and immutable layout verification for a sealed group.
 use super::*;
 use crate::managed_catalog::target_reference::PagedTargetReference;
 
@@ -115,6 +115,7 @@ fn expected_rows(
 
 /// Projection into a discarded read transaction must never overlay actual
 /// typed locators, even if the typed registration itself is missing.
+#[cfg(test)]
 pub(super) async fn require_no_locators_at(
     tr: &Transaction,
     leader: &ActiveFileIntent,
@@ -173,7 +174,7 @@ pub(super) async fn existing_at(
     let mut rows = expected_rows(leader, members, &staged)?;
     for (ordinal, (proof, debt)) in members[..layout_progress].iter().enumerate() {
         let source = DeferredBodySource::from_evidence(proof, debt)?;
-        rows[ordinal].extend(body_layouts::fixture_deferred_layout_rows(&source)?);
+        rows[ordinal].extend(body_layouts::deferred_layout_rows(&source)?);
     }
     let peers = rows.iter().flatten().collect::<Vec<_>>();
     for batch in peers.chunks(8) {
@@ -205,6 +206,7 @@ impl References {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn publish_at(&self, tr: &Transaction, leader: &ActiveFileIntent) {
         tr.set(
             &state_key(leader),
@@ -213,6 +215,7 @@ impl References {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn require_untyped_at(tr: &Transaction, leader: &ActiveFileIntent) -> Result<()> {
     if tr.get(&state_key(leader), false).await?.is_some()
         || !read_page(tr, &layout_prefix(leader), None, 1, false)
@@ -225,6 +228,7 @@ pub(super) async fn require_untyped_at(tr: &Transaction, leader: &ActiveFileInte
     Ok(())
 }
 
+#[cfg(test)]
 impl ManagedCatalog {
     /// Deliberate catalog corruption used by the public-source regression:
     /// make original canonical bytes visible without any physical settlement,
@@ -329,7 +333,7 @@ impl ManagedCatalog {
                         }
                         let (proof, debt) = &members[ordinal];
                         let source = DeferredBodySource::from_evidence(proof, debt)?;
-                        for (key, value) in body_layouts::fixture_deferred_layout_rows(&source)? {
+                        for (key, value) in body_layouts::deferred_layout_rows(&source)? {
                             tr.set(&key, &value);
                         }
                         tr.set(
@@ -550,7 +554,7 @@ async fn verify_member_at(
     {
         return Err(CatalogError::Corrupt("分页原尝试进入其他发布状态"));
     }
-    let (placement, baseline) = lookup::fixture_verify_paged_body_source_at(tr, &source).await?;
+    let (placement, baseline) = lookup::verify_deferred_body_baseline_at(tr, &source).await?;
     control::tape_import::require_app_pool_readable(tr, ns, placement.pool_id).await?;
     let attributes = NodeAttributes::from_file(&debt.file)?;
     if receipt.metadata_digest != Some(attributes.digest()) {
@@ -578,7 +582,7 @@ async fn verify_member_at(
     if encode_page(leader, ordinal, &rows)? != plan.pages[ordinal] {
         return Err(CatalogError::Corrupt("分页成员原始目录页内容不同"));
     }
-    let chunk_key = binding.fixture_chunk_key(0);
+    let chunk_key = binding.layout_chunk_key(0);
     let mut layout_chunk = None;
     for (key, captured) in &rows {
         let expected = references
@@ -752,6 +756,7 @@ pub(in crate::managed_catalog) async fn require_binding_at(
 
 /// Validate all original published members and their exact staged directory
 /// pages under the current writer before sealing a physical checkpoint.
+#[cfg(test)]
 pub(in crate::managed_catalog) async fn checkpoint_capture_at(
     tr: &Transaction,
     leader: &ActiveFileIntent,
@@ -769,6 +774,7 @@ pub(in crate::managed_catalog) async fn checkpoint_capture_at(
 
 /// Called only by the typed physical-settlement transaction. No per-member
 /// canonical directory publication or intermediate visibility version.
+#[cfg(test)]
 pub(in crate::managed_catalog) async fn checkpoint_migrate_at(
     tr: &Transaction,
     leader: &ActiveFileIntent,

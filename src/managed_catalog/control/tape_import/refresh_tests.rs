@@ -8559,6 +8559,54 @@ async fn run_body_execution(case: BodyCase) {
                         0
                     );
 
+                    let reader_binary = if matches!(
+                        case,
+                        BodyCase::PagedDirectoryPublicRefs | BodyCase::PagedDirectoryCheckpoint
+                    ) {
+                        std::env::var_os("V9_NORMAL_READER_BINARY")
+                    } else {
+                        None
+                    };
+                    let original_copy = reservation::receipt_stub(leader).copy_id;
+                    let original_attributes = NodeAttributes::from_file(
+                        volume
+                            .staged_index()
+                            .find_file(&leader.ltfs_path().unwrap())
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let original_attribute_bytes = original_attributes.bytes().unwrap().to_vec();
+                    let child = |phase: &str| {
+                        let Some(binary) = &reader_binary else {
+                            return;
+                        };
+                        let status = std::process::Command::new(binary)
+                            .args([
+                                "--ignored",
+                                "--exact",
+                                "normal_v9_isolated_reader",
+                                "--nocapture",
+                            ])
+                            .env(
+                                "V9_READER_REQUEST",
+                                serde_json::to_string(&leader.request()).unwrap(),
+                            )
+                            .env("V9_READER_PATH", serde_json::to_string(&paths[0]).unwrap())
+                            .env("V9_READER_ROOT", serde_json::to_string(&root_path).unwrap())
+                            .env("V9_READER_COUNT", member_count.to_string())
+                            .env("V9_READER_PHASE", phase)
+                            .env("V9_READER_COPY", original_copy.to_string())
+                            .env("V9_READER_VOLUME", volume_id.to_string())
+                            .env(
+                                "V9_READER_ATTRIBUTES",
+                                serde_json::to_string(&original_attribute_bytes).unwrap(),
+                            )
+                            .env("V9_READER_FIRST_BLOCK", initial_body_start.to_string())
+                            .status()
+                            .unwrap();
+                        assert!(status.success(), "ordinary reader phase {phase} failed");
+                    };
+                    child("staged");
                     let sibling = &intents[member_count - 1];
                     let sibling_file = active_batch::file_claim_key_for(namespace, sibling.file_id);
                     let tr = c.db.create_trx().unwrap();
@@ -8629,6 +8677,35 @@ async fn run_body_execution(case: BodyCase) {
                     c.fixture_activate_directory_overlay(leader, route, epoch, reservation, false)
                         .await
                         .unwrap();
+                    if case == BodyCase::PagedDirectoryPublicRefs && reader_binary.is_some() {
+                        child("published");
+                        let tr = c.db.create_trx().unwrap();
+                        let saved = tr
+                            .get(&sibling_file, false)
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .to_vec();
+                        tr.clear(&sibling_file);
+                        tr.commit().await.unwrap();
+                        child("corrupt");
+                        let tr = c.db.create_trx().unwrap();
+                        tr.set(&sibling_file, &saved);
+                        tr.commit().await.unwrap();
+                        child("published");
+                        let marker = c.fixture_directory_overlay_marker_key(leader);
+                        let tr = c.db.create_trx().unwrap();
+                        let saved = tr.get(&marker, false).await.unwrap().unwrap().to_vec();
+                        tr.clear(&marker);
+                        tr.commit().await.unwrap();
+                        child("corrupt");
+                        let tr = c.db.create_trx().unwrap();
+                        tr.set(&marker, &saved);
+                        tr.commit().await.unwrap();
+                        child("published");
+                        std::fs::remove_dir_all(root).unwrap();
+                        return;
+                    }
                     if matches!(
                         case,
                         BodyCase::PagedDirectoryCheckpoint | BodyCase::PagedDirectoryColdRecall
@@ -9070,6 +9147,7 @@ async fn run_body_execution(case: BodyCase) {
                             .unwrap()
                             .unwrap();
                         assert_eq!(listed.items.len(), member_count);
+                        child("settled");
                         for (intent, path) in
                             [(leader, &paths[0]), (sibling, &paths[member_count - 1])]
                         {
@@ -9232,6 +9310,7 @@ async fn run_body_execution(case: BodyCase) {
                         let tr = c.db.create_trx().unwrap();
                         tr.clear(&marker);
                         tr.commit().await.unwrap();
+                        child("corrupt_history");
                         assert!(
                             restarted
                                 .active_upload_result(&leader.request(), route)
@@ -9586,7 +9665,7 @@ async fn run_body_execution(case: BodyCase) {
                         .unwrap()
                         .unwrap();
                     let binding = selected.layout_binding().unwrap();
-                    let original_chunk = binding.fixture_chunk_key(0);
+                    let original_chunk = binding.layout_chunk_key(0);
                     let old = c.db.create_trx().unwrap();
                     assert!(old.get(&original_chunk, false).await.unwrap().is_none());
                     let old_version = old.get_read_version().await.unwrap();
@@ -13396,7 +13475,7 @@ async fn run_body_execution(case: BodyCase) {
                     )),
                     Missing(layout),
                     Missing(progress),
-                    Missing(binding.fixture_chunk_key(0)),
+                    Missing(binding.layout_chunk_key(0)),
                     Missing(binding.fixture_required_copy_key()),
                     Missing(reservation::file_key_for(namespace, sibling.file_id)),
                     Missing(node_key(namespace, sibling.file_id)),
@@ -13421,7 +13500,7 @@ async fn run_body_execution(case: BodyCase) {
                 }
                 // The original single extent must have exactly one chunk,
                 // even if chunk zero and the completed progress marker agree.
-                let extra = binding.fixture_chunk_key(1);
+                let extra = binding.layout_chunk_key(1);
                 let tr = c.db.create_trx().unwrap();
                 assert!(tr.get(&extra, false).await.unwrap().is_none());
                 tr.set(&extra, b"extra");
