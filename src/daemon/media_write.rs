@@ -1600,6 +1600,7 @@ pub(in crate::daemon) struct PreparedRollingUpload {
     metadata: Option<crate::ltfs::volume::FileMetadata>,
     metadata_bytes: usize,
     reader: crate::managed_catalog::DeferredUploadDigests<Box<dyn std::io::Read + Send>>,
+    first: Option<crate::scsi::buffer::TransferBuffer>,
 }
 
 #[cfg(feature = "fdb")]
@@ -1609,10 +1610,25 @@ impl PreparedRollingUpload {
         admission: BodyAppendAdmission,
         path: String,
         metadata: Option<crate::ltfs::volume::FileMetadata>,
+        block_size: u32,
+        cap: usize,
     ) -> Result<Self> {
+        let size = upload.intent.expected_size;
+        let fixed = crate::ltfs::volume::managed_write_batch_bytes(block_size, size, cap);
+        let (body, first) = if let Some(direct) = upload.source.direct()
+            && block_size as usize == crate::tape::commands::BATCH_RECORD_BYTES
+        {
+            direct.open_deferred_transfer(
+                size,
+                upload_prefetch::batch_bytes(block_size as usize, size, fixed),
+                fixed.is_some(),
+            )?
+        } else {
+            (upload.source.open_body()?, None)
+        };
         let reader = crate::managed_catalog::DeferredUploadDigests::new(
-            upload.source.open_body()?,
-            upload.intent.expected_size,
+            body,
+            size,
             upload.intent.expected_digest,
         )
         .map_err(|e| catalog_error("延迟正文摘要", e))?;
@@ -1634,6 +1650,7 @@ impl PreparedRollingUpload {
             metadata,
             metadata_bytes,
             reader,
+            first,
         })
     }
 
@@ -1657,21 +1674,25 @@ impl PreparedRollingUpload {
             self.intent.expected_size,
             cap,
         );
-        if let (Some(direct), Some(batch)) = (self.source.direct(), fixed) {
+        if let Some(direct) = self.source.direct()
+            && (fixed.is_some() || self.first.is_some())
+        {
             catalog.append_group_member_with(
                 volume,
                 group,
                 &mut self.reader,
                 self.metadata.as_ref(),
                 cap,
-                |volume, path, source, metadata, size, cap, reservation| {
+                self.first.take(),
+                |volume, path, source, first, metadata, size, cap, reservation| {
                     let record = volume.block_size() as usize;
                     upload_prefetch::append_deferred(
                         source,
                         size,
                         direct,
                         record,
-                        batch,
+                        fixed,
+                        first,
                         |reader| {
                             volume.append_deferred_managed_blocks(
                                 path,
@@ -1779,7 +1800,14 @@ pub(in crate::daemon) async fn prepare_rolling_upload(
         true,
     )
     .map_err(|e| catalog_error("滚动正文原范围", e))?;
-    PreparedRollingUpload::new(upload, admission, path, metadata)
+    PreparedRollingUpload::new(
+        upload,
+        admission,
+        path,
+        metadata,
+        volume.block_size(),
+        write_batch_cap_mib(),
+    )
 }
 
 #[cfg(feature = "fdb")]
@@ -1906,6 +1934,7 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     let reservation = start.reservation;
     let mut admissions = Vec::with_capacity(uploads.len());
     let mut inputs = Vec::with_capacity(uploads.len());
+    let cap = write_batch_cap_mib();
     for ((upload, path), attributes) in uploads.iter().zip(paths).zip(metadata) {
         let admission = BodyAppendAdmission::new_ordered_deferred_group(
             route,
@@ -1919,7 +1948,12 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         start.block = admission.end_block();
         admissions.push(admission.clone());
         inputs.push(PreparedRollingUpload::new(
-            upload, admission, path, attributes,
+            upload,
+            admission,
+            path,
+            attributes,
+            volume.block_size(),
+            cap,
         )?);
     }
     let used_attributes = inputs
@@ -1937,7 +1971,6 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         .await
         .map_err(|e| pool_gate_error("延迟正文组原预约", pool, e))?;
     armed();
-    let cap = write_batch_cap_mib();
     let result = async {
         if let Some(prior) = prior {
             volume.begin_next_deferred_group(prior)?;
