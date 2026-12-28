@@ -119,25 +119,8 @@ impl ManagedCatalog {
     ) -> (String, ActiveLibraryRoute, DriveRecall) {
         let ns = Uuid::new_v4();
         let serial = format!("READ-{ns}");
-        let challenge = Uuid::new_v4();
-        let replies = (1..=3)
-            .map(|id| {
-                serde_json::json!({
-                    "version":1,"library_serial":serial,"challenge":challenge,"node_id":id,
-                    "term":7,"leader":2,"role":if id == 2 {"Leader"} else {"Follower"},
-                    "members":{"1":"a:1","2":"b:2","3":"c:3"},
-                    "quiesce_index":89,"frozen_index":90,"applied_index":92,
-                    "executor_absent":true,"catalog_pending":false,
-                    "shutting_down":false,"catalog_empty":true,
-                    "devices":["D1",serial]
-                })
-            })
-            .collect::<Vec<_>>();
         let route = self
-            .initialize_native_library(
-                ns,
-                &verify_native_barriers(&serial, challenge, &replies).unwrap(),
-            )
+            .init_test_physical_drive_route(&serial, ns, "D1")
             .await
             .unwrap();
         let recall = DriveRecall {
