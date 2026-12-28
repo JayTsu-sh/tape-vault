@@ -207,8 +207,9 @@ async fn recall_turn_yields_to_another_volume_and_a_queued_move() {
         Uuid::new_v4(),
         Uuid::new_v4(),
     );
+    let drive = format!("DRV-{serial}");
     catalog
-        .mounted_home_fixture(ns, &serial, "T001L8", old, true)
+        .mounted_home_fixture(ns, &serial, &drive, "T001L8", old, true)
         .await;
     catalog
         .pooled_drive_fixture(ns, &serial, None, pool, old, true)
@@ -232,7 +233,7 @@ async fn recall_turn_yields_to_another_volume_and_a_queued_move() {
     let b_reader = request(b);
     let poll = async |r: &RecallRequest| {
         catalog
-            .request_drive_recall(&serial, route, r, &["SIMDRV0000"])
+            .request_drive_recall(&serial, route, r, &[drive.as_str()])
             .await
             .unwrap()
     };
