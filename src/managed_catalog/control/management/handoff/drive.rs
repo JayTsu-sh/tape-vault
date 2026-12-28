@@ -9,8 +9,9 @@ pub(crate) use acquire::{DeviceAcquireEvidence, DeviceAcquireWork};
 pub(in crate::managed_catalog) use media::{release_checkpoint_scoped_at, release_loaded_index_at};
 
 fn release_basis_key(ns: Uuid, serial: &str, operation: Uuid) -> Vec<u8> {
-    let mut key = receipt_key(ns, serial, operation);
+    let mut key = library_prefix(ns, serial, b'E');
     key.push(b'p');
+    key.extend_from_slice(operation.as_bytes());
     key
 }
 

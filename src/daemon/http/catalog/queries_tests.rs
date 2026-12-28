@@ -764,10 +764,35 @@ fn library_tasks_read_original_receipts_without_device_ownership() {
                 .await
                 .unwrap();
             let operation = Uuid::new_v4();
-            catalog
-                .begin_drive_ha_release(&serial, route, operation)
+            let preview = catalog
+                .preview_drive_ha_release(&serial, route)
                 .await
                 .unwrap();
+            for _ in 0..2 {
+                let receipt = catalog
+                    .begin_drive_ha_release_with_preview(
+                        &serial,
+                        route,
+                        operation,
+                        Some(&preview.basis),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(receipt.operation, operation);
+            }
+            let mut changed_basis = preview.basis;
+            changed_basis.previous = Some(Uuid::new_v4());
+            assert!(matches!(
+                catalog
+                    .begin_drive_ha_release_with_preview(
+                        &serial,
+                        route,
+                        operation,
+                        Some(&changed_basis),
+                    )
+                    .await,
+                Err(crate::managed_catalog::CatalogError::IdempotencyMismatch)
+            ));
 
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap().to_string();
