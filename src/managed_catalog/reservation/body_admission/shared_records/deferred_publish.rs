@@ -236,6 +236,16 @@ impl Group {
         Ok(())
     }
 
+    pub(super) async fn replay_at(&self, tr: &Transaction) -> Result<Vec<PublishOutcome>> {
+        self.require_published(tr).await?;
+        if self.settled {
+            for member in &self.members {
+                Self::require_retained_member_at(tr, member).await?;
+            }
+        }
+        Ok(vec![PublishOutcome::AlreadyApplied(1); self.members.len()])
+    }
+
     async fn require_retained_member_at(tr: &Transaction, member: &PreparedMember) -> Result<()> {
         let receipt = &member.source.receipt;
         let (key, value) = terminal(member);
@@ -369,22 +379,33 @@ impl ManagedCatalog {
         &self,
         packed: &PackedSharedRecords,
     ) -> Result<Vec<PublishOutcome>> {
-        self.publish_shared_group_protocol(packed, false).await
+        self.publish_shared_group_protocol(DeferredSharedReservation::new(packed)?, false, None)
+            .await
     }
 
     pub(crate) async fn publish_mixed_shared_group(
         &self,
         packed: &PackedSharedRecords,
     ) -> Result<Vec<PublishOutcome>> {
-        self.publish_shared_group_protocol(packed, true).await
+        self.publish_shared_group_protocol(DeferredSharedReservation::new(packed)?, true, None)
+            .await
+    }
+
+    pub(super) async fn publish_recovered_mixed_shared_group(
+        &self,
+        requested: DeferredSharedReservation,
+        witness: &mixed::RecoveredMixedPublication<'_, '_>,
+    ) -> Result<Vec<PublishOutcome>> {
+        self.publish_shared_group_protocol(requested, true, Some(witness))
+            .await
     }
 
     async fn publish_shared_group_protocol(
         &self,
-        packed: &PackedSharedRecords,
+        requested: DeferredSharedReservation,
         mixed: bool,
+        recovered: Option<&mixed::RecoveredMixedPublication<'_, '_>>,
     ) -> Result<Vec<PublishOutcome>> {
-        let requested = DeferredSharedReservation::new(packed)?;
         let first = requested.plan().members()[0].intent();
         let tr = self.db.create_trx()?;
         let group = if mixed {
@@ -437,15 +458,11 @@ impl ManagedCatalog {
         }
         let key = requested.phase_key(b"published/");
         if tr.get(&key, false).await?.is_some() {
-            group.require_published(&tr).await?;
-            if group.settled {
-                for member in &group.members {
-                    Group::require_retained_member_at(&tr, member).await?;
-                }
-            }
-            return Ok(vec![PublishOutcome::AlreadyApplied(1); group.members.len()]);
+            return group.replay_at(&tr).await;
         }
-        if mixed {
+        if let Some(witness) = recovered {
+            witness.require_at(&tr, &requested).await?;
+        } else if mixed {
             mixed::require_publication_writer_at(&tr, &requested).await?;
         } else {
             Self::require_deferred_shared_attempt_at(&tr, &requested).await?;
@@ -549,6 +566,9 @@ impl ManagedCatalog {
         // Read-your-writes verifies the entire visible group, exact proof and
         // original receipts before the one atomic FDB commit.
         group.require_published(&tr).await?;
+        if let Some(witness) = recovered {
+            witness.check()?;
+        }
         tr.commit().await.map_err(foundationdb::FdbError::from)?;
         Ok(vec![PublishOutcome::Applied(1); group.members.len()])
     }

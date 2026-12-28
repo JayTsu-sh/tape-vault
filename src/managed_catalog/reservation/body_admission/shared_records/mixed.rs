@@ -1088,16 +1088,15 @@ pub(super) async fn require_publication_writer_at(
     Ok(())
 }
 
-// A mixed checkpoint is a single compound proof over the authenticated
-// ordinary frontier and the independent physical shared tail.
-async fn checkpoint_source_at(
+// Cold recovery and checkpoint authority share the same exact current
+// writer, volume baseline, and exclusion of alternate recovery paths.
+async fn require_cold_scope_at(
     tr: &Transaction,
-    packed: &PackedSharedRecords,
+    original: &DeferredSharedReservation,
     route: ActiveLibraryRoute,
     epoch: u64,
     key: crate::scsi::reservation::ReservationKey,
-) -> Result<(MixedReservation, deferred_publish::Group, [u8; 32])> {
-    let original = DeferredSharedReservation::new(packed)?;
+) -> Result<Uuid> {
     let first = original.plan().members()[0].intent();
     let namespace = volume_write_binding::require_deferred_checkpoint_writer_at(
         tr,
@@ -1132,6 +1131,21 @@ async fn checkpoint_source_at(
         }
     }
     control::node_attempts::require_no_node_pending_at(tr, first.volume_id).await?;
+    Ok(namespace)
+}
+
+// A mixed checkpoint is a single compound proof over the authenticated
+// ordinary frontier and the independent physical shared tail.
+async fn checkpoint_source_at(
+    tr: &Transaction,
+    packed: &PackedSharedRecords,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    key: crate::scsi::reservation::ReservationKey,
+) -> Result<(MixedReservation, deferred_publish::Group, [u8; 32])> {
+    let original = DeferredSharedReservation::new(packed)?;
+    let first = original.plan().members()[0].intent();
+    let namespace = require_cold_scope_at(tr, &original, route, epoch, key).await?;
     let mixed = discover_at(tr, namespace, first.volume_id, false)
         .await?
         .ok_or(CatalogError::Incomplete)?;
@@ -1235,5 +1249,218 @@ impl ManagedCatalog {
         }
         transport.check()?;
         Ok(prepared.description().clone())
+    }
+}
+
+async fn registered_source_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    volume: Uuid,
+    group: Uuid,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    key: crate::scsi::reservation::ReservationKey,
+) -> Result<(MixedReservation, deferred_publish::Group, [u8; 32])> {
+    let mixed = discover_at(tr, namespace, volume, false)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let first = mixed.shared.plan().members()[0].intent();
+    if first.namespace != namespace
+        || first.volume_id != volume
+        || mixed.shared.plan().group() != group
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    require_cold_scope_at(tr, &mixed.shared, route, epoch, key).await?;
+    require_mixed_issued_at(tr, &mixed).await?;
+    control::fs_node_tasks::require_pool_writable_in(
+        tr,
+        namespace,
+        first.pool_id.ok_or(CatalogError::Incomplete)?,
+        true,
+    )
+    .await?;
+    for admission in &mixed.ordinary.admissions {
+        require_independent_member_at(tr, &admission.original).await?;
+    }
+    for member in mixed.shared.plan().members() {
+        require_independent_member_at(tr, member.intent()).await?;
+    }
+    let loaded = load_group_at(tr, namespace, volume, group)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    if loaded.settled || loaded.pending.fingerprint() != mixed.shared.fingerprint() {
+        return Err(CatalogError::PoolBusy);
+    }
+    let root = checkpoint_root(&mixed, &loaded, &mixed.require_exact_at(tr).await?);
+    Ok((mixed, loaded, root))
+}
+
+/// Only the cold reader can construct this witness. Publication revalidates
+/// the complete immutable original and current writer in its committing
+/// transaction, while this pinned transport remains unable to write tape.
+pub(super) struct RecoveredMixedPublication<'a, 'device> {
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    key: crate::scsi::reservation::ReservationKey,
+    root: [u8; 32],
+    body: crate::ltfs::volume::SharedBodyEnd,
+    transport: &'a super::deferred_checkpoint::SharedCheckpointTransport<'device>,
+}
+
+impl RecoveredMixedPublication<'_, '_> {
+    pub(super) fn check(&self) -> Result<()> {
+        self.transport
+            .check()
+            .map_err(|_| CatalogError::OwnerFenced)?;
+        self.body
+            .check(self.transport)
+            .map_err(|_| CatalogError::OwnerFenced)
+    }
+
+    pub(super) async fn require_at(
+        &self,
+        tr: &Transaction,
+        requested: &DeferredSharedReservation,
+    ) -> Result<()> {
+        self.check()?;
+        let first = requested.plan().members()[0].intent();
+        let (_, loaded, root) = registered_source_at(
+            tr,
+            first.namespace,
+            first.volume_id,
+            requested.plan().group(),
+            self.route,
+            self.epoch,
+            self.key,
+        )
+        .await?;
+        if loaded.pending.fingerprint() != requested.fingerprint() || root != self.root {
+            return Err(CatalogError::Corrupt("混合共享接管发布原证明不同"));
+        }
+        self.check()
+    }
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn recover_registered_mixed_shared_group(
+        &self,
+        namespace: Uuid,
+        volume: Uuid,
+        group: Uuid,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        key: crate::scsi::reservation::ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+    ) -> TapeResult<Vec<PublishOutcome>> {
+        self.fixture_recover_registered_mixed_with_hook(
+            namespace,
+            volume,
+            group,
+            route,
+            epoch,
+            key,
+            device,
+            async { Ok(()) },
+        )
+        .await
+    }
+
+    pub(crate) async fn fixture_recover_registered_mixed_with_hook(
+        &self,
+        namespace: Uuid,
+        volume: Uuid,
+        group: Uuid,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        key: crate::scsi::reservation::ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        after_body: impl std::future::Future<Output = TapeResult<()>>,
+    ) -> TapeResult<Vec<PublishOutcome>> {
+        let tape = |e: CatalogError| TapeError::Catalog(e.to_string());
+        // A previously published original is an exact catalog replay and does
+        // not need a drive or the original client's payload.
+        {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+            let loaded = load_group_at(&tr, namespace, volume, group)
+                .await
+                .map_err(tape)?
+                .ok_or_else(|| tape(CatalogError::Incomplete))?;
+            if tr
+                .get(&loaded.pending.phase_key(b"published/"), false)
+                .await
+                .map_err(CatalogError::from)
+                .map_err(tape)?
+                .is_some()
+            {
+                return loaded.replay_at(&tr).await.map_err(tape);
+            }
+            require_cold_scope_at(&tr, &loaded.pending, route, epoch, key)
+                .await
+                .map_err(tape)?;
+        }
+        let transport = super::deferred_checkpoint::SharedCheckpointTransport::new(device)?;
+        let mut mounted = LtfsVolume::mount_for_deferred_recovery(&transport, key)?;
+        let (loaded, root, start, bodies) = {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+            let (mixed, loaded, root) =
+                registered_source_at(&tr, namespace, volume, group, route, epoch, key)
+                    .await
+                    .map_err(tape)?;
+            let (base, prior, bodies, end, source, view) = mixed
+                .ordinary
+                .recovery_prefix_at(&tr, &mut mounted)
+                .await?
+                .into_parts();
+            if base != loaded.pending.plan().index()
+                || end != loaded.pending.plan().start_block()
+                || source != mixed.ordinary.published.source_proof()
+                || view != mixed.ordinary.published.after_view()
+            {
+                return Err(TapeError::ReadIntegrity("混合共享接管原普通前沿不同"));
+            }
+            let debt = deferred_debt::Debt::load_at(&tr, &loaded.pending, &loaded.proof)
+                .await
+                .map_err(tape)?;
+            debt.replay(&loaded.pending, &prior).map_err(tape)?;
+            (
+                loaded,
+                root,
+                mixed.ordinary.admissions[0].start_block,
+                bodies,
+            )
+        };
+        let body = mounted.verify_mixed_checkpoint_body(
+            loaded.pending.plan(),
+            loaded.pending.proof(),
+            loaded.pending.plan().end_block(),
+            start,
+            &bodies,
+        )?;
+        drop(mounted);
+        let witness = RecoveredMixedPublication {
+            route,
+            epoch,
+            key,
+            root,
+            body,
+            transport: &transport,
+        };
+        witness.check().map_err(tape)?;
+        after_body.await?;
+        let result = self
+            .publish_recovered_mixed_shared_group(loaded.pending, &witness)
+            .await
+            .map_err(tape)?;
+        witness.check().map_err(tape)?;
+        Ok(result)
     }
 }

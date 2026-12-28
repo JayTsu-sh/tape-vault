@@ -2535,6 +2535,18 @@ fn mixed_frontier_publishes_shared_and_prior_receipts() {
 }
 
 #[test]
+#[ignore = "隔离 FDB；接管已持久未发布混合共享原组"]
+fn mixed_registered_unpublished_body_recovers_under_successor() {
+    run_body_fixture(BodyCase::MixedWrite(21));
+}
+
+#[test]
+#[ignore = "隔离 FDB；混合共享原部分正文未持久登记禁止接管发布"]
+fn mixed_unregistered_partial_body_refuses_cold_publication() {
+    run_body_fixture(BodyCase::MixedWrite(22));
+}
+
+#[test]
 #[ignore = "隔离 FDB；混合共同检查点原正文严格读回"]
 fn mixed_common_cold_prepares_both_original_groups() {
     run_body_fixture(BodyCase::MixedWrite(9));
@@ -11336,7 +11348,7 @@ async fn run_body_execution(case: BodyCase) {
                         use crate::scsi::cdb::opcode;
                         use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
                         let original_guard = volume.guarded_execution();
-                        if fault == 3 {
+                        if matches!(fault,3|22) {
                             device.inject(Fault {
                                 opcode: opcode::WRITE_6,
                                 action: FaultAction::InvalidateMediumEvidence,
@@ -11356,7 +11368,7 @@ async fn run_body_execution(case: BodyCase) {
                         let saved_writer = tr.get(&writer_key, false).await.unwrap().unwrap().to_vec();
                         drop(tr);
                         let catalog = |e: CatalogError| crate::error::TapeError::Catalog(e.to_string());
-                        let result = if matches!(fault, 0 | 8..=20) {
+                        let result = if matches!(fault, 0 | 8..=21) {
                             c.append_mixed_shared_body(&mut volume, &prior, &packed).await
                         } else {
                             c.fixture_append_mixed_with_hooks(&mut volume, &prior, &packed, async {
@@ -11403,7 +11415,7 @@ async fn run_body_execution(case: BodyCase) {
                             tr.set(&writer_key, &saved_writer);
                             tr.commit().await.unwrap();
                         }
-                        if !matches!(fault, 0 | 7..=20) {
+                        if !matches!(fault, 0 | 7..=21) {
                             device.fixture_set_execution_guard(original_guard);
                             assert!(result.is_err());
                             if fault == 6 {
@@ -11417,7 +11429,7 @@ async fn run_body_execution(case: BodyCase) {
                                 assert!(c.mixed_shared_body_proof(&intents[0], &packed).await.unwrap().is_none());
                             }
                             let commands = device.command_log();
-                            assert_eq!(commands[before..].iter().filter(|&&op| op == opcode::WRITE_6).count(), match fault { 3 => 1, 4 => 2, _ => 0 });
+                            assert_eq!(commands[before..].iter().filter(|&&op| op == opcode::WRITE_6).count(), match fault { 3 | 22 => 1, 4 => 2, _ => 0 });
                             assert_eq!(commands[before..].iter().filter(|&&op| op == opcode::WRITE_FILEMARKS_6).count(), usize::from(fault == 4));
                             if matches!(fault, 1 | 2 | 5 | 6) {
                                 assert_eq!(commands.len(), before);
@@ -11436,6 +11448,47 @@ async fn run_body_execution(case: BodyCase) {
                                 assert!(c.active_upload_result(&intent.request(), route).await.unwrap().is_none());
                             }
                             assert_eq!(c.observed_active_volume_index(&serial, volume_id).await.unwrap(), base.into());
+                            if fault==22 {
+                                assert_eq!(actual.partitions[1].objects.len(),old_tape.partitions[1].objects.len()+1);
+                                drop(volume);
+                                owner.claim.round+=1;
+                                let tr=c.db.create_trx().unwrap();
+                                store(&tr,&owner_key(namespace,&serial,&drive), Record {
+                                    claim:owner.claim, phase:Phase::Reading { volume:volume_id },
+                                    densities:crate::tape::recall_density(0x5e), write_densities:crate::tape::recall_density(0x5e),
+                                    write_after_unix_ms:None, recall_mount:None, identity_wait:false,
+                                }).unwrap();
+                                tr.commit().await.unwrap();
+                                let key=owner.claim.reservation();
+                                device.fixture_set_execution_guard(None);
+                                let successor=library.drive_as(0,22);
+                                successor.fixture_set_execution_guard(Some((owner.claim.round,43)));
+                                assert!(matches!(crate::scsi::reservation::fence_expected(&successor,key,Some(reservation)).unwrap(),crate::scsi::reservation::FenceOutcome::Fenced { .. }));
+                                let next=c.bind_volume_writer(&serial,route,&owner).await.unwrap();
+                                let commands=successor.command_log();
+                                assert!(Box::pin(c.recover_registered_mixed_shared_group(namespace,volume_id,packed.plan().group(),route,next,key,&successor)).await.is_err());
+                                assert_eq!(successor.command_log(),commands);
+                                for intent in intents.iter().chain(&shared) {
+                                    assert_eq!(c.active_file_attempt(&intent.request(),route).await.unwrap(),Some(intent.clone()));
+                                }
+                                for intent in &shared {
+                                    assert!(c.active_upload_result(&intent.request(),route).await.unwrap().is_none());
+                                }
+                                for intent in &intents {
+                                    assert_eq!(c.active_upload_result(&intent.request(),route).await.unwrap(),Some(PublishOutcome::AlreadyApplied(1)));
+                                }
+                                assert!(library.cartridge(barcode).unwrap().partitions[1].objects==actual.partitions[1].objects);
+                                // A subsequent reset may discard the unflushed
+                                // prefix. Neither physical outcome is registration.
+                                library.reset_drive(0);
+                                fence(&successor,key).unwrap();
+                                let reset=library.cartridge(barcode).unwrap();
+                                assert_eq!(reset.partitions[1].objects.len(),old_tape.partitions[1].objects.len());
+                                let commands=successor.command_log();
+                                assert!(Box::pin(c.recover_registered_mixed_shared_group(namespace,volume_id,packed.plan().group(),route,next,key,&successor)).await.is_err());
+                                assert_eq!(successor.command_log(),commands);
+                                assert!(library.cartridge(barcode).unwrap().partitions[1].objects==reset.partitions[1].objects);
+                            }
                             std::fs::remove_dir_all(root).unwrap();
                             return;
                         }
@@ -11488,6 +11541,129 @@ async fn run_body_execution(case: BodyCase) {
                         for intent in &shared {
                             assert!(c.active_upload_result(&intent.request(), route).await.unwrap().is_none());
                             assert_eq!(c.active_file_attempt(&intent.request(), route).await.unwrap(), Some(intent.clone()));
+                        }
+                        if fault == 21 {
+                            drop(volume);
+                            library.reset_drive(0);
+                            owner.claim.round += 1;
+                            let tr = c.db.create_trx().unwrap();
+                            store(&tr, &owner_key(namespace, &serial, &drive), Record {
+                                claim: owner.claim,
+                                phase: Phase::Reading { volume: volume_id },
+                                densities: crate::tape::recall_density(0x5e),
+                                write_densities: crate::tape::recall_density(0x5e),
+                                write_after_unix_ms: None,
+                                recall_mount: None,
+                                identity_wait: false,
+                            }).unwrap();
+                            tr.commit().await.unwrap();
+                            let key=owner.claim.reservation();
+                            device.fixture_set_execution_guard(Some((owner.claim.round, 43)));
+                            fence(&device,key).unwrap();
+                            let next=c.bind_volume_writer(&serial,route,&owner).await.unwrap();
+                            assert_ne!(next,epoch);
+                            let group=packed.plan().group();
+                            // The stale writer cannot publish and the fresh writer
+                            // discovers the registered original from FDB alone.
+                            assert!(c.publish_mixed_shared_group(&packed).await.is_err());
+                            let command_start=device.command_log().len();
+                            let original=library.cartridge(barcode).unwrap();
+                            let reopened=ManagedCatalog::open(Some(&cluster)).unwrap();
+                            let phase_key=|phase: &[u8]| [PREFIX,b"shared-deferred/1/",phase,namespace.as_bytes(),volume_id.as_bytes(),group.as_bytes()].concat();
+                            let tr=c.db.create_trx().unwrap();
+                            let mut original_rows=Vec::new();
+                            for phase in [b"issued/".as_slice(),b"body/",b"debt/"] {
+                                let row=phase_key(phase);
+                                let bytes=tr.get(&row,false).await.unwrap().unwrap().to_vec();
+                                original_rows.push((row,bytes));
+                            }
+                            drop(tr);
+                            // Never infer an unpublished body from a partial
+                            // record or from a missing/corrupt registered proof.
+                            for (row,value) in &original_rows {
+                                let tr=c.db.create_trx().unwrap();
+                                tr.clear(row);
+                                tr.commit().await.unwrap();
+                                let commands=device.command_log();
+                                assert!(Box::pin(reopened.recover_registered_mixed_shared_group(namespace,volume_id,group,route,next,key,&device)).await.is_err());
+                                assert_eq!(device.command_log(),commands);
+                                let tr=c.db.create_trx().unwrap();
+                                tr.set(row,value);
+                                tr.commit().await.unwrap();
+                            }
+                            for block in [initial_body_start,packed.plan().start_block()] {
+                                assert!(library.with_cartridge_mut(barcode,|cart| {
+                                    let LogicalObject::Record(bytes)=&mut cart.partitions[1].objects[block as usize] else {panic!("原正文记录")};
+                                    bytes[0]^=1;
+                                }));
+                                assert!(Box::pin(reopened.recover_registered_mixed_shared_group(namespace,volume_id,group,route,next,key,&device)).await.is_err());
+                                assert!(library.with_cartridge_mut(barcode,|cart| {
+                                    let LogicalObject::Record(bytes)=&mut cart.partitions[1].objects[block as usize] else {panic!("原正文记录")};
+                                    bytes[0]^=1;
+                                }));
+                            }
+                            assert!(library.with_cartridge_mut(barcode,|cart| {cart.partitions[1].objects.pop();}));
+                            assert!(Box::pin(reopened.recover_registered_mixed_shared_group(namespace,volume_id,group,route,next,key,&device)).await.is_err());
+                            assert!(library.with_cartridge_mut(barcode,|cart| cart.partitions[1].objects.push(original.partitions[1].objects.last().unwrap().clone())));
+                            let tr=c.db.create_trx().unwrap();
+                            let current_writer=tr.get(&writer_key,false).await.unwrap().unwrap().to_vec();
+                            drop(tr);
+                            // Revocation after all physical original bytes were
+                            // read must still prevent the FDB visibility commit.
+                            assert!(Box::pin(reopened.fixture_recover_registered_mixed_with_hook(namespace,volume_id,group,route,next,key,&device,async {
+                                let tr=c.db.create_trx().unwrap();
+                                tr.clear(&writer_key);
+                                tr.commit().await.unwrap();
+                                Ok(())
+                            })).await.is_err());
+                            let tr=c.db.create_trx().unwrap();
+                            assert!(tr.get(&writer_key,false).await.unwrap().is_none());
+                            tr.set(&writer_key,&current_writer);
+                            tr.commit().await.unwrap();
+                            let actual_guard=crate::scsi::transport::ScsiTransport::execution_guard(&device);
+                            assert!(Box::pin(reopened.fixture_recover_registered_mixed_with_hook(namespace,volume_id,group,route,next,key,&device,async {
+                                device.fixture_set_execution_guard(None);
+                                Ok(())
+                            })).await.is_err());
+                            device.fixture_set_execution_guard(actual_guard);
+                            let tr=c.db.create_trx().unwrap();
+                            assert!(tr.get(&phase_key(b"published/"),false).await.unwrap().is_none());
+                            for (row,raw) in &original_rows {
+                                assert_eq!(tr.get(row,false).await.unwrap().unwrap().as_ref(),raw.as_slice());
+                            }
+                            drop(tr);
+                            for intent in &shared {
+                                assert_eq!(c.active_file_attempt(&intent.request(),route).await.unwrap(),Some(intent.clone()));
+                                assert!(c.active_upload_result(&intent.request(),route).await.unwrap().is_none());
+                            }
+                            for intent in &intents {
+                                assert_eq!(c.active_upload_result(&intent.request(),route).await.unwrap(),Some(PublishOutcome::AlreadyApplied(1)));
+                            }
+                            assert_eq!(Box::pin(reopened.recover_registered_mixed_shared_group(namespace,volume_id,group,route,next,key,&device)).await.unwrap(),vec![PublishOutcome::Applied(1);shared.len()]);
+                            assert!(!device.command_log()[command_start..].iter().any(|op|matches!(*op,opcode::WRITE_6|opcode::WRITE_FILEMARKS_6|opcode::WRITE_ATTRIBUTE)));
+                            let after=library.cartridge(barcode).unwrap();
+                            assert_eq!(after.partitions[0].objects,original.partitions[0].objects);
+                            assert_eq!(after.partitions[1].objects,original.partitions[1].objects);
+                            assert_eq!(c.observed_active_volume_index(&serial,volume_id).await.unwrap(),base.into());
+                            let commands=device.command_log();
+                            assert_eq!(Box::pin(reopened.recover_registered_mixed_shared_group(namespace,volume_id,group,route,next,key,&device)).await.unwrap(),vec![PublishOutcome::AlreadyApplied(1);shared.len()]);
+                            assert_eq!(device.command_log(),commands);
+                            for intent in intents.iter().chain(&shared) {
+                                assert_eq!(c.active_file_attempt(&intent.request(),route).await.unwrap(),Some(intent.clone()));
+                                assert_eq!(c.active_upload_result(&intent.request(),route).await.unwrap(),Some(PublishOutcome::AlreadyApplied(1)));
+                                let path=pool_catalog_path(pool.id,intent.ltfs_path().unwrap().as_bytes()).unwrap();
+                                assert!(c.resolve_active_read_source_for_drive(&serial,&path,route,&owner).await.unwrap().is_some());
+                            }
+                            let settled=Box::pin(c.checkpoint_mixed_group(&packed,route,next,key,&device)).await.unwrap();
+                            assert_eq!(settled.generation,base.generation+1);
+                            let mounted=LtfsVolume::mount(&device).unwrap();
+                            for (member,expected) in intents.iter().zip(&sources).chain(shared.iter().zip(&bodies)) {
+                                let mut read=Vec::new();
+                                mounted.read_file_to_writer(&member.ltfs_path().unwrap(),&mut read).unwrap();
+                                assert_eq!(&read,expected);
+                            }
+                            std::fs::remove_dir_all(root).unwrap();
+                            return;
                         }
                         if fault >= 8 {
                             // A failed sibling target prevents every member from becoming visible.
