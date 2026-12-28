@@ -360,13 +360,11 @@ impl ManagedCatalog {
                         if !reads.is_empty() {
                             return Err(CatalogError::LibraryHandoffBusy(reads));
                         }
-                        // Report in-flight work before checking whether an idle
-                        // preloaded, unassigned cartridge still needs a return.
-                        moves::onboard_homes::require_library_returned_at(&tr, ns, serial).await?;
                         if recall::changer_fencing_at(&tr, ns, serial).await?.is_some() {
                             return Err(CatalogError::PoolBusy);
                         }
                         let activation = activation_at(&tr, ns, serial).await?;
+                        let mut unassigned_loaded = false;
                         for drive in activation.devices.iter().filter(|device| *device != serial) {
                             let owner = drive_ownership::current(
                                 &tr,
@@ -377,14 +375,18 @@ impl ManagedCatalog {
                                 volume_write_binding::require_deferred_release_work_at(&tr, ns, volume).await?;
                             }
                             match owner.map(|record| record.phase) {
-                                Some(Phase::UnassignedLoaded) => {
-                                    return Err(CatalogError::Invalid("未分池的已装载磁带须先归槽，再交还带库"));
-                                }
+                                Some(Phase::UnassignedLoaded) => unassigned_loaded = true,
                                 Some(Phase::Fencing { .. } | Phase::Draining { .. }) => {
                                     return Err(CatalogError::PoolBusy);
                                 }
                                 _ => {}
                             }
+                        }
+                        // Check every device for in-flight work before reporting
+                        // the prerequisites for returning an idle cartridge.
+                        moves::onboard_homes::require_library_returned_at(&tr, ns, serial).await?;
+                        if unassigned_loaded {
+                            return Err(CatalogError::Invalid("未分池的已装载磁带须先归槽，再交还带库"));
                         }
                         let fallback = if let Some(release) = activation.release {
                             let origin = read_at(&tr, ns, serial, Some(release))
