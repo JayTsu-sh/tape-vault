@@ -2509,6 +2509,35 @@ impl ScsiTransport for RecordingTransport {
         self.inner.identity()
     }
 
+    fn session_epoch(&self) -> Option<u64> {
+        self.inner.session_epoch()
+    }
+
+    fn medium_change_token(&self) -> Option<[u8; 32]> {
+        self.inner.medium_change_token()
+    }
+
+    fn supports_single_medium_mutation(&self) -> bool {
+        self.inner.supports_single_medium_mutation()
+    }
+
+    fn verify_single_medium_mutation(
+        &self,
+        opcode: u8,
+        previous: [u8; 32],
+        previous_session: u64,
+        current: [u8; 32],
+        current_session: u64,
+    ) -> bool {
+        self.inner.verify_single_medium_mutation(
+            opcode,
+            previous,
+            previous_session,
+            current,
+            current_session,
+        )
+    }
+
     fn execute_no_data(&self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult> {
         if let Some(&op) = cdb.first() {
             self.log

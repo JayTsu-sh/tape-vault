@@ -164,6 +164,14 @@ pub(super) async fn library_view(
             active = json!(e.node);
         }
     }
+    if view["drive_level_ha"] == true
+        && let Some(handoff) = ctx.catalog.library_handoff(serial, route, None).await?
+    {
+        view["lifecycle_state"] = json!(handoff.phase);
+        if handoff.phase == crate::managed_catalog::LibraryHandoffPhase::Released {
+            active = Value::Null;
+        }
+    }
     view["nodes"] = json!(nodes);
     view["active_node"] = active;
     let local_attached = ctx.owner.as_ref().map(|_| ctx.contains_route(serial));

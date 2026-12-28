@@ -45,13 +45,15 @@ owner 模式要求 FDB 集群文件、Raft 成员配置及客户端 HTTP 地址�
 
 ```sh
 ltfsctl -e NODE:7401 library discover
-ltfsctl -e NODE:7401 library onboard SERIAL
-ltfsctl -e NODE:7401 library onboard-status SERIAL
+ltfsctl -e NODE:7401 library acquire SERIAL
+ltfsctl -e NODE:7401 task show TASK_ID
 ```
+
+`library acquire SERIAL` 由服务端在 FDB 中判定首次纳管、继续原任务或接回已交还的带库。已上线时返回 `already_online`。命令在提交前保存操作 UUID 和预期目录代次，接回请求还固定当前交还回执。可用 `--request PATH` 指定请求文件，省略时在当前目录生成 `acquire-<operation>.json`。响应丢失时通过 `library acquire --request PATH` 重放原请求。各 `-e` 端点应属于同一集群，重放也使用原集群。准备请求过期后需重新取得当前状态。
 
 发现通过只读探测核验设备身份、完整库存和 PR。首次纳管允许磁带留在驱动器和槽位内，现有介质位置随库存登记。留在驱动器中的未分池磁带保持原位，该驱动器处于有带、未建立卷读会话的状态。使用发现返回的机械手序列号，存在多条可核验的 FC 控制路径时，服务按 WWPN 字典顺序选择可唯一绑定且具备完整证据的端口。自动选择时，一台节点的机械手 DVCID 请求或首次 PR 注册键读取因传输故障或设备忙而未返回结果，可以由另一节点在同一 WWPN 上的完整证据补足。发现结果保留故障明细。遇到其他本机进程持有的设备锁时，仅发送 INQUIRY 核验身份和 PR IN 查询占用，跳过库存读取。只读核验确认序列号后，该路径只影响对应设备，持锁设备上的空 PR 观测不足以通过纳管预检。身份或范围冲突、PR 占用以及无法核验的部分 PR 结果仍阻塞准入。
 
-首次提交可通过 `--name NAME` 设置显示名。`--auto-resume` 将当前纳管记录的自动续跑选项设为 true，缺省为 false。结果未知或故障排除后，按同一机械手序列号查询或重新提交。重复提交时省略的选项沿用 FDB 中的原值，显式给出不同选项返回 `409 onboard_conflict`。目录 UUID 由服务端生成，并在后续回执中保持一致。
+首次提交可通过 `--name NAME` 设置显示名。`--auto-resume` 将当前纳管记录的自动续跑选项设为 true，缺省为 false。重复提交时省略的选项沿用 FDB 中的原值，显式给出不同选项返回 `409 onboard_conflict`。统一取得请求在准备后固定新目录 UUID，旧 `library onboard` 请求由服务端生成目录 UUID，后续回执均沿用原值。
 
 纳管受阻后，默认等待同一序列号的 PUT 再推进。启用自动续跑的带库通过 FDB 分别保存整库挂载及各设备隔离的下次可推进时间，故障持续时将等待从 500 毫秒逐步翻倍，最长 8 秒。显式 PUT 清除退避并使用 FDB 已登记的 FC 控制端口和设备范围。隔离命令结果未定时，先读取 PR 核对原轮次的注册和预留。能够确认原命令效果后才继续隔离，空注册表或缺少响应的观测不足以确认原命令结果。
 

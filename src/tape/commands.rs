@@ -141,7 +141,18 @@ impl<'a> TapeDrive<'a> {
     }
 
     pub fn read_position(&self) -> Result<TapePosition> {
+        Ok(Self::decode_position(self.read_position_data()?))
+    }
+
+    pub(crate) fn read_known_position(&self) -> Result<TapePosition> {
         let buf = self.read_position_data()?;
+        if buf[0] & 0x06 != 0 {
+            return Err(TapeError::Ltfs("驱动器未报告已知的磁带块位置".into()));
+        }
+        Ok(Self::decode_position(buf))
+    }
+
+    fn decode_position(buf: [u8; 20]) -> TapePosition {
         // READ POSITION Short Form（SSC-5 service action 0x00）:
         // byte 0: flags（BOP/EOP 等）
         // byte 1: 1 字节 partition number
@@ -151,12 +162,12 @@ impl<'a> TapeDrive<'a> {
         let partition = buf[1] as u32;
         let block_number = u64::from(u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]));
 
-        Ok(TapePosition {
+        TapePosition {
             block_number,
             partition,
             at_bot,
             at_eot,
-        })
+        }
     }
 
     #[cfg(feature = "fdb")]

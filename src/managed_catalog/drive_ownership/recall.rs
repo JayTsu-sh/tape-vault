@@ -775,7 +775,7 @@ pub(super) async fn latest_changer_claim_at(
         .map(|changer| changer.claim))
 }
 
-pub(super) async fn changer_fencing_at(
+pub(in crate::managed_catalog) async fn changer_fencing_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,

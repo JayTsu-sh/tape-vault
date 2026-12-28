@@ -2,7 +2,7 @@
 use super::*;
 use crate::daemon::drive::{DriveAccessError, DriveHandle, DriveRouting};
 use crate::daemon::{
-    executor::{ExecRequest, ReadError, write_queue::UploadWindow},
+    executor::{DeviceActivityAdmission, ExecRequest, ReadError, write_queue::UploadWindow},
     runtime::RuntimeContext,
 };
 use crate::managed_catalog::{
@@ -33,6 +33,7 @@ pub(super) async fn write_range(
     permit: OwnedSemaphorePermit,
     window: UploadWindow,
     resume: Option<crate::managed_catalog::RangeResumeTarget>,
+    admitted: tokio::sync::oneshot::Sender<()>,
 ) -> Response {
     if let Some(target) = resume {
         return write_resumed_range(
@@ -43,6 +44,7 @@ pub(super) async fn write_range(
             drives,
             permit,
             window,
+            admitted,
         )
         .await;
     }
@@ -53,7 +55,7 @@ pub(super) async fn write_range(
         request,
         drives,
         budget,
-        Some((permit, window)),
+        Some((permit, window, admitted)),
     )
     .await
 }
@@ -68,6 +70,7 @@ async fn write_resumed_range(
     drives: &[DriveHandle],
     _permit: OwnedSemaphorePermit,
     window: UploadWindow,
+    admitted: tokio::sync::oneshot::Sender<()>,
 ) -> Response {
     let result = async {
         let drive = drives.iter().find(|drive| drive.drive == target.owner.drive)
@@ -79,6 +82,10 @@ async fn write_resumed_range(
         }
         ctx.catalog.require_range_resume_writer(route, &target, false).await
             .map_err(|error| ReadError::Lost(error.to_string()))?;
+        let admission = DeviceActivityAdmission::begin_on_route(
+            &ctx.catalog, &target.request.library_serial, route, &target.owner,
+        ).await.map_err(|error| ReadError::Busy(error.to_string()))?;
+        admitted.send(()).map_err(|_| ReadError::Busy("区间会话协商已取消".into()))?;
         let context = drive.context.clone();
         let length = target.request.expected_size - target.length;
         let (body, sender) = crate::daemon::executor::write_queue::WriteBody::stream_with_window(window);
@@ -101,7 +108,7 @@ async fn write_resumed_range(
         };
         let mut writer = tokio::task::spawn_blocking(move || {
             context.execute(|reply| ExecRequest::ResumeRange {
-                target: Box::new(target), body, reply,
+                admission, target: Box::new(target), body, reply,
             })
         });
         if !input_done {
@@ -135,7 +142,11 @@ async fn write_inner(
     mut request: Request,
     drives: &[DriveHandle],
     _budget: crate::daemon::media_read::ReadStorageBudget,
-    range_permit: Option<(OwnedSemaphorePermit, UploadWindow)>,
+    range_permit: Option<(
+        OwnedSemaphorePermit,
+        UploadWindow,
+        tokio::sync::oneshot::Sender<()>,
+    )>,
 ) -> Response {
     let range_only = range_permit.is_some();
     let serial = &intent.library_serial;
@@ -143,10 +154,10 @@ async fn write_inner(
     let Some(runtime) = &ctx.owner else {
         return unavailable("未启用 FDB writer");
     };
-    let (permit, window) = match range_permit {
-        Some((permit, window)) => (permit, Some(window)),
+    let (permit, window, admitted) = match range_permit {
+        Some((permit, window, admitted)) => (permit, Some(window), Some(admitted)),
         None => match runtime.requests.clone().try_acquire_owned() {
-            Ok(permit) => (permit, None),
+            Ok(permit) => (permit, None, None),
             Err(_) => return unavailable("http_busy"),
         },
     };
@@ -247,6 +258,11 @@ async fn write_inner(
     let catalog = ctx.catalog.clone();
     let context = drive.context.clone();
     let timeout = context.wait_timeout;
+    let admission =
+        match DeviceActivityAdmission::begin_on_route(&catalog, serial, route, &owner).await {
+            Ok(admission) => admission,
+            Err(error) => return catalog_error(error),
+        };
     let work = tokio::spawn(async move {
         let _permit = permit;
         write_local(
@@ -259,6 +275,8 @@ async fn write_inner(
             request.into_body(),
             range_only,
             window,
+            admission,
+            admitted,
         )
         .await
     });
@@ -345,6 +363,8 @@ async fn write_local(
     body: Body,
     range_only: bool,
     window: Option<UploadWindow>,
+    admission: DeviceActivityAdmission,
+    admitted: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<u64, ReadError> {
     let busy = |error: &dyn std::fmt::Display| ReadError::Busy(error.to_string());
     let ContentDigest::Sha256(digest) = intent.expected_digest else {
@@ -361,6 +381,11 @@ async fn write_local(
         parent_plan_free: false,
         at: std::time::Instant::now(),
     };
+    if let Some(admitted) = admitted {
+        admitted
+            .send(())
+            .map_err(|_| ReadError::Busy("区间会话协商已取消".into()))?;
+    }
     let (source, sender) = match window {
         Some(window) => WriteBody::stream_with_window(window),
         None => WriteBody::try_stream().map_err(|error| busy(&error))?,
@@ -413,23 +438,25 @@ async fn write_local(
     }
     let context = context.clone();
     let mut writer = tokio::task::spawn_blocking(move || {
-        // Selection already observed the current writer at the mounted owner.
-        // The actor still rejects stale epochs and revalidates the admission.
-        let epoch = match writer_epoch {
-            Some(epoch) => epoch,
-            None => context.execute(|reply| ExecRequest::ClaimLoadedWriter {
+        admission.run(|| {
+            // Selection already observed the current writer at the mounted owner.
+            // The actor still rejects stale epochs and revalidates the admission.
+            let epoch = match writer_epoch {
+                Some(epoch) => epoch,
+                None => context.execute(|reply| ExecRequest::ClaimLoadedWriter {
+                    round,
+                    volume: owner.volume,
+                    reply,
+                })?,
+            };
+            context.execute(|reply| ExecRequest::WriteLoadedDrive {
                 round,
-                volume: owner.volume,
+                epoch,
+                intent: Box::new(intent),
+                body: source,
+                queue: arrival,
                 reply,
-            })?,
-        };
-        context.execute(|reply| ExecRequest::WriteLoadedDrive {
-            round,
-            epoch,
-            intent: Box::new(intent),
-            body: source,
-            queue: arrival,
-            reply,
+            })
         })
     });
     if let Some(transfer) = transfer {

@@ -11,7 +11,7 @@ fn missing(response: &Response) -> bool {
     response.status == 404 && response.json()["error"] == "library_task_not_found"
 }
 
-fn verify_task(value: &Value, id: &LibraryTaskId) -> Result<()> {
+pub(super) fn verify_task(value: &Value, id: &LibraryTaskId) -> Result<()> {
     let kind = match id.operation {
         Some(operation) => {
             library_handoff::verify_handoff_receipt(value, &id.serial, id.namespace, operation)?;

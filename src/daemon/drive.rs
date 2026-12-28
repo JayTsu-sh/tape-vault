@@ -66,6 +66,7 @@ pub struct DriveHandle {
     pub(super) library: String,
     pub(super) drive: String,
     pub(super) context: Arc<RuntimeContext>,
+    pub(super) read_control: Option<DeviceCatalog>,
 }
 
 /// `open` 只打开本节点经核验的目标驱动器 LUN。
@@ -136,6 +137,7 @@ pub fn spawn_drive_actor_with_handle(
         library: control.serial.clone(),
         drive: drive.clone(),
         context: context.clone(),
+        read_control: Some(control.clone()),
     };
     let runtime = LibraryRuntime {
         id: scope.clone(),
@@ -334,6 +336,7 @@ fn guard_read_fault_does_not_prove_supersession() {
         .restore_variable_blocks()
         .unwrap_err();
     assert!(matches!(error, TapeError::OwnershipLost { .. }));
+    assert!(guard.commands_resolved(), "前置核验失败时未发出原设备命令");
     assert!(!is_superseded_round_error(&error, true));
     assert!(is_superseded_round_error(&error, false));
 }
@@ -1491,15 +1494,15 @@ impl Worker {
                 last_release_check = Instant::now();
                 #[cfg(feature = "fdb")]
                 if let Some((drive, permit)) = active.as_mut().zip(permission.as_deref())
-                    && drive.owner.is_some()
+                    && let Some(owner) = drive.owner.as_ref()
                     && drive.writer.is_some()
                     && permit.allows(drive.claim.round, Phase::Serving)
                     && runtime
-                        .block_on(
-                            self.control
-                                .catalog
-                                .drive_ha_releasing(&self.control.serial, self.control.route),
-                        )
+                        .block_on(self.control.catalog.release_media_needs_checkpoint(
+                            &self.control.serial,
+                            self.control.route,
+                            owner,
+                        ))
                         .unwrap_or(false)
                     && let Err(error) = runtime.block_on(Box::pin(
                         self.checkpoint_ip_maintenance_if_due(drive, permit, true, || true),
@@ -1528,19 +1531,14 @@ impl Worker {
                             .allows(a.claim.round, Phase::Serving)
                             .then_some((a.claim, &a.device as &dyn ScsiTransport))
                     });
-                match runtime.block_on(async {
-                    tokio::time::timeout(
-                        RELEASE_POLL_TIMEOUT,
-                        super::device_handoff::poll_release(
-                            &self.control,
-                            &self.drive,
-                            held,
-                            open.as_ref(),
-                        ),
-                    )
-                    .await
-                }) {
-                    Ok(Ok(true)) => {
+                match runtime.block_on(super::device_handoff::poll_release(
+                    &self.control,
+                    &self.drive,
+                    held,
+                    Some(self.files.spool_dir()),
+                    open.as_ref(),
+                )) {
+                    Ok(true) => {
                         if let Some((a, permit)) = active.take().zip(permission.as_deref()) {
                             permit.close(a.claim.round);
                             runtime.block_on(self.clear_onboard_proof(&a));
@@ -1550,8 +1548,18 @@ impl Worker {
                             });
                         }
                     }
-                    Ok(Err(error)) => log::debug!("驱动器 {} 交还等待核验：{error}", self.drive),
-                    _ => {}
+                    Err(error) if reservation::ownership_lost(&error) => {
+                        if let Some((a, permit)) = active.take().zip(permission.as_deref()) {
+                            permit.close(a.claim.round);
+                            runtime.block_on(self.clear_onboard_proof(&a));
+                            self.event(ExecEvent::Lost {
+                                round: a.claim.round,
+                                reason: error.to_string(),
+                            });
+                        }
+                    }
+                    Err(error) => log::debug!("驱动器 {} 交还等待核验：{error}", self.drive),
+                    Ok(false) => {}
                 }
             }
             let from_read_prefix = !pending_reads.is_empty();
@@ -1913,6 +1921,7 @@ impl Worker {
                 }
                 #[cfg(feature = "fdb")]
                 ExecRequest::ResumeRange {
+                    mut admission,
                     target,
                     body,
                     reply,
@@ -1931,6 +1940,7 @@ impl Worker {
                         continue;
                     };
                     let round = drive.claim.round;
+                    admission.set_commands_confirmed(false);
                     let result = runtime.block_on(Box::pin(
                         self.resume_original_range(drive, permit, &target, body),
                     ));
@@ -1949,6 +1959,7 @@ impl Worker {
                     } else {
                         lost
                     };
+                    admission.set_commands_confirmed(drive.device.commands_confirmed());
                     if let Some(reason) = closure {
                         permit.close(round);
                         runtime.block_on(self.clear_onboard_proof(drive));
@@ -2053,6 +2064,7 @@ impl Worker {
                     }
                 }
                 ExecRequest::FdbStreamLoaded {
+                    mut admission,
                     target,
                     owner,
                     request,
@@ -2080,6 +2092,18 @@ impl Worker {
                             .begin_device_activity(round)
                             .map_err(|e| ReadError::Busy(e.to_string()))?;
                         let expected = drive.owner.clone().expect("verified owner");
+                        if admission.is_none() {
+                            admission = Some(
+                                runtime
+                                    .block_on(super::executor::DeviceActivityAdmission::begin(
+                                        &self.control,
+                                        &expected,
+                                    ))
+                                    .map_err(|error| ReadError::Busy(error.to_string()))?,
+                            );
+                        }
+                        let active_admission = admission.as_mut().expect("admitted read");
+                        active_admission.set_commands_confirmed(false);
                         let read_start = drive.device.session_epoch();
                         let mut saved = drive.read_session.take();
                         let label = drive.recalled_label.take();
@@ -2118,6 +2142,7 @@ impl Worker {
                                 self.note_catalog_read(
                                     &expected,
                                     permit,
+                                    &drive.device,
                                     &tracked,
                                     matches!(result, Ok(true)),
                                 )
@@ -2131,6 +2156,8 @@ impl Worker {
                             self.control.route,
                             matches!(&result, Ok(true)),
                         );
+                        active_admission.set_commands_confirmed(drive.device.commands_confirmed());
+                        drop(admission.take());
                         result.map_err(|error| match error {
                             TapeError::Io(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
                                 ReadError::Failed(error.to_string())
@@ -2191,6 +2218,7 @@ impl Worker {
                     }
                 }
                 ExecRequest::ReadLoadedDrive {
+                    mut admission,
                     round,
                     volume,
                     target,
@@ -2211,6 +2239,18 @@ impl Worker {
                         let _activity = permit
                             .begin_device_activity(round)
                             .map_err(|e| ReadError::Busy(e.to_string()))?;
+                        if admission.is_none() {
+                            admission = Some(
+                                runtime
+                                    .block_on(super::executor::DeviceActivityAdmission::begin(
+                                        &self.control,
+                                        &owner,
+                                    ))
+                                    .map_err(|error| ReadError::Busy(error.to_string()))?,
+                            );
+                        }
+                        let active_admission = admission.as_mut().expect("admitted read");
+                        active_admission.set_commands_confirmed(false);
                         let read_start = drive.device.session_epoch();
                         let mut saved = drive.read_session.take();
                         let label = drive.recalled_label.take();
@@ -2239,6 +2279,7 @@ impl Worker {
                             self.note_catalog_read(
                                 &owner,
                                 permit,
+                                &drive.device,
                                 &tracked,
                                 matches!(result, Ok(Some(_))),
                             )
@@ -2251,6 +2292,8 @@ impl Worker {
                             self.control.route,
                             matches!(&result, Ok(Some(_))),
                         );
+                        active_admission.set_commands_confirmed(drive.device.commands_confirmed());
+                        drop(admission.take());
                         result
                             .map_err(|error| match error {
                                 TapeError::LocalCapacity { .. } | TapeError::LocalSpace { .. } => {
@@ -2370,7 +2413,7 @@ fn current_not_ready(result: Result<()>) -> Result<Option<(u8, u8)>> {
     }
 }
 
-fn no_medium(device: &dyn ScsiTransport) -> Result<bool> {
+pub(super) fn no_medium(device: &dyn ScsiTransport) -> Result<bool> {
     Ok(drive_not_ready(device)? == Some((0x3a, 0)))
 }
 
@@ -2664,6 +2707,7 @@ pub(crate) async fn fixture_http_cold_range_resume(
         library: control.serial.clone(),
         drive: owner.drive.clone(),
         context: context.clone(),
+        read_control: Some(control.clone()),
     };
     let catalog = control.catalog.clone();
     let serial = control.serial.clone();
@@ -3000,6 +3044,7 @@ pub(crate) async fn fixture_http_deferred_singleton(
         library: control.serial.clone(),
         drive: owner.drive.clone(),
         context: context.clone(),
+        read_control: Some(control.clone()),
     };
     let catalog = control.catalog.clone();
     let serial = control.serial.clone();

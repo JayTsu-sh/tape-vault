@@ -989,15 +989,20 @@ Options:
 
 ## ltfsctl library release
 
+`ltfsctl library release SERIAL [--force] [--request PATH]` 预览并提交临时交还，保留 FDB 目录。`--force` 跳过交互确认，预览摘要及服务端检查仍生效。`library release --request PATH` 重试保存的原操作。
+
 ```text
 将整座带库交给外部应用，保留驱动器内的磁带
 
-Usage: ltfsctl library release [OPTIONS] --namespace <NAMESPACE> --operation <OPERATION>
+Usage: ltfsctl library release [OPTIONS] [SERIAL]
+
+Arguments:
+  [SERIAL]  机械手序列号。重试时可只指定 --request。
 
 Options:
-      --namespace <NAMESPACE>
+      --force                                  跳过交互确认，仍显示影响并执行服务端准入检查
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
-      --operation <OPERATION>
+      --request <REQUEST>                      保存或重用原交还请求文件
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
@@ -1005,20 +1010,9 @@ Options:
 
 ## ltfsctl library acquire
 
-```text
-外部应用停止使用后，引用交还回执重新取得整座带库
+`ltfsctl library acquire SERIAL [--name NAME] [--auto-resume] [--request PATH]` 按机械手序列号首次纳管或接回整座带库。服务端从 FDB 判定操作，并在接回时核对原交还回执。首次纳管可以设置名称和阻塞后自动续跑。
 
-Usage: ltfsctl library acquire [OPTIONS] --namespace <NAMESPACE> --operation <OPERATION> --release <RELEASE>
-
-Options:
-      --namespace <NAMESPACE>
-  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
-      --operation <OPERATION>
-  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --release <RELEASE>
-      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
-  -h, --help                                   Print help
-```
+`ltfsctl library acquire --request PATH` 读取已保存的请求和原操作 UUID，按原目录及交还回执重试。查询任务使用 `task show TASK_ID`。旧的 `-l SERIAL --namespace NAMESPACE --operation OPERATION --release RELEASE` 调用保持兼容。
 
 ## ltfsctl library handoff-status
 

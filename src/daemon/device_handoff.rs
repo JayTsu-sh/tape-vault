@@ -1009,8 +1009,10 @@ pub(super) async fn poll_release(
     control: &DeviceCatalog,
     serial: &str,
     active: Option<(DeviceClaim, &dyn ScsiTransport)>,
+    spool_dir: Option<&std::path::Path>,
     open: &(dyn Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync),
 ) -> Result<bool> {
+    // Let the catalog's bounded transaction finish resolving its own grant.
     let Some((operation, work)) = control
         .catalog
         .drive_release_work(
@@ -1020,20 +1022,206 @@ pub(super) async fn poll_release(
             active.map(|(claim, _)| claim),
         )
         .await
-        .map_err(catalog)?
+        .map_err(|error| {
+            if matches!(
+                error.domain(),
+                crate::managed_catalog::CatalogError::ReleaseProofAttemptUnresolved(_)
+            ) {
+                release_round_uncertain(serial, error.to_string())
+            } else {
+                catalog(error)
+            }
+        })?
     else {
         return Ok(false);
     };
     match work {
+        DeviceReleaseWork::InspectInventory { drives, attempt } => {
+            let (claim, device) = active.expect("必须保留原机械手执行权");
+            let pr_unconfirmed = Cell::new(false);
+            let checked = release_media_guard(
+                control,
+                serial,
+                operation,
+                claim,
+                None,
+                device,
+                &pr_unconfirmed,
+            );
+            let result: Result<()> = async {
+                let inventory = inspect_release_inventory(&checked, serial, claim, &drives)?;
+                checked.verify_proof()?;
+                control
+                    .catalog
+                    .seal_release_inventory(
+                        &control.serial,
+                        control.route,
+                        operation,
+                        claim,
+                        &inventory,
+                    )
+                    .await
+                    .map_err(catalog)
+            }
+            .await;
+            let resolved = checked.commands_resolved() && !pr_unconfirmed.get();
+            if resolved {
+                control
+                    .catalog
+                    .finish_release_proof_attempt(
+                        &control.serial,
+                        control.route,
+                        operation,
+                        serial,
+                        claim,
+                        attempt,
+                    )
+                    .await
+                    .map_err(|error| {
+                        release_round_uncertain(
+                            serial,
+                            format!("交还库存核验记录结清未确认：{error}"),
+                        )
+                    })?;
+            }
+            if let Err(error) = result {
+                record_release_proof_error(
+                    control,
+                    operation,
+                    format!("机械手 {serial} 等待核验交还库存：{error}"),
+                )
+                .await;
+                return Err(proof_error(serial, error, resolved));
+            }
+            return Ok(false);
+        }
+        DeviceReleaseWork::VerifyMedia {
+            index: expected,
+            changer,
+            attempt,
+        } => {
+            let (claim, device) = active.expect("必须保留原驱动器执行权");
+            let pr_unconfirmed = Cell::new(false);
+            let checked = release_media_guard(
+                control,
+                serial,
+                operation,
+                claim,
+                Some(changer),
+                device,
+                &pr_unconfirmed,
+            );
+            let proof: Result<()> = (|| {
+                let Some(expected) = expected else {
+                    if !super::drive::no_medium(&checked)? {
+                        return Err(TapeError::NotReady("驱动器未证实为空".into()));
+                    }
+                    return checked.verify_proof();
+                };
+                let label = crate::ltfs::volume::read_label_pair(&checked)?;
+                let drive = crate::tape::commands::TapeDrive::new(&checked);
+                let construct = crate::ltfs::volume::CommittedIndexConstruct {
+                    volume_uuid: expected.volume_uuid,
+                    generation: expected.generation,
+                    location: expected.location,
+                    sha256: expected.sha256,
+                    incremental: expected.incremental,
+                };
+                let mut budget = crate::ltfs::recovery::RecoveryBudget::default();
+                budget.max_index_bytes = budget
+                    .max_index_bytes
+                    .min(usize::try_from(control.storage.index_bytes).unwrap_or(usize::MAX));
+                budget.index_scratch.directory = spool_dir
+                    .ok_or_else(|| TapeError::NotReady("交还核验缺少驱动器索引工作目录".into()))?
+                    .to_path_buf();
+                budget.index_scratch.max_bytes = control.storage.index_bytes;
+                budget.index_scratch.headroom_bytes = control.storage.headroom_bytes;
+                let proof = crate::ltfs::recovery::verify_dp_ip_head_with_evidence(
+                    &drive, &label, construct, &budget,
+                )?;
+                if proof.full_dp_eod != Some(proof.dp_eod)
+                    || proof.ip_generation != Some(expected.generation)
+                {
+                    return Err(TapeError::NotReady(
+                        "交还等待与 FDB 已确认目录一致的 DP/IP Full".into(),
+                    ));
+                }
+                checked.verify_proof()?;
+                Ok(())
+            })();
+            let resolved = checked.commands_resolved() && !pr_unconfirmed.get();
+            if resolved {
+                control
+                    .catalog
+                    .finish_release_proof_attempt(
+                        &control.serial,
+                        control.route,
+                        operation,
+                        serial,
+                        claim,
+                        attempt,
+                    )
+                    .await
+                    .map_err(|error| {
+                        release_round_uncertain(
+                            serial,
+                            format!("交还介质核验记录结清未确认：{error}"),
+                        )
+                    })?;
+            }
+            if let Err(error) = proof {
+                record_release_proof_error(
+                    control,
+                    operation,
+                    format!("驱动器 {serial} 等待核验交还索引：{error}"),
+                )
+                .await;
+                return Err(proof_error(serial, error, resolved));
+            }
+            control
+                .catalog
+                .confirm_release_media(
+                    &control.serial,
+                    control.route,
+                    operation,
+                    serial,
+                    claim,
+                    changer,
+                    expected,
+                )
+                .await
+                .map_err(catalog)?;
+            return Ok(false);
+        }
         DeviceReleaseWork::Release(key) => {
             let (_, device) = active.expect("只有原执行器可释放原 PR");
-            reservation::clear_reload_registration(device, key)?;
-            require_handoff_released(device)?;
+            if let Err(error) = reservation::clear_reload_registration(device, key)
+                .and_then(|()| require_handoff_released(device))
+            {
+                record_release_proof_error(
+                    control,
+                    operation,
+                    format!("设备 {serial} 等待确认预留释放：{error}"),
+                )
+                .await;
+                return Err(release_round_uncertain(
+                    serial,
+                    format!("原预留释放未确认，等待受控离线核验：{error}"),
+                ));
+            }
         }
         DeviceReleaseWork::Observe => {
             // Use an independent discovery handle for PR IN only.
-            let device = open()?;
-            require_handoff_released(device.as_ref())?;
+            if let Err(error) = open().and_then(|device| require_handoff_released(device.as_ref()))
+            {
+                record_release_proof_error(
+                    control,
+                    operation,
+                    format!("设备 {serial} 等待核验预留释放：{error}"),
+                )
+                .await;
+                return Err(error);
+            }
         }
     }
     control
@@ -1042,6 +1230,120 @@ pub(super) async fn poll_release(
         .await
         .map_err(catalog)?;
     Ok(true)
+}
+
+fn proof_error(serial: &str, error: TapeError, resolved: bool) -> TapeError {
+    if resolved {
+        return error;
+    }
+    release_round_uncertain(serial, format!("交还核验存在结果未明的设备命令：{error}"))
+}
+
+fn release_round_uncertain(serial: &str, detail: String) -> TapeError {
+    TapeError::OwnershipLost {
+        device: serial.to_owned(),
+        detail,
+    }
+}
+
+async fn record_release_proof_error(
+    control: &DeviceCatalog,
+    operation: uuid::Uuid,
+    detail: String,
+) {
+    let detail: String = detail.chars().take(512).collect();
+    if let Err(error) = control
+        .catalog
+        .record_release_blocker(&control.serial, control.route, operation, &detail)
+        .await
+    {
+        log::debug!("未能保存原交还核验阻塞项：{error}");
+    }
+}
+
+fn release_media_guard<'a>(
+    control: &'a DeviceCatalog,
+    serial: &'a str,
+    operation: uuid::Uuid,
+    claim: DeviceClaim,
+    inventory_claim: Option<DeviceClaim>,
+    device: &'a dyn ScsiTransport,
+    pr_unconfirmed: &'a Cell<bool>,
+) -> super::executor::operation_guard::Guard<'a, impl Fn() -> Result<()> + 'a> {
+    super::executor::operation_guard::Guard::new_bracketed_read(device, move || {
+        futures_executor::block_on(control.catalog.require_release_media_authority(
+            &control.serial,
+            control.route,
+            operation,
+            serial,
+            claim,
+            inventory_claim,
+        ))
+        .map_err(catalog)?;
+        let result = reservation::verify_holder_without_ua_retry(device, claim.reservation());
+        if result.is_err() {
+            pr_unconfirmed.set(true);
+        }
+        result
+    })
+}
+
+fn inspect_release_inventory(
+    device: &dyn ScsiTransport,
+    serial: &str,
+    claim: DeviceClaim,
+    drives: &[String],
+) -> Result<std::collections::BTreeMap<String, Option<String>>> {
+    use crate::changer::element::ElementType;
+    let snapshot = super::executor::management::capture_changer(
+        device,
+        serial,
+        drives,
+        claim.node,
+        claim.round,
+    )?;
+    snapshot.robot()?;
+    if snapshot.observation["slot_layout"].is_null()
+        || snapshot
+            .rows
+            .iter()
+            .filter(|row| row.element_type == ElementType::Transport)
+            .count()
+            != usize::from(snapshot.map.transport_count)
+    {
+        return Err(TapeError::NotReady("交还要求完整的机械手库存观测".into()));
+    }
+    let mut observed = std::collections::BTreeMap::new();
+    let mut barcodes = std::collections::BTreeSet::new();
+    for row in snapshot
+        .rows
+        .iter()
+        .filter(|row| row.element_type == ElementType::DataTransfer)
+    {
+        let id = row
+            .drive_serial()
+            .ok_or_else(|| TapeError::NotReady("交还库存缺少驱动器身份".into()))?;
+        let barcode = if row.full {
+            Some(
+                row.volume_tag
+                    .clone()
+                    .filter(|tag| !tag.is_empty())
+                    .ok_or_else(|| TapeError::NotReady("交还库存缺少已装载磁带条码".into()))?,
+            )
+        } else {
+            None
+        };
+        if row.exception
+            || row.disabled
+            || barcode
+                .as_ref()
+                .is_some_and(|tag| !barcodes.insert(tag.clone()))
+            || observed.insert(id.to_owned(), barcode).is_some()
+        {
+            return Err(TapeError::NotReady("交还库存存在异常或重复驱动器".into()));
+        }
+    }
+    Ok(observed)
 }
 
 /// Acquire only this device and only from an empty PR domain. A durable issue

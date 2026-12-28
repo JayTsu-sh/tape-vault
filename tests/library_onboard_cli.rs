@@ -56,6 +56,9 @@ fn serve_sequence(
                 path,
                 body: String::from_utf8_lossy(&req_body).into_owned(),
             });
+            if status == 0 {
+                continue;
+            }
             write!(
                 stream,
                 "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -513,6 +516,149 @@ fn task_list_does_not_report_success_for_a_missing_continuation_page() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("后续分页不可用"));
+}
+
+#[test]
+fn unified_acquire_prepares_once_and_replays_the_saved_request() {
+    let dir = std::env::temp_dir().join(format!("tape-294-request-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let request_file = dir.join("acquire.json");
+    let (address, requests, server) = serve_sequence(vec![
+        (200, json!({"kind":"initial"}).to_string()),
+        (0, String::new()),
+        (
+            409,
+            json!({"error":"acquisition_state_changed"}).to_string(),
+        ),
+    ]);
+    for (attempt, args) in [
+        vec!["acquire", "IBM-01", "--request"],
+        vec!["acquire", "--request"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut args = args;
+        args.push(request_file.to_str().unwrap());
+        let output = cli(&address, &args);
+        assert!(!output.status.success());
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            message.contains(if attempt == 0 {
+                "结果未定"
+            } else {
+                "acquisition_state_changed"
+            }),
+            "{message}"
+        );
+    }
+    server.join().unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request.method.as_str())
+            .collect::<Vec<_>>(),
+        ["GET", "PUT", "PUT"]
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.path == "/admin/libraries/IBM-01/acquisition")
+    );
+    assert_eq!(requests[1].body, requests[2].body);
+    assert_eq!(
+        requests[1].body.as_bytes(),
+        std::fs::read(request_file).unwrap()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn acquire_distinguishes_an_explicit_refusal_from_an_unknown_result() {
+    use std::time::Duration;
+    use tape_rs::client::{ClientError, fdb::FdbClient};
+    use tape_rs::library_acquire::{AcquireTarget, PreparedLibraryAcquire};
+
+    let request = PreparedLibraryAcquire {
+        serial: "IBM-01".into(),
+        operation: Uuid::new_v4(),
+        target: AcquireTarget::Initial { previous: None },
+        name: None,
+        auto_resume: None,
+    };
+    let path = std::path::Path::new("acquire.json");
+    let refusal = json!({"error":"acquisition_writer_unavailable"}).to_string();
+    let (endpoint, _, server) = serve_sequence(vec![(503, refusal.clone())]);
+    let client = FdbClient::new([endpoint])
+        .unwrap()
+        .with_timeouts(Duration::ZERO, Duration::from_secs(2));
+    assert!(matches!(
+        client.submit_library_acquire(&request, path),
+        Err(ClientError::Rejected { status: 503, body }) if body == refusal
+    ));
+    server.join().unwrap();
+
+    let (unknown, _, first) = serve_sequence(vec![(503, String::new())]);
+    let (unavailable, _, second) = serve_sequence(vec![(503, refusal)]);
+    let client = FdbClient::new([unknown, unavailable])
+        .unwrap()
+        .with_timeouts(Duration::ZERO, Duration::from_secs(2));
+    assert!(matches!(
+        client.submit_library_acquire(&request, path),
+        Err(ClientError::Indeterminate(_))
+    ));
+    first.join().unwrap();
+    second.join().unwrap();
+}
+
+#[test]
+fn release_force_still_displays_replica_impact_and_preserves_busy_rejection() {
+    let dir = std::env::temp_dir().join(format!("tape-295-release-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let request_file = dir.join("release.json");
+    let namespace = Uuid::new_v4();
+    let basis = json!({"cluster":"11".repeat(32),"namespace":namespace,"previous":null,"replica_scope":"00".repeat(32)});
+    let preview = json!({"serial":"IBM-01","basis":basis,"replicated_pools":[{
+        "id":Uuid::new_v4(),"name":"archive-dual","local_members":["primary"],
+        "other_libraries":["IBM-02"]
+    }]});
+    let (address, requests, server) = serve_sequence(vec![
+        (200, preview.to_string()),
+        (
+            409,
+            json!({"error":"busy","operations":[Uuid::new_v4()]}).to_string(),
+        ),
+    ]);
+    let output = cli(
+        &address,
+        &[
+            "release",
+            "IBM-01",
+            "--force",
+            "--request",
+            request_file.to_str().unwrap(),
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("archive-dual") && stderr.contains("IBM-02") && stderr.contains("busy"),
+        "{stderr}"
+    );
+    server.join().unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests[0].path,
+        "/libraries/IBM-01/admin/library/release-preview"
+    );
+    assert_eq!(requests[1].method, "PUT");
+    assert_eq!(
+        serde_json::from_str::<Value>(&requests[1].body).unwrap()["preview"],
+        basis
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

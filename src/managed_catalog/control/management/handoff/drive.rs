@@ -1,8 +1,42 @@
 use super::*;
+use crate::library_release::{ReleaseBasis, ReleasePreview};
+use crate::managed_catalog::control::replicated_pools;
 use crate::managed_catalog::drive_ownership::{self, Phase, recall};
+use sha2::{Digest, Sha256};
 
 mod acquire;
+mod media;
 pub(crate) use acquire::{DeviceAcquireEvidence, DeviceAcquireWork};
+pub(in crate::managed_catalog) use media::{release_checkpoint_scoped_at, release_loaded_index_at};
+
+fn release_basis_key(ns: Uuid, serial: &str, operation: Uuid) -> Vec<u8> {
+    let mut key = library_prefix(ns, serial, b'E');
+    key.push(b'p');
+    key.extend_from_slice(operation.as_bytes());
+    key
+}
+
+async fn release_basis_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<ReleaseBasis> {
+    let connection = tr
+        .get(b"\xff\xff/connection_string", false)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let connection =
+        std::str::from_utf8(&connection).map_err(|_| CatalogError::Corrupt("FDB 集群标识无效"))?;
+    let (cluster, _) = connection
+        .split_once('@')
+        .filter(|(cluster, _)| !cluster.is_empty())
+        .ok_or(CatalogError::Corrupt("FDB 集群标识缺失"))?;
+    let previous = read_at(tr, ns, serial, None)
+        .await?
+        .map(|row| row.operation);
+    Ok(ReleaseBasis {
+        cluster: format!("{:x}", Sha256::digest(cluster)),
+        namespace: ns,
+        previous,
+        replica_scope: replicated_pools::release_revision_at(tr, ns).await?,
+    })
+}
 
 fn activation_key(ns: Uuid, serial: &str) -> Vec<u8> {
     library_prefix(ns, serial, b'4')
@@ -24,7 +58,7 @@ struct Activation {
 #[derive(Copy, Clone, Serialize, Deserialize)]
 enum DeviceRelease {
     Waiting(Option<DeviceClaim>),
-    Issued(DeviceClaim),
+    Issued { owner: DeviceClaim, attempt: Uuid },
     Verified,
 }
 
@@ -167,6 +201,15 @@ pub(in crate::managed_catalog) async fn require_device_at(
 }
 
 pub(crate) enum DeviceReleaseWork {
+    InspectInventory {
+        drives: Vec<String>,
+        attempt: Uuid,
+    },
+    VerifyMedia {
+        index: Option<ActiveIndexIdentity>,
+        changer: DeviceClaim,
+        attempt: Uuid,
+    },
     Release(ReservationKey),
     Observe,
 }
@@ -194,17 +237,6 @@ impl ManagedCatalog {
     }
 
     #[cfg(feature = "fdb")]
-    pub(crate) async fn drive_ha_releasing(
-        &self,
-        serial: &str,
-        route: ActiveLibraryRoute,
-    ) -> Result<bool> {
-        let tr = self.db.create_trx()?;
-        let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
-        Ok(read_at(&tr, ns, serial, None)
-            .await?
-            .is_some_and(|row| row.phase == LibraryHandoffPhase::Releasing))
-    }
 
     pub(crate) async fn drive_ha_admitting(
         &self,
@@ -216,11 +248,58 @@ impl ManagedCatalog {
         require_admitting(&tr, ns, serial).await
     }
 
+    pub(crate) async fn preview_drive_ha_release(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+    ) -> Result<ReleasePreview> {
+        let tr = self.db.create_trx()?;
+        let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        if !routing::drive_mode_at(&tr, serial).await? {
+            return Err(CatalogError::Invalid("交还需要逐驱动器模式"));
+        }
+        let basis = release_basis_at(&tr, ns, serial).await?;
+        drop(tr);
+        let mut pools = std::collections::BTreeMap::new();
+        let mut after = None;
+        loop {
+            let tr = self.db.create_trx()?;
+            let page = replicated_pools::release_impact_page_at(
+                &tr,
+                ns,
+                serial,
+                &basis.replica_scope,
+                after.as_deref(),
+            )
+            .await?;
+            pools.extend(page.items.into_iter().map(|pool| (pool.id, pool)));
+            let Some(next) = page.next else {
+                return Ok(ReleasePreview {
+                    serial: serial.to_owned(),
+                    basis,
+                    replicated_pools: pools.into_values().collect(),
+                });
+            };
+            after = Some(next);
+        }
+    }
+
     pub(crate) async fn begin_drive_ha_release(
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
         operation: Uuid,
+    ) -> Result<LibraryHandoff> {
+        self.begin_drive_ha_release_with_preview(serial, route, operation, None)
+            .await
+    }
+
+    pub(crate) async fn begin_drive_ha_release_with_preview(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        operation: Uuid,
+        expected: Option<&ReleaseBasis>,
     ) -> Result<LibraryHandoff> {
         self.db
             .run(|tr, _| async move {
@@ -234,7 +313,14 @@ impl ManagedCatalog {
                         }
                         if let Some(saved) = read_at(&tr, ns, serial, Some(operation)).await? {
                             return if saved.release.is_none() {
-                                Ok(saved)
+                                if let Some(expected) = expected
+                                    && load::<ReleaseBasis>(&tr, &release_basis_key(ns, serial, operation))
+                                        .await?.as_ref() != Some(expected)
+                                {
+                                    Err(CatalogError::IdempotencyMismatch)
+                                } else {
+                                    Ok(saved)
+                                }
                             } else {
                                 Err(CatalogError::Invalid("操作 ID 已用于加载"))
                             };
@@ -242,10 +328,23 @@ impl ManagedCatalog {
                         if library_registry::pending_onboard_at(&tr, serial).await?.is_some() {
                             return Err(CatalogError::OnboardPaused);
                         }
+                        if let Some(current) = read_at(&tr, ns, serial, None).await? {
+                            match current.phase {
+                                LibraryHandoffPhase::Releasing | LibraryHandoffPhase::Acquiring => {
+                                    return Err(CatalogError::LibraryHandoffBusy(vec![current.operation]));
+                                }
+                                LibraryHandoffPhase::Released => {
+                                    return Err(CatalogError::Invalid("带库已经交还"));
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(expected) = expected
+                            && release_basis_at(&tr, ns, serial).await? != *expected
+                        {
+                            return Err(CatalogError::ReleasePreviewChanged);
+                        }
                         require_admitting(&tr, ns, serial).await?;
-                        // Reacquire verifies a loaded drive using its LTFS volume
-                        // identity. A preloaded unassigned cartridge has none.
-                        moves::onboard_homes::require_library_returned_at(&tr, ns, serial).await?;
                         if let Some(gate) = shared_ie::mechanical_gate_at(&tr, ns, serial).await?
                             && let Some(task) = shared_ie::shared_gate_from(&tr, ns, serial, gate).await?
                         {
@@ -254,19 +353,40 @@ impl ManagedCatalog {
                                 .ok_or(CatalogError::Corrupt("共享 I/E 原操作身份无效"))?;
                             return Err(CatalogError::LibraryHandoffBusy(vec![operation]));
                         }
-                        shared_ie::require_handoff_manifest_at(&tr, ns, serial, operation).await?;
+                        // The original intents and this phase change contend in the
+                        // same FDB transaction. A busy release never closes admission.
+                        require_idle_at(&tr, ns, serial, Some(operation)).await?;
+                        let reads = read_activity::blocking_reads_at(&tr, ns, serial).await?;
+                        if !reads.is_empty() {
+                            return Err(CatalogError::LibraryHandoffBusy(reads));
+                        }
+                        if recall::changer_fencing_at(&tr, ns, serial).await?.is_some() {
+                            return Err(CatalogError::PoolBusy);
+                        }
                         let activation = activation_at(&tr, ns, serial).await?;
+                        let mut unassigned_loaded = false;
                         for drive in activation.devices.iter().filter(|device| *device != serial) {
                             let owner = drive_ownership::current(
                                 &tr,
                                 &drive_ownership::owner_key(ns, serial, drive),
                             )
                             .await?;
-                            if owner.is_some_and(|record| {
-                                matches!(record.phase, Phase::UnassignedLoaded | Phase::Fencing { prior_unassigned: true, .. })
-                            }) {
-                                return Err(CatalogError::Invalid("未分池的已装载磁带须先归槽，再交还带库"));
+                            if let Some(volume) = owner.as_ref().and_then(|owner| owner.loaded_volume()) {
+                                volume_write_binding::require_deferred_release_work_at(&tr, ns, volume).await?;
                             }
+                            match owner.map(|record| record.phase) {
+                                Some(Phase::UnassignedLoaded) => unassigned_loaded = true,
+                                Some(Phase::Fencing { .. } | Phase::Draining { .. }) => {
+                                    return Err(CatalogError::PoolBusy);
+                                }
+                                _ => {}
+                            }
+                        }
+                        // Check every device for in-flight work before reporting
+                        // the prerequisites for returning an idle cartridge.
+                        moves::onboard_homes::require_library_returned_at(&tr, ns, serial).await?;
+                        if unassigned_loaded {
+                            return Err(CatalogError::Invalid("未分池的已装载磁带须先归槽，再交还带库"));
                         }
                         let fallback = if let Some(release) = activation.release {
                             let origin = read_at(&tr, ns, serial, Some(release))
@@ -286,6 +406,7 @@ impl ManagedCatalog {
                             .await?
                             .map_or(fallback, DeviceClaim::reservation);
                         let original = LibraryHandoff {
+                            media_proof_required: true,
                             library_serial: serial.to_owned(),
                             namespace: ns,
                             operation,
@@ -300,6 +421,9 @@ impl ManagedCatalog {
                         };
                         crate::managed_catalog::control::library_observations::invalidate_element_placements(&tr, ns, serial);
                         save(&tr, &original);
+                        if let Some(expected) = expected {
+                            write(&tr, &release_basis_key(ns, serial, operation), expected)?;
+                        }
                         Ok(original)
                     }
                     .await,
@@ -317,6 +441,9 @@ impl ManagedCatalog {
         device: &str,
         claim: Option<DeviceClaim>,
     ) -> Result<Option<(Uuid, DeviceReleaseWork)>> {
+        // A retry inside this FDB call may discover its own committed grant.
+        // The actor has not received it or sent any device commands yet.
+        let attempt = Uuid::new_v4();
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
@@ -333,14 +460,27 @@ impl ManagedCatalog {
                         else {
                             return Ok(None);
                         };
-                        require_drained_at(&tr, ns, serial).await?;
+                        require_idle_at(&tr, ns, serial, Some(row.operation)).await?;
                         let key = drain_key(ns, serial);
                         let mut drain = match load::<Drain>(&tr, &key).await? {
-                            Some(drain) if drain.operation == row.operation => drain,
-                            Some(_) => {
-                                return Err(CatalogError::Corrupt("整库交还与原排空操作不符"));
+                            Some(drain) => {
+                                media::require_sealed_at(&tr, ns, serial, &row).await?;
+                                require_drain_identity(&drain, &row)?;
+                                drain
                             }
                             None => {
+                                if !row.media_proof_required {
+                                    row.media_proof_required = true;
+                                    save(&tr, &row);
+                                }
+                                if let media::Progress::Pending(work) = media::progress_at(
+                                    &tr, ns, serial, &row, device, claim, attempt,
+                                )
+                                .await?
+                                {
+                                    return Ok(work.map(|work| (row.operation, work)));
+                                }
+                                require_drained_at(&tr, ns, serial).await?;
                                 let mut steps = std::collections::BTreeMap::new();
                                 for id in &row.devices {
                                     let owner = if id == serial {
@@ -379,19 +519,25 @@ impl ManagedCatalog {
                             .ok_or(CatalogError::OwnerFenced)?;
                         let work = match *step {
                             DeviceRelease::Waiting(Some(owner)) if claim == Some(owner) => {
-                                *step = DeviceRelease::Issued(owner);
+                                *step = DeviceRelease::Issued { owner, attempt };
                                 write(&tr, &key, &drain)?;
                                 DeviceReleaseWork::Release(owner.reservation())
                             }
                             DeviceRelease::Waiting(None) => DeviceReleaseWork::Observe,
+                            DeviceRelease::Issued {
+                                owner,
+                                attempt: saved,
+                            } if claim == Some(owner) && saved == attempt => {
+                                DeviceReleaseWork::Release(owner.reservation())
+                            }
                             // Only this actor knows that its original PR command
                             // returned. A different actor could see the key gone
                             // before the original in-flight command has settled.
-                            DeviceRelease::Issued(owner) if claim == Some(owner) => {
+                            DeviceRelease::Issued { owner, .. } if claim == Some(owner) => {
                                 DeviceReleaseWork::Observe
                             }
                             DeviceRelease::Waiting(Some(_))
-                            | DeviceRelease::Issued(_)
+                            | DeviceRelease::Issued { .. }
                             | DeviceRelease::Verified => {
                                 return Ok(None);
                             }
@@ -425,11 +571,12 @@ impl ManagedCatalog {
                         if row.phase == LibraryHandoffPhase::Released {
                             return Ok(());
                         }
+                        media::require_sealed_at(&tr, ns, serial, &row).await?;
                         let key = drain_key(ns, serial);
                         let mut drain = load::<Drain>(&tr, &key)
                             .await?
-                            .filter(|saved| saved.operation == operation)
                             .ok_or(CatalogError::OwnerFenced)?;
+                        require_drain_identity(&drain, &row)?;
                         let step = drain
                             .steps
                             .get_mut(device)
@@ -447,8 +594,16 @@ impl ManagedCatalog {
                             require_drained_at(&tr, ns, serial).await?;
                             row.phase = LibraryHandoffPhase::Released;
                             row.detail = None;
-                            save(&tr, &row);
+                        } else {
+                            let verified = drain
+                                .steps
+                                .values()
+                                .filter(|step| matches!(step, DeviceRelease::Verified))
+                                .count();
+                            row.detail =
+                                Some(format!("已核验设备释放 {verified}/{}", drain.steps.len()));
                         }
+                        save(&tr, &row);
                         Ok(())
                     }
                     .await,
@@ -472,7 +627,8 @@ impl ManagedCatalog {
         if row.operation != operation || row.phase != LibraryHandoffPhase::Releasing {
             return Err(CatalogError::OwnerFenced);
         }
-        Ok(())
+        media::require_sealed_at(&tr, ns, serial, &row).await?;
+        require_sealed_drain_at(&tr, ns, serial, &row).await
     }
 
     pub(crate) async fn complete_offline_drive_release(
@@ -506,6 +662,8 @@ impl ManagedCatalog {
                             return Err(CatalogError::OwnerFenced);
                         }
                         require_drained_at(&tr, ns, serial).await?;
+                        media::require_sealed_at(&tr, ns, serial, original).await?;
+                        require_sealed_drain_at(&tr, ns, serial, original).await?;
                         let drain = Drain {
                             operation: original.operation,
                             steps: observed
@@ -524,4 +682,23 @@ impl ManagedCatalog {
             })
             .await?
     }
+}
+
+fn require_drain_identity(drain: &Drain, row: &LibraryHandoff) -> Result<()> {
+    if drain.operation != row.operation || !drain.steps.keys().eq(row.devices.iter()) {
+        return Err(CatalogError::Corrupt("整库交还与原排空设备范围不符"));
+    }
+    Ok(())
+}
+
+async fn require_sealed_drain_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    row: &LibraryHandoff,
+) -> Result<()> {
+    let drain = load::<Drain>(tr, &drain_key(ns, serial))
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    require_drain_identity(&drain, row)
 }

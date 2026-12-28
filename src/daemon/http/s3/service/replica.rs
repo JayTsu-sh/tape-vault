@@ -456,6 +456,7 @@ async fn dispatch_drive_replica(
         if let Some(stream) = stream
             && let Some(response) = crate::daemon::http::drive_download::stream_loaded_content(
                 &drive.context,
+                drive.read_control.as_ref(),
                 &owner,
                 crate::daemon::executor::LoadedRead::Replica(Box::new(selection.clone())),
                 stream,
@@ -469,6 +470,7 @@ async fn dispatch_drive_replica(
         }
         return Ok(crate::daemon::http::drive_download::read_loaded_content(
             drive.context.clone(),
+            drive.read_control.as_ref(),
             owner,
             crate::daemon::executor::LoadedRead::Replica(Box::new(selection.clone())),
             range.map(str::to_owned),

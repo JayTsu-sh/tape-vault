@@ -1,6 +1,8 @@
 //! 物理带库在线纳管 API（`PUT/GET /admin/libraries/{changer_serial}/onboarding`）、
 //! 跨节点 Raft 范围复制与动态运行时挂载器。
 
+mod acquisition;
+
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -97,6 +99,7 @@ pub struct OnboardConfig {
     pub node_tx: Sender<NodeInput>,
     pub replicate_timeout: Duration,
     switch_probe: Option<FcSwitchProbe>,
+    acquire_writer: Option<DynamicLibraryRegistry>,
 }
 
 impl OnboardConfig {
@@ -114,7 +117,13 @@ impl OnboardConfig {
             node_tx,
             replicate_timeout: DEFAULT_REPLICATE_TIMEOUT,
             switch_probe: None,
+            acquire_writer: None,
         }
+    }
+
+    pub fn with_acquire_writer(mut self, registry: DynamicLibraryRegistry) -> Self {
+        self.acquire_writer = Some(registry);
+        self
     }
 
     pub fn with_fc_switch_probe(
@@ -143,6 +152,10 @@ pub fn onboard_router(config: OnboardConfig) -> Router {
         .route(
             ONBOARD_PATH,
             get(handle_onboard_status).put(handle_onboard_submit),
+        )
+        .route(
+            "/admin/libraries/{serial}/acquisition",
+            get(acquisition::prepare).put(acquisition::submit),
         )
         .route(INTERNAL_REPLICATE_PATH, post(handle_internal_replicate))
         .route(INTERNAL_FC_SWITCH_PATH, post(handle_internal_fc_switch))
@@ -1180,6 +1193,7 @@ async fn existing_onboard_response(
     options: &LibraryOnboardOptions,
     normalized_port: Option<&str>,
     initial_read: bool,
+    expected_namespace: Option<Uuid>,
 ) -> Option<Response> {
     let (existing, needs_registration) =
         match config.catalog.read_library_onboard_for_put(serial).await {
@@ -1187,6 +1201,9 @@ async fn existing_onboard_response(
             Ok(None) => return None,
             Err(error) => return Some(catalog_error_response(error)),
         };
+    if expected_namespace.is_some_and(|namespace| existing.namespace != namespace) {
+        return Some(acquisition::state_changed());
+    }
     if !existing.matches_options(
         options.name.as_deref(),
         normalized_port,
@@ -1209,7 +1226,7 @@ async fn existing_onboard_response(
             let basis = existing.clone();
             let resumed = config
                 .catalog
-                .admit_library_onboard_at(
+                .admit_library_onboard_with_binding(
                     LibraryOnboardInput {
                         changer_serial: existing.changer_serial,
                         namespace: existing.namespace,
@@ -1221,6 +1238,8 @@ async fn existing_onboard_response(
                     },
                     Some(&basis),
                     Default::default(),
+                    expected_namespace.is_some(),
+                    None,
                 )
                 .await;
             finish_admission(config, resumed).await
@@ -1252,6 +1271,22 @@ async fn handle_onboard_submit(
             );
         }
     };
+    submit_onboard(&state.config, serial, req, None).await
+}
+
+#[derive(Clone, Copy)]
+struct OnboardBinding {
+    namespace: Uuid,
+    initial_generation: Option<Option<Uuid>>,
+}
+
+async fn submit_onboard(
+    config: &OnboardConfig,
+    serial: String,
+    req: LibraryOnboardOptions,
+    binding: Option<OnboardBinding>,
+) -> Response {
+    let expected_namespace = binding.map(|binding| binding.namespace);
     if let Err(error) = crate::managed_catalog::validate_onboard_serial(&serial) {
         let reason = BlockingReason {
             code: "invalid_device_scope".into(),
@@ -1278,19 +1313,50 @@ async fn handle_onboard_submit(
 
     // Read the current record before initiating any physical discovery.
     if let Some(response) = existing_onboard_response(
-        &state.config,
+        config,
         &serial,
         &req,
         normalized_port.as_deref(),
         true,
+        expected_namespace,
     )
     .await
     {
         return response;
     }
 
+    if let Some(binding) = binding {
+        let Some(previous) = binding.initial_generation else {
+            return acquisition::state_changed();
+        };
+        match config
+            .catalog
+            .prepared_library_acquire_target(&serial)
+            .await
+        {
+            Ok(crate::library_acquire::AcquireTarget::Initial { previous: current })
+                if current == previous => {}
+            Ok(_) => {
+                if let Some(response) = existing_onboard_response(
+                    config,
+                    &serial,
+                    &req,
+                    normalized_port.as_deref(),
+                    false,
+                    expected_namespace,
+                )
+                .await
+                {
+                    return response;
+                }
+                return acquisition::state_changed();
+            }
+            Err(error) => return catalog_error_response(error),
+        }
+    }
+
     // 2. 实时跨节点只读发现 + 严格前置校验（任何失败均返回 4xx 且零 FDB 写入）。
-    let discovery = match discover::try_collect_cluster_discovery(&state.config.discover).await {
+    let discovery = match discover::try_collect_cluster_discovery(&config.discover).await {
         Ok(response) => response,
         Err(detail) => {
             return reply(
@@ -1304,11 +1370,12 @@ async fn handle_onboard_submit(
         Err(failure) => {
             // 发现期间可能有并发操作登记了同一带库。
             if let Some(response) = existing_onboard_response(
-                &state.config,
+                config,
                 &serial,
                 &req,
                 normalized_port.as_deref(),
                 false,
+                expected_namespace,
             )
             .await
             {
@@ -1327,13 +1394,12 @@ async fn handle_onboard_submit(
     };
 
     // 3. FDB 原子意图落盘 + 初始化驱动器级 HA 路由与原生逻辑带库支持。
-    let outcome = state
-        .config
+    let outcome = config
         .catalog
-        .admit_library_onboard_at(
+        .admit_library_onboard_with_binding(
             LibraryOnboardInput {
                 changer_serial: preflight.changer_serial,
-                namespace: Uuid::new_v4(),
+                namespace: expected_namespace.unwrap_or_else(Uuid::new_v4),
                 name: req.name,
                 changer_target_port: preflight.changer_target_port,
                 requested_changer_target_port: normalized_port,
@@ -1342,9 +1408,11 @@ async fn handle_onboard_submit(
             },
             None,
             preflight.device_models,
+            expected_namespace.is_some(),
+            binding.and_then(|binding| binding.initial_generation),
         )
         .await;
-    finish_admission(&state.config, outcome).await
+    finish_admission(config, outcome).await
 }
 
 async fn finish_admission(

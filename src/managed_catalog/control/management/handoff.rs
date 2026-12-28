@@ -3,6 +3,7 @@ use crate::scsi::reservation::ReservationKey;
 use serde::{Deserialize, Serialize};
 
 pub(in crate::managed_catalog) mod drive;
+pub(in crate::managed_catalog) mod read_activity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -32,6 +33,8 @@ fn acquiring_keeps_the_loading_status_in_json() {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryHandoff {
+    #[serde(default, skip_serializing_if = "legacy_media_protocol")]
+    pub media_proof_required: bool,
     pub library_serial: String,
     pub namespace: Uuid,
     pub operation: Uuid,
@@ -43,6 +46,10 @@ pub struct LibraryHandoff {
     pub owner_epoch: u64,
     pub devices: Vec<String>,
     pub detail: Option<String>,
+}
+
+fn legacy_media_protocol(required: &bool) -> bool {
+    !*required
 }
 
 fn state_key(ns: Uuid, serial: &str) -> Vec<u8> {
@@ -229,9 +236,6 @@ pub(in crate::managed_catalog) async fn require_drained_at(
     ns: Uuid,
     serial: &str,
 ) -> Result<()> {
-    let mut uploads = key(b'0');
-    uploads.extend_from_slice(ns.as_bytes());
-    let mut blocking = selected_pool::pending_ids_at(tr, ns, serial, 16).await?;
     let release = if routing::drive_mode_at(tr, serial).await? {
         read_at(tr, ns, serial, None)
             .await?
@@ -245,8 +249,7 @@ pub(in crate::managed_catalog) async fn require_drained_at(
     } else {
         None
     };
-    if let Some(release) = release {
-        shared_ie::require_handoff_manifest_at(tr, ns, serial, release).await?;
+    if release.is_some() {
         require_loaded_deferred_ip_drained_at(
             tr,
             ns,
@@ -254,6 +257,21 @@ pub(in crate::managed_catalog) async fn require_drained_at(
             &drive::devices_at(tr, ns, serial).await?,
         )
         .await?;
+    }
+    require_idle_at(tr, ns, serial, release).await
+}
+
+async fn require_idle_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    release: Option<Uuid>,
+) -> Result<()> {
+    let mut uploads = key(b'0');
+    uploads.extend_from_slice(ns.as_bytes());
+    let mut blocking = selected_pool::pending_ids_at(tr, ns, serial, 16).await?;
+    if let Some(release) = release {
+        shared_ie::require_handoff_manifest_at(tr, ns, serial, release).await?;
     } else {
         blocking.extend(shared_ie::blocking_exports_at(tr, serial).await?);
         blocking.extend(shared_ie::blocking_deposits_at(tr, serial).await?);
@@ -489,6 +507,22 @@ impl ManagedCatalog {
                         let Some(current) = read_at(&tr, ns, serial, None).await? else {
                             return Ok(true);
                         };
+                        if current.phase == LibraryHandoffPhase::Releasing {
+                            let writer = volume_write_binding::release_writer_owner_at(
+                                &tr,
+                                ns,
+                                index.volume_uuid,
+                                owner,
+                            )
+                            .await?;
+                            let expected =
+                                drive::release_loaded_index_at(&tr, ns, serial, &current, &writer)
+                                    .await?
+                                    .ok_or(CatalogError::OwnerFenced)?;
+                            // The release separately reads both Full indexes and
+                            // does not create an external re-acquire receipt here.
+                            return Ok(complete && expected == index);
+                        }
                         if current.phase != LibraryHandoffPhase::Online {
                             return Err(CatalogError::OwnerFenced);
                         }

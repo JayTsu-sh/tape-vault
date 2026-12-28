@@ -51,7 +51,7 @@ struct Args {
     #[arg(long, value_name = "PATH")]
     fdb_cluster_file: Option<PathBuf>,
     /// 全体执行器停机且原命令排空后，核验现有逐驱动器交还操作
-    #[arg(long, group = "verify_library_handoff_offline", value_name = "SERIAL", requires_all = ["fdb_cluster_file", "handoff_namespace", "verify_release_operation"],
+    #[arg(long, group = "verify_library_handoff_offline", value_name = "SERIAL", requires_all = ["fdb_cluster_file", "handoff_namespace", "verify_release_operation", "confirm_release_commands_drained"],
         conflicts_with_all = ["fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode"])]
     verify_library_release_offline: Option<String>,
     /// 停止所有设备访问并排空命令后，核验逐驱动器原加载的空 PR 状态
@@ -84,6 +84,9 @@ struct Args {
     /// 已发起且待核验的原交还操作 UUID
     #[arg(long, requires = "verify_library_release_offline", value_name = "UUID")]
     verify_release_operation: Option<uuid::Uuid>,
+    /// 确认所有设备访问已停止，且原命令均已结清
+    #[arg(long, requires = "verify_library_release_offline")]
+    confirm_release_commands_drained: bool,
     /// 在原整库交还完成并排空设备命令后，核验并发布原共享 I/E 布局申请
     #[arg(long, group = "verify_library_handoff_offline", value_name = "SERIAL",
         requires_all = ["fdb_cluster_file", "handoff_namespace", "shared_ie_layout_operation", "shared_ie_layout_authorization", "confirm_layout_commands_drained"],

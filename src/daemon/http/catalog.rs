@@ -450,6 +450,10 @@ fn metadata_router(ctx: Arc<Context>) -> Router {
             axum::routing::post(pools::rescan),
         )
         .route(
+            "/libraries/{serial}/admin/library/release-preview",
+            get(handoff::preview),
+        )
+        .route(
             "/libraries/{serial}/admin/library/handoffs/{operation}",
             get(handoff::status).put(handoff::submit),
         )
