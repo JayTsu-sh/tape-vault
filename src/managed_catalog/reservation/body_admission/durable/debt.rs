@@ -1244,6 +1244,24 @@ pub(in crate::managed_catalog) async fn occupied_file_count_at(
             .checked_add(Box::pin(frontier::paged::occupied_at(tr, &admission.original)).await?)
             .ok_or(CatalogError::Corrupt("分页正文占用数溢出"));
     }
+    if let Some((_, raw)) = rows
+        .items
+        .iter()
+        .find(|(key, raw)| key.len() == prefix.len() + 16 && raw.starts_with(b"SRD1"))
+    {
+        let pending = super::super::shared_records::DeferredSharedReservation::decode(raw)?;
+        if frontier::paged::require_shared_membership_at(tr, &pending, true).await? {
+            return count
+                .checked_add(
+                    Box::pin(frontier::paged::occupied_at(
+                        tr,
+                        pending.plan().members()[0].intent(),
+                    ))
+                    .await?,
+                )
+                .ok_or(CatalogError::Corrupt("分页正文占用数溢出"));
+        }
+    }
     if rows.next.is_some() {
         return Err(CatalogError::Corrupt("原正文占用超过范围预算"));
     }

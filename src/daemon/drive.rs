@@ -29,6 +29,8 @@ mod assign;
 mod intake;
 mod monitor;
 mod mount;
+#[cfg(feature = "fdb")]
+mod write_qualification;
 use mount::{SuspendedMount, verify_identity};
 mod move_source;
 mod nodes;
@@ -265,6 +267,8 @@ struct ActiveDrive {
     paged_continuation_qualified: bool,
     #[cfg(feature = "fdb")]
     paged_route_advertised: bool,
+    #[cfg(feature = "fdb")]
+    write_qualification: Option<write_qualification::WriteQualificationScope>,
     #[cfg(feature = "fdb")]
     range_predecessor: Option<reservation::ReservationKey>,
     #[cfg(feature = "fdb")]
@@ -640,6 +644,8 @@ impl Worker {
             paged_continuation_qualified: false,
             #[cfg(feature = "fdb")]
             paged_route_advertised: false,
+            #[cfg(feature = "fdb")]
+            write_qualification: None,
             #[cfg(feature = "fdb")]
             range_predecessor: None,
             #[cfg(feature = "fdb")]
@@ -1103,6 +1109,12 @@ impl Worker {
             active.session = session;
         }
         checked.verify_proof()?;
+        #[cfg(feature = "fdb")]
+        if let Some(epoch) = active.writer {
+            drop(checked);
+            self.refresh_write_qualification(active, &owner, epoch, Some((&label, recall_mount)))
+                .await?;
+        }
         Ok(DriveRecovery::Volume(owner))
     }
 

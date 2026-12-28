@@ -76,6 +76,8 @@ pub(in crate::daemon) fn confirmed_response(cdb: &[u8], error: &TapeError) -> bo
 }
 
 type Preflight<'a> = &'a dyn Fn(&[u8]) -> Result<()>;
+#[cfg(feature = "fdb")]
+type CompletionCheck<'a> = &'a dyn Fn(&[u8], &ScsiResult) -> Result<()>;
 
 #[cfg(feature = "fdb")]
 struct FixedBodyWriteLane<'a> {
@@ -89,6 +91,8 @@ pub(in crate::daemon) struct Guard<'a, F> {
     authority: F,
     writes: Option<&'a std::sync::atomic::AtomicBool>,
     preflight: Option<Preflight<'a>>,
+    #[cfg(feature = "fdb")]
+    completion_check: Option<CompletionCheck<'a>>,
     lost: Mutex<Option<String>>,
     command_unconfirmed: std::sync::atomic::AtomicBool,
     latch_unit_attention: bool,
@@ -105,6 +109,8 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
             authority,
             writes: None,
             preflight: None,
+            #[cfg(feature = "fdb")]
+            completion_check: None,
             lost: Mutex::new(None),
             command_unconfirmed: std::sync::atomic::AtomicBool::new(false),
             latch_unit_attention: false,
@@ -126,6 +132,14 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
     /// Verify command preconditions that the command itself can invalidate.
     pub(in crate::daemon) fn with_preflight(mut self, preflight: Preflight<'a>) -> Self {
         self.preflight = Some(preflight);
+        self
+    }
+
+    /// Require a positively validated transport response before the post-command
+    /// authority observation. A failed or unconfirmed completion forbids that query.
+    #[cfg(feature = "fdb")]
+    pub(in crate::daemon) fn with_completion_check(mut self, check: CompletionCheck<'a>) -> Self {
+        self.completion_check = Some(check);
         self
     }
 
@@ -403,6 +417,21 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
         result: Result<ScsiResult>,
         latch_unit_attention: bool,
     ) -> Result<ScsiResult> {
+        #[cfg(feature = "fdb")]
+        if let Some(check) = self.completion_check {
+            match &result {
+                Ok(value) => {
+                    if let Err(error) = check(cdb, value) {
+                        self.latch_unconfirmed(&error);
+                        return Err(error);
+                    }
+                }
+                Err(error) => {
+                    self.latch_unconfirmed(error);
+                    return result;
+                }
+            }
+        }
         let result = match result {
             Ok(value) if latch_unit_attention && value.sense.sense_key == 6 => {
                 Err(TapeError::ScsiCommand {

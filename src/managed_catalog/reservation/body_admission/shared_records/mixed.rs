@@ -97,6 +97,7 @@ impl MixedReservation {
     }
 
     fn require_pair(ordinary: &MixedOrdinary, shared: &DeferredSharedReservation) -> Result<()> {
+        shared.require_multiple_members()?;
         Self::require_pair_plan(ordinary, shared.plan())
     }
 

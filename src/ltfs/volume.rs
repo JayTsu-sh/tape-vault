@@ -829,6 +829,15 @@ impl DeferredVolumeSession {
 
 impl VolumeSession {
     #[cfg(feature = "fdb")]
+    pub(crate) fn witnessed_label(
+        &self,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        key: crate::scsi::reservation::ReservationKey,
+    ) -> Option<&LtfsLabel> {
+        self.matches_device(device, key).then_some(&self.label)
+    }
+
+    #[cfg(feature = "fdb")]
     pub(crate) fn matches_device(
         &self,
         device: &dyn crate::scsi::transport::ScsiTransport,
@@ -6217,6 +6226,41 @@ impl<'a> LtfsVolume<'a> {
             attributes,
             Self::persist_verified_shared_body,
         )
+    }
+
+    /// Retain the first shared group's exact physical and published directory witness.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn activate_first_paged_shared(
+        &mut self,
+        end: &SharedBodyEnd,
+        source_proof: [u8; 32],
+        after_view: [u8; 32],
+    ) -> Result<()> {
+        self.require_mixed_shared_body_witness(end)?;
+        if self.deferred_recovery.is_some()
+            || self.p1_write_head != end.end_block
+            || !self.dirty
+            || crate::managed_catalog::DeferredBodyRecovery::fingerprint_view(&self.working)?
+                != after_view
+        {
+            return Err(TapeError::ReadIntegrity("分页共享首组连续证明不同"));
+        }
+        self.deferred_recovery = Some(DeferredRecoveryState {
+            source_proof,
+            after_view,
+            reservation: end.reservation,
+            device_epoch: end.session,
+            medium_token: end.medium,
+            physical_done: false,
+            continuous: true,
+            group_count: 1,
+            next_group: None,
+            execution_guard: end.execution,
+            guarded_handle: end.guarded_handle,
+        });
+        self.deferred_mount = Some((end.reservation, end.session, end.medium, end.guarded_handle));
+        self.writable = true;
+        self.require_deferred_pending()
     }
 
     /// Advance the retained paged physical witness after the shared publication has committed.

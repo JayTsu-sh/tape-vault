@@ -150,6 +150,7 @@ impl Group {
             durable::debt::frontier::paged::require_shared_membership_at(tr, &pending, !settled)
                 .await?;
         if !paged {
+            pending.require_multiple_members()?;
             mixed::require_no_target_history_at(tr, &pending).await?;
         }
         standalone::require_no_suffix_at(tr, &pending).await?;

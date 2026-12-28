@@ -192,6 +192,16 @@ pub(super) fn terminal_result(bytes: &[u8], fingerprint: &[u8]) -> Result<Publis
     if !matches!(bytes.len(), 41 | 73) {
         return Err(CatalogError::Corrupt("请求终态标记"));
     }
+    if bytes[0] == 4 {
+        if bytes.len() != 41 || read_u64(&bytes[33..41]) != 0 {
+            return Err(CatalogError::Corrupt("未发令上传原请求标记"));
+        }
+        return Ok(if &bytes[1..33] == fingerprint {
+            PublishOutcome::AttemptDiscarded
+        } else {
+            PublishOutcome::OperationConflict
+        });
+    }
     let deferred = bytes[0] == 2;
     if (!deferred && bytes[0] > 1)
         || (deferred && bytes.len() != 73)
@@ -217,7 +227,7 @@ pub(super) fn reservation_terminal_result(
     fingerprint: &[u8; 32],
 ) -> Result<PublishOutcome> {
     let result = terminal_result(bytes, bytes.get(1..33).unwrap_or_default())?;
-    if bytes[0] != 1 && bytes.len() != 73 {
+    if !matches!(bytes[0], 1 | 4) && bytes.len() != 73 {
         return Err(CatalogError::Corrupt("上传终态缺少原请求指纹"));
     }
     let saved = if bytes.len() == 73 {
@@ -230,6 +240,14 @@ pub(super) fn reservation_terminal_result(
     } else {
         result
     })
+}
+
+/// Exact original upload was proven never issued. Keep its immutable
+/// fingerprint at the existing operation key until a new Q is reserved.
+pub(super) fn retryable_upload_value(fingerprint: &[u8; 32]) -> Vec<u8> {
+    let mut value = terminal_value(fingerprint, None);
+    value[0] = 4;
+    value
 }
 
 pub(super) fn terminal_value(fingerprint: &[u8], version: Option<u64>) -> Vec<u8> {

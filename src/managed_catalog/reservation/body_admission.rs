@@ -750,6 +750,21 @@ impl ManagedCatalog {
                 .await
                 .map(PendingWriterBody::Deferred);
         }
+        if let Some((_key, raw)) = rows
+            .items
+            .iter()
+            .find(|(key, raw)| key.len() == prefix.len() + 16 && raw.starts_with(b"SRD1"))
+        {
+            let pending = shared_records::DeferredSharedReservation::decode(raw)?;
+            if paged_frontier::require_shared_membership_at(&tr, &pending, true).await? {
+                return Box::pin(paged_frontier::pending_first_at(
+                    &tr,
+                    pending.plan().members()[0].intent(),
+                ))
+                .await
+                .map(PendingWriterBody::Deferred);
+            }
+        }
         if rows.next.is_some() {
             return Err(CatalogError::Corrupt("原延迟正文组超过范围预算"));
         }

@@ -5,6 +5,39 @@ use super::drive_ownership::{
 };
 use super::*;
 
+/// Advisory queue eligibility is installed in the original reserve transaction.
+/// It confers no physical issue authority.
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) async fn qualify_open_paged_route_at(
+    tr: &Transaction,
+    route: ActiveLibraryRoute,
+    original: &ActiveFileIntent,
+    reservation: crate::scsi::reservation::ReservationKey,
+    shared: bool,
+) -> Result<()> {
+    let ns = require_for_route(
+        tr,
+        &original.library_serial,
+        route,
+        original.owner_epoch,
+        original.volume_id,
+    )
+    .await?;
+    let mut writer = writer_at(tr, ns, original.volume_id)
+        .await?
+        .filter(|writer| {
+            writer.epoch == original.owner_epoch
+                && !writer.recovering
+                && writer.claim.reservation() == reservation
+        })
+        .ok_or(CatalogError::OwnerFenced)?;
+    let hint =
+        super::reservation::qualify_open_route_at(tr, original, route, reservation, shared).await?;
+    writer.qualified_paged = None;
+    writer.open_paged = Some(hint);
+    store_writer(tr, ns, original.volume_id, &writer)
+}
+
 const DRIVE_EPOCH: u64 = 1 << 63;
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -20,6 +53,9 @@ struct VolumeWriteBinding {
     #[cfg(feature = "fdb")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     qualified_paged: Option<reservation::QualifiedPagedRoute>,
+    #[cfg(feature = "fdb")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open_paged: Option<reservation::OpenPagedRoute>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -490,6 +526,28 @@ pub(super) async fn refund_unissued_shared_space_at(
     store_writer(tr, intent.namespace, intent.volume_id, &writer)?;
     tr.set(&capacity_key(intent.volume_id), &remaining.to_be_bytes());
     Ok(())
+}
+
+/// A recovering successor has no write-space budget until physical
+/// recovery confirms its append boundary. Preserve the old conservative
+/// remaining-space evidence; only an unchanged original writer may refund.
+pub(super) async fn refund_unissued_shared_recovery_at(
+    tr: &Transaction,
+    intent: &ActiveFileIntent,
+    current_epoch: u64,
+    bytes: u64,
+) -> Result<()> {
+    let writer = writer_at(tr, intent.namespace, intent.volume_id)
+        .await?
+        .filter(|writer| writer.epoch == current_epoch)
+        .ok_or(CatalogError::OwnerFenced)?;
+    if current_epoch == intent.owner_epoch && !writer.recovering {
+        refund_unissued_shared_space_at(tr, intent, bytes).await
+    } else if writer.recovering && writer.space.is_none() {
+        Ok(())
+    } else {
+        Err(CatalogError::OwnerFenced)
+    }
 }
 
 pub(super) fn is_drive_epoch(epoch: u64) -> bool {
@@ -1388,6 +1446,35 @@ impl ManagedCatalog {
                     Err(error) => return Err(error),
                 }
                 None
+            } else if let Some(open) = writer.open_paged.as_ref() {
+                match reservation::open_route_at(
+                    &tr,
+                    serial,
+                    route,
+                    writer.epoch,
+                    current,
+                    claim.reservation(),
+                    open,
+                )
+                .await
+                {
+                    Ok(true) => paged_continuation = Some(open.shared),
+                    Ok(false) => return Ok(None),
+                    Err(error)
+                        if matches!(
+                            error.domain(),
+                            CatalogError::Incomplete
+                                | CatalogError::PoolBusy
+                                | CatalogError::OwnerFenced
+                                | CatalogError::Corrupt(_)
+                                | CatalogError::Invalid(_)
+                        ) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                }
+                None
             } else {
                 match reservation::pending_frontier_queueable_at(
                     &tr,
@@ -1612,6 +1699,8 @@ impl ManagedCatalog {
                             space: None,
                             #[cfg(feature = "fdb")]
                             qualified_paged: None,
+                            #[cfg(feature = "fdb")]
+                            open_paged: None,
                         })?;
                         // Domain errors returned by retry_result commit queued
                         // mutations. Finish all fallible preparation first.
@@ -1671,6 +1760,7 @@ impl ManagedCatalog {
                         )
                         .await?;
                         writer.qualified_paged = Some(qualification);
+                        writer.open_paged = None;
                         store_writer(&tr, ns, original.volume_id, &writer)
                     }
                     .await,
@@ -1740,7 +1830,9 @@ impl ManagedCatalog {
                             .await?
                             .filter(|writer| writer.epoch == epoch)
                             .ok_or(CatalogError::OwnerFenced)?;
-                        if writer.qualified_paged.take().is_some() {
+                        if writer.qualified_paged.take().is_some()
+                            | writer.open_paged.take().is_some()
+                        {
                             store_writer(&tr, ns, volume, &writer)?;
                         }
                         Ok(())

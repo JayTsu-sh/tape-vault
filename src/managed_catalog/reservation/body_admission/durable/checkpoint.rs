@@ -1090,6 +1090,40 @@ impl ManagedCatalog {
             });
         }
         let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
+        let initial_shared = {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            debt::frontier::paged::initial_shared_group_at(&tr, intent)
+                .await
+                .map_err(catalog)?
+        };
+        if let Some((group, true)) = initial_shared {
+            if let Some(base) = Box::pin(self.recover_unissued_initial_shared(
+                intent,
+                group,
+                route,
+                writer_epoch,
+                reservation,
+                device,
+            ))
+            .await?
+            {
+                return Ok(Some(base));
+            }
+            Box::pin(self.recover_original_standalone_shared_group(
+                intent.namespace,
+                intent.volume_id,
+                group,
+                route,
+                writer_epoch,
+                reservation,
+                device,
+            ))
+            .await?;
+        }
         // Resolve a later original before selecting any physical index plan.
         // Incomplete evidence never makes the earlier prefix checkpointable.
         Box::pin(self.recover_pending_paged_shared_original(
@@ -1163,28 +1197,55 @@ impl ManagedCatalog {
             } else {
                 false
             };
-            if typed {
+            if typed || initial_shared.is_some() {
+                let shared_prefix = if initial_shared.is_some() {
+                    Some(
+                        debt::frontier::paged::checkpoint_prefix_for_member_at(&tr, intent)
+                            .await
+                            .map_err(catalog)?
+                            .0,
+                    )
+                } else {
+                    None
+                };
                 drop(tr);
-                let settled = Box::pin(self.run_typed_checkpoint(
-                    intent,
-                    route,
-                    writer_epoch,
-                    reservation,
-                    device,
-                    dp_only,
-                    admit,
-                    #[cfg(test)]
-                    false,
-                    #[cfg(test)]
-                    false,
-                    #[cfg(test)]
-                    false,
-                    #[cfg(test)]
-                    &mut 0,
-                    #[cfg(test)]
-                    || Ok(()),
-                ))
-                .await?;
+                let settled = if let Some(prefix) = shared_prefix {
+                    Box::pin(self.run_scalable_checkpoint(
+                        &prefix,
+                        route,
+                        writer_epoch,
+                        reservation,
+                        device,
+                        dp_only,
+                        admit,
+                        #[cfg(test)]
+                        false,
+                        #[cfg(test)]
+                        false,
+                    ))
+                    .await?
+                } else {
+                    Box::pin(self.run_typed_checkpoint(
+                        intent,
+                        route,
+                        writer_epoch,
+                        reservation,
+                        device,
+                        dp_only,
+                        admit,
+                        #[cfg(test)]
+                        false,
+                        #[cfg(test)]
+                        false,
+                        #[cfg(test)]
+                        false,
+                        #[cfg(test)]
+                        &mut 0,
+                        #[cfg(test)]
+                        || Ok(()),
+                    ))
+                    .await?
+                };
                 // A Full request may encounter a previously sealed DP-only
                 // plan. Recover that exact plan first, then settle its
                 // retained IP on the same logical generation.

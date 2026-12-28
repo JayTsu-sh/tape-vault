@@ -42,7 +42,8 @@ pub(in crate::managed_catalog) use body_admission::{
 
 #[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use body_admission::paged_frontier::{
-    QualifiedPagedRoute, qualified_route_at, qualify_route_at,
+    OpenPagedRoute, QualifiedPagedRoute, open_route_at, qualified_route_at, qualify_open_route_at,
+    qualify_route_at,
 };
 #[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use body_admission::{
@@ -800,7 +801,8 @@ impl ManagedCatalog {
         let result = terminal
             .as_deref()
             .map(|bytes| requests::reservation_terminal_result(bytes, &intent.fingerprint()))
-            .transpose()?;
+            .transpose()?
+            .filter(|outcome| *outcome != PublishOutcome::AttemptDiscarded);
         #[cfg(feature = "fdb")]
         if let (Some(bytes), Some(PublishOutcome::AlreadyApplied(version))) =
             (terminal.as_deref(), result)
@@ -880,6 +882,15 @@ impl ManagedCatalog {
         &self,
         members: &[BodyAppendAdmission],
     ) -> Result<()> {
+        Box::pin(self.reserve_active_deferred_group_queueable(members, None)).await
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) async fn reserve_active_deferred_group_queueable(
+        &self,
+        members: &[BodyAppendAdmission],
+        queue_shared: Option<bool>,
+    ) -> Result<()> {
         let expected = members.iter().collect::<Vec<_>>();
         body_admission::validate_ordered_group(&expected)?;
         #[cfg(not(test))]
@@ -922,6 +933,14 @@ impl ManagedCatalog {
                 .await?;
             }
             body_admission::require_exact_group_at(&tr, &expected).await?;
+            if let Some(shared) = queue_shared {
+                Box::pin(body_admission::paged_frontier::qualify_admitted_queue_at(
+                    &tr,
+                    &members[0],
+                    shared,
+                ))
+                .await?;
+            }
             match tr.commit().await {
                 Ok(_) => return Ok(()),
                 // Parallel members update the same original parent permit row.
@@ -941,6 +960,16 @@ impl ManagedCatalog {
         &self,
         members: &[BodyAppendAdmission],
         prior: &PublishedDeferredGroup,
+    ) -> Result<()> {
+        Box::pin(self.reserve_next_paged_deferred_group_queueable(members, prior, None)).await
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) async fn reserve_next_paged_deferred_group_queueable(
+        &self,
+        members: &[BodyAppendAdmission],
+        prior: &PublishedDeferredGroup,
+        queue_shared: Option<bool>,
     ) -> Result<()> {
         let expected = members.iter().collect::<Vec<_>>();
         body_admission::validate_ordered_group(&expected)?;
@@ -966,6 +995,14 @@ impl ManagedCatalog {
                 }
             }
             body_admission::require_exact_group_at(&tr, &expected).await?;
+            if let Some(shared) = queue_shared {
+                Box::pin(body_admission::paged_frontier::qualify_admitted_queue_at(
+                    &tr,
+                    &members[0],
+                    shared,
+                ))
+                .await?;
+            }
             match tr.commit().await {
                 Ok(_) => return Ok(()),
                 Err(error) if error.is_retryable_not_committed() && retries < 3 => {
@@ -1112,18 +1149,18 @@ impl ManagedCatalog {
             return Ok(PublishOutcome::RequestEpochClosed);
         }
         let stub = receipt_stub(intent);
-        if let Some(terminal) = tr
-            .get(
-                &op_key(intent.namespace, intent.request_epoch, intent.operation_id),
-                false,
-            )
-            .await?
-        {
-            return requests::reservation_terminal_result(
+        let operation_key = op_key(intent.namespace, intent.request_epoch, intent.operation_id);
+        let retryable = if let Some(terminal) = tr.get(&operation_key, false).await? {
+            match requests::reservation_terminal_result(
                 &terminal,
                 &cancellation_fingerprint(intent),
-            );
-        }
+            )? {
+                PublishOutcome::AttemptDiscarded => true,
+                result => return Ok(result),
+            }
+        } else {
+            false
+        };
         let sealed_reclaim = control::reclaim::require_intent_in(tr, intent, context).await?;
         if !control::receipt_placement_matches(tr, &stub).await? {
             return Ok(PublishOutcome::PlacementMismatch);
@@ -1264,6 +1301,9 @@ impl ManagedCatalog {
             }
         }
         if let Some(existing) = existing {
+            if retryable {
+                return Err(CatalogError::Corrupt("未发令上传原请求与当前预约冲突"));
+            }
             let (saved, permit) = decode(
                 &existing,
                 intent.namespace,
@@ -1374,6 +1414,9 @@ impl ManagedCatalog {
             debit.apply(tr);
         }
         tr.set(&key, &encode_version(&intent, permit, version));
+        if retryable {
+            tr.clear(&operation_key);
+        }
         if let Some(body) = body {
             body_admission::store(tr, body);
         }
