@@ -510,6 +510,12 @@ pub(in crate::managed_catalog) async fn confirmed_deferred_receipt_at(
     if super::shared_records::confirmed_shared_receipt_at(tr, request, receipt, None).await? {
         return Ok(());
     }
+    #[cfg(test)]
+    if super::shared_records::confirmed_mixed_ordinary_receipt_at(tr, request, receipt, None)
+        .await?
+    {
+        return Ok(());
+    }
     let group = confirmed_group_at(tr, request, receipt, None).await?;
     require_historical_publications_at(tr, &group).await
 }

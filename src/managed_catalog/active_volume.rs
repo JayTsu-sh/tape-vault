@@ -561,6 +561,36 @@ fn deferred_completed_key(index: ActiveIndexIdentity) -> Vec<u8> {
     key
 }
 
+/// The experimental original-group checkpoint paths require an unoccupied
+/// next generation before enabling physical mutations. Check raw keys because
+/// even a malformed row must fence the original attempt.
+#[cfg(test)]
+pub(super) fn checkpoint_target_keys(previous: ActiveIndexIdentity) -> Result<[Vec<u8>; 3]> {
+    let mut target = previous;
+    target.generation = target
+        .generation
+        .checked_add(1)
+        .ok_or(CatalogError::Invalid("延迟索引目标代次溢出"))?;
+    Ok([
+        generation_key(target.volume_uuid, target.generation),
+        file_count_key(target.volume_uuid, target.generation),
+        deferred_completed_key(target),
+    ])
+}
+
+#[cfg(test)]
+pub(super) async fn require_checkpoint_target_unoccupied_at(
+    tr: &Transaction,
+    previous: ActiveIndexIdentity,
+) -> Result<()> {
+    for key in checkpoint_target_keys(previous)? {
+        if tr.get(&key, false).await?.is_some() {
+            return Err(CatalogError::Corrupt("延迟索引目标历史已被占用"));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DeferredCheckpointHistory {
     pub operation: Uuid,

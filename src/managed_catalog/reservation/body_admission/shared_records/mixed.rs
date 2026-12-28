@@ -1,7 +1,9 @@
 //! Isolated mixed frontier. The old live frontier and admission decoders
 //! independently refuse this format. A separate one-shot mixed issue is
 //! required before mutating the shared tail.
+mod checkpoint;
 use super::*;
+pub(in crate::managed_catalog) use checkpoint::require_mixed_history_plan_at;
 use durable::MixedOrdinary;
 
 struct MixedReservation {
@@ -37,37 +39,8 @@ impl MixedReservation {
             write,
         )
         .await?;
+        Self::require_pair(&ordinary, &shared)?;
         let first = &ordinary.admissions[0];
-        let shared_first = plan.members[0].intent();
-        if first.route != plan.route
-            || first.index != plan.index
-            || first.reservation != plan.reservation
-            || first.partition != plan.partition
-            || first.block_size as usize != BATCH_RECORD_BYTES
-            || first.batch == plan.group
-            || ordinary.published.body_end() != plan.start_block
-            || leader.namespace != shared_first.namespace
-            || leader.library_serial != shared_first.library_serial
-            || leader.volume_id != shared_first.volume_id
-            || leader.volume_generation != shared_first.volume_generation
-            || leader.volume_scan_id != shared_first.volume_scan_id
-            || leader.pool_id != shared_first.pool_id
-            || leader.owner_epoch != shared_first.owner_epoch
-        {
-            return Err(CatalogError::PoolBusy);
-        }
-        for prior in &ordinary.admissions {
-            let original = &prior.original;
-            if plan.members.iter().any(|member| {
-                let next = member.intent();
-                (original.request_epoch, original.operation_id)
-                    == (next.request_epoch, next.operation_id)
-                    || original.file_id == next.file_id
-                    || (original.parent == next.parent && original.name == next.name)
-            }) {
-                return Err(CatalogError::PoolBusy);
-            }
-        }
         if !write {
             return Ok(Self { ordinary, shared });
         }
@@ -118,6 +91,43 @@ impl MixedReservation {
             require_independent_member_at(tr, member.intent()).await?;
         }
         Ok(Self { ordinary, shared })
+    }
+
+    fn require_pair(ordinary: &MixedOrdinary, shared: &DeferredSharedReservation) -> Result<()> {
+        let leader = ordinary.published.leader();
+        let plan = shared.plan();
+        let first = &ordinary.admissions[0];
+        let shared_first = plan.members[0].intent();
+        if first.route != plan.route
+            || first.index != plan.index
+            || first.reservation != plan.reservation
+            || first.partition != plan.partition
+            || first.block_size as usize != BATCH_RECORD_BYTES
+            || first.batch == plan.group
+            || ordinary.published.body_end() != plan.start_block
+            || leader.namespace != shared_first.namespace
+            || leader.library_serial != shared_first.library_serial
+            || leader.volume_id != shared_first.volume_id
+            || leader.volume_generation != shared_first.volume_generation
+            || leader.volume_scan_id != shared_first.volume_scan_id
+            || leader.pool_id != shared_first.pool_id
+            || leader.owner_epoch != shared_first.owner_epoch
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        for prior in &ordinary.admissions {
+            let original = &prior.original;
+            if plan.members.iter().any(|member| {
+                let next = member.intent();
+                (original.request_epoch, original.operation_id)
+                    == (next.request_epoch, next.operation_id)
+                    || original.file_id == next.file_id
+                    || (original.parent == next.parent && original.name == next.name)
+            }) {
+                return Err(CatalogError::PoolBusy);
+            }
+        }
+        Ok(())
     }
 
     fn leader(&self) -> &ActiveFileIntent {
@@ -274,6 +284,19 @@ async fn require_exclusive_mixed_scope_at(
     tr: &Transaction,
     shared: &DeferredSharedReservation,
 ) -> Result<()> {
+    for phase in [b"mixed-original/".as_slice(), b"mixed-settled/"] {
+        if tr.get(&shared.phase_key(phase), false).await?.is_some() {
+            return Err(CatalogError::PoolBusy);
+        }
+    }
+    checkpoint::require_no_target_history_at(tr, shared).await?;
+    require_no_standalone_mixed_scope_at(tr, shared).await
+}
+
+async fn require_no_standalone_mixed_scope_at(
+    tr: &Transaction,
+    shared: &DeferredSharedReservation,
+) -> Result<()> {
     if tr.get(&shared.0.execution_key(), false).await?.is_some() {
         return Err(CatalogError::PoolBusy);
     }
@@ -314,6 +337,15 @@ async fn require_body_only_scope_at(
     shared: &DeferredSharedReservation,
 ) -> Result<()> {
     require_exclusive_mixed_scope_at(tr, shared).await?;
+    for phase in [
+        b"mixed-envelope/".as_slice(),
+        b"mixed-plan/",
+        b"mixed-issued/",
+    ] {
+        if tr.get(&shared.phase_key(phase), false).await?.is_some() {
+            return Err(CatalogError::PoolBusy);
+        }
+    }
     if tr
         .get(&shared.phase_key(b"published/"), false)
         .await?
@@ -962,7 +994,7 @@ pub(in crate::managed_catalog) async fn confirmed_mixed_ordinary_receipt_at(
     attempt: Option<&ActiveFileIntent>,
 ) -> Result<bool> {
     if attempt.is_none() {
-        return Ok(false);
+        return checkpoint::confirmed_historical_ordinary_at(tr, request, receipt).await;
     }
     let Some(mixed) = discover_at(tr, receipt.namespace, receipt.volume_id, false).await? else {
         return Ok(false);
@@ -1004,7 +1036,7 @@ async fn load_group_inner(
     let mut key = volume_prefix_for(ns, volume);
     key.extend_from_slice(group.as_bytes());
     let Some(raw) = tr.get(&key, false).await? else {
-        return Ok(None);
+        return checkpoint::settled_shared_at(tr, ns, volume, group).await;
     };
     let pending = DeferredSharedReservation::decode(&raw)?;
     let Some(issue) = tr.get(&pending.phase_key(b"issued/"), false).await? else {
@@ -1052,4 +1084,154 @@ pub(super) async fn require_publication_writer_at(
     }
     require_mixed_issued_at(tr, &mixed).await?;
     Ok(())
+}
+
+// A mixed checkpoint is a single compound proof over the authenticated
+// ordinary frontier and the independent physical shared tail.
+async fn checkpoint_source_at(
+    tr: &Transaction,
+    packed: &PackedSharedRecords,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    key: crate::scsi::reservation::ReservationKey,
+) -> Result<(MixedReservation, deferred_publish::Group, [u8; 32])> {
+    let original = DeferredSharedReservation::new(packed)?;
+    let first = original.plan().members()[0].intent();
+    let namespace = volume_write_binding::require_deferred_checkpoint_writer_at(
+        tr,
+        &first.library_serial,
+        route,
+        epoch,
+        first.volume_id,
+        key,
+    )
+    .await?;
+    volume_write_binding::require_execution_at(tr, namespace, first.volume_id, epoch).await?;
+    let (scan, current) =
+        active_volume::observed_at(tr, &first.library_serial, first.volume_id).await?;
+    if namespace != first.namespace
+        || route != original.plan().route
+        || scan.id != first.volume_scan_id
+        || current != original.plan().index()
+        || active_volume::recovery_active(tr, first.volume_id).await?
+        || active_volume::deferred_ip_debt_at(tr, first.volume_id)
+            .await?
+            .is_some()
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    active_volume::require_checkpoint_target_unoccupied_at(tr, current).await?;
+    for attempt in [
+        active_batch::batch_key(first.volume_id, first.volume_generation),
+        active_batch::prepared_batch_key(first.volume_id, first.volume_generation),
+    ] {
+        if tr.get(&attempt, false).await?.is_some() {
+            return Err(CatalogError::PoolBusy);
+        }
+    }
+    control::node_attempts::require_no_node_pending_at(tr, first.volume_id).await?;
+    let mixed = discover_at(tr, namespace, first.volume_id, false)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    if mixed.shared.fingerprint() != original.fingerprint() {
+        return Err(CatalogError::PoolBusy);
+    }
+    let group = load_group_at(tr, namespace, first.volume_id, original.plan().group())
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    group.require_published(tr).await?;
+    let root = checkpoint_root(&mixed, &group, &mixed.require_exact_at(tr).await?);
+    Ok((mixed, group, root))
+}
+
+fn checkpoint_root(
+    mixed: &MixedReservation,
+    group: &deferred_publish::Group,
+    envelope: &[u8],
+) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"tape-rs/mixed-common-checkpoint/1")
+        .chain_update(envelope)
+        .chain_update(mixed.ordinary.published.source_proof())
+        .chain_update(group.pending.fingerprint())
+        .chain_update(group.proof.encode())
+        .chain_update(group.after_view)
+        .finalize()
+        .into()
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn prepare_mixed_checkpoint(
+        &self,
+        packed: &PackedSharedRecords,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        key: crate::scsi::reservation::ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+    ) -> TapeResult<crate::ltfs::volume::DeferredCheckpointDescription> {
+        let tape = |e: CatalogError| TapeError::Catalog(e.to_string());
+        let transport = super::deferred_checkpoint::SharedCheckpointTransport::new(device)?;
+        let mut volume = LtfsVolume::mount_for_deferred_recovery(&transport, key)?;
+        transport.check()?;
+        let (group, root, working, bodies, start) = {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+            let (mixed, group, root) = checkpoint_source_at(&tr, packed, route, epoch, key)
+                .await
+                .map_err(tape)?;
+            let (base, prior, bodies, end, source, view) = mixed
+                .ordinary
+                .recovery_prefix_at(&tr, &mut volume)
+                .await?
+                .into_parts();
+            if base != group.pending.plan().index()
+                || end != group.pending.plan().start_block()
+                || source != mixed.ordinary.published.source_proof()
+                || view != mixed.ordinary.published.after_view()
+            {
+                return Err(tape(CatalogError::Corrupt("混合普通原恢复前沿不符")));
+            }
+            let debt = deferred_debt::Debt::load_at(&tr, &group.pending, &group.proof)
+                .await
+                .map_err(tape)?;
+            let working = debt.replay(&group.pending, &prior).map_err(tape)?;
+            (
+                group,
+                root,
+                working,
+                bodies,
+                mixed.ordinary.admissions[0].start_block,
+            )
+        };
+        volume.restore_verified_mixed_checkpoint(
+            group.pending.plan(),
+            group.pending.proof(),
+            working,
+            root,
+            group.after_view,
+            start,
+            &bodies,
+        )?;
+        let prepared =
+            volume.prepare_deferred_checkpoint(crate::ltfs::label::ltfs_time_now(), false, true)?;
+        // Read the original compound source again after media verification;
+        // the result is a description, not a write permit. No mutation has
+        // been enabled in the strict transport.
+        let tr = self
+            .db
+            .create_trx()
+            .map_err(CatalogError::from)
+            .map_err(tape)?;
+        let (_, _, fresh) = checkpoint_source_at(&tr, packed, route, epoch, key)
+            .await
+            .map_err(tape)?;
+        if fresh != root {
+            return Err(tape(CatalogError::Corrupt("混合原检查点来源改变")));
+        }
+        transport.check()?;
+        Ok(prepared.description().clone())
+    }
 }

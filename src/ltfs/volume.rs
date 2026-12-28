@@ -5787,6 +5787,29 @@ impl<'a> LtfsVolume<'a> {
         proof: &crate::managed_catalog::shared_records::SharedRecordProof,
         eod: u64,
     ) -> Result<SharedBodyEnd> {
+        self.verify_combined_checkpoint_body(plan, proof, eod, None)
+    }
+
+    #[cfg(all(feature = "fdb", test))]
+    pub(crate) fn verify_mixed_checkpoint_body(
+        &self,
+        plan: &crate::managed_catalog::shared_records::SharedRecordPlan,
+        proof: &crate::managed_catalog::shared_records::SharedRecordProof,
+        eod: u64,
+        start: u64,
+        ordinary: &[(Extent, [u8; 32])],
+    ) -> Result<SharedBodyEnd> {
+        self.verify_combined_checkpoint_body(plan, proof, eod, Some((start, ordinary)))
+    }
+
+    #[cfg(all(feature = "fdb", test))]
+    fn verify_combined_checkpoint_body(
+        &self,
+        plan: &crate::managed_catalog::shared_records::SharedRecordPlan,
+        proof: &crate::managed_catalog::shared_records::SharedRecordProof,
+        eod: u64,
+        prefix: Option<(u64, &[(Extent, [u8; 32])])>,
+    ) -> Result<SharedBodyEnd> {
         let reservation = self.shared_recovery_reservation()?;
         let guard = self.deferred_shared_issue_guard()?;
         if self.deferred_mount
@@ -5808,15 +5831,87 @@ impl<'a> LtfsVolume<'a> {
         crate::scsi::reservation::verify_holder_without_ua_retry(&guard, reservation)?;
         drive.deferred_locate(1, None)?;
         drive.deferred_position(1, eod)?;
-        drive.deferred_locate(1, Some(plan.start_block()))?;
-        drive.deferred_position(1, plan.start_block())?;
+        let (start, ordinary) = prefix.unwrap_or((plan.start_block(), &[]));
+        let mut next = start;
+        for (extent, _) in ordinary {
+            if extent.partition != self.label.data_partition
+                || extent.byte_offset != 0
+                || extent.file_offset != 0
+                || extent.byte_count == 0
+                || extent.start_block != next
+            {
+                return Err(TapeError::ReadIntegrity("混合原普通正文记录范围不同"));
+            }
+            next = next
+                .checked_add(extent.byte_count.div_ceil(u64::from(self.block_size)))
+                .ok_or(TapeError::ReadIntegrity("混合原普通正文范围溢出"))?;
+        }
+        if next != plan.start_block() {
+            return Err(TapeError::ReadIntegrity("混合原正文范围不连续"));
+        }
+        drive.deferred_locate(1, Some(start))?;
+        drive.deferred_position(1, start)?;
         let mut buffer = crate::scsi::buffer::TransferBuffer::new(self.block_size as usize);
+        for (extent, digest) in ordinary {
+            let mut hash = Sha256::new();
+            let mut remaining = extent.byte_count;
+            for block in extent.start_block
+                ..extent.start_block + extent.byte_count.div_ceil(u64::from(self.block_size))
+            {
+                let used = remaining.min(u64::from(self.block_size)) as usize;
+                drive.deferred_read_record(&mut buffer.as_mut_slice()[..used])?;
+                drive.deferred_position(1, block + 1)?;
+                hash.update(&buffer.as_slice()[..used]);
+                remaining -= used as u64;
+            }
+            if <[u8; 32]>::from(hash.finalize()) != *digest {
+                return Err(TapeError::ReadIntegrity("混合普通原正文 SHA-256 不同"));
+            }
+        }
+        let mut member_hashes = prefix.map(|_| vec![Sha256::new(); plan.members().len()]);
         for (offset, (size, digest)) in proof.records().iter().enumerate() {
             let bytes = &mut buffer.as_mut_slice()[..*size];
             drive.deferred_read_record(bytes)?;
             drive.deferred_position(1, plan.start_block() + offset as u64 + 1)?;
-            if <[u8; 32]>::from(Sha256::digest(bytes)) != *digest {
+            if <[u8; 32]>::from(Sha256::digest(&*bytes)) != *digest {
                 return Err(TapeError::ReadIntegrity("共享接管原正文记录摘要不同"));
+            }
+            if let Some(hashes) = member_hashes.as_mut() {
+                let block = plan.start_block() + offset as u64;
+                let mut end = 0;
+                for (member, hash) in plan.members().iter().zip(hashes) {
+                    for extent in member
+                        .extents()
+                        .iter()
+                        .filter(|extent| extent.start_block == block)
+                    {
+                        let start = extent.byte_offset as usize;
+                        let finish = start
+                            .checked_add(extent.byte_count as usize)
+                            .ok_or(TapeError::ReadIntegrity("混合共享原切片范围溢出"))?;
+                        if start != end {
+                            return Err(TapeError::ReadIntegrity("混合共享原切片不连续"));
+                        }
+                        hash.update(
+                            bytes
+                                .get(start..finish)
+                                .ok_or(TapeError::ReadIntegrity("混合共享原切片超出记录"))?,
+                        );
+                        end = finish;
+                    }
+                }
+                if bytes[end..].iter().any(|&byte| byte != 0) {
+                    return Err(TapeError::ReadIntegrity("混合共享原填充不同"));
+                }
+            }
+        }
+        if let Some(hashes) = member_hashes {
+            for (member, hash) in plan.members().iter().zip(hashes) {
+                if member.intent().expected_digest
+                    != crate::managed_catalog::ContentDigest::Sha256(hash.finalize().into())
+                {
+                    return Err(TapeError::ReadIntegrity("混合共享原成员摘要不同"));
+                }
             }
         }
         drive.deferred_locate(1, None)?;
@@ -5842,6 +5937,47 @@ impl<'a> LtfsVolume<'a> {
         source_proof: [u8; 32],
         after_view: [u8; 32],
     ) -> Result<()> {
+        self.restore_verified_combined_checkpoint(
+            plan,
+            proof,
+            working,
+            source_proof,
+            after_view,
+            None,
+        )
+    }
+
+    #[cfg(all(feature = "fdb", test))]
+    pub(crate) fn restore_verified_mixed_checkpoint(
+        &mut self,
+        plan: &crate::managed_catalog::shared_records::SharedRecordPlan,
+        proof: &crate::managed_catalog::shared_records::SharedRecordProof,
+        working: LtfsIndex,
+        source_proof: [u8; 32],
+        after_view: [u8; 32],
+        start: u64,
+        ordinary: &[(Extent, [u8; 32])],
+    ) -> Result<()> {
+        self.restore_verified_combined_checkpoint(
+            plan,
+            proof,
+            working,
+            source_proof,
+            after_view,
+            Some((start, ordinary)),
+        )
+    }
+
+    #[cfg(all(feature = "fdb", test))]
+    fn restore_verified_combined_checkpoint(
+        &mut self,
+        plan: &crate::managed_catalog::shared_records::SharedRecordPlan,
+        proof: &crate::managed_catalog::shared_records::SharedRecordProof,
+        working: LtfsIndex,
+        source_proof: [u8; 32],
+        after_view: [u8; 32],
+        prefix: Option<(u64, &[(Extent, [u8; 32])])>,
+    ) -> Result<()> {
         let current = crate::managed_catalog::ActiveIndexIdentity::from(
             self.verified_deferred_recovery_index_construct()?,
         );
@@ -5864,7 +6000,8 @@ impl<'a> LtfsVolume<'a> {
                 .volume_lock_state
                 .as_deref()
                 .is_some_and(|value| value != "unlocked")
-            || last.end_block.checked_add(1) != Some(plan.start_block())
+            || last.end_block.checked_add(1)
+                != Some(prefix.map_or(plan.start_block(), |(start, _)| start))
             || self.p1_write_head != plan.end_block()
             || working.volume_uuid != self.index.volume_uuid
             || working.generation != self.index.generation
@@ -5884,7 +6021,8 @@ impl<'a> LtfsVolume<'a> {
         if ip_data {
             return Err(TapeError::ReadIntegrity("共享接管目录包含 IP 正文"));
         }
-        let witness = self.verify_shared_checkpoint_body(plan, proof, plan.end_block())?;
+        let witness =
+            self.verify_combined_checkpoint_body(plan, proof, plan.end_block(), prefix)?;
         witness.check(self.device)?;
         self.working = working;
         self.writable = true;

@@ -1572,6 +1572,40 @@ impl PublishedDeferredGroup {
 
 #[cfg(test)]
 impl MixedOrdinary {
+    /// Replay the original ordinary debt and recover its exclusive record
+    /// spans without interpreting the separately packed shared tail.
+    pub(in crate::managed_catalog::reservation::body_admission) async fn recovery_prefix_at(
+        &self,
+        tr: &Transaction,
+        volume: &mut LtfsVolume<'_>,
+    ) -> crate::error::Result<DeferredBodyRecovery> {
+        let tape = |e: CatalogError| crate::error::TapeError::Catalog(e.to_string());
+        let Some((members, true)) =
+            load_original_group_manifest_at::<false>(tr, self.published.leader())
+                .await
+                .map_err(tape)?
+        else {
+            return Err(tape(CatalogError::Incomplete));
+        };
+        let refs = members
+            .iter()
+            .map(|(proof, debt)| (proof, debt))
+            .collect::<Vec<_>>();
+        if members.len() != self.admissions.len()
+            || members
+                .iter()
+                .zip(&self.admissions)
+                .zip(&self.receipts)
+                .any(|(((proof, _), admission), receipt)| {
+                    proof.admission.encode() != admission.encode() || &proof.receipt != receipt
+                })
+            || ordered_source_proof(&refs).map_err(tape)? != self.published.source_proof()
+        {
+            return Err(tape(CatalogError::Corrupt("混合普通原恢复前沿不同")));
+        }
+        checkpoint_common::recover_members(&refs, volume)
+    }
+
     pub(in crate::managed_catalog::reservation::body_admission) async fn load_at(
         tr: &Transaction,
         leader: &ActiveFileIntent,
@@ -1579,6 +1613,92 @@ impl MixedOrdinary {
         shared_bytes: u64,
         shared_debt_bytes: usize,
         write: bool,
+    ) -> Result<Self> {
+        Self::load_mode(
+            tr,
+            leader,
+            shared_files,
+            shared_bytes,
+            shared_debt_bytes,
+            write,
+            false,
+        )
+        .await
+    }
+
+    pub(in crate::managed_catalog::reservation::body_admission) async fn historical_at(
+        tr: &Transaction,
+        namespace: Uuid,
+        volume: Uuid,
+        epoch: u64,
+        operation: Uuid,
+        shared_files: usize,
+        shared_bytes: u64,
+        shared_debt_bytes: usize,
+    ) -> Result<Self> {
+        let key =
+            super::record_key_for_identity(namespace, volume, epoch, operation, super::SUBTYPE);
+        let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
+        let proof = DurableBodyEvidence::decode_for_key(namespace, volume, epoch, operation, &raw)?;
+        Self::load_mode(
+            tr,
+            &proof.admission.original,
+            shared_files,
+            shared_bytes,
+            shared_debt_bytes,
+            false,
+            true,
+        )
+        .await
+    }
+
+    pub(in crate::managed_catalog::reservation::body_admission) async fn bodies_at(
+        &self,
+        tr: &Transaction,
+    ) -> Result<Vec<(Extent, [u8; 32])>> {
+        let Some((members, true)) =
+            load_original_group_manifest_at::<false>(tr, self.published.leader()).await?
+        else {
+            return Err(CatalogError::Incomplete);
+        };
+        if members.len() != self.admissions.len()
+            || members
+                .iter()
+                .zip(&self.admissions)
+                .zip(&self.receipts)
+                .any(|(((proof, _), admission), receipt)| {
+                    proof.admission.encode() != admission.encode() || &proof.receipt != receipt
+                })
+        {
+            return Err(CatalogError::Corrupt("混合普通原恢复前沿不同"));
+        }
+        let refs = members
+            .iter()
+            .map(|(proof, debt)| (proof, debt))
+            .collect::<Vec<_>>();
+        if ordered_source_proof(&refs)? != self.published.source_proof() {
+            return Err(CatalogError::Corrupt("混合普通原恢复证明不同"));
+        }
+        let mut bodies = Vec::new();
+        for (proof, debt) in members {
+            let ContentDigest::Sha256(hash) = proof.receipt.content_digest else {
+                return Err(CatalogError::Incomplete);
+            };
+            if let Some(extent) = debt.file.extents.first() {
+                bodies.push((extent.clone(), hash));
+            }
+        }
+        Ok(bodies)
+    }
+
+    async fn load_mode(
+        tr: &Transaction,
+        leader: &ActiveFileIntent,
+        shared_files: usize,
+        shared_bytes: u64,
+        shared_debt_bytes: usize,
+        write: bool,
+        historical: bool,
     ) -> Result<Self> {
         let Some((members, true)) = load_original_group_manifest_at::<false>(tr, leader).await?
         else {
@@ -1614,10 +1734,14 @@ impl MixedOrdinary {
             shared_debt_bytes,
         )
         .await?;
-        let window = requests::window(tr, leader.namespace).await?;
-        for (proof, debt) in &refs {
-            checkpoint::require_published_at(tr, proof, debt, leader.namespace, Some(window))
-                .await?;
+        if historical {
+            super::require_historical_publications_at(tr, &members).await?;
+        } else {
+            let window = requests::window(tr, leader.namespace).await?;
+            for (proof, debt) in &refs {
+                checkpoint::require_published_at(tr, proof, debt, leader.namespace, Some(window))
+                    .await?;
+            }
         }
         if write {
             first

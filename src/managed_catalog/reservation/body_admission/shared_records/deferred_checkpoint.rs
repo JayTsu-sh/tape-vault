@@ -22,7 +22,7 @@ pub(in crate::managed_catalog) struct SharedCheckpointTransport<'a> {
 }
 
 impl<'a> SharedCheckpointTransport<'a> {
-    fn new(device: &'a dyn crate::scsi::transport::ScsiTransport) -> TapeResult<Self> {
+    pub(super) fn new(device: &'a dyn crate::scsi::transport::ScsiTransport) -> TapeResult<Self> {
         let execution = device.execution_guard().ok_or_else(Self::lost)?;
         let handle = device.guarded_handle_id().ok_or_else(Self::lost)?;
         let medium = device.medium_change_token().ok_or_else(Self::lost)?;
@@ -62,7 +62,7 @@ impl<'a> SharedCheckpointTransport<'a> {
         Ok(())
     }
 
-    fn permit_mutations(&self) -> TapeResult<()> {
+    pub(super) fn permit_mutations(&self) -> TapeResult<()> {
         self.check()?;
         self.mutations_allowed.set(true);
         Ok(())
