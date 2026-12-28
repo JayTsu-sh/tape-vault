@@ -50,7 +50,7 @@ fn terminal(member: &PreparedMember) -> (Vec<u8>, Vec<u8>) {
     (key, value)
 }
 
-fn logical_rows(member: &PreparedMember) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+pub(super) fn logical_rows(member: &PreparedMember) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let receipt = &member.source.receipt;
     let namespace = receipt.namespace;
     let copy = member.source.copy()?;
@@ -90,12 +90,13 @@ fn logical_rows(member: &PreparedMember) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     ])
 }
 
-pub(super) struct Group {
-    pub(super) pending: DeferredSharedReservation,
-    pub(super) proof: DeferredSharedBodyProof,
-    pub(super) members: Vec<PreparedMember>,
-    pub(super) settled: bool,
+pub(in crate::managed_catalog::reservation::body_admission) struct Group {
+    pub(in crate::managed_catalog::reservation::body_admission) pending: DeferredSharedReservation,
+    pub(in crate::managed_catalog::reservation::body_admission) proof: DeferredSharedBodyProof,
+    pub(in crate::managed_catalog::reservation::body_admission) members: Vec<PreparedMember>,
+    pub(in crate::managed_catalog::reservation::body_admission) settled: bool,
     pub(super) after_view: [u8; 32],
+    pub(super) paged_summary: Option<SharedGroupSummary>,
 }
 
 impl Group {
@@ -115,16 +116,7 @@ impl Group {
             )
             .await?;
         let (raw, settled) = match (live, saved) {
-            (Some(raw), None) => {
-                let rows =
-                    read_page(tr, &volume_prefix_for(namespace, volume), None, 2, false).await?;
-                if rows.next.is_some()
-                    || !matches!(rows.items.as_slice(), [(saved_key, value)] if *saved_key == key && value.as_slice() == raw.as_ref())
-                {
-                    return Err(corrupt());
-                }
-                (raw, false)
-            }
+            (Some(raw), None) => (raw, false),
             (None, Some(raw)) => (raw, true),
             _ => return Err(corrupt()),
         };
@@ -154,7 +146,12 @@ impl Group {
                 return Err(corrupt());
             }
         }
-        mixed::require_no_target_history_at(tr, &pending).await?;
+        let paged =
+            durable::debt::frontier::paged::require_shared_membership_at(tr, &pending, !settled)
+                .await?;
+        if !paged {
+            mixed::require_no_target_history_at(tr, &pending).await?;
+        }
         standalone::require_no_suffix_at(tr, &pending).await?;
         if !settled {
             if tr
@@ -164,8 +161,17 @@ impl Group {
             {
                 return Err(corrupt());
             }
-            require_no_live_frontier_at(tr, namespace, volume).await?;
-            pending.0.require_original_claims(tr).await?;
+            if !paged {
+                let rows =
+                    read_page(tr, &volume_prefix_for(namespace, volume), None, 2, false).await?;
+                if rows.next.is_some()
+                    || !matches!(rows.items.as_slice(), [(saved_key, value)] if *saved_key == key && value.as_slice() == raw.as_ref())
+                {
+                    return Err(corrupt());
+                }
+                require_no_live_frontier_at(tr, namespace, volume).await?;
+                pending.0.require_original_claims(tr).await?;
+            }
         }
         let issue = tr
             .get(&pending.phase_key(b"issued/"), false)
@@ -181,15 +187,33 @@ impl Group {
         let metadata = SharedMetadata::load_at(tr, &pending).await?;
         debt.require_metadata(time, &metadata.attributes(pending.plan())?)?;
         let members = debt.prepared_members(&pending, &proof)?;
+        let paged_summary = if paged {
+            Some(paged_shared::shared_summary(&proof, &debt)?)
+        } else {
+            None
+        };
         let group = Self {
             pending,
             proof,
             members,
             settled,
             after_view: debt.after_view()?,
+            paged_summary,
         };
         if settled {
-            deferred_checkpoint::require_settled_at(tr, &group).await?;
+            if paged {
+                if !durable::require_shared_retired_at(
+                    tr,
+                    group.pending.plan().members()[0].intent(),
+                    group.pending.plan().group(),
+                )
+                .await?
+                {
+                    return Err(corrupt());
+                }
+            } else {
+                deferred_checkpoint::require_settled_at(tr, &group).await?;
+            }
             for member in &group.members {
                 require_retired_member_at(tr, &member.intent).await?;
             }
@@ -197,7 +221,7 @@ impl Group {
         Ok(group)
     }
 
-    fn publication(&self) -> Vec<u8> {
+    pub(super) fn publication(&self) -> Vec<u8> {
         [
             b"SDP1".as_slice(),
             &self.pending.fingerprint(),
@@ -214,6 +238,15 @@ impl Group {
             != Some(self.publication().as_slice())
         {
             return Err(corrupt());
+        }
+        if let Some(summary) = self.paged_summary {
+            durable::debt::frontier::paged::require_shared_published_body_at(
+                tr,
+                &self.pending,
+                summary,
+                &self.publication(),
+            )
+            .await?;
         }
         for member in &self.members {
             let source = &member.source;
@@ -316,6 +349,67 @@ async fn source_group_at(
     };
     loaded.require_published(tr).await?;
     Ok(Some(loaded))
+}
+
+#[cfg(test)]
+impl ManagedCatalog {
+    pub(crate) async fn fixture_paged_shared_body_leaf_mismatch(
+        &self,
+        request: &ActiveFileRequest,
+        volume: Uuid,
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        let group = source_group_at(
+            &tr,
+            request.namespace,
+            volume,
+            request.request_epoch,
+            request.operation_id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let member = group
+            .members
+            .iter()
+            .find(|member| member.intent.request() == *request)
+            .unwrap();
+        let receipt = &member.source.receipt;
+        let copy = member.source.copy().unwrap();
+        assert!(
+            shared_source_at(
+                &tr,
+                request.namespace,
+                receipt.file_id,
+                receipt.copy_id,
+                &copy
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+        durable::debt::frontier::paged::fixture_damage_shared_body_leaf(&tr, &member.intent).await;
+        // The local reservation, shared body/debt, receipts, and MMR head
+        // are unchanged. Both actual read and receipt replay must reject
+        // a mismatched archived group body summary in this transaction.
+        assert!(
+            shared_source_at(
+                &tr,
+                request.namespace,
+                receipt.file_id,
+                receipt.copy_id,
+                &copy
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            confirmed_shared_receipt_at(&tr, request, receipt, None)
+                .await
+                .is_err()
+        );
+        // Transaction is intentionally dropped, so no damaged state is visible.
+    }
 }
 
 pub(in crate::managed_catalog) async fn shared_source_at(
@@ -617,6 +711,17 @@ impl ManagedCatalog {
             }
             let (key, value) = terminal(member);
             tr.set(&key, &value);
+        }
+        if !mixed
+            && durable::debt::frontier::paged::require_current_shared_at(&tr, &requested).await?
+        {
+            let current =
+                PagedSharedGroup::load_at(&tr, first, requested.plan().group(), false).await?;
+            for (key, value) in
+                durable::debt::frontier::paged::prepare_shared_publication_at(&tr, &current).await?
+            {
+                tr.set(&key, &value);
+            }
         }
         tr.set(&key, &group.publication());
         namespace_visibility::publish(&tr, first.namespace);

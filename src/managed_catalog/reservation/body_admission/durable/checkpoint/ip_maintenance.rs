@@ -143,6 +143,7 @@ impl MaintenancePlan {
 enum StrictOrigin {
     Shared,
     Mixed,
+    PagedShared,
 }
 
 struct MaintenanceOrigin {
@@ -190,12 +191,14 @@ async fn original_body_at(
             proof,
         ));
     };
-    if typed_checkpoint::is_typed_plan(&raw) {
+    let paged_shared = if typed_checkpoint::is_typed_plan(&raw) {
         Box::pin(typed_checkpoint::require_optional_history_at(
             tr, &raw, &history,
         ))
-        .await?;
-    }
+        .await?
+    } else {
+        false
+    };
     if !matches!(
         raw[32],
         3 | 4
@@ -223,7 +226,7 @@ async fn original_body_at(
             scan: history.scan,
             file_count: history.file_count,
             plan_sha: history.plan_sha,
-            origin: None,
+            origin: paged_shared.then_some(StrictOrigin::PagedShared),
         },
         proof,
     ))
@@ -1015,6 +1018,47 @@ impl ManagedCatalog {
                 reservation,
                 device,
                 admit,
+            ))
+            .await;
+        }
+        if strict_shared.is_none() && context.origin == Some(StrictOrigin::PagedShared) {
+            if context.stored.is_none() && (!force_ip || !admit()) {
+                return Ok(None);
+            }
+            let transport =
+                super::super::super::shared_records::SharedCheckpointTransport::new(device)?;
+            let dp_eod = Box::pin(self.verify_paged_shared_prefix_for_ip(
+                serial,
+                route,
+                epoch,
+                reservation,
+                context.base,
+                context.source_proof,
+                &transport,
+            ))
+            .await?;
+            if !admit() {
+                return Ok(None);
+            }
+            transport.permit_mutations()?;
+            // Recursive maintenance call is bounded by Some(strict scope).
+            return Box::pin(self.checkpoint_deferred_maintenance_inner(
+                serial,
+                route,
+                epoch,
+                volume_id,
+                reservation,
+                &transport,
+                true,
+                admit,
+                now,
+                Some(SharedIpCatchupScope {
+                    origin: StrictOrigin::PagedShared,
+                    transport: &transport,
+                    base: context.base,
+                    plan_sha: context.source_proof,
+                    dp_eod,
+                }),
             ))
             .await;
         }

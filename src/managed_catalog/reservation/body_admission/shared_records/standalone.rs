@@ -110,16 +110,15 @@ async fn pending_at(
     Option<DeferredSharedBodyProof>,
     SharedMetadata,
 )> {
-    let rows = read_page(tr, &volume_prefix_for(namespace, volume), None, 2, false).await?;
-    let [(saved_key, raw)] = rows.items.as_slice() else {
-        return Err(corrupt());
-    };
-    if rows.next.is_some() {
-        return Err(corrupt());
-    }
-    let pending = DeferredSharedReservation::decode(raw)?;
+    let requested_key = [
+        volume_prefix_for(namespace, volume).as_slice(),
+        group.as_bytes(),
+    ]
+    .concat();
+    let raw = tr.get(&requested_key, false).await?.ok_or_else(corrupt)?;
+    let pending = DeferredSharedReservation::decode(&raw)?;
     let first = pending.plan().members()[0].intent();
-    if *saved_key != pending.0.key()
+    if pending.0.key() != requested_key
         || pending.plan().group() != group
         || first.namespace != namespace
         || first.volume_id != volume
@@ -127,8 +126,16 @@ async fn pending_at(
         return Err(corrupt());
     }
     mixed::require_cold_scope_at(tr, &pending, route, epoch, key).await?;
-    require_no_live_frontier_at(tr, namespace, volume).await?;
-    pending.0.require_original_claims(tr).await?;
+    if !durable::debt::frontier::paged::require_current_shared_at(tr, &pending).await? {
+        let rows = read_page(tr, &volume_prefix_for(namespace, volume), None, 2, false).await?;
+        if rows.next.is_some()
+            || !matches!(rows.items.as_slice(),[(saved,value)] if *saved==requested_key && value.as_slice()==raw.as_ref())
+        {
+            return Err(corrupt());
+        }
+        require_no_live_frontier_at(tr, namespace, volume).await?;
+        pending.0.require_original_claims(tr).await?;
+    }
     require_body_only_at(tr, &pending).await?;
     let metadata = require_original_metadata_at(tr, &pending).await?;
     for member in pending.plan().members() {
@@ -178,7 +185,24 @@ pub(super) struct PublicationWitness<'a, 'device> {
     end: &'a SharedBodyEnd,
 }
 
-impl PublicationWitness<'_, '_> {
+impl<'a, 'device> PublicationWitness<'a, 'device> {
+    pub(super) fn new(
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        key: ReservationKey,
+        proof: &'a DeferredSharedBodyProof,
+        volume: &'a LtfsVolume<'device>,
+        end: &'a SharedBodyEnd,
+    ) -> Self {
+        Self {
+            route,
+            epoch,
+            key,
+            proof,
+            volume,
+            end,
+        }
+    }
     pub(super) fn check(&self) -> Result<()> {
         self.volume
             .require_mixed_shared_body_witness(self.end)
@@ -299,6 +323,16 @@ impl ManagedCatalog {
             pending_at(&tr, namespace, volume, group, route, epoch, key)
                 .await
                 .map_err(tape)?;
+        // The standalone physical replay cannot authenticate the earlier typed
+        // prefix. A paged shared pending original must await prefix recovery.
+        if durable::debt::frontier::paged::require_current_shared_at(&tr, &pending)
+            .await
+            .map_err(tape)?
+        {
+            return Err(TapeError::Refused {
+                reason: "分页共享原组等待完整前缀恢复".into(),
+            });
+        }
         drop(tr);
         let transport = deferred_checkpoint::SharedCheckpointTransport::new(device)?;
         let mut mounted = LtfsVolume::mount_for_deferred_recovery(&transport, key)?;

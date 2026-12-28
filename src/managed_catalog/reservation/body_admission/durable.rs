@@ -5,8 +5,9 @@ use super::*;
 
 mod checkpoint;
 pub(super) use checkpoint::original_checkpoint_exists_at;
+pub(in crate::managed_catalog::reservation::body_admission) use checkpoint::require_shared_retired_at;
 pub(in crate::managed_catalog) use checkpoint::shared_ip_catchup_description_at;
-mod debt;
+pub(in crate::managed_catalog::reservation::body_admission) mod debt;
 #[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use debt::directory_overlay;
 mod range_resume;

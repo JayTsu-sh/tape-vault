@@ -11,7 +11,7 @@ const MAX_GROUP_DEBT_BYTES: usize = 4 << 20;
 
 pub(super) mod checkpoint_common;
 pub(in crate::managed_catalog) mod directory_overlay;
-pub(super) mod frontier;
+pub(in crate::managed_catalog::reservation::body_admission) mod frontier;
 pub(super) mod later_recovery;
 mod paged_manifest;
 pub(super) mod paged_registration;
@@ -1842,14 +1842,33 @@ impl ManagedCatalog {
             return Err(CatalogError::OwnerFenced);
         }
         let proof = frontier::paged::checkpoint_head_at(&tr, leader).await?;
-        let latest =
-            frontier::paged::checkpoint_group_at(&tr, leader, proof.group_count - 1, &proof, false)
-                .await?;
-        let current = &latest.first().ok_or(CatalogError::Incomplete)?.0.admission;
+        let latest = frontier::paged::checkpoint_any_group_at(
+            &tr,
+            leader,
+            proof.group_count - 1,
+            &proof,
+            false,
+        )
+        .await?;
+        let (current_route, current_reservation, current_epoch) = match &latest {
+            frontier::paged::CheckpointGroup::Typed(members) => {
+                let admission = &members.first().ok_or(CatalogError::Incomplete)?.0.admission;
+                (
+                    admission.route,
+                    admission.reservation,
+                    admission.original.owner_epoch,
+                )
+            }
+            frontier::paged::CheckpointGroup::Shared(group) => (
+                group.plan().route,
+                group.plan().reservation(),
+                group.plan().members()[0].intent().owner_epoch,
+            ),
+        };
         if proof.first_leader != *leader
-            || current.route != route
-            || current.reservation != reservation
-            || current.original.owner_epoch != epoch
+            || current_route != route
+            || current_reservation != reservation
+            || current_epoch != epoch
         {
             return Err(CatalogError::PoolBusy);
         }

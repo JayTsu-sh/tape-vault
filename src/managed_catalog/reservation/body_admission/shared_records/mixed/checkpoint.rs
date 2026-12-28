@@ -409,6 +409,7 @@ async fn historical_inner(
         pending: DeferredSharedReservation::decode(&shared.encode())?,
         members: debt.prepared_members(shared, &proof)?,
         after_view: debt.after_view()?,
+        paged_summary: None,
         proof,
         settled: true,
     };

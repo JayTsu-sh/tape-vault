@@ -19,12 +19,17 @@ pub(in crate::managed_catalog) use mixed::{
     mixed_history_description_at,
 };
 mod deferred_publish;
+mod paged_checkpoint;
+mod paged_shared;
 use super::*;
 use crate::error::{Result as TapeResult, TapeError};
 use crate::scsi::buffer::TransferBuffer;
 use crate::tape::commands::BATCH_RECORD_BYTES;
 pub(in crate::managed_catalog) use deferred_publish::{
     confirmed_shared_receipt_at, shared_source_at,
+};
+pub(in crate::managed_catalog::reservation::body_admission) use paged_shared::{
+    PagedSharedGroup, SharedGroupSummary, load_pending_at as load_paged_shared_at,
 };
 use std::io::Read;
 
@@ -62,7 +67,7 @@ impl SharedRecordMember {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SharedRecordPlan {
-    route: ActiveLibraryRoute,
+    pub(in crate::managed_catalog::reservation::body_admission) route: ActiveLibraryRoute,
     group: Uuid,
     index: ActiveIndexIdentity,
     reservation: crate::scsi::reservation::ReservationKey,
@@ -707,7 +712,7 @@ impl DeferredSharedReservation {
         Ok(Self(pending, metadata))
     }
 
-    fn encode(&self) -> Vec<u8> {
+    pub(in crate::managed_catalog::reservation::body_admission) fn encode(&self) -> Vec<u8> {
         let mut bytes = self.0.encode_with_magic(b"SRD1");
         bytes.extend_from_slice(&self.1);
         let fingerprint = Sha256::new()
@@ -718,7 +723,9 @@ impl DeferredSharedReservation {
         bytes
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self> {
+    pub(in crate::managed_catalog::reservation::body_admission) fn decode(
+        bytes: &[u8],
+    ) -> Result<Self> {
         let corrupt = || CatalogError::Corrupt("延迟共享记录预约指纹无效");
         let end = bytes.len().checked_sub(32).ok_or_else(corrupt)?;
         let expected = Sha256::new()
@@ -740,7 +747,7 @@ impl DeferredSharedReservation {
         shared_phase_key(first.namespace, first.volume_id, self.plan().group(), phase)
     }
 
-    fn fingerprint(&self) -> [u8; 32] {
+    pub(in crate::managed_catalog::reservation::body_admission) fn fingerprint(&self) -> [u8; 32] {
         Sha256::digest(self.encode()).into()
     }
 

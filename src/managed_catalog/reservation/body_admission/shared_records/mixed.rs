@@ -716,10 +716,10 @@ impl ManagedCatalog {
 /// The separate mixed issue token can only be minted after the exact SDI2
 /// transaction commits. It carries the original published ordinary prefix.
 pub(crate) struct IssuedMixedSharedRecords<'a> {
-    prior: &'a PublishedDeferredGroup,
-    packed: &'a PackedSharedRecords,
-    time: &'a str,
-    attributes: &'a [Option<crate::ltfs::volume::FileMetadata>],
+    pub(super) prior: &'a PublishedDeferredGroup,
+    pub(super) packed: &'a PackedSharedRecords,
+    pub(super) time: &'a str,
+    pub(super) attributes: &'a [Option<crate::ltfs::volume::FileMetadata>],
 }
 
 impl<'a> IssuedMixedSharedRecords<'a> {
@@ -1323,6 +1323,7 @@ async fn load_group_inner(
     Ok(Some(deferred_publish::Group {
         members: debt.prepared_members(shared, &proof)?,
         after_view: debt.after_view()?,
+        paged_summary: None,
         pending: mixed.shared,
         proof,
         settled: false,

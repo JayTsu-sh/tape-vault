@@ -1604,3 +1604,4 @@ impl ManagedCatalog {
 
 mod later_typed;
 mod typed_checkpoint;
+pub(in crate::managed_catalog::reservation::body_admission) use typed_checkpoint::scalable::require_shared_retired_at;

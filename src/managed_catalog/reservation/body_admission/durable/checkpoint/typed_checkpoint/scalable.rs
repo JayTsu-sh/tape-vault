@@ -1,8 +1,11 @@
 //! One physical checkpoint followed by bounded original-group retirement.
 //! The retained frontier and last Q fence append/maintenance.
-use super::super::debt::frontier::paged::{self, PagedPrefixProof};
+use super::super::debt::frontier::paged::{self, CheckpointGroup, PagedPrefixProof};
 use super::*;
 use crate::ltfs::volume::VerifiedDeferredCheckpoint;
+use crate::managed_catalog::reservation::body_admission::shared_records::{
+    PagedSharedGroup, SharedCheckpointTransport,
+};
 
 const CURSOR_SUBTYPE: u8 = 30;
 const PHYSICAL_DOMAIN: &[u8] = b"tape-rs/typed-common-physical/2";
@@ -14,7 +17,11 @@ pub(in super::super) fn cursor_key(leader: &ActiveFileIntent) -> Vec<u8> {
 
 fn root(prefix: &PagedPrefixProof) -> [u8; 32] {
     Sha256::new()
-        .chain_update(b"tape-rs/typed-paged-prefix-checkpoint/2")
+        .chain_update(if prefix.has_shared {
+            b"tape-rs/typed-paged-prefix-checkpoint/shared/1".as_slice()
+        } else {
+            b"tape-rs/typed-paged-prefix-checkpoint/2".as_slice()
+        })
         .chain_update(prefix.session.as_bytes())
         .chain_update(prefix.membership_root)
         .chain_update(prefix.scope)
@@ -348,13 +355,46 @@ pub(in super::super) async fn retired_group_at(
     if prefix.group_count < 2 {
         return Ok(None);
     }
-    let issued = issued_at(tr, &prefix).await?.ok_or_else(bad)?;
-    let retirement = retirement_at(tr, &prefix, &issued).await?.ok_or_else(bad)?;
+    require_retired_position_at(tr, &prefix, ordinal).await?;
+    let (members, confirmed, position) =
+        paged::checkpoint_group_for_member_at(tr, original, true).await?;
+    if confirmed != prefix || position != ordinal {
+        return Err(bad());
+    }
+    require_retired_members_at(tr, &members).await?;
+    Ok(Some(members))
+}
+
+// Authenticate a retired shared group without loading its own logical
+// rows again (the shared original loader uses this during read/replay).
+pub(in crate::managed_catalog::reservation::body_admission) async fn require_shared_retired_at(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+    group: Uuid,
+) -> Result<bool> {
+    let Some((prefix, ordinal)) = paged::shared_member_identity_at(tr, original, group).await?
+    else {
+        return Ok(false);
+    };
+    if !prefix.has_shared || prefix.group_count < 2 {
+        return Err(bad());
+    }
+    require_retired_position_at(tr, &prefix, ordinal).await?;
+    Ok(true)
+}
+
+async fn require_retired_position_at(
+    tr: &Transaction,
+    prefix: &PagedPrefixProof,
+    ordinal: u64,
+) -> Result<()> {
+    let issued = issued_at(tr, prefix).await?.ok_or_else(bad)?;
+    let retirement = retirement_at(tr, prefix, &issued).await?.ok_or_else(bad)?;
     if ordinal >= retirement.next {
         return Err(bad());
     }
     if retirement.next == prefix.group_count {
-        let history = require_settled_at(tr, &prefix, &issued, &retirement.physical).await?;
+        let history = require_settled_at(tr, prefix, &issued, &retirement.physical).await?;
         if active_volume::observed_copy_index_at(
             tr,
             &prefix.first_leader.library_serial,
@@ -370,7 +410,7 @@ pub(in super::super) async fn retired_group_at(
         let leader = &prefix.first_leader;
         let (scan, observed) =
             active_volume::observed_at(tr, &leader.library_serial, leader.volume_id).await?;
-        if paged::checkpoint_head_at(tr, leader).await? != prefix
+        if paged::checkpoint_head_at(tr, leader).await? != *prefix
             || scan.id != leader.volume_scan_id
             || observed != prefix.base
             || tr.get(&settled_key(leader), false).await?.is_some()
@@ -378,13 +418,7 @@ pub(in super::super) async fn retired_group_at(
             return Err(bad());
         }
     }
-    let (members, confirmed, position) =
-        paged::checkpoint_group_for_member_at(tr, original, true).await?;
-    if confirmed != prefix || position != ordinal {
-        return Err(bad());
-    }
-    require_retired_members_at(tr, &members).await?;
-    Ok(Some(members))
+    Ok(())
 }
 
 pub(super) async fn require_history_at(
@@ -392,7 +426,7 @@ pub(super) async fn require_history_at(
     original: &ActiveFileIntent,
     raw: &[u8],
     expected: &active_volume::DeferredCheckpointHistory,
-) -> Result<()> {
+) -> Result<bool> {
     let (prefix, position) = paged::checkpoint_prefix_for_member_at(tr, original).await?;
     if position != 0 || prefix.first_leader != *original || prefix.group_count < 2 {
         return Err(bad());
@@ -405,10 +439,224 @@ pub(super) async fn require_history_at(
     {
         return Err(bad());
     }
-    Ok(())
+    Ok(prefix.has_shared)
+}
+
+/// Temporary physical verification ranges only. The catalog retains the
+/// original shared member layout (including nonzero byte/file offsets).
+/// Hash each entire record, including any final padding; adjacent logical
+/// members therefore never cause two reads of a physical record.
+fn shared_physical_records(shared: &PagedSharedGroup) -> TapeResult<Vec<(Extent, [u8; 32])>> {
+    let plan = shared.plan();
+    let records = shared.proof().records();
+    let count = u64::try_from(records.len()).map_err(|_| catalog(bad()))?;
+    if plan.start_block().checked_add(count) != Some(plan.end_block()) {
+        return Err(catalog(bad()));
+    }
+    records
+        .iter()
+        .enumerate()
+        .map(|(ordinal, (size, digest))| {
+            if *size == 0 || *size > crate::tape::commands::BATCH_RECORD_BYTES || *digest == [0; 32]
+            {
+                return Err(catalog(bad()));
+            }
+            Ok((
+                Extent {
+                    partition: plan.index().location.partition,
+                    start_block: plan.start_block() + ordinal as u64,
+                    byte_offset: 0,
+                    byte_count: *size as u64,
+                    file_offset: 0,
+                },
+                *digest,
+            ))
+        })
+        .collect()
+}
+
+fn verify_checkpoint_group(
+    group: &CheckpointGroup,
+    volume: &LtfsVolume<'_>,
+    device: &dyn ScsiTransport,
+    reservation: ReservationKey,
+) -> TapeResult<BodyReadWitness> {
+    match group {
+        CheckpointGroup::Typed(members) => {
+            verify_body_after_checkpoint(members, volume, device, reservation)
+        }
+        CheckpointGroup::Shared(shared) => {
+            let handle = device
+                .guarded_handle_id()
+                .ok_or(TapeError::ReadIntegrity("分页共享原设备通道缺失"))?;
+            let _lane = device.pin_guarded_lane(Some(handle))?;
+            let mut witness = BodyReadWitness {
+                handle,
+                execution: device
+                    .execution_guard()
+                    .ok_or(TapeError::ReadIntegrity("分页共享原执行许可缺失"))?,
+                medium: crate::scsi::transport::shared_medium_evidence(device)?,
+                session: device
+                    .session_epoch()
+                    .ok_or(TapeError::ReadIntegrity("分页共享原设备代次缺失"))?,
+            };
+            let drive = TapeDrive::new(device);
+            let mut buffer = crate::scsi::buffer::TransferBuffer::new(volume.block_size() as usize);
+            let records = shared_physical_records(shared)?;
+            if records.is_empty() || shared.plan().index().volume_uuid != volume.label().volume_uuid
+            {
+                return Err(TapeError::ReadIntegrity("分页共享原记录范围不同"));
+            }
+            witness.check(device)?;
+            crate::scsi::reservation::verify_holder_without_ua_retry(device, reservation)?;
+            drive.deferred_locate(1, Some(shared.plan().start_block()))?;
+            witness.session = witness
+                .session
+                .checked_add(1)
+                .ok_or(TapeError::ReadIntegrity("分页共享原定位代次溢出"))?;
+            witness.check(device)?;
+            drive.deferred_position(1, shared.plan().start_block())?;
+            for (extent, digest) in records {
+                if extent.partition != volume.label().data_partition
+                    || extent.byte_count > u64::from(volume.block_size())
+                {
+                    return Err(TapeError::ReadIntegrity("分页共享原记录范围不同"));
+                }
+                let bytes = &mut buffer.as_mut_slice()[..extent.byte_count as usize];
+                drive.deferred_read_record(bytes)?;
+                drive.deferred_position(1, extent.start_block + 1)?;
+                if <[u8; 32]>::from(Sha256::digest(bytes)) != digest {
+                    return Err(TapeError::ReadIntegrity("分页共享原记录回读摘要不同"));
+                }
+            }
+            crate::scsi::reservation::verify_holder_without_ua_retry(device, reservation)?;
+            witness.check(device)?;
+            Ok(witness)
+        }
+    }
 }
 
 impl ManagedCatalog {
+    /// Read the exact archived heterogeneous prefix under the retained
+    /// strict lane before authorizing same-generation IP catch-up.
+    pub(in super::super) async fn verify_paged_shared_prefix_for_ip(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: ReservationKey,
+        base: ActiveIndexIdentity,
+        plan_sha: [u8; 32],
+        transport: &SharedCheckpointTransport<'_>,
+    ) -> TapeResult<u64> {
+        let (prefix, issued, physical) = {
+            let tr = self.scalable_tr()?;
+            let history = active_volume::deferred_checkpoint_history_at(&tr, base)
+                .await
+                .map_err(catalog)?
+                .ok_or_else(|| catalog(bad()))?;
+            if history.plan_sha != plan_sha || history.ip_sha != [0; 32] || base.incremental {
+                return Err(catalog(bad()));
+            }
+            let original_key = record_key_for_identity(
+                history.namespace,
+                base.volume_uuid,
+                history.request_epoch,
+                history.operation,
+                super::super::super::SUBTYPE,
+            );
+            let raw = tr
+                .get(&original_key, false)
+                .await
+                .map_err(CatalogError::from)
+                .map_err(catalog)?
+                .ok_or_else(|| catalog(bad()))?;
+            let evidence = DurableBodyEvidence::decode_for_key(
+                history.namespace,
+                base.volume_uuid,
+                history.request_epoch,
+                history.operation,
+                &raw,
+            )
+            .map_err(catalog)?;
+            let leader = &evidence.admission.original;
+            let (prefix, ordinal) = paged::checkpoint_prefix_for_member_at(&tr, leader)
+                .await
+                .map_err(catalog)?;
+            if ordinal != 0
+                || prefix.first_leader != *leader
+                || leader.library_serial != serial
+                || leader.volume_scan_id != history.scan
+                || !prefix.has_shared
+            {
+                return Err(catalog(bad()));
+            }
+            writer_at(&tr, &prefix, route, epoch, reservation)
+                .await
+                .map_err(catalog)?;
+            let issued = issued_at(&tr, &prefix)
+                .await
+                .map_err(catalog)?
+                .ok_or_else(|| catalog(bad()))?;
+            let retirement = retirement_at(&tr, &prefix, &issued)
+                .await
+                .map_err(catalog)?
+                .ok_or_else(|| catalog(bad()))?;
+            if retirement.next != prefix.group_count
+                || require_settled_at(&tr, &prefix, &issued, &retirement.physical)
+                    .await
+                    .map_err(catalog)?
+                    != history
+            {
+                return Err(catalog(bad()));
+            }
+            (prefix, issued, retirement.physical)
+        };
+        let mounted = LtfsVolume::mount_for_deferred_recovery(transport, reservation)?;
+        if mounted.verified_deferred_recovery_index_construct()? != issued.plan.dp
+            || mounted.recovery().dp.eod != physical.eod
+        {
+            return Err(TapeError::ReadIntegrity("分页共享原 IP 追平 DP 或卷尾改变"));
+        }
+        transport.check()?;
+        for ordinal in 0..prefix.group_count {
+            let group = {
+                let tr = self.scalable_tr()?;
+                writer_at(&tr, &prefix, route, epoch, reservation)
+                    .await
+                    .map_err(catalog)?;
+                require_issued_at(&tr, &prefix, &issued)
+                    .await
+                    .map_err(catalog)?;
+                require_settled_at(&tr, &prefix, &issued, &physical)
+                    .await
+                    .map_err(catalog)?;
+                let group = paged::checkpoint_any_group_at(
+                    &tr,
+                    &prefix.first_leader,
+                    ordinal,
+                    &prefix,
+                    true,
+                )
+                .await
+                .map_err(catalog)?;
+                match &group {
+                    CheckpointGroup::Typed(members) => require_retired_members_at(&tr, members)
+                        .await
+                        .map_err(catalog)?,
+                    CheckpointGroup::Shared(shared) => {
+                        shared.require_retired_at(&tr).await.map_err(catalog)?
+                    }
+                }
+                group
+            };
+            transport.check()?;
+            verify_checkpoint_group(&group, &mounted, transport, reservation)?.check(transport)?;
+        }
+        transport.check()?;
+        Ok(physical.eod)
+    }
+
     fn scalable_tr(&self) -> TapeResult<Transaction> {
         self.db
             .create_trx()
@@ -424,21 +672,31 @@ impl ManagedCatalog {
         epoch: u64,
         reservation: ReservationKey,
         keys: &mut std::collections::HashSet<Vec<u8>>,
-    ) -> TapeResult<Vec<(DurableBodyEvidence, IndexDebt)>> {
+    ) -> TapeResult<CheckpointGroup> {
         let tr = self.scalable_tr()?;
         let leader = &prefix.first_leader;
         active_at(&tr, prefix, route, epoch, reservation)
             .await
             .map_err(catalog)?;
-        let members = paged::checkpoint_group_at(&tr, leader, ordinal, prefix, false)
+        let group = paged::checkpoint_any_group_at(&tr, leader, ordinal, prefix, false)
             .await
             .map_err(catalog)?;
-        let original = &members
-            .first()
-            .ok_or_else(|| catalog(bad()))?
-            .0
-            .admission
-            .original;
+        let original = match &group {
+            CheckpointGroup::Typed(members) => {
+                &members
+                    .first()
+                    .ok_or_else(|| catalog(bad()))?
+                    .0
+                    .admission
+                    .original
+            }
+            CheckpointGroup::Shared(shared) => shared
+                .plan()
+                .members()
+                .first()
+                .ok_or_else(|| catalog(bad()))?
+                .intent(),
+        };
         if original != leader {
             for key in [
                 key_for(original),
@@ -458,21 +716,35 @@ impl ManagedCatalog {
                 }
             }
         }
-        let migration = Box::pin(typed::prepare_checkpoint_migration_at(
-            &tr,
-            original,
-            route,
-            epoch,
-            reservation,
-        ))
-        .await
-        .map_err(catalog)?;
-        if migration.mutation_keys_and_bytes(keys).map_err(catalog)?
-            > MAX_ATOMIC_TYPED_MIGRATION_BYTES
-        {
-            return Err(catalog(CatalogError::Invalid("分页原组目录预算超限")));
+        match &group {
+            CheckpointGroup::Typed(_) => {
+                let migration = Box::pin(typed::prepare_checkpoint_migration_at(
+                    &tr,
+                    original,
+                    route,
+                    epoch,
+                    reservation,
+                ))
+                .await
+                .map_err(catalog)?;
+                if migration.mutation_keys_and_bytes(keys).map_err(catalog)?
+                    > MAX_ATOMIC_TYPED_MIGRATION_BYTES
+                {
+                    return Err(catalog(CatalogError::Invalid("分页原组目录预算超限")));
+                }
+            }
+            CheckpointGroup::Shared(shared) => {
+                if !prefix.has_shared {
+                    return Err(catalog(bad()));
+                }
+                for key in shared.publication_keys().map_err(catalog)? {
+                    if !keys.insert(key) {
+                        return Err(catalog(bad()));
+                    }
+                }
+            }
         }
-        Ok(members)
+        Ok(group)
     }
 
     /// Materialize one original group only after physical confirmation.
@@ -526,53 +798,63 @@ impl ManagedCatalog {
             // The cursor is advanced only by an atomic preceding migration.
             if retirement.next != 0 {
                 let previous =
-                    paged::checkpoint_group_at(&tr, leader, retirement.next - 1, prefix, true)
+                    paged::checkpoint_any_group_at(&tr, leader, retirement.next - 1, prefix, true)
                         .await
                         .map_err(catalog)?;
-                require_retired_members_at(&tr, &previous)
-                    .await
-                    .map_err(catalog)?;
+                match previous {
+                    CheckpointGroup::Typed(members) => require_retired_members_at(&tr, &members)
+                        .await
+                        .map_err(catalog)?,
+                    CheckpointGroup::Shared(shared) => {
+                        shared.require_retired_at(&tr).await.map_err(catalog)?
+                    }
+                }
             }
-            let group = paged::checkpoint_group_at(&tr, leader, retirement.next, prefix, false)
+            let group = paged::checkpoint_any_group_at(&tr, leader, retirement.next, prefix, false)
                 .await
                 .map_err(catalog)?;
-            let original = &group
-                .first()
-                .ok_or_else(|| catalog(bad()))?
-                .0
-                .admission
-                .original;
-            let migration = Box::pin(typed::prepare_checkpoint_migration_at(
-                &tr,
-                original,
-                route,
-                epoch,
-                reservation,
-            ))
-            .await
-            .map_err(catalog)?;
-            if migration
-                .mutation_keys_and_bytes(&mut Default::default())
-                .map_err(catalog)?
-                > MAX_ATOMIC_TYPED_MIGRATION_BYTES
-            {
-                return Err(catalog(CatalogError::Invalid("分页原组目录预算超限")));
-            }
-            migration.apply(&tr);
-            for (evidence, _) in &group {
-                let member = &evidence.admission.original;
-                let (saved, permit) = matching_at(&tr, &evidence.receipt)
+            match group {
+                CheckpointGroup::Typed(group) => {
+                    let original = &group
+                        .first()
+                        .ok_or_else(|| catalog(bad()))?
+                        .0
+                        .admission
+                        .original;
+                    let migration = Box::pin(typed::prepare_checkpoint_migration_at(
+                        &tr,
+                        original,
+                        route,
+                        epoch,
+                        reservation,
+                    ))
                     .await
-                    .map_err(catalog)?
-                    .ok_or_else(|| catalog(bad()))?;
-                if saved != *member {
-                    return Err(catalog(bad()));
+                    .map_err(catalog)?;
+                    if migration
+                        .mutation_keys_and_bytes(&mut Default::default())
+                        .map_err(catalog)?
+                        > MAX_ATOMIC_TYPED_MIGRATION_BYTES
+                    {
+                        return Err(catalog(CatalogError::Invalid("分页原组目录预算超限")));
+                    }
+                    migration.apply(&tr);
+                    for (evidence, _) in &group {
+                        let member = &evidence.admission.original;
+                        let (saved, permit) = matching_at(&tr, &evidence.receipt)
+                            .await
+                            .map_err(catalog)?
+                            .ok_or_else(|| catalog(bad()))?;
+                        if saved != *member {
+                            return Err(catalog(bad()));
+                        }
+                        maintenance::release(&tr, member.namespace, permit)
+                            .await
+                            .map_err(catalog)?
+                            .apply(&tr);
+                        super::super::super::super::super::clear(&tr, member);
+                    }
                 }
-                maintenance::release(&tr, member.namespace, permit)
-                    .await
-                    .map_err(catalog)?
-                    .apply(&tr);
-                super::super::super::super::super::clear(&tr, member);
+                CheckpointGroup::Shared(shared) => shared.retire_at(&tr).await.map_err(catalog)?,
             }
             let next = retirement
                 .next
@@ -804,6 +1086,13 @@ impl ManagedCatalog {
             return Ok(None);
         }
         self.verify_scalable_claims(prefix).await?;
+        let strict = prefix
+            .has_shared
+            .then(|| SharedCheckpointTransport::new(device))
+            .transpose()?;
+        let device: &dyn ScsiTransport = strict
+            .as_ref()
+            .map_or(device, |transport| transport as &dyn ScsiTransport);
         let handle = device
             .guarded_handle_id()
             .ok_or(TapeError::ReadIntegrity("分页原设备通道缺失"))?;
@@ -836,8 +1125,7 @@ impl ManagedCatalog {
                     .scalable_group(prefix, ordinal, route, epoch, reservation, &mut keys)
                     .await?;
                 initial_witness.check(device)?;
-                initial_witness =
-                    verify_body_after_checkpoint(&members, &volume, device, reservation)?;
+                initial_witness = verify_checkpoint_group(&members, &volume, device, reservation)?;
             }
             {
                 let tr = self.scalable_tr()?;
@@ -853,6 +1141,9 @@ impl ManagedCatalog {
                     .map_err(catalog)?;
             }
             initial_witness.check(device)?;
+            if let Some(transport) = &strict {
+                transport.permit_mutations()?;
+            }
             let receipt =
                 volume.recover_completed_deferred_checkpoint(&RecordedDeferredCheckpoint {
                     description: issued.plan.clone(),
@@ -872,13 +1163,19 @@ impl ManagedCatalog {
                     .scalable_group(prefix, ordinal, route, epoch, reservation, &mut keys)
                     .await?;
                 initial_witness.check(device)?;
-                working = checkpoint_common::replay_paged_group(
-                    &members,
-                    prefix.base,
-                    working,
-                    &mut bodies,
-                )
-                .map_err(catalog)?;
+                working = match members {
+                    CheckpointGroup::Typed(members) => checkpoint_common::replay_paged_group(
+                        &members,
+                        prefix.base,
+                        working,
+                        &mut bodies,
+                    )
+                    .map_err(catalog)?,
+                    CheckpointGroup::Shared(shared) => {
+                        bodies.extend(shared_physical_records(&shared)?);
+                        shared.replay(working).map_err(catalog)?
+                    }
+                };
             }
             let recovery = checkpoint_common::finish_paged_recovery(
                 prefix.base,
@@ -903,6 +1200,11 @@ impl ManagedCatalog {
                         expected_files,
                     ),
                 ));
+                if admission.is_ok()
+                    && let Some(transport) = &strict
+                {
+                    admission = transport.permit_recovery_body_barrier();
+                }
                 admission.is_ok()
             })?;
             admission?;
@@ -965,10 +1267,23 @@ impl ManagedCatalog {
             if volume.original_checkpoint_issue_fingerprint(&prepared, epoch)? != fingerprint {
                 return Err(TapeError::ReadIntegrity("分页原封存发令通道改变"));
             }
+            if let Some(transport) = &strict {
+                transport.permit_mutations()?;
+            }
             let receipt =
                 volume.commit_sealed_deferred_checkpoint(&SealedDeferredCheckpoint { prepared })?;
             (receipt, issued)
         };
+        if let Some(transport) = &strict {
+            transport.check()?;
+            let witness = volume.shared_verified_checkpoint_witness(&receipt)?;
+            volume.verify_shared_checkpoint_vci(
+                receipt.description(),
+                receipt.dp_eod(),
+                &witness,
+            )?;
+            transport.check()?;
+        }
         self.confirm_scalable_physical(
             prefix,
             &issued,

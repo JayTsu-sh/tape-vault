@@ -6196,6 +6196,65 @@ impl<'a> LtfsVolume<'a> {
         )
     }
 
+    /// Advance the retained paged physical witness after the shared publication has committed.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn activate_paged_shared_tail(
+        &mut self,
+        prior: &crate::managed_catalog::PublishedDeferredGroup,
+        end: &SharedBodyEnd,
+        group_source: [u8; 32],
+        after: [u8; 32],
+    ) -> Result<()> {
+        self.require_mixed_shared_body_witness(end)?;
+        let state = self
+            .deferred_recovery
+            .as_ref()
+            .ok_or(TapeError::ReadIntegrity("分页共享缺少前序会话"))?;
+        if !prior.is_paged()
+            || !state.continuous
+            || state.next_group.is_some()
+            || state.source_proof != prior.source_proof()
+            || state.after_view != prior.after_view()
+            || state.group_count != prior.group_count()
+            || state.reservation != end.reservation
+            || state.guarded_handle != end.guarded_handle
+            || state.execution_guard != end.execution
+            || self.committed_construct != prior.base()
+            || self.p1_write_head != end.end_block
+            || crate::managed_catalog::DeferredBodyRecovery::fingerprint_view(&self.working)?
+                != after
+            || !self.dirty
+        {
+            return Err(TapeError::ReadIntegrity("分页共享后继连续证明不同"));
+        }
+        let count = state
+            .group_count
+            .checked_add(1)
+            .ok_or(TapeError::ReadIntegrity("分页共享组计数溢出"))?;
+        let source = Sha256::new()
+            .chain_update(b"tape-rs/deferred-common-checkpoint/1")
+            .chain_update(state.source_proof)
+            .chain_update(group_source)
+            .finalize()
+            .into();
+        self.deferred_recovery = Some(DeferredRecoveryState {
+            source_proof: source,
+            after_view: after,
+            reservation: end.reservation,
+            device_epoch: end.session,
+            medium_token: end.medium,
+            physical_done: false,
+            continuous: true,
+            group_count: count,
+            next_group: None,
+            execution_guard: end.execution,
+            guarded_handle: end.guarded_handle,
+        });
+        self.deferred_mount = Some((end.reservation, end.session, end.medium, end.guarded_handle));
+        self.writable = true;
+        self.require_deferred_pending()
+    }
+
     /// Verify every original shared physical record, including padding, once
     /// under a fresh pinned successor. No body command is reissued.
     #[cfg(feature = "fdb")]

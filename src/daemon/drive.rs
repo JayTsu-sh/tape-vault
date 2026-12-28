@@ -3199,6 +3199,7 @@ pub(crate) async fn fixture_http_paged_read(
     pool: uuid::Uuid,
     files: Arc<FileService>,
     library: crate::scsi::onboarding_test_fixture::SimLibrary,
+    initiator: u32,
     path: &str,
     expected: &[u8],
     range: Option<(usize, usize)>,
@@ -3220,8 +3221,7 @@ pub(crate) async fn fixture_http_paged_read(
     let checkpoint_owner = owner.clone();
     let node = owner.claim.node;
     let round = owner.claim.round;
-    // The original fixture reserved the drive through its default initiator.
-    let raw = library.drive(0);
+    let raw = library.drive_as(0, initiator);
     let trace = raw.fixture_command_log_handle();
     let writable = lifecycle.is_some();
     let observed_library = library.clone();
@@ -3264,7 +3264,7 @@ pub(crate) async fn fixture_http_paged_read(
                 assert!(permit.renew(round, phase, deadline));
             }
             let open = Arc::new(move || -> Result<Box<dyn ScsiTransport + Send>> {
-                Ok(Box::new(library.drive(0)))
+                Ok(Box::new(library.drive_as(0, initiator)))
             });
             let device = GuardedTransport::new(Box::new(raw), permit.clone(), round);
             reservation::verify_holder(&device, owner.claim.reservation()).unwrap();

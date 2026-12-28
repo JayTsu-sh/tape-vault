@@ -26,14 +26,31 @@ pub(super) struct Group {
 }
 
 fn scope_for(admission: &BodyAppendAdmission) -> [u8; 32] {
-    let original = &admission.original;
+    scope_for_parts(
+        &admission.original,
+        admission.route,
+        admission.index,
+        admission.partition,
+        admission.block_size,
+        admission.reservation,
+    )
+}
+
+fn scope_for_parts(
+    original: &ActiveFileIntent,
+    route: ActiveLibraryRoute,
+    base: ActiveIndexIdentity,
+    partition: char,
+    block_size: u32,
+    reservation: crate::scsi::reservation::ReservationKey,
+) -> [u8; 32] {
     let mut scope = Sha256::new();
     // Bind the continuously required original route and physical base,
     // partition, record size and PR. The scope deliberately omits the
     // original batch ID and body range, which differ for each group.
-    scope.update(routing::encode_active(admission.route));
+    scope.update(routing::encode_active(route));
     let mut index = Vec::new();
-    active_volume::encode_index(&mut index, admission.index);
+    active_volume::encode_index(&mut index, base);
     scope.update(index);
     scope.update(original.namespace.as_bytes());
     scope.update(original.volume_id.as_bytes());
@@ -46,9 +63,9 @@ fn scope_for(admission: &BodyAppendAdmission) -> [u8; 32] {
     if let Some(pool) = original.pool_id {
         scope.update(pool.as_bytes());
     }
-    scope.update([admission.partition as u8]);
-    scope.update(admission.block_size.to_be_bytes());
-    scope.update(admission.reservation.0.to_be_bytes());
+    scope.update([partition as u8]);
+    scope.update(block_size.to_be_bytes());
+    scope.update(reservation.0.to_be_bytes());
     scope.finalize().into()
 }
 
@@ -82,6 +99,48 @@ impl Group {
             before_uid: before.before_uid,
             after_uid: after.after_uid,
             files: members.len(),
+            bytes,
+            debt_bytes,
+        })
+    }
+
+    fn capture_shared(
+        group: &super::super::super::shared_records::PagedSharedGroup,
+    ) -> Result<Self> {
+        Self::capture_shared_parts(group.plan(), group.summary()?)
+    }
+
+    fn capture_shared_parts(
+        plan: &super::super::super::shared_records::SharedRecordPlan,
+        summary: super::super::super::shared_records::SharedGroupSummary,
+    ) -> Result<Self> {
+        let original = plan.members()[0].intent();
+        let (proof, before, after, before_uid, after_uid, debt_bytes) = summary;
+        let bytes = plan.members().iter().try_fold(0u64, |bytes, member| {
+            bytes
+                .checked_add(member.intent().expected_size)
+                .ok_or(CatalogError::Invalid("共享前沿容量溢出"))
+        })?;
+        Ok(Self {
+            scope: scope_for_parts(
+                original,
+                plan.route,
+                plan.index(),
+                plan.partition(),
+                crate::tape::commands::BATCH_RECORD_BYTES as u32,
+                plan.reservation(),
+            ),
+            batch: plan.group(),
+            epoch: original.request_epoch,
+            operation: original.operation_id,
+            proof,
+            start: plan.start_block(),
+            end: plan.end_block(),
+            before,
+            after,
+            before_uid,
+            after_uid,
+            files: plan.members().len(),
             bytes,
             debt_bytes,
         })

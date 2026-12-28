@@ -26,11 +26,11 @@ struct Manifest {
     members: Vec<[u8; 32]>,
 }
 
-pub(super) struct PreparedMember {
-    pub(super) intent: ActiveFileIntent,
-    pub(super) source: DeferredBodySource,
-    pub(super) attributes: NodeAttributes,
-    pub(super) digests: Vec<[u8; 32]>,
+pub(in crate::managed_catalog::reservation::body_admission) struct PreparedMember {
+    pub(in crate::managed_catalog::reservation::body_admission) intent: ActiveFileIntent,
+    pub(in crate::managed_catalog::reservation::body_admission) source: DeferredBodySource,
+    pub(in crate::managed_catalog::reservation::body_admission) attributes: NodeAttributes,
+    pub(in crate::managed_catalog::reservation::body_admission) digests: Vec<[u8; 32]>,
 }
 
 pub(super) struct Debt {
@@ -372,6 +372,24 @@ impl Debt {
             });
         }
         Ok(prepared)
+    }
+
+    pub(super) fn group_bounds(&self) -> Result<(u64, u64, usize)> {
+        let first: Member = serde_json::from_slice(self.members.first().ok_or_else(corrupt)?)
+            .map_err(|_| corrupt())?;
+        let last: Member = serde_json::from_slice(self.members.last().ok_or_else(corrupt)?)
+            .map_err(|_| corrupt())?;
+        let before = first
+            .node
+            .meta
+            .file_uid
+            .checked_sub(1)
+            .ok_or_else(corrupt)?;
+        Ok((
+            before,
+            last.node.meta.file_uid,
+            self.manifest.len() + self.members.iter().map(Vec::len).sum::<usize>(),
+        ))
     }
 
     pub(super) fn base_view(&self) -> Result<[u8; 32]> {

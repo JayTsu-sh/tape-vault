@@ -18,6 +18,7 @@ pub(crate) async fn fixture_queued_shared_actor(
     barcode: &str,
     retain_metadata: bool,
     mixed: bool,
+    hetero: bool,
 ) {
     use crate::scsi::cdb::opcode;
     use crate::scsi::onboarding_test_fixture::LogicalObject;
@@ -63,21 +64,23 @@ pub(crate) async fn fixture_queued_shared_actor(
         .len();
     let mut shared = [vec![0x11; 412 << 10], vec![0x22; 150 << 10], vec![0x33; 99]];
     shared[1][100 << 10..].fill(0x44);
-    let ordinary = vec![0x55; 512 << 10];
-    let inputs = mixed
-        .then_some(&ordinary)
-        .into_iter()
-        .chain(shared.iter())
-        .collect::<Vec<_>>();
-    let offset = usize::from(mixed);
+    let ordinary = vec![0x55; if hetero { 8 << 20 } else { 512 << 10 }];
+    let offset = if hetero { 17 } else { usize::from(mixed) };
+    let subsequent = vec![0x44; if hetero { 8 << 20 } else { 512 << 10 }];
+    let mut inputs = vec![&ordinary; offset];
+    inputs.extend(shared.iter());
+    if hetero {
+        inputs.push(&subsequent);
+    }
     #[cfg(feature = "hardware-fault-tests")]
     crate::daemon::write_perf_fixture::start();
     let mut replies = Vec::new();
-    let subsequent = vec![0x44; 512 << 10];
+    let mut producers = Vec::new();
+    let mut next_arrivals = Vec::new();
     for (ordinal, payload) in inputs
         .iter()
         .copied()
-        .chain((!retain_metadata || mixed).then_some(&subsequent))
+        .chain((!hetero && (!retain_metadata || mixed)).then_some(&subsequent))
         .enumerate()
     {
         let digest = Sha256::digest(payload).into();
@@ -121,32 +124,48 @@ pub(crate) async fn fixture_queued_shared_actor(
                 .unwrap();
         }
         let (body, producer) = WriteBody::stream_with_window(UploadWindow::acquire(0).unwrap());
-        crate::daemon::http::receive_stream(
+        let size = payload.len() as u64;
+        let receive = crate::daemon::http::receive_stream(
             Body::from(payload.clone()),
             producer,
-            payload.len() as u64,
+            size,
             digest,
-            Duration::from_secs(30),
-        )
-        .await
-        .unwrap();
+            Duration::from_secs(180),
+        );
+        if hetero && size >= (8 << 20) {
+            producers.push(tokio::spawn(receive));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !body.ready_for(size) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        } else {
+            receive.await.unwrap();
+        }
         let (reply, received) = mpsc::channel();
-        send.send(ExecRequest::WriteLoadedDrive {
+        let message = ExecRequest::WriteLoadedDrive {
             round: owner.claim.round,
             epoch,
             intent: Box::new(request.clone()),
             body,
             queue: WriteArrival {
-                independent: !mixed || ordinal != 0,
+                independent: hetero || !mixed || ordinal != 0,
                 parent_plan_free: true,
                 at: Instant::now(),
             },
             reply,
-        })
-        .unwrap();
+        };
+        if hetero && ordinal >= offset {
+            next_arrivals.push(message);
+        } else {
+            send.send(message).unwrap();
+        }
         replies.push((request, received));
     }
-    // All verified bodies precede dispatch. No timing-dependent sleeps.
+    // The first cohort is ready before dispatch. The next cohort arrives
+    // as soon as the first durable PUT returns, before any idle maintenance.
     let worker_owner = owner.clone();
     let worker_files = files.clone();
     let observed_library = library.clone();
@@ -171,6 +190,7 @@ pub(crate) async fn fixture_queued_shared_actor(
             active.owner = Some(worker_owner.clone());
             active.onboarding_confirmed = true;
             active.shared_records_qualified = true;
+            active.paged_continuation_qualified = hetero;
             Worker {
                 control,
                 drive: worker_owner.drive,
@@ -192,7 +212,23 @@ pub(crate) async fn fixture_queued_shared_actor(
         .map(|(request, _)| request.clone())
         .collect::<Vec<_>>();
     for (ordinal, (request, reply)) in replies.into_iter().enumerate() {
-        let outcome = reply.recv_timeout(Duration::from_secs(120)).unwrap();
+        let outcome = if hetero {
+            tokio::task::spawn_blocking(move || reply.recv_timeout(Duration::from_secs(120)))
+                .await
+                .unwrap()
+                .unwrap()
+        } else {
+            reply.recv_timeout(Duration::from_secs(120)).unwrap()
+        };
+        if hetero && ordinal == 0 {
+            assert!(outcome.is_ok(), "{outcome:?}");
+            for mut message in next_arrivals.drain(..) {
+                if let ExecRequest::WriteLoadedDrive { queue, .. } = &mut message {
+                    queue.at = Instant::now();
+                }
+                send.send(message).unwrap();
+            }
+        }
         if ordinal == inputs.len() {
             // The next ordinary group arrived before terminal shared commit.
             // It remains unissued until idle maintenance or another volume.
@@ -209,6 +245,9 @@ pub(crate) async fn fixture_queued_shared_actor(
             );
         }
     }
+    for producer in producers {
+        producer.await.unwrap().unwrap();
+    }
     #[cfg(feature = "hardware-fault-tests")]
     {
         let counts = crate::daemon::write_perf_fixture::finish();
@@ -216,7 +255,8 @@ pub(crate) async fn fixture_queued_shared_actor(
         {
             assert_eq!(counts["receive_overflow_copy"]["bytes"], 0);
             let shared_bytes = shared.iter().map(Vec::len).sum::<usize>();
-            if mixed {
+            if hetero { /* ordinary payloads may use fixed direct windows */
+            } else if mixed {
                 let copied = counts["direct_reader_copy"]["bytes"].as_u64().unwrap() as usize;
                 assert!((shared_bytes..=shared_bytes + ordinary.len()).contains(&copied));
             } else {
@@ -236,17 +276,21 @@ pub(crate) async fn fixture_queued_shared_actor(
         let commands = trace.lock().unwrap();
         assert_eq!(
             commands.iter().filter(|&&op| op == opcode::WRITE_6).count(),
-            2 + offset
+            if hetero {
+                4 * (offset + 1) + 2
+            } else {
+                2 + offset
+            }
         );
         assert_eq!(
             commands
                 .iter()
                 .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
                 .count(),
-            1 + offset
+            if hetero { 3 } else { 1 + offset }
         );
         assert!(!commands.contains(&opcode::WRITE_ATTRIBUTE));
-        if mixed {
+        if mixed || hetero {
             let first_barrier = commands
                 .iter()
                 .position(|&op| op == opcode::WRITE_FILEMARKS_6)
@@ -255,7 +299,7 @@ pub(crate) async fn fixture_queued_shared_actor(
                 .iter()
                 .enumerate()
                 .filter(|(_, op)| **op == opcode::WRITE_6)
-                .nth(1)
+                .nth(if hetero { 4 * offset } else { offset })
                 .unwrap()
                 .0;
             assert!(first_barrier < shared_write);
@@ -266,14 +310,20 @@ pub(crate) async fn fixture_queued_shared_actor(
     let cartridge = observed_library.cartridge(barcode).unwrap();
     let actual = &cartridge.partitions[1].objects[before_body..];
     {
-        assert_eq!(actual.len(), 2 + offset);
-        if mixed {
-            assert_eq!(actual[0], LogicalObject::Record(ordinary.clone()));
+        let shared_start = if hetero { 16 * offset } else { offset };
+        assert_eq!(actual.len(), shared_start + 2 + if hetero { 16 } else { 0 });
+        for record in &actual[..shared_start] {
+            assert_eq!(*record, LogicalObject::Record(vec![0x55; 512 << 10]));
         }
-        let LogicalObject::Record(first) = &actual[offset] else {
+        if hetero {
+            for record in &actual[shared_start + 2..] {
+                assert_eq!(*record, LogicalObject::Record(vec![0x44; 512 << 10]));
+            }
+        }
+        let LogicalObject::Record(first) = &actual[shared_start] else {
             panic!("first shared record")
         };
-        let LogicalObject::Record(second) = &actual[offset + 1] else {
+        let LogicalObject::Record(second) = &actual[shared_start + 1] else {
             panic!("second shared record")
         };
         assert_eq!(first.len(), 512 << 10);
@@ -281,6 +331,11 @@ pub(crate) async fn fixture_queued_shared_actor(
         assert_eq!(&first[412 << 10..], &shared[1][..100 << 10]);
         assert_eq!(&second[..50 << 10], &shared[1][100 << 10..]);
         assert_eq!(&second[50 << 10..], shared[2]);
+    }
+    if hetero {
+        catalog
+            .fixture_paged_shared_body_leaf_mismatch(&originals[offset], owner.volume)
+            .await;
     }
     let s3 = TowerToHyperService::new(super::super::http::s3::drive_write_router(
         catalog.clone(),
@@ -358,6 +413,11 @@ pub(crate) async fn fixture_queued_shared_actor(
             }
         );
     }
+    if hetero {
+        catalog
+            .fixture_paged_shared_body_leaf_mismatch(&originals[offset], owner.volume)
+            .await;
+    }
     if retain_metadata {
         let response = s3
             .call(
@@ -395,7 +455,7 @@ pub(crate) async fn fixture_queued_shared_actor(
         .unwrap();
     stopped.recv_timeout(Duration::from_secs(120)).unwrap();
     worker.join().unwrap();
-    if mixed {
+    if mixed || hetero {
         let permit = Arc::new(Permission::default());
         let deadline = Instant::now() + Duration::from_secs(120);
         for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {

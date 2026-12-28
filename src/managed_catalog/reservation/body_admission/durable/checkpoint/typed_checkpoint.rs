@@ -424,9 +424,9 @@ pub(super) async fn require_optional_history_at(
     tr: &Transaction,
     raw: &[u8],
     history: &active_volume::DeferredCheckpointHistory,
-) -> Result<()> {
+) -> Result<bool> {
     if !is_typed_plan(raw) {
-        return Ok(());
+        return Ok(false);
     }
     let key = record_key_for_identity(
         history.namespace,
@@ -477,7 +477,8 @@ pub(super) async fn require_optional_history_at(
         .await?;
         typed::checkpoint_history_root_at(tr, leader, history.source_proof).await?
     };
-    require_history_for_leader_at(tr, leader, root, raw, history).await
+    require_history_for_leader_at(tr, leader, root, raw, history).await?;
+    Ok(false)
 }
 
 pub(super) fn is_typed_plan(raw: &[u8]) -> bool {
