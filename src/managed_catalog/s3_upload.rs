@@ -172,6 +172,13 @@ fn decode_operation(raw: &[u8], namespace: Uuid, operation: Uuid) -> Result<Orig
     Ok(original)
 }
 
+/// Canonical upload attributes captured at one read version before a selected
+/// paged group opens its direct data sources.
+pub(crate) struct PagedUploadMetadata {
+    pub attributes: Option<FileMetadata>,
+    pub digest: [u8; 32],
+}
+
 impl ManagedCatalog {
     pub(crate) async fn s3_original_upload(
         &self,
@@ -293,6 +300,34 @@ impl ManagedCatalog {
             })
             .await?
     }
+    pub(crate) async fn capture_paged_upload_metadata(
+        &self,
+        route: ActiveLibraryRoute,
+        requests: &[ActiveFileRequest],
+    ) -> Result<Vec<PagedUploadMetadata>> {
+        let first = requests.first().ok_or(CatalogError::Incomplete)?;
+        let tr = self.db.create_trx()?;
+        if routing::require_expected_active_namespace(&tr, &first.library_serial, Some(route))
+            .await?
+            != first.namespace
+            || requests.iter().any(|request| {
+                request.namespace != first.namespace
+                    || request.library_serial != first.library_serial
+                    || request.expected_version.is_some()
+            })
+        {
+            return Err(CatalogError::Invalid("分页原上传属性请求范围不同"));
+        }
+        futures_util::future::try_join_all(requests.iter().map(|request| async {
+            let page = shared_metadata_page_at(&tr, request).await?;
+            Ok(PagedUploadMetadata {
+                attributes: decode_shared_metadata_page(&page, request)?,
+                digest: Sha256::digest(&page).into(),
+            })
+        }))
+        .await
+    }
+
     pub(crate) async fn s3_upload_metadata(
         &self,
         route: ActiveLibraryRoute,

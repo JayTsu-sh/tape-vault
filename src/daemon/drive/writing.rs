@@ -1224,6 +1224,45 @@ impl Worker {
         let admitted_count = file_count;
         let slots = policy.file_limit.saturating_sub(admitted_count);
         #[cfg(feature = "fdb")]
+        if active.paged_continuation_qualified
+            && active.deferred_session.is_none()
+            && active.pending_deferred_volume.is_none()
+            && let Some(queue) = rolling.as_deref_mut()
+        {
+            let eligible = |request: &ActiveFileRequest| {
+                request
+                    .barcode
+                    .as_deref()
+                    .is_none_or(|requested| requested == barcode)
+                    && deferred_request_selected(request)
+            };
+            if let Some(requests) = queue.preview_ready_paged(writes, slots, eligible) {
+                // Validate the complete candidate's original metadata budget
+                // before taking any of its ready followers.
+                let captured = control
+                    .catalog
+                    .capture_paged_upload_metadata(control.route, &requests)
+                    .await
+                    .map_err(catalog)
+                    .map_err(lost)?;
+                let max = usize::try_from(control.storage.index_bytes).unwrap_or(usize::MAX);
+                let bytes = captured.iter().try_fold(0usize, |sum, source| {
+                    let size = match &source.attributes {
+                        Some(attributes) => {
+                            serde_json::to_vec(&(&attributes.meta, &attributes.xattrs))
+                                .ok()?
+                                .len()
+                        }
+                        None => 0,
+                    };
+                    sum.checked_add(size)
+                });
+                if bytes.is_some_and(|size| size <= max) {
+                    queue.take_ready_paged(writes, slots, &requests, eligible);
+                }
+            }
+        }
+        #[cfg(feature = "fdb")]
         let shared_grant = if active.shared_records_qualified
             && active.deferred_session.is_none()
             && active.pending_deferred_volume.is_none()
@@ -2019,6 +2058,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
     common_fault: bool,
     later_registration_fault: bool,
     additional_groups: usize,
+    scheduled: bool,
     files: Arc<FileService>,
     library: crate::scsi::onboarding_test_fixture::SimLibrary,
     alternate: Option<(DriveReadOwner, u64)>,
@@ -2066,6 +2106,11 @@ pub(crate) async fn fixture_paged_worker_cohort(
     let mut originals = Vec::new();
     let mut producers = Vec::new();
     let member_count = if paged { 17u8 } else { 16u8 };
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let header = STANDARD.encode(
+        serde_json::to_vec(&serde_json::json!({"x-amz-meta-format": "typed-ready-original"}))
+            .unwrap(),
+    );
     for index in 0..member_count {
         let size = if index == 0 { 32 << 20 } else { 8 << 20 };
         let data = bytes::Bytes::from(vec![index; size]);
@@ -2083,6 +2128,21 @@ pub(crate) async fn fixture_paged_worker_cohort(
             .await
             .unwrap();
         let request = intent.request();
+        if scheduled {
+            let metadata = crate::ltfs::volume::FileMetadata::replacement(if index == 0 {
+                vec![crate::ltfs::index::Xattr {
+                    key: "tapers.s3.headers".into(),
+                    value: header.clone(),
+                    base64: true,
+                }]
+            } else {
+                vec![]
+            });
+            catalog
+                .remember_s3_upload_operation(route, epoch, &request, &metadata, digest)
+                .await
+                .unwrap();
+        }
         let (body, sender) = WriteBody::stream_with_window(UploadWindow::acquire(0).unwrap());
         producers.push(std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
@@ -2118,7 +2178,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
             request: request.clone(),
             queue: WriteArrival {
                 independent: true,
-                parent_plan_free: false,
+                parent_plan_free: scheduled,
                 at: Instant::now(),
             },
             body,
@@ -2148,6 +2208,20 @@ pub(crate) async fn fixture_paged_worker_cohort(
         .await
         .unwrap();
     let later = later_intent.request();
+    let remember_header = || {
+        crate::ltfs::volume::FileMetadata::replacement(vec![crate::ltfs::index::Xattr {
+            key: "tapers.s3.headers".into(),
+            value: header.clone(),
+            base64: true,
+        }])
+    };
+    if scheduled {
+        let digest = Sha256::digest(vec![later_byte; later_size]).into();
+        catalog
+            .remember_s3_upload_operation(route, epoch, &later, &remember_header(), digest)
+            .await
+            .unwrap();
+    }
     if paged {
         assert!(
             catalog
@@ -2158,9 +2232,39 @@ pub(crate) async fn fixture_paged_worker_cohort(
         );
     }
     let before = trace.lock().unwrap().len();
-    let results = Box::pin(worker.write_group(&mut active, &permit, &mut writes, None))
-        .await
-        .unwrap();
+    let results = if scheduled {
+        let (send, receive) = mpsc::channel();
+        for write in writes.split_off(1) {
+            send.send(ExecRequest::WriteLoadedDrive {
+                round: owner.claim.round,
+                epoch,
+                intent: Box::new(write.request),
+                body: write.body,
+                queue: write.queue,
+                reply: write.reply,
+            })
+            .unwrap();
+        }
+        let mut state = crate::daemon::executor::write_queue::AdaptiveQueue::default();
+        let mut rolling = RollingWriteQueue::new(
+            &receive,
+            &mut state,
+            Default::default(),
+            (owner.claim.round, epoch),
+        );
+        assert_eq!(writes.len(), 1);
+        let result =
+            Box::pin(worker.write_group(&mut active, &permit, &mut writes, Some(&mut rolling)))
+                .await
+                .unwrap();
+        assert!(state.is_empty());
+        assert!(receive.try_recv().is_err());
+        result
+    } else {
+        Box::pin(worker.write_group(&mut active, &permit, &mut writes, None))
+            .await
+            .unwrap()
+    };
     assert_eq!(results.len(), usize::from(member_count));
     assert!(results.into_iter().all(|result| result.unwrap() == 1));
     for producer in producers {
@@ -2381,6 +2485,18 @@ pub(crate) async fn fixture_paged_worker_cohort(
             );
             assert_eq!(predecessor.base, base);
             let request = intent.request();
+            if scheduled {
+                catalog
+                    .remember_s3_upload_operation(
+                        route,
+                        epoch,
+                        &request,
+                        &remember_header(),
+                        digest,
+                    )
+                    .await
+                    .unwrap();
+            }
             let (body, sender) = WriteBody::stream_with_window(UploadWindow::acquire(0).unwrap());
             let producer = std::thread::spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
@@ -2829,6 +2945,16 @@ pub(crate) async fn fixture_paged_worker_cohort(
         .unwrap();
     let mounted = LtfsVolume::mount(&active.device).unwrap();
     for (request, size, byte) in originals {
+        if scheduled && byte == 0 {
+            assert_eq!(
+                mounted
+                    .index()
+                    .find_file(&request.ltfs_path().unwrap())
+                    .unwrap()
+                    .xattr("tapers.s3.headers"),
+                Some(header.as_str())
+            );
+        }
         let mut data = Vec::new();
         mounted
             .read_file_to_writer(&request.ltfs_path().unwrap(), &mut data)
@@ -3271,6 +3397,13 @@ async fn fixture_later_paged_fault(
 ) {
     use crate::scsi::cdb::opcode;
     let later = later_intent.request();
+    let expected_metadata = catalog
+        .capture_paged_upload_metadata(route, std::slice::from_ref(&later))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .attributes;
     let session = active.deferred_session.take().unwrap();
     let key = owner.claim.reservation();
     let original = catalog
@@ -3570,12 +3703,15 @@ async fn fixture_later_paged_fault(
         settled
     );
     let mounted = LtfsVolume::mount(&raw).unwrap();
-    assert!(
-        mounted
-            .index()
-            .find_file(&later_intent.ltfs_path().unwrap())
-            .is_some()
-    );
+    let latest_file = mounted
+        .index()
+        .find_file(&later_intent.ltfs_path().unwrap())
+        .unwrap();
+    if let Some(metadata) = expected_metadata {
+        for attr in &metadata.xattrs {
+            assert_eq!(latest_file.xattr(&attr.key), Some(attr.value.as_str()));
+        }
+    }
     assert!(mounted.index().find_file("/paged-worker-00").is_some());
     assert_eq!(
         catalog.active_upload_result(&later, route).await.unwrap(),

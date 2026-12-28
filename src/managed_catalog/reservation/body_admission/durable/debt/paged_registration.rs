@@ -476,6 +476,11 @@ pub(super) async fn stage(
     if first.admission.paged_visibility {
         require_registration_phase_at(&tr, leader).await?;
         frontier::paged::require_reserved_at(&tr, admissions).await?;
+        let refs = members
+            .iter()
+            .map(|member| (&member.evidence, &member.debt))
+            .collect::<Vec<_>>();
+        frontier::paged::require_metadata_at(&tr, &refs, true).await?;
     }
     plan.require_guard_at(&tr, leader).await?;
     plan.require_pages_at(&tr, leader, pages).await?;
@@ -882,6 +887,7 @@ async fn complete_unobserved_at(
         .iter()
         .map(|member| (&member.evidence, &member.debt))
         .collect::<Vec<_>>();
+    frontier::paged::require_metadata_at(tr, &refs, true).await?;
     let (manifest, pages) = build_group_manifest(&refs, DeferredManifestFormat::PagedRegistration)?;
     if manifest != plan.manifest {
         return Err(CatalogError::Corrupt("分页正文原登记清单不同"));

@@ -80,6 +80,31 @@ fn write_batch_cap_mib() -> usize {
     }
 }
 
+#[cfg(feature = "fdb")]
+pub(in crate::daemon) fn paged_fixed_request_selected(
+    request: &crate::managed_catalog::ActiveFileRequest,
+) -> bool {
+    use crate::tape::commands::BATCH_RECORD_BYTES;
+    request.expected_version.is_none()
+        && request.parent_path == b"/"
+        && request.name.len() <= 128
+        && request.expected_size > 0
+        && request.expected_size <= crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
+        && request
+            .expected_size
+            .is_multiple_of(BATCH_RECORD_BYTES as u64)
+        && matches!(
+            request.expected_digest,
+            crate::managed_catalog::ContentDigest::Sha256(_)
+        )
+        && crate::ltfs::volume::managed_write_batch_bytes(
+            BATCH_RECORD_BYTES as u32,
+            request.expected_size,
+            write_batch_cap_mib(),
+        )
+        .is_some()
+}
+
 pub(in crate::daemon) fn direct_transfer_bytes(length: u64) -> usize {
     use crate::tape::commands::BATCH_RECORD_BYTES;
     let fixed = crate::ltfs::volume::managed_write_batch_bytes(
@@ -1879,8 +1904,8 @@ pub(in crate::daemon) async fn append_deferred_active_group(
             || volume.block_size() as usize != crate::tape::commands::BATCH_RECORD_BYTES
             || uploads.iter().any(|upload| {
                 let intent = &upload.intent;
-                // Initial bounded producer uses existing root directory, short
-                // names and default new-file metadata only. Every body uses the
+                // The bounded producer uses existing root directory, short
+                // names and exact captured new-file metadata. Every body uses the
                 // ordinary fixed-transfer policy; no fallback after first WRITE.
                 !upload.source.is_direct()
                     || intent.expected_version.is_some()
@@ -1979,13 +2004,39 @@ pub(in crate::daemon) async fn append_deferred_active_group(
             .await
             .map_err(|e| catalog_error("延迟正文父目录", e))?;
     }
-    let metadata =
-        capture_replacement_metadata(catalog, route, uploads, max_attributes_bytes).await?;
-    if paged && metadata.iter().any(Option::is_some) {
-        return Err(TapeError::Refused {
-            reason: "预声明分页正文组仅支持默认新文件属性".into(),
-        });
-    }
+    let (metadata, paged_digests) = if paged {
+        let requests = uploads
+            .iter()
+            .map(|upload| upload.intent.request())
+            .collect::<Vec<_>>();
+        let captured = catalog
+            .capture_paged_upload_metadata(route, &requests)
+            .await
+            .map_err(|error| catalog_error("读取分页原 S3 上传属性", error))?;
+        let mut remaining = max_attributes_bytes;
+        let mut attrs = Vec::with_capacity(captured.len());
+        let mut digests = Vec::with_capacity(captured.len());
+        for source in captured {
+            if let Some(attributes) = &source.attributes {
+                let bytes = serde_json::to_vec(&(&attributes.meta, &attributes.xattrs))
+                    .map_err(|error| catalog_error("分页 S3 属性预算", error))?
+                    .len();
+                remaining = remaining
+                    .checked_sub(bytes)
+                    .ok_or_else(|| TapeError::Refused {
+                        reason: "分页 S3 属性超过批次预算".into(),
+                    })?;
+            }
+            attrs.push(source.attributes);
+            digests.push(source.digest);
+        }
+        (attrs, digests)
+    } else {
+        (
+            capture_replacement_metadata(catalog, route, uploads, max_attributes_bytes).await?,
+            Vec::new(),
+        )
+    };
     for ((upload, path), attributes) in uploads.iter().zip(&paths).zip(&metadata) {
         crate::managed_catalog::PreparedDeferredMember::require_budget(
             &volume,
@@ -2010,6 +2061,7 @@ pub(in crate::daemon) async fn append_deferred_active_group(
                 &start,
                 &upload.intent,
             )
+            .and_then(|admission| admission.with_paged_metadata(paged_digests[admissions.len()]))
         } else {
             BodyAppendAdmission::new_ordered_deferred_group(
                 route,

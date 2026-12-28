@@ -485,6 +485,7 @@ pub(in crate::managed_catalog) async fn require_first_reservation_at(
             return Err(CatalogError::PoolBusy);
         }
         require_reserved_at(tr, admissions).await?;
+        require_sources_at(tr, admissions).await?;
     }
     Ok(())
 }
@@ -510,6 +511,18 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn require_res
     Ok(())
 }
 
+// Validate source identity at reservation and final registration boundaries.
+// Segment-proof page writers use only the phase proof above.
+async fn require_sources_at(tr: &Transaction, admissions: &[&BodyAppendAdmission]) -> Result<()> {
+    futures_util::future::try_join_all(
+        admissions
+            .iter()
+            .map(|admission| async move { saved_metadata_at(tr, admission, true).await }),
+    )
+    .await?;
+    Ok(())
+}
+
 /// The first real paged reservation creates an immutable original descriptor.
 /// Later physical continuation is deliberately not admitted by this tranche.
 pub(in crate::managed_catalog) async fn reserve_first_at(
@@ -523,10 +536,11 @@ pub(in crate::managed_catalog) async fn reserve_first_at(
             return Err(CatalogError::PoolBusy);
         }
         require_reserved_at(tr, admissions).await?;
+        require_sources_at(tr, admissions).await?;
         return Ok(());
     }
     let seed = new_seed(admissions, first.batch, 0, [0; 32], [0; 32], 0, 0)?;
-    install_seed(tr, original, seed, Vec::new()).await
+    install_seed(tr, original, seed, Vec::new(), admissions).await
 }
 
 async fn install_seed(
@@ -534,6 +548,7 @@ async fn install_seed(
     original: &ActiveFileIntent,
     seed: OriginalGroup,
     peaks: Vec<[u8; 32]>,
+    admissions: &[&BodyAppendAdmission],
 ) -> Result<()> {
     // Counter or capacity overflow is a real admission boundary. It must be
     // rejected before committing any original Q or issuing body WRITE.
@@ -554,6 +569,15 @@ async fn install_seed(
         let key = point_key(original, member);
         rows.push((key.clone(), encode(&key, &point(&head, position, member))?));
     }
+    let metadata =
+        futures_util::future::try_join_all(admissions.iter().map(|admission| async move {
+            Ok::<_, CatalogError>((
+                metadata_key(admission),
+                captured_metadata_at(tr, admission).await?,
+            ))
+        }))
+        .await?;
+    rows.extend(metadata);
     for (key, _) in &rows {
         if tr.get(key, false).await?.is_some() {
             return Err(corrupt());
@@ -576,6 +600,81 @@ async fn install_seed(
     tr.set(&key, &value);
     Ok(())
 }
+fn metadata_key(admission: &BodyAppendAdmission) -> Vec<u8> {
+    let original = &admission.original;
+    [
+        prefix(original).as_slice(),
+        b"x",
+        &original.request_epoch.to_be_bytes(),
+        original.operation_id.as_bytes(),
+    ]
+    .concat()
+}
+
+/// The source digest is part of the original admission. Save the exact
+/// canonical source alongside Q; no later caller may substitute attributes.
+async fn captured_metadata_at(
+    tr: &Transaction,
+    admission: &BodyAppendAdmission,
+) -> Result<Vec<u8>> {
+    let page = s3_upload::shared_metadata_page_at(tr, &admission.original.request()).await?;
+    if digest(&page) != admission.paged_metadata {
+        return Err(CatalogError::Invalid("分页原上传属性已改变"));
+    }
+    Ok(page)
+}
+
+async fn saved_metadata_at(
+    tr: &Transaction,
+    admission: &BodyAppendAdmission,
+    current: bool,
+) -> Result<Option<crate::ltfs::volume::FileMetadata>> {
+    let key = metadata_key(admission);
+    let page = tr.get(&key, false).await?.ok_or_else(corrupt)?;
+    if digest(&page) != admission.paged_metadata {
+        return Err(corrupt());
+    }
+    if current && captured_metadata_at(tr, admission).await? != page.as_ref() {
+        return Err(corrupt());
+    }
+    s3_upload::decode_shared_metadata_page(&page, &admission.original.request())
+}
+
+pub(in crate::managed_catalog::reservation::body_admission::durable) async fn require_metadata_at(
+    tr: &Transaction,
+    members: &[(&DurableBodyEvidence, &IndexDebt)],
+    current: bool,
+) -> Result<()> {
+    futures_util::future::try_join_all(members.iter().map(|(proof, debt)| async move {
+        use crate::ltfs::index::{XATTR_MD5, XATTR_SHA256};
+        let source = saved_metadata_at(tr, &proof.admission, current).await?;
+        let actual = &debt.file;
+        if let Some(source) = &source {
+            let expected = crate::ltfs::index::NodeMeta {
+                file_uid: actual.meta.file_uid,
+                ..source.meta.clone()
+            };
+            if actual.meta != expected {
+                return Err(corrupt());
+            }
+        } else if actual.meta.readonly {
+            return Err(corrupt());
+        }
+        let content_attr =
+            |attr: &&crate::ltfs::index::Xattr| attr.key != XATTR_MD5 && attr.key != XATTR_SHA256;
+        if !actual.xattrs.iter().filter(content_attr).eq(source
+            .iter()
+            .flat_map(|metadata| metadata.xattrs.iter())
+            .filter(content_attr))
+        {
+            return Err(CatalogError::Corrupt("分页原写入文件属性与预约不同"));
+        }
+        Ok::<_, CatalogError>(())
+    }))
+    .await?;
+    Ok(())
+}
+
 fn body_value(key: &[u8], group: &Group) -> Vec<u8> {
     let mut raw = Vec::with_capacity(GROUP_BYTES);
     group.encode(&mut raw);
@@ -588,6 +687,7 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn register_at
     tr: &Transaction,
     members: &[(&DurableBodyEvidence, &IndexDebt)],
 ) -> Result<()> {
+    require_metadata_at(tr, members, true).await?;
     let admissions = members
         .iter()
         .map(|(proof, _)| &proof.admission)
@@ -722,6 +822,7 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn prepare_pub
     members: &[(&DurableBodyEvidence, &IndexDebt)],
     marker: &[u8],
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    require_metadata_at(tr, members, true).await?;
     let admissions = members
         .iter()
         .map(|(proof, _)| &proof.admission)
@@ -745,6 +846,7 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn require_reg
     tr: &Transaction,
     members: &[(&DurableBodyEvidence, &IndexDebt)],
 ) -> Result<()> {
+    require_metadata_at(tr, members, true).await?;
     let admissions = members
         .iter()
         .map(|(proof, _)| &proof.admission)
@@ -771,6 +873,7 @@ async fn require_publication(
     members: &[(&DurableBodyEvidence, &IndexDebt)],
     marker: &[u8],
 ) -> Result<()> {
+    require_metadata_at(tr, members, false).await?;
     let body = require_body(tr, original, head, members).await?;
     let phase = published_phase(seed, head, body, ordered_source_proof(members)?, marker);
     let key = phase_key(original, head, b'p');
@@ -1779,7 +1882,7 @@ pub(in crate::managed_catalog) async fn reserve_next_at(
     if seed.scope != prior_seed.scope || seed.batch == prior_seed.batch {
         return Err(corrupt());
     }
-    install_seed(tr, &first.original, seed, head.peaks).await
+    install_seed(tr, &first.original, seed, head.peaks, admissions).await
 }
 
 fn committed(base: ActiveIndexIdentity) -> crate::ltfs::volume::CommittedIndexConstruct {

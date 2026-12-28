@@ -59,6 +59,7 @@ pub(crate) struct BodyAppendAdmission {
     paged_group: bool,
     paged_registration: bool,
     paged_visibility: bool,
+    paged_metadata: [u8; 32],
     frontier_group: bool,
     sequence: Option<u8>,
 }
@@ -153,6 +154,7 @@ impl BodyAppendAdmission {
             paged_group: false,
             paged_registration: false,
             paged_visibility: false,
+            paged_metadata: [0; 32],
             frontier_group: false,
             sequence: None,
         })
@@ -240,7 +242,20 @@ impl BodyAppendAdmission {
         let mut admission =
             Self::new_deferred_paged_registration_group(route, batch, start, intent)?;
         admission.paged_visibility = true;
+        // The exact absent S3 metadata/operation source is encoded as two
+        // zero lengths. Every v9 original binds either this source or the
+        // captured explicit canonical source before reservation.
+        admission.paged_metadata = sha2::Sha256::digest([0u8; 8]).into();
         Ok(admission)
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) fn with_paged_metadata(mut self, digest: [u8; 32]) -> Result<Self> {
+        if !self.paged_visibility || digest == [0; 32] {
+            return Err(CatalogError::Invalid("分页原上传属性证明无效"));
+        }
+        self.paged_metadata = digest;
+        Ok(self)
     }
 
     #[cfg(feature = "fdb")]
@@ -346,6 +361,9 @@ impl BodyAppendAdmission {
         if let Some(sequence) = self.sequence {
             value.push(sequence);
         }
+        if self.paged_visibility {
+            value.extend_from_slice(&self.paged_metadata);
+        }
         // The existing reservation encoding binds the complete physical and
         // logical identity, independent of the quota permit assigned by FDB.
         value.extend_from_slice(&encode(&self.original, 0));
@@ -373,10 +391,10 @@ impl BodyAppendAdmission {
     fn decode(bytes: &[u8], namespace: Uuid, request_epoch: u64, operation: Uuid) -> Result<Self> {
         // Version 1: version, batch, 73-byte active route, 50-byte
         // index identity, partition, block size, start/end, reservation.
-        let header = if matches!(bytes.first(), Some(6 | 7)) {
-            170
-        } else {
-            169
+        let header = match bytes.first() {
+            Some(6 | 7) => 170,
+            Some(9) => 201,
+            _ => 169,
         };
         let corrupt = || CatalogError::Corrupt("原正文准入记录身份或范围");
         let payload_end = match bytes.first() {
@@ -427,7 +445,11 @@ impl BodyAppendAdmission {
             #[cfg(feature = "fdb")]
             8 => Self::new_deferred_paged_registration_group(route, batch, &start, &original),
             #[cfg(feature = "fdb")]
-            9 => Self::new_deferred_paged_visibility_group(route, batch, &start, &original),
+            9 => Self::new_deferred_paged_visibility_group(route, batch, &start, &original)
+                .and_then(|admission| {
+                    admission
+                        .with_paged_metadata(bytes[169..201].try_into().expect("checked header"))
+                }),
             #[cfg(feature = "fdb")]
             5 => Self::new_deferred_frontier_group(route, batch, &start, &original),
             #[cfg(feature = "fdb")]

@@ -2868,55 +2868,95 @@ fn managed_write_software_acceptance() {
 #[test]
 #[ignore = "isolated FDB and simulated guarded worker, predeclared paged cohort"]
 fn paged_worker_cohort_publishes_seventeen_then_yields_to_idle() {
-    run_body_fixture(BodyCase::PagedWorkerCohort(true, false, false, false, 0));
+    run_body_fixture(BodyCase::PagedWorkerCohort(
+        true, false, false, false, 0, false,
+    ));
 }
 
 #[test]
 #[ignore = "isolated FDB and simulated guarded worker, existing ordinary bound"]
 fn ordinary_worker_predeclared_sixteen_fixed_members() {
-    run_body_fixture(BodyCase::PagedWorkerCohort(false, false, false, false, 0));
+    run_body_fixture(BodyCase::PagedWorkerCohort(
+        false, false, false, false, 0, false,
+    ));
 }
 
 #[test]
 #[ignore = "isolated FDB + guarded worker; two original typed groups retain one physical append session"]
 fn common_typed_two_group_worker_cohort() {
-    run_body_fixture(BodyCase::PagedWorkerCohort(true, true, false, false, 0));
+    run_body_fixture(BodyCase::PagedWorkerCohort(
+        true, true, false, false, 0, false,
+    ));
 }
 
 #[test]
 #[ignore = "isolated FDB/simulator common typed physical and publication faults"]
 fn common_typed_two_group_worker_recovers_unknown_vci_and_lost_reply() {
-    run_body_fixture(BodyCase::PagedWorkerCohort(true, true, true, false, 0));
+    run_body_fixture(BodyCase::PagedWorkerCohort(
+        true, true, true, false, 0, false,
+    ));
 }
 
 #[test]
 #[ignore = "isolated FDB/simulator later typed original unknown WFM and publication recovery"]
 fn common_typed_later_group_recovers_unknown_original_wfm() {
-    run_body_fixture(BodyCase::PagedWorkerCohort(true, true, false, true, 0));
+    run_body_fixture(BodyCase::PagedWorkerCohort(
+        true, true, false, true, 0, false,
+    ));
 }
 
 #[test]
 #[ignore = "isolated FDB/simulator; fourth typed original recovers against paged predecessor prefix"]
 fn common_typed_fourth_group_recovers_unknown_original_wfm() {
-    run_body_fixture(BodyCase::PagedWorkerCohort(true, true, false, true, 2));
+    run_body_fixture(BodyCase::PagedWorkerCohort(
+        true, true, false, true, 2, false,
+    ));
 }
 
 #[test]
 #[ignore = "isolated FDB/simulator registered later original without publication, then takeover"]
 fn common_typed_later_group_recovers_registered_original() {
-    run_body_fixture(BodyCase::PagedWorkerCohort(true, true, true, true, 0));
+    run_body_fixture(BodyCase::PagedWorkerCohort(
+        true, true, true, true, 0, false,
+    ));
 }
 
 #[test]
 #[ignore = "isolated FDB + actual guarded worker, growing typed predecessor"]
 fn common_typed_many_group_worker_cohort() {
-    run_body_fixture(BodyCase::PagedWorkerCohort(true, true, false, false, 2));
+    run_body_fixture(BodyCase::PagedWorkerCohort(
+        true, true, false, false, 2, false,
+    ));
 }
 
 #[test]
 #[ignore = "isolated FDB and guarded worker, common DP and bounded partial retirement"]
 fn common_typed_many_group_worker_recovers_partial_retirement() {
-    run_body_fixture(BodyCase::PagedWorkerCohort(true, true, true, false, 2));
+    run_body_fixture(BodyCase::PagedWorkerCohort(
+        true, true, true, false, 2, false,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded worker with actual ready queue and S3 metadata"]
+fn paged_ready_worker_selects_real_s3_metadata() {
+    run_body_fixture(BodyCase::PagedWorkerCohort(
+        true, true, false, false, 0, true,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulator with actual ready S3 sources and cold original recovery"]
+fn paged_ready_worker_recovers_s3_metadata_after_unknown_wfm() {
+    run_body_fixture(BodyCase::PagedWorkerCohort(
+        true, true, false, true, 2, true,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulator with actual ready S3 sources and registered original recovery"]
+fn paged_ready_worker_recovers_registered_s3_metadata() {
+    run_body_fixture(BodyCase::PagedWorkerCohort(true, true, true, true, 0, true));
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2981,7 +3021,7 @@ enum BodyCase {
     Frontier,
     FrontierUnpublished,
     WorkerSingleton(usize),
-    PagedWorkerCohort(bool, bool, bool, bool, usize),
+    PagedWorkerCohort(bool, bool, bool, bool, usize, bool),
     WorkerCopy(usize, usize),
     WorkerLabel(usize, u32),
     CapacitySelection,
@@ -3328,7 +3368,8 @@ async fn run_body_execution(case: BodyCase) {
                 .await;
         let namespace = route.route.namespace;
         let drive = format!("DRV-{namespace}");
-        let routing_alternate = case == BodyCase::PagedWorkerCohort(true, false, false, false, 0);
+        let routing_alternate =
+            case == BodyCase::PagedWorkerCohort(true, false, false, false, 0, false);
         let alternate_drive = format!("DRV-ALT-{namespace}");
         let alternate_claim = DeviceClaim {
             node: 1,
@@ -4696,6 +4737,7 @@ async fn run_body_execution(case: BodyCase) {
             common_fault,
             later_registration_fault,
             additional_groups,
+            scheduled,
         ) = case
         {
             let alternate_writer = if let Some(other) = alternate_owner {
@@ -4747,6 +4789,7 @@ async fn run_body_execution(case: BodyCase) {
                 common_fault,
                 later_registration_fault,
                 additional_groups,
+                scheduled,
                 crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
                 library,
                 alternate_writer,

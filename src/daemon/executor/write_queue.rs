@@ -1095,6 +1095,93 @@ impl<'a> RollingWriteQueue<'a> {
         });
     }
 
+    /// Preview exactly one complete ready 17-member typed cohort. The
+    /// bounded receive prefix is left untouched until metadata/resource
+    /// preflight passes. No body is primed or consumed here.
+    #[cfg(feature = "fdb")]
+    pub(in crate::daemon) fn preview_ready_paged(
+        &mut self,
+        writes: &[QueuedWrite],
+        slots: u64,
+        eligible: impl Fn(&ActiveFileRequest) -> bool,
+    ) -> Option<Vec<ActiveFileRequest>> {
+        fn ready(request: &ActiveFileRequest, body: &WriteBody, arrival: WriteArrival) -> bool {
+            independent(request, arrival)
+                && arrival.parent_plan_free
+                && crate::daemon::media_write::paged_fixed_request_selected(request)
+                && matches!(body, WriteBody::Stream(body)
+                    if body._window.as_ref().is_some_and(|window| window.state.lanes == 0))
+                && body.ready_for(request.expected_size)
+        }
+        let [first] = writes else {
+            return None;
+        };
+        let limit =
+            crate::managed_catalog::DeferredManifestFormat::PagedRegistration.group_file_limit();
+        if self.policy.max_files < limit
+            || slots < limit as u64
+            || !self.state.yielded.is_empty()
+            || !ready(&first.request, &first.body, first.queue)
+            || !eligible(&first.request)
+        {
+            return None;
+        }
+        self.state.fill(self.receiver, self.drive);
+        let mut seen = vec![&first.request];
+        let mut total = first.request.expected_size;
+        let mut oldest = first.queue.at;
+        for message in self.state.prefix.iter().take(limit - 1) {
+            let (request, body, arrival) = as_candidate(message, self.drive)?;
+            if !ready(request, body, arrival)
+                || !eligible(request)
+                || request.parent != first.request.parent
+                || !compatible_requests(&seen, request)
+            {
+                return None;
+            }
+            total = total.checked_add(request.expected_size)?;
+            oldest = oldest.min(arrival.at);
+            if total
+                > self
+                    .policy
+                    .max_bytes
+                    .min(crate::managed_catalog::MAX_DEFERRED_GROUP_BYTES)
+            {
+                return None;
+            }
+            seen.push(request);
+        }
+        if seen.len() != limit || oldest.elapsed() >= self.policy.max_wait {
+            return None;
+        }
+        // Every member satisfies the fixed-batch minimum and is therefore
+        // large; an incompatible or protected small arrival in the prefix
+        // would have prevented selection rather than being jumped.
+        Some(seen.into_iter().cloned().collect())
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(in crate::daemon) fn take_ready_paged(
+        &mut self,
+        writes: &mut Vec<QueuedWrite>,
+        slots: u64,
+        expected: &[ActiveFileRequest],
+        eligible: impl Fn(&ActiveFileRequest) -> bool,
+    ) -> bool {
+        if self.preview_ready_paged(writes, slots, eligible).as_deref() != Some(expected) {
+            return false;
+        }
+        for _ in 1..expected.len() {
+            writes.push(
+                self.state
+                    .pop_front()
+                    .and_then(queued_request)
+                    .expect("paged ready prefix"),
+            );
+        }
+        true
+    }
+
     /// A ready prefix may be packed as one terminal shared group. Never
     /// wait for input or cross a control request, protected arrival, or
     /// incompatible parent/target. The queue is unchanged if no physical
@@ -1413,6 +1500,73 @@ mod tests {
         });
         write.body = body;
         write
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn paged_preview_leaves_unready_or_ineligible_prefix_unconsumed() {
+        let windows = Arc::new(Semaphore::new(17 * DIRECT_WINDOW_CREDITS));
+        let ready =
+            || WriteBody::stream_with_window(UploadWindow::acquire_from(&windows, 0).unwrap());
+        let supply = |sender: &DirectSender| {
+            futures_executor::block_on(async {
+                for _ in 0..QUEUED_RECORDS {
+                    sender.send_record(vec![9; RECORD]).await.unwrap();
+                }
+            });
+        };
+        let mut first = queued(None, 8 << 20);
+        let (body, sender) = ready();
+        supply(&sender);
+        first.body = body;
+        let mut senders = vec![sender];
+        let mut expected = vec![first.request.clone()];
+        let (tx, rx) = channel();
+        for ordinal in 1..17 {
+            let mut candidate = queued(Some(&first.request), 8 << 20);
+            let (body, sender) = ready();
+            if ordinal < 16 {
+                supply(&sender);
+            }
+            candidate.body = body;
+            expected.push(candidate.request.clone());
+            senders.push(sender);
+            enqueue(&tx, candidate);
+        }
+        let mut writes = vec![first];
+        let mut state = AdaptiveQueue::default();
+        let mut rolling = RollingWriteQueue::new(&rx, &mut state, BatchPolicy::default(), DRIVE);
+        assert!(rolling.preview_ready_paged(&writes, 17, |_| true).is_none());
+        assert_eq!(rolling.state.prefix.len(), 16);
+        supply(&senders[16]);
+        assert!(rolling.preview_ready_paged(&writes, 16, |_| true).is_none());
+        let last = expected[16].operation_id;
+        assert!(
+            rolling
+                .preview_ready_paged(&writes, 17, |r| r.operation_id != last)
+                .is_none()
+        );
+        assert_eq!(rolling.state.prefix.len(), 16);
+        assert_eq!(
+            rolling.preview_ready_paged(&writes, 17, |_| true),
+            Some(expected.clone())
+        );
+        let mut changed = expected.clone();
+        changed.swap(15, 16);
+        assert!(!rolling.take_ready_paged(&mut writes, 17, &changed, |_| true));
+        assert_eq!(writes.len(), 1);
+        assert_eq!(rolling.state.prefix.len(), 16);
+        assert!(rolling.take_ready_paged(&mut writes, 17, &expected, |_| true));
+        assert_eq!(
+            writes.iter().map(|w| w.request.clone()).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(rolling.state.prefix.is_empty());
+        assert!(
+            writes
+                .iter()
+                .all(|w| w.body.ready_for(w.request.expected_size))
+        );
     }
 
     #[cfg(feature = "fdb")]
