@@ -88,21 +88,24 @@ pub(crate) async fn fixture_queued_shared_actor(
             .await
             .unwrap()
             .request();
-        if retain_metadata && ordinal == 1 {
+        if retain_metadata && ordinal != 2 {
             use base64::{Engine as _, engine::general_purpose::STANDARD};
-            let metadata =
-                crate::ltfs::volume::FileMetadata::replacement(vec![crate::ltfs::index::Xattr {
+            let metadata = crate::ltfs::volume::FileMetadata::replacement(if ordinal == 0 {
+                vec![]
+            } else {
+                vec![crate::ltfs::index::Xattr {
                     key: "tapers.s3.headers".into(),
                     value: STANDARD.encode(
                         serde_json::to_vec(
-                            &serde_json::json!({"x-amz-meta-format": "shared-fallback"}),
+                            &serde_json::json!({"x-amz-meta-format": "shared-original"}),
                         )
                         .unwrap(),
                     ),
                     base64: true,
-                }]);
+                }]
+            });
             catalog
-                .remember_s3_upload_metadata(route, epoch, &request, &metadata)
+                .remember_s3_upload_operation(route, epoch, &request, &metadata, digest)
                 .await
                 .unwrap();
         }
@@ -199,7 +202,7 @@ pub(crate) async fn fixture_queued_shared_actor(
     {
         let counts = crate::daemon::write_perf_fixture::finish();
         println!("SHARED_COPY_AUDIT {counts}");
-        if !retain_metadata {
+        {
             assert_eq!(counts["receive_overflow_copy"]["bytes"], 0);
             assert_eq!(
                 counts["direct_reader_copy"]["bytes"],
@@ -219,7 +222,7 @@ pub(crate) async fn fixture_queued_shared_actor(
         let commands = trace.lock().unwrap();
         assert_eq!(
             commands.iter().filter(|&&op| op == opcode::WRITE_6).count(),
-            if retain_metadata { 3 } else { 2 }
+            2
         );
         assert_eq!(
             commands
@@ -232,15 +235,7 @@ pub(crate) async fn fixture_queued_shared_actor(
     }
     let cartridge = observed_library.cartridge(barcode).unwrap();
     let actual = &cartridge.partitions[1].objects[before_body..];
-    if retain_metadata {
-        assert_eq!(actual.len(), 3);
-        for (record, input) in actual.iter().zip(&inputs) {
-            let LogicalObject::Record(bytes) = record else {
-                panic!("ordinary record")
-            };
-            assert_eq!(bytes, input);
-        }
-    } else {
+    {
         assert_eq!(actual.len(), 2);
         let LogicalObject::Record(first) = &actual[0] else {
             panic!("first shared record")
@@ -276,7 +271,7 @@ pub(crate) async fn fixture_queued_shared_actor(
             .unwrap();
         assert_eq!(response.status(), 200);
         if retain_metadata && ordinal == 1 {
-            assert_eq!(response.headers()["x-amz-meta-format"], "shared-fallback");
+            assert_eq!(response.headers()["x-amz-meta-format"], "shared-original");
         }
         assert_eq!(
             axum::body::to_bytes(response.into_body(), payload.len())
@@ -318,9 +313,7 @@ pub(crate) async fn fixture_queued_shared_actor(
     .await
     .unwrap();
     assert_eq!(settled.generation, initial.generation + 1);
-    if !retain_metadata {
-        assert!(!settled.incremental);
-    }
+    assert!(!settled.incremental);
     for (ordinal, request) in originals.iter().enumerate() {
         let original = catalog.active_upload_result(request, route).await.unwrap();
         assert_eq!(
@@ -330,6 +323,38 @@ pub(crate) async fn fixture_queued_shared_actor(
             } else {
                 Some(PublishOutcome::AlreadyApplied(1))
             }
+        );
+    }
+    if retain_metadata {
+        let response = s3
+            .call(
+                axum::http::Request::builder()
+                    .method("HEAD")
+                    .uri(format!("/{bucket}/shared-packed-1"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["x-amz-meta-format"], "shared-original");
+        let response = s3
+            .call(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri(format!("/{bucket}/shared-packed-1"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["x-amz-meta-format"], "shared-original");
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), inputs[1].len())
+                .await
+                .unwrap(),
+            inputs[1]
         );
     }
     let (done, stopped) = mpsc::channel();

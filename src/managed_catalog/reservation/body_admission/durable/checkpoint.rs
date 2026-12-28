@@ -114,17 +114,26 @@ fn key_for(intent: &ActiveFileIntent) -> Vec<u8> {
     record_key_for(intent, SUBTYPE)
 }
 
-/// No physical checkpoint phase may precede a complete original registration.
-pub(super) async fn require_no_unregistered_checkpoint_at(
+/// A sealed original plan (or issued/settled typed marker) blocks routing
+/// another ordinary append; the existing physical recovery owns the lane.
+pub(in crate::managed_catalog::reservation::body_admission) async fn original_checkpoint_exists_at(
     tr: &Transaction,
     intent: &ActiveFileIntent,
-) -> Result<()> {
+) -> Result<bool> {
     let (plan, issue, settled) = futures_util::try_join!(
         tr.get(&key_for(intent), false),
         tr.get(&typed_checkpoint::issue_key(intent), false),
         tr.get(&typed_checkpoint::settled_key(intent), false),
     )?;
-    if plan.is_some() || issue.is_some() || settled.is_some() {
+    Ok(plan.is_some() || issue.is_some() || settled.is_some())
+}
+
+/// No physical checkpoint phase may precede a complete original registration.
+pub(super) async fn require_no_unregistered_checkpoint_at(
+    tr: &Transaction,
+    intent: &ActiveFileIntent,
+) -> Result<()> {
+    if original_checkpoint_exists_at(tr, intent).await? {
         return Err(CatalogError::Corrupt("未登记分页正文出现原检查点证据"));
     }
     Ok(())

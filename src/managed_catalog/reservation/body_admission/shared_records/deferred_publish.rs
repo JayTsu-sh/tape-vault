@@ -178,7 +178,8 @@ impl Group {
         let time = standalone::issue_time(&pending, &issue)?;
         let proof = DeferredSharedBodyProof::decode(&pending, &issue, &body)?;
         let debt = deferred_debt::Debt::load_at(tr, &pending, &proof).await?;
-        debt.require_mixed_issue_time(time)?;
+        let metadata = SharedMetadata::load_at(tr, &pending).await?;
+        debt.require_metadata(time, &metadata.attributes(pending.plan())?)?;
         let members = debt.prepared_members(&pending, &proof)?;
         let group = Self {
             pending,

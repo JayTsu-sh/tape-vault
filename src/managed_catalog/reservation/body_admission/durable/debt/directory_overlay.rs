@@ -299,6 +299,33 @@ impl Plan {
     }
 }
 
+/// Authenticate the bounded group's marker and original locator set without
+/// scanning any previous volume group. The caller independently checks its
+/// original reservation/claims and durable body proof.
+pub(in crate::managed_catalog::reservation::body_admission) async fn require_frontier_marker_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+    members: &[(DurableBodyEvidence, IndexDebt)],
+) -> Result<Vec<u8>> {
+    let references = typed::existing_at(tr, leader, members)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let plan = Plan::staged_at(tr, leader)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let refs = members
+        .iter()
+        .map(|(proof, debt)| (proof, debt))
+        .collect::<Vec<_>>();
+    let expected = Plan::build(leader, ordered_source_proof(&refs)?, plan.pages)?;
+    references.require_plan(&expected)?;
+    let marker = expected.marker(leader);
+    if tr.get(&marker_key(leader), false).await?.as_deref() != Some(marker.as_slice()) {
+        return Err(CatalogError::Corrupt("分页前沿可见标记不同"));
+    }
+    Ok(marker)
+}
+
 /// Prepare original directory pages without logical writes. Every bounded
 /// batch shares a read version; activation revalidates the complete group.
 #[cfg(test)]
@@ -631,9 +658,19 @@ impl ManagedCatalog {
                         .await?
                         .ok_or(CatalogError::Incomplete)?;
                     references.require_plan(&plan)?;
+                    let refs = members
+                        .iter()
+                        .map(|(proof, debt)| (proof, debt))
+                        .collect::<Vec<_>>();
+                    let marker = plan.marker(leader);
+                    let frontier =
+                        frontier::paged::prepare_publication_at(&tr, &refs, &marker).await?;
                     lane.require_members(&members)?;
+                    for (key, value) in frontier {
+                        tr.set(&key, &value);
+                    }
                     references.publish_at(&tr, leader);
-                    tr.set(&marker_key(leader), &plan.marker(leader));
+                    tr.set(&marker_key(leader), &marker);
                     namespace_visibility::publish(&tr, leader.namespace);
                     Ok(members.iter().map(|_| PublishOutcome::Applied(1)).collect())
                 }
@@ -848,6 +885,17 @@ impl ManagedCatalog {
                             .await?
                             .ok_or(CatalogError::Incomplete)?;
                         let references = typed::existing_at(&tr, leader, &members).await?;
+                        if members[0].0.admission.paged_visibility {
+                            let refs = members
+                                .iter()
+                                .map(|(proof, debt)| (proof, debt))
+                                .collect::<Vec<_>>();
+                            for (key, value) in
+                                frontier::paged::prepare_publication_at(&tr, &refs, &value).await?
+                            {
+                                tr.set(&key, &value);
+                            }
+                        }
                         tr.set(&key, &value);
                         if let Some(references) = references {
                             references.publish_at(&tr, leader);

@@ -128,6 +128,23 @@ async fn authority_at(
         .ok_or_else(bad)
 }
 
+/// Physical checkpoints require a published frontier; original cold publication
+/// instead validates the Registered phase before authenticating body bytes.
+async fn published_authority_at(
+    tr: &Transaction,
+    members: &[(DurableBodyEvidence, IndexDebt)],
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    reservation: ReservationKey,
+) -> Result<u64> {
+    let count = authority_at(tr, members, route, epoch, reservation).await?;
+    let leader = &members[0].0.admission.original;
+    let marker =
+        super::debt::directory_overlay::require_frontier_marker_at(tr, leader, members).await?;
+    super::debt::frontier::paged::require_published_at(tr, &member_refs(members), &marker).await?;
+    Ok(count)
+}
+
 async fn require_unpublished_at(
     tr: &Transaction,
     leader: &ActiveFileIntent,
@@ -141,6 +158,7 @@ async fn require_unpublished_at(
             return Err(bad());
         }
     }
+    super::debt::frontier::paged::require_registered_at(tr, &member_refs(members)).await?;
     super::debt::directory_overlay::require_pending_typed_at(
         tr,
         leader,
@@ -763,7 +781,7 @@ impl ManagedCatalog {
             {
                 return Err(catalog(bad()));
             }
-            let expected_files = authority_at(&tr, &members, route, epoch, reservation)
+            let expected_files = published_authority_at(&tr, &members, route, epoch, reservation)
                 .await
                 .map_err(catalog)?;
             let root = typed::checkpoint_capture_at(&tr, leader, route, epoch, reservation)
@@ -828,7 +846,7 @@ impl ManagedCatalog {
                     .create_trx()
                     .map_err(CatalogError::from)
                     .map_err(catalog)?;
-                if authority_at(&tr, &members, route, epoch, reservation)
+                if published_authority_at(&tr, &members, route, epoch, reservation)
                     .await
                     .map_err(catalog)?
                     != expected_files
@@ -891,7 +909,7 @@ impl ManagedCatalog {
                             .create_trx()
                             .map_err(CatalogError::from)
                             .map_err(catalog)?;
-                        if authority_at(&tr, &members, route, epoch, reservation)
+                        if published_authority_at(&tr, &members, route, epoch, reservation)
                             .await
                             .map_err(catalog)?
                             != expected_files
@@ -962,7 +980,7 @@ impl ManagedCatalog {
                 .map_err(catalog)?;
             let fresh = original_at(&tr, leader).await.map_err(catalog)?;
             require_same_group(&members, &fresh).map_err(catalog)?;
-            if authority_at(&tr, &fresh, route, epoch, reservation)
+            if published_authority_at(&tr, &fresh, route, epoch, reservation)
                 .await
                 .map_err(catalog)?
                 != expected_files
@@ -1018,7 +1036,7 @@ impl ManagedCatalog {
                     .create_trx()
                     .map_err(CatalogError::from)
                     .map_err(catalog)?;
-                if authority_at(&tr, &members, route, epoch, reservation)
+                if published_authority_at(&tr, &members, route, epoch, reservation)
                     .await
                     .map_err(catalog)?
                     != expected_files
@@ -1082,7 +1100,7 @@ impl ManagedCatalog {
             .map_err(catalog)?;
         let fresh = original_at(&tr, leader).await.map_err(catalog)?;
         require_same_group(&members, &fresh).map_err(catalog)?;
-        if authority_at(&tr, &fresh, route, epoch, reservation)
+        if published_authority_at(&tr, &fresh, route, epoch, reservation)
             .await
             .map_err(catalog)?
             != expected_files
@@ -1106,6 +1124,17 @@ impl ManagedCatalog {
             return Err(catalog(bad()));
         }
         require_issue(leader, root, &raw, &issue).map_err(catalog)?;
+        let marker =
+            super::debt::directory_overlay::require_frontier_marker_at(&tr, leader, &members)
+                .await
+                .map_err(catalog)?;
+        let refs = members
+            .iter()
+            .map(|(proof, debt)| (proof, debt))
+            .collect::<Vec<_>>();
+        super::debt::frontier::paged::retire_at(&tr, &refs, &marker)
+            .await
+            .map_err(catalog)?;
         // Publish every captured canonical member and retire typed active
         // locators inside this same exact history/reservation transaction.
         typed::checkpoint_migrate_at(&tr, leader, route, epoch, reservation, root)

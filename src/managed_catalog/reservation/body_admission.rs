@@ -13,6 +13,8 @@ mod durable;
 #[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use durable::directory_overlay;
 #[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) use durable::paged_frontier;
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use durable::with_typed_history_read_scope;
 #[cfg(feature = "fdb")]
 pub(crate) mod shared_records;
@@ -806,6 +808,80 @@ fn decode_deferred_volume_rows(
         validate_volume_groups(&group)?;
     }
     Ok(group)
+}
+
+/// A routing hint for the existing ordinary continuous writer. The actor
+/// still verifies its physical continuation before admitting another original.
+/// Unlike terminal paged/shared groups, a same-lane open Frontier may accept
+/// queued inputs while its body or atomic publication is still in flight.
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) async fn pending_frontier_queueable_at(
+    tr: &Transaction,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    index: ActiveIndexIdentity,
+    reservation: crate::scsi::reservation::ReservationKey,
+) -> Result<Option<u64>> {
+    let namespace = route.route.namespace;
+    let volume = index.volume_uuid;
+    if active_volume::recovery_active(tr, volume).await? {
+        return Ok(None);
+    }
+    let prefix = volume_prefix_for(namespace, volume);
+    let rows = read_page(tr, &prefix, None, MAX_DEFERRED_GROUP_FILES, false).await?;
+    if rows.next.is_some() || rows.items.is_empty() {
+        return Ok(None);
+    }
+    let mut group = Vec::with_capacity(rows.items.len());
+    for (key, raw) in rows.items {
+        // A shared reservation, legacy or current, is terminal for the
+        // existing ordinary continuation protocol. Never decode its row as
+        // a single-file reservation.
+        if key.len() != prefix.len() + 24 {
+            return Ok(None);
+        }
+        let original = BodyAppendAdmission::decode(
+            &raw,
+            namespace,
+            read_u64(&key[prefix.len()..]),
+            uuid_from(&key[prefix.len() + 8..])?,
+        )?;
+        if !original.frontier_group
+            || !original.is_grouped()
+            || original.sequence.is_none()
+            || original.route != route
+            || original.index != index
+            || original.reservation != reservation
+            || original.original.owner_epoch != epoch
+            || original.original.library_serial != serial
+        {
+            return Ok(None);
+        }
+        group.push(original);
+    }
+    sort_volume_members(&mut group)?;
+    validate_volume_groups(&group)?;
+    let leader = &group[0].original;
+    if !group_reservations_match(tr, leader).await? {
+        return Ok(None);
+    }
+    // A checkpoint sealed against the live chain cannot coexist with a new
+    // append. Do not manufacture apparent quiescence by consuming bodies
+    // that are already known to be ineligible on this lane.
+    if durable::original_checkpoint_exists_at(tr, leader).await? {
+        return Ok(None);
+    }
+    if group.len() >= MAX_DEFERRED_GROUP_FILES {
+        return Ok(None);
+    }
+    let bytes = group
+        .iter()
+        .try_fold(0u64, |sum, member| {
+            sum.checked_add(member.original.expected_size)
+        })
+        .ok_or(CatalogError::Corrupt("原正文前沿容量溢出"))?;
+    Ok(MAX_DEFERRED_GROUP_BYTES.checked_sub(bytes))
 }
 
 /// The successful ordinary member path already reads the volume reservation

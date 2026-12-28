@@ -165,10 +165,32 @@ impl Debt {
     }
 
     pub(super) fn require_mixed_issue_time(&self, time: &str) -> Result<()> {
-        for raw in &self.members {
+        self.require_metadata(time, &vec![None; self.members.len()])
+    }
+
+    /// Reproduce the actual append metadata rules: a new UID and physically
+    /// computed hashes override only those fields of the original attributes.
+    pub(super) fn require_metadata(
+        &self,
+        time: &str,
+        metadata: &[Option<crate::ltfs::volume::FileMetadata>],
+    ) -> Result<()> {
+        use crate::ltfs::index::{XATTR_MD5, XATTR_SHA256};
+        if self.members.len() != metadata.len() {
+            return Err(corrupt());
+        }
+        for (raw, source) in self.members.iter().zip(metadata) {
             let member: Member = serde_json::from_slice(raw).map_err(|_| corrupt())?;
             let meta = &member.node.meta;
-            if meta.readonly
+            if let Some(source) = source {
+                let expected = crate::ltfs::index::NodeMeta {
+                    file_uid: meta.file_uid,
+                    ..source.meta.clone()
+                };
+                if *meta != expected {
+                    return Err(corrupt());
+                }
+            } else if meta.readonly
                 || [
                     &meta.creation_time,
                     &meta.change_time,
@@ -179,6 +201,18 @@ impl Debt {
                 .iter()
                 .any(|value| value.as_str() != time)
             {
+                return Err(corrupt());
+            }
+            let content_attr = |attr: &&crate::ltfs::index::Xattr| {
+                attr.key != XATTR_MD5 && attr.key != XATTR_SHA256
+            };
+            let actual = member.node.xattrs.iter().filter(content_attr);
+            let expected = source
+                .as_ref()
+                .into_iter()
+                .flat_map(|m| m.xattrs.iter())
+                .filter(content_attr);
+            if !actual.eq(expected) {
                 return Err(corrupt());
             }
         }

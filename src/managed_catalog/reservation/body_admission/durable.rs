@@ -4,6 +4,7 @@
 use super::*;
 
 mod checkpoint;
+pub(super) use checkpoint::original_checkpoint_exists_at;
 pub(in crate::managed_catalog) use checkpoint::shared_ip_catchup_description_at;
 mod debt;
 #[cfg(feature = "fdb")]
@@ -20,6 +21,7 @@ pub(in crate::managed_catalog) use checkpoint::{
 };
 pub(super) use debt::MixedOrdinary;
 pub(super) use debt::frontier::encode_mixed_live;
+pub(in crate::managed_catalog) use debt::frontier::paged as paged_frontier;
 pub(super) use debt::frontier::{mixed_live_leader, mixed_live_shared_proof};
 pub(in crate::managed_catalog) use debt::occupied_file_count_at;
 pub(crate) use debt::{

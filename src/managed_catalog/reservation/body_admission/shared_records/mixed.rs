@@ -29,6 +29,7 @@ impl MixedReservation {
         shared: DeferredSharedReservation,
         write: bool,
     ) -> Result<Self> {
+        SharedMetadata::require_absent_at(tr, &shared).await?;
         let plan = shared.plan();
         // Reserve every maximum shared member debt value and one extra
         // value for the fixed-size manifest before any physical work.
@@ -101,7 +102,8 @@ impl MixedReservation {
         let plan = shared.plan();
         let first = &ordinary.admissions[0];
         let shared_first = plan.members[0].intent();
-        if first.route != plan.route
+        if shared.1 != SharedMetadata::defaults(plan).fingerprint()
+            || first.route != plan.route
             || first.index != plan.index
             || first.reservation != plan.reservation
             || first.partition != plan.partition

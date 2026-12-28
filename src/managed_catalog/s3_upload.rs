@@ -78,24 +78,62 @@ fn operation_key(namespace: Uuid, operation: Uuid) -> Vec<u8> {
     key
 }
 
-/// The bounded shared producer currently supports only default metadata.
-/// Check exact absence at the same transaction version as physical admission.
-pub(in crate::managed_catalog) async fn require_default_metadata_at(
+/// Exact bounded source rows for a shared original member.
+pub(in crate::managed_catalog) async fn shared_metadata_page_at(
     tr: &Transaction,
     request: &ActiveFileRequest,
-) -> Result<()> {
-    if tr.get(&key(request), false).await?.is_some()
-        || tr
-            .get(
-                &operation_key(request.namespace, request.operation_id),
-                false,
-            )
-            .await?
-            .is_some()
+) -> Result<Vec<u8>> {
+    let attributes = tr.get(&key(request), false).await?;
+    let operation = tr
+        .get(
+            &operation_key(request.namespace, request.operation_id),
+            false,
+        )
+        .await?;
+    let a = attributes.as_deref().unwrap_or_default();
+    let o = operation.as_deref().unwrap_or_default();
+    if attributes.as_ref().is_some_and(|row| row.is_empty())
+        || operation.as_ref().is_some_and(|row| row.is_empty())
+        || a.len() > LIMIT
+        || o.len() > LIMIT
     {
-        return Err(CatalogError::Invalid("共享正文仅允许默认新文件属性"));
+        return Err(CatalogError::Corrupt("共享原 S3 属性记录无效"));
     }
-    Ok(())
+    let mut page = Vec::with_capacity(8 + a.len() + o.len());
+    page.extend_from_slice(&(a.len() as u32).to_be_bytes());
+    page.extend_from_slice(&(o.len() as u32).to_be_bytes());
+    page.extend_from_slice(a);
+    page.extend_from_slice(o);
+    decode_shared_metadata_page(&page, request)?;
+    Ok(page)
+}
+
+pub(in crate::managed_catalog) fn decode_shared_metadata_page(
+    page: &[u8],
+    request: &ActiveFileRequest,
+) -> Result<Option<FileMetadata>> {
+    let corrupt = || CatalogError::Corrupt("共享原 S3 属性或原操作不同");
+    if page.len() < 8 {
+        return Err(corrupt());
+    }
+    let a = u32::from_be_bytes(page[..4].try_into().unwrap()) as usize;
+    let o = u32::from_be_bytes(page[4..8].try_into().unwrap()) as usize;
+    if a > LIMIT || o > LIMIT || page.len() != 8 + a + o || (a == 0 && o != 0) {
+        return Err(corrupt());
+    }
+    if o != 0 {
+        let original = decode_operation(&page[8 + a..], request.namespace, request.operation_id)?;
+        if original.request != *request {
+            return Err(corrupt());
+        }
+    }
+    if a == 0 {
+        Ok(None)
+    } else {
+        decode(&page[8..8 + a], request)
+            .map(Some)
+            .map_err(|_| corrupt())
+    }
 }
 
 fn encode_operation(original: &OriginalOperation) -> Result<Vec<u8>> {

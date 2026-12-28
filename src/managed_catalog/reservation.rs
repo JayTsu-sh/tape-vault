@@ -41,7 +41,9 @@ pub(in crate::managed_catalog) use body_admission::{
 };
 
 #[cfg(feature = "fdb")]
-pub(in crate::managed_catalog) use body_admission::occupied_file_count_at;
+pub(in crate::managed_catalog) use body_admission::{
+    occupied_file_count_at, pending_frontier_queueable_at,
+};
 
 #[cfg(feature = "fdb")]
 pub(crate) use body_admission::{MAX_RANGE_PARTS, OriginalRangePart, RangeResumeTarget};
@@ -883,6 +885,10 @@ impl ManagedCatalog {
         let mut tr = self.db.create_trx()?;
         let mut retries = 0;
         loop {
+            if members[0].is_paged_visibility() {
+                body_admission::paged_frontier::require_first_reservation_at(&tr, &expected)
+                    .await?;
+            }
             body_admission::require_initial_group_at(&tr, &expected).await?;
             body_admission::require_frontier_append_tail_at(&tr, &expected).await?;
             members[0].require_no_segments_at(&tr).await?;
@@ -904,6 +910,9 @@ impl ManagedCatalog {
                 }
             }
             body_admission::require_exact_group_at(&tr, &expected).await?;
+            if members[0].is_paged_visibility() {
+                body_admission::paged_frontier::reserve_first_at(&tr, &expected).await?;
+            }
             match tr.commit().await {
                 Ok(_) => return Ok(()),
                 // Parallel members update the same original parent permit row.
@@ -927,6 +936,16 @@ impl ManagedCatalog {
         previous: &[BodyAppendAdmission],
         next: &BodyAppendAdmission,
     ) -> Result<PublishOutcome> {
+        // Paged visibility originals have immutable complete membership at
+        // admission, including in the isolated fixture. Only ordinary/older
+        // experimental formats can extend an open group.
+        if next.is_paged_visibility()
+            || previous
+                .first()
+                .is_some_and(BodyAppendAdmission::is_paged_visibility)
+        {
+            return Ok(PublishOutcome::OperationConflict);
+        }
         #[cfg(not(test))]
         if next.is_paged_registration() {
             return Err(CatalogError::Invalid("分页正文登记尚未启用"));

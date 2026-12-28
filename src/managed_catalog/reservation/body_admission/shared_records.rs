@@ -7,7 +7,9 @@
 #![allow(dead_code)]
 mod deferred_checkpoint;
 mod deferred_debt;
+mod metadata;
 mod mixed;
+pub(crate) use metadata::SharedMetadata;
 mod standalone;
 pub(in crate::managed_catalog) use deferred_checkpoint::SharedCheckpointTransport;
 pub(in crate::managed_catalog) use deferred_checkpoint::shared_history_description_at;
@@ -356,6 +358,7 @@ impl SharedRecordPlan {
 pub(crate) struct PackedSharedRecords {
     plan: SharedRecordPlan,
     buffer: Option<TransferBuffer>,
+    metadata: SharedMetadata,
 }
 
 impl PackedSharedRecords {
@@ -408,11 +411,22 @@ impl PackedSharedRecords {
         // slices. This explicit tail clear also makes reuse safe if a future
         // implementation changes how the one allocation is obtained.
         bytes[plan.valid_bytes..].fill(0);
-        Ok(Self { plan, buffer })
+        let metadata = SharedMetadata::defaults(&plan);
+        Ok(Self {
+            plan,
+            buffer,
+            metadata,
+        })
     }
 
     pub(crate) fn plan(&self) -> &SharedRecordPlan {
         &self.plan
+    }
+
+    pub(crate) fn bind_metadata(&mut self, metadata: SharedMetadata) -> Result<()> {
+        metadata.require_plan(&self.plan)?;
+        self.metadata = metadata;
+        Ok(())
     }
 
     pub(crate) fn member_bytes(&self, member: &SharedRecordMember) -> &[u8] {
@@ -669,7 +683,7 @@ impl PendingSharedRecords {
 
 /// Immutable deferred shared reservation and record proofs. The normal build
 /// decodes original evidence; automatic producer selection remains unqualified.
-pub(crate) struct DeferredSharedReservation(PendingSharedRecords);
+pub(crate) struct DeferredSharedReservation(PendingSharedRecords, [u8; 32]);
 
 impl DeferredSharedReservation {
     fn new(packed: &PackedSharedRecords) -> Result<Self> {
@@ -677,10 +691,11 @@ impl DeferredSharedReservation {
             plan: packed.plan.clone(),
             proof: packed.record_proof(),
         };
-        Self::validate(pending)
+        packed.metadata.require_plan(packed.plan())?;
+        Self::validate(pending, packed.metadata.fingerprint())
     }
 
-    fn validate(pending: PendingSharedRecords) -> Result<Self> {
+    fn validate(pending: PendingSharedRecords, metadata: [u8; 32]) -> Result<Self> {
         if pending
             .plan
             .members
@@ -691,11 +706,12 @@ impl DeferredSharedReservation {
         {
             return Err(CatalogError::Invalid("延迟共享记录需要至少两个非空成员"));
         }
-        Ok(Self(pending))
+        Ok(Self(pending, metadata))
     }
 
     fn encode(&self) -> Vec<u8> {
         let mut bytes = self.0.encode_with_magic(b"SRD1");
+        bytes.extend_from_slice(&self.1);
         let fingerprint = Sha256::new()
             .chain_update(b"tape-rs/deferred-shared-reservation/1")
             .chain_update(&bytes)
@@ -714,10 +730,11 @@ impl DeferredSharedReservation {
         if expected.as_slice() != &bytes[end..] {
             return Err(corrupt());
         }
-        Self::validate(PendingSharedRecords::decode_with_magic(
-            &bytes[..end],
-            b"SRD1",
-        )?)
+        let metadata_end = end.checked_sub(32).ok_or_else(corrupt)?;
+        Self::validate(
+            PendingSharedRecords::decode_with_magic(&bytes[..metadata_end], b"SRD1")?,
+            bytes[metadata_end..end].try_into().unwrap(),
+        )
     }
 
     fn phase_key(&self, phase: &[u8]) -> Vec<u8> {
@@ -894,6 +911,7 @@ pub(super) async fn classify_pending_at(
         require_no_live_frontier_at(tr, namespace, volume).await?;
         pending.0.require_original_claims(tr).await?;
         standalone::require_no_suffix_at(tr, &pending).await?;
+        SharedMetadata::load_at(tr, &pending).await?;
         if issue
             .as_deref()
             .is_some_and(|raw| standalone::issue_time(&pending, raw).is_err())
@@ -1116,7 +1134,7 @@ impl ManagedCatalog {
             proof: packed.record_proof(),
         };
         let value = pending.encode();
-        self.reserve_shared_records_inner(&pending, &value, &[])
+        self.reserve_shared_records_inner(&pending, &value, &[], None)
             .await
     }
 
@@ -1185,6 +1203,7 @@ impl ManagedCatalog {
                 pending.phase_key(b"issued/"),
                 pending.phase_key(b"body/"),
             ],
+            Some(&packed.metadata),
         )
         .await
         .map_err(|error| TapeError::Catalog(error.to_string()))
@@ -1295,10 +1314,12 @@ impl ManagedCatalog {
                 .is_none()
             && tr.get(&pending.phase_key(b"body/"), false).await?.is_none()
         {
+            SharedMetadata::require_absent_at(&tr, &pending).await?;
             return Ok(());
         }
         Self::require_deferred_shared_attempt_at(&tr, &pending).await?;
         standalone::require_body_only_at(&tr, &pending).await?;
+        let metadata = standalone::require_original_metadata_at(&tr, &pending).await?;
         deferred_debt::Debt::require_absent_at(&tr, &pending).await?;
         if tr
             .get(&pending.phase_key(b"issued/"), false)
@@ -1339,6 +1360,7 @@ impl ManagedCatalog {
             pending.plan().physical_bytes as u64,
         )
         .await?;
+        metadata.clear_at(&tr, &pending);
         tr.set(&cancelled, &value);
         tr.clear(&pending.0.key());
         tr.commit().await.map_err(foundationdb::FdbError::from)?;
@@ -1353,7 +1375,7 @@ impl ManagedCatalog {
         let tr = self.db.create_trx()?;
         Self::require_deferred_shared_attempt_at(&tr, pending).await?;
         standalone::require_body_only_at(&tr, pending).await?;
-        standalone::require_default_members_at(&tr, pending).await?;
+        standalone::require_original_metadata_at(&tr, pending).await?;
         deferred_debt::Debt::require_absent_at(&tr, pending).await?;
         let issued = pending.phase_key(b"issued/");
         if tr.get(&issued, false).await?.is_some()
@@ -1446,6 +1468,7 @@ impl ManagedCatalog {
                 IssuedSharedRecords(packed),
                 guard,
                 standalone::issue_time(&pending, &value).map_err(catalog)?,
+                &packed.metadata.attributes(packed.plan()).map_err(catalog)?,
                 verified_lane.is_some(),
             )?;
             let tr = self
@@ -1459,7 +1482,7 @@ impl ManagedCatalog {
             standalone::require_body_only_at(&tr, &pending)
                 .await
                 .map_err(catalog)?;
-            standalone::require_default_members_at(&tr, &pending)
+            let metadata = standalone::require_original_metadata_at(&tr, &pending)
                 .await
                 .map_err(catalog)?;
             if tr
@@ -1491,8 +1514,9 @@ impl ManagedCatalog {
                 volume.staged_index(),
             )
             .map_err(catalog)?;
-            debt.require_mixed_issue_time(
+            debt.require_metadata(
                 standalone::issue_time(&pending, &value).map_err(catalog)?,
+                &metadata.attributes(pending.plan()).map_err(catalog)?,
             )
             .map_err(catalog)?;
             proof.debt = debt.fingerprint();
@@ -1562,6 +1586,7 @@ impl ManagedCatalog {
         pending: &PendingSharedRecords,
         value: &[u8],
         blocked_keys: &[Vec<u8>],
+        metadata: Option<&SharedMetadata>,
     ) -> Result<()> {
         let plan = pending.plan();
         let first = plan.members[0].intent();
@@ -1594,20 +1619,33 @@ impl ManagedCatalog {
                 return Err(CatalogError::PoolBusy);
             }
         }
-        if value.starts_with(b"SRD1") {
+        let deferred = if value.starts_with(b"SRD1") {
             let deferred = DeferredSharedReservation::decode(value)?;
             standalone::require_body_only_at(&tr, &deferred).await?;
-            standalone::require_default_members_at(&tr, &deferred).await?;
+            let prepared = metadata.ok_or(CatalogError::Incomplete)?;
+            if prepared.fingerprint() != deferred.1 {
+                return Err(CatalogError::Corrupt("共享原预约属性根不同"));
+            }
+            prepared.require_source_at(&tr, deferred.plan()).await?;
             deferred_debt::Debt::require_absent_at(&tr, &deferred).await?;
-        }
+            Some(deferred)
+        } else {
+            None
+        };
         let key = pending.key();
         let rows = read_page(&tr, &volume_prefix(first), None, 2, false).await?;
         match rows.items.as_slice() {
             [(saved_key, saved_value)] if *saved_key == key && saved_value.as_slice() == value => {
+                if let Some(deferred) = &deferred {
+                    SharedMetadata::load_at(&tr, deferred).await?;
+                }
                 return pending.require_original_claims(&tr).await;
             }
             [] => {}
             _ => return Err(CatalogError::PoolBusy),
+        }
+        if let Some(deferred) = &deferred {
+            SharedMetadata::require_absent_at(&tr, deferred).await?;
         }
         Self::verify_append_tail_at(
             &tr,
@@ -1682,6 +1720,11 @@ impl ManagedCatalog {
                 .await?
                 .ok_or(CatalogError::OwnerFenced)?
                 .apply(&tr);
+        }
+        if let Some(deferred) = &deferred {
+            metadata
+                .expect("validated shared metadata")
+                .store_at(&tr, deferred);
         }
         tr.set(&key, value);
         pending.require_original_claims(&tr).await?;

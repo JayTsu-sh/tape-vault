@@ -1238,6 +1238,12 @@ pub(in crate::managed_catalog) async fn occupied_file_count_at(
     let mut admissions = Vec::with_capacity(rows.items.len());
     let (_, index) = active_volume::observed_at(tr, serial, volume).await?;
     for (key, raw) in rows.items {
+        if key.len() == prefix.len() + 16 && (raw.starts_with(b"SRD1") || raw.starts_with(b"SRR1"))
+        {
+            // This terminal shared group is not an ordinary occupancy proof.
+            // Do not treat it as corrupt or infer capacity pressure from it.
+            return Err(CatalogError::PoolBusy);
+        }
         if key.len() != prefix.len() + 24 {
             return Err(CatalogError::Corrupt("原正文占用记录键无效"));
         }

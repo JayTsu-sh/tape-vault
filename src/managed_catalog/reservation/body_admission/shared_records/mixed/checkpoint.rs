@@ -384,6 +384,7 @@ async fn historical_inner(
         return Err(corrupt());
     }
     MixedReservation::require_pair(&ordinary, &pending)?;
+    SharedMetadata::require_absent_at(tr, &pending).await?;
     require_no_standalone_mixed_scope_at(tr, &pending).await?;
     let mixed = MixedReservation {
         ordinary,

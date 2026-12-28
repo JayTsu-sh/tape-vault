@@ -2,6 +2,8 @@
 //! original manifest and per-member proof remain the receipt authority.
 use super::*;
 
+pub(in crate::managed_catalog) mod paged;
+
 const MAX_GROUPS: usize = super::super::super::MAX_DEFERRED_GROUP_FILES;
 const DOMAIN: &[u8] = b"tape-rs/published-deferred-frontier/1";
 
@@ -23,6 +25,33 @@ pub(super) struct Group {
     debt_bytes: usize,
 }
 
+fn scope_for(admission: &BodyAppendAdmission) -> [u8; 32] {
+    let original = &admission.original;
+    let mut scope = Sha256::new();
+    // Bind the continuously required original route and physical base,
+    // partition, record size and PR. The scope deliberately omits the
+    // original batch ID and body range, which differ for each group.
+    scope.update(routing::encode_active(admission.route));
+    let mut index = Vec::new();
+    active_volume::encode_index(&mut index, admission.index);
+    scope.update(index);
+    scope.update(original.namespace.as_bytes());
+    scope.update(original.volume_id.as_bytes());
+    scope.update(original.volume_scan_id.as_bytes());
+    scope.update(original.owner_epoch.to_be_bytes());
+    scope.update(original.volume_generation.to_be_bytes());
+    scope.update((original.library_serial.len() as u64).to_be_bytes());
+    scope.update(original.library_serial.as_bytes());
+    scope.update([u8::from(original.pool_id.is_some())]);
+    if let Some(pool) = original.pool_id {
+        scope.update(pool.as_bytes());
+    }
+    scope.update([admission.partition as u8]);
+    scope.update(admission.block_size.to_be_bytes());
+    scope.update(admission.reservation.0.to_be_bytes());
+    scope.finalize().into()
+}
+
 impl Group {
     pub(super) fn capture(members: &[(&DurableBodyEvidence, &IndexDebt)]) -> Result<Self> {
         let proof = ordered_source_proof(members)?;
@@ -30,28 +59,6 @@ impl Group {
         let (last, after) = members[members.len() - 1];
         let admission = &first.admission;
         let original = &admission.original;
-        let mut scope = Sha256::new();
-        // Bind the continuously required original route and physical base,
-        // partition, record size and PR. The scope deliberately omits the
-        // original batch ID and body range, which differ for each group.
-        scope.update(routing::encode_active(admission.route));
-        let mut index = Vec::new();
-        active_volume::encode_index(&mut index, admission.index);
-        scope.update(index);
-        scope.update(original.namespace.as_bytes());
-        scope.update(original.volume_id.as_bytes());
-        scope.update(original.volume_scan_id.as_bytes());
-        scope.update(original.owner_epoch.to_be_bytes());
-        scope.update(original.volume_generation.to_be_bytes());
-        scope.update((original.library_serial.len() as u64).to_be_bytes());
-        scope.update(original.library_serial.as_bytes());
-        scope.update([u8::from(original.pool_id.is_some())]);
-        if let Some(pool) = original.pool_id {
-            scope.update(pool.as_bytes());
-        }
-        scope.update([admission.partition as u8]);
-        scope.update(admission.block_size.to_be_bytes());
-        scope.update(admission.reservation.0.to_be_bytes());
         let mut bytes = 0u64;
         let mut debt_bytes = 0usize;
         for (evidence, debt) in members {
@@ -63,7 +70,7 @@ impl Group {
                 .ok_or(CatalogError::Invalid("正文前沿欠账预算溢出"))?;
         }
         Ok(Self {
-            scope: scope.finalize().into(),
+            scope: scope_for(admission),
             batch: admission.batch,
             epoch: original.request_epoch,
             operation: original.operation_id,

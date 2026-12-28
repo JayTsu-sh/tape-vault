@@ -475,6 +475,7 @@ pub(super) async fn stage(
     first.require_registration_at(&tr).await?;
     if first.admission.paged_visibility {
         require_registration_phase_at(&tr, leader).await?;
+        frontier::paged::require_reserved_at(&tr, admissions).await?;
     }
     plan.require_guard_at(&tr, leader).await?;
     plan.require_pages_at(&tr, leader, pages).await?;
@@ -514,6 +515,7 @@ pub(super) async fn observe_barrier(
                 first.require_registration_at(&tr).await?;
                 if first.admission.paged_visibility {
                     require_registration_phase_at(&tr, leader).await?;
+                    frontier::paged::require_reserved_at(&tr, admissions).await?;
                 }
                 let plan = Plan::decode(leader, original_plan)?;
                 plan.require_guard_at(&tr, leader).await?;
@@ -694,9 +696,16 @@ pub(in super::super) async fn resume(
                     if saved.as_ref() != plan.manifest || has_guard_at(&tr, leader).await? {
                         return Err(CatalogError::Corrupt("分页正文原登记封存不同"));
                     }
-                    load_ordered_group(&tr, leader)
+                    let members = load_ordered_group(&tr, leader)
                         .await?
                         .ok_or(CatalogError::Incomplete)?;
+                    if admissions[0].paged_visibility {
+                        let refs = members
+                            .iter()
+                            .map(|(proof, debt)| (proof, debt))
+                            .collect::<Vec<_>>();
+                        frontier::paged::require_registered_at(&tr, &refs).await?;
+                    }
                     return Ok(());
                 }
                 plan.require_guard_at(&tr, leader).await?;
@@ -727,6 +736,9 @@ pub(in super::super) async fn resume(
                 }
                 plan.require_pages_at(&tr, leader, &pages).await?;
                 plan.require_staged_members_at(&tr, leader).await?;
+                if admissions[0].paged_visibility {
+                    frontier::paged::register_at(&tr, &refs).await?;
+                }
                 tr.set(&group_key(leader), &manifest);
                 tr.clear(&guard_key(leader));
                 let prefix = stage_prefix(leader);
@@ -819,6 +831,7 @@ async fn complete_unobserved_at(
     }
     let admissions = group.iter().collect::<Vec<_>>();
     super::super::super::require_exact_group_at(tr, &admissions).await?;
+    frontier::paged::require_reserved_at(tr, &admissions).await?;
     let ns = volume_write_binding::require_deferred_checkpoint_writer_at(
         tr,
         &leader.library_serial,

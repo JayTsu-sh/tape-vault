@@ -2403,8 +2403,8 @@ fn shared_ready_actor_packs_and_publishes_original_members() {
 }
 
 #[test]
-#[ignore = "隔离 FDB；共享候选保留原 S3 属性而使用普通写入"]
-fn shared_ready_actor_falls_back_before_consuming_s3_metadata() {
+#[ignore = "隔离 FDB；共享实际 S3 原属性及操作"]
+fn shared_ready_actor_preserves_original_s3_metadata() {
     run_body_fixture(BodyCase::WorkerSharedPacked(true));
 }
 
@@ -2484,6 +2484,18 @@ fn standalone_shared_explicit_metadata_rejected_before_reserve() {
 #[ignore = "隔离 FDB；共享原预约后新增属性不得发令"]
 fn standalone_shared_late_metadata_refuses_issue() {
     run_body_fixture(BodyCase::SharedDeferredFault(14));
+}
+
+#[test]
+#[ignore = "隔离 FDB；共享原 S3 属性屏障未知后恢复"]
+fn standalone_shared_original_metadata_recovers_after_unknown_barrier() {
+    run_body_fixture(BodyCase::SharedDeferredFault(15));
+}
+
+#[test]
+#[ignore = "隔离 FDB；共享原 S3 属性已登记未发布后恢复"]
+fn standalone_shared_registered_original_metadata_recovers() {
+    run_body_fixture(BodyCase::SharedDeferredFault(16));
 }
 
 #[test]
@@ -3003,6 +3015,18 @@ fn run_normal_shared_reader(
     members: &[(ActiveFileRequest, Vec<u8>, Vec<crate::ltfs::index::Extent>)],
     phase: &str,
 ) {
+    run_normal_shared_reader_with_attributes(members, phase, &[]);
+}
+
+fn run_normal_shared_reader_with_attributes(
+    members: &[(ActiveFileRequest, Vec<u8>, Vec<crate::ltfs::index::Extent>)],
+    phase: &str,
+    attributes: &[(
+        Uuid,
+        crate::ltfs::index::NodeMeta,
+        Vec<crate::ltfs::index::Xattr>,
+    )],
+) {
     let Some(binary) = std::env::var_os("SHARED_NORMAL_READER_BINARY") else {
         return;
     };
@@ -3018,6 +3042,10 @@ fn run_normal_shared_reader(
             serde_json::to_string(members).unwrap(),
         )
         .env("SHARED_NORMAL_PHASE", phase)
+        .env(
+            "SHARED_NORMAL_ATTRIBUTES",
+            serde_json::to_string(attributes).unwrap(),
+        )
         .status()
         .unwrap();
     assert!(status.success(), "普通构建共享正文读取失败: {phase}");
@@ -3258,7 +3286,15 @@ async fn run_body_execution(case: BodyCase) {
                 .await;
         let namespace = route.route.namespace;
         let drive = format!("DRV-{namespace}");
-        let library = if matches!(
+        let routing_alternate = case == BodyCase::PagedWorkerCohort(true);
+        let alternate_drive = format!("DRV-ALT-{namespace}");
+        let alternate_claim = DeviceClaim {
+            node: 1,
+            round: 102,
+        };
+        let library = if routing_alternate {
+            SimLibrary::with_serials(&serial, vec![drive.clone(), alternate_drive.clone()], 2, 1)
+        } else if matches!(
             case,
             BodyCase::CapacitySwap(..) | BodyCase::PagedDirectoryColdRecall
         ) {
@@ -3268,7 +3304,7 @@ async fn run_body_execution(case: BodyCase) {
         };
         let barcode = "D00005L8";
         let alternate_barcode = "D00006L8";
-        let alternate = if matches!(case, BodyCase::CapacitySwap(..)) {
+        let alternate = if routing_alternate || matches!(case, BodyCase::CapacitySwap(..)) {
             library
                 .insert_cartridge(SimCartridge::blank(alternate_barcode, 8 << 30), 1)
                 .unwrap();
@@ -3276,15 +3312,22 @@ async fn run_body_execution(case: BodyCase) {
             let mut robot = crate::changer::commands::MediumChanger::new(&robot_transport);
             let map = robot.load_address_map().unwrap().clone();
             robot
-                .move_medium(map.storage_start + 1, map.dt_start)
+                .move_medium(
+                    map.storage_start + 1,
+                    map.dt_start + u16::from(routing_alternate),
+                )
                 .unwrap();
-            let other = library.drive_as(0, 1);
+            let other = library.drive_as(usize::from(routing_alternate), 1);
             let tape = crate::tape::commands::TapeDrive::new(&other);
             tape.load().unwrap();
             let uuid = mkltfs(&other, &MkltfsOptions::default()).unwrap();
-            let other_key = DeviceClaim {
-                node: 1,
-                round: 101,
+            let other_key = if routing_alternate {
+                alternate_claim
+            } else {
+                DeviceClaim {
+                    node: 1,
+                    round: 101,
+                }
             }
             .reservation();
             fence(&other, other_key).unwrap();
@@ -3303,10 +3346,12 @@ async fn run_body_execution(case: BodyCase) {
                 xml.extend_from_slice(bytes);
             }
             drop(other_volume);
-            tape.unload().unwrap();
-            robot
-                .move_medium(map.dt_start, map.storage_start + 1)
-                .unwrap();
+            if !routing_alternate {
+                tape.unload().unwrap();
+                robot
+                    .move_medium(map.dt_start, map.storage_start + 1)
+                    .unwrap();
+            }
             Some((uuid, index, xml))
         } else {
             None
@@ -3484,6 +3529,14 @@ async fn run_body_execution(case: BodyCase) {
         }
         let tr = c.db.create_trx().unwrap();
         let mut devices = vec![serial.clone(), drive.clone()];
+        let alternate_owner = routing_alternate.then(|| DriveReadOwner {
+            drive: alternate_drive.clone(),
+            claim: alternate_claim,
+            volume: alternate.as_ref().unwrap().0,
+        });
+        if let Some(other) = &alternate_owner {
+            devices.push(other.drive.clone());
+        }
         devices.sort();
         crate::managed_catalog::control::management::handoff::drive::publish_native_activation_at(
             &tr, namespace, &serial, &devices,
@@ -3544,6 +3597,24 @@ async fn run_body_execution(case: BodyCase) {
             },
         )
         .unwrap();
+        if let Some(other) = &alternate_owner {
+            store(
+                &tr,
+                &owner_key(namespace, &serial, &other.drive),
+                Record {
+                    claim: other.claim,
+                    phase: Phase::Reading {
+                        volume: other.volume,
+                    },
+                    densities: crate::tape::recall_density(0x5e),
+                    write_densities: crate::tape::recall_density(0x5e),
+                    write_after_unix_ms: None,
+                    recall_mount: None,
+                    identity_wait: false,
+                },
+            )
+            .unwrap();
+        }
         tr.commit().await.unwrap();
         let mut epoch = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
         // Tail evidence survives retries but never crosses writer or head.
@@ -4058,6 +4129,15 @@ async fn run_body_execution(case: BodyCase) {
             let admissions = [admission];
             let admission = &admissions[0];
             c.reserve_active_deferred_group(&admissions).await.unwrap();
+            if matches!(case, BodyCase::CapacitySwap(..)) && !file_limit_swap {
+                let candidate = c
+                    .loaded_write_candidate(&serial, route, &drive, &pool)
+                    .await
+                    .unwrap()
+                    .expect("same-writer open Frontier can still queue");
+                assert!(candidate.pending);
+                assert_eq!(candidate.remaining, Some(size as u64));
+            }
             let mut reader =
                 DeferredUploadDigests::new(data.as_slice(), spec.size, spec.digest).unwrap();
             let before = device.command_log().len();
@@ -4569,6 +4649,38 @@ async fn run_body_execution(case: BodyCase) {
             return;
         }
         if let BodyCase::PagedWorkerCohort(paged) = case {
+            let alternate_writer = if let Some(other) = alternate_owner {
+                let other_device = library.drive_as(1, 1);
+                let mut other_volume = LtfsVolume::mount(&other_device).unwrap();
+                other_volume.set_reservation_guard(Some(other.claim.reservation()));
+                let other_head = other_volume
+                    .verified_committed_index_construct()
+                    .unwrap()
+                    .into();
+                let other_epoch = c.bind_volume_writer(&serial, route, &other).await.unwrap();
+                c.confirm_recovered_writer(
+                    &serial,
+                    route,
+                    other_epoch,
+                    other_head,
+                    other_volume.append_position(),
+                )
+                .await
+                .unwrap();
+                c.record_drive_write_space(
+                    &serial,
+                    route,
+                    other_epoch,
+                    other_head,
+                    8 << 30,
+                    Confirmed(other_volume.append_position()),
+                )
+                .await
+                .unwrap();
+                Some((other, other_epoch))
+            } else {
+                None
+            };
             drop(volume);
             Box::pin(crate::daemon::drive::fixture_paged_worker_cohort(
                 crate::daemon::executor::DeviceCatalog {
@@ -4584,6 +4696,7 @@ async fn run_body_execution(case: BodyCase) {
                 paged,
                 crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
                 library,
+                alternate_writer,
             ))
             .await;
             std::fs::remove_dir_all(root).unwrap();
@@ -4709,10 +4822,35 @@ async fn run_body_execution(case: BodyCase) {
                     SharedTail::ZeroPadded,
                 )
                 .unwrap();
+                let metadata_recovery = matches!(case, BodyCase::SharedDeferredFault(15 | 16));
+                let original_metadata = crate::ltfs::volume::FileMetadata::replacement(vec![
+                    crate::ltfs::index::Xattr {
+                        key: "user.shared-original".into(),
+                        value: "original S3 property".into(),
+                        base64: false,
+                    },
+                ]);
+                let metadata = if metadata_recovery {
+                    c.remember_s3_upload_operation(
+                        route,
+                        epoch,
+                        &intents[0].request(),
+                        &original_metadata,
+                        [19; 32],
+                    )
+                    .await
+                    .unwrap();
+                    Some(c.prepare_shared_metadata(&plan).await.unwrap())
+                } else {
+                    None
+                };
                 let budget = plan.storage_bytes();
-                let packed =
+                let mut packed =
                     PackedSharedRecords::fill(plan, bodies.iter().map(Vec::as_slice), budget)
                         .unwrap();
+                if let Some(metadata) = metadata {
+                    packed.bind_metadata(metadata).unwrap();
+                }
                 let writer_key = [
                     PREFIX,
                     b"drive-write-owner/1/",
@@ -4825,6 +4963,12 @@ async fn run_body_execution(case: BodyCase) {
                         .is_err()
                 );
                 let trace_before = device.command_log();
+                assert!(
+                    c.loaded_write_candidate(&serial, route, &drive, &pool)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
                 let recovery = crate::daemon::media_write::discover_writer_body_recovery(
                     &c,
                     &serial,
@@ -5161,7 +5305,7 @@ async fn run_body_execution(case: BodyCase) {
                             remaining: 1,
                         });
                     }
-                    if matches!(case, BodyCase::SharedDeferredFault(5 | 8)) {
+                    if matches!(case, BodyCase::SharedDeferredFault(5 | 8 | 15)) {
                         device.inject(Fault {
                             opcode: opcode::WRITE_FILEMARKS_6,
                             action: FaultAction::HostError(3),
@@ -5201,7 +5345,7 @@ async fn run_body_execution(case: BodyCase) {
                         BodyCase::SharedDeferredBody
                             | BodyCase::SharedDeferredPublish
                             | BodyCase::SharedDeferredCheckpoint(_)
-                            | BodyCase::SharedDeferredFault(6)
+                            | BodyCase::SharedDeferredFault(6 | 16)
                     ) {
                         assert_eq!(
                             c.deferred_shared_body_proof(&packed).await.unwrap(),
@@ -5333,7 +5477,7 @@ async fn run_body_execution(case: BodyCase) {
                         );
                     }
                     assert_eq!(device.command_log(), pending_trace);
-                    if matches!(case, BodyCase::SharedDeferredFault(5..=8)) {
+                    if matches!(case, BodyCase::SharedDeferredFault(5..=8 | 15 | 16)) {
                         drop(volume);
                         owner.claim.round += 1;
                         let tr = c.db.create_trx().unwrap();
@@ -5371,6 +5515,60 @@ async fn run_body_execution(case: BodyCase) {
                             crate::scsi::reservation::FenceOutcome::Fenced { .. }
                         ));
                         let next = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
+                        if metadata_recovery {
+                            let row_prefix = [
+                                PREFIX,
+                                b"shared-deferred/1/metadata-member/",
+                                namespace.as_bytes(),
+                                volume_id.as_bytes(),
+                                packed.plan().group().as_bytes(),
+                            ]
+                            .concat();
+                            let original_page = [row_prefix.as_slice(), &[0]].concat();
+                            let extra_page = [row_prefix.as_slice(), &[254]].concat();
+                            let source = [
+                                crate::managed_catalog::control::management::prefix(
+                                    namespace, b'Q',
+                                )
+                                .as_slice(),
+                                b"U",
+                                &intents[0].request_epoch.to_be_bytes(),
+                                intents[0].operation_id.as_bytes(),
+                            ]
+                            .concat();
+                            for row in [&original_page, &extra_page, &source] {
+                                let tr = c.db.create_trx().unwrap();
+                                let original = tr.get(row, false).await.unwrap();
+                                if original.is_some() {
+                                    tr.clear(row);
+                                } else {
+                                    tr.set(row, b"orphan metadata");
+                                }
+                                tr.commit().await.unwrap();
+                                let before = successor.command_log();
+                                assert!(
+                                    c.recover_original_standalone_shared_group(
+                                        namespace,
+                                        volume_id,
+                                        packed.plan().group(),
+                                        route,
+                                        next,
+                                        key,
+                                        &successor,
+                                    )
+                                    .await
+                                    .is_err()
+                                );
+                                assert_eq!(successor.command_log(), before);
+                                let tr = c.db.create_trx().unwrap();
+                                if let Some(original) = original {
+                                    tr.set(row, &original);
+                                } else {
+                                    tr.clear(row);
+                                }
+                                tr.commit().await.unwrap();
+                            }
+                        }
                         if case == BodyCase::SharedDeferredFault(5) {
                             for phase in [b"suffix-issued/".as_slice(), b"suffix-history/"] {
                                 let mut orphan = [
@@ -5461,7 +5659,7 @@ async fn run_body_execution(case: BodyCase) {
                                 .iter()
                                 .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
                                 .count(),
-                            usize::from(matches!(case, BodyCase::SharedDeferredFault(5 | 8)))
+                            usize::from(matches!(case, BodyCase::SharedDeferredFault(5 | 8 | 15)))
                         );
                         if case == BodyCase::SharedDeferredFault(7) {
                             assert!(outcome.is_err());
@@ -5495,13 +5693,80 @@ async fn run_body_execution(case: BodyCase) {
                             vec![PublishOutcome::AlreadyApplied(1); intents.len()]
                         );
                         assert_eq!(successor.command_log(), trace);
-                        for intent in &intents {
-                            assert!(matches!(
+                        for (ordinal, intent) in intents.iter().enumerate() {
+                            let crate::managed_catalog::UploadReceiptOutcome::Committed(receipt) =
                                 c.active_upload_receipt(&intent.request(), route, 1 << 20)
+                                    .await
+                                    .unwrap()
+                            else {
+                                panic!("missing original shared receipt");
+                            };
+                            if metadata_recovery && ordinal == 0 {
+                                let mut expected = original_metadata.meta.clone();
+                                expected.file_uid = receipt.receipt.ltfs_file_uid;
+                                assert_eq!(receipt.attributes.meta(), Some(&expected));
+                                assert!(
+                                    receipt
+                                        .attributes
+                                        .xattrs()
+                                        .unwrap()
+                                        .contains(&original_metadata.xattrs[0])
+                                );
+                            }
+                        }
+                        if metadata_recovery {
+                            let members: Vec<_> = packed
+                                .plan()
+                                .members()
+                                .iter()
+                                .map(|member| {
+                                    (
+                                        member.intent().request(),
+                                        pool_catalog_path(
+                                            pool.id,
+                                            member.intent().ltfs_path().unwrap().as_bytes(),
+                                        )
+                                        .unwrap(),
+                                        member.extents().to_vec(),
+                                    )
+                                })
+                                .collect();
+                            let expected = [(
+                                intents[0].file_id,
+                                original_metadata.meta.clone(),
+                                original_metadata.xattrs.clone(),
+                            )];
+                            run_normal_shared_reader_with_attributes(
+                                &members,
+                                "published",
+                                &expected,
+                            );
+                            // The published result must remain readable from immutable
+                            // original metadata even if the upload source row is removed.
+                            let source = [
+                                crate::managed_catalog::control::management::prefix(
+                                    namespace, b'Q',
+                                )
+                                .as_slice(),
+                                b"U",
+                                &intents[0].request_epoch.to_be_bytes(),
+                                intents[0].operation_id.as_bytes(),
+                            ]
+                            .concat();
+                            let tr = c.db.create_trx().unwrap();
+                            tr.clear(&source);
+                            tr.commit().await.unwrap();
+                            assert!(matches!(
+                                c.active_upload_receipt(&intents[0].request(), route, 1 << 20)
                                     .await
                                     .unwrap(),
                                 crate::managed_catalog::UploadReceiptOutcome::Committed(_)
                             ));
+                            run_normal_shared_reader_with_attributes(
+                                &members,
+                                "published",
+                                &expected,
+                            );
                         }
                         std::fs::remove_dir_all(root).unwrap();
                         return;
@@ -8681,7 +8946,7 @@ async fn run_body_execution(case: BodyCase) {
                     | BodyCase::PagedDirectoryColdRecall
                     | BodyCase::PagedDirectoryMaterialization
             );
-            let new_group = if matches!(
+            let typed_paged = matches!(
                 case,
                 BodyCase::PagedRegistrationNormal(..)
                     | BodyCase::PagedRegistrationLiveStageChange
@@ -8692,7 +8957,8 @@ async fn run_body_execution(case: BodyCase) {
                     | BodyCase::PagedDirectoryNormalCheckpoint(..)
                     | BodyCase::PagedDirectoryNormalPublishRecovery(..)
                     | BodyCase::PagedDirectoryColdRecall
-            ) {
+            );
+            let new_group = if typed_paged {
                 crate::managed_catalog::BodyAppendAdmission::new_deferred_paged_visibility_group
             } else if registration_paged {
                 crate::managed_catalog::BodyAppendAdmission::new_deferred_paged_registration_group
@@ -8806,10 +9072,19 @@ async fn run_body_execution(case: BodyCase) {
                 false,
             )
             .await;
-            let initial = if hot { 3 } else { member_count };
+            // Normal v9 worker declares the complete immutable cohort before
+            // the first WRITE. Keep rolling extension coverage for ordinary
+            // and v8 fixtures but never manufacture a changed v9 admission.
+            let initial = if hot && !typed_paged { 3 } else { member_count };
             c.reserve_active_deferred_group(&admissions[..initial])
                 .await
                 .unwrap();
+            if typed_paged {
+                let before = device.command_log();
+                c.fixture_paged_reserved_orphan_refuses_replay(&admissions[..initial])
+                    .await;
+                assert_eq!(device.command_log(), before);
+            }
             if paged {
                 // Switching a writer back to the legacy group protocol must
                 // not replace a live v4 original, even while it has <16 files.
@@ -8830,13 +9105,20 @@ async fn run_body_execution(case: BodyCase) {
                     })
                     .collect::<Vec<_>>();
                 assert!(c.reserve_active_deferred_group(&legacy).await.is_err());
+                let extension = intents.get(initial).cloned().unwrap_or_else(|| {
+                    let mut extra = intents[0].clone();
+                    extra.operation_id = Uuid::new_v4();
+                    extra.file_id = Uuid::new_v4();
+                    extra.name = b"extra-legacy-member".to_vec();
+                    extra
+                });
                 if registration_paged {
                     let old_paged_next =
                         crate::managed_catalog::BodyAppendAdmission::new_deferred_paged_group(
                             route,
                             batch,
                             &legacy_start,
-                            &intents[initial],
+                            &extension,
                         )
                         .unwrap();
                     assert_eq!(
@@ -8850,7 +9132,7 @@ async fn run_body_execution(case: BodyCase) {
                     route,
                     batch,
                     &legacy_start,
-                    &intents[initial],
+                    &extension,
                 )
                 .unwrap();
                 assert_eq!(
@@ -8860,7 +9142,7 @@ async fn run_body_execution(case: BodyCase) {
                     PublishOutcome::OperationConflict
                 );
                 assert!(
-                    c.active_file_attempt(&intents[initial].request(), route)
+                    c.active_file_attempt(&extension.request(), route)
                         .await
                         .unwrap()
                         .is_none()

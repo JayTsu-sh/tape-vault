@@ -1612,7 +1612,7 @@ impl Worker {
                 use crate::managed_catalog::shared_records::{SharedRecordPlan, SharedTail};
                 // The selector saw a complete ready prefix. Recheck logical
                 // parent dependencies before consuming any single-use source.
-                let mut default_metadata = true;
+                let mut independent_parent = true;
                 for upload in uploads {
                     let request = upload.intent.request();
                     if control
@@ -1620,18 +1620,10 @@ impl Worker {
                         .has_s3_upload_parents(&request)
                         .await
                         .map_err(catalog_guard)?
-                        || control
-                            .catalog
-                            .s3_upload_metadata(control.route, &request)
-                            .await
-                            .map_err(catalog_guard)?
-                            .is_some()
                     {
-                        // The controlled shared producer only represents
-                        // default file metadata. Preserve S3 headers and
-                        // implicit parents by using the ordinary path before
-                        // opening any single-use source.
-                        default_metadata = false;
+                        // Implicit parent creation uses the ordinary path
+                        // before opening any single-use source.
+                        independent_parent = false;
                     }
                     control
                         .catalog
@@ -1639,7 +1631,7 @@ impl Worker {
                         .await
                         .map_err(catalog_guard)?;
                 }
-                if default_metadata {
+                if independent_parent {
                     let mut count = 0u64;
                     volume.index().walk_files(|_, _| count += 1);
                     if count != file_count {
@@ -1654,16 +1646,26 @@ impl Worker {
                         &start,
                         &original,
                         SharedTail::Short,
-                    ) {
+                    ) && let Some(metadata) =
+                        match control.catalog.prepare_shared_metadata(&plan).await {
+                            Ok(metadata) => Some(metadata),
+                            Err(CatalogError::Invalid(_)) => None,
+                            Err(error) => return Err(catalog_guard(error)),
+                        }
+                    {
                         // Grant and plan are fixed before opening any input.
                         // A failure after consumption is an unissued client
                         // retry, never a fallback that reuses the same body.
-                        let packed = grant
+                        let mut packed = grant
                             .pack(
                                 plan,
                                 positions.iter().map(|&position| &writes[position].body),
                             )
                             .map_err(|error| ReadError::Failed(error.to_string()))?;
+                        packed
+                            .packed
+                            .bind_metadata(metadata)
+                            .map_err(catalog_guard)?;
                         control
                             .catalog
                             .reserve_deferred_shared_records_with_guard(
@@ -1987,6 +1989,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
     paged: bool,
     files: Arc<FileService>,
     library: crate::scsi::onboarding_test_fixture::SimLibrary,
+    alternate: Option<(DriveReadOwner, u64)>,
 ) {
     use crate::daemon::executor::write_queue::{UploadWindow, WriteArrival};
     use crate::managed_catalog::{ActiveUploadProgress, ContentDigest};
@@ -2087,7 +2090,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
     }
     // A new arrival on the same volume cannot be consumed or reserved while
     // the bounded original remains unsettled. No input has been supplied.
-    let later = catalog
+    let later_intent = catalog
         .prepare_active_upload(
             &serial,
             route,
@@ -2103,8 +2106,17 @@ pub(crate) async fn fixture_paged_worker_cohort(
             },
         )
         .await
-        .unwrap()
-        .request();
+        .unwrap();
+    let later = later_intent.request();
+    if paged {
+        assert!(
+            catalog
+                .paged_append_predecessor(&later_intent, route, epoch, owner.claim.reservation())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
     let before = trace.lock().unwrap().len();
     let results = Box::pin(worker.write_group(&mut active, &permit, &mut writes, None))
         .await
@@ -2158,6 +2170,43 @@ pub(crate) async fn fixture_paged_worker_cohort(
             catalog.active_upload_result(request, route).await.unwrap(),
             Some(PublishOutcome::AlreadyApplied(1))
         );
+    }
+    if paged {
+        let before = trace.lock().unwrap().len();
+        let predecessor = catalog
+            .paged_append_predecessor(&later_intent, route, epoch, owner.claim.reservation())
+            .await
+            .unwrap()
+            .expect("published original must establish bounded predecessor eligibility");
+        assert_eq!(predecessor.files, 17);
+        assert_eq!(predecessor.bytes, 160 << 20);
+        assert_eq!(predecessor.base, base);
+        assert!(predecessor.end_block > 320 && predecessor.after_uid >= 17);
+        assert_ne!(predecessor.source_proof, [0; 32]);
+        assert_ne!(predecessor.after_view, [0; 32]);
+        assert_ne!(predecessor.prefix, [0; 32]);
+        catalog
+            .fixture_paged_predecessor_bad_point(
+                &later_intent,
+                route,
+                epoch,
+                owner.claim.reservation(),
+            )
+            .await;
+        assert_eq!(trace.lock().unwrap().len(), before);
+        fixture_terminal_upload_routing(
+            catalog.clone(),
+            route,
+            &serial,
+            &owner,
+            pool,
+            barcode,
+            worker.files.clone(),
+            permit.clone(),
+            library.clone(),
+            alternate.expect("a second healthy drive"),
+        )
+        .await;
     }
     // The predeclared later request cannot be consumed or reserved while
     // the original remains unsettled. No input has been supplied.
@@ -2259,6 +2308,16 @@ pub(crate) async fn fixture_paged_worker_cohort(
             .unwrap()
     );
     assert_eq!(active.pending_deferred_volume, None);
+    if paged {
+        assert!(
+            catalog
+                .paged_append_predecessor(&later_intent, route, epoch, owner.claim.reservation())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     worker
         .checkpoint_ip_maintenance_if_due(&mut active, &permit, true, || true)
         .await
@@ -2275,6 +2334,371 @@ pub(crate) async fn fixture_paged_worker_cohort(
             Some(PublishOutcome::AlreadyApplied(1))
         );
     }
+}
+
+#[cfg(all(test, feature = "fdb"))]
+async fn fixture_terminal_upload_routing(
+    catalog: Arc<crate::managed_catalog::ManagedCatalog>,
+    route: crate::managed_catalog::ActiveLibraryRoute,
+    serial: &str,
+    owner: &DriveReadOwner,
+    pool: uuid::Uuid,
+    barcode: &str,
+    files: Arc<FileService>,
+    permit: Arc<Permission>,
+    library: crate::scsi::onboarding_test_fixture::SimLibrary,
+    alternate: (DriveReadOwner, u64),
+) {
+    use axum::body::Body;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use hyper::service::Service;
+    use hyper_util::service::TowerToHyperService;
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (send, executions) = mpsc::channel();
+    let (node, _events) = mpsc::channel();
+    let serial = serial.to_owned();
+    let local = u64::from(owner.claim.node);
+    files.set_permission(permit);
+    let context = Arc::new(RuntimeContext {
+        status: Arc::new(Mutex::new(RaftNodeStatus {
+            id: local,
+            executor: Some(super::super::state::Executor {
+                node: local,
+                term: 1,
+                round: owner.claim.round,
+                fenced: true,
+            }),
+            executor_ready: true,
+            ..Default::default()
+        })),
+        files,
+        exec: Mutex::new(send),
+        node: Mutex::new(node),
+        client_addrs: Default::default(),
+        wait_timeout: Duration::from_secs(2),
+    });
+    let single_drive = DriveHandle {
+        library: serial.clone(),
+        drive: owner.drive.clone(),
+        context: context.clone(),
+    };
+    let drives = vec![single_drive.clone()];
+    let routes = std::collections::BTreeMap::from([(serial.clone(), route)]);
+    let s3 = TowerToHyperService::new(super::super::http::s3::drive_write_router(
+        catalog.clone(),
+        routes.clone(),
+        context.clone(),
+        Default::default(),
+        drives.clone(),
+        Default::default(),
+    ));
+    let native = TowerToHyperService::new(
+        super::super::http::catalog::drive_ha_writer_router(
+            catalog.clone(),
+            routes.clone(),
+            Default::default(),
+            Default::default(),
+            drives,
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let polls = Arc::new(AtomicUsize::new(0));
+    let data = bytes::Bytes::from(vec![0; 512 << 10]);
+    let sha = format!("{:x}", Sha256::digest(&data));
+    let body = || {
+        let data = data.clone();
+        let polls = polls.clone();
+        Body::from_stream(futures_util::stream::once(async move {
+            polls.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(data)
+        }))
+    };
+    let bucket = super::super::http::s3::bucket_name(&serial, &pool.to_string());
+    let response = s3
+        .call(
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/{bucket}/terminal-s3"))
+                .header("content-length", data.len())
+                .header("x-amz-content-sha256", &sha)
+                .header("expect", "100-continue")
+                .body(body())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    let detail = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&detail).contains("SlowDown"),
+        "{detail:?}"
+    );
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        0,
+        "S3 terminal upload consumed body"
+    );
+    assert!(executions.try_recv().is_err(), "terminal S3 selected actor");
+
+    let query = format!(
+        "pool={pool}&path={}",
+        URL_SAFE_NO_PAD.encode("/terminal-native")
+    );
+    let response = native
+        .call(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/v1/fdb/uploads/{serial}/prepare?{query}"))
+                .body(Body::from(
+                    serde_json::json!({
+                        "operation": uuid::Uuid::new_v4(), "size": data.len(), "previous": null,
+                        "barcode": barcode, "sha256": sha,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let prepared: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let response = native
+        .call(
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/fdb/files/{serial}?{query}"))
+                .header("content-length", data.len())
+                .header("x-tapers-fdb-write", prepared["metadata"].as_str().unwrap())
+                .header("expect", "100-continue")
+                .body(body())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        0,
+        "native terminal upload consumed body"
+    );
+    assert!(
+        executions.try_recv().is_err(),
+        "terminal native selected actor"
+    );
+
+    // Now include the second actual loaded drive. The blocked target stays
+    // blocked even for a fixed-barcode PUT when a healthy alternative exists.
+    let (other, other_epoch) = alternate;
+    let other_files =
+        FileService::new(single_drive.context.files.spool_dir().join("routing-alt")).unwrap();
+    let (send, requests) = mpsc::channel();
+    let (events, _events) = mpsc::channel();
+    let (ready, initialized) = mpsc::channel();
+    let other_context = Arc::new(RuntimeContext {
+        status: Arc::new(Mutex::new(RaftNodeStatus {
+            id: u64::from(other.claim.node),
+            executor: Some(super::super::state::Executor {
+                node: u64::from(other.claim.node),
+                term: 1,
+                round: other.claim.round,
+                fenced: true,
+            }),
+            executor_ready: true,
+            ..Default::default()
+        })),
+        files: other_files.clone(),
+        exec: Mutex::new(send.clone()),
+        node: Mutex::new(events.clone()),
+        client_addrs: Default::default(),
+        wait_timeout: Duration::from_secs(30),
+    });
+    let alternate_handle = DriveHandle {
+        library: serial.clone(),
+        drive: other.drive.clone(),
+        context: other_context.clone(),
+    };
+    let control = DeviceCatalog {
+        catalog: catalog.clone(),
+        serial: serial.clone(),
+        route,
+        storage: Default::default(),
+    };
+    let alternate_media = library.clone();
+    let raw = alternate_media.drive_as(1, u32::from(other.claim.node));
+    let alternate_trace = raw.fixture_command_log_handle();
+    let alternate_worker = std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(move || {
+            let permission = Arc::new(Permission::default());
+            let deadline = Instant::now() + Duration::from_secs(180);
+            for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
+                assert!(permission.renew(other.claim.round, phase, deadline));
+            }
+            other_files.set_permission(permission.clone());
+            let guarded =
+                GuardedTransport::new(Box::new(raw), permission.clone(), other.claim.round);
+            reservation::verify_holder(&guarded, other.claim.reservation()).unwrap();
+            let mut active = Worker::fenced_drive(other.claim, None, guarded);
+            active.owner = Some(other.clone());
+            active.writer = Some(other_epoch);
+            active.onboarding_confirmed = true;
+            let node = other.claim.node;
+            let open = Arc::new(move || -> Result<Box<dyn ScsiTransport + Send>> {
+                Ok(Box::new(alternate_media.drive_as(1, u32::from(node))))
+            });
+            Worker {
+                control,
+                drive: other.drive,
+                node,
+                files: other_files,
+                events,
+                writable: true,
+                shared_ie: None,
+            }
+            .run(open, requests, ready, Some((permission, active)));
+        })
+        .unwrap();
+    initialized
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    let drives = vec![single_drive, alternate_handle];
+    let s3 = TowerToHyperService::new(super::super::http::s3::drive_write_router(
+        catalog.clone(),
+        routes.clone(),
+        other_context,
+        Default::default(),
+        drives.clone(),
+        Default::default(),
+    ));
+    let native = TowerToHyperService::new(
+        super::super::http::catalog::drive_ha_writer_router(
+            catalog.clone(),
+            routes,
+            Default::default(),
+            Default::default(),
+            drives,
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let terminal_native = native
+        .call(
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/fdb/files/{serial}?{query}"))
+                .header("content-length", data.len())
+                .header("x-tapers-fdb-write", prepared["metadata"].as_str().unwrap())
+                .header("expect", "100-continue")
+                .body(body())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(terminal_native.status(), 503);
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        0,
+        "explicit terminal target was rerouted"
+    );
+    assert!(executions.try_recv().is_err());
+    let status = native
+        .call(
+            axum::http::Request::builder()
+                .uri(format!("/v1/fdb/uploads/{serial}?{query}"))
+                .header("x-tapers-fdb-write", prepared["metadata"].as_str().unwrap())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status.status(), 202);
+    let disposition: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(status.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(disposition["phase"], "ready");
+    assert_eq!(disposition["retry_allowed"], true);
+    let commands = alternate_trace.lock().unwrap().len();
+    let response = s3
+        .call(
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/{bucket}/healthy-alternate"))
+                .header("content-length", data.len())
+                .header("x-amz-content-sha256", &sha)
+                .body(body())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let detail = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{detail:?}");
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        1,
+        "alternative did not receive body"
+    );
+    assert!(
+        executions.try_recv().is_err(),
+        "terminal actor unexpectedly selected"
+    );
+    assert!(
+        alternate_trace.lock().unwrap()[commands..].contains(&crate::scsi::cdb::opcode::WRITE_6)
+    );
+    let query = format!(
+        "pool={pool}&path={}",
+        URL_SAFE_NO_PAD.encode("/healthy-native")
+    );
+    let response = native.call(axum::http::Request::builder()
+        .method("POST").uri(format!("/v1/fdb/uploads/{serial}/prepare?{query}"))
+        .body(Body::from(serde_json::json!({"operation": uuid::Uuid::new_v4(), "size": data.len(), "previous": null, "barcode": null, "sha256": sha}).to_string())).unwrap()).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let prepared: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let response = native
+        .call(
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/fdb/files/{serial}?{query}"))
+                .header("content-length", data.len())
+                .header("x-tapers-fdb-write", prepared["metadata"].as_str().unwrap())
+                .body(body())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let detail = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    assert_eq!(status, 201, "{detail:?}");
+    assert_eq!(polls.load(Ordering::SeqCst), 2);
+    assert!(executions.try_recv().is_err());
+    let (done, stopped) = mpsc::channel();
+    send.send(ExecRequest::Shutdown { done: Some(done) })
+        .unwrap();
+    stopped.recv_timeout(Duration::from_secs(120)).unwrap();
+    alternate_worker.join().unwrap();
 }
 
 #[cfg(test)]

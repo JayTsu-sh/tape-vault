@@ -85,14 +85,13 @@ pub(super) async fn require_body_only_at(
     require_no_suffix_at(tr, pending).await
 }
 
-pub(super) async fn require_default_members_at(
+pub(super) async fn require_original_metadata_at(
     tr: &Transaction,
     pending: &DeferredSharedReservation,
-) -> Result<()> {
-    for member in pending.plan().members() {
-        s3_upload::require_default_metadata_at(tr, &member.intent().request()).await?;
-    }
-    Ok(())
+) -> Result<SharedMetadata> {
+    let metadata = SharedMetadata::load_at(tr, pending).await?;
+    metadata.require_source_at(tr, pending.plan()).await?;
+    Ok(metadata)
 }
 
 // Every phase lookup uses the same original reservation range. No ordinary
@@ -109,6 +108,7 @@ async fn pending_at(
     DeferredSharedReservation,
     Vec<u8>,
     Option<DeferredSharedBodyProof>,
+    SharedMetadata,
 )> {
     let rows = read_page(tr, &volume_prefix_for(namespace, volume), None, 2, false).await?;
     let [(saved_key, raw)] = rows.items.as_slice() else {
@@ -130,7 +130,7 @@ async fn pending_at(
     require_no_live_frontier_at(tr, namespace, volume).await?;
     pending.0.require_original_claims(tr).await?;
     require_body_only_at(tr, &pending).await?;
-    require_default_members_at(tr, &pending).await?;
+    let metadata = require_original_metadata_at(tr, &pending).await?;
     for member in pending.plan().members() {
         mixed::require_independent_member_at(tr, member.intent()).await?;
     }
@@ -157,13 +157,16 @@ async fn pending_at(
     let proof = if let Some(raw) = tr.get(&pending.phase_key(b"body/"), false).await? {
         let proof = DeferredSharedBodyProof::decode(&pending, &issue, &raw)?;
         let debt = deferred_debt::Debt::load_at(tr, &pending, &proof).await?;
-        debt.require_mixed_issue_time(issue_time(&pending, &issue)?)?;
+        debt.require_metadata(
+            issue_time(&pending, &issue)?,
+            &metadata.attributes(pending.plan())?,
+        )?;
         Some(proof)
     } else {
         deferred_debt::Debt::require_absent_at(tr, &pending).await?;
         None
     };
-    Ok((pending, issue, proof))
+    Ok((pending, issue, proof, metadata))
 }
 
 pub(super) struct PublicationWitness<'a, 'device> {
@@ -189,7 +192,7 @@ impl PublicationWitness<'_, '_> {
     ) -> Result<()> {
         self.check()?;
         let first = original.plan().members()[0].intent();
-        let (fresh, _, saved) = pending_at(
+        let (fresh, _, saved, _) = pending_at(
             tr,
             first.namespace,
             first.volume_id,
@@ -292,7 +295,7 @@ impl ManagedCatalog {
                 .await
                 .map_err(tape);
         }
-        let (pending, issue, registered) =
+        let (pending, issue, registered, metadata) =
             pending_at(&tr, namespace, volume, group, route, epoch, key)
                 .await
                 .map_err(tape)?;
@@ -301,13 +304,15 @@ impl ManagedCatalog {
         let mut mounted = LtfsVolume::mount_for_deferred_recovery(&transport, key)?;
         let base = mounted.index().clone();
         let time = issue_time(&pending, &issue).map_err(tape)?;
-        let mut end = mounted.restore_unregistered_mixed_body(
+        let attributes = metadata.attributes(pending.plan()).map_err(tape)?;
+        let mut end = mounted.restore_unregistered_shared_body(
             pending.plan(),
             pending.proof(),
             &base,
             time,
             pending.plan().start_block(),
             &[],
+            &attributes,
         )?;
         let proof = if let Some(proof) = registered {
             let actual =
@@ -324,7 +329,7 @@ impl ManagedCatalog {
                 .create_trx()
                 .map_err(CatalogError::from)
                 .map_err(tape)?;
-            let (fresh, saved, proof) =
+            let (fresh, saved, proof, _) =
                 pending_at(&tr, namespace, volume, group, route, epoch, key)
                     .await
                     .map_err(tape)?;
@@ -343,14 +348,14 @@ impl ManagedCatalog {
             let debt =
                 deferred_debt::Debt::capture(&pending, &proof, &base, mounted.staged_index())
                     .map_err(tape)?;
-            debt.require_mixed_issue_time(time).map_err(tape)?;
+            debt.require_metadata(time, &attributes).map_err(tape)?;
             proof.debt = debt.fingerprint();
             let tr = self
                 .db
                 .create_trx()
                 .map_err(CatalogError::from)
                 .map_err(tape)?;
-            let (fresh, saved, registered) =
+            let (fresh, saved, registered, _) =
                 pending_at(&tr, namespace, volume, group, route, epoch, key)
                     .await
                     .map_err(tape)?;

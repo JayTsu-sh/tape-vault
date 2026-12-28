@@ -5829,7 +5829,13 @@ impl<'a> LtfsVolume<'a> {
                 execution,
                 guarded_handle,
             };
-            self.write_verified_shared_body(packed, witness, None, Self::persist_shared_body_append)
+            self.write_verified_shared_body(
+                packed,
+                witness,
+                None,
+                &[],
+                Self::persist_shared_body_append,
+            )
         })();
         if let Err(error) = &result {
             self.freeze_after_commit_failure("shared_records", error);
@@ -5863,10 +5869,14 @@ impl<'a> LtfsVolume<'a> {
         packed: &crate::managed_catalog::shared_records::PackedSharedRecords,
         mut witness: SharedBodyEnd,
         metadata: Option<&FileMetadata>,
+        member_metadata: &[Option<FileMetadata>],
         persist: fn(&mut Self, &mut SharedBodyEnd) -> Result<()>,
     ) -> Result<SharedBodyEnd> {
         let plan = packed.plan();
-        for member in plan.members() {
+        if !member_metadata.is_empty() && member_metadata.len() != plan.members().len() {
+            return Err(TapeError::ReadIntegrity("共享原成员属性数量不同"));
+        }
+        for (ordinal, member) in plan.members().iter().enumerate() {
             let path = member
                 .intent()
                 .ltfs_path()
@@ -5884,7 +5894,10 @@ impl<'a> LtfsVolume<'a> {
                 member.extents().to_vec(),
                 bytes.len() as u64,
                 &[],
-                metadata,
+                member_metadata
+                    .get(ordinal)
+                    .and_then(Option::as_ref)
+                    .or(metadata),
                 Some(md5),
                 Some(sha),
             )?;
@@ -5967,6 +5980,7 @@ impl<'a> LtfsVolume<'a> {
         issued: crate::managed_catalog::shared_records::IssuedSharedRecords<'_>,
         guard: &DeferredSharedIssueGuard<'_>,
         time: &str,
+        member_metadata: &[Option<FileMetadata>],
         reuse_clean_baseline: bool,
     ) -> Result<SharedBodyEnd> {
         use crate::managed_catalog::ActiveIndexIdentity;
@@ -6035,6 +6049,7 @@ impl<'a> LtfsVolume<'a> {
                 packed,
                 witness,
                 Some(&Self::mixed_issue_metadata(time)?),
+                member_metadata,
                 Self::persist_shared_body_append,
             )
         })();
@@ -6100,6 +6115,7 @@ impl<'a> LtfsVolume<'a> {
             packed,
             witness,
             Some(&Self::mixed_issue_metadata(time)?),
+            &[],
             Self::persist_verified_shared_body,
         )
     }
@@ -6386,6 +6402,23 @@ impl<'a> LtfsVolume<'a> {
         start: u64,
         ordinary: &[(Extent, [u8; 32])],
     ) -> Result<SharedBodyEnd> {
+        self.restore_unregistered_shared_body(plan, proof, prior, time, start, ordinary, &[])
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) fn restore_unregistered_shared_body(
+        &mut self,
+        plan: &crate::managed_catalog::shared_records::SharedRecordPlan,
+        proof: &crate::managed_catalog::shared_records::SharedRecordProof,
+        prior: &LtfsIndex,
+        time: &str,
+        start: u64,
+        ordinary: &[(Extent, [u8; 32])],
+        member_metadata: &[Option<FileMetadata>],
+    ) -> Result<SharedBodyEnd> {
+        if !member_metadata.is_empty() && member_metadata.len() != plan.members().len() {
+            return Err(TapeError::ReadIntegrity("共享恢复原属性数量不同"));
+        }
         let physical = crate::managed_catalog::ActiveIndexIdentity::from(
             self.verified_deferred_recovery_index_construct()?,
         );
@@ -6434,7 +6467,7 @@ impl<'a> LtfsVolume<'a> {
             return Err(TapeError::ReadIntegrity("混合共享恢复原成员摘要缺失"));
         }
         self.working = prior.clone();
-        for (member, (md5, sha)) in plan.members().iter().zip(hashes) {
+        for (ordinal, (member, (md5, sha))) in plan.members().iter().zip(hashes).enumerate() {
             let path = member
                 .intent()
                 .ltfs_path()
@@ -6452,7 +6485,10 @@ impl<'a> LtfsVolume<'a> {
                 member.extents().to_vec(),
                 member.intent().expected_size,
                 &[],
-                Some(&metadata),
+                member_metadata
+                    .get(ordinal)
+                    .and_then(Option::as_ref)
+                    .or(Some(&metadata)),
                 Some(md5),
                 Some(sha),
             )?;

@@ -935,6 +935,22 @@ async fn appendable_at(
     volume: Uuid,
     pool: &PoolRecord,
 ) -> Result<Option<String>> {
+    let Some(barcode) = appendable_media_at(tr, ns, serial, volume, pool).await? else {
+        return Ok(None);
+    };
+    if !file_slot_available_at(tr, ns, serial, volume, pool).await? {
+        return Ok(None);
+    }
+    Ok(Some(barcode))
+}
+
+async fn appendable_media_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    volume: Uuid,
+    pool: &PoolRecord,
+) -> Result<Option<String>> {
     let Some(placement) = control::verified_placement(tr, volume)
         .await?
         .filter(|p| p.namespace == ns && p.library_serial == serial && p.pool_id == pool.id)
@@ -963,12 +979,21 @@ async fn appendable_at(
             _ => Err(error),
         };
     }
-    match reservation::occupied_file_count_at(tr, ns, serial, volume).await {
-        Ok(count) if count < pool.file_limit => {}
-        Ok(_) | Err(CatalogError::Incomplete | CatalogError::PoolBusy) => return Ok(None),
-        Err(error) => return Err(error),
-    }
     Ok(Some(placement.barcode))
+}
+
+async fn file_slot_available_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    volume: Uuid,
+    pool: &PoolRecord,
+) -> Result<bool> {
+    match reservation::occupied_file_count_at(tr, ns, serial, volume).await {
+        Ok(count) => Ok(count < pool.file_limit),
+        Err(CatalogError::Incomplete | CatalogError::PoolBusy) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) async fn excluded_write_volumes(
@@ -1263,7 +1288,7 @@ impl ManagedCatalog {
                 _ => Err(error),
             };
         }
-        let Some(barcode) = appendable_at(&tr, ns, serial, volume, pool).await? else {
+        let Some(barcode) = appendable_media_at(&tr, ns, serial, volume, pool).await? else {
             return Ok(None);
         };
         let (_, current) = active_volume::observed_at(&tr, serial, volume).await?;
@@ -1271,13 +1296,80 @@ impl ManagedCatalog {
             .generation
             .checked_add(1)
             .ok_or(CatalogError::Corrupt("卷代次溢出"))?;
-        let pending = !reservation::volume_reservations_empty(&tr, volume, next).await?
-            || !reservation::volume_reservations_empty(&tr, volume, current.generation).await?;
+        let pending_next = !reservation::volume_reservations_empty(&tr, volume, next).await?;
+        let pending_current =
+            !reservation::volume_reservations_empty(&tr, volume, current.generation).await?;
+        let pending = pending_next || pending_current;
         let writer = writer_at(&tr, ns, volume).await?;
         if writer.as_ref().is_some_and(|writer| {
             writer.drive != drive || writer.claim != claim || writer.recovering
         }) {
             return Ok(None);
+        }
+        // A reservation at the already-observed generation is not a current
+        // append attempt. It must be settled by its original recovery path.
+        if pending_current {
+            return Ok(None);
+        }
+        let group_remaining = if pending_next {
+            let Some(writer) = writer.as_ref() else {
+                return Ok(None);
+            };
+            if writer
+                .space
+                .as_ref()
+                .is_none_or(|space| space.generation != next)
+            {
+                return Ok(None);
+            }
+            match reservation::pending_frontier_queueable_at(
+                &tr,
+                serial,
+                route,
+                writer.epoch,
+                current,
+                claim.reservation(),
+            )
+            .await
+            {
+                Ok(Some(bytes)) => Some(bytes),
+                Ok(None) => return Ok(None),
+                Err(error)
+                    if matches!(
+                        error.domain(),
+                        CatalogError::Incomplete
+                            | CatalogError::PoolBusy
+                            | CatalogError::OwnerFenced
+                            | CatalogError::Corrupt(_)
+                            | CatalogError::Invalid(_)
+                    ) =>
+                {
+                    log::debug!("写驱原正文暂不可继续 {}: {error}", volume);
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        match file_slot_available_at(&tr, ns, serial, volume, pool).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(error)
+                if pending
+                    && matches!(
+                        error.domain(),
+                        CatalogError::Incomplete
+                            | CatalogError::PoolBusy
+                            | CatalogError::OwnerFenced
+                            | CatalogError::Corrupt(_)
+                            | CatalogError::Invalid(_)
+                    ) =>
+            {
+                log::debug!("写驱原正文占用暂不可继续 {}: {error}", volume);
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
         }
         let remaining = match writer.as_ref().and_then(|writer| writer.space.as_ref()) {
             Some(space) => Some(space.remaining),
@@ -1286,6 +1378,13 @@ impl ManagedCatalog {
         if !capacity_fits(remaining, 0) {
             return Ok(None);
         }
+        // Expose the smaller routing allowance without changing the durable
+        // tape capacity used by recall/rotation. A group ceiling never makes
+        // a tape physically full or forces a checkpoint.
+        let remaining = match group_remaining {
+            Some(group) => Some(remaining.map_or(group, |media| group.min(media))),
+            None => remaining,
+        };
         Ok(Some(LoadedWriteCandidate {
             owner,
             barcode,
