@@ -164,6 +164,27 @@ impl Debt {
         })
     }
 
+    pub(super) fn require_mixed_issue_time(&self, time: &str) -> Result<()> {
+        for raw in &self.members {
+            let member: Member = serde_json::from_slice(raw).map_err(|_| corrupt())?;
+            let meta = &member.node.meta;
+            if meta.readonly
+                || [
+                    &meta.creation_time,
+                    &meta.change_time,
+                    &meta.modify_time,
+                    &meta.access_time,
+                    &meta.backup_time,
+                ]
+                .iter()
+                .any(|value| value.as_str() != time)
+            {
+                return Err(corrupt());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn fingerprint(&self) -> [u8; 32] {
         Sha256::digest(&self.manifest).into()
     }

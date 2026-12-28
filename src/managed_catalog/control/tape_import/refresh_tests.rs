@@ -2553,6 +2553,24 @@ fn mixed_unregistered_partial_body_refuses_cold_publication() {
 }
 
 #[test]
+#[ignore = "隔离 FDB；混合正文屏障已执行但登记结果缺失接管"]
+fn mixed_complete_unregistered_body_recovers_after_barrier_witness_loss() {
+    run_body_fixture(BodyCase::MixedWrite(23));
+}
+
+#[test]
+#[ignore = "隔离 FDB；混合正文完整但原屏障失败接管"]
+fn mixed_complete_unregistered_body_recovers_after_failed_barrier() {
+    run_body_fixture(BodyCase::MixedWrite(24));
+}
+
+#[test]
+#[ignore = "隔离 FDB；混合正文已屏障但原登记未执行接管"]
+fn mixed_complete_unregistered_body_recovers_after_registration_loss() {
+    run_body_fixture(BodyCase::MixedWrite(25));
+}
+
+#[test]
 #[ignore = "隔离 FDB；混合共同检查点原正文严格读回"]
 fn mixed_common_cold_prepares_both_original_groups() {
     run_body_fixture(BodyCase::MixedWrite(9));
@@ -11518,6 +11536,11 @@ async fn run_body_execution(case: BodyCase) {
                                 remaining: 1,
                             });
                         }
+                        if matches!(fault,23|24) {
+                            device.inject(Fault { opcode:opcode::WRITE_FILEMARKS_6,
+                                action:if fault==23 {FaultAction::InvalidateMediumEvidence} else {FaultAction::HostError(3)},
+                                after:0,remaining:1 });
+                        }
                         let writer_key = [PREFIX, b"drive-write-owner/1/", namespace.as_bytes(), volume_id.as_bytes()].concat();
                         let tr = c.db.create_trx().unwrap();
                         let saved_writer = tr.get(&writer_key, false).await.unwrap().unwrap().to_vec();
@@ -11554,6 +11577,11 @@ async fn run_body_execution(case: BodyCase) {
                                     c.record_write_isolation(&serial, route, &owner, Some(epoch), Uuid::new_v4(), crate::managed_catalog::WriteFault::Volume, &error, None).await.map_err(catalog)?;
                                 }
                                 Ok(())
+                            }, async {
+                                if fault == 25 {
+                                    return Err(crate::error::TapeError::Catalog("fixture lost before body registration".into()));
+                                }
+                                Ok(())
                             }, || {
                                 if fault == 7 {
                                     return Err(crate::error::TapeError::Catalog("fixture lost body proof reply".into()));
@@ -11569,6 +11597,144 @@ async fn run_body_execution(case: BodyCase) {
                             assert!(tr.get(&writer_key, false).await.unwrap().is_none());
                             tr.set(&writer_key, &saved_writer);
                             tr.commit().await.unwrap();
+                        }
+                        if matches!(fault,23|24|25) {
+                            assert!(result.is_err());
+                            assert_eq!(device.command_log()[before..].iter().filter(|&&op|op==opcode::WRITE_6).count(),2);
+                            assert_eq!(device.command_log()[before..].iter().filter(|&&op|op==opcode::WRITE_FILEMARKS_6).count(),1);
+                            let group=packed.plan().group();
+                            let phase=|name: &[u8]| [PREFIX,b"shared-deferred/1/",name,namespace.as_bytes(),volume_id.as_bytes(),group.as_bytes()].concat();
+                            let tr=c.db.create_trx().unwrap();
+                            let issue=tr.get(&phase(b"issued/"),false).await.unwrap().unwrap().to_vec();
+                            assert!(tr.get(&phase(b"body/"),false).await.unwrap().is_none());
+                            assert!(tr.get(&phase(b"debt/"),false).await.unwrap().is_none());
+                            drop(tr);
+                            let staged=volume.staged_index().clone();
+                            let actual=library.cartridge(barcode).unwrap();
+                            assert_eq!(actual.partitions[1].objects.len(),old_tape.partitions[1].objects.len()+2);
+                            assert_eq!(actual.partitions[1].flushed,if fault!=24 {actual.partitions[1].objects.len()} else {old_tape.partitions[1].flushed});
+                            drop(volume);
+                            owner.claim.round+=1;
+                            let tr=c.db.create_trx().unwrap();
+                            store(&tr,&owner_key(namespace,&serial,&drive),Record {claim:owner.claim, phase:Phase::Reading {volume:volume_id}, densities:crate::tape::recall_density(0x5e),write_densities:crate::tape::recall_density(0x5e),write_after_unix_ms:None,recall_mount:None,identity_wait:false}).unwrap();
+                            tr.commit().await.unwrap();
+                            let key=owner.claim.reservation();
+                            device.fixture_set_execution_guard(None);
+                            let successor=library.drive_as(0,23);
+                            successor.fixture_set_execution_guard(Some((owner.claim.round,43)));
+                            assert!(matches!(crate::scsi::reservation::fence_expected(&successor,key,Some(reservation)).unwrap(),crate::scsi::reservation::FenceOutcome::Fenced {..}));
+                            let next=c.bind_volume_writer(&serial,route,&owner).await.unwrap();
+                            let reopened=ManagedCatalog::open(Some(&cluster)).unwrap();
+                            if fault==23 {
+                                let tr=c.db.create_trx().unwrap();
+                                tr.set(&phase(b"debt/"),b"orphan debt");
+                                tr.commit().await.unwrap();
+                                let commands=successor.command_log();
+                                assert!(Box::pin(reopened.recover_unregistered_mixed_shared_group(namespace,volume_id,group,route,next,key,&successor)).await.is_err());
+                                assert_eq!(successor.command_log(),commands);
+                                let tr=c.db.create_trx().unwrap();
+                                tr.clear(&phase(b"debt/"));
+                                let mut changed=issue.clone();
+                                changed[100]^=1;
+                                tr.set(&phase(b"issued/"),&changed);
+                                tr.commit().await.unwrap();
+                                assert!(Box::pin(reopened.recover_unregistered_mixed_shared_group(namespace,volume_id,group,route,next,key,&successor)).await.is_err());
+                                assert_eq!(successor.command_log(),commands);
+                                let tr=c.db.create_trx().unwrap();
+                                tr.set(&phase(b"issued/"),&issue);
+                                tr.commit().await.unwrap();
+                                for block in [initial_body_start,packed.plan().start_block(),packed.plan().end_block()-1] {
+                                    assert!(library.with_cartridge_mut(barcode,|cart| {
+                                        let LogicalObject::Record(bytes)=&mut cart.partitions[1].objects[block as usize] else {panic!("原正文")};
+                                        let offset=if block==packed.plan().end_block()-1 {bytes.len()-1} else {0};
+                                        bytes[offset]^=1;
+                                    }));
+                                    let before=successor.command_log().len();
+                                    assert!(Box::pin(reopened.recover_unregistered_mixed_shared_group(namespace,volume_id,group,route,next,key,&successor)).await.is_err());
+                                    assert!(!successor.command_log()[before..].iter().any(|op|matches!(*op,opcode::WRITE_6|opcode::WRITE_FILEMARKS_6|opcode::WRITE_ATTRIBUTE)));
+                                    assert!(library.with_cartridge_mut(barcode,|cart| {
+                                        let LogicalObject::Record(bytes)=&mut cart.partitions[1].objects[block as usize] else {panic!("原正文")};
+                                        let offset=if block==packed.plan().end_block()-1 {bytes.len()-1} else {0};
+                                        bytes[offset]^=1;
+                                    }));
+                                }
+                                assert!(library.with_cartridge_mut(barcode,|cart|{cart.partitions[1].objects.pop();}));
+                                let before=successor.command_log().len();
+                                assert!(Box::pin(reopened.recover_unregistered_mixed_shared_group(namespace,volume_id,group,route,next,key,&successor)).await.is_err());
+                                assert!(!successor.command_log()[before..].iter().any(|op|matches!(*op,opcode::WRITE_6|opcode::WRITE_FILEMARKS_6|opcode::WRITE_ATTRIBUTE)));
+                                assert!(library.with_cartridge_mut(barcode,|cart|cart.partitions[1].objects.push(actual.partitions[1].objects.last().unwrap().clone())));
+                                let tr=c.db.create_trx().unwrap();
+                                let current_writer=tr.get(&writer_key,false).await.unwrap().unwrap().to_vec();
+                                drop(tr);
+                                let before=successor.command_log().len();
+                                assert!(Box::pin(reopened.fixture_recover_unregistered_mixed_with_hooks(namespace,volume_id,group,route,next,key,&successor,async {
+                                    let tr=c.db.create_trx().unwrap();tr.clear(&writer_key);tr.commit().await.unwrap();Ok(())
+                                },async {Ok(())},||Ok(()))).await.is_err());
+                                assert!(!successor.command_log()[before..].iter().any(|op|matches!(*op,opcode::WRITE_6|opcode::WRITE_FILEMARKS_6|opcode::WRITE_ATTRIBUTE)));
+                                let tr=c.db.create_trx().unwrap();tr.set(&writer_key,&current_writer);tr.commit().await.unwrap();
+                                let before=successor.command_log().len();
+                                assert!(Box::pin(reopened.fixture_recover_unregistered_mixed_with_hooks(namespace,volume_id,group,route,next,key,&successor,async {
+                                    successor.fixture_set_execution_guard(None);Ok(())
+                                },async {Ok(())},||Ok(()))).await.is_err());
+                                assert!(!successor.command_log()[before..].iter().any(|op|matches!(*op,opcode::WRITE_6|opcode::WRITE_FILEMARKS_6|opcode::WRITE_ATTRIBUTE)));
+                                successor.fixture_set_execution_guard(Some((owner.claim.round,43)));
+                                successor.inject(Fault {opcode:opcode::WRITE_FILEMARKS_6,action:FaultAction::GoodShort(0),after:0,remaining:1});
+                                let before=successor.command_log().len();
+                                assert!(Box::pin(reopened.recover_unregistered_mixed_shared_group(namespace,volume_id,group,route,next,key,&successor)).await.is_err());
+                                assert_eq!(successor.command_log()[before..].iter().filter(|&&op|op==opcode::WRITE_FILEMARKS_6).count(),1);
+                                let tr=c.db.create_trx().unwrap();
+                                assert!(tr.get(&phase(b"body/"),false).await.unwrap().is_none());
+                                drop(tr);
+                                let before=successor.command_log().len();
+                                assert!(Box::pin(reopened.fixture_recover_unregistered_mixed_with_hooks(namespace,volume_id,group,route,next,key,&successor,async {Ok(())},async {
+                                    let tr=c.db.create_trx().unwrap();tr.clear(&writer_key);tr.commit().await.unwrap();Ok(())
+                                },||Ok(()))).await.is_err());
+                                assert_eq!(successor.command_log()[before..].iter().filter(|&&op|op==opcode::WRITE_FILEMARKS_6).count(),1);
+                                let tr=c.db.create_trx().unwrap();
+                                assert!(tr.get(&phase(b"body/"),false).await.unwrap().is_none());
+                                assert!(tr.get(&phase(b"debt/"),false).await.unwrap().is_none());
+                                assert!(tr.get(&phase(b"published/"),false).await.unwrap().is_none());
+                                tr.set(&writer_key,&current_writer);tr.commit().await.unwrap();
+                                for member in &shared {
+                                    assert!(c.active_upload_result(&member.request(),route).await.unwrap().is_none());
+                                    assert_eq!(c.active_file_attempt(&member.request(),route).await.unwrap(),Some(member.clone()));
+                                }
+                            }
+                            let before_recovery=successor.command_log().len();
+                            if fault==23 {
+                                assert!(Box::pin(reopened.fixture_recover_unregistered_mixed_with_hooks(namespace,volume_id,group,route,next,key,&successor,async {Ok(())},async {Ok(())},||Err(crate::error::TapeError::Catalog("fixture lost registration commit reply".into())))).await.is_err());
+                                let tr=c.db.create_trx().unwrap();
+                                assert!(tr.get(&phase(b"body/"),false).await.unwrap().is_some());
+                                assert!(tr.get(&phase(b"debt/"),false).await.unwrap().is_some());
+                                assert!(tr.get(&phase(b"published/"),false).await.unwrap().is_none());
+                            }
+                            assert_eq!(Box::pin(reopened.recover_unregistered_mixed_shared_group(namespace,volume_id,group,route,next,key,&successor)).await.unwrap(),vec![PublishOutcome::Applied(1);shared.len()]);
+                            let commands=successor.command_log();
+                            assert!(!commands[before_recovery..].iter().any(|op|matches!(*op,opcode::WRITE_6|opcode::WRITE_ATTRIBUTE)));
+                            assert_eq!(commands[before_recovery..].iter().filter(|&&op|op==opcode::WRITE_FILEMARKS_6).count(),1);
+                            let cart=library.cartridge(barcode).unwrap();
+                            assert!(cart.partitions[1].objects==actual.partitions[1].objects);
+                            assert_eq!(cart.partitions[1].flushed,cart.partitions[1].objects.len());
+                            let tr=c.db.create_trx().unwrap();
+                            assert_eq!(tr.get(&phase(b"issued/"),false).await.unwrap().unwrap().as_ref(),issue.as_slice());
+                            assert!(tr.get(&phase(b"body/"),false).await.unwrap().is_some());
+                            assert!(tr.get(&phase(b"published/"),false).await.unwrap().is_some());
+                            drop(tr);
+                            let commands=successor.command_log();
+                            assert_eq!(Box::pin(reopened.recover_unregistered_mixed_shared_group(namespace,volume_id,group,route,next,key,&successor)).await.unwrap(),vec![PublishOutcome::AlreadyApplied(1);shared.len()]);
+                            assert_eq!(successor.command_log(),commands);
+                            assert_eq!(Box::pin(reopened.checkpoint_mixed_group(&packed,route,next,key,&successor)).await.unwrap().generation,base.generation+1);
+                            let mounted=LtfsVolume::mount(&successor).unwrap();
+                            for (member,expected) in intents.iter().zip(&sources).chain(shared.iter().zip(&bodies)) {
+                                let path=member.ltfs_path().unwrap();
+                                let mut bytes=Vec::new();
+                                mounted.read_file_to_writer(&path,&mut bytes).unwrap();
+                                assert_eq!(&bytes,expected);
+                                assert_eq!(mounted.index().find_file(&path),staged.find_file(&path));
+                                assert_eq!(reopened.active_upload_result(&member.request(),route).await.unwrap(),Some(PublishOutcome::AlreadyApplied(1)));
+                            }
+                            std::fs::remove_dir_all(root).unwrap();
+                            return;
                         }
                         if !matches!(fault, 0 | 7..=21) {
                             device.fixture_set_execution_guard(original_guard);
@@ -11623,6 +11789,9 @@ async fn run_body_execution(case: BodyCase) {
                                 let commands=successor.command_log();
                                 assert!(Box::pin(c.recover_registered_mixed_shared_group(namespace,volume_id,packed.plan().group(),route,next,key,&successor)).await.is_err());
                                 assert_eq!(successor.command_log(),commands);
+                                let before=successor.command_log().len();
+                                assert!(Box::pin(c.recover_unregistered_mixed_shared_group(namespace,volume_id,packed.plan().group(),route,next,key,&successor)).await.is_err());
+                                assert!(!successor.command_log()[before..].iter().any(|op|matches!(*op,opcode::WRITE_6|opcode::WRITE_FILEMARKS_6|opcode::WRITE_ATTRIBUTE)));
                                 for intent in intents.iter().chain(&shared) {
                                     assert_eq!(c.active_file_attempt(&intent.request(),route).await.unwrap(),Some(intent.clone()));
                                 }
@@ -11633,15 +11802,22 @@ async fn run_body_execution(case: BodyCase) {
                                     assert_eq!(c.active_upload_result(&intent.request(),route).await.unwrap(),Some(PublishOutcome::AlreadyApplied(1)));
                                 }
                                 assert!(library.cartridge(barcode).unwrap().partitions[1].objects==actual.partitions[1].objects);
-                                // A subsequent reset may discard the unflushed
-                                // prefix. Neither physical outcome is registration.
+                                // Positioning/read during cold inspection can
+                                // flush an otherwise buffered record. A reset
+                                // preserves only the simulator's actual flushed
+                                // prefix; neither outcome is full registration.
+                                let flushed=library.cartridge(barcode).unwrap().partitions[1].flushed;
                                 library.reset_drive(0);
                                 fence(&successor,key).unwrap();
                                 let reset=library.cartridge(barcode).unwrap();
-                                assert_eq!(reset.partitions[1].objects.len(),old_tape.partitions[1].objects.len());
+                                assert_eq!(reset.partitions[1].objects.len(),flushed);
+                                assert!(flushed<packed.plan().end_block() as usize);
                                 let commands=successor.command_log();
                                 assert!(Box::pin(c.recover_registered_mixed_shared_group(namespace,volume_id,packed.plan().group(),route,next,key,&successor)).await.is_err());
                                 assert_eq!(successor.command_log(),commands);
+                                let before=successor.command_log().len();
+                                assert!(Box::pin(c.recover_unregistered_mixed_shared_group(namespace,volume_id,packed.plan().group(),route,next,key,&successor)).await.is_err());
+                                assert!(!successor.command_log()[before..].iter().any(|op|matches!(*op,opcode::WRITE_6|opcode::WRITE_FILEMARKS_6|opcode::WRITE_ATTRIBUTE)));
                                 assert!(library.cartridge(barcode).unwrap().partitions[1].objects==reset.partitions[1].objects);
                             }
                             std::fs::remove_dir_all(root).unwrap();

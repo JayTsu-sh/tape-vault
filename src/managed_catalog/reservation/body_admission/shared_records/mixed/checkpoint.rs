@@ -452,22 +452,14 @@ async fn historical_inner(
         .get(&shared.phase_key(b"issued/"), false)
         .await?
         .ok_or_else(corrupt)?;
-    if issue.len() != 132
-        || issue[68..100] == [0; 32]
-        || mixed_issue_value(
-            &mixed,
-            &envelope,
-            issue[68..100].try_into().expect("issue length"),
-        ) != issue.as_ref()
-    {
-        return Err(corrupt());
-    }
+    let time = mixed_issue_time(&mixed, &envelope, &issue)?;
     let raw = tr
         .get(&shared.phase_key(b"body/"), false)
         .await?
         .ok_or_else(corrupt)?;
     let proof = DeferredSharedBodyProof::decode(shared, &issue, &raw)?;
     let debt = deferred_debt::Debt::load_at(tr, shared, &proof).await?;
+    debt.require_mixed_issue_time(time)?;
     if debt.base_view()? != mixed.ordinary.published.after_view() {
         return Err(corrupt());
     }

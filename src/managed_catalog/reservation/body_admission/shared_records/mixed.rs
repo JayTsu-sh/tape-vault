@@ -655,20 +655,27 @@ impl ManagedCatalog {
 pub(crate) struct IssuedMixedSharedRecords<'a> {
     prior: &'a PublishedDeferredGroup,
     packed: &'a PackedSharedRecords,
+    time: &'a str,
 }
 
 impl<'a> IssuedMixedSharedRecords<'a> {
-    pub(crate) fn parts(self) -> (&'a PublishedDeferredGroup, &'a PackedSharedRecords) {
-        (self.prior, self.packed)
+    pub(crate) fn parts(self) -> (&'a PublishedDeferredGroup, &'a PackedSharedRecords, &'a str) {
+        (self.prior, self.packed, self.time)
     }
 }
 
-fn mixed_issue_value(reservation: &MixedReservation, envelope: &[u8], guard: [u8; 32]) -> Vec<u8> {
+fn mixed_issue_value(
+    reservation: &MixedReservation,
+    envelope: &[u8],
+    guard: [u8; 32],
+    time: &str,
+) -> Vec<u8> {
     let mut raw = [
         b"SDI2".as_slice(),
         &reservation.shared.fingerprint(),
         Sha256::digest(envelope).as_slice(),
         &guard,
+        time.as_bytes(),
     ]
     .concat();
     let seal = Sha256::new()
@@ -678,6 +685,36 @@ fn mixed_issue_value(reservation: &MixedReservation, envelope: &[u8], guard: [u8
         .finalize();
     raw.extend_from_slice(&seal);
     raw
+}
+
+/// The original creation time is part of the one-shot issue, so cold
+/// reconstruction does not invent new file attributes after lost registration.
+fn mixed_issue_time<'a>(
+    reservation: &MixedReservation,
+    envelope: &[u8],
+    issue: &'a [u8],
+) -> Result<&'a str> {
+    let corrupt = || CatalogError::Corrupt("混合共享原发令证明不同");
+    if issue.len() != 162 || issue[68..100] == [0; 32] {
+        return Err(corrupt());
+    }
+    let time = std::str::from_utf8(&issue[100..130]).map_err(|_| corrupt())?;
+    crate::ltfs::index::MetadataChange {
+        modify_time: Some(time.to_owned()),
+        ..Default::default()
+    }
+    .validate()
+    .map_err(|_| corrupt())?;
+    if mixed_issue_value(
+        reservation,
+        envelope,
+        issue[68..100].try_into().expect("issue length"),
+        time,
+    ) != issue
+    {
+        return Err(corrupt());
+    }
+    Ok(time)
 }
 
 async fn require_mixed_issued_at(
@@ -707,19 +744,7 @@ async fn require_sealed_mixed_issue_at(
         .get(&shared.phase_key(b"issued/"), false)
         .await?
         .ok_or(CatalogError::Incomplete)?;
-    if issued.len() != 132
-        || issued[68..100] == [0; 32]
-        || issued.as_ref()
-            != mixed_issue_value(
-                reservation,
-                &envelope,
-                issued[68..100]
-                    .try_into()
-                    .expect("checked mixed issue length"),
-            )
-    {
-        return Err(CatalogError::Corrupt("混合共享原发令证明不同"));
-    }
+    mixed_issue_time(reservation, &envelope, &issued)?;
     Ok(issued.to_vec())
 }
 
@@ -730,8 +755,15 @@ impl ManagedCatalog {
         prior: &PublishedDeferredGroup,
         packed: &PackedSharedRecords,
     ) -> TapeResult<DeferredSharedBodyProof> {
-        self.fixture_append_mixed_with_hooks(volume, prior, packed, async { Ok(()) }, || Ok(()))
-            .await
+        self.fixture_append_mixed_with_hooks(
+            volume,
+            prior,
+            packed,
+            async { Ok(()) },
+            async { Ok(()) },
+            || Ok(()),
+        )
+        .await
     }
 
     pub(crate) async fn fixture_append_mixed_with_hooks(
@@ -740,6 +772,7 @@ impl ManagedCatalog {
         prior: &PublishedDeferredGroup,
         packed: &PackedSharedRecords,
         after_issue: impl std::future::Future<Output = TapeResult<()>>,
+        after_persist: impl std::future::Future<Output = TapeResult<()>>,
         after_registration: impl FnOnce() -> TapeResult<()>,
     ) -> TapeResult<DeferredSharedBodyProof> {
         let catalog = |error: CatalogError| TapeError::Catalog(error.to_string());
@@ -786,7 +819,12 @@ impl ManagedCatalog {
                 {
                     return Err(catalog(CatalogError::PoolBusy));
                 }
-                let issue = mixed_issue_value(&original, &envelope, guard.fingerprint());
+                let issue = mixed_issue_value(
+                    &original,
+                    &envelope,
+                    guard.fingerprint(),
+                    &crate::ltfs::label::ltfs_time_now(),
+                );
                 guard.check()?;
                 tr.set(&issue_key, &issue);
                 tr.commit()
@@ -831,8 +869,16 @@ impl ManagedCatalog {
                     .map_err(catalog)?;
                 guard.check()?;
             }
-            let mut end = volume
-                .append_mixed_shared_records(IssuedMixedSharedRecords { prior, packed }, &guard)?;
+            let time = std::str::from_utf8(&issue[100..130]).expect("validated issue time");
+            let mut end = volume.append_mixed_shared_records(
+                IssuedMixedSharedRecords {
+                    prior,
+                    packed,
+                    time,
+                },
+                &guard,
+            )?;
+            after_persist.await?;
             let tr = self
                 .db
                 .create_trx()
@@ -867,6 +913,7 @@ impl ManagedCatalog {
             };
             let debt = deferred_debt::Debt::capture(&pending, &proof, &base, volume.staged_index())
                 .map_err(catalog)?;
+            debt.require_mixed_issue_time(time).map_err(catalog)?;
             proof.debt = debt.fingerprint();
             debt.store_at(&tr, &pending).await.map_err(catalog)?;
             tr.set(&body_key, &proof.encode());
@@ -903,6 +950,9 @@ impl ManagedCatalog {
         };
         let proof = DeferredSharedBodyProof::decode(shared, &issue, &raw)?;
         let debt = deferred_debt::Debt::load_at(&tr, shared, &proof).await?;
+        debt.require_mixed_issue_time(
+            std::str::from_utf8(&issue[100..130]).expect("validated issue time"),
+        )?;
         if debt.base_view()? != original.ordinary.published.after_view() {
             return Err(CatalogError::Corrupt("混合共享目录原前沿不同"));
         }
@@ -1061,6 +1111,9 @@ async fn load_group_inner(
         .ok_or(CatalogError::Incomplete)?;
     let proof = DeferredSharedBodyProof::decode(shared, &issue, &raw)?;
     let debt = deferred_debt::Debt::load_at(tr, shared, &proof).await?;
+    debt.require_mixed_issue_time(
+        std::str::from_utf8(&issue[100..130]).expect("validated issue time"),
+    )?;
     if debt.base_view()? != mixed.ordinary.published.after_view() {
         return Err(CatalogError::Corrupt("混合共享目录原前沿不同"));
     }
@@ -1252,7 +1305,7 @@ impl ManagedCatalog {
     }
 }
 
-async fn registered_source_at(
+async fn unpublished_source_at(
     tr: &Transaction,
     namespace: Uuid,
     volume: Uuid,
@@ -1260,7 +1313,7 @@ async fn registered_source_at(
     route: ActiveLibraryRoute,
     epoch: u64,
     key: crate::scsi::reservation::ReservationKey,
-) -> Result<(MixedReservation, deferred_publish::Group, [u8; 32])> {
+) -> Result<(MixedReservation, Vec<u8>)> {
     let mixed = discover_at(tr, namespace, volume, false)
         .await?
         .ok_or(CatalogError::Incomplete)?;
@@ -1272,7 +1325,7 @@ async fn registered_source_at(
         return Err(CatalogError::PoolBusy);
     }
     require_cold_scope_at(tr, &mixed.shared, route, epoch, key).await?;
-    require_mixed_issued_at(tr, &mixed).await?;
+    let issue = require_mixed_issued_at(tr, &mixed).await?;
     control::fs_node_tasks::require_pool_writable_in(
         tr,
         namespace,
@@ -1286,6 +1339,19 @@ async fn registered_source_at(
     for member in mixed.shared.plan().members() {
         require_independent_member_at(tr, member.intent()).await?;
     }
+    Ok((mixed, issue))
+}
+
+async fn registered_source_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    volume: Uuid,
+    group: Uuid,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    key: crate::scsi::reservation::ReservationKey,
+) -> Result<(MixedReservation, deferred_publish::Group, [u8; 32])> {
+    let (mixed, _) = unpublished_source_at(tr, namespace, volume, group, route, epoch, key).await?;
     let loaded = load_group_at(tr, namespace, volume, group)
         .await?
         .ok_or(CatalogError::Incomplete)?;
@@ -1456,6 +1522,233 @@ impl ManagedCatalog {
         };
         witness.check().map_err(tape)?;
         after_body.await?;
+        let result = self
+            .publish_recovered_mixed_shared_group(loaded.pending, &witness)
+            .await
+            .map_err(tape)?;
+        witness.check().map_err(tape)?;
+        Ok(result)
+    }
+}
+
+async fn unregistered_source_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    volume: Uuid,
+    group: Uuid,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    key: crate::scsi::reservation::ReservationKey,
+) -> Result<(MixedReservation, Vec<u8>)> {
+    let (mixed, issue) =
+        unpublished_source_at(tr, namespace, volume, group, route, epoch, key).await?;
+    if tr
+        .get(&mixed.shared.phase_key(b"body/"), false)
+        .await?
+        .is_some()
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    deferred_debt::Debt::require_absent_at(tr, &mixed.shared).await?;
+    Ok((mixed, issue))
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn recover_unregistered_mixed_shared_group(
+        &self,
+        namespace: Uuid,
+        volume: Uuid,
+        group: Uuid,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        key: crate::scsi::reservation::ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+    ) -> TapeResult<Vec<PublishOutcome>> {
+        self.fixture_recover_unregistered_mixed_with_hooks(
+            namespace,
+            volume,
+            group,
+            route,
+            epoch,
+            key,
+            device,
+            async { Ok(()) },
+            async { Ok(()) },
+            || Ok(()),
+        )
+        .await
+    }
+
+    pub(crate) async fn fixture_recover_unregistered_mixed_with_hooks(
+        &self,
+        namespace: Uuid,
+        volume: Uuid,
+        group: Uuid,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        key: crate::scsi::reservation::ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        after_reads: impl std::future::Future<Output = TapeResult<()>>,
+        after_barrier: impl std::future::Future<Output = TapeResult<()>>,
+        after_registration: impl FnOnce() -> TapeResult<()>,
+    ) -> TapeResult<Vec<PublishOutcome>> {
+        let tape = |e: CatalogError| TapeError::Catalog(e.to_string());
+        let tr = self
+            .db
+            .create_trx()
+            .map_err(CatalogError::from)
+            .map_err(tape)?;
+        if tr
+            .get(&shared_phase_key(namespace, volume, group, b"body/"), false)
+            .await
+            .map_err(CatalogError::from)
+            .map_err(tape)?
+            .is_some()
+        {
+            drop(tr);
+            // A registration commit may already have won despite the lost
+            // response. Never rebarrier this verified registered original.
+            return self
+                .recover_registered_mixed_shared_group(
+                    namespace, volume, group, route, epoch, key, device,
+                )
+                .await;
+        }
+        let (original, issue) =
+            unregistered_source_at(&tr, namespace, volume, group, route, epoch, key)
+                .await
+                .map_err(tape)?;
+        drop(tr);
+        let transport = super::deferred_checkpoint::SharedCheckpointTransport::new(device)?;
+        let mut mounted = LtfsVolume::mount_for_deferred_recovery(&transport, key)?;
+        let (prior, bodies, start) = {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+            let (fresh, saved_issue) =
+                unregistered_source_at(&tr, namespace, volume, group, route, epoch, key)
+                    .await
+                    .map_err(tape)?;
+            if saved_issue != issue
+                || fresh.shared.fingerprint() != original.shared.fingerprint()
+                || fresh.ordinary.published != original.ordinary.published
+            {
+                return Err(TapeError::ReadIntegrity("混合恢复原发令来源改变"));
+            }
+            let (base, prior, bodies, end, source, view) = fresh
+                .ordinary
+                .recovery_prefix_at(&tr, &mut mounted)
+                .await?
+                .into_parts();
+            if base != fresh.shared.plan().index()
+                || end != fresh.shared.plan().start_block()
+                || source != fresh.ordinary.published.source_proof()
+                || view != fresh.ordinary.published.after_view()
+            {
+                return Err(TapeError::ReadIntegrity("混合未登记正文原普通前沿不同"));
+            }
+            (prior, bodies, fresh.ordinary.admissions[0].start_block)
+        };
+        let time = std::str::from_utf8(&issue[100..130]).expect("validated issue time");
+        let mut body = mounted.restore_unregistered_mixed_body(
+            original.shared.plan(),
+            original.shared.proof(),
+            &prior,
+            time,
+            start,
+            &bodies,
+        )?;
+        after_reads.await?;
+        // Acquire fresh exact source authority only after the full physical
+        // body was proven. This grants the pinned transport a single WFM0,
+        // never a WRITE or an index mutation.
+        {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+            let (fresh, saved_issue) =
+                unregistered_source_at(&tr, namespace, volume, group, route, epoch, key)
+                    .await
+                    .map_err(tape)?;
+            if saved_issue != issue
+                || fresh.shared.fingerprint() != original.shared.fingerprint()
+                || fresh.ordinary.published != original.ordinary.published
+            {
+                return Err(TapeError::ReadIntegrity("混合恢复原屏障来源改变"));
+            }
+            body.check(&transport)?;
+            transport.permit_recovery_body_barrier()?;
+        }
+        let mut proof = DeferredSharedBodyProof {
+            original: original.shared.fingerprint(),
+            issued: Sha256::digest(&issue).into(),
+            device: mounted.persist_unregistered_mixed_body(&mut body)?,
+            debt: [0; 32],
+        };
+        after_barrier.await?;
+        let debt =
+            deferred_debt::Debt::capture(&original.shared, &proof, &prior, mounted.staged_index())
+                .map_err(tape)?;
+        debt.require_mixed_issue_time(time).map_err(tape)?;
+        proof.debt = debt.fingerprint();
+        {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+            let (fresh, saved_issue) =
+                unregistered_source_at(&tr, namespace, volume, group, route, epoch, key)
+                    .await
+                    .map_err(tape)?;
+            if saved_issue != issue
+                || fresh.shared.fingerprint() != original.shared.fingerprint()
+                || fresh.ordinary.published != original.ordinary.published
+            {
+                return Err(TapeError::ReadIntegrity("混合恢复原正文登记来源改变"));
+            }
+            debt.store_at(&tr, &original.shared).await.map_err(tape)?;
+            tr.set(&original.shared.phase_key(b"body/"), &proof.encode());
+            mounted.require_mixed_shared_body_witness(&body)?;
+            transport.check()?;
+            tr.commit()
+                .await
+                .map_err(foundationdb::FdbError::from)
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+        }
+        after_registration()?;
+        drop(mounted);
+        let (loaded, root) = {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+            let (_, loaded, root) =
+                registered_source_at(&tr, namespace, volume, group, route, epoch, key)
+                    .await
+                    .map_err(tape)?;
+            if loaded.pending.fingerprint() != original.shared.fingerprint()
+                || loaded.proof != proof
+            {
+                return Err(TapeError::ReadIntegrity("混合恢复正文登记结果不同"));
+            }
+            (loaded, root)
+        };
+        let witness = RecoveredMixedPublication {
+            route,
+            epoch,
+            key,
+            root,
+            body,
+            transport: &transport,
+        };
+        witness.check().map_err(tape)?;
         let result = self
             .publish_recovered_mixed_shared_group(loaded.pending, &witness)
             .await

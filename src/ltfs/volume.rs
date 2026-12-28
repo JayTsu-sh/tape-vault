@@ -5567,7 +5567,7 @@ impl<'a> LtfsVolume<'a> {
                 execution,
                 guarded_handle,
             };
-            self.write_verified_shared_body(packed, witness, Self::persist_shared_body_append)
+            self.write_verified_shared_body(packed, witness, None, Self::persist_shared_body_append)
         })();
         if let Err(error) = &result {
             self.freeze_after_commit_failure("shared_records", error);
@@ -5575,11 +5575,32 @@ impl<'a> LtfsVolume<'a> {
         result
     }
 
+    #[cfg(all(feature = "fdb", test))]
+    fn mixed_issue_metadata(time: &str) -> Result<FileMetadata> {
+        super::index::MetadataChange {
+            modify_time: Some(time.to_owned()),
+            ..Default::default()
+        }
+        .validate()?;
+        Ok(FileMetadata {
+            meta: NodeMeta {
+                creation_time: time.to_owned(),
+                change_time: time.to_owned(),
+                modify_time: time.to_owned(),
+                access_time: time.to_owned(),
+                backup_time: time.to_owned(),
+                ..Default::default()
+            },
+            xattrs: Vec::new(),
+        })
+    }
+
     #[cfg(all(feature = "fdb", any(test, feature = "hardware-fault-tests")))]
     fn write_verified_shared_body(
         &mut self,
         packed: &crate::managed_catalog::shared_records::PackedSharedRecords,
         mut witness: SharedBodyEnd,
+        metadata: Option<&FileMetadata>,
         persist: fn(&mut Self, &mut SharedBodyEnd) -> Result<()>,
     ) -> Result<SharedBodyEnd> {
         let plan = packed.plan();
@@ -5601,7 +5622,7 @@ impl<'a> LtfsVolume<'a> {
                 member.extents().to_vec(),
                 bytes.len() as u64,
                 &[],
-                None,
+                metadata,
                 Some(md5),
                 Some(sha),
             )?;
@@ -5715,7 +5736,7 @@ impl<'a> LtfsVolume<'a> {
                 execution: Some(guard.execution),
                 guarded_handle: Some(guard.handle),
             };
-            self.write_verified_shared_body(packed, witness, Self::persist_shared_body_append)
+            self.write_verified_shared_body(packed, witness, None, Self::persist_shared_body_append)
         })();
         if let Err(error) = &result {
             self.freeze_after_commit_failure("deferred_shared_records", error);
@@ -5731,7 +5752,7 @@ impl<'a> LtfsVolume<'a> {
         issued: crate::managed_catalog::shared_records::IssuedMixedSharedRecords<'_>,
         guard: &DeferredSharedIssueGuard<'_>,
     ) -> Result<SharedBodyEnd> {
-        let (prior, packed) = issued.parts();
+        let (prior, packed, time) = issued.parts();
         let plan = packed.plan();
         guard.check()?;
         let start = self.next_deferred_body_start(prior)?;
@@ -5775,7 +5796,12 @@ impl<'a> LtfsVolume<'a> {
         // The earlier ordinary state remains immutable and intentionally
         // becomes stale during these writes. Only this one consumed mixed
         // issue may invoke the strict witness-based shared barrier.
-        self.write_verified_shared_body(packed, witness, Self::persist_verified_shared_body)
+        self.write_verified_shared_body(
+            packed,
+            witness,
+            Some(&Self::mixed_issue_metadata(time)?),
+            Self::persist_verified_shared_body,
+        )
     }
 
     /// Verify every original shared physical record, including padding, once
@@ -5787,7 +5813,7 @@ impl<'a> LtfsVolume<'a> {
         proof: &crate::managed_catalog::shared_records::SharedRecordProof,
         eod: u64,
     ) -> Result<SharedBodyEnd> {
-        self.verify_combined_checkpoint_body(plan, proof, eod, None)
+        self.verify_combined_checkpoint_body(plan, proof, eod, None, None)
     }
 
     #[cfg(all(feature = "fdb", test))]
@@ -5799,7 +5825,7 @@ impl<'a> LtfsVolume<'a> {
         start: u64,
         ordinary: &[(Extent, [u8; 32])],
     ) -> Result<SharedBodyEnd> {
-        self.verify_combined_checkpoint_body(plan, proof, eod, Some((start, ordinary)))
+        self.verify_combined_checkpoint_body(plan, proof, eod, Some((start, ordinary)), None)
     }
 
     #[cfg(all(feature = "fdb", test))]
@@ -5809,6 +5835,7 @@ impl<'a> LtfsVolume<'a> {
         proof: &crate::managed_catalog::shared_records::SharedRecordProof,
         eod: u64,
         prefix: Option<(u64, &[(Extent, [u8; 32])])>,
+        recovered_hashes: Option<&mut Vec<(Md5, Sha256)>>,
     ) -> Result<SharedBodyEnd> {
         let reservation = self.shared_recovery_reservation()?;
         let guard = self.deferred_shared_issue_guard()?;
@@ -5869,6 +5896,12 @@ impl<'a> LtfsVolume<'a> {
             }
         }
         let mut member_hashes = prefix.map(|_| vec![Sha256::new(); plan.members().len()]);
+        if recovered_hashes.is_some() && prefix.is_none() {
+            return Err(TapeError::ReadIntegrity("混合共享恢复缺少原普通前沿"));
+        }
+        let mut member_md5 = recovered_hashes
+            .as_ref()
+            .map(|_| vec![Md5::new(); plan.members().len()]);
         for (offset, (size, digest)) in proof.records().iter().enumerate() {
             let bytes = &mut buffer.as_mut_slice()[..*size];
             drive.deferred_read_record(bytes)?;
@@ -5879,7 +5912,7 @@ impl<'a> LtfsVolume<'a> {
             if let Some(hashes) = member_hashes.as_mut() {
                 let block = plan.start_block() + offset as u64;
                 let mut end = 0;
-                for (member, hash) in plan.members().iter().zip(hashes) {
+                for (ordinal, (member, hash)) in plan.members().iter().zip(hashes).enumerate() {
                     for extent in member
                         .extents()
                         .iter()
@@ -5892,11 +5925,13 @@ impl<'a> LtfsVolume<'a> {
                         if start != end {
                             return Err(TapeError::ReadIntegrity("混合共享原切片不连续"));
                         }
-                        hash.update(
-                            bytes
-                                .get(start..finish)
-                                .ok_or(TapeError::ReadIntegrity("混合共享原切片超出记录"))?,
-                        );
+                        let slice = bytes
+                            .get(start..finish)
+                            .ok_or(TapeError::ReadIntegrity("混合共享原切片超出记录"))?;
+                        hash.update(slice);
+                        if let Some(md5) = member_md5.as_mut() {
+                            md5[ordinal].update(slice);
+                        }
                         end = finish;
                     }
                 }
@@ -5906,12 +5941,15 @@ impl<'a> LtfsVolume<'a> {
             }
         }
         if let Some(hashes) = member_hashes {
-            for (member, hash) in plan.members().iter().zip(hashes) {
+            for (member, hash) in plan.members().iter().zip(&hashes) {
                 if member.intent().expected_digest
-                    != crate::managed_catalog::ContentDigest::Sha256(hash.finalize().into())
+                    != crate::managed_catalog::ContentDigest::Sha256(hash.clone().finalize().into())
                 {
                     return Err(TapeError::ReadIntegrity("混合共享原成员摘要不同"));
                 }
+            }
+            if let (Some(target), Some(md5)) = (recovered_hashes, member_md5) {
+                *target = md5.into_iter().zip(hashes).collect();
             }
         }
         drive.deferred_locate(1, None)?;
@@ -5926,6 +5964,112 @@ impl<'a> LtfsVolume<'a> {
             execution: Some(guard.execution),
             guarded_handle: Some(guard.handle),
         })
+    }
+
+    /// Rebuild only the original unregistered working directory from its
+    /// sealed issue time and verified physical hashes. The caller must renew
+    /// FDB authority before allowing the original WFM0 on its strict transport.
+    #[cfg(all(feature = "fdb", test))]
+    pub(crate) fn restore_unregistered_mixed_body(
+        &mut self,
+        plan: &crate::managed_catalog::shared_records::SharedRecordPlan,
+        proof: &crate::managed_catalog::shared_records::SharedRecordProof,
+        prior: &LtfsIndex,
+        time: &str,
+        start: u64,
+        ordinary: &[(Extent, [u8; 32])],
+    ) -> Result<SharedBodyEnd> {
+        let physical = crate::managed_catalog::ActiveIndexIdentity::from(
+            self.verified_deferred_recovery_index_construct()?,
+        );
+        let last = self
+            .recovery
+            .dp
+            .last_index
+            .as_ref()
+            .ok_or(TapeError::ReadIntegrity("混合恢复缺少原 DP"))?;
+        if physical != plan.index()
+            || self.dirty
+            || self.deferred_recovery.is_some()
+            || self.recovery.dp.tail != recovery::TailKind::UnindexedData
+            || self.recovery.restricted_reason().is_some()
+            || !self.recovery.chain_ok
+            || self.recovery.ip_ahead()
+            || !self.index.unknown_elements.is_empty()
+            || self
+                .index
+                .volume_lock_state
+                .as_deref()
+                .is_some_and(|v| v != "unlocked")
+            || last.end_block.checked_add(1) != Some(start)
+            || self.p1_write_head != plan.end_block()
+            || prior.volume_uuid != self.index.volume_uuid
+            || prior.generation != self.index.generation
+            || prior.self_location != self.index.self_location
+            || prior
+                .highest_file_uid
+                .checked_add(plan.members().len() as u64)
+                .is_none()
+        {
+            return Err(TapeError::ReadIntegrity("混合未登记正文原索引或卷尾不同"));
+        }
+        let metadata = Self::mixed_issue_metadata(time)?;
+        let mut hashes = Vec::new();
+        let witness = self.verify_combined_checkpoint_body(
+            plan,
+            proof,
+            plan.end_block(),
+            Some((start, ordinary)),
+            Some(&mut hashes),
+        )?;
+        if hashes.len() != plan.members().len() {
+            return Err(TapeError::ReadIntegrity("混合共享恢复原成员摘要缺失"));
+        }
+        self.working = prior.clone();
+        for (member, (md5, sha)) in plan.members().iter().zip(hashes) {
+            let path = member
+                .intent()
+                .ltfs_path()
+                .map_err(|e| TapeError::Catalog(e.to_string()))?;
+            let (parent, _) = path
+                .rsplit_once('/')
+                .ok_or(TapeError::ReadIntegrity("混合共享原父目录缺失"))?;
+            if self.index.find_directory(parent).is_none()
+                || self.working.find_file(&path).is_some()
+            {
+                return Err(TapeError::ReadIntegrity("混合共享原目标不同"));
+            }
+            self.register_appended_extents(
+                &path,
+                member.extents().to_vec(),
+                member.intent().expected_size,
+                &[],
+                Some(&metadata),
+                Some(md5),
+                Some(sha),
+            )?;
+        }
+        let mut ip_data = false;
+        self.working.walk_files(|_, file| {
+            ip_data |= file
+                .extents
+                .iter()
+                .any(|extent| extent.partition == self.label.index_partition);
+        });
+        if ip_data {
+            return Err(TapeError::ReadIntegrity("混合未登记正文目录包含 IP 正文"));
+        }
+        witness.check(self.device)?;
+        Ok(witness)
+    }
+
+    #[cfg(all(feature = "fdb", test))]
+    pub(crate) fn persist_unregistered_mixed_body(
+        &mut self,
+        witness: &mut SharedBodyEnd,
+    ) -> Result<[u8; 32]> {
+        self.persist_verified_shared_body(witness)?;
+        self.verify_mixed_shared_body_end(witness)
     }
 
     #[cfg(all(feature = "fdb", test))]
@@ -6022,7 +6166,7 @@ impl<'a> LtfsVolume<'a> {
             return Err(TapeError::ReadIntegrity("共享接管目录包含 IP 正文"));
         }
         let witness =
-            self.verify_combined_checkpoint_body(plan, proof, plan.end_block(), prefix)?;
+            self.verify_combined_checkpoint_body(plan, proof, plan.end_block(), prefix, None)?;
         witness.check(self.device)?;
         self.working = working;
         self.writable = true;
