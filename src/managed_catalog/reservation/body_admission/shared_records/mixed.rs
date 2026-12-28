@@ -3,7 +3,9 @@
 //! required before mutating the shared tail.
 mod checkpoint;
 use super::*;
-pub(in crate::managed_catalog) use checkpoint::require_mixed_history_plan_at;
+pub(in crate::managed_catalog) use checkpoint::{
+    mixed_history_description_at, require_mixed_history_plan_at,
+};
 use durable::MixedOrdinary;
 
 struct MixedReservation {

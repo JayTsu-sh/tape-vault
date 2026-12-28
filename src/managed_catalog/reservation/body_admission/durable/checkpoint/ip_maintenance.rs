@@ -139,13 +139,20 @@ impl MaintenancePlan {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StrictOrigin {
+    Shared,
+    Mixed,
+}
+
 struct MaintenanceOrigin {
     namespace: Uuid,
     scan: Uuid,
     file_count: u64,
     plan_sha: [u8; 32],
     #[cfg(test)]
-    shared: bool,
+    origin: Option<StrictOrigin>,
 }
 
 async fn original_body_at(
@@ -156,9 +163,18 @@ async fn original_body_at(
         .await?
         .ok_or(CatalogError::Incomplete)?;
     #[cfg(test)]
-    if let Some(plan) =
-        super::super::super::shared_records::shared_history_description_at(tr, &history).await?
+    if let Some((plan, origin)) = match Box::pin(
+        super::super::super::shared_records::mixed_history_description_at(tr, &history),
+    )
+    .await?
     {
+        Some(plan) => Some((plan, StrictOrigin::Mixed)),
+        None => Box::pin(
+            super::super::super::shared_records::shared_history_description_at(tr, &history),
+        )
+        .await?
+        .map(|plan| (plan, StrictOrigin::Shared)),
+    } {
         let proof = plan.incremental_proof.ok_or(CatalogError::Incomplete)?;
         if history.ip_sha != [0; 32] || plan.dp.incremental {
             return Err(CatalogError::Corrupt("共享 DP Full 原 IP 欠账不同"));
@@ -169,7 +185,7 @@ async fn original_body_at(
                 scan: history.scan,
                 file_count: history.file_count,
                 plan_sha: history.plan_sha,
-                shared: true,
+                origin: Some(origin),
             },
             proof,
         ));
@@ -195,7 +211,7 @@ async fn original_body_at(
             file_count: history.file_count,
             plan_sha: history.plan_sha,
             #[cfg(test)]
-            shared: false,
+            origin: None,
         },
         proof,
     ))
@@ -353,7 +369,7 @@ pub(in crate::managed_catalog) async fn shared_ip_catchup_description_at(
 ) -> Result<DeferredCheckpointDescription> {
     let plan = verified_ip_catchup_at(tr, index).await?;
     let (origin, _) = original_at(tr, index).await?;
-    if !origin.shared {
+    if origin.origin != Some(StrictOrigin::Shared) {
         return Err(CatalogError::Corrupt("共享 IP 追平缺少原共享计划"));
     }
     Ok(plan.description)
@@ -369,7 +385,7 @@ struct Context {
     original: DeferredIncrementalProof,
     stored: Option<MaintenancePlan>,
     #[cfg(test)]
-    shared: bool,
+    origin: Option<StrictOrigin>,
 }
 
 async fn context_at(
@@ -402,7 +418,18 @@ async fn context_at(
     let (scan, observed) = active_volume::observed_at(tr, serial, volume).await?;
     let (history, original) = original_at(tr, base).await?;
     #[cfg(test)]
-    if history.shared {
+    if history.origin == Some(StrictOrigin::Mixed) {
+        for key in [
+            active_volume::deferred_maintenance_history_key(base),
+            active_volume::deferred_ip_catchup_history_key(base),
+        ] {
+            if tr.get(&key, false).await?.is_some() {
+                return Err(CatalogError::Corrupt("混合 IP 原欠账与已结清历史冲突"));
+            }
+        }
+    }
+    #[cfg(test)]
+    if history.origin.is_some() {
         volume_write_binding::require_execution_at(tr, namespace, volume, epoch).await?;
     }
 
@@ -444,7 +471,7 @@ async fn context_at(
         original,
         stored,
         #[cfg(test)]
-        shared: history.shared,
+        origin: history.origin,
     }))
 }
 
@@ -495,10 +522,21 @@ async fn last_full_time_at(
     for _ in 0..=5 {
         if let Some(history) = active_volume::deferred_checkpoint_history_at(tr, index).await? {
             #[cfg(test)]
-            if let Some(plan) =
-                super::super::super::shared_records::shared_history_description_at(tr, &history)
-                    .await?
+            if let Some(plan) = match Box::pin(
+                super::super::super::shared_records::mixed_history_description_at(tr, &history),
+            )
+            .await?
             {
+                Some(plan) => Some(plan),
+                None => {
+                    Box::pin(
+                        super::super::super::shared_records::shared_history_description_at(
+                            tr, &history,
+                        ),
+                    )
+                    .await?
+                }
+            } {
                 if !index.incremental {
                     return Ok(Some(plan.update_time));
                 }
@@ -539,6 +577,7 @@ async fn last_full_time_at(
 #[cfg(test)]
 #[derive(Clone, Copy)]
 struct SharedIpCatchupScope<'a, 'device> {
+    origin: StrictOrigin,
     transport: &'a super::super::super::shared_records::SharedCheckpointTransport<'device>,
     base: ActiveIndexIdentity,
     plan_sha: [u8; 32],
@@ -577,7 +616,7 @@ impl ManagedCatalog {
                 return Ok(None);
             };
             #[cfg(test)]
-            if context.shared {
+            if context.origin.is_some() {
                 return Ok(None);
             }
             if context.stored.is_some() || context.base.incremental {
@@ -829,6 +868,41 @@ impl ManagedCatalog {
             || true,
             chrono::Utc::now(),
             Some(SharedIpCatchupScope {
+                origin: StrictOrigin::Shared,
+                transport,
+                base,
+                plan_sha,
+                dp_eod,
+            }),
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(in crate::managed_catalog) async fn fixture_checkpoint_mixed_ip_maintenance(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        volume_id: Uuid,
+        reservation: ReservationKey,
+        transport: &super::super::super::shared_records::SharedCheckpointTransport<'_>,
+        base: ActiveIndexIdentity,
+        plan_sha: [u8; 32],
+        dp_eod: u64,
+    ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
+        self.checkpoint_deferred_maintenance_inner(
+            serial,
+            route,
+            epoch,
+            volume_id,
+            reservation,
+            transport,
+            true,
+            || true,
+            chrono::Utc::now(),
+            Some(SharedIpCatchupScope {
+                origin: StrictOrigin::Mixed,
                 transport,
                 base,
                 plan_sha,
@@ -876,7 +950,7 @@ impl ManagedCatalog {
         #[cfg(test)]
         match strict_shared {
             Some(scope)
-                if context.shared
+                if context.origin == Some(scope.origin)
                     && force_ip
                     && !context.base.incremental
                     && context.base == scope.base
@@ -885,7 +959,7 @@ impl ManagedCatalog {
                         .stored
                         .as_ref()
                         .is_none_or(MaintenancePlan::ip_catchup) => {}
-            None if !context.shared => {}
+            None if context.origin.is_none() => {}
             _ => {
                 return Err(crate::error::TapeError::ReadIntegrity(
                     "共享 IP 追平需要原同代计划及严格执行通道",

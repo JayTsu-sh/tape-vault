@@ -1,8 +1,10 @@
-//! Isolated two-kind common forced Full. The common issue and history are
+//! Isolated two-kind common Full. The common issue and history are
 //! independent of the old homogeneous and singleton shared checkpoint codecs.
 use super::super::deferred_checkpoint::SharedCheckpointTransport;
 use super::*;
-use crate::ltfs::volume::{CommittedIndexConstruct, DeferredCheckpointDescription};
+use crate::ltfs::volume::{
+    CommittedIndexConstruct, DeferredCheckpointDescription, DeferredIncrementalProof,
+};
 use crate::scsi::reservation::ReservationKey;
 
 type History = active_volume::DeferredCheckpointHistory;
@@ -13,6 +15,31 @@ fn corrupt() -> CatalogError {
 fn tape(error: CatalogError) -> TapeError {
     TapeError::Catalog(error.to_string())
 }
+/// A direct mixed DP Full can only settle into the primary maintenance
+/// history slot. A secondary slot belongs to a preceding maintenance Full;
+/// mixed direct checkpoints never have that predecessor at this generation.
+async fn require_mixed_ip_catchup_at(tr: &Transaction, index: ActiveIndexIdentity) -> Result<()> {
+    if active_volume::deferred_ip_debt_at(tr, index.volume_uuid).await? == Some(index)
+        || tr
+            .get(
+                &active_volume::deferred_maintenance_history_key(index),
+                false,
+            )
+            .await?
+            .is_none()
+        || tr
+            .get(
+                &active_volume::deferred_ip_catchup_history_key(index),
+                false,
+            )
+            .await?
+            .is_some()
+    {
+        return Err(corrupt());
+    }
+    super::super::super::durable::require_deferred_ip_catchup_at(tr, index).await
+}
+
 fn committed(index: ActiveIndexIdentity) -> CommittedIndexConstruct {
     CommittedIndexConstruct {
         volume_uuid: index.volume_uuid,
@@ -60,8 +87,7 @@ fn encode_plan(
         || ActiveIndexIdentity::from(plan.base) != original.index()
         || plan.dp.volume_uuid != original.index().volume_uuid
         || plan.dp.incremental
-        || !plan.updates_ip()
-        || plan.incremental_proof.is_some()
+        || plan.updates_ip() == plan.incremental_proof.is_some()
         || plan.dp.sha256 == [0; 32]
         || plan.body_end != original.end_block()
         || plan.dp.location.partition != original.index().location.partition
@@ -72,7 +98,12 @@ fn encode_plan(
     {
         return Err(corrupt());
     }
-    let mut raw = b"MCP1".to_vec();
+    let (magic, domain) = if plan.updates_ip() {
+        (b"MCP1", b"tape-rs/mixed-checkpoint-plan/1")
+    } else {
+        (b"MCP2", b"tape-rs/mixed-checkpoint-plan/2")
+    };
+    let mut raw = magic.to_vec();
     raw.extend_from_slice(&root);
     active_volume::encode_index(&mut raw, plan.base.into());
     active_volume::encode_index(&mut raw, plan.dp.into());
@@ -80,8 +111,28 @@ fn encode_plan(
     raw.extend_from_slice(&plan.body_end.to_be_bytes());
     raw.extend_from_slice(plan.update_time.as_bytes());
     raw.extend_from_slice(&plan.after_view);
+    if let Some(proof) = &plan.incremental_proof {
+        let ip = proof.retained_ip;
+        if ip.volume_uuid != plan.dp.volume_uuid
+            || ip.incremental
+            || ip.generation == 0
+            || ip.generation > plan.base.generation
+            || ip.location.partition == plan.dp.location.partition
+            || !matches!(ip.location.partition, 'a' | 'b')
+            || ip.location.start_block == 0
+            || ip.sha256 == [0; 32]
+            || proof.materialized_sha256 == [0; 32]
+            || proof.ip_update_time.len() != 30
+            || chrono::DateTime::parse_from_rfc3339(&proof.ip_update_time).is_err()
+        {
+            return Err(corrupt());
+        }
+        active_volume::encode_index(&mut raw, ip.into());
+        raw.extend_from_slice(&proof.materialized_sha256);
+        raw.extend_from_slice(proof.ip_update_time.as_bytes());
+    }
     let seal = Sha256::new()
-        .chain_update(b"tape-rs/mixed-checkpoint-plan/1")
+        .chain_update(domain)
         .chain_update(group.pending.phase_key(b"mixed-plan/"))
         .chain_update(group.pending.fingerprint())
         .chain_update(&raw)
@@ -94,7 +145,8 @@ fn decode_plan(
     root: [u8; 32],
     raw: &[u8],
 ) -> Result<DeferredCheckpointDescription> {
-    if raw.len() != 270 || !raw.starts_with(b"MCP1") {
+    let dp_only = raw.len() == 382 && raw.starts_with(b"MCP2");
+    if !dp_only && !(raw.len() == 270 && raw.starts_with(b"MCP1")) {
         return Err(corrupt());
     }
     let volume = group.pending.plan().index().volume_uuid;
@@ -108,7 +160,17 @@ fn decode_plan(
             .map_err(|_| corrupt())?
             .into(),
         after_view: raw[206..238].try_into().expect("plan length"),
-        incremental_proof: None,
+        incremental_proof: if dp_only {
+            Some(DeferredIncrementalProof {
+                retained_ip: committed(active_volume::decode_index(volume, &raw[238..288])?),
+                materialized_sha256: raw[288..320].try_into().expect("plan length"),
+                ip_update_time: std::str::from_utf8(&raw[320..350])
+                    .map_err(|_| corrupt())?
+                    .into(),
+            })
+        } else {
+            None
+        },
     };
     if encode_plan(group, root, &plan)? != raw {
         return Err(corrupt());
@@ -229,6 +291,8 @@ struct Historical {
     mixed: MixedReservation,
     group: deferred_publish::Group,
     history: History,
+    plan: DeferredCheckpointDescription,
+    eod: u64,
 }
 /// A retired original may share a target with an actual later reservation.
 /// Malformed or orphan claim bytes cannot corroborate historical settlement.
@@ -443,6 +507,8 @@ async fn historical_inner(
         mixed,
         group,
         history,
+        plan: sealed.plan,
+        eod,
     }))
 }
 fn historical_at(
@@ -463,15 +529,15 @@ pub(super) async fn settled_shared_at(
         .await?
         .map(|value| value.group))
 }
-pub(in crate::managed_catalog) async fn require_mixed_history_plan_at(
+pub(in crate::managed_catalog) async fn mixed_history_description_at(
     tr: &Transaction,
     history: &History,
-) -> Result<bool> {
+) -> Result<Option<DeferredCheckpointDescription>> {
     let Some(raw) = tr
         .get(&history_key(history.namespace, history.index), false)
         .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let group = uuid_from(&raw)?;
     let saved = historical_at(tr, history.namespace, history.index.volume_uuid, group)
@@ -480,7 +546,13 @@ pub(in crate::managed_catalog) async fn require_mixed_history_plan_at(
     if saved.history != *history {
         return Err(corrupt());
     }
-    Ok(true)
+    Ok(Some(saved.plan))
+}
+pub(in crate::managed_catalog) async fn require_mixed_history_plan_at(
+    tr: &Transaction,
+    history: &History,
+) -> Result<bool> {
+    Ok(mixed_history_description_at(tr, history).await?.is_some())
 }
 pub(super) async fn confirmed_historical_ordinary_at(
     tr: &Transaction,
@@ -522,6 +594,27 @@ pub(super) async fn confirmed_historical_ordinary_at(
 }
 
 impl ManagedCatalog {
+    pub(crate) async fn checkpoint_mixed_dp_only(
+        &self,
+        packed: &PackedSharedRecords,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        key: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+    ) -> TapeResult<ActiveIndexIdentity> {
+        self.checkpoint_mixed(
+            packed,
+            route,
+            epoch,
+            key,
+            device,
+            false,
+            async { Ok(()) },
+            || Ok(()),
+        )
+        .await
+    }
+
     pub(crate) async fn checkpoint_mixed_group(
         &self,
         packed: &PackedSharedRecords,
@@ -552,6 +645,176 @@ impl ManagedCatalog {
         after_issue: impl std::future::Future<Output = TapeResult<()>>,
         after_settlement: impl FnOnce() -> TapeResult<()>,
     ) -> TapeResult<ActiveIndexIdentity> {
+        self.checkpoint_mixed(
+            packed,
+            route,
+            epoch,
+            key,
+            device,
+            true,
+            after_issue,
+            after_settlement,
+        )
+        .await
+    }
+
+    pub(crate) async fn checkpoint_mixed_ip_catchup(
+        &self,
+        packed: &PackedSharedRecords,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+    ) -> TapeResult<Option<ActiveIndexIdentity>> {
+        self.fixture_checkpoint_mixed_ip_after_body(
+            packed,
+            route,
+            epoch,
+            reservation,
+            device,
+            async { Ok(()) },
+        )
+        .await
+    }
+
+    pub(crate) async fn fixture_checkpoint_mixed_ip_after_body(
+        &self,
+        packed: &PackedSharedRecords,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        after_body: impl std::future::Future<Output = TapeResult<()>>,
+    ) -> TapeResult<Option<ActiveIndexIdentity>> {
+        let original = DeferredSharedReservation::new(packed).map_err(tape)?;
+        let first = original.plan().members()[0].intent();
+        let (description, dp_eod, plan_sha, start, bodies) = {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+            let saved = historical_at(
+                &tr,
+                first.namespace,
+                first.volume_id,
+                original.plan().group(),
+            )
+            .await
+            .map_err(tape)?
+            .ok_or_else(|| tape(corrupt()))?;
+            if saved.group.pending.fingerprint() != original.fingerprint()
+                || saved.plan.updates_ip()
+            {
+                return Err(tape(corrupt()));
+            }
+            if active_volume::deferred_ip_debt_at(&tr, first.volume_id)
+                .await
+                .map_err(tape)?
+                != Some(saved.history.index)
+            {
+                require_mixed_ip_catchup_at(&tr, saved.history.index)
+                    .await
+                    .map_err(tape)?;
+                return Ok(None);
+            }
+            for history in [
+                active_volume::deferred_maintenance_history_key(saved.history.index),
+                active_volume::deferred_ip_catchup_history_key(saved.history.index),
+            ] {
+                if tr
+                    .get(&history, false)
+                    .await
+                    .map_err(CatalogError::from)
+                    .map_err(tape)?
+                    .is_some()
+                {
+                    return Err(tape(corrupt()));
+                }
+            }
+            let ns = volume_write_binding::require_deferred_checkpoint_writer_at(
+                &tr,
+                &first.library_serial,
+                route,
+                epoch,
+                first.volume_id,
+                reservation,
+            )
+            .await
+            .map_err(tape)?;
+            volume_write_binding::require_execution_at(&tr, ns, first.volume_id, epoch)
+                .await
+                .map_err(tape)?;
+            let (scan, current) =
+                active_volume::observed_at(&tr, &first.library_serial, first.volume_id)
+                    .await
+                    .map_err(tape)?;
+            if ns != first.namespace
+                || scan.id != first.volume_scan_id
+                || current != saved.history.index
+                || active_volume::ordinary_recovery_active(&tr, first.volume_id)
+                    .await
+                    .map_err(tape)?
+            {
+                return Err(tape(corrupt()));
+            }
+            (
+                saved.plan,
+                saved.eod,
+                saved.history.plan_sha,
+                saved.mixed.ordinary.admissions[0].start_block,
+                saved.mixed.ordinary.bodies_at(&tr).await.map_err(tape)?,
+            )
+        };
+        let transport = SharedCheckpointTransport::new(device)?;
+        {
+            let volume = LtfsVolume::mount_for_deferred_recovery(&transport, reservation)?;
+            if volume.verified_deferred_recovery_index_construct()? != description.dp
+                || volume.recovery().dp.eod != dp_eod
+            {
+                return Err(TapeError::ReadIntegrity("混合 IP 追平原 DP 不同"));
+            }
+            let witness = volume.verify_mixed_checkpoint_body(
+                original.plan(),
+                original.proof(),
+                dp_eod,
+                start,
+                &bodies,
+            )?;
+            witness.check(&transport)?;
+        }
+        after_body.await?;
+        // The strict maintenance path rechecks the original history, writer,
+        // debt and quiet state before any mutating commands.
+        transport.permit_mutations()?;
+        let result = self
+            .fixture_checkpoint_mixed_ip_maintenance(
+                &first.library_serial,
+                route,
+                epoch,
+                first.volume_id,
+                reservation,
+                &transport,
+                description.dp.into(),
+                plan_sha,
+                dp_eod,
+            )
+            .await?;
+        transport.check()?;
+        Ok(result)
+    }
+
+    async fn checkpoint_mixed(
+        &self,
+        packed: &PackedSharedRecords,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        key: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        force_ip: bool,
+        after_issue: impl std::future::Future<Output = TapeResult<()>>,
+        after_settlement: impl FnOnce() -> TapeResult<()>,
+    ) -> TapeResult<ActiveIndexIdentity> {
         let original = DeferredSharedReservation::new(packed).map_err(tape)?;
         let first = original.plan().members()[0].intent();
         // Settled retries return the exact published original history, even if
@@ -574,6 +837,11 @@ impl ManagedCatalog {
                 if saved.group.pending.fingerprint() != original.fingerprint() {
                     return Err(tape(corrupt()));
                 }
+                if force_ip && !saved.plan.updates_ip() {
+                    require_mixed_ip_catchup_at(&tr, saved.history.index)
+                        .await
+                        .map_err(tape)?;
+                }
                 return Ok(saved.history.index);
             }
         }
@@ -594,6 +862,15 @@ impl ManagedCatalog {
             let sealed = sealed_at(&tr, &group, &envelope, root)
                 .await
                 .map_err(tape)?;
+            if force_ip
+                && sealed
+                    .as_ref()
+                    .is_some_and(|sealed| !sealed.plan.updates_ip())
+            {
+                return Err(TapeError::RecoveryRestricted {
+                    reason: "混合原 DP Full 计划仍需单独 IP 追平".into(),
+                });
+            }
             let start = mixed.ordinary.admissions[0].start_block;
             let (bodies, working) = if let Some(ref sealed) = sealed {
                 if current != sealed.plan.dp {
@@ -669,7 +946,7 @@ impl ManagedCatalog {
             let prepared = volume.prepare_deferred_checkpoint(
                 crate::ltfs::label::ltfs_time_now(),
                 false,
-                true,
+                force_ip,
             )?;
             let guard = volume.shared_checkpoint_issue_guard(&prepared)?;
             let raw = encode_plan(&group, root, prepared.description()).map_err(tape)?;

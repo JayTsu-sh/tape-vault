@@ -19,7 +19,8 @@ pub(in crate::managed_catalog) use deferred_checkpoint::{
 pub(crate) use mixed::IssuedMixedSharedRecords;
 #[cfg(test)]
 pub(in crate::managed_catalog) use mixed::{
-    confirmed_mixed_ordinary_receipt_at, require_mixed_history_plan_at,
+    confirmed_mixed_ordinary_receipt_at, mixed_history_description_at,
+    require_mixed_history_plan_at,
 };
 #[cfg(test)]
 mod deferred_publish;
