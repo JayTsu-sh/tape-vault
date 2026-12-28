@@ -52,13 +52,12 @@ fn state_key(ns: Uuid, serial: &str) -> Vec<u8> {
 }
 
 fn receipt_key(ns: Uuid, serial: &str, operation: Uuid) -> Vec<u8> {
-    let mut key = state_key(ns, serial);
-    key.extend_from_slice(operation.as_bytes());
-    key
+    library_task_history::receipt_key(serial, ns, Some(operation))
 }
 
 fn volume_key(ns: Uuid, serial: &str, operation: Uuid, volume: Uuid) -> Vec<u8> {
-    let mut key = receipt_key(ns, serial, operation);
+    let mut key = state_key(ns, serial);
+    key.extend_from_slice(operation.as_bytes());
     key.extend_from_slice(volume.as_bytes());
     key
 }
@@ -159,7 +158,7 @@ fn validate_handoff(
     Ok(())
 }
 
-fn decode_historical_handoff(
+pub(in crate::managed_catalog) fn decode_historical_handoff(
     raw: &[u8],
     namespace: Uuid,
     serial: &str,
@@ -180,6 +179,7 @@ fn decode_historical_handoff(
 
 fn save(tr: &Transaction, value: &LibraryHandoff) {
     let raw = serde_json::to_vec(value).expect("带库交还记录可编码");
+    library_task_history::record_serial(tr, &value.library_serial);
     tr.set(
         &receipt_key(value.namespace, &value.library_serial, value.operation),
         &raw,
@@ -549,44 +549,6 @@ impl ManagedCatalog {
         raw.as_deref()
             .map(|raw| decode_historical_handoff(raw, namespace, serial, operation))
             .transpose()
-    }
-
-    pub(crate) async fn library_handoff_receipts(
-        &self,
-        serial: &str,
-        namespace: Uuid,
-        after: Option<&[u8]>,
-    ) -> Result<Page<LibraryHandoff>> {
-        let prefix = state_key(namespace, serial);
-        if after.is_some_and(|key| !key.starts_with(&prefix)) {
-            return Err(CatalogError::Invalid("交还任务游标与原带库或目录不符"));
-        }
-        let tr = self.db.create_trx()?;
-        let page = read_page(&tr, &prefix, after, 64, false).await?;
-        // Scan bounded storage pages, with a smaller cap on full receipts in each HTTP response.
-        let mut receipts = Vec::new();
-        let mut last_receipt_key = None;
-        let mut next = page.next;
-        for (key, raw) in page.items {
-            // A bare key stores current state. Longer suffixes store per-volume evidence.
-            if key.len() != prefix.len() + 16 {
-                continue;
-            }
-            if receipts.len() == 4 {
-                next = last_receipt_key;
-                break;
-            }
-            let operation = Uuid::from_slice(&key[prefix.len()..])
-                .map_err(|_| CatalogError::Corrupt("带库交还操作键无效"))?;
-            receipts.push(decode_historical_handoff(
-                &raw, namespace, serial, operation,
-            )?);
-            last_receipt_key = Some(key);
-        }
-        Ok(Page {
-            items: receipts,
-            next,
-        })
     }
 
     pub(crate) async fn begin_library_handoff(

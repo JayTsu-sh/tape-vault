@@ -1,6 +1,8 @@
 use super::*;
 use crate::library_task_id::LibraryTaskId;
-use crate::managed_catalog::{LibraryHandoff, LibraryOnboardRecord};
+use crate::managed_catalog::{
+    LibraryHandoff, LibraryOnboardRecord, library_task_history::LibraryTaskReceipt,
+};
 
 fn cluster_scope(ctx: &Context) -> bool {
     ctx.owner.is_some() || ctx.discover_replica_member_routes
@@ -49,35 +51,54 @@ fn handoff_view(record: LibraryHandoff) -> Value {
     value
 }
 
+fn task_view(record: LibraryTaskReceipt) -> Value {
+    match record {
+        LibraryTaskReceipt::Onboard(record) => onboard_view(record),
+        LibraryTaskReceipt::Handoff(record) => handoff_view(record),
+    }
+}
+
 pub(super) async fn libraries(State(ctx): State<Arc<Context>>, request: Request) -> Response {
     let _permit = match pools::budget(&ctx) {
         Ok(permit) => permit,
         Err(error) => return *error,
     };
-    if let Err(error) = queries::known_query(&request, &[]) {
+    if !cluster_scope(&ctx) {
+        return outside_scope();
+    }
+    if let Err(error) = queries::known_query(&request, &["after"]) {
         return *error;
     }
-    let mut serials: std::collections::BTreeSet<_> = ctx.routes_snapshot().into_keys().collect();
-    if cluster_scope(&ctx) {
-        let mut after = None;
-        loop {
-            let page = match ctx
-                .catalog
-                .managed_library_serials_page(after.as_deref(), 64)
-                .await
-            {
-                Ok(page) => page,
-                Err(error) => return catalog_error(error),
-            };
-            if page.len() < 64 {
-                serials.extend(page);
-                break;
-            }
-            after = page.last().cloned();
-            serials.extend(page);
-        }
+    let after = match query_value(&request, "after") {
+        Ok(after) => after,
+        Err(error) => return invalid(error),
+    };
+    if let Some(after) = after
+        && let Err(error) = crate::library::validate_physical_serial(after)
+    {
+        return invalid(error);
     }
-    reply(StatusCode::OK, json!({"version":1,"libraries":serials}))
+    const LIMIT: usize = 64;
+    let page = match ctx
+        .catalog
+        .managed_library_serials_page(after, LIMIT + 1)
+        .await
+    {
+        Ok(page) => page,
+        Err(error) => return pools::failure(error),
+    };
+    let mut serials: std::collections::BTreeSet<_> = page.into_iter().collect();
+    match ctx.catalog.lifecycle_serials_page(after, LIMIT + 1).await {
+        Ok(page) => serials.extend(page),
+        Err(error) => return pools::failure(error),
+    }
+    let next =
+        (serials.len() > LIMIT).then(|| serials.iter().nth(LIMIT - 1).expect("full page").clone());
+    let serials: Vec<_> = serials.into_iter().take(LIMIT).collect();
+    reply(
+        StatusCode::OK,
+        json!({"version":1,"libraries":serials,"next":next}),
+    )
 }
 
 pub(super) async fn show(
@@ -103,25 +124,10 @@ pub(super) async fn show(
     {
         return outside_scope();
     }
-    let result = match id.operation {
-        None => ctx
-            .catalog
-            .get_library_onboard_by_serial(&id.serial)
-            .await
-            .map(|row| {
-                row.filter(|row| row.namespace == id.namespace)
-                    .map(onboard_view)
-            }),
-        Some(operation) => ctx
-            .catalog
-            .library_handoff_receipt(&id.serial, id.namespace, operation)
-            .await
-            .map(|row| row.map(handoff_view)),
-    };
-    match result {
-        Ok(Some(value)) => reply(StatusCode::OK, value),
+    match ctx.catalog.lifecycle_task(&id).await {
+        Ok(Some(value)) => reply(StatusCode::OK, task_view(value)),
         Ok(None) => task_missing(),
-        Err(error) => catalog_error(error),
+        Err(error) => pools::failure(error),
     }
 }
 
@@ -134,64 +140,64 @@ pub(super) async fn list(
         Ok(permit) => permit,
         Err(error) => return *error,
     };
-    if let Err(error) = queries::known_query(&request, &["after"]) {
+    if let Err(error) = queries::known_query(&request, &["scope", "after"]) {
         return *error;
+    }
+    match query_value(&request, "scope") {
+        Ok(Some("global")) if !cluster_scope(&ctx) => return outside_scope(),
+        Ok(Some("global") | None) => {}
+        Ok(Some(_)) => return invalid("生命周期任务查询范围无效"),
+        Err(error) => return invalid(error),
+    }
+    let scope = if cluster_scope(&ctx) {
+        None
+    } else {
+        let Some(route) = ctx.route(&serial) else {
+            return outside_scope();
+        };
+        Some(route.route.namespace)
+    };
+    let mut cursor_scope = Vec::with_capacity(17);
+    match scope {
+        None => cursor_scope.push(b'g'),
+        Some(namespace) => {
+            cursor_scope.push(b's');
+            cursor_scope.extend_from_slice(namespace.as_bytes());
+        }
     }
     let after = match query_value(&request, "after") {
         Ok(Some(value)) if value.len() <= 512 => match URL_SAFE_NO_PAD.decode(value) {
-            Ok(value) => Some(value),
-            Err(_) => return invalid("交还任务游标无效"),
+            Ok(value) if value.starts_with(&cursor_scope) => Some(value),
+            Ok(value) if matches!(value.first(), Some(b'g' | b's')) => return outside_scope(),
+            _ => return invalid("生命周期任务游标无效"),
         },
-        Ok(Some(_)) => return invalid("交还任务游标过长"),
+        Ok(Some(_)) => return invalid("生命周期任务游标过长"),
         Ok(None) => None,
         Err(error) => return invalid(error),
     };
-    if !cluster_scope(&ctx) && ctx.route(&serial).is_none() {
-        return outside_scope();
-    }
-    let onboard = match ctx.catalog.get_library_onboard_by_serial(&serial).await {
-        Ok(row) => row,
-        Err(error) => return catalog_error(error),
-    };
-    let namespace = if cluster_scope(&ctx) {
-        match ctx.catalog.registered_library_namespace(&serial).await {
-            Ok(namespace) => {
-                namespace.or_else(|| ctx.route(&serial).map(|route| route.route.namespace))
-            }
-            Err(error) => return catalog_error(error),
-        }
-    } else {
-        ctx.route(&serial).map(|route| route.route.namespace)
-    };
-    let Some(namespace) = namespace else {
-        return task_missing();
-    };
-    let page = match ctx
+    match ctx
         .catalog
-        .library_handoff_receipts(&serial, namespace, after.as_deref())
+        .lifecycle_task_page(
+            &serial,
+            scope,
+            after.as_ref().map(|value| &value[cursor_scope.len()..]),
+        )
         .await
     {
-        Ok(page) => page,
-        Err(error) => return catalog_error(error),
-    };
-    let mut items = Vec::new();
-    if after.is_none()
-        && let Some(record) = onboard.filter(|record| record.namespace == namespace)
-    {
-        items.push(onboard_view(record));
+        Ok(Some((page, active_namespace))) => reply(
+            StatusCode::OK,
+            json!({
+                "version":1, "library_serial":serial,
+                "items":page.items.into_iter().map(task_view).collect::<Vec<_>>(),
+                "active_management":active_namespace.is_some(),
+                "management_namespace":active_namespace,
+                "next":page.next.map(|cursor| {
+                    cursor_scope.extend_from_slice(&cursor);
+                    URL_SAFE_NO_PAD.encode(cursor_scope)
+                })
+            }),
+        ),
+        Ok(None) => task_missing(),
+        Err(error) => pools::failure(error),
     }
-    items.extend(page.items.into_iter().map(handoff_view));
-    let active_management = match ctx.catalog.active_library_route(&serial).await {
-        Ok(route) => route.is_some_and(|route| route.route.namespace == namespace),
-        Err(CatalogError::Incomplete) => false,
-        Err(error) => return catalog_error(error),
-    };
-    reply(
-        StatusCode::OK,
-        json!({
-            "version":1, "library_serial":serial, "items":items,
-            "active_management":active_management,
-            "next":page.next.map(|cursor| URL_SAFE_NO_PAD.encode(cursor))
-        }),
-    )
 }

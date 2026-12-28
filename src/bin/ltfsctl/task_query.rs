@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use tape_rs::client::{Client, ClientError, fdb::FdbClient};
+use tape_rs::client::{Client, fdb::FdbClient};
 use tape_rs::management_task_id::ManagementTaskId;
 
 pub(super) fn list(
@@ -7,39 +7,49 @@ pub(super) fn list(
     cluster: &mut Client,
     library: Option<&str>,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    let libraries = match library {
-        Some(serial) => vec![serial.to_owned()],
+    let (libraries, require_global) = match library {
+        Some(serial) => (vec![serial.to_owned()], false),
         None => match client.library_task_libraries()? {
-            Some(libraries) => libraries,
-            None => cluster.libraries()?["items"]
-                .as_array()
-                .ok_or("带库列表无效")?
-                .iter()
-                .map(|row| {
-                    row["library_serial"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .ok_or("带库序列号缺失")
-                })
-                .collect::<Result<Vec<_>, _>>()?,
+            Some(libraries) => (libraries, true),
+            None => (
+                cluster.libraries()?["items"]
+                    .as_array()
+                    .ok_or("带库列表无效")?
+                    .iter()
+                    .map(|row| {
+                        row["library_serial"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .ok_or("带库序列号缺失")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                false,
+            ),
         },
     };
 
     let mut items = Vec::new();
     for serial in libraries {
         let mut after = None;
-        let mut active_management = true;
-        let mut has_lifecycle_page = false;
+        let mut management_namespace = None::<Value>;
         loop {
-            let Some(mut page) = client.library_task_page(&serial, after.as_deref())? else {
+            let Some(mut page) =
+                client.library_task_page(&serial, after.as_deref(), require_global)?
+            else {
                 if after.is_some() {
                     return Err("带库生命周期任务后续分页不可用".into());
                 }
                 // Older endpoints do not supply lifecycle receipts.
                 break;
             };
-            has_lifecycle_page = true;
-            active_management &= page["active_management"] == true;
+            let current = page["management_namespace"].take();
+            if management_namespace
+                .as_ref()
+                .is_some_and(|original| original != &current)
+            {
+                return Err("任务分页期间管理目录已变化，请重试查询".into());
+            }
+            management_namespace = Some(current);
             items.append(page["items"].as_array_mut().ok_or("生命周期任务清单无效")?);
             let Some(next) = page["next"].as_str() else {
                 break;
@@ -49,21 +59,17 @@ pub(super) fn list(
             }
             after = Some(next.to_owned());
         }
-        if !active_management {
+        if management_namespace.as_ref().is_some_and(Value::is_null) {
             continue;
         }
-        let context = match client.management_context(&serial) {
-            Ok(context) => context,
-            Err(ClientError::Rejected { status: 404, body })
-                if has_lifecycle_page
-                    && serde_json::from_str::<Value>(&body)
-                        .is_ok_and(|row| row["error"] == "library_not_found") =>
-            {
-                continue;
-            }
-            Err(error) => return Err(error.into()),
-        };
+        let context = client.management_context(&serial)?;
         let namespace = context["namespace"].as_str().ok_or("namespace缺失")?;
+        if management_namespace
+            .as_ref()
+            .is_some_and(|original| original != namespace)
+        {
+            return Err("普通任务查询的管理目录已变化，请重试查询".into());
+        }
         let mut after = None;
         loop {
             let mut page = client.management_page(&serial, namespace, after.as_deref())?;
